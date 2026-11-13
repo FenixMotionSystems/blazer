@@ -487,18 +487,43 @@ impl App {
         blazer_common::normalize_http_base_url(server_url)
     }
 
+    /// How long `/server on` waits for an address to answer before calling it
+    /// dead. The background refresh (`fetch_server_backend_state`) sets no
+    /// timeout of its own and can hang on a black-holed address; this probe is
+    /// what the person waits on with the keyboard blocked, so it is short. A
+    /// LAN round trip is single-digit milliseconds; three seconds leaves room
+    /// for a slow name lookup and still feels like an answer.
+    pub(super) const SERVER_PROBE_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_secs(3);
+
+    /// One blocking read of `/api/backend` with a deadline — what `/server on`
+    /// uses to decide whether the address it was given is worth switching to.
+    pub(super) fn probe_server_connection(
+        server_url: &str,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        Self::fetch_server_backend_state_within(server_url, Some(Self::SERVER_PROBE_TIMEOUT))
+    }
+
     pub(super) fn fetch_server_backend_state(
         server_url: &str,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        Self::fetch_server_backend_state_within(server_url, None)
+    }
+
+    pub(super) fn fetch_server_backend_state_within(
+        server_url: &str,
+        timeout: Option<std::time::Duration>,
     ) -> std::result::Result<ServerBackendStateView, String> {
         let lang = i18n::resolve_lang();
         let base = Self::server_http_base_url(server_url);
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
-                let res = Self::server_http_client()
-                    .get(format!("{}/api/backend", base))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let request = Self::server_http_client().get(format!("{}/api/backend", base));
+                let request = match timeout {
+                    Some(timeout) => request.timeout(timeout),
+                    None => request,
+                };
+                let res = request.send().await.map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
                     let status_code = res.status().as_u16();
                     return Err(server_http_status_error(

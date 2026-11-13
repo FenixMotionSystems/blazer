@@ -4,9 +4,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::time::{timeout, Duration};
+use tokio_util::sync::CancellationToken;
 
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use super::process_tree::ChildTree;
 
 use blazer_common::sandbox::ShellKind;
 
@@ -17,6 +17,34 @@ const MAX_OUTPUT_LINES: usize = 200;
 // How many lines to show at the head and tail of truncated output
 const HEAD_LINES: usize = 20;
 const TAIL_LINES: usize = 80;
+/// Most bytes of command output one result hands to the model. A line count
+/// alone is no limit: a minified file, a binary or a progress bar is one line
+/// of any size. OpenCode cuts at the same 50 KiB.
+pub(crate) const MAX_OUTPUT_BYTES: usize = 50 * 1024;
+
+/// Cut `text` to [`MAX_OUTPUT_BYTES`], keeping its start and (mostly) its end,
+/// where a command says how it finished. The note in the middle says how much
+/// is missing; the caller's footer says where the whole text is.
+pub(crate) fn cap_output_bytes(text: &str) -> std::borrow::Cow<'_, str> {
+    cap_output_bytes_with(text, MAX_OUTPUT_BYTES)
+}
+
+/// [`cap_output_bytes`] with the ceiling as a parameter: the history's hard
+/// limit (`tools::result_cap`) is the same cut at a much higher number.
+pub(crate) fn cap_output_bytes_with(text: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    if text.len() <= max_bytes {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let head_end = text.floor_char_boundary(max_bytes / 5);
+    let tail_start = text.ceil_char_boundary(text.len() - max_bytes * 4 / 5);
+    let omitted = tail_start - head_end;
+    std::borrow::Cow::Owned(format!(
+        "{}\n\n...[{omitted} bytes omitted: the output was {} bytes]...\n\n{}",
+        &text[..head_end],
+        text.len(),
+        &text[tail_start..]
+    ))
+}
 
 // Footers appended by the harness, not printed by the command. The path and
 // the line count inside them change on every call, so anything that compares
@@ -31,9 +59,13 @@ const TRUNCATED_FOOTER_PREFIX: &str = "[Output truncated: ";
 /// the command itself.
 pub(crate) fn is_harness_footer(line: &str) -> bool {
     let trimmed = line.trim_start();
-    [LOG_FOOTER_PREFIX, FULL_LOG_FOOTER_PREFIX, TRUNCATED_FOOTER_PREFIX]
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
+    [
+        LOG_FOOTER_PREFIX,
+        FULL_LOG_FOOTER_PREFIX,
+        TRUNCATED_FOOTER_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
 }
 
 /// Arguments for the BashWithLog tool.
@@ -154,10 +186,11 @@ fn normalize_git_args(subcommand: &str, args: &mut Vec<String>) {
 pub async fn execute_git(
     args: &serde_json::Value,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cancel: Option<CancellationToken>,
 ) -> anyhow::Result<String> {
     let timeout_ms =
         blazer_common::tools::resolve_timeout_ms(args.get("timeout_ms").and_then(|v| v.as_u64()));
-    run_git_with_timeout(args, timeout_ms, injection_tx).await
+    run_git_with_timeout(args, timeout_ms, injection_tx, cancel).await
 }
 
 /// Git core with an explicit budget, split out so tests can drive the timeout
@@ -166,6 +199,7 @@ async fn run_git_with_timeout(
     args: &serde_json::Value,
     timeout_ms: u64,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cancel: Option<CancellationToken>,
 ) -> anyhow::Result<String> {
     let subcommand = args
         .get("subcommand")
@@ -232,10 +266,18 @@ async fn run_git_with_timeout(
     let log_err = log.try_clone()?;
     cmd.stdout(std::process::Stdio::from(log));
     cmd.stderr(std::process::Stdio::from(log_err));
-    cmd.kill_on_drop(true);
 
-    let mut child = cmd.spawn()?;
-    match tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), child.wait()).await {
+    let mut child = ChildTree::spawn(cmd)?;
+    let cancel = cancel.unwrap_or_default();
+    let waited = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            child.stop().await;
+            return Err(anyhow::anyhow!("Git command cancelled: the turn was stopped."));
+        }
+        waited = tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), child.wait()) => waited,
+    };
+    match waited {
         Ok(status) => {
             let raw = tokio::fs::read_to_string(&log_path)
                 .await
@@ -248,6 +290,8 @@ async fn run_git_with_timeout(
                 });
             }
             // The backup was saved even though git failed; say so, it may matter.
+            // A failed `git diff` or `git log -p` can print as much as a good one.
+            let raw = cap_output_bytes(&raw);
             match backup_note {
                 Some(note) => Err(anyhow::anyhow!("Git command failed: {raw}\n\n{note}")),
                 None => Err(anyhow::anyhow!("Git command failed: {}", raw)),
@@ -255,9 +299,9 @@ async fn run_git_with_timeout(
         }
         Err(_) => {
             if configured {
-                // The model chose this budget: kill the child so it doesn't
-                // become an orphan, and report the applied limit.
-                let _ = child.kill().await;
+                // The model chose this budget: stop the whole tree so it
+                // doesn't become an orphan, and report the applied limit.
+                child.stop().await;
                 return Err(anyhow::anyhow!(
                     blazer_common::tools::timeout_error_message("git", timeout_ms)
                 ));
@@ -351,6 +395,7 @@ mod git_timeout_tests {
                 "timeout_ms": 1000,
             }),
             None,
+            None,
         )
         .await
         .expect_err("1000ms must cut a commit whose hook sleeps 2s");
@@ -376,6 +421,7 @@ mod git_timeout_tests {
                 "cwd": repo,
                 "timeout_ms": 5000,
             }),
+            None,
             None,
         )
         .await
@@ -437,6 +483,7 @@ mod git_timeout_tests {
             }),
             1000,
             None,
+            None,
         )
         .await
         .expect("no configured timeout must fall to background");
@@ -456,7 +503,7 @@ mod git_timeout_tests {
 /// If `read_after` is set, that command is run against the log and its output is returned.
 /// If `read_after` is absent, the last 20 lines of the log + the log path are returned.
 pub async fn execute_bash_with_log(args: &BashArgs) -> anyhow::Result<String> {
-    execute_bash_with_log_and_notify(args, None).await
+    execute_bash_with_log_and_notify(args, None, None).await
 }
 
 /// Extended form with an optional injection channel for background task notifications.
@@ -466,9 +513,13 @@ pub async fn execute_bash_with_log(args: &BashArgs) -> anyhow::Result<String> {
 /// the 600 s cap. When the budget expires the command is cut with an error —
 /// unless the model configured no timeout, in which case the command falls to
 /// background (it keeps running and the model gets a task_id to poll).
+///
+/// `cancel` is the turn's token: when the person stops the turn the whole
+/// command tree is stopped, not only the shell.
 pub async fn execute_bash_with_log_and_notify(
     args: &BashArgs,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cancel: Option<CancellationToken>,
 ) -> anyhow::Result<String> {
     // Reject empty/whitespace-only commands up front. Wrapping an empty command
     // as `( )` produces a bash syntax error ("...cerca del elemento inesperado
@@ -490,7 +541,7 @@ pub async fn execute_bash_with_log_and_notify(
     }
 
     let timeout_ms = blazer_common::tools::resolve_timeout_ms(args.timeout_ms);
-    run_foreground_with_log(args, timeout_ms, log_path, injection_tx).await
+    run_foreground_with_log(args, timeout_ms, log_path, injection_tx, cancel).await
 }
 
 /// Foreground core with an explicit budget, split out so tests can drive the
@@ -500,6 +551,7 @@ async fn run_foreground_with_log(
     timeout_ms: u64,
     log_path: PathBuf,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cancel: Option<CancellationToken>,
 ) -> anyhow::Result<String> {
     // spawn_shell_child already chooses the platform shell and owns both log
     // file descriptors. Wrapping another shell/redirection here opened the
@@ -516,14 +568,21 @@ async fn run_foreground_with_log(
             return Err(e);
         }
     };
-    if tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), child.wait())
-        .await
-        .is_err()
-    {
+    let cancel = cancel.unwrap_or_default();
+    let waited = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            // Stopping the turn stops the build, not only the shell that started it.
+            child.stop().await;
+            return Err(anyhow::anyhow!("Command cancelled: the turn was stopped."));
+        }
+        waited = tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), child.wait()) => waited,
+    };
+    if waited.is_err() {
         if args.timeout_ms.is_some() {
-            // The model chose this budget: kill the child so it doesn't
+            // The model chose this budget: stop the whole tree so it doesn't
             // become an orphan, and report the applied limit.
-            let _ = child.kill().await;
+            child.stop().await;
             return Err(anyhow::anyhow!(
                 blazer_common::tools::timeout_error_message("bash", timeout_ms)
             ));
@@ -577,32 +636,89 @@ async fn run_foreground_with_log(
                     }
                 };
                 #[cfg(target_os = "windows")]
-                c.creation_flags(CREATE_NO_WINDOW);
-                c.output().await
+                c.creation_flags(super::process_tree::CREATE_NO_WINDOW);
+                // `output()` used to pipe both streams for us; the tree spawns
+                // the command as it is.
+                c.stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                match ChildTree::spawn(c) {
+                    Ok(mut read_child) => read_child.wait_with_output().await,
+                    Err(error) => Err(error),
+                }
             };
             match child_result {
                 Ok(output) => String::from_utf8_lossy(&output.stdout).to_string(),
                 Err(e) => format!("[read_after error: {}]", e),
             }
         };
+        // `read_after` is the model's own filter, and `cat` is a filter too:
+        // what it prints is cut like any other output.
         Ok(format!(
-            "{result}\n{FULL_LOG_FOOTER_PREFIX}{}",
+            "{}\n{FULL_LOG_FOOTER_PREFIX}{}",
+            cap_output_bytes(&result),
             log_path.display()
         ))
     } else {
-        let content = tokio::fs::read_to_string(&log_path)
-            .await
-            .unwrap_or_default();
+        // Only the end of the log is read: a command that prints two gigabytes
+        // (a runaway loop, a build with -v) used to be loaded whole into the
+        // TUI's heap just to keep its last twenty lines.
+        let (content, total) = log_tail(&log_path).await;
         let lines: Vec<&str> = content.lines().collect();
         let tail_start = lines.len().saturating_sub(20);
         let tail = lines[tail_start..].join("\n");
+        // How much the command wrote, when that is more than one result may
+        // carry: on 2026-11-13 nobody could tell which command had printed
+        // 107 MB, and the log is the only place that says so.
+        let log_bytes = tokio::fs::metadata(&log_path)
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let size = if log_bytes > MAX_OUTPUT_BYTES as u64 {
+            format!(", {}", blazer_common::image_limits::human_bytes(log_bytes))
+        } else {
+            String::new()
+        };
+        // Twenty lines are not twenty short lines.
         Ok(format!(
-            "{}\n{} ({} total lines). Use Bash with read_after to filter.]",
-            tail,
+            "{}\n{} ({} total lines{}). Use Bash with read_after to filter.]",
+            cap_output_bytes(&tail),
             LOG_FOOTER_PREFIX,
-            lines.len()
+            total,
+            size
         ))
     }
+}
+
+/// Bytes of a command's log kept in memory to show the model how it ended.
+const LOG_TAIL_BYTES: u64 = 64 * 1024;
+
+/// The last [`LOG_TAIL_BYTES`] of `path`, and how many lines the whole file
+/// holds — in one pass, and without ever loading the file whole.
+async fn log_tail(path: &std::path::Path) -> (String, usize) {
+    use tokio::io::AsyncReadExt;
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return (String::new(), 0);
+    };
+    let keep = LOG_TAIL_BYTES as usize;
+    // Grows to twice the tail and is then trimmed back in one move: a
+    // byte-by-byte ring took seconds on a log of gigabytes.
+    let mut tail: Vec<u8> = Vec::with_capacity(2 * keep);
+    let mut lines = 0usize;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = match file.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        lines += chunk[..read].iter().filter(|byte| **byte == b'\n').count();
+        tail.extend_from_slice(&chunk[..read]);
+        if tail.len() > 2 * keep {
+            tail.drain(..tail.len() - keep);
+        }
+    }
+    let start = tail.len().saturating_sub(keep);
+    let kept = String::from_utf8_lossy(&tail[start..]).to_string();
+    (kept, lines)
 }
 
 /// Spawns a shell child process for the given command string without waiting.
@@ -628,7 +744,7 @@ fn spawn_shell_child(
     cmd: &str,
     cwd: Option<&std::path::Path>,
     log_path: &std::path::Path,
-) -> anyhow::Result<tokio::process::Child> {
+) -> anyhow::Result<ChildTree> {
     let mut command = match ShellKind::detect() {
         ShellKind::Bash => {
             let mut c = tokio::process::Command::new("bash");
@@ -651,8 +767,6 @@ fn spawn_shell_child(
             c
         }
     };
-    #[cfg(target_os = "windows")]
-    command.creation_flags(CREATE_NO_WINDOW);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -671,7 +785,7 @@ fn spawn_shell_child(
         .stdout(std::process::Stdio::from(log))
         .stderr(std::process::Stdio::from(log_err));
 
-    Ok(command.spawn()?)
+    Ok(ChildTree::spawn(command)?)
 }
 
 /// Generates a unique `.log` path under `~/.blazer/tmp/` for command output.
@@ -701,7 +815,7 @@ async fn spawn_background_task(
 /// the explicit background path and by a foreground command that outlived its
 /// default timeout.
 async fn register_background_child(
-    mut child: tokio::process::Child,
+    mut child: ChildTree,
     command: &str,
     log_path: PathBuf,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
@@ -770,14 +884,25 @@ async fn execute_with_timeout(
             c
         }
     };
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
 
-    let output = timeout(Duration::from_secs(timeout_seconds), cmd.output()).await??;
+    let mut child = ChildTree::spawn(cmd)?;
+    let output = match timeout(
+        Duration::from_secs(timeout_seconds),
+        child.wait_with_output(),
+    )
+    .await
+    {
+        Ok(output) => output?,
+        Err(_) => {
+            child.stop().await;
+            anyhow::bail!(
+                "Command timed out after {timeout_seconds}s and was stopped with everything it started."
+            );
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -808,15 +933,15 @@ async fn execute_with_timeout(
 // Output truncation — saves full output to ~/.blazer/tmp/{uuid}.txt when long
 // =============================================================================
 
-/// Returns a truncated view of `output` when it exceeds MAX_OUTPUT_LINES.
-/// The full output is persisted to ~/.blazer/tmp/ so the agent can read it
-/// later with ReadFile + offset/limit.
+/// Returns a truncated view of `output` when it exceeds MAX_OUTPUT_LINES or
+/// MAX_OUTPUT_BYTES. The full output is persisted to ~/.blazer/tmp/ so the
+/// agent can read it later with ReadFile + offset/limit.
 pub(crate) async fn truncate_if_long(output: String) -> anyhow::Result<String> {
     // The spill is a file anyone can read later: mask credentials BEFORE the
     // text is split or written, not only in what is handed back.
     let output = super::secrets::redact(&output).into_owned();
     let lines: Vec<&str> = output.lines().collect();
-    if lines.len() <= MAX_OUTPUT_LINES {
+    if lines.len() <= MAX_OUTPUT_LINES && output.len() <= MAX_OUTPUT_BYTES {
         return Ok(output);
     }
 
@@ -829,14 +954,21 @@ pub(crate) async fn truncate_if_long(output: String) -> anyhow::Result<String> {
     }
     tokio::fs::write(&tmp_path, &output).await?;
 
-    let head = lines[..HEAD_LINES].join("\n");
-    let tail = lines[total - TAIL_LINES..].join("\n");
-    let omitted = total - HEAD_LINES - TAIL_LINES;
+    // Lines first, then bytes: the lines that are kept can still be enormous.
+    let by_lines = if total > MAX_OUTPUT_LINES {
+        let head = lines[..HEAD_LINES].join("\n");
+        let tail = lines[total - TAIL_LINES..].join("\n");
+        let omitted = total - HEAD_LINES - TAIL_LINES;
+        format!("{head}\n\n...[{omitted} lines omitted]...\n\n{tail}")
+    } else {
+        lines.join("\n")
+    };
 
     Ok(format!(
-        "{head}\n\n...[{omitted} lines omitted]...\n\n{tail}\n\n\
+        "{view}\n\n\
         {TRUNCATED_FOOTER_PREFIX}{total} lines total. \
         Full output saved to {path} — use ReadFile with offset/limit to navigate.]",
+        view = cap_output_bytes(&by_lines),
         path = tmp_path.display()
     ))
 }
@@ -944,7 +1076,7 @@ impl PersistentShell {
             }
         };
         #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(super::process_tree::CREATE_NO_WINDOW);
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null()); // discard stderr — avoids pipe buffer deadlock
@@ -1020,6 +1152,29 @@ mod tests {
     use super::*;
     use blazer_common::tools::{BashConfig, BashPermission};
 
+    /// A command whose output went to a log only shows its last lines, and it
+    /// used to load the whole file to find them: a runaway command that printed
+    /// two gigabytes was two gigabytes in the heap.
+    #[tokio::test]
+    async fn the_log_is_read_from_its_end_and_never_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cmd.log");
+        let body = format!("PRINCIPIO\n{}ULTIMA\n", "x".repeat(5 * 1024 * 1024));
+        std::fs::write(&path, body).unwrap();
+        let (content, total) = log_tail(&path).await;
+        assert!(
+            content.len() as u64 <= LOG_TAIL_BYTES,
+            "{} bytes of a 5 MB log were kept",
+            content.len()
+        );
+        assert!(content.ends_with("ULTIMA\n"), "the end is what is kept");
+        assert!(
+            !content.contains("PRINCIPIO"),
+            "the start of a huge log is not needed"
+        );
+        assert_eq!(total, 2, "every line is counted, kept or not");
+    }
+
     /// 09-11, item 10: on Windows the bash tool runs PowerShell, but models wrote
     /// Git-Bash paths (`cd /e/fenix/Deck`) because the prompt never said what the
     /// shell was or what a path looks like. The environment block must say so.
@@ -1027,7 +1182,10 @@ mod tests {
     fn the_windows_environment_says_powershell_and_drive_letter_paths() {
         let text = environment_info_for("windows", "x86_64", ShellKind::PowerShell);
         assert!(text.contains("Windows PowerShell 5"), "{text}");
-        assert!(text.contains(r"E:\fenix\Deck"), "shows the path form: {text}");
+        assert!(
+            text.contains(r"E:\fenix\Deck"),
+            "shows the path form: {text}"
+        );
         assert!(
             text.contains("/e/fenix/Deck") && text.contains("do not exist"),
             "says the Git-Bash form is not valid here: {text}"
@@ -1172,6 +1330,108 @@ mod tests {
         assert!(
             !result.contains("being used by another process"),
             "the child and a nested Out-File must not race for the log: {result}"
+        );
+    }
+
+    /// Seen live 2026-11-13 on Windows: one command handed back ~107 MB. The
+    /// cut was counted in lines only, so a few enormous lines went whole into
+    /// the history, the emergency compaction could not shrink them and the
+    /// provider refused the request. No single result may be that big.
+    fn fits_in_one_result(result: &str) -> bool {
+        // The cut text plus the notes and footers the harness adds around it.
+        result.len() <= MAX_OUTPUT_BYTES + 1024
+    }
+
+    #[test]
+    fn a_long_text_keeps_its_start_and_its_end_and_says_what_it_dropped() {
+        let text = format!("INICIO{}FINAL", "é".repeat(MAX_OUTPUT_BYTES));
+
+        let cut = cap_output_bytes(&text);
+
+        assert!(cut.len() <= MAX_OUTPUT_BYTES + 200, "{} bytes", cut.len());
+        assert!(cut.starts_with("INICIO"), "the start is kept");
+        assert!(cut.ends_with("FINAL"), "the end is kept");
+        assert!(
+            cut.contains("bytes omitted"),
+            "the model has to know something is missing"
+        );
+        // A text that already fits is handed back untouched.
+        assert_eq!(cap_output_bytes("corto"), "corto");
+    }
+
+    #[tokio::test]
+    async fn one_enormous_line_is_cut_even_when_the_line_count_is_small() {
+        let raw = format!("cabecera\n{}\ncola", "x".repeat(5 * 1024 * 1024));
+
+        let result = truncate_if_long(raw).await.unwrap();
+
+        assert!(fits_in_one_result(&result), "{} bytes", result.len());
+        assert!(result.starts_with("cabecera"));
+        assert!(
+            result.contains("Full output saved to"),
+            "the whole text must still be reachable: {}",
+            &result[result.len().saturating_sub(300)..]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_tail_of_the_log_is_capped_in_bytes_not_only_in_lines() {
+        let args = BashArgs {
+            command: "head -c 400000 /dev/zero | tr '\\0' 'x'; echo; echo fin".to_string(),
+            read_after: None,
+            background: false,
+            cwd: None,
+            description: None,
+            timeout_ms: None,
+        };
+
+        let result = execute_bash_with_log(&args).await.unwrap();
+
+        assert!(fits_in_one_result(&result), "{} bytes", result.len());
+        assert!(result.contains("fin"), "the end of the output is kept");
+        assert!(result.contains(LOG_FOOTER_PREFIX), "the log is still named");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_wrote_a_huge_log_says_how_big_it_is() {
+        let args = BashArgs {
+            command: "head -c 400000 /dev/zero | tr '\\0' 'x'; echo; echo fin".to_string(),
+            read_after: None,
+            background: false,
+            cwd: None,
+            description: None,
+            timeout_ms: None,
+        };
+
+        let result = execute_bash_with_log(&args).await.unwrap();
+
+        assert!(
+            result.contains(" KB") || result.contains(" MB"),
+            "the log size is named when the command wrote more than one result carries: {result}"
+        );
+        assert!(result.contains(LOG_FOOTER_PREFIX), "{result}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_read_after_prints_is_capped_in_bytes_too() {
+        let args = BashArgs {
+            command: "head -c 400000 /dev/zero | tr '\\0' 'x'; echo; echo fin".to_string(),
+            read_after: Some("cat".to_string()),
+            background: false,
+            cwd: None,
+            description: None,
+            timeout_ms: None,
+        };
+
+        let result = execute_bash_with_log(&args).await.unwrap();
+
+        assert!(fits_in_one_result(&result), "{} bytes", result.len());
+        assert!(
+            result.contains(FULL_LOG_FOOTER_PREFIX),
+            "the log is still named"
         );
     }
 
@@ -1326,9 +1586,10 @@ mod tests {
             description: None,
             timeout_ms: None,
         };
-        let result = run_foreground_with_log(&args, 1000, blazer_tmp_log_path().unwrap(), None)
-            .await
-            .expect("no configured timeout must fall to background, not error");
+        let result =
+            run_foreground_with_log(&args, 1000, blazer_tmp_log_path().unwrap(), None, None)
+                .await
+                .expect("no configured timeout must fall to background, not error");
         assert!(
             result.contains("moved to background"),
             "the command reports the move to background, got: {result}"
@@ -1409,5 +1670,139 @@ mod tests {
             config.check_permission("unknown"),
             BashPermission::RequiresApproval
         );
+    }
+}
+
+/// Stopping a command stops what it started. A `cargo test` cut at its budget
+/// used to leave cargo, rustc and the test binaries running — invisible, with
+/// every core busy, and the next command competing with them. The tree below is
+/// the smallest shape of that: a shell, a child shell, and a sleep under it.
+#[cfg(all(test, unix))]
+mod process_tree_tests {
+    use super::*;
+    use crate::tools::process_tree;
+
+    fn write_tree_script(dir: &std::path::Path) -> std::path::PathBuf {
+        let script = dir.join("tree.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             sh -c 'sleep 300 & echo $! > \"$1/grand.pid\"; wait' sh \"$1\" &\n\
+             echo $! > \"$1/child.pid\"\n\
+             wait\n",
+        )
+        .unwrap();
+        script
+    }
+
+    fn read_pid(dir: &std::path::Path, name: &str) -> u32 {
+        std::fs::read_to_string(dir.join(name))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or_else(|| panic!("{name} was never written"))
+    }
+
+    fn tree_args(dir: &std::path::Path, timeout_ms: Option<u64>) -> BashArgs {
+        BashArgs {
+            command: format!("sh {} {}", write_tree_script(dir).display(), dir.display()),
+            read_after: None,
+            background: false,
+            cwd: None,
+            description: None,
+            timeout_ms,
+        }
+    }
+
+    async fn assert_gone(pid: u32, what: &str) {
+        for _ in 0..100 {
+            if !process_tree::pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{what} {pid} outlived the stop");
+    }
+
+    #[tokio::test]
+    async fn an_expired_budget_takes_the_child_and_the_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = tree_args(dir.path(), Some(2000));
+        let err = run_foreground_with_log(&args, 2000, blazer_tmp_log_path().unwrap(), None, None)
+            .await
+            .expect_err("the tree must be cut at its configured budget");
+        assert!(
+            err.to_string().to_lowercase().contains("timed out"),
+            "expected a timeout error, got: {err}"
+        );
+
+        let child = read_pid(dir.path(), "child.pid");
+        let grand = read_pid(dir.path(), "grand.pid");
+        assert_gone(child, "the child").await;
+        assert_gone(grand, "the grandchild").await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_turn_takes_the_child_and_the_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = tree_args(dir.path(), Some(600_000));
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            trigger.cancel();
+        });
+
+        let err = run_foreground_with_log(
+            &args,
+            600_000,
+            blazer_tmp_log_path().unwrap(),
+            None,
+            Some(cancel),
+        )
+        .await
+        .expect_err("a cancelled turn stops its command");
+        assert!(
+            err.to_string().to_lowercase().contains("cancelled"),
+            "expected a cancellation error, got: {err}"
+        );
+
+        let child = read_pid(dir.path(), "child.pid");
+        let grand = read_pid(dir.path(), "grand.pid");
+        assert_gone(child, "the child").await;
+        assert_gone(grand, "the grandchild").await;
+    }
+
+    #[tokio::test]
+    async fn a_background_task_survives_the_call_that_started_it() {
+        let args = BashArgs {
+            command: "sleep 300".to_string(),
+            read_after: None,
+            background: true,
+            cwd: None,
+            description: None,
+            timeout_ms: None,
+        };
+        let out = execute_bash_with_log(&args)
+            .await
+            .expect("starting a background task must not block");
+        let task_id = out
+            .lines()
+            .find_map(|line| line.strip_prefix("task_id: "))
+            .expect("the answer names the task")
+            .trim()
+            .to_string();
+        let pid = crate::tools::task_registry::global_registry()
+            .get(&task_id)
+            .and_then(|task| task.pid)
+            .expect("the task records the pid it runs under");
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            process_tree::pid_alive(pid),
+            "a task left running on purpose must not be stopped when the tool call returns"
+        );
+
+        process_tree::kill_pid(pid);
+        assert_gone(pid, "the background shell").await;
     }
 }

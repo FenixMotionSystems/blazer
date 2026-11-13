@@ -778,6 +778,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "which",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -855,6 +856,7 @@ dependencies = [
  "blazer-common",
  "chrono",
  "futures",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

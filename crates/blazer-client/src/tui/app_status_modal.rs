@@ -26,6 +26,12 @@ pub struct StatusReport {
     pub provider: String,
     pub model: String,
     pub mode: String,
+    /// The chat WebSocket this process would dial, token redacted. It used to
+    /// be printed by `/server`, which made a technical block the first thing
+    /// that command said; it lives here now, where somebody looking for it is.
+    pub ws_chat: String,
+    /// The client config file `/server` writes to.
+    pub config_file: String,
     pub workspace: String,
     pub session_id: String,
     // Context
@@ -131,6 +137,17 @@ impl App {
             provider,
             model,
             mode: self.resolved_connection_mode_snapshot(),
+            ws_chat: crate::tui::utils::redact_url_token(&Self::server_chat_ws_url(
+                &self
+                    .connection_snapshot
+                    .server_url
+                    .clone()
+                    .filter(|url| !url.trim().is_empty())
+                    .unwrap_or_else(|| "http://localhost:8080".into()),
+            )),
+            config_file: Self::client_config_path_for_write()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "—".into()),
             workspace: super::effective_workspace_dir().display().to_string(),
             session_id: self
                 .active_disk_session_id()
@@ -244,6 +261,14 @@ fn build_status_lines(
     lines.push(Line::from(vec![
         key("Modo"),
         Span::raw(report.mode.clone()),
+    ]));
+    lines.push(Line::from(vec![
+        key("WS chat"),
+        Span::styled(report.ws_chat.clone(), dim),
+    ]));
+    lines.push(Line::from(vec![
+        key("Config"),
+        Span::styled(report.config_file.clone(), dim),
     ]));
     lines.push(Line::from(vec![
         key("Carpeta"),

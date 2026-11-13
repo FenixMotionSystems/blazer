@@ -843,6 +843,12 @@ pub fn describe_micro_prune(
 ///
 /// LAST rung and the only one that cannot fail — no model call, no parsing, no
 /// network. The full history stays on disk in the session JSONL either way.
+///
+/// Keeping the N most recent messages WHOLE only helps while none of them is
+/// bigger than the window. On 2026-11-13 the 107 MB tool result was among the
+/// kept ones, so 18 → 11 messages freed 0.1 M tokens out of 16.3 M and threw
+/// away the context that was still worth having. So the rung also applies the
+/// hard ceiling of one result: what weighs gets cut, the rest stays.
 pub fn emergency_compact_history(
     history: &[blazer_common::llm::ChatMessage],
     thresholds: &crate::context_metrics::CompactionThresholds,
@@ -860,7 +866,9 @@ pub fn emergency_compact_history(
             discarded, keep
         ),
     )];
-    result.extend_from_slice(&history[history.len() - keep..]);
+    let mut kept = history[history.len() - keep..].to_vec();
+    crate::tools::result_cap::cut_messages(&mut kept);
+    result.extend_from_slice(&kept);
     result
 }
 
@@ -881,8 +889,31 @@ pub fn emergency_compact_entries(
         kind: None,
     };
     let mut result = vec![header];
-    result.extend_from_slice(&entries[entries.len() - keep..]);
+    for entry in &entries[entries.len() - keep..] {
+        let mut entry = entry.clone();
+        cut_entry_text(&mut entry);
+        result.push(entry);
+    }
     result
+}
+
+/// Apply the hard ceiling of one tool result to whatever text an entry carries
+/// — see [`emergency_compact_history`] for why the rung does this.
+fn cut_entry_text(entry: &mut crate::SessionEntry) {
+    fn cut(text: &mut String) {
+        if text.len() > crate::tools::result_cap::MAX_RESULT_BYTES {
+            *text = crate::tools::result_cap::cut_result(text, None).into_owned();
+        }
+    }
+    match entry {
+        crate::SessionEntry::User { content, .. } => cut(content),
+        crate::SessionEntry::Assistant { content, .. } => cut(content),
+        crate::SessionEntry::ToolCall { result, .. } => cut(result),
+        crate::SessionEntry::WireTurn { messages, .. } => {
+            crate::tools::result_cap::cut_messages(messages)
+        }
+        _ => {}
+    }
 }
 
 /// How a compaction summary reaches the model, live and on reload alike (one
@@ -1674,6 +1705,80 @@ mod agent_history_ladder_tests {
         ];
         let trimmed = emergency_compact_history(&history, &CompactionThresholds::default());
         assert_eq!(trimmed.len(), 2, "nothing to discard, so no header either");
+    }
+
+    // 2026-11-13: the 107 MB result was among the messages the rung keeps, so
+    // 18 → 11 messages freed 0.1 M tokens out of 16.3 M and threw away the
+    // context that was still worth having. What has to be cut is the message
+    // that weighs, not the ones around it.
+    #[test]
+    fn emergency_cuts_the_message_that_does_not_fit_instead_of_dropping_more() {
+        let thresholds = CompactionThresholds {
+            emergency_keep_messages: 10,
+            ..Default::default()
+        };
+        let mut history: Vec<ChatMessage> = (0..18)
+            .map(|i| ChatMessage::text("user", format!("mensaje {i}")))
+            .collect();
+        history[14] = tool_message("bash", &"x".repeat(5 * 1024 * 1024));
+        let trimmed = emergency_compact_history(&history, &thresholds);
+        assert_eq!(trimmed.len(), 11, "header + the 10 most recent");
+        let bytes: usize = trimmed.iter().map(|m| m.content.len()).sum();
+        assert!(
+            bytes < 400 * 1024,
+            "kept messages still weigh {bytes} bytes with a 256 KiB ceiling"
+        );
+        assert!(
+            trimmed
+                .iter()
+                .any(|m| m.content.starts_with("[Tool: bash]")),
+            "the result the model asked for is still there, cut"
+        );
+        assert_eq!(trimmed.last().unwrap().content, "mensaje 17");
+        assert_eq!(
+            trimmed
+                .iter()
+                .filter(|m| m.content.starts_with("mensaje "))
+                .count(),
+            9,
+            "every other kept message survives whole"
+        );
+    }
+
+    #[test]
+    fn emergency_cuts_a_giant_tool_call_entry_too() {
+        let thresholds = CompactionThresholds {
+            emergency_keep_messages: 2,
+            ..Default::default()
+        };
+        let entries = vec![
+            crate::SessionEntry::User {
+                content: "viejo".into(),
+                ts: "t0".into(),
+                kind: None,
+            },
+            crate::SessionEntry::ToolCall {
+                name: "bash".into(),
+                args: serde_json::json!({}),
+                result: "x".repeat(5 * 1024 * 1024),
+                ts: "t1".into(),
+            },
+            crate::SessionEntry::User {
+                content: "reciente".into(),
+                ts: "t2".into(),
+                kind: None,
+            },
+        ];
+        let trimmed = emergency_compact_entries(&entries, &thresholds);
+        assert_eq!(trimmed.len(), 3, "header + the 2 most recent");
+        let crate::SessionEntry::ToolCall { result, .. } = &trimmed[1] else {
+            panic!("the tool call is still there");
+        };
+        assert!(
+            result.len() < 400 * 1024,
+            "the entry kept {} bytes",
+            result.len()
+        );
     }
 
     // A `[Tool: ` that a tool RESULT happens to contain (an agent reading this

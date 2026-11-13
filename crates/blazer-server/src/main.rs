@@ -1655,7 +1655,19 @@ async fn main() -> Result<()> {
     info!("Blazer server listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
+    // Asked to leave — Ctrl+C in a terminal, SIGTERM from `docker stop`: stop
+    // the commands the tools were running (and everything they started) before
+    // the process goes away, or they outlive it with nothing pointing at them.
+    // Not a graceful shutdown: that waits for every open connection, and a
+    // WebSocket or an event stream never closes on its own.
+    let mut quit = blazer_core::tools::process_tree::QuitSignals::listen();
+    tokio::select! {
+        served = async { axum::serve(listener, app).await } => served?,
+        _ = tokio::signal::ctrl_c() => {}
+        _ = quit.received() => {}
+    }
+    info!("Blazer server stopping: ending the commands still running");
+    blazer_core::tools::process_tree::stop_all().await;
 
     Ok(())
 }

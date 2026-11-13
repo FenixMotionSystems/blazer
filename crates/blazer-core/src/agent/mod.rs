@@ -3109,6 +3109,11 @@ impl Agent {
                 is_error,
             } => {
                 let status = if is_error { "error" } else { "success" };
+                // A background subagent's report enters here, not through
+                // `record_tool_outcome`. Its whole text stays in the
+                // subagent's own session, so there is nothing to spill.
+                let output =
+                    crate::tools::result_cap::cut_result(&output, None).into_owned();
                 let _ = self.append_session_entry(&SessionEntry::ToolCall {
                     name: "sub_agent_result".to_string(),
                     args: serde_json::json!({
@@ -9229,13 +9234,22 @@ impl Agent {
     /// Append one tool outcome to the canonical text block AND, in native
     /// mode, to the per-turn native wire tail as a `tool` message keyed by the
     /// provider call id (every native call must get exactly one result).
-    fn record_tool_outcome(
+    async fn record_tool_outcome(
         &mut self,
         block: &mut String,
         name: &str,
         body: &str,
         native_call_id: Option<&str>,
     ) {
+        // Every outcome passes through here — bash, read_file, MCP, the
+        // browser, a subagent's report, the text of an error — which is why the
+        // hard ceiling on one result lives here and not at the end of
+        // `ToolExecutor::execute`, where several of them never go. On
+        // 2026-11-13 one `bash` result put 107 MB into the history and left the
+        // session unusable; the per-tool cuts we already had only covered the
+        // tools that happened to remember to call them.
+        let body = crate::tools::result_cap::cap_for_history(body).await;
+        let body = body.as_str();
         let mut text = format!("[Tool: {name}]\n{body}\n\n");
         let arguments = self.current_call_arguments.clone();
         let same_call = self.repeat_guard.observe(name, &arguments);

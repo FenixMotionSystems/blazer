@@ -383,6 +383,11 @@ pub async fn write_stdin(run_id: &str, data: &str) -> anyhow::Result<bool> {
 }
 
 /// Kill a live run. Returns false when the run is gone.
+///
+/// The child is the `timeout` wrapper, and `timeout` put itself in a process
+/// group of its own (it does that to be able to signal the whole group at the
+/// budget). Killing the leader alone left the jail and the snippet running, so
+/// the group goes. Windows has no such group here: the wrapper is not in one.
 pub async fn stop_run(run_id: &str) -> bool {
     let (child, stopped) = {
         let map = runs().lock().unwrap();
@@ -392,7 +397,16 @@ pub async fn stop_run(run_id: &str) -> bool {
         }
     };
     stopped.store(true, Ordering::Relaxed);
-    let _ = child.lock().await.kill().await;
+    let mut child = child.lock().await;
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+        // SAFETY: `kill` takes no pointers. The negative pid names the group
+        // `timeout` created for this run.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
     true
 }
 

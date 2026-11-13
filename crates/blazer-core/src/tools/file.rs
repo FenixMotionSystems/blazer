@@ -7,6 +7,13 @@ use tokio::sync::Mutex as AsyncMutex;
 
 pub const DEFAULT_READ_FILE_LINE_LIMIT: usize = 250;
 
+/// Most characters one line may carry into a result.
+///
+/// `offset`/`limit` are counted in LINES, so they are no help against a file
+/// whose line is the whole file: a minified bundle, a JSON blob on one line, a
+/// generated source. `limit: 1` used to mean "put 100 MB in the history".
+const MAX_LINE_CHARS: usize = 2_000;
+
 /// Process-wide registry of per-path locks for `edit_file`. Every session's
 /// (and every swarm member's) `ToolExecutor` is its own independent instance
 /// with no shared state — without this, two concurrent `edit_file` calls to
@@ -211,7 +218,30 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
         )
     };
 
-    Ok(format!("{}{}", header, selected.join("\n")))
+    Ok(format!(
+        "{}{}",
+        header,
+        selected
+            .iter()
+            .map(|line| cut_line(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
+}
+
+/// One line, cut to [`MAX_LINE_CHARS`] when it is a line only in name. The note
+/// carries the real length so the model can decide to filter it with `bash`
+/// (`cut -c`, `grep -o`) instead of reading it again.
+fn cut_line(line: &str) -> std::borrow::Cow<'_, str> {
+    let mut chars = line.char_indices();
+    let Some((cut_at, _)) = chars.nth(MAX_LINE_CHARS) else {
+        return std::borrow::Cow::Borrowed(line);
+    };
+    std::borrow::Cow::Owned(format!(
+        "{}…[{total} characters on this line; only the first {MAX_LINE_CHARS} are shown — filter it with Bash (cut -c, grep -o) to see the rest]",
+        &line[..cut_at],
+        total = line.chars().count(),
+    ))
 }
 
 /// Write content to a file
@@ -762,6 +792,32 @@ mod tests {
         assert!(
             out.to_lowercase().contains("end of file"),
             "expected an explicit end-of-file message, got:\n{out}"
+        );
+    }
+
+    // 2026-11-13: `limit` counts LINES, and a minified file, a JSON blob or a
+    // generated source is one line. `limit: 1` on it put the whole file in the
+    // history (the ceiling then cut it, but the other lines were already gone).
+    #[tokio::test]
+    async fn read_file_cuts_a_line_that_is_a_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("min.js");
+        let giant = "y".repeat(1024 * 1024);
+        std::fs::write(&path, format!("corto\n{giant}\nfina\n")).unwrap();
+
+        let out = read_file(&json!({ "path": path.to_string_lossy() }))
+            .await
+            .unwrap();
+
+        assert!(
+            out.len() < 32 * 1024,
+            "a 1 MiB line came back as {} bytes",
+            out.len()
+        );
+        assert!(out.contains("only the first 2000 are shown"), "{out}");
+        assert!(
+            out.contains("corto") && out.contains("fina"),
+            "the other lines survive whole"
         );
     }
 

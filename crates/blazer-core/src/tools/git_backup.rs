@@ -119,7 +119,14 @@ async fn git(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let out = cmd.output().await.context("running git for the backup")?;
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = crate::tools::process_tree::ChildTree::spawn(cmd)
+        .context("spawning git for the backup")?;
+    let out = child
+        .wait_with_output()
+        .await
+        .context("running git for the backup")?;
     if !out.status.success() {
         return Err(anyhow!(
             "git {} failed: {}",
@@ -554,6 +561,7 @@ mod tests {
                 "cwd": repo.display().to_string(),
             }),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -585,6 +593,7 @@ mod tests {
                 "args": ["--hard"],
                 "cwd": repo.display().to_string(),
             }),
+            None,
             None,
         )
         .await;

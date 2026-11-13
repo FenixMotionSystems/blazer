@@ -73,6 +73,16 @@ browser = ["chromiumoxide", "image"]
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The Job Object that takes every command down with the process (see
+# `tools::process_tree`): Windows kills the job when its last handle closes, so
+# closing the window does not leave builds running.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tokio-test = "0.4"
 tempfile = "3"

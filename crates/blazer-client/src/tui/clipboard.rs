@@ -1,51 +1,6 @@
 use crate::tui::i18n::t_simple;
 use unic_langid::LanguageIdentifier;
 
-/// Returns `true` if the system clipboard currently holds image data.
-pub fn clipboard_has_image() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            return cb.get_image().is_ok();
-        }
-        return false;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        for (program, args) in &[
-            ("wl-paste", vec!["--type", "image/png"]),
-            (
-                "xclip",
-                vec!["-selection", "clipboard", "-t", "image/png", "-o"],
-            ),
-        ] {
-            if let Ok(out) = std::process::Command::new(program)
-                .args(args)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .output()
-            {
-                if out.status.success() && !out.stdout.is_empty() {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        return std::process::Command::new("pngpaste")
-            .arg("-")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-    }
-}
-
 pub fn try_copy_to_clipboard(text: &str) -> bool {
     #[cfg(target_os = "windows")]
     {

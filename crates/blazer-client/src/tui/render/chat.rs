@@ -164,10 +164,11 @@ fn tool_status_display(
         ToolStatus::Running { .. } => {
             let t = now.saturating_duration_since(app.anim_epoch).as_secs_f32();
             let s = animation::pulse(t, animation::TOOL_PULSE_PERIOD_SECS);
-            // P3 — rotate a 4-glyph half-circle spinner (150ms step) so
-            // the running state is unmistakable; brightness still pulses
-            // with the warning color, now with a deeper swing (0.75) so
-            // it actually reads against the chat background.
+            // P3 — rotate a 4-glyph half-circle spinner (250 ms step, matched
+            // to the waiting frame budget) so the running state is
+            // unmistakable; brightness still pulses with the warning color,
+            // now with a deeper swing (0.75) so it actually reads against the
+            // chat background.
             let step = (now.saturating_duration_since(app.anim_epoch).as_millis()
                 / animation::TOOL_SPINNER_STEP_MS as u128) as usize
                 % animation::TOOL_SPINNER.len();
@@ -279,6 +280,42 @@ impl TranscriptLineCache {
         let live: HashSet<&str> = live.collect();
         self.inner.retain(|id, _| live.contains(id.as_str()));
     }
+}
+
+/// Paint a prompt that does not have the keyboard yet.
+///
+/// While it waits, its keys belong to the message being written, so the prompt
+/// must look like it is waiting: everything it drew so far goes dim, and one
+/// line says why and how to hand it over without waiting out the two seconds.
+/// `block_start` is the index in `lines` where this prompt began.
+fn draw_prompt_waiting_line(
+    app: &App,
+    lines: &mut Vec<Line<'static>>,
+    current_y: &mut u16,
+    block_start: usize,
+    width: u16,
+    theme: &Theme,
+) {
+    // The guard's own state, not `prompt_has_keyboard`: that one is also false
+    // while a question is being answered in the composer, and a question in
+    // the middle of being answered must not be drawn as "waiting for you to
+    // stop typing".
+    if !app.prompt_guard.is_waiting() {
+        return;
+    }
+    for line in lines[block_start..].iter_mut() {
+        *line = line
+            .clone()
+            .patch_style(Style::default().add_modifier(Modifier::DIM));
+    }
+    let line = Line::from(vec![Span::styled(
+        format!("   {}", tr!(app, "prompt-waiting-hint")),
+        Style::default()
+            .fg(theme.warning)
+            .add_modifier(Modifier::ITALIC),
+    )]);
+    *current_y += tail_line_rows(&line, width);
+    lines.push(line);
 }
 
 /// Fingerprint of everything that colors or words a message without changing
@@ -1426,6 +1463,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     // ── Pending approval prompt (estilo Gemini CLI) ──────────────────
     if session.map_or(true, |s| s.pending_approvals.is_empty()) {
     } else {
+        let prompt_block_start = lines.len();
         let (tool_name, tool_icon, path, what_it_does) = {
             let a = &session.unwrap().pending_approvals[0];
             let icon = ToolType::from_name(&a.tool_name)
@@ -1563,9 +1601,19 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )]);
         current_y += tail_line_rows(&cancel, inner.width);
         lines.push(cancel);
+
+        draw_prompt_waiting_line(
+            app,
+            lines,
+            &mut current_y,
+            prompt_block_start,
+            inner.width,
+            theme,
+        );
     }
     let question_opt = session.and_then(|s| s.pending_user_question.as_ref().cloned());
     if let Some(question) = question_opt {
+        let prompt_block_start = lines.len();
         lines.push(Line::from(""));
         current_y += 1;
         let divider = Line::from(Span::styled(
@@ -1664,7 +1712,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             }
         }
 
-        let has_options = !question.options.is_empty() || question.allow_freeform;
+        // The lone free-form row of an open question is not an option to pick:
+        // typing starts the answer, and the hint says so.
+        let has_options = !question.options.is_empty();
         let hint = if question.freeform_active {
             tr!(app, "user-question-hint-answering")
         } else if has_options {
@@ -1680,6 +1730,15 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )]);
         current_y += tail_line_rows(&line, inner.width);
         lines.push(line);
+
+        draw_prompt_waiting_line(
+            app,
+            lines,
+            &mut current_y,
+            prompt_block_start,
+            inner.width,
+            theme,
+        );
     }
 
     // Measure the tail exactly like a message: ratatui's own line_count is
@@ -3447,7 +3506,7 @@ mod tool_pulse_tests {
     // oscillating only 55% toward the background, which the user
     // reported as "no se nota".
     #[test]
-    fn running_tool_glyph_rotates_across_150ms_steps() {
+    fn running_tool_glyph_rotates_one_step_per_frame() {
         let app = App::default();
         let theme = Theme::default();
         let status = ToolStatus::Running {
@@ -3456,10 +3515,13 @@ mod tool_pulse_tests {
         };
         let epoch = app.anim_epoch;
 
+        // The step is the spinner's own constant: it is matched to the
+        // waiting frame budget, so one frame advances exactly one glyph.
+        let step = std::time::Duration::from_millis(animation::TOOL_SPINNER_STEP_MS);
         let t0 = epoch;
-        let t1 = epoch + std::time::Duration::from_millis(150);
-        let t2 = epoch + std::time::Duration::from_millis(300);
-        let t3 = epoch + std::time::Duration::from_millis(450);
+        let t1 = epoch + step;
+        let t2 = epoch + step * 2;
+        let t3 = epoch + step * 3;
 
         let g0 = tool_status_display(&app, &theme, "tool", &status, t0).0;
         let g1 = tool_status_display(&app, &theme, "tool", &status, t1).0;
@@ -3471,7 +3533,7 @@ mod tool_pulse_tests {
         assert!(animation::TOOL_SPINNER.contains(&g1));
         assert!(animation::TOOL_SPINNER.contains(&g2));
         assert!(animation::TOOL_SPINNER.contains(&g3));
-        // Adjacent 150ms steps must advance by exactly one frame.
+        // Adjacent steps must advance by exactly one frame.
         let idx = |g: &str| {
             animation::TOOL_SPINNER
                 .iter()
@@ -3849,6 +3911,24 @@ mod prompt_option_geometry_tests {
         assert!(
             painted.contains("La respuesta se escribe en el cuadro del mensaje"),
             "the hint must say Enter answers the question:\n{painted}"
+        );
+    }
+
+    /// An open question has one row and nothing to choose: the hint says to
+    /// write, not to pick with arrows and numbers.
+    #[test]
+    fn a_question_without_options_says_to_write_the_answer() {
+        let mut app = question_app(&[], true);
+        let terminal = render(&mut app, 80, 22);
+        let painted = rows(&terminal).join("\n");
+
+        assert!(
+            painted.contains("Escribe tu respuesta"),
+            "an open question must invite to write:\n{painted}"
+        );
+        assert!(
+            !painted.contains("1..9"),
+            "there are no numbered options to pick:\n{painted}"
         );
     }
 

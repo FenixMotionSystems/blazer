@@ -97,6 +97,8 @@ mod app_todo;
 mod app_tool_approval;
 mod app_undo_redo;
 mod app_usage;
+mod paste;
+mod prompt_guard;
 pub mod chrome;
 mod clipboard;
 mod config_paths;
@@ -140,7 +142,7 @@ use blazer_core::{
     HostMessage, PermissionMode, QueuedCommand, SessionEntry, SessionIndexEntry, SessionStore,
     WorkspaceChangeHook, AWAY_SUMMARY_PREFIX,
 };
-use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
+use clipboard::{try_copy_to_clipboard, try_paste_from_clipboard};
 use config_paths::{find_client_config_path, find_server_config_path};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use futures::StreamExt;
@@ -331,6 +333,10 @@ pub struct App {
     /// startup; effects compute `(Instant::now() - anim_epoch)` so their sine
     /// phase is stable across frames.
     anim_epoch: Instant,
+    /// When the model's text last grew. The frame budget uses it to keep the
+    /// 25 fps rate for an answer being written and drop to the waiting rate
+    /// when the agent is only thinking or running a tool.
+    last_stream_text_at: Option<Instant>,
     /// In-flight smooth-scroll animation (wheel / PgUp-PgDn). The run loop
     /// ticks it and writes eased values into the session's `scroll_offset`.
     scroll_anim: Option<animation::ScrollAnim>,
@@ -445,13 +451,9 @@ pub struct App {
 
     // Exit confirmation: set on first Ctrl+C, exit on second within 2 s
     exit_prompt_until: Option<Instant>,
-    /// When the current approval / ask_user prompt appeared (None: none).
-    prompt_shown_at: Option<Instant>,
-    /// When the previous key was pressed, to tell typing from a decision.
-    last_key_at: Option<Instant>,
-    /// Whether the key being handled may act on a pending prompt — see
-    /// `prompt_takes_key`.
-    prompt_armed: bool,
+    /// Who owns the keyboard while an approval or ask_user prompt is on
+    /// screen — see `prompt_guard`.
+    prompt_guard: prompt_guard::PromptGuard,
     /// Memoised active-model label for the header, with the instant it was
     /// resolved. See `MODEL_LABEL_TTL` in app_context_metrics: resolving it
     /// re-reads the configuration from disk, and the top bar asked for it
@@ -692,6 +694,7 @@ impl Default for App {
             lang: i18n::resolve_lang(),
             cursor_blink_on: true,
             anim_epoch: Instant::now(),
+            last_stream_text_at: None,
             scroll_anim: None,
             matrix_started: None,
             badge_sweep_started: None,
@@ -727,9 +730,7 @@ impl Default for App {
             file_index_root: None,
             server_ws_tx: None,
             exit_prompt_until: None,
-            prompt_shown_at: None,
-            last_key_at: None,
-            prompt_armed: false,
+            prompt_guard: Default::default(),
             cached_model_label: std::cell::RefCell::new(None),
             command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,
@@ -2268,35 +2269,83 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let temp = std::env::var("TEMP").unwrap_or_else(|_| "C:\\Temp".to_string());
-        let dest = format!("{}\\blazer-paste-{}.png", temp, uuid::Uuid::new_v4());
-        // PowerShell saves the clipboard image as PNG; exits 0 only if it was written.
-        //   - $img.Save(path) WITHOUT a format throws "A generic error occurred in
-        //     GDI+" for clipboard images (their RawFormat is MemoryBmp), so we must
-        //     pass ImageFormat::Png explicitly.
-        //   - The path lives in a single-quoted PS string, which is literal: do NOT
-        //     double backslashes (that corrupts the path); only escape single quotes.
-        let safe_dest = dest.replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Drawing; \
-             try {{ $img = Get-Clipboard -Format Image; \
-             if ($null -ne $img) {{ $img.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png); exit 0 }} \
-             exit 1 }} catch {{ exit 1 }}",
-            safe_dest
+        // Win32 through `arboard` (feature `image-data`), not PowerShell: the
+        // shell cost ~300 ms per paste and ran on EVERY paste, text included,
+        // because `paste_into_input_box` asked for an image first. arboard
+        // hands back RGBA; `save_rgba_png` writes it with the `image` crate.
+        let mut clipboard = arboard::Clipboard::new().map_err(|error| {
+            i18n::t(&lang, "attach-clipboard-error", &[("error", &error.to_string())]).to_string()
+        })?;
+        let clipboard_image = clipboard.get_image().map_err(|_| {
+            i18n::t_simple(&lang, "attach-clipboard-no-image-windows").to_string()
+        })?;
+        return save_rgba_png(
+            clipboard_image.width as u32,
+            clipboard_image.height as u32,
+            clipboard_image.bytes.into_owned(),
         );
-        if std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-            && std::path::Path::new(&dest).exists()
-        {
-            return Ok(dest);
-        }
-        return Err(i18n::t_simple(&lang, "attach-clipboard-no-image-windows").to_string());
     }
     #[allow(unreachable_code)]
     Err(i18n::t_simple(&lang, "attach-not-supported").to_string())
+}
+
+/// Write RGBA pixels as a PNG in the temp directory and return its path.
+///
+/// Split out of the Windows clipboard branch so the one part that is not
+/// OS-specific — arboard's RGBA buffer going through `image` into a real PNG —
+/// compiles and is tested on every platform, not only where the clipboard call
+/// lives.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn save_rgba_png(width: u32, height: u32, pixels: Vec<u8>) -> Result<String, String> {
+    use image::{ImageBuffer, Rgba};
+    let lang = i18n::resolve_lang();
+    let buffer: ImageBuffer<Rgba<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(width, height, pixels).ok_or_else(|| {
+            i18n::t(
+                &lang,
+                "attach-clipboard-error",
+                &[("error", &"pixel buffer does not match its size")],
+            )
+            .to_string()
+        })?;
+    // A screenshot is read-only data somebody copied; leaving it beside the
+    // other Blazer temp files is the same rule `/attach` and the Linux/macOS
+    // clipboard paths already follow.
+    let dir = std::env::temp_dir();
+    let dest = dir.join(format!("blazer-paste-{}.png", uuid::Uuid::new_v4()));
+    buffer.save(&dest).map_err(|error| {
+        i18n::t(&lang, "attach-save-error", &[("error", &error.to_string())]).to_string()
+    })?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod save_rgba_png_tests {
+    use super::save_rgba_png;
+
+    /// The half of the Windows clipboard path that can be checked anywhere:
+    /// arboard's RGBA buffer must come out as a PNG file `image` can read back
+    /// with the same pixels. The OS call above it is the only part left
+    /// untested on Linux.
+    #[test]
+    fn an_rgba_buffer_comes_out_as_a_readable_png() {
+        // 2x1: opaque red, half-transparent blue.
+        let pixels = vec![255, 0, 0, 255, 0, 0, 255, 128];
+        let path = save_rgba_png(2, 1, pixels.clone()).expect("the png must be written");
+
+        let decoded = image::open(&path).expect("a real image the decoder accepts");
+        assert_eq!(decoded.width(), 2);
+        assert_eq!(decoded.height(), 1);
+        assert_eq!(decoded.to_rgba8().into_raw(), pixels);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_buffer_that_does_not_match_its_size_is_an_error_not_a_panic() {
+        let error = save_rgba_png(4, 4, vec![0, 0, 0, 255]).unwrap_err();
+        assert!(!error.is_empty());
+    }
 }
 
 /// Strip !reminder or !steer prefix (case-insensitive) from input text.

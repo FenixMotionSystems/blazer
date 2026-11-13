@@ -294,6 +294,29 @@ server-model-context-error = server returned { $status }
 server-model-output-error = server returned { $status }
 server-http-status = HTTP { $status }
 
+# /server — what it is connected to, and how to change it. The `ws:` URL and the
+# config path live in /status.
+cmd-server-connection-direct = Conexión: directo
+cmd-server-connection-server = Conexión: server · { $url }
+cmd-server-saved-unused = Servidor guardado: { $url } (sin usar ahora)
+cmd-server-saved-none = Servidor guardado: — (todavía no hay ninguna dirección)
+cmd-server-provider = Proveedor: { $provider }
+cmd-server-model = Modelo: { $model }
+cmd-server-hint-on = /server on            conectar a ese servidor
+cmd-server-hint-url = /server <dirección>   conectar a otro y guardarlo
+cmd-server-hint-direct = /server direct        volver a directo
+cmd-server-hint-first = /server <dirección>   conectar con un servidor la primera vez
+cmd-server-no-url = No hay ninguna dirección de servidor guardada. Usa /server <http://host:8080> la primera vez; después basta con /server on.
+cmd-server-connected = Conectado a { $url }
+cmd-server-connect-failed = No puedo conectar con { $url }: { $error }
+cmd-server-failed-saved = La dirección queda guardada, pero sigues en directo. Cuando el servidor esté levantado, /server on conecta con ella.
+cmd-server-failed-kept = No he cambiado nada: lo que había sigue en pie. Comprueba que el servidor está levantado y que la dirección es correcta.
+cmd-server-direct-on = Conexión: directo
+cmd-server-direct-saved =  · el servidor { $url } queda guardado sin usar
+cmd-server-direct-error = No se pudo cambiar a modo directo: { $error }
+cmd-server-save-error = No se pudo guardar la dirección: { $error }
+cmd-server-next-turn =  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)
+
 # ==============================================================================
 # Model picker (app_model_picker.rs)
 # ==============================================================================
@@ -412,6 +435,7 @@ user-question-hint-freeform = Escribe tu respuesta · Enter enviar · Esc cancel
 user-question-hint-answering = La respuesta se escribe en el cuadro del mensaje · Enter enviar · Esc volver a las opciones
 user-question-answer-in-box = escribe la respuesta en el cuadro del mensaje de abajo
 user-question-need-answer = Necesito una respuesta antes de continuar.
+prompt-waiting-hint = Termina de escribir: el aviso se activa al parar · F2 lo activa ya
 agent-fallback = agent
 subagent-type-fallback = sub-agente
 
@@ -492,7 +516,10 @@ reminder-saved = 📌 Recordatorio en cola para el siguiente paso (no interrumpe
 attach-file-not-found = Archivo no encontrado: { $path }
 attach-clipboard-no-image-linux = No hay imagen en el portapapeles. Copia una imagen y vuelve a intentarlo, o usa /attach /ruta/imagen.png
 attach-clipboard-no-image-macos = No hay imagen en el portapapeles (instala pngpaste con brew).
-attach-clipboard-no-image-windows = No hay imagen en el portapapeles o PowerShell no disponible.
+attach-clipboard-no-image-windows = No hay imagen en el portapapeles.
+attach-clipboard-error = No se pudo leer el portapapeles: { $error }
+attach-save-error = No se pudo guardar la imagen pegada: { $error }
+paste-empty-hint = El pegado llegó vacío. Para adjuntar la imagen del portapapeles usa Alt+V (Windows Terminal y VS Code se quedan Ctrl+V).
 attach-not-supported = /attach no está soportado en este sistema operativo.
 attach-not-an-image = /attach no admite { $path }. Acepta imágenes (png, jpg, jpeg, webp, gif), audio (mp3, wav, ogg, flac, m4a) y vídeo (mp4, mov, webm, avi, wmv, mkv). Para otros ficheros, escribe su ruta con @ y el agente la leerá.
 attach-too-big = { $path } ocupa { $size } MB y /attach admite hasta { $max } MB: el fichero viaja entero dentro de la petición al modelo.
@@ -794,7 +821,7 @@ cmddesc-effort = Cambiar thinking effort del modelo
 cmddesc-provider = Abrir selector de providers y configuración
 cmddesc-search = Fijar buscador web y nivel en el server (solo modo servidor)
 cmddesc-apiformat = Cambiar formato de API (openai / anthropic)
-cmddesc-server = Ir por server (/server on) o volver a directo (/server direct)
+cmddesc-server = Conectar con el servidor (/server on; `connect` es alias) o volver a directo (/server direct)
 cmddesc-login = Iniciar sesión en el blazer-server y guardar el token
 cmddesc-link = Vincular este proyecto a un slug remoto (sin arg: lista slugs)
 cmddesc-sync = Sincronizar sesiones: list | pull <ids|all> | push <ids|all>
@@ -947,13 +974,15 @@ help-filter-hint = escribe para filtrar (regex)
 help-cmd-server-title = /server, /srv
 help-cmd-server-summary = Cambiar entre modo server y modo directo.
 help-cmd-server-detail =
-    `/server on` pasa a modo server con la dirección que ya está guardada.
-    `/server <url>` pasa a modo server y guarda ese endpoint (la primera vez, o
-    para cambiarlo).
+    `/server` sin argumentos enseña a qué estás conectado y las tres órdenes.
+    `/server on` conecta con la dirección que ya está guardada (`connect` y
+    `enable` son alias).
+    `/server <url>` conecta con ese endpoint y lo guarda (la primera vez, o
+    para cambiarlo). Si el servidor no responde, no se cambia nada y el aviso
+    lo dice.
     `/server direct` (o `off`, `disable`) vuelve a modo directo, donde la TUI
     habla con el proveedor ella misma.
-    El resumen antes decía solo "guardar la URL", así que la única forma
-    documentada de volver a directo era no existir.
+    La URL del WebSocket y el archivo de configuración están en `/status`.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Iniciar sesión en el blazer-server (guarda el JWT).
@@ -1179,8 +1208,12 @@ help-key-ctrl-y-summary = Rehacer el cambio que acabas de deshacer.
 help-key-ctrl-y-detail = Vuelve a aplicar la edición que Ctrl+Z acaba de deshacer en el input.
 
 help-key-ctrl-v-title = Ctrl+V
-help-key-ctrl-v-summary = Pegar: una imagen si el portapapeles la tiene, si no texto.
-help-key-ctrl-v-detail = Con una imagen en el portapapeles, la adjunta al siguiente mensaje. Con texto, lo pega en la posición del cursor. En el selector de providers pega también en el campo de la clave y en el formulario de proveedor personalizado.
+help-key-ctrl-v-summary = Pegar: el texto manda; sin texto, la imagen del portapapeles.
+help-key-ctrl-v-detail = Con texto en el portapapeles, lo pega en la posición del cursor. Si el texto es una o varias rutas de imágenes que existen (con o sin comillas, una por línea), las adjunta en vez de escribirlas. Sin texto, adjunta la imagen del portapapeles. Ojo: Windows Terminal y la terminal de VS Code se quedan Ctrl+V; ahí usa Alt+V. En el selector de providers pega también en el campo de la clave y en el formulario de proveedor personalizado.
+
+help-key-alt-v-title = Alt+V
+help-key-alt-v-summary = Adjuntar la imagen del portapapeles, sin depender de Ctrl+V.
+help-key-alt-v-detail = Adjunta la imagen del portapapeles al siguiente mensaje aunque el portapapeles tenga también texto. Es el atajo que funciona en Windows Terminal y en la terminal de VS Code, que se quedan Ctrl+V para ellas: con una captura y nada de texto, la terminal no manda ningún pegado y este atajo llega igual.
 
 help-key-ctrl-w-title = Ctrl+W / Ctrl+Retroceso
 help-key-ctrl-w-summary = Borrar la palabra anterior al cursor.

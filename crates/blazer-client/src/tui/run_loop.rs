@@ -30,169 +30,40 @@ fn is_modifier_only(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Modifier(_))
 }
 
-/// How long the hands must be off the keys before a prompt that appeared
-/// mid-sentence takes the keyboard.
+/// Whether this iteration draws a frame.
 ///
-/// Was 500 ms and is not enough. A person typing a message does not pause for
-/// half a second at a keystroke often enough for the prompt to catch them
-/// between words, so they kept approving with a keystroke they meant for the
-/// message. Two seconds is past the gap between any two words in a sentence
-/// somebody is actively typing.
-const PROMPT_QUIET: Duration = Duration::from_secs(2);
-
-/// Whether a key may act on a pending approval or ask_user prompt.
-///
-/// Three things were wrong with this, all of them visible in daily use.
-///
-/// 1. It also required `now - shown_at >= QUIET`, so EVERY prompt waited —
-///    including one that appeared while nobody was typing, which is the common
-///    case and had no reason to wait at all.
-/// 2. It was only ever evaluated when a key arrived. A prompt that appeared
-///    while somebody was mid-sentence stayed unarmed after they had finished
-///    typing and had sat still for a minute, so the next key was treated as
-///    still-typing and thrown away. That is the "I have to press the same key
-///    several times" report. Arming is now ticked from the frame loop.
-/// 3. It recomputed from scratch on every key, so a prompt that had armed went
-///    back to unarmed on the very next keystroke. Arrows then stopped moving
-///    the selection and the second press moved it twice, which is the "the up
-///    and down arrows break it" half of the same report.
-///
-/// So: a prompt nobody interrupted is live immediately, an interrupted one
-/// waits for the quiet to be measured from the LAST KEY rather than from when
-/// the prompt showed up, and arming is sticky.
-fn prompt_takes_key(
-    now: Instant,
-    shown_at: Option<Instant>,
-    previous_key: Option<Instant>,
+/// The animation budget decides how often the screen moves on its own; it must
+/// never decide when something the person did shows up. A keystroke asks for a
+/// frame and gets one at the input cap (60 fps) even at the waiting rate, or a
+/// quarter of a second would pass between the letter and the letter.
+pub(crate) fn should_draw_now(
+    need: animation::FrameNeed,
+    needs_redraw: bool,
+    hover_dirty: bool,
+    is_streaming: bool,
+    since_last_frame: Duration,
 ) -> bool {
-    let Some(shown_at) = shown_at else {
-        return false;
-    };
-    // Nobody was typing when it appeared, so there is nothing to wait for.
-    match previous_key {
-        None => true,
-        Some(k) if k < shown_at => true,
-        // Interrupted: the clock runs from the last key, not from `shown_at`.
-        // Waiting from `shown_at` released the prompt WHILE they were still
-        // typing, because a long message outlives the delay easily.
-        Some(k) => now.saturating_duration_since(k) >= PROMPT_QUIET,
-    }
-}
-
-/// The arming decision, with stickiness in one place.
-///
-/// Kept separate from `prompt_takes_key` so both call sites — the frame loop
-/// and the key handler — cannot drift apart, and so the stickiness is testable
-/// on its own rather than only observable by pressing arrows at a TUI.
-fn prompt_arm(
-    armed: bool,
-    now: Instant,
-    shown_at: Option<Instant>,
-    previous_key: Option<Instant>,
-) -> bool {
-    armed || prompt_takes_key(now, shown_at, previous_key)
-}
-
-#[cfg(test)]
-mod prompt_guard_tests {
-    use super::*;
-
-    /// The two cases that produced the report: a prompt nobody interrupted is
-    /// live at once, and an interrupted one needs no nudge to release.
-    #[test]
-    fn an_uninterrupted_prompt_is_live_immediately() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        // No prompt: nothing to arm.
-        assert!(!prompt_takes_key(ms(5), None, None));
-        // Shown, and the person's hands were already off the keys.
-        assert!(
-            prompt_takes_key(ms(5), Some(ms(0)), None),
-            "nobody was typing: no delay to pay"
-        );
-        // Their last key landed BEFORE the prompt appeared.
-        assert!(
-            prompt_takes_key(ms(5), Some(ms(10)), Some(ms(4))),
-            "typing had already stopped when it appeared"
-        );
-    }
-
-    #[test]
-    fn an_interrupted_prompt_waits_for_quiet_measured_from_the_last_key() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        // Appeared at 0 while they were typing; last key at 1950.
-        let shown = Some(ms(0));
-        // Still typing.
-        assert!(!prompt_takes_key(ms(1000), shown, Some(ms(950))));
-        assert!(!prompt_takes_key(ms(1900), shown, Some(ms(1850))));
-        // Quiet for two seconds from the last key — armed, and no key needed.
-        assert!(prompt_takes_key(ms(3900), shown, Some(ms(1900))));
-    }
-
-    /// The clock runs from the last key, not from when the prompt appeared.
-    /// Measuring from the prompt released it in the middle of a long message,
-    /// because a message being typed easily outlives the delay.
-    #[test]
-    fn a_long_message_does_not_release_the_prompt_halfway_through() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        // Prompt at 0. They type for 30 seconds. At 10s the old rule (two
-        // seconds after the prompt appeared) would have released the prompt
-        // mid-word.
-        assert!(
-            !prompt_takes_key(ms(10_000), Some(ms(0)), Some(ms(9_950))),
-            "two seconds after the prompt is not two seconds after the last key"
-        );
-        assert!(prompt_takes_key(ms(12_000), Some(ms(0)), Some(ms(10_000))));
-    }
-
-    /// The old rule recomputed per key, so arming did not survive the next
-    /// keystroke and arrows stopped moving the selection.
-    #[test]
-    fn arming_sticks_once_the_clock_has_been_quiet() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        let shown = Some(ms(0));
-        // Still typing: unarmed.
-        assert!(!prompt_arm(false, ms(100), shown, Some(ms(50))));
-        // Quiet for two seconds from the last key (last key at 100, now 2100):
-        // armed, and no key needed — this is the frame-loop tick firing alone.
-        assert!(prompt_arm(false, ms(2100), shown, Some(ms(100))));
-        // A hair short of it, and it is still somebody's turn to type.
-        assert!(!prompt_arm(false, ms(2099), shown, Some(ms(100))));
-        // The next keystroke 30 ms later must NOT disarm it. Without this,
-        // one arrow press moved the selection and the second moved it again,
-        // which is the "up and down arrows break it" report.
-        assert!(prompt_arm(true, ms(2130), shown, Some(ms(2100))));
-        // Nor does an unrelated later prompt pending a moment ago.
-        assert!(prompt_arm(true, ms(60_000), shown, Some(ms(59_999))));
-    }
-
-    #[test]
-    fn a_disarmed_prompt_arms_itself_with_no_key_at_all() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        let shown = Some(ms(0));
-        // Simulate the frames the loop would have run after the person stopped
-        // typing, with nobody touching the keyboard.
-        let mut armed = false;
-        for ms_elapsed in [500, 1000, 1500, 1999, 2000] {
-            armed = prompt_arm(armed, ms(ms_elapsed), shown, Some(ms(0)));
+    match need {
+        // Text arriving, an easing scroll, a flash: the fast rate, as before.
+        animation::FrameNeed::Animation => {
+            since_last_frame >= Duration::from_millis(animation::ANIM_FRAME_MS)
         }
-        assert!(
-            armed,
-            "two seconds of quiet must release the prompt with no keypress"
-        );
-    }
-
-    #[test]
-    fn prompt_guard_keeps_the_original_case_fixed() {
-        let t0 = Instant::now();
-        let ms = |n| t0 + Duration::from_millis(n);
-        // The original bug: a letter typed after the prompt appeared went into
-        // a free-form answer. Still must not.
-        assert!(!prompt_takes_key(ms(1000), Some(ms(0)), Some(ms(950))));
+        // Waiting: the slow budget, except for whatever asked for a frame.
+        animation::FrameNeed::Waiting => {
+            (needs_redraw && since_last_frame >= INPUT_REDRAW_MIN)
+                // The pointer still moves while a tool runs: the hover
+                // highlight keeps its own pace instead of the slow one.
+                || (hover_dirty
+                    && since_last_frame >= Duration::from_millis(animation::ANIM_FRAME_MS))
+                || since_last_frame >= Duration::from_millis(animation::WAITING_FRAME_MS)
+        }
+        animation::FrameNeed::Idle => {
+            (needs_redraw && since_last_frame >= INPUT_REDRAW_MIN)
+                || (hover_dirty
+                    && since_last_frame >= Duration::from_millis(animation::ANIM_FRAME_MS))
+                || (is_streaming && since_last_frame >= Duration::from_millis(100))
+                || since_last_frame >= Duration::from_millis(1000)
+        }
     }
 }
 
@@ -861,17 +732,6 @@ where
             }
         }
 
-        // When an approval or ask_user prompt appears (and clears), for
-        // `prompt_takes_key`.
-        let prompt_pending = app
-            .active_session()
-            .is_some_and(|s| !s.pending_approvals.is_empty() || s.pending_user_question.is_some());
-        match (prompt_pending, app.prompt_shown_at) {
-            (true, None) => app.prompt_shown_at = Some(Instant::now()),
-            (false, Some(_)) => app.prompt_shown_at = None,
-            _ => {}
-        }
-
         // Process approval option clicked via mouse
         if app.pending_approval_click.is_some() || app.pending_modal_click.is_some() {
             needs_redraw = true;
@@ -967,25 +827,15 @@ where
         // time-based: while any source is active we redraw at ~25 fps; with
         // nothing animated we keep the power-saving idle pacing below.
         app.tick_smooth_scroll();
-        // Arm a pending prompt from the clock, not from the next keystroke.
-        //
-        // This is the whole fix for "I have to press the same key several
-        // times". The arm used to be computed only inside the key handler, so
-        // once somebody had stopped typing the prompt was still — invisibly —
-        // waiting for the next key, and that key was then treated as typing and
-        // discarded. Waiting is now time-based and the prompt releases itself
-        // two seconds after the hands stop, whether or not a key ever arrives.
-        //
-        // Cheap: one clock read and a comparison per frame, and only while a
-        // prompt is actually pending.
-        if prompt_arm(
-            app.prompt_armed,
-            Instant::now(),
-            app.prompt_shown_at,
-            app.last_key_at,
-        ) != app.prompt_armed
-        {
-            app.prompt_armed = true;
+        // The prompt that appeared while somebody was typing must not keep an
+        // invisible wait for a key that is never coming: the same frame tick
+        // that notices it also releases it once the hands have been still for
+        // PROMPT_QUIET. Cheap — one clock read and a comparison per frame, and
+        // only while a prompt is actually pending.
+        let prompt_id = app.pending_prompt_id();
+        let was_armed = app.prompt_guard.takes_key();
+        app.prompt_guard.observe(prompt_id.as_deref(), Instant::now());
+        if app.prompt_guard.takes_key() != was_armed {
             needs_redraw = true;
         }
         if app.tick_selection_autoscroll() {
@@ -994,7 +844,7 @@ where
         if app.tick_scrollbar_arrow_repeat() {
             needs_redraw = true;
         }
-        let wants_anim = app.wants_animation_frame();
+        let frame_need = app.animation_need();
 
         // Streaming: throttle to 100ms to avoid flicker on fast token streams.
         // Idle: only redraw when something changed (input, agent msg, etc.) or
@@ -1013,19 +863,13 @@ where
                 needs_redraw = true;
             }
         }
-        let should_draw = if wants_anim {
-            // Covers streaming too (shimmer wants frames while generating).
-            last_draw_time.elapsed() >= Duration::from_millis(animation::ANIM_FRAME_MS)
-        } else if is_streaming {
-            last_draw_time.elapsed() >= Duration::from_millis(100)
-        } else {
-            // Input is capped at 60 redraws/s so a terminal that sends paste
-            // as individual key events cannot force one full frame per char.
-            (needs_redraw && last_draw_time.elapsed() >= INPUT_REDRAW_MIN)
-                || (hover_dirty
-                    && last_draw_time.elapsed() >= Duration::from_millis(animation::ANIM_FRAME_MS))
-                || last_draw_time.elapsed() >= Duration::from_millis(1000)
-        };
+        let should_draw = should_draw_now(
+            frame_need,
+            needs_redraw,
+            hover_dirty,
+            is_streaming,
+            last_draw_time.elapsed(),
+        );
         if should_draw {
             let trace_started = trace_render.then(Instant::now);
             let was_hover_frame = hover_dirty && !needs_redraw;
@@ -1212,18 +1056,32 @@ where
 
         let mut timeout_duration = if !app.startup_complete {
             Duration::from_millis(100)
-        } else if wants_anim {
-            Duration::from_millis(animation::ANIM_FRAME_MS)
-        } else if is_streaming {
-            Duration::from_millis(100)
         } else {
-            Duration::from_millis(250)
+            match frame_need {
+                animation::FrameNeed::Animation => Duration::from_millis(animation::ANIM_FRAME_MS),
+                animation::FrameNeed::Waiting => {
+                    Duration::from_millis(animation::WAITING_FRAME_MS)
+                }
+                animation::FrameNeed::Idle => {
+                    if is_streaming {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_millis(250)
+                    }
+                }
+            }
         };
-        if needs_redraw && !wants_anim && !is_streaming {
+        if needs_redraw
+            && matches!(
+                frame_need,
+                animation::FrameNeed::Idle | animation::FrameNeed::Waiting
+            )
+            && !is_streaming
+        {
             timeout_duration =
                 timeout_duration.min(INPUT_REDRAW_MIN.saturating_sub(last_draw_time.elapsed()));
         }
-        if hover_dirty && !wants_anim && !is_streaming {
+        if hover_dirty && frame_need == animation::FrameNeed::Idle && !is_streaming {
             timeout_duration = timeout_duration.min(
                 Duration::from_millis(animation::ANIM_FRAME_MS)
                     .saturating_sub(last_draw_time.elapsed()),
@@ -1399,17 +1257,15 @@ where
                             let key = paste_burst.classify(key, Instant::now());
                             {
                                 let now = Instant::now();
-                                // Sticky: promotes unarmed -> armed, never back.
-                                // Recomputing from scratch here is what made an
-                                // armed prompt disarm on the next keystroke, so
-                                // arrows stopped moving the selection.
-                                app.prompt_armed = prompt_arm(
-                                    app.prompt_armed,
-                                    now,
-                                    app.prompt_shown_at,
-                                    app.last_key_at,
-                                );
-                                app.last_key_at = Some(now);
+                                // The prompt may have appeared since the last
+                                // frame, and its birth decision depends on when
+                                // the previous key was — so look at it BEFORE
+                                // this key becomes the last one. A prompt that
+                                // shows up 3 s into silence is live for this
+                                // very key; one that interrupts typing is not.
+                                let prompt_id = app.pending_prompt_id();
+                                app.prompt_guard.observe(prompt_id.as_deref(), now);
+                                app.prompt_guard.take_key(now);
                             }
                             // The keyboard is steering now: the pointer resting over a
                             // list no longer decides the highlight.
@@ -1518,39 +1374,31 @@ where
                                     if modifiers.contains(KeyModifiers::CONTROL)
                                         && !modifiers.contains(KeyModifiers::SHIFT) =>
                                 {
-                                    // Route to provider picker API key step if active
-                                    let in_api_key_step = matches!(
-                                        app.modal.as_ref(),
-                                        Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_some()
-                                    );
-                                    if in_api_key_step {
-                                        if let Some(text) = try_paste_from_clipboard() {
-                                            if let Some(AppModal::ProviderPicker(modal)) =
-                                                app.modal.as_mut()
-                                            {
-                                                if let Some(ref mut step) = modal.api_key_step {
-                                                    step.input.insert_str(step.cursor, &text);
-                                                    step.cursor += text.len();
-                                                }
-                                            }
-                                        }
-                                    } else if matches!(
-                                        app.modal.as_ref(),
-                                        Some(AppModal::ProviderCustom(_))
-                                    ) {
-                                        if let Some(text) = try_paste_from_clipboard() {
-                                            app.provider_custom_paste_text(&text);
-                                        }
-                                    } else if app.modal.is_none() {
-                                        // Smart paste: attach image if clipboard has image data, else paste text
-                                        if clipboard_has_image() {
-                                            if let Ok(path) = attach_image(None) {
-                                                app.push_undo();
-                                                app.attach_image_at_cursor(path);
-                                            }
-                                        } else if let Some(text) = try_paste_from_clipboard() {
-                                            app.push_undo();
-                                            app.insert_text_at_cursor(&text);
+                                    // The terminal may keep this chord for itself
+                                    // (Windows Terminal, VS Code): Alt+V below is
+                                    // the one that always arrives.
+                                    let text = try_paste_from_clipboard().unwrap_or_default();
+                                    app.paste_text_key(&text);
+                                }
+                                (KeyCode::Char('v' | 'V'), modifiers)
+                                    if modifiers.contains(KeyModifiers::ALT) =>
+                                {
+                                    // Alt+V: attach the clipboard's image even
+                                    // when the clipboard also holds text, and
+                                    // even when the terminal never sent a paste.
+                                    let mut clipboard = crate::tui::paste::SystemClipboard;
+                                    if app.modal.is_none() {
+                                        if let Err(error) =
+                                            app.paste_clipboard_image(&mut clipboard)
+                                        {
+                                            app.toasts.push(
+                                                crate::tui::toast::ToastKind::Warning,
+                                                "Blazer",
+                                                error,
+                                            );
+                                            needs_redraw = true;
+                                        } else {
+                                            needs_redraw = true;
                                         }
                                     }
                                 }
@@ -1963,7 +1811,7 @@ where
                                             // convention). Terminals that cannot tell
                                             // Shift+Enter apart, such as VS Code's, are
                                             // set up to send exactly that.
-                                        } else if !app.prompt_armed
+                                        } else if !app.prompt_has_keyboard()
                                             && app.active_session().is_some_and(|s| {
                                                 !s.pending_approvals.is_empty()
                                                     || s.pending_user_question.as_ref().is_some_and(
@@ -2061,6 +1909,15 @@ where
                                 {
                                     if app.disconnect_current_provider_picker_entry().await {
                                         continue;
+                                    }
+                                }
+                                (KeyCode::F(2), _) if app.modal.is_none() => {
+                                    // "Take the keyboard now": the way out for
+                                    // somebody who sees the prompt waiting and
+                                    // does not want to sit out the two seconds.
+                                    // F2 because no message contains one.
+                                    if app.prompt_guard.force_arm() {
+                                        needs_redraw = true;
                                     }
                                 }
                                 (KeyCode::Char('l' | 'L'), KeyModifiers::CONTROL) => {
@@ -2221,7 +2078,10 @@ where
                                         let prompt_waiting = app.active_session().is_some_and(|s| {
                                             s.pending_user_question.is_some() || !s.pending_approvals.is_empty()
                                         });
-                                        if prompt_waiting && !app.prompt_armed && app.deny_input.is_none() {
+                                        if prompt_waiting
+                                            && !app.prompt_has_keyboard()
+                                            && app.deny_input.is_none()
+                                        {
                                             if let Some(s) = app.active_session_mut() {
                                                 s.input.insert(s.input_cursor, c);
                                                 s.input_cursor += c.len_utf8();
@@ -2872,31 +2732,31 @@ where
                                             crate::tui::session_mode::PICKER_MODES.len();
                                         app.mode_menu_selected =
                                             Some(if cur == 0 { mode_count - 1 } else { cur - 1 });
-                                    } else if let Some(question) = app
-                                        .active_session_mut()
-                                        .and_then(|s| s.pending_user_question.as_mut())
-                                        // While the answer is being written in
-                                        // the composer, arrows move its cursor.
-                                        .filter(|q| !q.freeform_active)
-                                    {
-                                        let total = question.options.len()
-                                            + if question.allow_freeform { 1 } else { 0 };
-                                        if total > 0 {
-                                            let cur = question.selected_option.unwrap_or(0);
-                                            question.selected_option =
-                                                Some(if cur == 0 { total - 1 } else { cur - 1 });
+                                    } else if app.prompt_has_keyboard() {
+                                        // The prompt owns the keyboard: arrows
+                                        // walk its options. While it does not —
+                                        // it appeared mid-sentence and is still
+                                        // waiting — they move the message's own
+                                        // cursor below, like any other key.
+                                        if let Some(question) = app
+                                            .active_session_mut()
+                                            .and_then(|s| s.pending_user_question.as_mut())
+                                        {
+                                            let total = question.options.len()
+                                                + if question.allow_freeform { 1 } else { 0 };
+                                            if total > 0 {
+                                                let cur = question.selected_option.unwrap_or(0);
+                                                question.selected_option =
+                                                    Some(if cur == 0 { total - 1 } else { cur - 1 });
+                                            }
+                                        } else if app.deny_input.is_none() {
+                                            // Navigate approval options
+                                            app.approval_selected = if app.approval_selected == 0 {
+                                                2
+                                            } else {
+                                                app.approval_selected - 1
+                                            };
                                         }
-                                    } else if app
-                                        .active_session()
-                                        .map_or(false, |s| !s.pending_approvals.is_empty())
-                                        && app.deny_input.is_none()
-                                    {
-                                        // Navigate approval options
-                                        app.approval_selected = if app.approval_selected == 0 {
-                                            2
-                                        } else {
-                                            app.approval_selected - 1
-                                        };
                                     } else {
                                         let held = app.arrow_up_is_held(key.kind);
                                         if app.move_input_cursor_vertical(-1) {
@@ -2967,26 +2827,23 @@ where
                                         let mode_count =
                                             crate::tui::session_mode::PICKER_MODES.len();
                                         app.mode_menu_selected = Some((cur + 1) % mode_count);
-                                    } else if let Some(question) = app
-                                        .active_session_mut()
-                                        .and_then(|s| s.pending_user_question.as_mut())
-                                        // While the answer is being written in
-                                        // the composer, arrows move its cursor.
-                                        .filter(|q| !q.freeform_active)
-                                    {
-                                        let total = question.options.len()
-                                            + if question.allow_freeform { 1 } else { 0 };
-                                        if total > 0 {
-                                            let cur = question.selected_option.unwrap_or(0);
-                                            question.selected_option = Some((cur + 1) % total);
+                                    } else if app.prompt_has_keyboard() {
+                                        // Same rule as Up: the prompt walks its
+                                        // options only once it owns the keyboard.
+                                        if let Some(question) = app
+                                            .active_session_mut()
+                                            .and_then(|s| s.pending_user_question.as_mut())
+                                        {
+                                            let total = question.options.len()
+                                                + if question.allow_freeform { 1 } else { 0 };
+                                            if total > 0 {
+                                                let cur = question.selected_option.unwrap_or(0);
+                                                question.selected_option = Some((cur + 1) % total);
+                                            }
+                                        } else if app.deny_input.is_none() {
+                                            // Navigate approval options
+                                            app.approval_selected = (app.approval_selected + 1) % 3;
                                         }
-                                    } else if app
-                                        .active_session()
-                                        .map_or(false, |s| !s.pending_approvals.is_empty())
-                                        && app.deny_input.is_none()
-                                    {
-                                        // Navigate approval options
-                                        app.approval_selected = (app.approval_selected + 1) % 3;
                                     } else {
                                         let held = app.arrow_down_is_held(key.kind);
                                         if app.move_input_cursor_vertical(1) {
@@ -3065,25 +2922,7 @@ where
                                 {
                                     continue;
                                 }
-                                let in_api_key_step = matches!(
-                                    app.modal.as_ref(),
-                                    Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_some()
-                                );
-                                if in_api_key_step {
-                                    if let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut() {
-                                        if let Some(ref mut step) = modal.api_key_step {
-                                            step.input.insert_str(step.cursor, &text);
-                                            step.cursor += text.len();
-                                        }
-                                    }
-                                } else if matches!(
-                                    app.modal.as_ref(),
-                                    Some(AppModal::ProviderCustom(_))
-                                ) {
-                                    app.provider_custom_paste_text(&text);
-                                } else if app.modal.is_none() {
-                                    app.paste_into_input_box(&text);
-                                }
+                                app.paste_text_key(&text);
                             }
                         }
                         Event::Mouse(mouse) => match mouse.kind {

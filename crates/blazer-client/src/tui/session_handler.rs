@@ -76,6 +76,9 @@ impl App {
             // The TUI has no canvas; the live preview is for the web.
             AgentMessage::CanvasPreview { .. } => {}
             AgentMessage::ThinkingChunk(content) => {
+                // Text is landing on screen: the frame budget goes back to
+                // 25 fps for as long as it keeps coming.
+                self.note_stream_text();
                 let should_roll = self
                     .sessions
                     .get(session_id)
@@ -99,6 +102,9 @@ impl App {
                 }
             }
             AgentMessage::ResponseChunk(content) => {
+                // Same as thinking: the answer being written is what needs the
+                // fast frame budget.
+                self.note_stream_text();
                 let should_roll = self
                     .sessions
                     .get(session_id)
@@ -1256,8 +1262,14 @@ impl App {
                     child_state.mode = agent_type.clone();
                     child_state.is_subagent = true;
                     child_state.parent_session_id = Some(session_id.to_string());
-                    child_state.sub_agent_name =
-                        Some(crate::tui::subagent_names::pick_name().to_string());
+                    // One name per panel: two members with the same name
+                    // cannot be told apart in the grid.
+                    let name = crate::tui::subagent_names::pick_name(&child_session_id, |name| {
+                        self.sessions
+                            .values()
+                            .any(|other| other.sub_agent_name.as_deref() == Some(name))
+                    });
+                    child_state.sub_agent_name = Some(name.to_string());
                     child_state.spawned_at = Some(std::time::Instant::now());
                     child_state.agent_type_name = Some(agent_type.clone());
                     // A freshly spawned member is starting its first turn right

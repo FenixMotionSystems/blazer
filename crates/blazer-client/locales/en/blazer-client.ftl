@@ -294,6 +294,29 @@ server-model-context-error = server returned { $status }
 server-model-output-error = server returned { $status }
 server-http-status = HTTP { $status }
 
+# /server — what it is connected to, and how to change it. The `ws:` URL and the
+# config path live in /status.
+cmd-server-connection-direct = Connection: direct
+cmd-server-connection-server = Connection: server · { $url }
+cmd-server-saved-unused = Saved server: { $url } (unused right now)
+cmd-server-saved-none = Saved server: — (no address saved yet)
+cmd-server-provider = Provider: { $provider }
+cmd-server-model = Model: { $model }
+cmd-server-hint-on = /server on            connect to that server
+cmd-server-hint-url = /server <address>    connect to another one and save it
+cmd-server-hint-direct = /server direct        go back to direct
+cmd-server-hint-first = /server <address>    connect to a server for the first time
+cmd-server-no-url = No server address is saved. Use /server <http://host:8080> the first time; after that /server on is enough.
+cmd-server-connected = Connected to { $url }
+cmd-server-connect-failed = Cannot connect to { $url }: { $error }
+cmd-server-failed-saved = The address is saved, but you are still in direct mode. Once the server is up, /server on connects to it.
+cmd-server-failed-kept = I changed nothing: what you had still stands. Check that the server is up and that the address is right.
+cmd-server-direct-on = Connection: direct
+cmd-server-direct-saved =  · server { $url } is saved and unused
+cmd-server-direct-error = Could not switch to direct mode: { $error }
+cmd-server-save-error = Could not save the address: { $error }
+cmd-server-next-turn =  ·  applies on the next turn (the run in progress keeps the previous one)
+
 # ==============================================================================
 # Model picker (app_model_picker.rs)
 # ==============================================================================
@@ -412,6 +435,7 @@ user-question-hint-freeform = Type your response · Enter send · Esc cancel
 user-question-hint-answering = The answer is written in the message box · Enter send · Esc back to the options
 user-question-answer-in-box = write the answer in the message box below
 user-question-need-answer = I need an answer before continuing.
+prompt-waiting-hint = Finish typing: the prompt activates when you stop · F2 activates it now
 agent-fallback = agent
 subagent-type-fallback = sub-agent
 
@@ -492,7 +516,10 @@ reminder-saved = 📌 Reminder queued for the next safe step (current work is no
 attach-file-not-found = File not found: { $path }
 attach-clipboard-no-image-linux = No image in clipboard. Copy an image and try again, or use /attach /path/image.png
 attach-clipboard-no-image-macos = No image in clipboard (install pngpaste with brew).
-attach-clipboard-no-image-windows = No image in clipboard or PowerShell not available.
+attach-clipboard-no-image-windows = No image in the clipboard.
+attach-clipboard-error = Could not read the clipboard: { $error }
+attach-save-error = Could not save the pasted image: { $error }
+paste-empty-hint = The paste arrived empty. To attach the clipboard image use Alt+V (Windows Terminal and VS Code keep Ctrl+V for themselves).
 attach-not-supported = /attach is not supported on this operating system.
 attach-not-an-image = /attach does not take { $path }. It takes images (png, jpg, jpeg, webp, gif), audio (mp3, wav, ogg, flac, m4a) and video (mp4, mov, webm, avi, wmv, mkv). For other files, write the path with @ and the agent will read it.
 attach-too-big = { $path } is { $size } MB and /attach takes up to { $max } MB: the file travels whole inside the request to the model.
@@ -794,7 +821,7 @@ cmddesc-effort = Change the model's thinking effort
 cmddesc-provider = Open the providers picker and configuration
 cmddesc-search = Set the server's web-search provider and tier (server mode only)
 cmddesc-apiformat = Change API format (openai / anthropic)
-cmddesc-server = Go through the server (/server on) or back to direct (/server direct)
+cmddesc-server = Connect to the server (/server on; `connect` is an alias) or back to direct (/server direct)
 cmddesc-login = Log into the blazer-server and store the token
 cmddesc-link = Bind this project to a remote slug (no arg: list slugs)
 cmddesc-sync = Sync sessions: list | pull <ids|all> | push <ids|all>
@@ -947,13 +974,16 @@ help-filter-hint = type to filter (regex)
 help-cmd-server-title = /server, /srv
 help-cmd-server-summary = Switch between server mode and direct mode.
 help-cmd-server-detail =
-    `/server on` switches to server mode with the address already saved.
-    `/server <url>` switches to server mode and saves that endpoint (the first
-    time, or to change it).
+    `/server` with no arguments shows what you are connected to and the three
+    orders.
+    `/server on` connects to the address already saved (`connect` and `enable`
+    are aliases).
+    `/server <url>` connects to that endpoint and saves it (the first time, or
+    to change it). If the server does not answer, nothing changes and the
+    message says so.
     `/server direct` (or `off`, `disable`) returns to direct mode, where the
     TUI talks to the provider itself.
-    The summary used to say only "save the URL", which left the way back to
-    direct mode undocumented.
+    The WebSocket URL and the config file live in `/status`.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Log in to blazer-server (saves the JWT).
@@ -1179,8 +1209,12 @@ help-key-ctrl-y-summary = Redo the change you just undid.
 help-key-ctrl-y-detail = Reapplies the edit that Ctrl+Z just undid in the input.
 
 help-key-ctrl-v-title = Ctrl+V
-help-key-ctrl-v-summary = Paste: an image if the clipboard has one, otherwise text.
-help-key-ctrl-v-detail = With an image on the clipboard, attaches it to the next message. With text, pastes it at the cursor. In the provider picker it also pastes into the key field and into the custom provider form.
+help-key-ctrl-v-summary = Paste: text wins; with no text, the clipboard image.
+help-key-ctrl-v-detail = With text on the clipboard, pastes it at the cursor. If the text is one or more image paths that exist (quoted or not, one per line), it attaches them instead of typing them. With no text, it attaches the clipboard image. Note: Windows Terminal and VS Code's terminal keep Ctrl+V for themselves; use Alt+V there. In the provider picker it also pastes into the key field and into the custom provider form.
+
+help-key-alt-v-title = Alt+V
+help-key-alt-v-summary = Attach the clipboard image, without depending on Ctrl+V.
+help-key-alt-v-detail = Attaches the clipboard image to the next message even when the clipboard also holds text. It is the shortcut that works in Windows Terminal and in VS Code's terminal, which keep Ctrl+V for themselves: with a screenshot and no text, the terminal sends no paste at all and this shortcut still arrives.
 
 help-key-ctrl-w-title = Ctrl+W / Ctrl+Backspace
 help-key-ctrl-w-summary = Delete the word before the cursor.
