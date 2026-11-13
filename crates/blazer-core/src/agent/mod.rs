@@ -3109,6 +3109,11 @@ impl Agent {
                 is_error,
             } => {
                 let status = if is_error { "error" } else { "success" };
+                // A background subagent's report enters here, not through
+                // `record_tool_outcome`. Its whole text stays in the
+                // subagent's own session, so there is nothing to spill.
+                let output =
+                    crate::tools::result_cap::cut_result(&output, None).into_owned();
                 let _ = self.append_session_entry(&SessionEntry::ToolCall {
                     name: "sub_agent_result".to_string(),
                     args: serde_json::json!({

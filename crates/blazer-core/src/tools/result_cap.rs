@@ -27,6 +27,22 @@ use super::bash::{blazer_tmp_path, cap_output_bytes_with};
 /// a 1 M window — so one bad result can no longer eat a session.
 pub const MAX_RESULT_BYTES: usize = 256 * 1024;
 
+/// Room left under [`MAX_RESULT_BYTES`] for the notes a cut adds (what was
+/// omitted, where the whole text went), so a cut result is itself under the
+/// ceiling and cutting it again changes nothing. Without it the result was cut
+/// once when it was produced and a second time, a few hundred bytes over, when
+/// it entered the history — with a second spill of the already-cut text.
+const NOTE_ROOM: usize = 2 * 1024;
+
+/// Most bytes one message may carry in a request.
+///
+/// Higher than [`MAX_RESULT_BYTES`] on purpose: in text mode one message holds
+/// every result of a turn (`[Tool: a] … [Tool: b] …`), each already under the
+/// ceiling, and cutting that block at 256 KiB would silently drop whole
+/// legitimate results from the middle. The request only needs a bound that
+/// keeps one message from breaking the body, like the 107 MB of 2026-11-13.
+pub const MAX_REQUEST_MESSAGE_BYTES: usize = 4 * MAX_RESULT_BYTES;
+
 /// Cut `text` to [`MAX_RESULT_BYTES`], keeping its start and its end.
 ///
 /// `spilled_to` is where the whole text went, when it went anywhere: the note
@@ -35,10 +51,14 @@ pub const MAX_RESULT_BYTES: usize = 256 * 1024;
 /// re-spilling the same bytes on every call — the text is still on disk in the
 /// session file the history was read from.
 pub fn cut_result<'a>(text: &'a str, spilled_to: Option<&Path>) -> Cow<'a, str> {
-    if text.len() <= MAX_RESULT_BYTES {
+    cut_to(text, MAX_RESULT_BYTES, spilled_to)
+}
+
+fn cut_to<'a>(text: &'a str, max_bytes: usize, spilled_to: Option<&Path>) -> Cow<'a, str> {
+    if text.len() <= max_bytes {
         return Cow::Borrowed(text);
     }
-    let view = cap_output_bytes_with(text, MAX_RESULT_BYTES);
+    let view = cap_output_bytes_with(text, max_bytes - NOTE_ROOM);
     match spilled_to {
         Some(path) => Cow::Owned(format!(
             "{view}\n[Full result saved to {} — read it with ReadFile and offset/limit, or filter it with Bash and read_after.]",
@@ -109,10 +129,22 @@ fn tool_name_in(content: &str) -> Option<&str> {
 /// before this ceiling existed (or one imported from elsewhere) has to keep
 /// working, and the request is the only thing that has to fit. The history in
 /// memory and on disk is left exactly as it is — the cut here is a view.
+///
+/// Cuts at [`MAX_RESULT_BYTES`]: for the emergency rung, where the history has
+/// to fit whatever it costs. A request uses [`cut_request_messages`].
 pub fn cut_messages(messages: &mut [blazer_common::llm::ChatMessage]) {
+    cut_messages_to(messages, MAX_RESULT_BYTES);
+}
+
+/// [`cut_messages`] at [`MAX_REQUEST_MESSAGE_BYTES`], for building a request.
+pub fn cut_request_messages(messages: &mut [blazer_common::llm::ChatMessage]) {
+    cut_messages_to(messages, MAX_REQUEST_MESSAGE_BYTES);
+}
+
+fn cut_messages_to(messages: &mut [blazer_common::llm::ChatMessage], max_bytes: usize) {
     for message in messages.iter_mut() {
-        if message.content.len() > MAX_RESULT_BYTES {
-            message.content = cut_result(&message.content, None).into_owned();
+        if message.content.len() > max_bytes {
+            message.content = cut_to(&message.content, max_bytes, None).into_owned();
         }
     }
 }
@@ -176,6 +208,33 @@ mod tests {
         let _ = tokio::fs::remove_file(path.trim()).await;
     }
 
+    /// A result is cut where it is produced and passes the ceiling again on
+    /// its way into the history: the second pass must find nothing to do, or
+    /// the model gets a cut of a cut and a second spill of the cut text.
+    #[test]
+    fn a_cut_result_is_under_the_ceiling_and_is_not_cut_again() {
+        let text = format!("PRINCIPIO{}FINAL", "x".repeat(5 * 1024 * 1024));
+        let path = Path::new("/home/user/.blazer/tmp/abc.txt");
+        let once = cut_result(&text, Some(path)).into_owned();
+        assert!(once.len() <= MAX_RESULT_BYTES, "{} bytes", once.len());
+        let framed = format!("[Tool: bash]\n{once}\n\n");
+        assert!(framed.len() <= MAX_RESULT_BYTES);
+        assert!(matches!(cut_result(&once, None), Cow::Borrowed(_)));
+    }
+
+    /// In text mode one message carries every result of a turn. Five
+    /// legitimate results of 100 KB each must reach the model whole.
+    #[test]
+    fn a_text_mode_block_of_several_results_travels_whole() {
+        use blazer_common::llm::ChatMessage;
+        let block: String = (0..5)
+            .map(|i| format!("[Tool: read_file]\nfichero {i}\n{}\n\n", "z".repeat(100_000)))
+            .collect();
+        let mut history = vec![ChatMessage::text("user", block.clone())];
+        cut_request_messages(&mut history);
+        assert_eq!(history[0].content, block);
+    }
+
     #[tokio::test]
     async fn a_small_result_does_not_touch_the_disk() {
         let kept = cap_for_history("corto").await;
@@ -194,11 +253,11 @@ mod tests {
             "call_1",
             format!("[Tool: bash]\n{}\n\n", "x".repeat(5 * 1024 * 1024)),
         );
-        cut_messages(&mut history);
+        cut_request_messages(&mut history);
         let total: usize = history.iter().map(|m| m.content.len()).sum();
         assert!(
-            total < 400 * 1024,
-            "the request body is {total} bytes with a 256 KiB ceiling"
+            total < MAX_REQUEST_MESSAGE_BYTES + 64 * 1024,
+            "the request body is {total} bytes with a 1 MiB ceiling per message"
         );
         assert_eq!(history.len(), 18, "no message is dropped");
         assert_eq!(history[15].tool_call_id.as_deref(), Some("call_1"));

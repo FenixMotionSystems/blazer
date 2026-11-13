@@ -351,14 +351,19 @@ impl CappedStream {
         if chunk.is_empty() {
             return;
         }
+        // Whole chunks, not byte by byte: a command printing gigabytes took
+        // seconds just to be thrown away one byte at a time.
         let tail_cap = MAX_STREAM_BYTES - STREAM_HEAD_BYTES;
-        for &byte in chunk {
-            if self.tail.len() == tail_cap {
-                self.tail.pop_front();
-                self.dropped += 1;
-            }
-            self.tail.push_back(byte);
+        if chunk.len() >= tail_cap {
+            self.dropped += self.tail.len() + chunk.len() - tail_cap;
+            self.tail.clear();
+            self.tail.extend(&chunk[chunk.len() - tail_cap..]);
+            return;
         }
+        let overflow = (self.tail.len() + chunk.len()).saturating_sub(tail_cap);
+        self.tail.drain(..overflow);
+        self.dropped += overflow;
+        self.tail.extend(chunk);
     }
 
     fn finish(self) -> Vec<u8> {
@@ -550,6 +555,35 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), quit.received())
             .await
             .expect("a hangup must be reported, not ignored");
+    }
+
+    /// Whatever the chunk sizes, every byte is either kept or counted as
+    /// dropped, and what is kept is the true start and the true end.
+    #[test]
+    fn the_capped_stream_keeps_the_ends_and_counts_the_rest() {
+        let total: Vec<u8> = (0..3 * MAX_STREAM_BYTES + 777)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut stream = CappedStream::default();
+        let mut at = 0;
+        for size in [10, 300_000, 1, MAX_STREAM_BYTES, 5, 2_000_000].iter().cycle() {
+            if at >= total.len() {
+                break;
+            }
+            let end = (at + size).min(total.len());
+            stream.push(&total[at..end]);
+            at = end;
+        }
+        let tail_cap = MAX_STREAM_BYTES - STREAM_HEAD_BYTES;
+        assert_eq!(stream.head, total[..STREAM_HEAD_BYTES]);
+        assert_eq!(
+            stream.tail.iter().copied().collect::<Vec<_>>(),
+            total[total.len() - tail_cap..]
+        );
+        assert_eq!(
+            stream.head.len() + stream.tail.len() + stream.dropped,
+            total.len()
+        );
     }
 
     /// A command that prints megabytes must not become megabytes of heap before

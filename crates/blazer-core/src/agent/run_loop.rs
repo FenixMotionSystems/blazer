@@ -601,7 +601,7 @@ impl Agent {
                         // before the ceiling existed, one imported from
                         // somewhere else — travels cut. Only the request is
                         // touched; the history on disk stays as it is.
-                        crate::tools::result_cap::cut_messages(&mut messages);
+                        crate::tools::result_cap::cut_request_messages(&mut messages);
                         messages
                     },
                     temperature: self.generation.temperature,
@@ -3113,6 +3113,12 @@ impl Agent {
                     ) {
                         tracing::debug!("tool_output_log write failed: {}", e);
                     }
+                    // The ceiling of one result, here and not only in
+                    // `record_tool_outcome`: everything below — the card the
+                    // TUI draws, the hooks, the session file a reload and the
+                    // sync to the server read back — got the whole text, so a
+                    // 107 MB result was still 107 MB on disk and on screen.
+                    let result_str = crate::tools::result_cap::cap_for_history(&result_str).await;
 
                     // Notify host of completion
                     let failed = tool_result_failed(precomputed_is_error, &result_str);
@@ -8582,6 +8588,28 @@ pub(crate) mod native_loop_tests {
             block.contains("Full result saved to"),
             "the whole text is still reachable: {}",
             &block[block.len().saturating_sub(300)..]
+        );
+        assert_eq!(
+            block.matches("Full result saved to").count(),
+            1,
+            "cut once, not a cut of a cut"
+        );
+        // The session file is what a reload and the sync to the server read:
+        // it must not keep the giant either.
+        let saved = agent
+            .session
+            .load()
+            .unwrap()
+            .into_iter()
+            .find_map(|entry| match entry {
+                SessionEntry::ToolCall { name, result, .. } if name == "read_file" => Some(result),
+                _ => None,
+            })
+            .expect("the call is in the session file");
+        assert!(
+            saved.len() <= crate::tools::result_cap::MAX_RESULT_BYTES,
+            "{} bytes of one result in the session file",
+            saved.len()
         );
     }
 

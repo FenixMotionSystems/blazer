@@ -699,7 +699,10 @@ async fn log_tail(path: &std::path::Path) -> (String, usize) {
     let Ok(mut file) = tokio::fs::File::open(path).await else {
         return (String::new(), 0);
     };
-    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+    let keep = LOG_TAIL_BYTES as usize;
+    // Grows to twice the tail and is then trimmed back in one move: a
+    // byte-by-byte ring took seconds on a log of gigabytes.
+    let mut tail: Vec<u8> = Vec::with_capacity(2 * keep);
     let mut lines = 0usize;
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
@@ -708,14 +711,13 @@ async fn log_tail(path: &std::path::Path) -> (String, usize) {
             Ok(read) => read,
         };
         lines += chunk[..read].iter().filter(|byte| **byte == b'\n').count();
-        for &byte in &chunk[..read] {
-            if tail.len() as u64 == LOG_TAIL_BYTES {
-                tail.pop_front();
-            }
-            tail.push_back(byte);
+        tail.extend_from_slice(&chunk[..read]);
+        if tail.len() > 2 * keep {
+            tail.drain(..tail.len() - keep);
         }
     }
-    let kept = String::from_utf8_lossy(tail.make_contiguous()).to_string();
+    let start = tail.len().saturating_sub(keep);
+    let kept = String::from_utf8_lossy(&tail[start..]).to_string();
     (kept, lines)
 }
 
