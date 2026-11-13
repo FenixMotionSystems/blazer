@@ -296,8 +296,7 @@ impl Agent {
         // each refusal; the text history is never compacted for this.
         let mut request_image_limits = self.effective_image_limits();
         let mut request_too_large_retries: u32 = 0;
-        let mut last_image_report =
-            blazer_common::image_limits::TrimmedImages::default();
+        let mut last_image_report = blazer_common::image_limits::TrimmedImages::default();
         let mut last_request_body_bytes: u64 = 0;
         let mut image_budget_notice_sent = false;
         // Rate-limit / transient server-error retries for the current run.
@@ -1062,24 +1061,22 @@ impl Agent {
                             break;
                         }
                         StreamEvent::Error { message } => {
-                            let has_attachments =
-                                self.history.iter().any(|m| !m.images.is_empty());
-                            let kind =
-                                blazer_common::provider_error::classify_with_attachments(
-                                    None,
-                                    &message,
-                                    has_attachments,
-                                );
+                            let has_attachments = self.history.iter().any(|m| !m.images.is_empty());
+                            let kind = blazer_common::provider_error::classify_with_attachments(
+                                None,
+                                &message,
+                                has_attachments,
+                            );
                             // A body that is too large is NOT a full context
                             // window: compacting cannot remove bytes that are
                             // not tokens, and doing it once emptied a 1M-token
                             // session that was 13% full (2026-11-11). Lighten
                             // the request instead, halving the image budget
                             // until it fits or the floor is reached.
-                            if kind == blazer_common::provider_error::ProviderErrorKind::RequestTooLarge
+                            if kind
+                                == blazer_common::provider_error::ProviderErrorKind::RequestTooLarge
                             {
-                                let floor =
-                                    blazer_common::image_limits::FLOOR_REQUEST_IMAGE_BYTES;
+                                let floor = blazer_common::image_limits::FLOOR_REQUEST_IMAGE_BYTES;
                                 let at_floor = request_image_limits.max_bytes <= floor
                                     && request_image_limits.max_images
                                         <= blazer_common::image_limits::FLOOR_REQUEST_IMAGES;
@@ -1258,8 +1255,7 @@ impl Agent {
                 // mid-stream (pause, cancel, degenerate reply) never reaches
                 // the decision point below and must still say how much it had
                 // produced when it was cut.
-                record.visible_chars =
-                    strip_model_internal_blocks(&full_response).chars().count();
+                record.visible_chars = strip_model_internal_blocks(&full_response).chars().count();
                 record.reasoning_chars = full_thinking.chars().count();
 
                 // A pause or a lifetime abort ended the generation mid-stream.
@@ -2084,7 +2080,8 @@ impl Agent {
                                 &call.name,
                                 reason,
                                 native_call_id.as_deref(),
-                            ).await;
+                            )
+                            .await;
                         }
                         self.history.push(ChatMessage::text("user", block));
                         let notice = if let Some(repeated) = &repeated_result {
@@ -2143,7 +2140,8 @@ impl Agent {
                             &call.name,
                             reason,
                             native_call_id.as_deref(),
-                        ).await;
+                        )
+                        .await;
                         continue;
                     }
 
@@ -2201,7 +2199,8 @@ impl Agent {
                                 &call.name,
                                 &detail,
                                 native_call_id.as_deref(),
-                            ).await;
+                            )
+                            .await;
                             continue;
                         }
                     };
@@ -2231,7 +2230,8 @@ impl Agent {
                             &call.name,
                             &detail,
                             native_call_id.as_deref(),
-                        ).await;
+                        )
+                        .await;
                         continue;
                     }
 
@@ -2332,7 +2332,8 @@ impl Agent {
                             &call.name,
                             &format!("Error: {reason}"),
                             native_call_id.as_deref(),
-                        ).await;
+                        )
+                        .await;
                         continue;
                     }
 
@@ -2359,7 +2360,8 @@ impl Agent {
                                 &call.name,
                                 &format!("Error: {reason}"),
                                 native_call_id.as_deref(),
-                            ).await;
+                            )
+                            .await;
                             continue;
                         }
                     }
@@ -2485,7 +2487,8 @@ impl Agent {
                             &call.name,
                             &format!("Error: {reason}"),
                             native_call_id.as_deref(),
-                        ).await;
+                        )
+                        .await;
                         continue;
                     }
 
@@ -2588,7 +2591,8 @@ impl Agent {
                                     &call.name,
                                     &format!("Error: {reason}"),
                                     native_call_id.as_deref(),
-                                ).await;
+                                )
+                                .await;
                                 self.set_state(AgentState::Processing).await?;
                                 continue;
                             }
@@ -2654,7 +2658,8 @@ impl Agent {
                                 &call.name,
                                 &format!("Blocked by hook: {reason}"),
                                 native_call_id.as_deref(),
-                            ).await;
+                            )
+                            .await;
                             self.set_state(AgentState::Processing).await?;
                             continue;
                         }
@@ -2973,7 +2978,8 @@ impl Agent {
                                                 &call.name,
                                                 &format!("Error: {message}"),
                                                 native_call_id.as_deref(),
-                                            ).await;
+                                            )
+                                            .await;
                                             // Hand the host channel back first:
                                             // skipping it left the rest of the
                                             // turn deaf to reminders and steers.
@@ -3213,7 +3219,8 @@ impl Agent {
                             approval_origin, result_str
                         ),
                         native_call_id.as_deref(),
-                    ).await;
+                    )
+                    .await;
                 }
 
                 if self.active_goal.is_some() && self.goal_store().load().is_none() {
@@ -8507,6 +8514,77 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// Encargo 33, punto 1: un resultado de herramienta que pesa no entra en el
+    /// historial entero, venga de la herramienta que venga.
+    ///
+    /// `read_file` devuelve aquí 375 000 caracteres en 250 líneas (ninguna por
+    /// encima del tope por línea, así que el corte que se prueba es el del
+    /// historial y no el de `read_file`). Lo que queda es el tope de 256 KiB,
+    /// con el texto completo en `~/.blazer/tmp/`.
+    #[tokio::test]
+    async fn a_tool_result_enters_the_history_cut_to_the_ceiling() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let big = dir.path().join("big.txt");
+        std::fs::write(
+            &big,
+            (0..250)
+                .map(|_| "y".repeat(1_500))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": big.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "hecho".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("result-ceiling-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .context_window_tokens(1_000_000)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("lee el fichero".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        let block = agent
+            .history
+            .iter()
+            .map(|message| message.content.as_str())
+            .find(|content| content.starts_with("[Tool: read_file]"))
+            .expect("the result is in the history");
+        assert!(
+            block.len() < crate::tools::result_cap::MAX_RESULT_BYTES + 4096,
+            "{} bytes of one tool result in the history",
+            block.len()
+        );
+        assert!(
+            block.contains("Full result saved to"),
+            "the whole text is still reachable: {}",
+            &block[block.len().saturating_sub(300)..]
+        );
+    }
+
     /// Task 13, re-aimed: mid-turn context reduction fires when tool results
     /// blow past the window.
     ///
@@ -9152,25 +9230,26 @@ pub(crate) mod native_loop_tests {
             .map(|index| ChatMessage::text("user", format!("mensaje {index}")))
             .collect();
 
-        agent.run_with_images("primero".into(), vec![]).await.unwrap();
+        agent
+            .run_with_images("primero".into(), vec![])
+            .await
+            .unwrap();
         let after_first = agent.history.len();
         assert!(
-            agent
-                .session
-                .load()
-                .unwrap()
-                .iter()
-                .any(|entry| matches!(
-                    entry,
-                    SessionEntry::Compaction {
-                        rung: Some(crate::context_metrics::CompactionLevel::Emergency),
-                        ..
-                    }
-                )),
+            agent.session.load().unwrap().iter().any(|entry| matches!(
+                entry,
+                SessionEntry::Compaction {
+                    rung: Some(crate::context_metrics::CompactionLevel::Emergency),
+                    ..
+                }
+            )),
             "the first overflow ran emergency"
         );
 
-        agent.run_with_images("segundo".into(), vec![]).await.unwrap();
+        agent
+            .run_with_images("segundo".into(), vec![])
+            .await
+            .unwrap();
         assert_eq!(
             agent.history.len(),
             after_first + 1,
@@ -9254,13 +9333,15 @@ pub(crate) mod native_loop_tests {
             ),
         ];
 
-        agent.run_with_images("adelante".into(), vec![]).await.unwrap();
+        agent
+            .run_with_images("adelante".into(), vec![])
+            .await
+            .unwrap();
 
         let inputs = provider.inputs.lock().unwrap();
         assert_eq!(inputs.len(), 2, "exactly one lightened retry");
-        let count_images = |input: &ChatInput| -> usize {
-            input.messages.iter().map(|m| m.images.len()).sum()
-        };
+        let count_images =
+            |input: &ChatInput| -> usize { input.messages.iter().map(|m| m.images.len()).sum() };
         assert_eq!(count_images(&inputs[0]), 3);
         assert_eq!(count_images(&inputs[1]), 1, "only the newest survives");
         assert_eq!(
@@ -13380,7 +13461,9 @@ mod call_record_tests {
     /// `continues=yes` is what a turn that goes on to another call looks like.
     #[test]
     fn a_call_the_loop_carries_on_from_says_it_continues() {
-        assert!(record(Some("tool_calls"), true).line().contains("continues=yes"));
+        assert!(record(Some("tool_calls"), true)
+            .line()
+            .contains("continues=yes"));
     }
 
     /// Dropped names come from the provider and may carry the markup the model
