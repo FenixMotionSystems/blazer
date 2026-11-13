@@ -62,6 +62,13 @@ const CONTEXT_OVERFLOW_PATTERNS: &[&str] = &[
     "input_too_long",
     "too long for the model",
     "n_ctx",
+    // DashScope / Qwen, on any status: "400 InvalidParameter: Range of input
+    // length should be [1, 983616]". The upper bound varies per model, the
+    // wording does not. Without it a 413 carrying this text had no token word
+    // to match, and with an image in the request it was read as a body-size
+    // problem — the 2026-11-13 case, where the real cause was a 463,7 k-token
+    // history against a 262 k window (see encargo 35).
+    "range of input length should be",
 ];
 
 const RATE_LIMIT_PATTERNS: &[&str] = &[
@@ -518,6 +525,26 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn a_qwen_input_length_range_is_a_context_overflow() {
+        // DashScope/Qwen says a full window as 400 `invalid_parameter_error`
+        // and, through a gateway, sometimes as a 413 — no word about tokens in
+        // either. With an image in the request the bare 413 used to read as a
+        // body-size problem and the session was told to read fewer
+        // screenshots while 463,7 k tokens of text were the weight.
+        for body in [
+            r#"HTTP 400 (invalid_parameter_error): {"code":"InternalError.Algo.InvalidParameter","message":"Range of input length should be [1, 983616]","request_id":"abc"}"#,
+            "HTTP 413: Range of input length should be [1, 262144]",
+        ] {
+            assert_eq!(
+                classify_with_attachments(None, body, true),
+                ProviderErrorKind::ContextOverflow,
+                "{body}"
+            );
+        }
+        assert!(!is_retryable(ProviderErrorKind::ContextOverflow));
     }
 
     #[test]

@@ -722,6 +722,43 @@ pub(crate) fn remembered_image_budget(
         .and_then(|budgets| budgets.get(provider_key).copied())
 }
 
+/// Body sizes a provider has already refused, keyed like the image budgets
+/// and held for the life of the process only.
+///
+/// A refusal is a measurement: the body that did not fit is a ceiling for that
+/// provider. Without it the next turn sends the same weight again and reads the
+/// same refusal, which is what left the 2026-11-13 session stopped with every
+/// new message heavier than the last.
+fn remembered_request_body_ceilings() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>>
+{
+    static CEILINGS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    > = std::sync::OnceLock::new();
+    CEILINGS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Record the size a provider refused. The smallest refusal wins: it is the
+/// tightest ceiling the provider has actually demonstrated.
+pub(crate) fn remember_request_body_ceiling(provider_key: &str, bytes: u64) {
+    if provider_key.is_empty() || bytes == 0 {
+        return;
+    }
+    if let Ok(mut ceilings) = remembered_request_body_ceilings().lock() {
+        let entry = ceilings.entry(provider_key.to_string()).or_insert(bytes);
+        *entry = (*entry).min(bytes);
+    }
+}
+
+pub(crate) fn remembered_request_body_ceiling(provider_key: &str) -> Option<u64> {
+    if provider_key.is_empty() {
+        return None;
+    }
+    remembered_request_body_ceilings()
+        .lock()
+        .ok()
+        .and_then(|ceilings| ceilings.get(provider_key).copied())
+}
+
 /// The configured ceiling for one request's image bytes. A provider's
 /// `maxRequestImageBytes` wins over the built-in 8 MB; the image COUNT stays
 /// at the built-in default because the setting is explicitly about bytes.

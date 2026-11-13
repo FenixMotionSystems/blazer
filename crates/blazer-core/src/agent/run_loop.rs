@@ -150,24 +150,64 @@ async fn receive_background_completion(agent: &mut Agent) -> (String, String, bo
     }
 }
 
-/// The notice an HTTP 413 produces once the image budget is already at its
-/// floor or there is nothing to lighten.
+/// How much of the provider's own words fit in a notice: its status line and
+/// the first sentence, which is what names the cause. The rest is URL noise
+/// and request ids.
+const PROVIDER_ERROR_EXCERPT_CHARS: usize = 300;
+
+/// What the run did about a `RequestTooLarge` whose weight turned out to be
+/// the text rather than the images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextWeightAction {
+    /// The history was summarised once and the request retried — and the
+    /// retry was refused too.
+    CompactedAndRetried,
+    /// Nothing to compact: the history is already inside its kept tail, or
+    /// the summary freed nothing.
+    NothingToCompact,
+}
+
+/// The provider's own words, flattened to one line and cut short.
 ///
-/// Without images in the request this used to talk about
-/// `maxRequestImageBytes` and "read fewer screenshots", which was advice about
-/// nothing: the request that broke on 2026-11-13 carried no image at all, it
-/// carried 107 MB of one tool result. So the notice now names what weighs —
-/// which message, which tool, how much — and the image advice only appears when
-/// the request really carried images.
+/// Every notice before this one described the failure in our terms only, so
+/// neither the person nor `tui.log` could tell a full context window from a
+/// body of bytes — the two explanations the 2026-11-13 report could not
+/// separate.
+fn provider_error_excerpt(message: &str) -> String {
+    let flat = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = flat.chars();
+    let head: String = chars.by_ref().take(PROVIDER_ERROR_EXCERPT_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// The notice a request refused for its size produces.
+///
+/// It is reached only once the images are no longer a candidate: either the
+/// budget is at its floor, or the images weigh less than half the body. What
+/// is left is the text, so the notice names the message that weighs — which
+/// tool, how much — and says what was done about it. It no longer advises
+/// `maxRequestImageBytes` or "read fewer screenshots": on 2026-11-13 the
+/// images were already at the floor and the 1,5 MB of conversation text was
+/// the whole story, so that advice sent the person to change the wrong knob.
 fn request_too_large_notice(
     body_bytes: u64,
+    provider_error: &str,
     heaviest: Option<&crate::tools::result_cap::Heaviest<'_>>,
     history_bytes: usize,
     images: &blazer_common::image_limits::TrimmedImages,
-    max_image_bytes: u64,
-    provider: &str,
+    action: TextWeightAction,
 ) -> String {
     let human = blazer_common::image_limits::human_bytes;
+    let said = provider_error_excerpt(provider_error);
+    let what_the_provider_said = if said.is_empty() {
+        String::new()
+    } else {
+        format!("\nEl proveedor dijo: «{said}»")
+    };
     let what_weighs = match heaviest {
         Some(heaviest) => {
             let which = match heaviest.tool {
@@ -182,16 +222,30 @@ fn request_too_large_notice(
         }
         None => String::new(),
     };
+    let what_was_done = match action {
+        TextWeightAction::CompactedAndRetried => {
+            "El peso está en el texto: el historial se compactó (resumen) y la petición se \
+             reintentó, y aun así no cabía."
+        }
+        TextWeightAction::NothingToCompact => {
+            "El historial de texto NO se ha compactado: no había nada que compactar."
+        }
+    };
+    let advice = "Para bajar el peso de verdad, lee en trozos (read_after, offset/limit, grep) en \
+                  vez de volcar la salida entera.";
+    let opening = format!(
+        "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}); no es la \
+         ventana de contexto, son los bytes.{what_the_provider_said}",
+        human(body_bytes),
+    );
     if images.kept.is_empty() && images.dropped.is_empty() {
         return format!(
-            "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}); no es la \
-             ventana de contexto, son los bytes. La petición no llevaba ninguna imagen.{what_weighs}\n\
-             El historial NO se ha compactado ni recortado. Lo que pase del tope se manda cortado \
-             desde la siguiente petición; para bajar el peso de verdad, lee en trozos (read_after, \
-             offset/limit, grep) en vez de volcar la salida entera.",
-            human(body_bytes),
+            "{opening} La petición no llevaba ninguna imagen.{what_weighs}\n{what_was_done} {advice}"
         );
     }
+    // The images that still travel are not the cause — say so with their
+    // weight, so the number is on screen instead of an instruction to lower a
+    // budget that is already at the floor.
     let mut lines: Vec<String> = images
         .kept
         .iter()
@@ -201,8 +255,10 @@ fn request_too_large_notice(
         "La petición no llevaba imágenes adjuntas".to_string()
     } else {
         format!(
-            "La petición llevaba {} imagen(es) adjunta(s):",
-            images.kept_count
+            "La petición llevaba {} imagen(es) adjunta(s), {} entre todas: bajar el presupuesto de \
+             imágenes no la habría salvado.",
+            images.kept_count,
+            human(images.kept_bytes),
         )
     };
     if !images.dropped.is_empty() {
@@ -219,16 +275,34 @@ fn request_too_large_notice(
     }
     carried.push('\n');
     carried.push_str(&lines.join("\n"));
-    format!(
-        "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}). \
-         {carried}{what_weighs}\n\
-         El historial de texto NO se ha compactado ni recortado. Para fijar el límite, pon \
-         \"maxRequestImageBytes\": {} o menos en el proveedor '{}' de providers.json, o lee \
-         menos capturas a la vez.",
-        human(body_bytes),
-        max_image_bytes.max(blazer_common::image_limits::FLOOR_REQUEST_IMAGE_BYTES),
-        provider,
-    )
+    format!("{opening}\n{carried}{what_weighs}\n{what_was_done} {advice}")
+}
+
+/// Whether a request refused for its size is heavy because of its TEXT.
+///
+/// Two facts say so: the image budget is already at its floor, so there is
+/// nothing left to lighten; or the images that still travel weigh less than
+/// half of the body the provider refused. In both cases compacting the images
+/// cannot work and the history is what has to give.
+///
+/// The 2026-11-13 case: ~1,9 MB refused, one image (~0,4 MB in base64) left
+/// after seventeen had already become notes, and 463,7 k tokens of history
+/// behind them.
+fn request_text_is_the_weight(at_floor: bool, image_bytes: u64, body_bytes: u64) -> bool {
+    at_floor || image_bytes.saturating_mul(2) < body_bytes
+}
+
+/// How much of a known ceiling one request may use before the history is
+/// compacted on the way out. A refusal says the ceiling exists; leaving a
+/// fifth of it free stops the next turn from bouncing off it.
+const REQUEST_BODY_CEILING_HEADROOM_PERCENT: u64 = 80;
+
+/// Whether `body_bytes` is past the headroom of a `ceiling` the provider has
+/// already refused.
+fn request_body_over_ceiling(body_bytes: u64, ceiling: u64) -> bool {
+    ceiling > 0
+        && body_bytes.saturating_mul(100)
+            > ceiling.saturating_mul(REQUEST_BODY_CEILING_HEADROOM_PERCENT)
 }
 
 /// Image and video generation share one flow; this names which one a call is.
@@ -299,6 +373,15 @@ impl Agent {
         let mut last_image_report = blazer_common::image_limits::TrimmedImages::default();
         let mut last_request_body_bytes: u64 = 0;
         let mut image_budget_notice_sent = false;
+        // The weight was the text, not the images: one ordinary summary per
+        // turn, and whether it actually ran (a turn whose history is already
+        // inside its kept tail has nothing to compact).
+        let mut text_compaction_tried = false;
+        let mut text_compaction_ran = false;
+        // Compactions triggered by a ceiling the provider refused before.
+        // Bounded to one per turn: a history that cannot shrink must not
+        // summarise itself in a loop.
+        let mut body_ceiling_compactions: u32 = 0;
         // Rate-limit / transient server-error retries for the current run.
         // Reset per run (per new user input), like the other counters.
         let mut rate_limit_retries: u32 = 0;
@@ -648,6 +731,46 @@ impl Agent {
                 last_request_body_bytes = text_bytes
                     .saturating_add(last_image_report.kept_bytes / 3 * 4)
                     .saturating_add(512);
+                // A provider that refused a body of some size has told us its
+                // ceiling. Compact BEFORE sending when this request is already
+                // past the headroom of it, instead of waiting to be refused
+                // again: the token window says nothing about this limit, so a
+                // session at 46% of its context kept colliding with it.
+                if let Some(ceiling) =
+                    crate::agent::remembered_request_body_ceiling(&self.image_budget_key())
+                {
+                    if body_ceiling_compactions == 0
+                        && request_body_over_ceiling(last_request_body_bytes, ceiling)
+                        && self.history.len() > self.compaction_config.keep_recent_messages
+                    {
+                        body_ceiling_compactions += 1;
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::SkillNotice {
+                                text: format!(
+                                    "La petición pesa ~{} y el proveedor ya rechazó una de ~{}: \
+                                     compacto el historial antes de mandarla.",
+                                    blazer_common::image_limits::human_bytes(
+                                        last_request_body_bytes
+                                    ),
+                                    blazer_common::image_limits::human_bytes(ceiling),
+                                ),
+                            })
+                            .await;
+                        // Same rung as the refusal path: the ordinary
+                        // summary, on the history's own material.
+                        if self
+                            .force_compaction(
+                                CompactionReason::Auto,
+                                crate::session::CompactionTrigger::Overflow,
+                            )
+                            .await
+                            .unwrap_or(false)
+                        {
+                            continue 'turn;
+                        }
+                    }
+                }
                 self.last_call_system = Some(input.system.clone());
 
                 // 3. Stream completion. The provider gets a per-call CHILD
@@ -1080,7 +1203,43 @@ impl Agent {
                                 let at_floor = request_image_limits.max_bytes <= floor
                                     && request_image_limits.max_images
                                         <= blazer_common::image_limits::FLOOR_REQUEST_IMAGES;
-                                if !at_floor && last_image_report.kept_count > 0 {
+                                let text_weighs = request_text_is_the_weight(
+                                    at_floor,
+                                    last_image_report.kept_bytes,
+                                    last_request_body_bytes,
+                                );
+                                // The provider's own words, on screen and in
+                                // tui.log. Without them the two possible causes
+                                // — a body of bytes and a full context window —
+                                // look identical, and the 2026-11-13 log had
+                                // no line at all for the minute it happened.
+                                tracing::warn!(
+                                    target: "blazer::provider",
+                                    body_bytes = last_request_body_bytes,
+                                    history_bytes =
+                                        crate::tools::result_cap::history_bytes(&self.history),
+                                    images_kept = last_image_report.kept_count,
+                                    image_bytes = last_image_report.kept_bytes,
+                                    images_at_floor = at_floor,
+                                    error = %message,
+                                    "the provider refused the request for its size"
+                                );
+                                // What did not fit is a known ceiling for this
+                                // provider. Remember it so the next request can
+                                // be measured against it before it leaves —
+                                // but only when the text was the weight. The
+                                // check before sending answers with a
+                                // compaction, and compacting cannot remove an
+                                // image byte: a ceiling learnt from an
+                                // image-heavy body would empty the next
+                                // image-heavy session for nothing (2026-11-11).
+                                if text_weighs {
+                                    crate::agent::remember_request_body_ceiling(
+                                        &self.image_budget_key(),
+                                        last_request_body_bytes,
+                                    );
+                                }
+                                if !text_weighs && last_image_report.kept_count > 0 {
                                     let measured = last_image_report.kept_bytes;
                                     let mut next_bytes = if measured > 0 {
                                         (measured / 2).max(floor)
@@ -1117,14 +1276,63 @@ impl Agent {
                                         continue 'turn;
                                     }
                                 }
+                                // The images are as light as they go and it
+                                // still does not fit, so the weight is the
+                                // text: summarise once and retry, instead of
+                                // stopping a session that only gets heavier
+                                // with every message. One attempt per turn.
+                                if !text_compaction_tried
+                                    && self.history.len()
+                                        > self.compaction_config.keep_recent_messages
+                                {
+                                    text_compaction_tried = true;
+                                    self.host_rx = host_rx;
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentMessage::SkillNotice {
+                                            text: format!(
+                                                "La petición no cabe y el peso no está en las \
+                                                 imágenes ({} en total): compacto el historial \
+                                                 y reintento.",
+                                                blazer_common::image_limits::human_bytes(
+                                                    last_image_report.kept_bytes
+                                                ),
+                                            ),
+                                        })
+                                        .await;
+                                    // The ordinary summary, not the ladder:
+                                    // the bytes are text, so summarising is
+                                    // the rung that can free them — pruning
+                                    // tool results would not remove the
+                                    // conversation itself. `Overflow` because
+                                    // the provider has already refused this
+                                    // size, which also keeps the summary call
+                                    // off the doomed whole-conversation prefix.
+                                    if self
+                                        .force_compaction(
+                                            CompactionReason::Auto,
+                                            crate::session::CompactionTrigger::Overflow,
+                                        )
+                                        .await
+                                        .unwrap_or(false)
+                                    {
+                                        text_compaction_ran = true;
+                                        continue 'turn;
+                                    }
+                                }
+                                let action = if text_compaction_ran {
+                                    TextWeightAction::CompactedAndRetried
+                                } else {
+                                    TextWeightAction::NothingToCompact
+                                };
                                 let text = request_too_large_notice(
                                     last_request_body_bytes,
+                                    &message,
                                     crate::tools::result_cap::heaviest_message(&self.history)
                                         .as_ref(),
                                     crate::tools::result_cap::history_bytes(&self.history),
                                     &last_image_report,
-                                    request_image_limits.max_bytes,
-                                    &self.image_budget_key(),
+                                    action,
                                 );
                                 let _ = self
                                     .event_tx
@@ -9304,6 +9512,18 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// A PNG the sniffer accepts and the decoder cannot resize: the header and
+    /// the IEND chunk a real file has, plus padding up to the size the test
+    /// needs. `prepare_image` leaves an undecodable file under the per-image
+    /// limit exactly as it is, which is how ~0.8 MB screenshots reach a
+    /// request without shipping megabytes of fixtures.
+    fn heavy_png(padding: usize) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(std::iter::repeat(b'x').take(padding));
+        bytes.extend_from_slice(b"IEND\xaeB`\x82");
+        bytes
+    }
+
     /// 2026-11-11: three ~0.8 MB screenshots made OpenCode Go answer a 413
     /// about the request BODY. The old code classified it as a context
     /// overflow and emergency-compacted 267 messages down to 11. The retry
@@ -9311,12 +9531,14 @@ pub(crate) mod native_loop_tests {
     /// message where it was.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_413_by_bytes_drops_the_oldest_images_and_never_the_text() {
-        const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82";
         let dir = tempfile::tempdir().unwrap();
         let mut images = Vec::new();
         for name in ["vieja.png", "media.png", "nueva.png"] {
             let path = dir.path().join(name);
-            std::fs::write(&path, TINY_PNG).unwrap();
+            // The images ARE the weight in this case, so they have to weigh:
+            // with 20-byte files the body is the system prompt and the text is
+            // what is left, which is the opposite case (encargo 35).
+            std::fs::write(&path, heavy_png(400 * 1024)).unwrap();
             images.push(path.to_string_lossy().into_owned());
         }
 
@@ -9395,6 +9617,310 @@ pub(crate) mod native_loop_tests {
             );
             assert!(inputs[1].messages[index + 1].images.is_empty());
         }
+        // A refusal the images explain is no ceiling for the TEXT: remembered,
+        // the next image-heavy request would compact the conversation before
+        // leaving, which is the 2026-11-11 failure (a 13%-full session
+        // emptied by a compaction that could not remove a single image byte).
+        assert_eq!(
+            crate::agent::remembered_request_body_ceiling("413-image-test"),
+            None,
+            "a body made heavy by images is not remembered as a text ceiling"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Encargo 35 (2026-11-13): a request refused for its SIZE whose weight is
+    // the text. Seventeen images had already become notes and the one left was
+    // 287 KB of a ~1,9 MB body: the notice told the person to read fewer
+    // screenshots while 463,7 k tokens of text were the weight.
+    // -------------------------------------------------------------------------
+
+    /// A provider with a byte ceiling on the body, the way a gateway that cuts
+    /// the request does. `limit` starts unset — every request is answered — and
+    /// is sealed by the test at the size of a request that went out, which is
+    /// exactly what a refusal teaches the agent.
+    struct BodyCeilingProvider {
+        inputs: Mutex<Vec<ChatInput>>,
+        refusals: Mutex<Vec<usize>>,
+        limit: Mutex<Option<usize>>,
+        scripts: Mutex<VecDeque<Vec<StreamEvent>>>,
+    }
+
+    impl BodyCeilingProvider {
+        fn new(scripts: Vec<Vec<StreamEvent>>) -> Self {
+            Self {
+                inputs: Mutex::new(Vec::new()),
+                refusals: Mutex::new(Vec::new()),
+                limit: Mutex::new(None),
+                scripts: Mutex::new(VecDeque::from(scripts)),
+            }
+        }
+
+        /// Refuse anything bigger than the last request that went out. The
+        /// numbers are the provider's own: system prompt plus message text.
+        fn seal_ceiling_at_last_request(&self) {
+            let size = byte_size(
+                self.inputs
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .expect("a request went out"),
+            );
+            *self.limit.lock().unwrap() = Some(size);
+        }
+
+        fn sizes(&self) -> Vec<usize> {
+            self.inputs.lock().unwrap().iter().map(byte_size).collect()
+        }
+
+        fn compaction_requests(&self) -> usize {
+            self.inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|input| input.system == crate::compaction::COMPACTION_PROMPT)
+                .count()
+        }
+    }
+
+    fn byte_size(input: &ChatInput) -> usize {
+        input.system.len()
+            + input
+                .messages
+                .iter()
+                .map(|message| message.content.len())
+                .sum::<usize>()
+    }
+
+    impl LlmProvider for BodyCeilingProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            let bytes = byte_size(&input);
+            self.inputs.lock().unwrap().push(input);
+            let limit = *self.limit.lock().unwrap();
+            let refused = matches!(limit, Some(limit) if bytes > limit);
+            let events = if refused {
+                self.refusals.lock().unwrap().push(bytes);
+                // The wording a gateway uses for bytes, which no token phrase
+                // matches: with images in the request this classified as
+                // `RequestTooLarge` and the turn stopped.
+                vec![StreamEvent::Error {
+                    message: "HTTP 413 (payload too large): length limit exceeded".into(),
+                }]
+            } else {
+                self.scripts
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| vec![done()])
+            };
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                for event in events {
+                    let _ = tx.send(event).await;
+                }
+            });
+            rx
+        }
+    }
+
+    const SCREENSHOT_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82";
+
+    /// ~360 KB of conversation with the window at 200 k tokens: about 45% of
+    /// it, like the 463,7 k of 1 M the report described. Nothing here makes the
+    /// token-based ladder fire.
+    fn seed_a_heavy_text_history(agent: &mut Agent) {
+        for n in 0..6 {
+            agent.history.push(ChatMessage::text(
+                "user",
+                &format!("{n}{}", "a".repeat(30_000)),
+            ));
+            agent.history.push(ChatMessage::text(
+                "assistant",
+                &format!("{n}{}", "b".repeat(30_000)),
+            ));
+        }
+    }
+
+    /// Encargo 35, point 2. The images are already as light as they go and the
+    /// request still does not fit: the text is what weighs, so the ordinary
+    /// summary runs once and the request is re-sent instead of stopping a
+    /// session that only gets heavier with every message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_refused_for_its_text_is_summarised_and_re_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let screenshot = dir.path().join("deck-01-welcome-es.png");
+        std::fs::write(&screenshot, SCREENSHOT_PNG).unwrap();
+
+        let provider = Arc::new(BodyCeilingProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "primera respuesta".into(),
+                },
+                done(),
+            ],
+            // The compaction summary, and then the answer to the re-sent
+            // request.
+            vec![
+                StreamEvent::Token {
+                    content: "<BRIEF>lo hablado hasta aquí</BRIEF>".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "sigo con ello".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .model_name("body-ceiling-by-text".into())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("too-large-by-text".into())
+            .context_window_tokens(200_000)
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        seed_a_heavy_text_history(&mut agent);
+
+        agent
+            .run_with_images("primera".into(), vec![])
+            .await
+            .unwrap();
+        // What just went out is what the provider will refuse from now on: the
+        // conversation only grows.
+        provider.seal_ceiling_at_last_request();
+
+        let shot = blazer_common::llm::ImageAttachment::from_path(
+            screenshot.to_string_lossy().into_owned(),
+        );
+        agent
+            .run_with_images("mira esta captura".into(), vec![shot])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.refusals.lock().unwrap().len(),
+            1,
+            "the provider refused the heavier body once"
+        );
+        assert_eq!(
+            provider.compaction_requests(),
+            1,
+            "and the ordinary summary was what came next"
+        );
+        assert_eq!(
+            agent.history.last().map(|message| message.content.as_str()),
+            Some("sigo con ello"),
+            "the turn went on after compacting: {:?}",
+            agent.history.last().map(|message| &message.content)
+        );
+        let sizes = provider.sizes();
+        assert!(
+            *sizes.last().unwrap() < sizes[1],
+            "the re-sent body is lighter than the refused one: {sizes:?}"
+        );
+    }
+
+    /// Encargo 35, point 3. A refusal is a measurement: the body that did not
+    /// fit is a ceiling for that provider, and a request at 85% of it is
+    /// compacted BEFORE it leaves — the provider never sees it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_known_byte_ceiling_compacts_before_the_request_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(BodyCeilingProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "primera respuesta".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "<BRIEF>lo hablado hasta aquí</BRIEF>".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "sigo con ello".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .model_name("body-ceiling-remembered".into())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("body-ceiling-remembered".into())
+            .context_window_tokens(200_000)
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        seed_a_heavy_text_history(&mut agent);
+
+        agent
+            .run_with_images("primera".into(), vec![])
+            .await
+            .unwrap();
+        let refused_body = *provider.sizes().last().unwrap();
+        // The tokens are nowhere near the window; only the bytes can act.
+        assert!(
+            agent.real_or_estimated_context_tokens()
+                < agent.compaction_config.max_context_tokens / 2,
+            "the token ladder must have nothing to say here"
+        );
+        // A ceiling 15% above the body that just went out: the next request
+        // lands at ~85% of it.
+        crate::agent::remember_request_body_ceiling(
+            &agent.image_budget_key(),
+            refused_body as u64 * 100 / 85,
+        );
+
+        agent
+            .run_with_images("y ahora sigo".into(), vec![])
+            .await
+            .unwrap();
+
+        assert!(
+            provider.refusals.lock().unwrap().is_empty(),
+            "the ceiling was respected: nothing had to be refused"
+        );
+        assert_eq!(
+            provider.compaction_requests(),
+            1,
+            "the summary ran before the request could leave"
+        );
+        let sizes = provider.sizes();
+        assert!(
+            sizes[1] < sizes[0],
+            "the first request of the second turn was already the summary: {sizes:?}"
+        );
+        assert!(
+            *sizes.last().unwrap() < refused_body,
+            "and the compacted body is lighter than the recorded ceiling: {sizes:?}"
+        );
+        assert_eq!(
+            agent.history.last().map(|message| message.content.as_str()),
+            Some("sigo con ello"),
+        );
     }
 }
 
@@ -13533,12 +14059,31 @@ mod tool_result_status_tests {
 
 #[cfg(test)]
 mod too_large_notice_tests {
-    use super::request_too_large_notice;
+    use super::{
+        PROVIDER_ERROR_EXCERPT_CHARS, TextWeightAction, provider_error_excerpt,
+        request_body_over_ceiling, request_text_is_the_weight, request_too_large_notice,
+    };
     use crate::tools::result_cap::Heaviest;
     use blazer_common::image_limits::TrimmedImages;
 
+    /// The 2026-11-13 request: seventeen images already turned into notes, one
+    /// 287 KB screenshot left, ~1,9 MB of body.
+    fn at_the_floor() -> TrimmedImages {
+        TrimmedImages {
+            kept_bytes: 280 * 1024,
+            kept_count: 1,
+            kept: vec![(
+                "E:\\tmp\\fenix-v16\\deck-01-welcome-es.png".to_string(),
+                287 * 1024,
+            )],
+            dropped: (0..17)
+                .map(|n| (format!("deck-{n:02}.png"), 300 * 1024))
+                .collect(),
+        }
+    }
+
     #[test]
-    fn a_413_without_images_names_the_message_that_weighs() {
+    fn a_refusal_without_images_names_the_message_that_weighs() {
         let heaviest = Heaviest {
             role: "tool",
             tool: Some("bash"),
@@ -13546,11 +14091,11 @@ mod too_large_notice_tests {
         };
         let text = request_too_large_notice(
             107 * 1024 * 1024,
+            "HTTP 413 (payload too large): length limit exceeded",
             Some(&heaviest),
             108 * 1024 * 1024,
             &TrimmedImages::default(),
-            4 * 1024 * 1024,
-            "deepseek",
+            TextWeightAction::CompactedAndRetried,
         );
         assert!(
             text.contains("'bash'") && text.contains("MB"),
@@ -13564,30 +14109,136 @@ mod too_large_notice_tests {
             !text.to_lowercase().contains("capturas"),
             "and no advice about screenshots either: {text}"
         );
+        assert!(
+            text.contains("se compactó (resumen)"),
+            "and it says the summary ran: {text}"
+        );
+    }
+
+    /// 2026-11-13: seventeen images had already become notes and the one left
+    /// was 287 KB of a ~1,9 MB body. The old notice answered that with
+    /// `maxRequestImageBytes` and "read fewer screenshots" — advice about the
+    /// one thing that was not the problem.
+    #[test]
+    fn images_already_at_the_floor_are_not_blamed_for_the_weight() {
+        let text = request_too_large_notice(
+            2 * 1024 * 1024,
+            "HTTP 413: rejected",
+            None,
+            1_500_000,
+            &at_the_floor(),
+            TextWeightAction::CompactedAndRetried,
+        );
+        assert!(text.contains("deck-01-welcome-es.png"), "{text}");
+        assert!(
+            text.contains("bajar el presupuesto de imágenes no la habría salvado"),
+            "the images are cleared with their weight, not blamed: {text}"
+        );
+        assert!(!text.contains("maxRequestImageBytes"), "{text}");
+        assert!(!text.to_lowercase().contains("capturas"), "{text}");
+        assert!(
+            text.contains("Pasaron a nota 17 imagen(es)"),
+            "the images that did not travel are still listed: {text}"
+        );
+        assert!(
+            text.contains("\n- E:\\tmp\\fenix-v16\\deck-01-welcome-es.png"),
+            "the sentence and its list are separated: {text}"
+        );
+    }
+
+    /// Point 1: without the provider's own words, a full context window and a
+    /// body of bytes read identically — the two explanations the report could
+    /// not tell apart.
+    #[test]
+    fn the_notice_carries_the_provider_own_words() {
+        let raw = "HTTP 400 (invalid_parameter_error): Range of input length should be [1, 262144]";
+        let text = request_too_large_notice(
+            2 * 1024 * 1024,
+            raw,
+            None,
+            1_500_000,
+            &TrimmedImages::default(),
+            TextWeightAction::NothingToCompact,
+        );
+        assert!(text.contains(raw), "{text}");
+        assert!(text.contains("no había nada que compactar"), "{text}");
+    }
+
+    /// The raw body can be a megabyte of JSON with newlines in it. The notice
+    /// keeps the status line and cuts the rest.
+    #[test]
+    fn a_long_error_is_flattened_to_one_line_and_cut_short() {
+        let raw = format!("HTTP 413:\n payload too large\n{}", "x".repeat(1000));
+        let excerpt = provider_error_excerpt(&raw);
+        assert_eq!(excerpt.lines().count(), 1, "{excerpt}");
+        assert!(
+            excerpt.starts_with("HTTP 413: payload too large xxx"),
+            "{excerpt}"
+        );
+        assert!(excerpt.ends_with('…'), "{excerpt}");
+        assert_eq!(
+            excerpt.chars().count(),
+            PROVIDER_ERROR_EXCERPT_CHARS + 1,
+            "300 characters plus the ellipsis"
+        );
     }
 
     #[test]
-    fn a_413_with_images_still_talks_about_the_image_budget() {
-        let images = TrimmedImages {
-            kept_bytes: 1024 * 1024,
-            kept_count: 1,
-            kept: vec![("shot.png".to_string(), 1024 * 1024)],
-            dropped: vec![],
-        };
-        let text = request_too_large_notice(
-            9 * 1024 * 1024,
-            None,
-            200 * 1024,
-            &images,
-            4 * 1024 * 1024,
-            "deepseek",
+    fn a_short_error_is_not_shortened() {
+        assert_eq!(
+            provider_error_excerpt("HTTP 413: rejected"),
+            "HTTP 413: rejected"
         );
-        assert!(text.contains("shot.png"), "{text}");
-        assert!(text.contains("maxRequestImageBytes"), "{text}");
-        // The old text ran "adjuntas" into "El historial" with nothing between.
+        assert_eq!(provider_error_excerpt(""), "");
+    }
+
+    /// The rule that replaces "read fewer screenshots": once the images cannot
+    /// be the cause, the text is.
+    #[test]
+    fn the_weight_is_the_text_once_the_images_are_at_the_floor() {
+        assert!(request_text_is_the_weight(true, 0, 4 * 1024 * 1024));
+        assert!(request_text_is_the_weight(true, 512 * 1024, 512 * 1024));
+    }
+
+    #[test]
+    fn the_weight_is_the_text_when_the_images_are_under_half_the_body() {
+        // The reported case: ~400 KB of image inside ~1,9 MB.
+        assert!(request_text_is_the_weight(false, 400_000, 1_900_000));
+        // Exactly half is not "less than half".
+        assert!(!request_text_is_the_weight(false, 500, 1000));
+        assert!(request_text_is_the_weight(false, 499, 1000));
+    }
+
+    #[test]
+    fn images_heavier_than_half_the_body_keep_the_image_ladder() {
+        assert!(!request_text_is_the_weight(
+            false,
+            3 * 1024 * 1024,
+            4 * 1024 * 1024
+        ));
+        assert!(!request_text_is_the_weight(
+            false,
+            8 * 1024 * 1024,
+            9 * 1024 * 1024
+        ));
+    }
+
+    /// Point 3: a refusal sets a ceiling, and 80% of it is the point to
+    /// compact before sending.
+    #[test]
+    fn a_body_past_eighty_percent_of_a_known_ceiling_is_compacted() {
+        let ceiling = 1_900_000;
         assert!(
-            text.contains("1 imagen(es) adjunta(s):\n"),
-            "the sentence and its list are separated: {text}"
+            request_body_over_ceiling(1_615_001, ceiling),
+            "85% is past it"
+        );
+        assert!(
+            !request_body_over_ceiling(1_520_000, ceiling),
+            "exactly 80% is not"
+        );
+        assert!(
+            !request_body_over_ceiling(2_000_000, 0),
+            "no remembered ceiling means no rule"
         );
     }
 }
