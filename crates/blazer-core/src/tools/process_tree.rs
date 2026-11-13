@@ -278,6 +278,61 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
+/// The ways a process is told to leave from outside: its terminal window was
+/// closed (SIGHUP) or somebody asked it to stop (SIGTERM, which is also what
+/// `docker stop` sends).
+///
+/// Both end the process on the spot by default, before `stop_all` can run. That
+/// was survivable while commands lived in the caller's group — the terminal's
+/// hangup reached them too. In groups of their own they are out of its reach,
+/// so the process has to hear the signal itself and stop them before leaving.
+///
+/// Listening replaces the default action from that moment on: whoever listens
+/// is responsible for exiting once `received` resolves.
+pub struct QuitSignals {
+    #[cfg(unix)]
+    hangup: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    terminate: Option<tokio::signal::unix::Signal>,
+}
+
+impl QuitSignals {
+    pub fn listen() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Self {
+                hangup: signal(SignalKind::hangup()).ok(),
+                terminate: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// Resolves when the process has been asked to leave. Never resolves where
+    /// there is nothing to listen to.
+    pub async fn received(&mut self) {
+        #[cfg(unix)]
+        {
+            async fn next(signal: &mut Option<tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+            tokio::select! {
+                _ = next(&mut self.hangup) => {}
+                _ = next(&mut self.terminate) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await;
+    }
+}
+
 /// Stop every command still running: politely first, then not. Called when the
 /// client or the server goes away — a background task the model started on
 /// purpose is not followable any more once Blazer is gone, and a build left
@@ -317,6 +372,23 @@ pub async fn stop_all() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Closing the terminal window is a SIGHUP. Commands used to share the
+    /// TUI's group and died with it; in groups of their own they would outlive
+    /// the window unless the process hears the signal and stops them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_terminal_is_heard_as_a_request_to_quit() {
+        let mut quit = QuitSignals::listen();
+        // SAFETY: no pointers. The listener above replaced the default action,
+        // so the signal no longer ends this process.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGHUP);
+        }
+        tokio::time::timeout(Duration::from_secs(2), quit.received())
+            .await
+            .expect("a hangup must be reported, not ignored");
+    }
 
     #[cfg(unix)]
     #[tokio::test]

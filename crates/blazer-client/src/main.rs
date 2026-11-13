@@ -234,6 +234,18 @@ async fn main() -> Result<()> {
     )));
     let mut terminal = Terminal::new(backend)?;
 
+    // The window was closed or the process was asked to stop: neither goes
+    // through the teardown below, and the commands the tools started no longer
+    // share this process's group, so the terminal's hangup does not reach them.
+    // Stop them here before leaving.
+    let mut quit = blazer_core::tools::process_tree::QuitSignals::listen();
+    tokio::spawn(async move {
+        quit.received().await;
+        blazer_core::tools::process_tree::stop_all().await;
+        let _ = disable_raw_mode();
+        std::process::exit(1);
+    });
+
     // Run app
     let res = if demo_mode {
         #[cfg(feature = "demo")]
