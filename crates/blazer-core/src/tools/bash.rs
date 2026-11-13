@@ -17,6 +17,28 @@ const MAX_OUTPUT_LINES: usize = 200;
 // How many lines to show at the head and tail of truncated output
 const HEAD_LINES: usize = 20;
 const TAIL_LINES: usize = 80;
+/// Most bytes of command output one result hands to the model. A line count
+/// alone is no limit: a minified file, a binary or a progress bar is one line
+/// of any size. OpenCode cuts at the same 50 KiB.
+pub(crate) const MAX_OUTPUT_BYTES: usize = 50 * 1024;
+
+/// Cut `text` to [`MAX_OUTPUT_BYTES`], keeping its start and (mostly) its end,
+/// where a command says how it finished. The note in the middle says how much
+/// is missing; the caller's footer says where the whole text is.
+pub(crate) fn cap_output_bytes(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= MAX_OUTPUT_BYTES {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let head_end = text.floor_char_boundary(MAX_OUTPUT_BYTES / 5);
+    let tail_start = text.ceil_char_boundary(text.len() - MAX_OUTPUT_BYTES * 4 / 5);
+    let omitted = tail_start - head_end;
+    std::borrow::Cow::Owned(format!(
+        "{}\n\n...[{omitted} bytes omitted: the output was {} bytes]...\n\n{}",
+        &text[..head_end],
+        text.len(),
+        &text[tail_start..]
+    ))
+}
 
 // Footers appended by the harness, not printed by the command. The path and
 // the line count inside them change on every call, so anything that compares
@@ -258,6 +280,8 @@ async fn run_git_with_timeout(
                 });
             }
             // The backup was saved even though git failed; say so, it may matter.
+            // A failed `git diff` or `git log -p` can print as much as a good one.
+            let raw = cap_output_bytes(&raw);
             match backup_note {
                 Some(note) => Err(anyhow::anyhow!("Git command failed: {raw}\n\n{note}")),
                 None => Err(anyhow::anyhow!("Git command failed: {}", raw)),
@@ -617,8 +641,11 @@ async fn run_foreground_with_log(
                 Err(e) => format!("[read_after error: {}]", e),
             }
         };
+        // `read_after` is the model's own filter, and `cat` is a filter too:
+        // what it prints is cut like any other output.
         Ok(format!(
-            "{result}\n{FULL_LOG_FOOTER_PREFIX}{}",
+            "{}\n{FULL_LOG_FOOTER_PREFIX}{}",
+            cap_output_bytes(&result),
             log_path.display()
         ))
     } else {
@@ -628,9 +655,10 @@ async fn run_foreground_with_log(
         let lines: Vec<&str> = content.lines().collect();
         let tail_start = lines.len().saturating_sub(20);
         let tail = lines[tail_start..].join("\n");
+        // Twenty lines are not twenty short lines.
         Ok(format!(
             "{}\n{} ({} total lines). Use Bash with read_after to filter.]",
-            tail,
+            cap_output_bytes(&tail),
             LOG_FOOTER_PREFIX,
             lines.len()
         ))
@@ -845,15 +873,15 @@ async fn execute_with_timeout(
 // Output truncation — saves full output to ~/.blazer/tmp/{uuid}.txt when long
 // =============================================================================
 
-/// Returns a truncated view of `output` when it exceeds MAX_OUTPUT_LINES.
-/// The full output is persisted to ~/.blazer/tmp/ so the agent can read it
-/// later with ReadFile + offset/limit.
+/// Returns a truncated view of `output` when it exceeds MAX_OUTPUT_LINES or
+/// MAX_OUTPUT_BYTES. The full output is persisted to ~/.blazer/tmp/ so the
+/// agent can read it later with ReadFile + offset/limit.
 pub(crate) async fn truncate_if_long(output: String) -> anyhow::Result<String> {
     // The spill is a file anyone can read later: mask credentials BEFORE the
     // text is split or written, not only in what is handed back.
     let output = super::secrets::redact(&output).into_owned();
     let lines: Vec<&str> = output.lines().collect();
-    if lines.len() <= MAX_OUTPUT_LINES {
+    if lines.len() <= MAX_OUTPUT_LINES && output.len() <= MAX_OUTPUT_BYTES {
         return Ok(output);
     }
 
@@ -866,14 +894,21 @@ pub(crate) async fn truncate_if_long(output: String) -> anyhow::Result<String> {
     }
     tokio::fs::write(&tmp_path, &output).await?;
 
-    let head = lines[..HEAD_LINES].join("\n");
-    let tail = lines[total - TAIL_LINES..].join("\n");
-    let omitted = total - HEAD_LINES - TAIL_LINES;
+    // Lines first, then bytes: the lines that are kept can still be enormous.
+    let by_lines = if total > MAX_OUTPUT_LINES {
+        let head = lines[..HEAD_LINES].join("\n");
+        let tail = lines[total - TAIL_LINES..].join("\n");
+        let omitted = total - HEAD_LINES - TAIL_LINES;
+        format!("{head}\n\n...[{omitted} lines omitted]...\n\n{tail}")
+    } else {
+        lines.join("\n")
+    };
 
     Ok(format!(
-        "{head}\n\n...[{omitted} lines omitted]...\n\n{tail}\n\n\
+        "{view}\n\n\
         {TRUNCATED_FOOTER_PREFIX}{total} lines total. \
         Full output saved to {path} — use ReadFile with offset/limit to navigate.]",
+        view = cap_output_bytes(&by_lines),
         path = tmp_path.display()
     ))
 }
@@ -1209,6 +1244,87 @@ mod tests {
         assert!(
             !result.contains("being used by another process"),
             "the child and a nested Out-File must not race for the log: {result}"
+        );
+    }
+
+    /// Seen live 2026-11-13 on Windows: one command handed back ~107 MB. The
+    /// cut was counted in lines only, so a few enormous lines went whole into
+    /// the history, the emergency compaction could not shrink them and the
+    /// provider refused the request. No single result may be that big.
+    fn fits_in_one_result(result: &str) -> bool {
+        // The cut text plus the notes and footers the harness adds around it.
+        result.len() <= MAX_OUTPUT_BYTES + 1024
+    }
+
+    #[test]
+    fn a_long_text_keeps_its_start_and_its_end_and_says_what_it_dropped() {
+        let text = format!("INICIO{}FINAL", "é".repeat(MAX_OUTPUT_BYTES));
+
+        let cut = cap_output_bytes(&text);
+
+        assert!(cut.len() <= MAX_OUTPUT_BYTES + 200, "{} bytes", cut.len());
+        assert!(cut.starts_with("INICIO"), "the start is kept");
+        assert!(cut.ends_with("FINAL"), "the end is kept");
+        assert!(
+            cut.contains("bytes omitted"),
+            "the model has to know something is missing"
+        );
+        // A text that already fits is handed back untouched.
+        assert_eq!(cap_output_bytes("corto"), "corto");
+    }
+
+    #[tokio::test]
+    async fn one_enormous_line_is_cut_even_when_the_line_count_is_small() {
+        let raw = format!("cabecera\n{}\ncola", "x".repeat(5 * 1024 * 1024));
+
+        let result = truncate_if_long(raw).await.unwrap();
+
+        assert!(fits_in_one_result(&result), "{} bytes", result.len());
+        assert!(result.starts_with("cabecera"));
+        assert!(
+            result.contains("Full output saved to"),
+            "the whole text must still be reachable: {}",
+            &result[result.len().saturating_sub(300)..]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_tail_of_the_log_is_capped_in_bytes_not_only_in_lines() {
+        let args = BashArgs {
+            command: "head -c 400000 /dev/zero | tr '\\0' 'x'; echo; echo fin".to_string(),
+            read_after: None,
+            background: false,
+            cwd: None,
+            description: None,
+            timeout_ms: None,
+        };
+
+        let result = execute_bash_with_log(&args).await.unwrap();
+
+        assert!(fits_in_one_result(&result), "{} bytes", result.len());
+        assert!(result.contains("fin"), "the end of the output is kept");
+        assert!(result.contains(LOG_FOOTER_PREFIX), "the log is still named");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_read_after_prints_is_capped_in_bytes_too() {
+        let args = BashArgs {
+            command: "head -c 400000 /dev/zero | tr '\\0' 'x'; echo; echo fin".to_string(),
+            read_after: Some("cat".to_string()),
+            background: false,
+            cwd: None,
+            description: None,
+            timeout_ms: None,
+        };
+
+        let result = execute_bash_with_log(&args).await.unwrap();
+
+        assert!(fits_in_one_result(&result), "{} bytes", result.len());
+        assert!(
+            result.contains(FULL_LOG_FOOTER_PREFIX),
+            "the log is still named"
         );
     }
 
