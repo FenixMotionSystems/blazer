@@ -38,14 +38,14 @@ fn live() -> &'static Mutex<std::collections::HashSet<u32>> {
 }
 
 fn register(pid: u32) {
-    live()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(pid);
+    live().lock().unwrap_or_else(|e| e.into_inner()).insert(pid);
 }
 
 fn unregister(pid: u32) {
-    live().lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
+    live()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&pid);
 }
 
 /// `cmd` runs in a group of its own, so its children can be signalled together
@@ -153,6 +153,81 @@ pub fn signal_session(pid: u32, polite: bool) {
     signal_group(pid, if polite { Kill::Term } else { Kill::Kill });
 }
 
+/// Every command Blazer starts belongs to one Job Object with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so Windows takes the whole tree down
+/// when this process goes — however it goes.
+///
+/// On Unix the process hears the terminal's hangup and stops the commands
+/// itself ([`QuitSignals`]). On Windows, closing the window sends
+/// CTRL_CLOSE_EVENT and then kills the process a few seconds later: a listener
+/// can use that grace to ask nicely, but nothing survives a crash or Task
+/// Manager. A job does: when its last handle closes — which happens when the
+/// process dies, whatever killed it — Windows terminates every process still
+/// in it.
+#[cfg(target_os = "windows")]
+mod job {
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    /// The job, created on first use. `None` means the system refused to make
+    /// one: commands then run exactly as they did before, which is no worse.
+    fn handle() -> Option<HANDLE> {
+        static JOB: OnceLock<Option<usize>> = OnceLock::new();
+        JOB.get_or_init(|| {
+            // SAFETY: no pointers to our memory are handed over; the limits
+            // struct is only read by the call.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &limits as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if set == 0 {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                // Deliberately never closed: the handle has to outlive every
+                // process in the job, and closing it is what ends the job.
+                Some(job as usize)
+            }
+        })
+        .map(|handle| handle as HANDLE)
+    }
+
+    /// Put `pid` in the job. A child that starts its own children before this
+    /// call could put one outside the job; the window is the few instructions
+    /// between `spawn` and here.
+    pub fn assign(pid: u32) {
+        let Some(job) = handle() else { return };
+        // SAFETY: handles are plain values; the process handle is closed below
+        // and the job handle is the one kept alive on purpose.
+        unsafe {
+            let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid);
+            if process.is_null() {
+                return;
+            }
+            let _ = AssignProcessToJobObject(job, process);
+            let _ = CloseHandle(process);
+        }
+    }
+}
+
 fn signal_tree(pid: u32, how: Kill) {
     signal_group(pid, how);
 }
@@ -174,6 +249,10 @@ impl ChildTree {
         let pid = child.id();
         if let Some(pid) = pid {
             register(pid);
+            // Windows: the job takes this process, and everything it starts,
+            // down with Blazer however Blazer dies. See `job`.
+            #[cfg(target_os = "windows")]
+            job::assign(pid);
         }
         Ok(Self { child, pid })
     }
@@ -199,11 +278,8 @@ impl ChildTree {
     pub async fn wait_with_output(&mut self) -> std::io::Result<Output> {
         let stdout = self.child.stdout.take();
         let stderr = self.child.stderr.take();
-        let (status, stdout, stderr) = tokio::try_join!(
-            self.child.wait(),
-            read_all(stdout),
-            read_all(stderr)
-        )?;
+        let (status, stdout, stderr) =
+            tokio::try_join!(self.child.wait(), read_all(stdout), read_all(stderr))?;
         self.forget();
         Ok(Output {
             status,
@@ -246,16 +322,83 @@ impl Drop for ChildTree {
     }
 }
 
+/// Most bytes one stream may hold in memory, however much the command prints.
+///
+/// `read_to_end` on a pipe grew with the output: a command that prints two
+/// gigabytes was two gigabytes in the TUI's heap before anything cut it to the
+/// model's 50 KiB. The head is kept small because a command says what it is
+/// doing in the first lines, the tail is where it says how it ended.
+const MAX_STREAM_BYTES: usize = 1024 * 1024;
+const STREAM_HEAD_BYTES: usize = MAX_STREAM_BYTES / 4;
+
+/// Collects a stream without ever holding more than [`MAX_STREAM_BYTES`],
+/// counting what it throws away.
+#[derive(Default)]
+struct CappedStream {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: usize,
+}
+
+impl CappedStream {
+    fn push(&mut self, mut chunk: &[u8]) {
+        let room = STREAM_HEAD_BYTES.saturating_sub(self.head.len());
+        if room > 0 {
+            let take = room.min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+        }
+        if chunk.is_empty() {
+            return;
+        }
+        let tail_cap = MAX_STREAM_BYTES - STREAM_HEAD_BYTES;
+        for &byte in chunk {
+            if self.tail.len() == tail_cap {
+                self.tail.pop_front();
+                self.dropped += 1;
+            }
+            self.tail.push_back(byte);
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        if self.dropped == 0 {
+            let mut out = self.head;
+            out.extend(self.tail);
+            return out;
+        }
+        let mut out = self.head;
+        out.extend_from_slice(
+            format!(
+                "\n\n...[{dropped} bytes discarded: the command printed more than {} KiB. \
+                 Run it with a filter (grep, tail, a log file) to see the rest.]...\n\n",
+                MAX_STREAM_BYTES / 1024,
+                dropped = self.dropped
+            )
+            .as_bytes(),
+        );
+        out.extend(self.tail);
+        out
+    }
+}
+
 async fn read_all<R>(reader: Option<R>) -> std::io::Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt;
-    let mut out = Vec::new();
+    let mut out = CappedStream::default();
     if let Some(mut reader) = reader {
-        reader.read_to_end(&mut out).await?;
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = reader.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            out.push(&chunk[..read]);
+        }
     }
-    Ok(out)
+    Ok(out.finish())
 }
 
 /// `SIGKILL` the group with `pid`. For callers that only kept the pid — the
@@ -294,6 +437,12 @@ pub struct QuitSignals {
     hangup: Option<tokio::signal::unix::Signal>,
     #[cfg(unix)]
     terminate: Option<tokio::signal::unix::Signal>,
+    /// Windows has neither: closing the console window sends
+    /// CTRL_CLOSE_EVENT, which `ctrl_close` reports. The Job Object is what
+    /// takes the commands down with the process (see `job`); this only lets us
+    /// ask them nicely in the few seconds Windows grants before it kills us.
+    #[cfg(windows)]
+    close: Option<tokio::signal::windows::CtrlClose>,
 }
 
 impl QuitSignals {
@@ -306,7 +455,13 @@ impl QuitSignals {
                 terminate: signal(SignalKind::terminate()).ok(),
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Self {
+                close: tokio::signal::windows::ctrl_close().ok(),
+            }
+        }
+        #[cfg(all(not(unix), not(windows)))]
         Self {}
     }
 
@@ -328,7 +483,14 @@ impl QuitSignals {
                 _ = next(&mut self.terminate) => {}
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        match self.close.as_mut() {
+            Some(close) => {
+                close.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+        #[cfg(all(not(unix), not(windows)))]
         std::future::pending::<()>().await;
     }
 }
@@ -388,6 +550,34 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), quit.received())
             .await
             .expect("a hangup must be reported, not ignored");
+    }
+
+    /// A command that prints megabytes must not become megabytes of heap before
+    /// the 50 KiB cut: the stream is capped as it arrives. On 2026-11-13 a
+    /// 107 MB `bash` result went through here whole.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_prints_a_lot_is_read_capped() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 3000000 /dev/zero | tr '\\0' 'x'; echo FINAL"]);
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        let mut tree = ChildTree::spawn(cmd).unwrap();
+        let output = tree.wait_with_output().await.unwrap();
+        assert!(
+            output.stdout.len() <= MAX_STREAM_BYTES + 1024,
+            "{} bytes were read into memory",
+            output.stdout.len()
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("bytes discarded"),
+            "the cut says what it dropped"
+        );
+        assert!(
+            text.trim_end().ends_with("FINAL"),
+            "the end of the output is what survives"
+        );
     }
 
     #[cfg(unix)]
