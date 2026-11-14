@@ -232,6 +232,11 @@ pub struct ToolExecutor {
     persistent_shell: Mutex<Option<PersistentShell>>,
     search_keys: std::sync::Mutex<web::SearchKeys>,
     server_tool_base_url: std::sync::Mutex<Option<String>>,
+    /// The account credential this caller uses to talk to blazer-server (the
+    /// same one the relay and session sync use). Server-side tools forward it
+    /// so a TUI on another machine does not need the server's internal token.
+    /// Never logged, never formatted into an error: only sent as a bearer.
+    server_auth_token: std::sync::Mutex<Option<String>>,
     /// Zone A `web_fetch` spill mode (`[tools.web] fetch_mode`). Context = legacy.
     web_fetch_mode: std::sync::Mutex<web::WebFetchMode>,
     /// Where spilled pages land; None → direct-mode `~/.blazer/tmp/web_fetch/`.
@@ -481,6 +486,31 @@ fn resolve_local_workspace_path(raw: &str, policy: &HostPathPolicy) -> Option<Pa
     })
 }
 
+/// Where `git` runs. Relative paths mean the same as in every other local
+/// tool: relative to the workspace root, not to whatever directory the TUI
+/// process happened to be started from. A path that is not a directory is
+/// refused here, with the path in the message, instead of surfacing git's
+/// bare `No such file or directory (os error 2)`.
+fn resolve_git_cwd(raw: &str, policy: Option<&HostPathPolicy>) -> anyhow::Result<PathBuf> {
+    let raw_path = PathBuf::from(raw);
+    let path = if raw_path.is_absolute() {
+        raw_path
+    } else if let Some(root) = policy.and_then(|policy| policy.workspace_root.clone()) {
+        root.join(raw_path)
+    } else {
+        raw_path
+    };
+    let path = normalize_path(&path)?;
+    if !path.is_dir() {
+        return Err(anyhow::anyhow!(
+            "git cwd '{}' is not a directory (resolved to {})",
+            raw,
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
 fn sanitize_args_for_host_policy(
     tool: &ToolType,
     args: &serde_json::Value,
@@ -620,6 +650,35 @@ fn sanitize_args_for_host_policy(
     Ok(sanitized)
 }
 
+/// First 200 characters of a remote response body. Enough to tell a proxy
+/// error from a JSON contract change without dumping a whole HTML page into
+/// the model's context.
+fn remote_body_excerpt(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return "(empty body)".to_string();
+    }
+    trimmed.chars().take(200).collect()
+}
+
+/// The status the server answered plus an excerpt of what it said. 401/403 get
+/// the one hint that actually fixes them from a TUI: the credential is wrong,
+/// and `/server` is where it is checked.
+fn remote_http_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let code = status.as_u16();
+    let detail = if body.trim().is_empty() {
+        " (empty body)".to_string()
+    } else {
+        format!(": {}", remote_body_excerpt(body))
+    };
+    let hint = if code == 401 || code == 403 {
+        " The account credential was rejected; check it with /server."
+    } else {
+        ""
+    };
+    anyhow::anyhow!("Remote blazer-server answered HTTP {code}{detail}.{hint}")
+}
+
 fn available_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<String>> {
     let manifest = manifest?;
     let value = serde_json::from_str::<serde_json::Value>(manifest).ok()?;
@@ -750,6 +809,7 @@ impl ToolExecutor {
             search_keys: std::sync::Mutex::new(web::SearchKeys::new()),
             notice_tx: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
+            server_auth_token: std::sync::Mutex::new(None),
             web_fetch_mode: std::sync::Mutex::new(web::WebFetchMode::Context),
             web_fetch_dir: std::sync::Mutex::new(None),
             web_search_filter: std::sync::Mutex::new(None),
@@ -778,6 +838,7 @@ impl ToolExecutor {
             search_keys: std::sync::Mutex::new(web::SearchKeys::new()),
             notice_tx: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
+            server_auth_token: std::sync::Mutex::new(None),
             web_fetch_mode: std::sync::Mutex::new(web::WebFetchMode::Context),
             web_fetch_dir: std::sync::Mutex::new(None),
             web_search_filter: std::sync::Mutex::new(None),
@@ -860,6 +921,20 @@ impl ToolExecutor {
         *self.server_tool_base_url.lock().unwrap() = base_url
             .map(|value| value.trim().trim_end_matches('/').to_string())
             .filter(|value| !value.is_empty());
+    }
+
+    /// The account credential for calls to `/api/tools/execute`. When it is
+    /// absent, `BLAZER_INTERNAL_TOKEN` is the fallback (a caller that is the
+    /// server itself).
+    pub fn set_server_auth_token(&self, token: Option<String>) {
+        *self.server_auth_token.lock().unwrap() = token
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn server_auth_token_for_test(&self) -> Option<String> {
+        self.server_auth_token.lock().unwrap().clone()
     }
 
     pub fn set_knowledge_search(&self, ks: Option<Arc<dyn KnowledgeSearch>>) {
@@ -1030,30 +1105,48 @@ impl ToolExecutor {
                 session_id: policy.as_ref().and_then(|p| p.session_id.clone()),
                 research_run: policy.as_ref().and_then(|p| p.research_run.clone()),
             });
-        if let Some(token) = internal_server_token() {
+        if let Some(token) = self
+            .server_auth_token
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(internal_server_token)
+        {
             request = request.bearer_auth(token);
         }
         let response = request.send().await.map_err(|e| {
             anyhow::anyhow!("Failed to reach remote blazer-server tool runtime: {}", e)
         })?;
 
+        // Read the status BEFORE the body: a 401 comes back with no body at
+        // all, and parsing that as JSON produced "invalid tool response: error
+        // decoding response body", which hid the real cause (no credential).
         let status = response.status();
-        let payload = response
-            .json::<RemoteToolExecuteResponse>()
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "Remote blazer-server returned an invalid tool response: {}",
-                    e
-                )
-            })?;
+        let body = response.text().await.map_err(|e| {
+            anyhow::anyhow!(
+                "Remote blazer-server answered HTTP {} but its body could not be read: {}",
+                status.as_u16(),
+                e
+            )
+        })?;
+        if !status.is_success() {
+            return Err(remote_http_error(status, &body));
+        }
+        let payload = serde_json::from_str::<RemoteToolExecuteResponse>(&body).map_err(|e| {
+            anyhow::anyhow!(
+                "Remote blazer-server returned an invalid tool response (HTTP {}): {}. Body: {}",
+                status.as_u16(),
+                e,
+                remote_body_excerpt(&body)
+            )
+        })?;
 
-        if !status.is_success() || !payload.success {
+        if !payload.success {
             return Err(anyhow::anyhow!(
                 "{}",
                 payload.error.unwrap_or_else(|| format!(
                     "Remote tool execution failed with HTTP {}",
-                    status
+                    status.as_u16()
                 ))
             ));
         }
@@ -1228,18 +1321,18 @@ impl ToolExecutor {
                         .await
                 } else {
                     let mut git_args = args.clone();
-                    if git_args.get("cwd").is_none() {
-                        if let Some(root) = HostPathPolicy::from_manifest(
-                            effective.as_deref(),
-                        )
-                        .and_then(|policy| policy.workspace_root)
-                        {
-                            if let Some(obj) = git_args.as_object_mut() {
-                                obj.insert(
-                                    "cwd".to_string(),
-                                    serde_json::Value::String(root.display().to_string()),
-                                );
-                            }
+                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
+                    let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
+                        Some(raw) => Some(resolve_git_cwd(raw, policy.as_ref())?),
+                        // Same default as bash: the workspace root.
+                        None => policy.and_then(|policy| policy.workspace_root),
+                    };
+                    if let Some(cwd) = cwd {
+                        if let Some(obj) = git_args.as_object_mut() {
+                            obj.insert(
+                                "cwd".to_string(),
+                                serde_json::Value::String(cwd.display().to_string()),
+                            );
                         }
                     }
                     bash::execute_git(&git_args, self.injection_tx.clone(), cancel.clone()).await
@@ -2866,5 +2959,343 @@ mod task_output_tests {
     fn task_output_offset_still_pages_when_there_is_no_query() {
         let raw = "l1\nl2\nl3\nl4";
         assert_eq!(task_output_window(raw, 2, None, 0), "l3\nl4");
+    }
+}
+
+/// The transport between a TUI in `server` mode and `/api/tools/execute`:
+/// which credential goes on the wire, and what the error says when the server
+/// refuses or the body is not what we expect.
+#[cfg(test)]
+mod remote_tool_transport_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// `BLAZER_INTERNAL_TOKEN` is process-global; tests that change it must not
+    /// overlap each other.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct RestoreEnv {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn set_env(key: &'static str, value: Option<&str>) -> RestoreEnv {
+        let previous = std::env::var(key).ok();
+        match value {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+        RestoreEnv { key, previous }
+    }
+
+    /// Serves one canned reply for every request and records the raw request
+    /// head (request line + headers) so a test can inspect `Authorization`.
+    async fn mock_reply(
+        status: &'static str,
+        content_type: &'static str,
+        body: String,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = Arc::clone(&log);
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head_end, content_len) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (pos + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + content_len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    log.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..head_end]).to_string());
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn executor(base: &str) -> ToolExecutor {
+        let executor = ToolExecutor::new_with_host_capabilities(None, None);
+        executor.set_server_tool_base_url(Some(base.to_string()));
+        executor
+    }
+
+    fn last_head(seen: &Arc<Mutex<Vec<String>>>) -> String {
+        seen.lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the mock server saw no request")
+    }
+
+    #[tokio::test]
+    async fn the_remote_tool_call_uses_the_account_credential() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        // No internal token and no account credential: the old bug — a request
+        // with no Authorization at all.
+        let _env = set_env("BLAZER_INTERNAL_TOKEN", None);
+        let (base, seen) = mock_reply(
+            "200 OK",
+            "application/json",
+            r#"{"success":true,"output":"search ok"}"#.to_string(),
+        )
+        .await;
+
+        let executor = executor(&base);
+        let out = executor
+            .execute(ToolType::WebSearch, serde_json::json!({"query": "rust"}))
+            .await
+            .unwrap();
+        assert_eq!(out.output, "search ok");
+        let head = last_head(&seen).to_lowercase();
+        assert!(
+            !head.contains("authorization:"),
+            "without a credential the request must not carry one: {head}"
+        );
+
+        // With the account credential (the one the TUI uses for the relay and
+        // sync) the request authenticates as that account.
+        executor.set_server_auth_token(Some("account-credential".to_string()));
+        executor
+            .execute(ToolType::WebSearch, serde_json::json!({"query": "rust"}))
+            .await
+            .unwrap();
+        let head = last_head(&seen).to_lowercase();
+        assert!(
+            head.contains("authorization: bearer account-credential"),
+            "the account credential must travel as a bearer token: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_internal_token_remains_a_fallback_when_there_is_no_account_credential() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let _env = set_env("BLAZER_INTERNAL_TOKEN", Some("internal-fallback-token"));
+        let (base, seen) = mock_reply(
+            "200 OK",
+            "application/json",
+            r#"{"success":true,"output":"search ok"}"#.to_string(),
+        )
+        .await;
+
+        let executor = executor(&base);
+        executor
+            .execute(ToolType::WebSearch, serde_json::json!({"query": "rust"}))
+            .await
+            .unwrap();
+        let head = last_head(&seen).to_lowercase();
+        assert!(
+            head.contains("authorization: bearer internal-fallback-token"),
+            "the server-hosted caller still authenticates with its internal token: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_401_with_an_empty_body_says_the_credential_was_rejected() {
+        let (base, _seen) = mock_reply("401 Unauthorized", "text/plain", String::new()).await;
+        let executor = executor(&base);
+        let error = executor
+            .execute(ToolType::WebSearch, serde_json::json!({"query": "rust"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("401"), "the status is missing: {error}");
+        assert!(
+            error.to_lowercase().contains("empty body"),
+            "an empty body must be named as such: {error}"
+        );
+        assert!(
+            error.contains("credential") && error.contains("/server"),
+            "401 must point at the credential and /server: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_502_reports_its_status_and_the_first_200_characters() {
+        let long = format!("Bad Gateway: upstream said no. {}", "detail ".repeat(40));
+        let (base, _seen) = mock_reply("502 Bad Gateway", "text/plain", long.clone()).await;
+        let executor = executor(&base);
+        let error = executor
+            .execute(ToolType::WebSearch, serde_json::json!({"query": "rust"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("502"), "the status is missing: {error}");
+        assert!(
+            error.contains("Bad Gateway: upstream said no."),
+            "the body excerpt is missing: {error}"
+        );
+        let excerpt: String = long.chars().take(200).collect();
+        assert!(
+            error.contains(&excerpt),
+            "the excerpt must be the first 200 characters of the body, got: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remote_failure_never_echoes_the_credential() {
+        let (base, _seen) = mock_reply("500 Internal Server Error", "text/plain", "boom".into()).await;
+        let executor = executor(&base);
+        executor.set_server_auth_token(Some("super-secret-account-credential".to_string()));
+        let error = executor
+            .execute(ToolType::WebSearch, serde_json::json!({"query": "rust"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("500"), "the status is missing: {error}");
+        assert!(error.contains("boom"), "the body is missing: {error}");
+        assert!(
+            !error.contains("super-secret-account-credential"),
+            "the credential leaked into the error: {error}"
+        );
+    }
+}
+
+/// `git` had a `cwd` in its JSON schema but not in the compact signature the
+/// model actually reads, so a workspace whose root is a folder of repos got
+/// `fatal: not a git repository` and had to guess `-C` as a subcommand.
+#[cfg(test)]
+mod git_cwd_tests {
+    use super::*;
+
+    fn git_init(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .expect("git is available");
+        assert!(status.success(), "git init failed in {}", dir.display());
+    }
+
+    fn executor_for_root(root: &std::path::Path) -> ToolExecutor {
+        let manifest = serde_json::json!({ "workspace": { "root": root } }).to_string();
+        ToolExecutor::new_with_host_capabilities(Some(manifest), None)
+    }
+
+    #[test]
+    fn the_git_tool_advertises_its_cwd_argument() {
+        assert!(
+            ToolType::Git.args_hint().contains("cwd"),
+            "the model sees the args hint: {}",
+            ToolType::Git.args_hint()
+        );
+        assert!(
+            ToolType::Git.prompt_description().contains("cwd"),
+            "the model sees the prompt description: {}",
+            ToolType::Git.prompt_description()
+        );
+        assert!(
+            ToolType::Git.description().contains("cwd"),
+            "the one-line description must mention cwd: {}",
+            ToolType::Git.description()
+        );
+    }
+
+    #[tokio::test]
+    async fn git_status_runs_in_a_repository_below_a_non_repo_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Deck");
+        let repo = root.join("plugins");
+        git_init(&repo);
+
+        let executor = executor_for_root(&root);
+        let output = executor
+            .execute(
+                ToolType::Git,
+                serde_json::json!({"subcommand": "status", "cwd": repo.display().to_string()}),
+            )
+            .await
+            .expect("git status runs inside the nested repository");
+        assert!(
+            !output.output.contains("not a git repository"),
+            "git did not use the cwd: {}",
+            output.output
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relative_git_cwd_resolves_against_the_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Deck");
+        git_init(&root.join("plugins"));
+
+        let executor = executor_for_root(&root);
+        let output = executor
+            .execute(
+                ToolType::Git,
+                serde_json::json!({"subcommand": "status", "cwd": "plugins"}),
+            )
+            .await
+            .expect("a relative cwd is relative to the workspace root");
+        assert!(
+            !output.output.contains("not a git repository"),
+            "git did not use the cwd: {}",
+            output.output
+        );
+    }
+
+    #[tokio::test]
+    async fn a_git_cwd_that_is_not_a_directory_is_refused_before_running_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Deck");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let executor = executor_for_root(&root);
+        let error = executor
+            .execute(
+                ToolType::Git,
+                serde_json::json!({"subcommand": "status", "cwd": "missing-repo"}),
+            )
+            .await
+            .expect_err("a missing directory must be refused")
+            .to_string();
+        assert!(
+            error.contains("missing-repo") && error.to_lowercase().contains("directory"),
+            "the error names the path and what is wrong: {error}"
+        );
     }
 }

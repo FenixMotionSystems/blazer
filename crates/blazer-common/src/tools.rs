@@ -743,7 +743,7 @@ impl ToolType {
             Self::Grep => "Search file contents using regex patterns (ripgrep)",
             Self::Glob => "Find files by glob pattern (e.g., '**/*.rs', 'src/**/*.ts')",
             Self::Bash => "Execute a shell command with configurable timeout",
-            Self::Git => "Execute git operations (status, diff, log, commit, etc.)",
+            Self::Git => "Execute git operations (status, diff, log, commit, etc.). Pass cwd to run them in a repository below the workspace root.",
             Self::WorkspacePersist => {
                 "Keep the current (ephemeral) workspace: promote it to persistent so it is not garbage-collected. Use after the user agrees it's worth keeping."
             }
@@ -1616,7 +1616,7 @@ impl ToolType {
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "Optional repository or worktree directory where git should run"
+                        "description": "Optional repository or worktree directory where git should run. Relative paths resolve against the workspace root; when omitted, the workspace root is used."
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -4101,7 +4101,7 @@ impl ToolType {
             Self::Grep | Self::Search => "pattern: str, path?: str, glob?: str",
             Self::Glob => "pattern: str, path?: str",
             Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
-            Self::Git => "subcommand: str, args?: [str], timeout_ms?: int",
+            Self::Git => "subcommand: str, args?: [str], cwd?: str, timeout_ms?: int",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
@@ -4226,7 +4226,7 @@ impl ToolType {
             }
             Self::Glob => "pattern: str, path?: str",
             Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
-            Self::Git => "subcommand: str, args?: [str], timeout_ms?: int",
+            Self::Git => "subcommand: str, args?: [str], cwd?: str, timeout_ms?: int",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
