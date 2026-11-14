@@ -399,7 +399,10 @@ impl App {
             description: Some(format!("user → member {child_id}")),
             correlation_id: Some(correlation_id),
             reason: None,
-            wake_policy: WakePolicy::IfIdleStartTurn,
+            // On record only: the child is the one who acts on it. Waking an
+            // idle coordinator here spent a turn on work already under way
+            // (review 14-11).
+            wake_policy: WakePolicy::NeverWake,
             created_at,
             sequence: base_sequence.saturating_add(1),
         };
@@ -594,6 +597,12 @@ mod tests {
         assert_eq!(direct.event().correlation_id, audit.event().correlation_id);
         assert_eq!(direct.event().to_session_id, child_id);
         assert_eq!(audit.event().to_session_id, parent_id);
+        // The message is the child's to act on, so it wakes the child. The
+        // parent's copy only has to be on record: waking an idle coordinator
+        // for it spends a turn on work already being done, and it may answer
+        // the person about a message that was not addressed to it.
+        assert_eq!(direct.event().wake_policy, WakePolicy::IfIdleStartTurn);
+        assert_eq!(audit.event().wake_policy, WakePolicy::NeverWake);
     }
 
     #[tokio::test]

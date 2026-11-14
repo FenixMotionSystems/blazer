@@ -633,9 +633,11 @@ impl App {
                 let success = status != "error";
                 let tool_name = tool_name.unwrap_or_else(|| "sub_agent_result".to_string());
                 // A member that finished with only prose and never asked for a
-                // tool did no work to report on. It is not a success: the
-                // coordinator would read «Success» over two sentences of
-                // intention and assume the task happened.
+                // tool: the card says so, as a fact, so nobody reads a bare
+                // «Success» over two sentences of intention and assumes the
+                // task happened. It is not called a failure: prose alone can
+                // be a real report (an opinion on a design), and that cannot
+                // be told apart from the outside (review 14-11).
                 let child_used_tools = self.sessions.get(&child_session_id).is_some_and(|child| {
                     child.messages.iter().any(|message| !message.tools.is_empty())
                         || child
@@ -643,22 +645,22 @@ impl App {
                             .as_ref()
                             .is_some_and(|stream| !stream.tool_results.is_empty())
                 });
-                let without_report =
+                let used_no_tool =
                     success && self.sessions.contains_key(&child_session_id) && !child_used_tools;
-                let failure_message = if without_report {
-                    i18n::t_simple(&self.lang, "subagent-finished-without-report").to_string()
-                } else {
-                    i18n::t_simple(&self.lang, "subagent-failed").to_string()
-                };
+                let failure_message = i18n::t_simple(&self.lang, "subagent-failed").to_string();
                 let mut description = if tool_name == "swarm_member_result" {
                     i18n::t_simple(&self.lang, "subagent-swarm-member-result").to_string()
                 } else {
                     i18n::t_simple(&self.lang, "subagent-async-result").to_string()
                 };
-                if without_report {
-                    description = format!("{} · {}", description, failure_message);
+                if used_no_tool {
+                    description = format!(
+                        "{} · {}",
+                        description,
+                        i18n::t_simple(&self.lang, "subagent-finished-without-tools")
+                    );
                 }
-                let effective_success = success && !without_report;
+                let effective_success = success;
                 let tool_id = format!("{}-{}", tool_name.replace('_', "-"), child_session_id);
                 let agent_name = self
                     .sessions
@@ -2038,10 +2040,14 @@ mod swarm_panel_lifecycle_tests {
         );
     }
 
-    /// A member that finished with two sentences of intent and no call at all
-    /// has no report to give. The card used to say «Success».
+    /// A member that finished without calling a single tool: the card says
+    /// so, as a fact. It used to say a bare «Success» over two sentences of
+    /// intent. It is NOT painted as a failure: whether prose alone is a real
+    /// report (a design opinion) or empty intent cannot be told from the
+    /// outside, and a red card on a good answer would be a lie of its own
+    /// (review 14-11).
     #[test]
-    fn a_member_that_ended_without_a_report_is_not_success() {
+    fn a_member_that_used_no_tool_says_so_without_being_called_a_failure() {
         let mut app = App::default();
         let coord = app.active_session_id.clone().expect("default session");
         spawn_member(&mut app, &coord, "child-1");
@@ -2071,14 +2077,14 @@ mod swarm_panel_lifecycle_tests {
             .expect("the result card")
             .clone();
         assert!(
-            matches!(card.status, ToolStatus::Error { .. }),
-            "a result with no report is not a success: {:?}",
+            matches!(card.status, ToolStatus::Success { .. }),
+            "prose without tools is not proof of failure: {:?}",
             card.status
         );
         let summary = crate::tui::render::utils::tool_card_summary(&card.tool_name, &card.args);
         assert!(
-            summary.contains("sin informe"),
-            "the card must say it ended without a report: {summary}"
+            summary.contains("sin usar herramientas"),
+            "the card must say the member used no tool: {summary}"
         );
     }
 
