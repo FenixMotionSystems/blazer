@@ -99,6 +99,17 @@ pub(crate) struct SetModelReasoningEffortRequest {
     reasoning_effort: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetModelToolModeRequest {
+    provider_id: String,
+    model: String,
+    /// `"native"` | `"text"` | `"auto"`, or null to drop the preference and
+    /// fall back to the provider default.
+    #[serde(default)]
+    mode: Option<String>,
+}
+
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ToolSchemaQuery {
@@ -781,6 +792,20 @@ pub(crate) async fn set_model_reasoning_effort_handler(
     match state
         .backend
         .set_model_reasoning_effort(&req.provider_id, &req.model, req.reasoning_effort)
+        .await
+    {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn set_model_tool_mode_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetModelToolModeRequest>,
+) -> impl IntoResponse {
+    match state
+        .backend
+        .set_model_tool_mode(&req.provider_id, &req.model, req.mode)
         .await
     {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),

@@ -16,26 +16,87 @@ struct ProviderStoreFile {
     disconnected: BTreeSet<String>,
 }
 
-fn load_store_at(path: &Path) -> ProviderStoreFile {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return ProviderStoreFile::default();
-    };
-    if let Ok(mut store) = serde_json::from_str::<ProviderStoreFile>(&text) {
+/// Everything the file holds: the entries and the disconnect tombstones.
+#[derive(Default, Clone)]
+pub struct ProviderStore {
+    pub providers: Vec<DirectProviderCatalogEntry>,
+    pub disconnected: BTreeSet<String>,
+}
+
+impl ProviderStore {
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty() && self.disconnected.is_empty()
+    }
+}
+
+fn parse_store(text: &str) -> Option<ProviderStoreFile> {
+    if let Ok(mut store) = serde_json::from_str::<ProviderStoreFile>(text) {
         // Older files carry per-model data in flat maps that cannot tell the
         // user's values from gap-filled catalogue ones. They are read as
         // manual so nothing is lost; new writes use `modelOverrides` only.
         for entry in &mut store.providers {
             crate::llm::fold_legacy_model_maps(entry);
         }
-        return store;
+        return Some(store);
     }
-    let mut providers = crate::llm::parse_provider_catalog_bytes(&text);
+    // The older shapes: a bare list, or an object carrying `providers`.
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Array(_)) | Ok(serde_json::Value::Object(_)) => {}
+        _ => return None,
+    }
+    let mut providers = crate::llm::parse_provider_catalog_bytes(text);
     for entry in &mut providers {
         crate::llm::fold_legacy_model_maps(entry);
     }
-    ProviderStoreFile {
+    Some(ProviderStoreFile {
         providers,
         disconnected: BTreeSet::new(),
+    })
+}
+
+fn load_store_at(path: &Path) -> ProviderStoreFile {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return ProviderStoreFile::default();
+    };
+    parse_store(&text).unwrap_or_default()
+}
+
+fn store_for_write(path: &Path) -> std::io::Result<ProviderStoreFile> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        // No file yet is an empty store, not an error: this is the first write.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProviderStoreFile::default())
+        }
+        Err(error) => return Err(error),
+    };
+    parse_store(&text).ok_or_else(|| {
+        // Writing would replace whatever the person typed with only the one
+        // entry this call knows about, silently losing the rest. Refuse
+        // instead: a broken file is theirs to fix, and the message says so.
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} does not parse as a provider store; refusing to overwrite it",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Load the file STRICTLY. `Err` means the bytes are not a provider store at
+/// all — a caller that keeps its current configuration on a bad edit needs to
+/// tell that apart from "the person has no providers", which is an empty Ok.
+pub fn load_strict_at(path: &Path) -> Result<ProviderStore, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_store(&text)
+            .map(|store| ProviderStore {
+                providers: store.providers,
+                disconnected: store.disconnected,
+            })
+            .ok_or_else(|| format!("{} does not parse as a provider store", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ProviderStore::default()),
+        Err(error) => Err(format!("reading {}: {error}", path.display())),
     }
 }
 
@@ -52,38 +113,96 @@ pub fn disconnected_at(path: &Path) -> BTreeSet<String> {
 }
 
 /// Add or replace an entry by id, writing atomically (temp file + rename).
+///
+/// Read-modify-write under an exclusive lock: the server and a person editing
+/// the file by hand can otherwise land on each other, and the write that
+/// started from the older copy wins — silently dropping the other one.
 pub fn upsert_at(path: &Path, entry: DirectProviderCatalogEntry) -> std::io::Result<()> {
-    let mut store = load_store_at(path);
-    store.providers.retain(|e| e.id != entry.id);
-    store.disconnected.remove(&entry.id);
-    store.providers.push(entry);
-    write_atomic(path, &store)
+    update_locked(path, |store| {
+        store.providers.retain(|e| e.id != entry.id);
+        store.disconnected.remove(&entry.id);
+        store.providers.push(entry);
+    })
+}
+
+/// Apply ONE field-level change to one provider, leaving everything else in the
+/// file exactly as it is on disk right now.
+///
+/// `base` is used only when the provider is not in the store yet (a provider
+/// declared in `blazer-server.toml`, written for the first time). When it IS
+/// there, only `patch` touches it — so an edit the person made by hand to
+/// another field of the same provider survives a server write.
+pub fn patch_at(
+    path: &Path,
+    id: &str,
+    base: DirectProviderCatalogEntry,
+    patch: impl FnOnce(&mut DirectProviderCatalogEntry),
+) -> std::io::Result<()> {
+    update_locked(path, |store| {
+        store.disconnected.remove(id);
+        match store.providers.iter_mut().find(|entry| entry.id == id) {
+            Some(entry) => patch(entry),
+            None => {
+                let mut entry = base;
+                patch(&mut entry);
+                store.providers.push(entry);
+            }
+        }
+    })
 }
 
 /// Remove an entry by id. Returns true if something was removed.
 pub fn remove_at(path: &Path, id: &str) -> std::io::Result<bool> {
-    let mut store = load_store_at(path);
-    let before = store.providers.len();
-    store.providers.retain(|e| e.id != id);
-    let removed = store.providers.len() != before;
-    if removed {
-        write_atomic(path, &store)?;
-    }
+    let mut removed = false;
+    update_locked(path, |store| {
+        let before = store.providers.len();
+        store.providers.retain(|e| e.id != id);
+        removed = store.providers.len() != before;
+    })?;
     Ok(removed)
 }
 
 /// Persistently disconnect a provider, including providers originally declared
 /// in TOML. Adding/updating the provider later clears this tombstone.
 pub fn disconnect_at(path: &Path, id: &str) -> std::io::Result<()> {
-    let mut store = load_store_at(path);
-    store.providers.retain(|entry| entry.id != id);
-    store.disconnected.insert(id.trim().to_lowercase());
-    write_atomic(path, &store)
+    update_locked(path, |store| {
+        store.providers.retain(|entry| entry.id != id);
+        store.disconnected.insert(id.trim().to_lowercase());
+    })
 }
 
 /// True if `id` is present in the configured file.
 pub fn is_configured_at(path: &Path, id: &str) -> bool {
     load_at(path).iter().any(|e| e.id == id)
+}
+
+/// Apply one edit to the file on disk: take an exclusive lock, read what is
+/// there RIGHT NOW, let `edit` change it, write it back.
+///
+/// The read happens inside the lock on purpose. Every write used to start from
+/// whatever the caller had in memory, so anything the person changed by hand
+/// between that read and this write was overwritten without a word.
+fn update_locked(path: &Path, edit: impl FnOnce(&mut ProviderStoreFile)) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // A separate lock file, not the store itself: the store is replaced by
+    // rename, and a lock held on the old inode would not exclude the next
+    // writer that opens the new one.
+    let lock_path = path.with_extension("json.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+    let result = (|| {
+        let mut store = store_for_write(path)?;
+        edit(&mut store);
+        write_atomic(path, &store)
+    })();
+    let _ = lock_file.unlock();
+    result
 }
 
 fn write_atomic(path: &Path, store: &ProviderStoreFile) -> std::io::Result<()> {
@@ -220,5 +339,94 @@ mod tests {
 
         // atomic write leaves no temp file behind
         assert!(!path.with_extension("json.tmp").exists());
+    }
+
+    // 2026-11-14: the server overwrote hand edits because every write started
+    // from the copy it had loaded at boot. These lock the shape that fixed it.
+
+    #[test]
+    fn a_hand_edit_made_while_the_server_runs_survives_its_next_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        upsert_at(&path, entry("qwencloud")).unwrap();
+
+        // Someone edits the file by hand: a temperature, and a new provider.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["providers"][0]["temperature"] = serde_json::json!(0.7);
+        value["providers"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "handmade",
+                "baseUrl": "https://hand.test/v1",
+                "models": ["m"]
+            }));
+        std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        // The server then writes its own change: only that field moves.
+        patch_at(&path, "qwencloud", entry("qwencloud"), |stored| {
+            stored
+                .model_overrides
+                .entry("qwen3-max".into())
+                .or_default()
+                .context_size = Some(1_000_000);
+        })
+        .unwrap();
+
+        let reloaded = load_at(&path);
+        let qwen = reloaded.iter().find(|e| e.id == "qwencloud").unwrap();
+        assert_eq!(
+            qwen.temperature,
+            Some(0.7),
+            "the hand-written temperature must survive"
+        );
+        assert_eq!(
+            qwen.model_overrides
+                .get("qwen3-max")
+                .and_then(|over| over.context_size),
+            Some(1_000_000),
+            "and the server's change must be there too"
+        );
+        assert!(
+            reloaded.iter().any(|e| e.id == "handmade"),
+            "a provider added by hand must not be dropped"
+        );
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        // Half-written by an editor, or just wrong.
+        std::fs::write(&path, "{\"providers\": [ { \"id\": ").unwrap();
+
+        let error = upsert_at(&path, entry("xiaomi")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"providers\": [ { \"id\": ",
+            "the bytes must be left alone"
+        );
+    }
+
+    #[test]
+    fn a_broken_file_reads_as_an_error_not_as_no_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(&path, "not json at all").unwrap();
+
+        assert!(load_strict_at(&path).is_err());
+        // The lenient reader still says "nothing here", which is what every
+        // pre-existing caller expects.
+        assert!(load_at(&path).is_empty());
+    }
+
+    #[test]
+    fn a_missing_file_is_an_empty_store_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        let store = load_strict_at(&path).expect("a missing file is not a failure");
+        assert!(store.is_empty());
     }
 }

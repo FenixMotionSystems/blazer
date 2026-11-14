@@ -9922,6 +9922,118 @@ pub(crate) mod native_loop_tests {
             Some("sigo con ello"),
         );
     }
+
+    // -------------------------------------------------------------------------
+    // Encargo 37 (2026-11-14): the tool mode can change mid-session. Switching
+    // to native makes the provider see `tools` for the first time, which breaks
+    // the cached prefix exactly once — acceptable, and noted in the report. What
+    // must NOT happen is the turn failing on history that was written in the
+    // text protocol: those turns carry their calls inside the text, so the
+    // native wire has to accept them as they are.
+    // -------------------------------------------------------------------------
+
+    /// The wire a native turn builds after a text-mode turn. Seeded through the
+    /// session store, which is how a rebuilt agent finds its past — the shape a
+    /// real switch produces.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_native_turn_built_on_text_mode_history_is_accepted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "text-then-native";
+
+        // A finished text-mode exchange, as it was persisted: the model wrote
+        // its call as markup inside the assistant text, and the result is the
+        // separate `ToolCall` entry the text protocol records.
+        let mut store =
+            crate::session::SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+        let ts = || crate::now_ts();
+        store
+            .append(&crate::session::SessionEntry::User {
+                content: "lista los ficheros".into(),
+                ts: ts(),
+                kind: None,
+            })
+            .unwrap();
+        store
+            .append(&crate::session::SessionEntry::Assistant {
+                content: "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>".into(),
+                thinking: None,
+                ts: ts(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            })
+            .unwrap();
+        store
+            .append(&crate::session::SessionEntry::ToolCall {
+                name: "bash".into(),
+                args: serde_json::json!({"command": "ls"}),
+                result: "a.txt\nb.txt".into(),
+                ts: ts(),
+            })
+            .unwrap();
+        store
+            .append(&crate::session::SessionEntry::Assistant {
+                content: "Hay dos ficheros.".into(),
+                thinking: None,
+                ts: ts(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            })
+            .unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "De acuerdo.".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id.into())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("sigue".into(), vec![])
+            .await
+            .expect("a native turn over text-mode history must not fail");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let sent = inputs.first().expect("the request went out");
+        // Native asks for tools on the wire; the old turns still ride in text.
+        assert!(
+            sent.tools.as_ref().is_some_and(|tools| !tools.is_empty()),
+            "a native turn must offer the tool schemas"
+        );
+        let joined = sent
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("lista los ficheros") && joined.contains("Hay dos ficheros."),
+            "the history from the text turn must still be there: {joined}"
+        );
+        // Nothing in the old turns turned into a native call the provider would
+        // then demand a result for.
+        assert!(
+            sent.messages
+                .iter()
+                .all(|message| message.tool_calls.as_ref().is_none_or(Vec::is_empty)),
+            "past text-mode turns are not rewritten as native calls"
+        );
+    }
 }
 
 // =============================================================================

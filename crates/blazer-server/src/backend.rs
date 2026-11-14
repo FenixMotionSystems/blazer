@@ -729,6 +729,16 @@ pub struct BackendManager {
     auth_namespaces: Vec<String>,
     auth_primary_namespace: String,
     routes_path: Option<PathBuf>,
+    /// The config this manager was built from, kept so `providers.json` can be
+    /// re-read at runtime: a reload re-resolves providers from the same TOML
+    /// tables the boot used, overlaid with whatever the store now says.
+    source_config: Config,
+    /// Size and mtime of `providers.json` as of the last load. Any other value
+    /// means the file changed under us and the next request must re-read it.
+    providers_stamp: RwLock<Option<(u64, std::time::SystemTime)>>,
+    /// Serializes reloads: two concurrent requests noticing the same edit must
+    /// not each rebuild every client.
+    reload_gate: tokio::sync::Mutex<()>,
 }
 
 impl BackendManager {
@@ -868,7 +878,103 @@ impl BackendManager {
             auth_namespaces,
             auth_primary_namespace,
             routes_path,
+            source_config: config.clone(),
+            providers_stamp: RwLock::new(providers_file_stamp()),
+            reload_gate: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Re-read `providers.json` if it changed on disk since the last load, so a
+    /// configuration edit reaches the next request instead of the next restart.
+    ///
+    /// Called at the start of every path that resolves a provider. A cheap
+    /// `stat` on the common path: nothing to do unless the size or mtime moved.
+    ///
+    /// A file that does not parse leaves the running configuration exactly as
+    /// it was and logs a warning. Half-written bytes from an editor must not be
+    /// able to empty the server's provider list, and the previous contents are
+    /// the closest thing to right that anyone has.
+    pub async fn reload_providers_if_changed(&self) {
+        let Some(path) = blazer_common::llm::writable_providers_path() else {
+            return;
+        };
+        let stamp = file_stamp(&path);
+        if *self.providers_stamp.read().await == stamp {
+            return;
+        }
+
+        let _gate = self.reload_gate.lock().await;
+        // Another request may have reloaded while this one waited for the gate.
+        let stamp = file_stamp(&path);
+        if *self.providers_stamp.read().await == stamp {
+            return;
+        }
+
+        let configs = match self.source_config.normalized_provider_configs_strict() {
+            Ok(configs) => configs,
+            Err(error) => {
+                tracing::warn!("providers.json changed but cannot be read: {error}; keeping the configuration in memory");
+                // Recorded anyway: retrying a broken file on every request would
+                // log this line hundreds of times for one bad edit. The next
+                // successful save moves the stamp again.
+                *self.providers_stamp.write().await = stamp;
+                return;
+            }
+        };
+
+        let mut rebuilt = BTreeMap::new();
+        for (id, llm_config) in configs {
+            match Self::build_runtime_provider(&id, llm_config, &self.auth_namespaces) {
+                Ok(runtime) => {
+                    rebuilt.insert(id, runtime);
+                }
+                Err(error) => {
+                    tracing::warn!("providers.json: provider '{id}' was not reloaded: {error}");
+                }
+            }
+        }
+        if rebuilt.is_empty() {
+            tracing::warn!("providers.json reload produced no usable provider; keeping the configuration in memory");
+            *self.providers_stamp.write().await = stamp;
+            return;
+        }
+
+        {
+            let mut providers = self.providers.write().await;
+            providers.clear();
+            providers.extend(rebuilt);
+        }
+        *self.providers_stamp.write().await = stamp;
+        self.model_clients.write().await.clear();
+        blazer_common::ledger::forget_prices();
+        // A provider that left the file may still be the active one. Routes
+        // pointing at it already fall back on their own (`live_role`), but the
+        // active id must too or every turn would fail on a missing provider.
+        let (active_missing, first_provider) = {
+            let providers = self.providers.read().await;
+            let active_id = self.active_provider_id.read().await.clone();
+            (
+                !providers.contains_key(&active_id),
+                providers.keys().next().cloned(),
+            )
+        };
+        if active_missing {
+            if let Some(first) = first_provider {
+                tracing::warn!(
+                    "the active provider disappeared from providers.json; switching to '{first}'"
+                );
+                *self.active_provider_id.write().await = first;
+            }
+        }
+        tracing::info!("providers.json changed on disk; reloaded without a restart");
+    }
+
+    /// Record the file as just written by us, after a persistence call.
+    ///
+    /// Without this the next request would see a stamp that moved, reload the
+    /// file it just produced, and throw away the clients this call built.
+    async fn note_providers_file_written(&self) {
+        *self.providers_stamp.write().await = providers_file_stamp();
     }
 
     fn build_runtime_provider(
@@ -1001,6 +1107,7 @@ impl BackendManager {
     }
 
     pub async fn route_handles(&self) -> Result<BackendRouteHandles> {
+        self.reload_providers_if_changed().await;
         self.ensure_chatgpt_credential_fresh().await;
         let active_id = self.active_provider_id.read().await.clone();
         let configured_fim_provider_id = self.fim_provider_id.read().await.clone();
@@ -1625,6 +1732,7 @@ impl BackendManager {
             .insert(provider_id.clone());
 
         *self.active_provider_id.write().await = provider_id;
+        self.note_providers_file_written().await;
         self.snapshot().await
     }
 
@@ -1663,6 +1771,7 @@ impl BackendManager {
         };
 
         persist_provider_config(&provider_id, &updated_config)?;
+        self.note_providers_file_written().await;
         self.snapshot().await
     }
 
@@ -2165,7 +2274,7 @@ impl BackendManager {
         }
 
         persist_provider_config(&id, &config)?;
-
+        self.note_providers_file_written().await;
         // Only now that the provider is known to be saved: a failed add must
         // not leave a credential for a provider that does not exist.
         if let Some(ref key) = api_key {
@@ -2315,14 +2424,32 @@ impl BackendManager {
             }
         }
 
-        // Persist + rebuild runtime.
-        persist_provider_config(provider_id, &config)?;
+        // Persist + rebuild runtime. Only this model's context field is written:
+        // the rest of the provider's entry is whatever the file holds right now.
+        persist_provider_patch(provider_id, &config, |entry| match context_tokens {
+            Some(v) => {
+                entry
+                    .model_overrides
+                    .entry(model.to_string())
+                    .or_default()
+                    .context_size = Some(v);
+            }
+            None => {
+                if let Some(over) = entry.model_overrides.get_mut(model) {
+                    over.context_size = None;
+                    if over.is_empty() {
+                        entry.model_overrides.remove(model);
+                    }
+                }
+            }
+        })?;
         blazer_common::ledger::forget_prices();
         let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
         {
             let mut providers = self.providers.write().await;
             providers.insert(provider_id.to_string(), runtime);
         }
+        self.note_providers_file_written().await;
 
         self.snapshot().await
     }
@@ -2358,22 +2485,108 @@ impl BackendManager {
         };
 
         // Update the per-model reasoning-effort map.
-        match reasoning_effort {
+        match &reasoning_effort {
             Some(v) => {
-                config.model_reasoning_efforts.insert(model.to_string(), v);
+                config
+                    .model_reasoning_efforts
+                    .insert(model.to_string(), v.clone());
             }
             None => {
                 config.model_reasoning_efforts.remove(model);
             }
         }
 
-        // Persist + rebuild runtime.
-        persist_provider_config(provider_id, &config)?;
+        // Persist + rebuild runtime. Only this model's effort is written: the
+        // rest of the provider's entry stays as the file holds it.
+        let persisted_effort = reasoning_effort.clone();
+        persist_provider_patch(provider_id, &config, |entry| match &persisted_effort {
+            Some(v) => {
+                entry
+                    .model_reasoning_efforts
+                    .insert(model.to_string(), v.clone());
+            }
+            None => {
+                entry.model_reasoning_efforts.remove(model);
+            }
+        })?;
         let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
         {
             let mut providers = self.providers.write().await;
             providers.insert(provider_id.to_string(), runtime);
         }
+        self.note_providers_file_written().await;
+
+        self.snapshot().await
+    }
+
+    /// Set (Some) or clear (None) the tool-calling mode for one model of a
+    /// provider, persisting it to `modelToolModes` and refreshing the runtime so
+    /// the next turn resolves it.
+    ///
+    /// Without this, choosing native tools for one model meant editing
+    /// `providers.json` by hand and restarting the server — which cuts every
+    /// agent that is running on it.
+    pub async fn set_model_tool_mode(
+        &self,
+        provider_id: &str,
+        model: &str,
+        mode: Option<String>,
+    ) -> Result<BackendStateView> {
+        let provider_id = provider_id.trim();
+        let model = model.trim();
+        if provider_id.is_empty() || model.is_empty() {
+            return Err(anyhow!("providerId and model are required"));
+        }
+        let mode = match mode.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            None => None,
+            Some(value) => match value.to_ascii_lowercase().as_str() {
+                "native" => Some("native".to_string()),
+                "text" => Some("text".to_string()),
+                "auto" => Some("auto".to_string()),
+                other => {
+                    return Err(anyhow!(
+                        "mode must be 'native', 'text' or 'auto' (got '{other}')"
+                    ))
+                }
+            },
+        };
+
+        let mut config = {
+            let providers = self.providers.read().await;
+            providers
+                .get(provider_id)
+                .map(|rt| rt.config.clone())
+                .ok_or_else(|| anyhow!("provider '{provider_id}' not found"))?
+        };
+
+        match &mode {
+            Some(value) => {
+                config.model_tool_modes.insert(model.to_string(), value.clone());
+            }
+            None => {
+                config.model_tool_modes.remove(model);
+            }
+        }
+
+        let persisted_mode = mode.map(|value| match value.as_str() {
+            "native" => blazer_common::llm::ToolMode::Native,
+            "auto" => blazer_common::llm::ToolMode::Auto,
+            _ => blazer_common::llm::ToolMode::Text,
+        });
+        persist_provider_patch(provider_id, &config, |entry| match persisted_mode {
+            Some(value) => {
+                entry.model_tool_modes.insert(model.to_string(), value);
+            }
+            None => {
+                entry.model_tool_modes.remove(model);
+            }
+        })?;
+        let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
+        {
+            let mut providers = self.providers.write().await;
+            providers.insert(provider_id.to_string(), runtime);
+        }
+        self.note_providers_file_written().await;
 
         self.snapshot().await
     }
@@ -2428,14 +2641,32 @@ impl BackendManager {
             }
         }
 
-        // Persist + rebuild runtime.
-        persist_provider_config(provider_id, &config)?;
+        // Persist + rebuild runtime. Only this model's output field is written:
+        // the rest of the provider's entry is whatever the file holds right now.
+        persist_provider_patch(provider_id, &config, |entry| match output_tokens {
+            Some(v) => {
+                entry
+                    .model_overrides
+                    .entry(model.to_string())
+                    .or_default()
+                    .output_tokens = Some(v);
+            }
+            None => {
+                if let Some(over) = entry.model_overrides.get_mut(model) {
+                    over.output_tokens = None;
+                    if over.is_empty() {
+                        entry.model_overrides.remove(model);
+                    }
+                }
+            }
+        })?;
         blazer_common::ledger::forget_prices();
         let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
         {
             let mut providers = self.providers.write().await;
             providers.insert(provider_id.to_string(), runtime);
         }
+        self.note_providers_file_written().await;
 
         self.snapshot().await
     }
@@ -2513,20 +2744,20 @@ impl BackendManager {
             providers.insert(provider_id.clone(), runtime);
         }
 
+        self.note_providers_file_written().await;
         self.model_metadata(&provider_id, &model).await
     }
 }
 
-fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
-    let Some(path) = blazer_common::llm::writable_providers_path() else {
-        return Ok(());
-    };
+/// Everything the server knows about one provider, in the shape the store
+/// keeps it. Used as the base entry when the file has never heard of this id.
+fn catalog_entry_from_config(id: &str, config: &LlmConfig) -> DirectProviderCatalogEntry {
     let source = match &config.source {
         ProviderSource::Local => "local",
         ProviderSource::Lan => "lan",
         ProviderSource::Cloud => "cloud",
     };
-    let entry = blazer_common::llm::DirectProviderCatalogEntry {
+    DirectProviderCatalogEntry {
         id: id.to_string(),
         label: config.label.clone(),
         base_url: config.base_url.clone(),
@@ -2572,9 +2803,52 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
             })
             .collect(),
         ..Default::default()
+    }
+}
+
+/// Write the whole provider. For the calls that really do replace the entry —
+/// adding one, editing its endpoint, removing a model — so the in-memory view
+/// is the intent. Other providers in the file are untouched: the store reads
+/// it under a lock and rewrites only this one.
+fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
+    let Some(path) = blazer_common::llm::writable_providers_path() else {
+        return Ok(());
     };
+    let entry = catalog_entry_from_config(id, config);
     blazer_common::providers_store::upsert_at(&path, entry)?;
     Ok(())
+}
+
+/// Apply one field-level change to a provider, on top of whatever the file says
+/// right now.
+///
+/// The per-model setters (`set-model-context`, `-output-tokens`,
+/// `-reasoning-effort`, `-tool-mode`) mean one field and nothing else. Writing
+/// the whole entry from memory used to undo every hand edit made to that same
+/// provider since it was loaded — the reason the encargo asks for this shape.
+fn persist_provider_patch(
+    id: &str,
+    config: &LlmConfig,
+    patch: impl FnOnce(&mut DirectProviderCatalogEntry),
+) -> Result<()> {
+    let Some(path) = blazer_common::llm::writable_providers_path() else {
+        return Ok(());
+    };
+    let base = catalog_entry_from_config(id, config);
+    blazer_common::providers_store::patch_at(&path, id, base, patch)?;
+    Ok(())
+}
+
+/// Size and mtime of a file, or `None` when it does not exist. Two identical
+/// stamps mean "probably the same bytes"; a rename that preserves both would
+/// fool it, and the next real edit fixes it.
+fn file_stamp(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+    Some((meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)))
+}
+
+fn providers_file_stamp() -> Option<(u64, std::time::SystemTime)> {
+    blazer_common::llm::writable_providers_path().and_then(|path| file_stamp(&path))
 }
 
 /// Merge the live `/v1/models` list into the configured one: keep configured
@@ -5100,6 +5374,294 @@ pub(crate) mod tests {
         // Unknown provider is rejected.
         assert!(manager
             .set_model_reasoning_effort("ghost", "alpha-model", Some("high".into()))
+            .await
+            .is_err());
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    // ---- Encargo 37: proveedores en caliente ---------------------------------
+
+    /// Write a providers.json by hand, a moment after the last one, so the size
+    /// and mtime differ from what the manager recorded at boot.
+    fn write_providers_file(path: &std::path::Path, entries: serde_json::Value) {
+        let body = serde_json::json!({ "providers": entries });
+        std::fs::write(path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        // mtime has sub-second resolution on ext4, but a test that writes twice
+        // inside the same tick would look unchanged. Sleeping is cheaper than
+        // depending on the filesystem's clock.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    fn qwen_entry(tool_mode: Option<&str>) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "id": "qwencloud",
+            "baseUrl": "http://127.0.0.1:9/v1",
+            "models": ["qwen4-max-preview"],
+            "defaultModel": "qwen4-max-preview",
+        });
+        if let Some(mode) = tool_mode {
+            entry["modelToolModes"] = serde_json::json!({ "qwen4-max-preview": mode });
+        }
+        entry
+    }
+
+    #[tokio::test]
+    async fn editing_providers_json_reaches_the_next_request_without_a_restart() {
+        // The encargo's first requirement: change the file with the server up
+        // and the NEXT turn already uses it. Before the reload path existed,
+        // BackendManager read providers.json once, in `new`, and nothing ever
+        // looked at it again.
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-hot-mode.json");
+        let auth_path = unique_temp_path("auth-hot-mode.json");
+        let routes_path = unique_temp_path("routes-hot-mode.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        write_providers_file(&providers_path, serde_json::json!([qwen_entry(None)]));
+        let mut config = Config::default();
+        // Without an explicit active provider the merged catalog decides, and
+        // the person's real providers are in it.
+        config.backend.active_provider = Some("qwencloud".into());
+        config.providers.insert(
+            "qwencloud".into(),
+            local_provider("Qwen", "qwen4-max-preview"),
+        );
+        let manager = BackendManager::new(&config).unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        assert_eq!(
+            view.active_tool_mode, "text",
+            "the model declares no native tools yet"
+        );
+
+        // Edited by hand while the server is up.
+        write_providers_file(
+            &providers_path,
+            serde_json::json!([qwen_entry(Some("native"))]),
+        );
+
+        let view = manager.snapshot().await.unwrap();
+        assert_eq!(
+            view.active_tool_mode, "native",
+            "the next GET /api/backend must already see the new mode"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn the_web_turn_builder_sees_a_hand_edit_before_the_next_turn() {
+        // The web builds its agent per turn from `route_handles()`
+        // (main.rs: `active_backend.config.tool_mode_for_active_model()`).
+        // The reload has to happen before that read, or a web turn keeps the
+        // old protocol for the life of the process exactly as the TUI did.
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-hot-web.json");
+        let auth_path = unique_temp_path("auth-hot-web.json");
+        let routes_path = unique_temp_path("routes-hot-web.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        write_providers_file(&providers_path, serde_json::json!([qwen_entry(None)]));
+        let mut config = Config::default();
+        config.backend.active_provider = Some("qwencloud".into());
+        config.providers.insert(
+            "qwencloud".into(),
+            local_provider("Qwen", "qwen4-max-preview"),
+        );
+        let manager = BackendManager::new(&config).unwrap();
+
+        let before = manager.route_handles().await.unwrap();
+        assert_eq!(
+            before.agent.config.tool_mode_for_active_model(),
+            blazer_common::llm::ToolMode::Text
+        );
+
+        write_providers_file(
+            &providers_path,
+            serde_json::json!([qwen_entry(Some("native"))]),
+        );
+
+        let after = manager.route_handles().await.unwrap();
+        assert_eq!(
+            after.agent.config.tool_mode_for_active_model(),
+            blazer_common::llm::ToolMode::Native,
+            "the next web turn must be built with the mode the file now says"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn a_broken_providers_json_keeps_the_configuration_in_memory() {
+        // Half-written bytes from an editor must not empty the server's
+        // provider list: the previous configuration is the closest thing to
+        // right anyone has, and the next successful save fixes it.
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-hot-broken.json");
+        let auth_path = unique_temp_path("auth-hot-broken.json");
+        let routes_path = unique_temp_path("routes-hot-broken.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        write_providers_file(
+            &providers_path,
+            serde_json::json!([qwen_entry(Some("native"))]),
+        );
+        let mut config = Config::default();
+        // Without an explicit active provider the merged catalog decides, and
+        // the person's real providers are in it.
+        config.backend.active_provider = Some("qwencloud".into());
+        config.providers.insert(
+            "qwencloud".into(),
+            local_provider("Qwen", "qwen4-max-preview"),
+        );
+        let manager = BackendManager::new(&config).unwrap();
+        assert_eq!(manager.snapshot().await.unwrap().active_tool_mode, "native");
+
+        std::fs::write(&providers_path, "{ \"providers\": [").unwrap();
+
+        // Still serving, still the same configuration.
+        let view = manager.snapshot().await.unwrap();
+        assert_eq!(view.active_tool_mode, "native");
+        assert!(view.providers.iter().any(|p| p.id == "qwencloud"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn a_hand_edit_to_providers_json_survives_a_server_write() {
+        // The encargo's second requirement, at the server level: touch the
+        // file, then call a setter, and BOTH changes must be there afterwards.
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-hot-hand.json");
+        let auth_path = unique_temp_path("auth-hot-hand.json");
+        let routes_path = unique_temp_path("routes-hot-hand.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        write_providers_file(&providers_path, serde_json::json!([qwen_entry(None)]));
+        let mut config = Config::default();
+        // Without an explicit active provider the merged catalog decides, and
+        // the person's real providers are in it.
+        config.backend.active_provider = Some("qwencloud".into());
+        config.providers.insert(
+            "qwencloud".into(),
+            local_provider("Qwen", "qwen4-max-preview"),
+        );
+        let manager = BackendManager::new(&config).unwrap();
+
+        // A hand edit the server has not read: a temperature and a second model.
+        let mut edited = qwen_entry(None);
+        edited["temperature"] = serde_json::json!(0.35);
+        edited["models"] = serde_json::json!(["qwen4-max-preview", "qwen4-turbo"]);
+        write_providers_file(&providers_path, serde_json::json!([edited]));
+
+        manager
+            .set_model_context("qwencloud", "qwen4-max-preview", Some(262_144))
+            .await
+            .unwrap();
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted
+            .iter()
+            .find(|e| e.id == "qwencloud")
+            .expect("the provider is still there");
+        assert_eq!(
+            entry.temperature,
+            Some(0.35),
+            "the hand-written temperature must survive the server's write"
+        );
+        assert!(
+            entry.models.contains(&"qwen4-turbo".to_string()),
+            "and so must the model added by hand"
+        );
+        assert_eq!(
+            entry
+                .model_overrides
+                .get("qwen4-max-preview")
+                .and_then(|over| over.context_size),
+            Some(262_144),
+            "and the server's own change must have landed"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn set_model_tool_mode_changes_the_mode_and_persists_it() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-hot-tool-mode.json");
+        let auth_path = unique_temp_path("auth-hot-tool-mode.json");
+        let routes_path = unique_temp_path("routes-hot-tool-mode.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        // Without an explicit active provider the merged catalog decides, and
+        // the person's real providers are in it.
+        config.backend.active_provider = Some("qwencloud".into());
+        config.providers.insert(
+            "qwencloud".into(),
+            local_provider("Qwen", "qwen4-max-preview"),
+        );
+        let manager = BackendManager::new(&config).unwrap();
+        assert_eq!(manager.snapshot().await.unwrap().active_tool_mode, "text");
+
+        let view = manager
+            .set_model_tool_mode("qwencloud", "qwen4-max-preview", Some("native".into()))
+            .await
+            .unwrap();
+        assert_eq!(view.active_tool_mode, "native");
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted.iter().find(|e| e.id == "qwencloud").unwrap();
+        assert_eq!(
+            entry.model_tool_modes.get("qwen4-max-preview"),
+            Some(&blazer_common::llm::ToolMode::Native)
+        );
+
+        // A fresh manager — the restart this route exists to avoid — resolves it.
+        let restarted = BackendManager::new(&config).unwrap();
+        assert_eq!(
+            restarted.snapshot().await.unwrap().active_tool_mode,
+            "native"
+        );
+
+        // null removes the preference and falls back to the provider default.
+        let view = manager
+            .set_model_tool_mode("qwencloud", "qwen4-max-preview", None)
+            .await
+            .unwrap();
+        assert_eq!(view.active_tool_mode, "text");
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted.iter().find(|e| e.id == "qwencloud").unwrap();
+        assert!(!entry.model_tool_modes.contains_key("qwen4-max-preview"));
+
+        // A mode nobody understands is refused rather than stored as text.
+        assert!(manager
+            .set_model_tool_mode("qwencloud", "qwen4-max-preview", Some("maybe".into()))
+            .await
+            .is_err());
+        assert!(manager
+            .set_model_tool_mode("ghost", "qwen4-max-preview", Some("native".into()))
             .await
             .is_err());
 

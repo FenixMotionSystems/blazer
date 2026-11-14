@@ -479,6 +479,10 @@ pub struct App {
 
     // Cached backend state while running in server mode
     server_backend_state: Option<ServerBackendStateView>,
+    /// When `server_backend_state` was last read from the server. Turn start
+    /// compares against [`App::SERVER_STATE_MAX_AGE`] to decide whether the
+    /// cached tool mode is still the server's.
+    server_backend_fetched_at: Option<std::time::Instant>,
 
     // Cached sync folder listing (fetched on server-mode startup)
     sync_folders: Vec<blazer_common::session_sync::SyncFolder>,
@@ -738,6 +742,7 @@ impl Default for App {
             last_output_tokens: 0,
             compaction_trigger_tokens: None,
             server_backend_state: None,
+            server_backend_fetched_at: None,
             sync_folders: Vec::new(),
             memory_entries: Vec::new(),
             approval_selected: 0,
@@ -1541,11 +1546,11 @@ impl App {
         // the direct-provider catalog (k3 → native). Server mode asks the
         // server, which resolved it for its active model; the relay carries
         // native tools both ways.
-        let tool_mode = if connection_mode == "server" {
-            Self::server_tool_mode(self.server_backend_state.as_ref(), &llm.model)
-        } else {
-            self.resolved_tool_mode_snapshot(&llm.model)
-        };
+        //
+        // Asked at the moment the agent is built, not once at startup: the
+        // server's answer changes with `providers.json` or
+        // `set-model-tool-mode`, and a cache read at boot never saw it.
+        let tool_mode = self.tool_mode_for_turn(&connection_mode, &llm.model);
         let workspace_dir = Self::current_workspace_dir();
         let mode_str = self
             .active_session()

@@ -91,7 +91,8 @@ use backend_handlers::{
     remove_provider_handler, research_settings_get_handler, research_settings_update_handler,
     select_backend_handler, set_exa_key_handler, set_model_context_handler,
     set_model_metadata_handler, set_model_output_tokens_handler, set_model_reasoning_effort_handler,
-    set_search_key_handler, set_search_tier_handler, tool_schema_handler, tools_handler,
+    set_model_tool_mode_handler, set_search_key_handler, set_search_tier_handler, tool_schema_handler,
+    tools_handler,
     update_backend_handler, update_backend_routes_handler, valid_efforts_handler,
 };
 use blazer_mcp::McpDetectionHook;
@@ -1410,6 +1411,10 @@ async fn main() -> Result<()> {
         .route(
             "/api/backend/set-model-reasoning-effort",
             post(set_model_reasoning_effort_handler),
+        )
+        .route(
+            "/api/backend/set-model-tool-mode",
+            post(set_model_tool_mode_handler),
         )
         .route("/api/backend/valid-efforts", get(valid_efforts_handler))
         .route("/api/providers/{id}/models", get(provider_models_handler))
