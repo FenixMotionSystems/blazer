@@ -1893,6 +1893,36 @@ mod rebuilt_transcript_tests {
         );
         assert!(messages[0].content.starts_with("Leo el fichero."));
     }
+
+    /// Same stored shape the live bug left on screen: prose, seven newlines,
+    /// several calls. Rebuilt from the JSONL, the answer must end where the
+    /// prose ends — no blank lines under it.
+    #[test]
+    fn a_transcript_rebuilt_from_the_session_has_no_blank_lines_under_the_answer() {
+        let content = format!(
+            "mientras leo el plan.\n\n\n\n\n\n\n{}",
+            (0..3)
+                .map(|i| format!(
+                    "<tool_call>{{\"name\": \"read_file\", \"arguments\": {{\"path\": \"{i}\"}}}}</tool_call>"
+                ))
+                .collect::<String>()
+        );
+        let entries = vec![SessionEntry::Assistant {
+            content,
+            thinking: None,
+            ts: "2026-11-13T17:18:00Z".into(),
+            input_tokens: None,
+            output_tokens: None,
+            model: None,
+            provider: None,
+            kind: None,
+        }];
+
+        let messages =
+            App::session_entries_to_chat_messages(&entries, &crate::tui::i18n::lang_es());
+
+        assert_eq!(messages[0].content, "mientras leo el plan.");
+    }
 }
 
 #[cfg(test)]
@@ -2091,7 +2121,14 @@ mod queued_message_origin_tests {
         let direct = hub.claim_next(&member_id).unwrap().expect("the member's mailbox");
         assert_eq!(direct.event().body, "hazlo así");
         assert!(app.command_queue.is_empty());
-        assert!(app.sessions["member"].messages.is_empty(), "delivered, not started here");
+        // Painted the moment it is sent: it is the person's message in the
+        // panel it was typed in, even though the member starts it later.
+        let painted = app.sessions["member"]
+            .messages
+            .last()
+            .expect("the person's message must be visible in the panel");
+        assert_eq!(painted.content, "hazlo así");
+        assert!(matches!(painted.role, blazer_common::MessageRole::User));
     }
 
     /// The panel it was typed in is gone: the words go back to the composer

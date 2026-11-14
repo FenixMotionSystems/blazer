@@ -45,6 +45,10 @@ pub enum MemberStatus {
 #[derive(Clone)]
 pub struct MemberHandle {
     pub session_id: String,
+    /// The one name this agent goes by everywhere (panel, tools, notices).
+    /// Chosen at birth and persisted in its `agent.json`; empty only for a
+    /// handle built without one (tests, or a pre-name resume).
+    pub name: String,
     pub agent_type: String,
     pub objective: String,
     pub status: MemberStatus,
@@ -89,6 +93,7 @@ impl MemberHandle {
     ) -> Self {
         Self {
             session_id: session_id.to_string(),
+            name: String::new(),
             agent_type: agent_type.to_string(),
             objective: objective.to_string(),
             status: MemberStatus::Running,
@@ -101,6 +106,12 @@ impl MemberHandle {
             run_ended: tokio::sync::watch::channel(false).0,
             runtime_root: None,
         }
+    }
+
+    /// Give the handle the name its agent was born with.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
     }
 
     /// Tell the handle where the durable records live, so a hand stop can be
@@ -424,9 +435,33 @@ impl SwarmRegistry {
     /// Returns the full session id on success, or an error listing candidates.
     pub fn resolve_member_id(&self, id: &str) -> Result<String, String> {
         let members = self.lock();
-        // Exact match first.
+        // Exact id first.
         if members.contains_key(id) {
             return Ok(id.to_string());
+        }
+        // Then the one name every surface uses. A person (and the model) talks
+        // about «mote», not about 8fd3…; tools that take a member id accept the
+        // name for the same reason.
+        let by_name: Vec<&str> = members
+            .values()
+            .filter(|member| !member.name.is_empty() && member.name == id)
+            .map(|member| member.session_id.as_str())
+            .collect();
+        match by_name.len() {
+            1 => return Ok(by_name[0].to_string()),
+            n if n > 1 => {
+                return Err(format!(
+                    "ambiguous name '{id}' — {} members carry it: {}",
+                    n,
+                    by_name
+                        .iter()
+                        .take(10)
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            }
+            _ => {}
         }
         // Unique prefix: collect all members whose id starts with the input.
         let matches: Vec<&str> = members
@@ -580,6 +615,28 @@ mod tests {
             "a normal subagent must close on done"
         );
         assert!(!reg.is_reachable("n1"));
+    }
+
+    #[test]
+    fn a_member_answers_to_its_name_as_well_as_its_id() {
+        let reg = SwarmRegistry::new();
+        reg.insert(
+            MemberHandle::new_subagent(
+                "n1",
+                "execute",
+                "task",
+                dummy_tx(),
+                CancellationToken::new(),
+                None,
+            )
+            .with_name("mote"),
+        );
+        assert_eq!(
+            reg.resolve_member_id("mote").expect("the name resolves"),
+            "n1"
+        );
+        // The uuid and its prefix keep working.
+        assert_eq!(reg.resolve_member_id("n1").unwrap(), "n1");
     }
 
     #[test]

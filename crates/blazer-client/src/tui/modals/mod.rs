@@ -9,6 +9,7 @@ use crate::tui::tools_ui::ToolModal;
 use crate::tui::utils::*;
 use crate::tui::App;
 use blazer_core::SessionIndexEntry;
+use crate::tui::i18n;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -252,11 +253,21 @@ pub struct AgentNewModal {
     pub provider_index: usize,
     /// First entry is `"(inherit)"` representing None.
     pub provider_options: Vec<String>,
+    /// The providers the runtime will actually accept, without the
+    /// `"(inherit)"` sentinel. An existing profile may name one that has
+    /// since disappeared: it stays visible in `provider_options` so it can be
+    /// seen and replaced, but saving reports it against this list.
+    pub runtime_provider_options: Vec<String>,
     /// Provider id -> known models for that provider (from the same cached
     /// catalog the `/model` picker reads: `ServerBackendProviderView.models`
     /// in server mode, `DirectProviderCatalogEntry.models` in direct mode).
     /// Used to build the Model dropdown for whichever provider is selected.
     pub models_by_provider: Vec<(String, Vec<String>)>,
+    /// The provider the session is on. With «Provider: (inherit)» selected,
+    /// the Model field offers this provider's models: an inherited profile
+    /// runs on the same provider, so listing nothing forced the person to
+    /// type a model the catalogue already knew.
+    pub inherited_provider: Option<String>,
     /// Selected index into `current_model_options()` when the selected
     /// provider has a known model list (dropdown mode).
     pub model_index: usize,
@@ -282,6 +293,7 @@ impl AgentNewModal {
         models_by_provider: Vec<(String, Vec<String>)>,
     ) -> Self {
         // Inject "(inherit)" sentinel as provider option #0.
+        let runtime_provider_options = provider_options.clone();
         let mut providers = vec!["(inherit)".to_string()];
         providers.extend(provider_options);
         Self {
@@ -291,7 +303,9 @@ impl AgentNewModal {
             base_options,
             provider_index: 0,
             provider_options: providers,
+            runtime_provider_options,
             models_by_provider,
+            inherited_provider: None,
             model_index: 0,
             model_text: String::new(),
             description: String::new(),
@@ -301,6 +315,28 @@ impl AgentNewModal {
             error: None,
             editing: None,
         }
+    }
+
+    /// Tell the form which provider the session is on, so «(inherit)» can
+    /// offer that provider's models. When the form already carries a free-text
+    /// model that turns out to be in that list (editing an inherited profile),
+    /// it moves back to the dropdown instead of being sent as a loose string.
+    pub fn with_inherited_provider(mut self, provider: Option<String>) -> Self {
+        self.inherited_provider = provider;
+        if self.model_is_dropdown_mode() {
+            let typed = self.model_text.trim().to_string();
+            if !typed.is_empty() {
+                if let Some(pos) = self
+                    .current_model_options()
+                    .iter()
+                    .position(|option| option == &typed)
+                {
+                    self.model_index = pos;
+                    self.model_text.clear();
+                }
+            }
+        }
+        self
     }
 
     /// Build a modal prefilled from an existing profile record, for the
@@ -315,7 +351,10 @@ impl AgentNewModal {
         existing: &NewProfile,
     ) -> Self {
         let mut m = Self::new(base_options, provider_options, models_by_provider);
-        m.name = existing.name.clone();
+        m.name = existing
+            .display_name
+            .clone()
+            .unwrap_or_else(|| existing.name.clone());
         m.editing = Some(existing.name.clone());
         m.focused_field = AgentFormField::Base;
 
@@ -323,8 +362,15 @@ impl AgentNewModal {
             m.base_index = pos;
         }
         if let Some(provider) = existing.provider.as_deref() {
-            if let Some(pos) = m.provider_options.iter().position(|p| p == provider) {
-                m.provider_index = pos;
+            match m.provider_options.iter().position(|p| p == provider) {
+                Some(pos) => m.provider_index = pos,
+                // The provider is gone from this runtime. Show it so the
+                // person can see what the profile points at; saving will
+                // explain it is not available and list the ones that are.
+                None => {
+                    m.provider_options.push(provider.to_string());
+                    m.provider_index = m.provider_options.len() - 1;
+                }
             }
         }
         // Model: prefer a dropdown slot matching the existing value; fall
@@ -484,12 +530,15 @@ impl AgentNewModal {
         }
     }
 
-    /// Model options for the CURRENTLY selected provider: `"(inherit)"` plus
-    /// that provider's known models (empty when the provider has none cached,
-    /// or when provider is `(inherit)` — leaving only the sentinel).
+    /// Model options for the CURRENTLY selected provider — or the inherited
+    /// one when «(inherit)» is selected: `"(inherit)"` plus that provider's
+    /// known models (empty when the provider has none cached).
     pub fn current_model_options(&self) -> Vec<String> {
         let mut out = vec!["(inherit)".to_string()];
-        if let Some(provider) = self.selected_provider() {
+        let provider = self
+            .selected_provider()
+            .or(self.inherited_provider.as_deref());
+        if let Some(provider) = provider {
             if let Some(entry) = self
                 .models_by_provider
                 .iter()
@@ -4038,17 +4087,19 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(70, 60, f.area());
     app.modal_rendered_area = Some(area);
 
+    let lang = app.lang.clone();
     let modal = match app.modal.as_mut() {
         Some(AppModal::AgentsList(m)) => m,
         _ => return,
     };
+    let t = |key: &str| i18n::t_simple(&lang, key).to_string();
 
     f.render_widget(Clear, area);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" Agent profiles ")
+        .title(format!(" {} ", t("agent-form-list-title")))
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
@@ -4068,9 +4119,14 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .split(inner);
 
     let subtitle = if modal.profiles.is_empty() {
-        String::from("No profiles defined. Press [n] to create the first one.")
+        t("agent-form-list-empty")
     } else {
-        format!("{} profile(s) defined", modal.profiles.len())
+        i18n::t(
+            &lang,
+            "agent-form-list-count",
+            &[("count", &modal.profiles.len())],
+        )
+        .to_string()
     };
     f.render_widget(
         Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
@@ -4095,7 +4151,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 .unwrap_or_else(|| "provider=(inherit)".into());
             let mut spans = vec![
                 Span::styled(
-                    format!("{:<24}", p.name),
+                    format!("{:<24}", p.display()),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(" base={:<10} ", p.base)),
@@ -4118,8 +4174,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     );
 
     f.render_widget(
-        Paragraph::new("[n] new  [d] delete  [e] edit  [↑↓] navegar  [Esc] cerrar")
-            .style(Style::default().fg(theme.fg_dim)),
+        Paragraph::new(t("agent-form-list-footer")).style(Style::default().fg(theme.fg_dim)),
         chunks[3],
     );
 }
@@ -4128,23 +4183,25 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(70, 80, f.area());
     app.modal_rendered_area = Some(area);
 
+    let lang = app.lang.clone();
     let modal = match app.modal.as_mut() {
         Some(AppModal::AgentNew(m)) => m,
         _ => return,
     };
+    let t = |key: &str| i18n::t_simple(&lang, key).to_string();
 
     f.render_widget(Clear, area);
 
     let is_editing = modal.editing.is_some();
     let title = if is_editing {
-        " Edit agent profile "
+        t("agent-form-title-edit")
     } else {
-        " New agent profile "
+        t("agent-form-title-new")
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(title)
+        .title(format!(" {} ", title))
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
@@ -4182,14 +4239,14 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     // moving a TOML section, an edge case the editor doesn't handle).
     let name_focus = modal.focused_field == AgentFormField::Name;
     let name_title = if is_editing {
-        "Name (read-only in edit mode)"
+        t("agent-form-name-readonly")
     } else {
-        "Name (required)"
+        t("agent-form-name")
     };
     let name_color = if is_editing { theme.fg_dim } else { theme.fg };
     f.render_widget(
         Paragraph::new(modal.name.as_str())
-            .block(field_block(name_title, name_focus, theme))
+            .block(field_block(&name_title, name_focus, theme))
             .style(Style::default().fg(name_color)),
         chunks[0],
     );
@@ -4199,14 +4256,11 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let base_text = modal
         .selected_base()
         .map(|s| format!("< {} >", s))
-        .unwrap_or_else(|| "< (none) >".into());
+        .unwrap_or_else(|| format!("< {} >", t("agent-form-none")));
+    let base_title = t("agent-form-base");
     f.render_widget(
         Paragraph::new(base_text)
-            .block(field_block(
-                "Base (required) — ←/→ to cycle",
-                base_focus,
-                theme,
-            ))
+            .block(field_block(&base_title, base_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[1],
     );
@@ -4216,85 +4270,89 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let prov_text = modal
         .provider_options
         .get(modal.provider_index)
-        .map(|s| format!("< {} >", s))
-        .unwrap_or_else(|| "< (none) >".into());
+        .map(|value| {
+            let shown = if value == "(inherit)" {
+                t("agent-form-inherit")
+            } else {
+                value.clone()
+            };
+            format!("< {} >", shown)
+        })
+        .unwrap_or_else(|| format!("< {} >", t("agent-form-none")));
+    let provider_title = t("agent-form-provider");
     f.render_widget(
         Paragraph::new(prov_text)
-            .block(field_block(
-                "Provider (optional) — ←/→ to cycle",
-                prov_focus,
-                theme,
-            ))
+            .block(field_block(&provider_title, prov_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[2],
     );
 
-    // Model — dropdown when the selected provider has a known model list,
-    // otherwise a free-text field (e.g. direct-mode providers whose catalog
-    // entry has never been refreshed against the API).
+    // Model — dropdown when the selected provider (or the inherited one) has
+    // a known model list, otherwise a free-text field (e.g. direct-mode
+    // providers whose catalog entry has never been refreshed against the API).
     let model_focus = modal.focused_field == AgentFormField::Model;
     let model_dropdown = modal.model_is_dropdown_mode();
     let (model_title, model_text) = if model_dropdown {
         let options = modal.current_model_options();
         let text = options
             .get(modal.model_index)
-            .map(|s| format!("< {} >", s))
-            .unwrap_or_else(|| "< (inherit) >".into());
-        ("Model (optional) — ←/→ to cycle", text)
+            .map(|value| {
+                let shown = if value == "(inherit)" {
+                    t("agent-form-inherit")
+                } else {
+                    value.clone()
+                };
+                format!("< {} >", shown)
+            })
+            .unwrap_or_else(|| format!("< {} >", t("agent-form-inherit")));
+        (t("agent-form-model"), text)
     } else {
-        (
-            "Model (optional, free text — no known model list for this provider)",
-            modal.model_text.clone(),
-        )
+        (t("agent-form-model-free"), modal.model_text.clone())
     };
     f.render_widget(
         Paragraph::new(model_text)
-            .block(field_block(model_title, model_focus, theme))
+            .block(field_block(&model_title, model_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[3],
     );
 
     // Description
     let desc_focus = modal.focused_field == AgentFormField::Description;
+    let desc_title = t("agent-form-description");
     f.render_widget(
         Paragraph::new(modal.description.as_str())
-            .block(field_block("Description (optional)", desc_focus, theme))
+            .block(field_block(&desc_title, desc_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[4],
     );
 
     // System prompt
     let sp_focus = modal.focused_field == AgentFormField::SystemPrompt;
+    let sp_title = t("agent-form-system-prompt");
     f.render_widget(
         Paragraph::new(modal.system_prompt.as_str())
             .wrap(Wrap { trim: false })
-            .block(field_block("System prompt (optional)", sp_focus, theme))
+            .block(field_block(&sp_title, sp_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[5],
     );
 
     // Reasoning effort
     let effort_focus = modal.focused_field == AgentFormField::ReasoningEffort;
+    let effort_title = t("agent-form-reasoning-effort");
     f.render_widget(
         Paragraph::new(modal.reasoning_effort.as_str())
-            .block(field_block(
-                "Reasoning effort (optional: low, medium, high, max)",
-                effort_focus,
-                theme,
-            ))
+            .block(field_block(&effort_title, effort_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[6],
     );
 
     // Max iterations
     let mx_focus = modal.focused_field == AgentFormField::MaxIterations;
+    let mx_title = t("agent-form-max-iterations");
     f.render_widget(
         Paragraph::new(modal.max_iterations.as_str())
-            .block(field_block(
-                "Max iterations (optional integer)",
-                mx_focus,
-                theme,
-            ))
+            .block(field_block(&mx_title, mx_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[7],
     );
@@ -4306,9 +4364,9 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         );
     }
 
+    let footer = t("agent-form-footer");
     f.render_widget(
-        Paragraph::new("[Tab] next  [Shift+Tab] prev  [Enter] save  [Esc] cancel")
-            .style(Style::default().fg(theme.fg_dim)),
+        Paragraph::new(footer).style(Style::default().fg(theme.fg_dim)),
         chunks[9],
     );
 }
@@ -4417,6 +4475,7 @@ pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &T
     let area = centered_rect(50, 25, f.area());
     app.modal_rendered_area = Some(area);
 
+    let lang = app.lang.clone();
     let name = match app.modal.as_ref() {
         Some(AppModal::AgentDeleteConfirm { name, .. }) => name.clone(),
         _ => return,
@@ -4427,7 +4486,10 @@ pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &T
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" Delete profile ")
+        .title(format!(
+            " {} ",
+            i18n::t_simple(&lang, "agent-delete-confirm-title")
+        ))
         .border_style(Style::default().fg(theme.error));
     f.render_widget(block, area);
 
@@ -4439,18 +4501,18 @@ pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &T
     let lines = vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!("Delete profile '{}'?", name),
+            i18n::t(&lang, "agent-delete-confirm-question", &[("name", &name)]).to_string(),
             Style::default()
                 .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(Span::raw(
-            "This removes the [agents.<name>] section from your config.",
+            i18n::t_simple(&lang, "agent-delete-confirm-body").to_string(),
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "[Y] confirm    [N]/[Esc] cancel",
+            i18n::t_simple(&lang, "agent-delete-confirm-keys").to_string(),
             Style::default().fg(theme.fg_dim),
         )),
     ];

@@ -10,11 +10,16 @@
 
 use std::path::{Path, PathBuf};
 use toml_edit::{value, DocumentMut, Item, Table};
+use unicode_normalization::UnicodeNormalization;
 
 /// Summary of a profile shown in the list modal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileEntry {
+    /// The TOML section key — what every action (edit/delete/spawn) uses.
     pub name: String,
+    /// What the person wrote when creating the profile. Older profiles have
+    /// none, and then the identifier is the name.
+    pub display_name: Option<String>,
     pub base: String,
     pub provider: Option<String>,
     /// Pins a specific model within `provider` (V3). None = that provider's
@@ -23,13 +28,25 @@ pub struct ProfileEntry {
     pub description: Option<String>,
 }
 
+impl ProfileEntry {
+    /// The name to show: what the person typed, else the identifier.
+    pub fn display(&self) -> &str {
+        self.display_name.as_deref().unwrap_or(&self.name)
+    }
+}
+
+
 /// Fields gathered from the create/edit form before writing. Also used to
 /// carry the full record read back off disk when opening the editor
 /// (`load_profile_full`), since `ProfileEntry` omits `system_prompt`/
 /// `max_iterations` (not needed for the list view).
 #[derive(Clone, Debug, Default)]
 pub struct NewProfile {
+    /// Identifier: the TOML section key (`barato-multiusos`).
     pub name: String,
+    /// The name as the person wrote it (`Barato Multiusos`). None on disk
+    /// means "the identifier was the name", as every pre-existing profile.
+    pub display_name: Option<String>,
     pub base: String,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -105,6 +122,65 @@ pub fn builtin_agent_names() -> Vec<String> {
         .collect()
 }
 
+/// Why a proposed profile identifier is not usable. Kept as data (not a
+/// preformatted message) so the TUI can say it in the user's language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameProblem {
+    Empty,
+    Format,
+    Builtin,
+    Exists,
+}
+
+/// Turn what the person typed into the identifier that names the TOML
+/// section: lowercase, accents folded, every run of anything else collapsed
+/// to one dash, no leading/trailing dash, capped at 80 characters.
+///
+/// An empty result means the name carried no letters or digits at all — the
+/// caller reports that rather than inventing a name.
+pub fn profile_identifier(name: &str) -> String {
+    let folded: String = name
+        .trim()
+        .nfd()
+        .filter(|ch| !unicode_normalization::char::is_combining_mark(*ch))
+        .flat_map(char::to_lowercase)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = folded
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    slug.chars().take(80).collect()
+}
+
+/// The first reason `name` cannot be used as a profile identifier.
+pub fn profile_name_problem(name: &str, existing: &[String]) -> Option<NameProblem> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Some(NameProblem::Empty);
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Some(NameProblem::Format);
+    }
+    if builtin_agent_names().iter().any(|n| n == trimmed) {
+        return Some(NameProblem::Builtin);
+    }
+    if existing.iter().any(|n| n == trimmed) {
+        return Some(NameProblem::Exists);
+    }
+    None
+}
+
 /// Validate a profile name. Must be:
 ///   * non-empty
 ///   * alphanumeric or `_`/`-`
@@ -112,33 +188,24 @@ pub fn builtin_agent_names() -> Vec<String> {
 ///   * not collide with an existing profile in `existing`
 pub fn validate_profile_name(name: &str, existing: &[String]) -> Result<(), AgentsConfigError> {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err(AgentsConfigError::Validation(
+    match profile_name_problem(trimmed, existing) {
+        None => Ok(()),
+        Some(NameProblem::Empty) => Err(AgentsConfigError::Validation(
             "Name must not be empty".into(),
-        ));
-    }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err(AgentsConfigError::Validation(format!(
+        )),
+        Some(NameProblem::Format) => Err(AgentsConfigError::Validation(format!(
             "Name '{}' must be alphanumeric (underscore/hyphen allowed)",
             trimmed
-        )));
-    }
-    if builtin_agent_names().iter().any(|n| n == trimmed) {
-        return Err(AgentsConfigError::Validation(format!(
+        ))),
+        Some(NameProblem::Builtin) => Err(AgentsConfigError::Validation(format!(
             "Name '{}' collides with a builtin agent type",
             trimmed
-        )));
-    }
-    if existing.iter().any(|n| n == trimmed) {
-        return Err(AgentsConfigError::Validation(format!(
+        ))),
+        Some(NameProblem::Exists) => Err(AgentsConfigError::Validation(format!(
             "Profile '{}' already exists",
             trimmed
-        )));
+        ))),
     }
-    Ok(())
 }
 
 /// Same rules as [`validate_profile_name`], but for the profile editor: the
@@ -210,8 +277,13 @@ fn profiles_from_doc(doc: &DocumentMut) -> Vec<ProfileEntry> {
             .get("description")
             .and_then(|i| i.as_str())
             .map(|s| s.to_string());
+        let display_name = table
+            .get("name")
+            .and_then(|i| i.as_str())
+            .map(|s| s.to_string());
         out.push(ProfileEntry {
             name: name.to_string(),
+            display_name,
             base,
             provider,
             model,
@@ -279,6 +351,10 @@ pub fn load_profile_full(path: &Path, name: &str) -> Result<NewProfile, AgentsCo
         .get("description")
         .and_then(|i| i.as_str())
         .map(|s| s.to_string());
+    let display_name = table
+        .get("name")
+        .and_then(|i| i.as_str())
+        .map(|s| s.to_string());
     let system_prompt = table
         .get("system_prompt")
         .and_then(|i| i.as_str())
@@ -293,6 +369,7 @@ pub fn load_profile_full(path: &Path, name: &str) -> Result<NewProfile, AgentsCo
         .map(|s| s.to_string());
     Ok(NewProfile {
         name: name.to_string(),
+        display_name,
         base,
         provider,
         model,
@@ -308,6 +385,11 @@ pub fn load_profile_full(path: &Path, name: &str) -> Result<NewProfile, AgentsCo
 fn build_profile_table(profile: &NewProfile) -> Table {
     let mut profile_table = Table::new();
     profile_table.insert("base", value(profile.base.clone()));
+    if let Some(display) = profile.display_name.as_ref() {
+        if !display.trim().is_empty() && display.trim() != profile.name {
+            profile_table.insert("name", value(display.trim().to_string()));
+        }
+    }
     if let Some(provider) = profile.provider.as_ref() {
         if !provider.trim().is_empty() {
             profile_table.insert("provider", value(provider.clone()));
@@ -364,6 +446,18 @@ fn apply_profile_edits(table: &mut Table, profile: &NewProfile) {
     set_or_clear("description", profile.description.as_deref());
     set_or_clear("system_prompt", profile.system_prompt.as_deref());
     set_or_clear("reasoning_effort", profile.reasoning_effort.as_deref());
+
+    // The display name is not optional in the same way as the fields above:
+    // None means "the identifier is the name", so a cleared value has to be
+    // removed rather than written as an empty string.
+    match profile.display_name.as_deref().map(str::trim) {
+        Some(display) if !display.is_empty() && display != profile.name => {
+            table.insert("name", value(display.to_string()));
+        }
+        _ => {
+            table.remove("name");
+        }
+    }
 
     match profile.max_iterations {
         Some(max) => {
@@ -558,6 +652,7 @@ provider = "minimax"
 
         let new = NewProfile {
             name: "extra_explore".into(),
+            display_name: None,
             base: "explore".into(),
             provider: Some("openrouter".into()),
             model: Some("anthropic/claude-sonnet-4".into()),
@@ -621,6 +716,7 @@ provider = "minimax"
 
         let updated = NewProfile {
             name: "oracle_deepseek".into(),
+            display_name: None,
             base: "plan".into(),
             provider: Some("deepseek-v4-flash".into()),
             model: Some("deepseek-chat".into()),
@@ -680,6 +776,7 @@ top_p = 0.8
         // must not touch is everything else.
         let edited = NewProfile {
             name: "worker".into(),
+            display_name: None,
             base: "execute".into(),
             provider: None,
             model: Some("new-model".into()),
@@ -723,6 +820,7 @@ top_p = 0.8
 
         let cleared = NewProfile {
             name: "worker".into(),
+            display_name: None,
             base: "execute".into(),
             provider: None,
             model: None,
@@ -882,4 +980,68 @@ top_p = 0.8
         assert!(validate_base("").is_err());
         assert!(validate_base("nonexistent").is_err());
     }
+
+    /// A person writes the name they want to see; the TOML section key has to
+    /// be something a shell and a config path can carry. `barato multiusos`
+    /// only got as far as an English validation error before this.
+    #[test]
+    fn a_name_with_spaces_is_stored_as_a_hyphenated_identifier() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        let new = NewProfile {
+            name: profile_identifier("Barato Multiusos"),
+            display_name: Some("Barato Multiusos".into()),
+            base: "plan".into(),
+            ..Default::default()
+        };
+        append_profile_to_path(&path, &new).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[agents.barato-multiusos]"), "{text}");
+        assert!(text.contains("name = \"Barato Multiusos\""), "{text}");
+
+        let profiles = load_profiles_from_path(&path).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "barato-multiusos");
+        assert_eq!(
+            profiles[0].display_name.as_deref(),
+            Some("Barato Multiusos"),
+            "the list must show what the person wrote, not the identifier"
+        );
+    }
+
+    /// Accents are folded, runs of punctuation collapse to one dash, and the
+    /// result never starts or ends in one.
+    #[test]
+    fn the_identifier_folds_accents_and_punctuation() {
+        assert_eq!(profile_identifier("  Revisión Rápida  "), "revision-rapida");
+        assert_eq!(profile_identifier("Barato__multiusos"), "barato-multiusos");
+        assert_eq!(profile_identifier("a & b"), "a-b");
+        assert_eq!(profile_identifier("@@@"), "");
+    }
+
+    /// The collision is reported against the identifier the person can see in
+    /// the file, and the TUI renders it in Spanish.
+    #[test]
+    fn an_existing_identifier_is_reported_as_such() {
+        let existing = vec!["barato-multiusos".to_string()];
+        assert_eq!(
+            profile_name_problem("barato-multiusos", &existing),
+            Some(NameProblem::Exists)
+        );
+        assert_eq!(profile_name_problem("otro", &existing), None);
+    }
+
+    /// A profile written before display names existed still lists and edits:
+    /// the identifier is the name.
+    #[test]
+    fn a_profile_without_a_display_name_falls_back_to_its_identifier() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        std::fs::write(&path, SAMPLE_TOML).unwrap();
+        let profiles = load_profiles_from_path(&path).unwrap();
+        assert_eq!(profiles[0].display_name, None);
+        assert_eq!(profiles[0].display(), "oracle_deepseek");
+    }
+
 }

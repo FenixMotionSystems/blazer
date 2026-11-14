@@ -192,10 +192,17 @@ impl App {
                             .chars()
                             .take(50)
                             .collect::<String>();
-                        s.current_tool_activity = Some(if hint.is_empty() {
+                        let activity = if hint.is_empty() {
                             verb.to_string()
                         } else {
                             format!("{} {}", verb, hint)
+                        };
+                        // The card says WHO is doing it: three agents in the
+                        // same grid all «reading session-registry.ts» told the
+                        // person nothing.
+                        s.current_tool_activity = Some(match s.sub_agent_name.as_deref() {
+                            Some(name) if !name.is_empty() => format!("{} · {}", name, activity),
+                            _ => activity,
                         });
                     }
                 }
@@ -606,13 +613,54 @@ impl App {
                 status,
                 tool_name,
             } => {
+                // The notice wakes the parent: what it writes next is another
+                // reply, not more of the one it had finished. Closed here, the
+                // woken turn's reasoning and text stop landing inside the
+                // previous message (17:18→17:19, Qwen swarm).
+                let open = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.thinking.trim().is_empty()
+                            || !stream.content.trim().is_empty()
+                            || !stream.tool_results.is_empty()
+                    });
+                if open {
+                    self.seal_streaming_message(session_id, is_active);
+                }
+
                 let success = status != "error";
                 let tool_name = tool_name.unwrap_or_else(|| "sub_agent_result".to_string());
-                let description = if tool_name == "swarm_member_result" {
+                // A member that finished with only prose and never asked for a
+                // tool: the card says so, as a fact, so nobody reads a bare
+                // «Success» over two sentences of intention and assumes the
+                // task happened. It is not called a failure: prose alone can
+                // be a real report (an opinion on a design), and that cannot
+                // be told apart from the outside (review 14-11).
+                let child_used_tools = self.sessions.get(&child_session_id).is_some_and(|child| {
+                    child.messages.iter().any(|message| !message.tools.is_empty())
+                        || child
+                            .streaming_response
+                            .as_ref()
+                            .is_some_and(|stream| !stream.tool_results.is_empty())
+                });
+                let used_no_tool =
+                    success && self.sessions.contains_key(&child_session_id) && !child_used_tools;
+                let failure_message = i18n::t_simple(&self.lang, "subagent-failed").to_string();
+                let mut description = if tool_name == "swarm_member_result" {
                     i18n::t_simple(&self.lang, "subagent-swarm-member-result").to_string()
                 } else {
                     i18n::t_simple(&self.lang, "subagent-async-result").to_string()
                 };
+                if used_no_tool {
+                    description = format!(
+                        "{} · {}",
+                        description,
+                        i18n::t_simple(&self.lang, "subagent-finished-without-tools")
+                    );
+                }
+                let effective_success = success;
                 let tool_id = format!("{}-{}", tool_name.replace('_', "-"), child_session_id);
                 let agent_name = self
                     .sessions
@@ -628,20 +676,20 @@ impl App {
                             "status": status,
                             "agent_name": agent_name,
                         }),
-                        status: if success {
+                        status: if effective_success {
                             ToolStatus::Success { duration_ms: 0 }
                         } else {
                             ToolStatus::Error {
-                                message: i18n::t_simple(&self.lang, "subagent-failed").to_string(),
+                                message: failure_message.clone(),
                             }
                         },
                         result: Some(ToolExecutionResult {
-                            success,
+                            success: effective_success,
                             output,
-                            error: if success {
+                            error: if effective_success {
                                 None
                             } else {
-                                Some(i18n::t_simple(&self.lang, "subagent-failed").to_string())
+                                Some(failure_message.clone())
                             },
                             metadata: ToolMetadata {
                                 duration_ms: 0,
@@ -672,6 +720,37 @@ impl App {
                 let addressed_to_panel = self
                     .canonical_session_id_for_key(session_id)
                     .is_some_and(|panel_id| panel_id == event.to_session_id);
+                // A close is news about the panel: what it was writing is
+                // finished, so its cards settle into a message that comes
+                // BEFORE the notice. Left open, the live tail (no timestamp)
+                // painted them under the notice, hours out of order.
+                let closing_notice = matches!(
+                    &status,
+                    blazer_core::AgentLifecycleStatus::Closing
+                        | blazer_core::AgentLifecycleStatus::Closed
+                        | blazer_core::AgentLifecycleStatus::ForceClosed
+                );
+                let closes_member = matches!(
+                    &status,
+                    blazer_core::AgentLifecycleStatus::Closed
+                        | blazer_core::AgentLifecycleStatus::ForceClosed
+                        | blazer_core::AgentLifecycleStatus::Crashed
+                        | blazer_core::AgentLifecycleStatus::Failed
+                );
+                if closing_notice {
+                    let open = self
+                        .sessions
+                        .get(session_id)
+                        .and_then(|s| s.streaming_response.as_ref())
+                        .is_some_and(|stream| {
+                            !stream.thinking.trim().is_empty()
+                                || !stream.content.trim().is_empty()
+                                || !stream.tool_results.is_empty()
+                        });
+                    if open {
+                        self.seal_streaming_message(session_id, is_active);
+                    }
+                }
                 let role = match &event.from.kind {
                     blazer_core::EndpointKind::User => MessageRole::User,
                     blazer_core::EndpointKind::Runtime => MessageRole::System,
@@ -679,6 +758,48 @@ impl App {
                         MessageRole::Assistant
                     }
                 };
+                // A user message that reaches a member's panel is the
+                // person's own text, with its time — not `[running]` and an
+                // XML envelope. If this panel painted it on send (same
+                // correlation id), it is already there: the read notice only
+                // marks it delivered, and repainting would show it twice.
+                if event.kind == blazer_core::AgentEventKind::UserMessage {
+                    let is_member_panel = self
+                        .sessions
+                        .get(session_id)
+                        .is_some_and(|state| state.is_subagent);
+                    if addressed_to_panel && is_member_panel {
+                        let already_painted = self.sessions.get(session_id).is_some_and(|state| {
+                            event.correlation_id.as_deref().is_some_and(|id| {
+                                state.messages.iter().any(|message| message.id == id)
+                            })
+                        });
+                        if !already_painted {
+                            let content = blazer_core::sanitize_user_content(&event.body);
+                            if !content.trim().is_empty()
+                                && !blazer_core::is_hidden_injected_user_content(&content)
+                            {
+                                if let Some(state) = self.sessions.get_mut(session_id) {
+                                    state.messages.push(ChatMessage {
+                                        id: event
+                                            .correlation_id
+                                            .clone()
+                                            .unwrap_or_else(|| event.event_id.to_string()),
+                                        role: MessageRole::User,
+                                        content,
+                                        thinking: None,
+                                        tools: vec![],
+                                        attachments: vec![],
+                                        kind: None,
+                                        timestamp: event.created_at,
+                                    });
+                                }
+                                self.pin_session_to_bottom_unless_reading(session_id);
+                            }
+                        }
+                    }
+                    return;
+                }
                 // A message between agents is not lifecycle news: it is drawn
                 // as the card of the message, and the member's state is left
                 // alone.
@@ -710,11 +831,42 @@ impl App {
                             | blazer_core::AgentLifecycleStatus::WaitingCoordinator
                             | blazer_core::AgentLifecycleStatus::Closing
                     );
+                    if closes_member {
+                        // The close is terminal for this live generation. The
+                        // stream is already sealed above; without clearing the
+                        // rest, the panel's liveness predicate kept it on
+                        // screen — «explore · mote 322m» five hours later —
+                        // because no turn-end event ever followed.
+                        s.is_agent_running = false;
+                        s.sub_agent_turn_active = false;
+                        s.agent_host_tx = None;
+                        s.current_tool_activity = None;
+                        s.pending_approvals.clear();
+                        s.pending_user_question = None;
+                    }
                     if addressed_to_panel {
+                        let content = if closing_notice {
+                            let key = match status {
+                                blazer_core::AgentLifecycleStatus::Closing => {
+                                    "agent-status-closing"
+                                }
+                                blazer_core::AgentLifecycleStatus::ForceClosed => {
+                                    "agent-status-force-closed"
+                                }
+                                _ => "agent-status-closed",
+                            };
+                            i18n::t_simple(&self.lang, key).to_string()
+                        } else {
+                            format!("[{}]\n{}", status, event.project_for_model())
+                        };
                         s.messages.push(ChatMessage {
                             id: event.event_id.to_string(),
-                            role,
-                            content: format!("[{}]\n{}", status, event.project_for_model()),
+                            role: if closing_notice {
+                                MessageRole::System
+                            } else {
+                                role
+                            },
+                            content,
                             thinking: None,
                             tools: vec![],
                             attachments: vec![],
@@ -1248,6 +1400,7 @@ impl App {
                 session_id: child_session_id,
                 agent_type,
                 objective,
+                name,
             } => {
                 if !self.sessions.contains_key(&child_session_id) {
                     let launched_in = self.sessions.get(session_id).and_then(|parent| {
@@ -1262,14 +1415,25 @@ impl App {
                     child_state.mode = agent_type.clone();
                     child_state.is_subagent = true;
                     child_state.parent_session_id = Some(session_id.to_string());
-                    // One name per panel: two members with the same name
-                    // cannot be told apart in the grid.
-                    let name = crate::tui::subagent_names::pick_name(&child_session_id, |name| {
-                        self.sessions
-                            .values()
-                            .any(|other| other.sub_agent_name.as_deref() == Some(name))
-                    });
-                    child_state.sub_agent_name = Some(name.to_string());
+                    // The name was chosen at birth in the core and persisted
+                    // in the member's agent.json. The TUI only reads it: an
+                    // old sender that omits it leaves the sidecar, and the id
+                    // is the last resort rather than a made-up third name.
+                    let subagent_dir = blazer_core::session::blazer_dir()
+                        .join("sessions")
+                        .join("subagent");
+                    let name = name
+                        .filter(|name| !name.trim().is_empty())
+                        .or_else(|| {
+                            blazer_core::subagent_name::read_name(
+                                &subagent_dir,
+                                &child_session_id,
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            format!("agente-{}", child_session_id.chars().take(8).collect::<String>())
+                        });
+                    child_state.sub_agent_name = Some(name.clone());
                     child_state.spawned_at = Some(std::time::Instant::now());
                     child_state.agent_type_name = Some(agent_type.clone());
                     // A freshly spawned member is starting its first turn right
@@ -1281,7 +1445,7 @@ impl App {
                     let obj_short: String = objective.chars().take(40).collect();
                     child_state.session = Some(SessionIndexEntry {
                         id: child_session_id.clone(),
-                        title: Some(format!("[{}] {}", agent_type, obj_short)),
+                        title: Some(format!("{} · {} — {}", name, agent_type, obj_short)),
                         preview: None,
                         project_dir: None,
                         agent_slug: None,
@@ -1717,6 +1881,7 @@ mod swarm_member_transcript_tests {
                 session_id: "child-1".into(),
                 agent_type: "explore".into(),
                 objective: "Investiga el módulo de scroll y reporta hallazgos".into(),
+                name: None,
             },
         );
 
@@ -1744,8 +1909,36 @@ mod swarm_panel_lifecycle_tests {
                 session_id: child_id.into(),
                 agent_type: "explore".into(),
                 objective: "do the thing".into(),
+                name: None,
             },
         );
+    }
+
+    /// Give a member a finished tool card, so it counts as having done work.
+    fn note_tool_use(app: &mut App, child_id: &str) {
+        if let Some(child) = app.sessions.get_mut(child_id) {
+            child.messages.push(blazer_common::ChatMessage {
+                id: "tool-card".into(),
+                role: MessageRole::Assistant,
+                content: String::new(),
+                thinking: None,
+                tools: vec![blazer_common::ToolExecution {
+                    id: "read-1".into(),
+                    tool_name: "read_file".into(),
+                    args: serde_json::json!({"path": "a"}),
+                    status: ToolStatus::Success { duration_ms: 1 },
+                    result: Some(blazer_common::ToolExecutionResult {
+                        success: true,
+                        output: "contenido".into(),
+                        error: None,
+                        metadata: Default::default(),
+                    }),
+                }],
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Utc::now(),
+            });
+        }
     }
 
     fn complete_turn(app: &mut App, child_id: &str) {
@@ -1765,6 +1958,186 @@ mod swarm_panel_lifecycle_tests {
                 turn_cache_write_input_tokens: None,
                 finish_reason: None,
             },
+        );
+    }
+
+    /// A turn woken by a background notice is a turn: the reply the
+    /// coordinator had written is closed, and what it writes on waking gets a
+    /// message of its own. Left open, the second turn's reasoning and text
+    /// were painted inside the previous message (17:18→17:19, Qwen swarm).
+    #[test]
+    fn a_turn_woken_by_a_sub_agent_result_opens_its_own_message() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default session");
+        spawn_member(&mut app, &coord, "child-1");
+        complete_turn(&mut app, "child-1");
+
+        // The answer the person read before the member finished.
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::ThinkingChunk("Primero lo pienso.".into()),
+        );
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::ResponseChunk("Primera respuesta.".into()),
+        );
+
+        // The member's result arrives and wakes the coordinator.
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::SubAgentResult {
+                session_id: "child-1".into(),
+                output: "encontré la causa".into(),
+                status: "success".into(),
+                tool_name: Some("sub_agent_result".into()),
+            },
+        );
+
+        // The woken turn.
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::ThinkingChunk("Ahora lo segundo.".into()),
+        );
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::ResponseChunk("Segunda respuesta.".into()),
+        );
+
+        let session = &app.sessions[&coord];
+        let first = session
+            .messages
+            .iter()
+            .find(|message| message.content.contains("Primera respuesta."))
+            .expect("the first reply was closed into its own message");
+        assert!(
+            first
+                .thinking
+                .as_deref()
+                .is_some_and(|thinking| thinking.contains("Primero lo pienso.")),
+            "the first reply keeps its own reasoning: {first:?}"
+        );
+        let stream = session
+            .streaming_response
+            .as_ref()
+            .expect("the woken turn is still streaming");
+        assert!(stream.content.contains("Segunda respuesta."));
+        assert!(
+            !stream.content.contains("Primera respuesta."),
+            "the woken turn wrote inside the previous message: {:?}",
+            stream.content
+        );
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .filter(|message| {
+                    matches!(message.role, MessageRole::Assistant)
+                        && !message.content.trim().is_empty()
+                })
+                .count(),
+            1,
+            "one settled answer; the second is still being written"
+        );
+    }
+
+    /// A member that finished without calling a single tool: the card says
+    /// so, as a fact. It used to say a bare «Success» over two sentences of
+    /// intent. It is NOT painted as a failure: whether prose alone is a real
+    /// report (a design opinion) or empty intent cannot be told from the
+    /// outside, and a red card on a good answer would be a lie of its own
+    /// (review 14-11).
+    #[test]
+    fn a_member_that_used_no_tool_says_so_without_being_called_a_failure() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default session");
+        spawn_member(&mut app, &coord, "child-1");
+        // What the member wrote: intention only, no tool was ever requested.
+        app.handle_session_agent_message(
+            "child-1",
+            AgentMessage::ResponseChunk(
+                "Voy a revisar el encargo. Estado concreto: todavía nada.".into(),
+            ),
+        );
+        complete_turn(&mut app, "child-1");
+
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::SubAgentResult {
+                session_id: "child-1".into(),
+                output: "Voy a revisar el encargo. Estado concreto: todavía nada.".into(),
+                status: "success".into(),
+                tool_name: Some("sub_agent_result".into()),
+            },
+        );
+
+        let card = app.sessions[&coord]
+            .messages
+            .last()
+            .and_then(|message| message.tools.first())
+            .expect("the result card")
+            .clone();
+        assert!(
+            matches!(card.status, ToolStatus::Success { .. }),
+            "prose without tools is not proof of failure: {:?}",
+            card.status
+        );
+        let summary = crate::tui::render::utils::tool_card_summary(&card.tool_name, &card.args);
+        assert!(
+            summary.contains("sin usar herramientas"),
+            "the card must say the member used no tool: {summary}"
+        );
+    }
+
+    /// A member that did work still reads as a success.
+    #[test]
+    fn a_member_that_used_a_tool_is_still_success() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default session");
+        spawn_member(&mut app, &coord, "child-2");
+        note_tool_use(&mut app, "child-2");
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::SubAgentResult {
+                session_id: "child-2".into(),
+                output: "leí el fichero".into(),
+                status: "success".into(),
+                tool_name: Some("sub_agent_result".into()),
+            },
+        );
+
+        let card = app.sessions[&coord]
+            .messages
+            .last()
+            .and_then(|message| message.tools.first())
+            .expect("the result card");
+        assert!(
+            matches!(card.status, ToolStatus::Success { .. }),
+            "a member that used tools reported: {:?}",
+            card.status
+        );
+    }
+
+    /// The core chooses the name at birth and says it in the spawn message;
+    /// the TUI keeps that name, and it is the same one the list/title show.
+    #[test]
+    fn the_core_chosen_name_reaches_the_panel() {
+        let mut app = App::default();
+        let parent = app.active_session_id.clone().expect("default session");
+        app.handle_session_agent_message(
+            &parent,
+            AgentMessage::SwarmMemberAdded {
+                session_id: "child-named".into(),
+                agent_type: "explore".into(),
+                objective: "Revisa el gestor de correo y reporta".into(),
+                name: Some("mote".into()),
+            },
+        );
+
+        let child = &app.sessions["child-named"];
+        assert_eq!(child.sub_agent_name.as_deref(), Some("mote"));
+        assert_eq!(
+            child.session.as_ref().and_then(|s| s.title.as_deref()),
+            Some("mote · explore — Revisa el gestor de correo y reporta")
         );
     }
 
@@ -1827,6 +2200,159 @@ mod swarm_panel_lifecycle_tests {
                 .is_some_and(|s| s.sub_agent_turn_active),
             "a ToolRequest must also mark the member live (tool-first turn)"
         );
+    }
+
+    fn lifecycle_event(
+        from: &blazer_core::AgentSessionId,
+        to: &blazer_core::AgentSessionId,
+        kind: blazer_core::AgentEventKind,
+    ) -> blazer_core::AgentEventEnvelope {
+        blazer_core::AgentEventEnvelope {
+            version: 1,
+            event_id: blazer_core::AgentEventId::new(),
+            swarm_id: None,
+            from: blazer_core::AgentEndpoint {
+                kind: blazer_core::EndpointKind::Agent,
+                session_id: Some(from.clone()),
+                display_name: Some("mote".into()),
+                role: Some("explore".into()),
+            },
+            to_session_id: to.clone(),
+            kind,
+            body: String::new(),
+            description: None,
+            correlation_id: None,
+            reason: None,
+            wake_policy: blazer_core::WakePolicy::NeverWake,
+            created_at: chrono::Utc::now(),
+            sequence: 1,
+        }
+    }
+
+    /// `swarm_close` on a member with a tool in flight: the panel used to keep
+    /// saying «explore · mote 322m» for hours, because the two lifecycle
+    /// events never cleared the live flags and no turn-end event followed.
+    #[test]
+    fn a_closed_member_with_a_tool_in_flight_leaves_the_panel() {
+        let mut app = App::default();
+        let parent = app.active_session_id.clone().expect("default session");
+        let child = blazer_core::AgentSessionId::new();
+        spawn_member(&mut app, &parent, child.as_str());
+        app.sessions.get_mut(child.as_str()).unwrap().streaming_response =
+            Some(StreamingResponse::new());
+        app.handle_session_agent_message(
+            child.as_str(),
+            AgentMessage::ToolRequest {
+                tool_id: "read-1".into(),
+                tool_name: "read_file".into(),
+                args: serde_json::json!({"path": "session-registry.ts"}),
+                requires_approval: false,
+                risk_warning: None,
+            },
+        );
+        assert_eq!(app.live_sub_agents_ordered(), vec![child.to_string()]);
+
+        let parent_id: blazer_core::AgentSessionId = parent.parse().unwrap();
+        app.handle_session_agent_message(
+            child.as_str(),
+            AgentMessage::SwarmEvent {
+                event: lifecycle_event(&child, &parent_id, blazer_core::AgentEventKind::Closed),
+                status: blazer_core::AgentLifecycleStatus::Closing,
+            },
+        );
+        app.handle_session_agent_message(
+            child.as_str(),
+            AgentMessage::SwarmEvent {
+                event: lifecycle_event(&child, &parent_id, blazer_core::AgentEventKind::Closed),
+                status: blazer_core::AgentLifecycleStatus::Closed,
+            },
+        );
+
+        assert!(
+            app.live_sub_agents_ordered().is_empty(),
+            "a closed member must leave the panel"
+        );
+        let state = &app.sessions[child.as_str()];
+        assert!(
+            state.streaming_response.is_none(),
+            "the tool card must have settled into its message"
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|message| message.tools.iter().any(|tool| tool.id == "read-1")),
+            "the in-flight tool is preserved, not thrown away with the stream"
+        );
+    }
+
+    /// The close notices reached the coordinator panel as raw
+    /// `[closing]\n<agent_event …>` and landed ABOVE tool cards that had
+    /// finished a second earlier, in a message with no timestamp. They are a
+    /// readable status line, and the open reply is closed before them.
+    #[test]
+    fn close_notices_are_readable_and_come_after_the_tool_cards() {
+        let mut app = App::default();
+        let parent = app.active_session_id.clone().expect("default session");
+        let parent_id: blazer_core::AgentSessionId = parent.parse().unwrap();
+        let child = blazer_core::AgentSessionId::new();
+
+        // The coordinator has a tool card streaming.
+        app.sessions.get_mut(&parent).unwrap().streaming_response = Some(StreamingResponse::new());
+        app.handle_session_agent_message(
+            &parent,
+            AgentMessage::ToolRequest {
+                tool_id: "read-coord".into(),
+                tool_name: "read_file".into(),
+                args: serde_json::json!({"path": "a"}),
+                requires_approval: false,
+                risk_warning: None,
+            },
+        );
+
+        app.handle_session_agent_message(
+            &parent,
+            AgentMessage::SwarmEvent {
+                event: lifecycle_event(&child, &parent_id, blazer_core::AgentEventKind::Closed),
+                status: blazer_core::AgentLifecycleStatus::Closing,
+            },
+        );
+
+        let session = &app.sessions[&parent];
+        assert!(
+            session.streaming_response.is_none(),
+            "the reply must settle before the notice"
+        );
+        let cards_at = session
+            .messages
+            .iter()
+            .position(|message| message.tools.iter().any(|tool| tool.id == "read-coord"))
+            .expect("tool card in its message");
+        let notice_at = session
+            .messages
+            .iter()
+            .position(|message| message.content.contains("Cerrando este agente"))
+            .expect("readable closing notice");
+        assert!(
+            cards_at < notice_at,
+            "the cards came before the close: {cards_at} vs {notice_at}"
+        );
+        assert!(
+            !session.messages[notice_at].content.contains("<agent_event"),
+            "the notice must not be raw XML: {}",
+            session.messages[notice_at].content
+        );
+
+        app.handle_session_agent_message(
+            &parent,
+            AgentMessage::SwarmEvent {
+                event: lifecycle_event(&child, &parent_id, blazer_core::AgentEventKind::Closed),
+                status: blazer_core::AgentLifecycleStatus::Closed,
+            },
+        );
+        let last = app.sessions[&parent].messages.last().unwrap();
+        assert_eq!(last.content, "El coordinador cerró este agente");
+        assert!(!last.content.contains("<agent_event"));
     }
 
     #[test]
@@ -1974,6 +2500,7 @@ mod swarm_panel_lifecycle_tests {
         let mut app = App::default();
         let coord = app.active_session_id.clone().expect("default session");
         spawn_member(&mut app, &coord, "child-1");
+        note_tool_use(&mut app, "child-1");
         app.sessions.get_mut("child-1").unwrap().sub_agent_name = Some("Fenix".into());
 
         app.handle_session_agent_message(

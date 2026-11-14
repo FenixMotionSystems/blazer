@@ -33,6 +33,16 @@ fn render_mini_topbar(
         .as_deref()
         .unwrap_or(sub_fallback.as_ref());
     let elapsed = s.elapsed_label();
+    // The objective the coordinator gave this member; it is the first thing
+    // the panel was seeded with, and it makes the title say what the agent is
+    // for, not just who it is.
+    let objective: Option<String> = s
+        .messages
+        .iter()
+        .find(|message| matches!(message.role, blazer_common::MessageRole::User))
+        .map(|message| message.content.lines().next().unwrap_or("").trim().to_string())
+        .filter(|line| !line.is_empty())
+        .map(|line| line.chars().take(40).collect());
 
     let (icon, icon_color) = if s.agent_errored {
         ("\u{2717}", theme.error) // ✗ crashed
@@ -47,7 +57,10 @@ fn render_mini_topbar(
     let line = Line::from(vec![
         Span::styled(format!("{} ", icon), Style::default().fg(icon_color)),
         Span::styled(
-            format!("{} · {}", agent_type, name),
+            match objective.as_deref() {
+                Some(objective) => format!("{} · {} — {}", name, agent_type, objective),
+                None => format!("{} · {}", name, agent_type),
+            },
             Style::default().add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!("  {}", elapsed)),
@@ -203,4 +216,48 @@ pub fn render_subagent_full(
     theme: &crate::tui::theme::Theme,
 ) {
     crate::tui::render::chat::render_chat_area(f, area, app, theme);
+}
+
+#[cfg(test)]
+mod panel_name_tests {
+    use super::*;
+    use crate::tui::session_state::TuiSessionState;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// The title is the sentence a person scans: WHO (the one name the core
+    /// chose), what kind, and what they were asked for. It used to be
+    /// «explore · mote» in one place and «[execute]» plus a uuid in another.
+    #[test]
+    fn the_panel_title_says_the_agents_name_type_and_objective() {
+        let mut app = App::default();
+        let parent = app.active_session_id.clone().expect("default session");
+        let mut child = TuiSessionState::new("child-1".to_string());
+        child.is_subagent = true;
+        child.parent_session_id = Some(parent);
+        child.sub_agent_name = Some("mote".into());
+        child.agent_type_name = Some("explore".into());
+        child.messages.push(blazer_common::ChatMessage::new_user(
+            "Revisa el gestor de correo y reporta".to_string(),
+        ));
+        app.sessions.insert("child-1".into(), child);
+
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_subagent_panel(frame, frame.area(), &mut app, "child-1", true, &theme);
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            screen.contains("mote · explore — Revisa el gestor de correo"),
+            "panel title is missing the name/type/objective:\n{screen}"
+        );
+    }
 }

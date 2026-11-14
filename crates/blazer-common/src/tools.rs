@@ -2210,6 +2210,10 @@ impl ToolType {
                         "type": "string",
                         "description": "Self-contained task description. Include all context the sub-agent needs — it has no access to your conversation history."
                     },
+                    "name": {
+                        "type": "string",
+                        "description": "Optional short name for this worker (e.g. 'mote'). The same name appears in its result and in every later message; omit to have one chosen."
+                    },
                     "mode": {
                         "type": "string",
                         "enum": ["blocking", "async"],
@@ -2301,6 +2305,10 @@ impl ToolType {
                                 "objective": {
                                     "type": "string",
                                     "description": "Self-contained task for this sub-agent. Include all context it needs — no shared history."
+                                },
+                                "name": {
+                                    "type": "string",
+                                    "description": "Optional short name for this member (e.g. 'mote'). One name everywhere: result, notices, tools. Omit to have one chosen."
                                 },
                                 "workspace": {
                                     "type": "string",
@@ -4128,7 +4136,7 @@ impl ToolType {
             Self::MailRead => "action?: accounts|list|search|read|thread, account?: str, folder?: str, query?: str, id?: str, unread_only?: bool",
             Self::MailWrite => "action: draft|send|reply|archive|mark_read, to?: [str], subject?: str, body?: str, id?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str (your own image, in the workspace)",
-           Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str",
+           Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str, name?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str, task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int",
@@ -4200,7 +4208,7 @@ impl ToolType {
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
-            Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: str, profile?: str, description: str}] (min 1) — creates/returns a swarm_id",
+            Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: str, profile?: str, description: str}] (min 1) — creates/returns a swarm_id",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SwarmClose => "session_id: str, or \"all\" with swarm_id?: str to close the ADDRESSED swarm only",
@@ -4253,7 +4261,7 @@ impl ToolType {
             Self::MailRead => "action?: accounts|list|search|read|thread, account?: str, folder?: str, query?: str, id?: str, unread_only?: bool",
             Self::MailWrite => "action: draft|send|reply|archive|mark_read, to?: [str], subject?: str, body?: str, id?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str, image_path?: str",
-          Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str",
+          Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str, name?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
@@ -4331,7 +4339,7 @@ impl ToolType {
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
-            Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
+            Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SwarmClose => "session_id: str, or \"all\" with swarm_id?: str to close the ADDRESSED swarm only",
@@ -4472,6 +4480,10 @@ pub fn contiguous_page_ranges(pages: &[u32]) -> Vec<(u32, u32)> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SwarmSpawnMember {
     pub objective: String,
+    /// The name the coordinator proposed for this member. The core keeps it
+    /// (or assigns one) and persists it, so every surface calls the agent the
+    /// same thing.
+    pub name: Option<String>,
     pub workspace: Option<String>,
     pub agent_type: Option<String>,
     pub profile: Option<String>,
@@ -4503,6 +4515,7 @@ pub fn parse_swarm_spawn_members(
         };
         Ok(SwarmSpawnMember {
             objective,
+            name: string_field("name"),
             workspace: string_field("workspace"),
             agent_type: string_field("agent_type"),
             profile: string_field("profile"),
@@ -4933,6 +4946,22 @@ mod tests {
         assert_eq!(members[0].workspace, None);
         assert_eq!(members[1].profile.as_deref(), Some("fast"));
         assert_eq!(members[1].workspace.as_deref(), Some("/tmp/w"));
+    }
+
+    /// The coordinator may propose the name its member will be known by. It
+    /// has to survive parsing, or the name it uses in every later message
+    /// would be one the agent never answers to.
+    #[test]
+    fn parse_swarm_spawn_members_keeps_proposed_names() {
+        let args = serde_json::json!({
+            "members": [
+                {"objective": "scan", "agent_type": "explore", "name": "mote"},
+                {"objective": "fix", "name": "hilt"}
+            ]
+        });
+        let members = parse_swarm_spawn_members(&args).expect("batch parses");
+        assert_eq!(members[0].name.as_deref(), Some("mote"));
+        assert_eq!(members[1].name.as_deref(), Some("hilt"));
     }
 
     #[test]

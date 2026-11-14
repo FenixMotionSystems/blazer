@@ -166,12 +166,12 @@ pub fn task_model_options(
             models_by_provider.push((id.clone(), list));
         }
     } else {
+        // `direct_catalog` is already the configured subset: the caller asks
+        // `load_configured_provider_catalog` (same answer as the agents form).
+        // Filtering here on `source == "models.dev"` never removed anything —
+        // the real marker is `"cloud"` — and would drop a models.dev provider
+        // that IS configured with a key.
         for entry in direct_catalog {
-            // Same exclusion as the agents modal: models.dev describes models
-            // that exist in the world, not endpoints this machine can call.
-            if entry.source.as_deref() == Some("models.dev") {
-                continue;
-            }
             let list: Vec<String> = if slot == TaskSlot::Vision {
                 entry
                     .models
@@ -613,11 +613,49 @@ mod tests {
     }
 
     #[test]
-    fn the_direct_catalog_hides_models_dev_entries() {
-        // Same reason as the agents modal: models.dev describes models that exist
-        // in the world, not endpoints this machine can actually call.
-        let (direct_side, _) = task_model_options(TaskSlot::Title, false, &[], &direct_fixture());
+    fn the_direct_catalog_offers_only_the_providers_configured_here() {
+        // Same answer as the agents form: the configured subset, not the
+        // world catalogue. `302ai` is a models.dev row with no endpoint here.
+        let dir = std::env::temp_dir().join(format!(
+            "blazer-task-models-configured-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let blazer_dir = dir.join(".blazer");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        std::fs::write(
+            blazer_dir.join("providers.json"),
+            r#"{"providers": [{
+                "id": "lmstudio",
+                "baseUrl": "http://localhost:1234/v1",
+                "models": ["qwen3-vl"]
+            }]}"#,
+        )
+        .unwrap();
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("HOME", home),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let previous_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        let _guard = HomeGuard(previous_home);
+
+        let configured = blazer_common::llm::load_configured_provider_catalog(Some(&dir));
+        let (direct_side, _) =
+            task_model_options(TaskSlot::Title, false, &[], &configured);
+        assert!(direct_side.contains(&"lmstudio".to_string()));
         assert!(!direct_side.iter().any(|id| id == "302ai"));
+        assert!(!direct_side.iter().any(|id| id == "morph"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

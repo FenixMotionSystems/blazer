@@ -2,13 +2,15 @@
 
 use super::agents_config_io::{
     append_profile_to_path, builtin_agent_names, config_path, load_profile_full,
-    load_profiles_from_path, remove_profile_from_path, update_profile_in_path, validate_base,
-    validate_profile_name, validate_profile_name_allow_existing, AgentsConfigError, NewProfile,
+    load_profiles_from_path, profile_identifier, profile_name_problem, remove_profile_from_path,
+    update_profile_in_path, AgentsConfigError, NameProblem, NewProfile,
 };
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
 use crate::tui::i18n;
-use blazer_common::llm::load_direct_provider_catalog;
+use blazer_common::llm::load_configured_provider_catalog;
+use std::path::Path;
+use unic_langid::LanguageIdentifier;
 
 impl App {
     /// Open the `/agents` list modal. Loads profiles from disk; on parse
@@ -18,11 +20,17 @@ impl App {
         let profiles = match load_profiles_from_path(&path) {
             Ok(p) => p,
             Err(e) => {
-                self.push_system_message(format!(
-                    "/agents: error reading {}: {}",
-                    path.display(),
-                    e
-                ));
+                self.push_system_message(
+                    i18n::t(
+                        &self.lang,
+                        "agent-list-read-failed",
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("error", &e.to_string()),
+                        ],
+                    )
+                    .to_string(),
+                );
                 return;
             }
         };
@@ -44,56 +52,44 @@ impl App {
     /// API), the Model field falls back to free text in the modal — it never
     /// blocks profile creation.
     fn agent_form_options(&self) -> (Vec<String>, Vec<String>, Vec<(String, Vec<String>)>) {
-        let base_options: Vec<String> = {
-            let mut v = builtin_agent_names();
-            v.sort();
-            v
-        };
         let is_server = self.resolved_connection_mode_snapshot() == "server";
-        let server_ids: Vec<String> = self
+        let server_providers: Vec<(String, Vec<String>)> = self
             .server_backend_state
             .as_ref()
-            .map(|s| s.providers.iter().map(|p| p.id.clone()).collect())
-            .unwrap_or_default();
-        let server_models: Vec<(String, Vec<String>)> = self
-            .server_backend_state
-            .as_ref()
-            .map(|s| {
-                s.providers
+            .map(|state| {
+                state
+                    .providers
                     .iter()
-                    .map(|p| (p.id.clone(), p.models.clone()))
+                    .map(|provider| (provider.id.clone(), provider.models.clone()))
                     .collect()
             })
             .unwrap_or_default();
         let cwd = std::env::current_dir().ok();
-        let direct_entries = load_direct_provider_catalog(cwd.as_deref());
-        let direct: Vec<(String, Option<String>)> = direct_entries
-            .iter()
-            .map(|e| (e.id.clone(), e.source.clone()))
-            .collect();
-        let direct_models: Vec<(String, Vec<String>)> = direct_entries
-            .iter()
-            .filter(|e| e.source.as_deref() != Some("models.dev"))
-            .map(|e| (e.id.clone(), e.models.clone()))
-            .collect();
-        let provider_options = configured_provider_options(is_server, &server_ids, &direct);
-        let models_by_provider = if is_server {
-            server_models
+        agent_form_options_for(is_server, &server_providers, cwd.as_deref())
+    }
+
+    /// The provider the current session runs on — what «(inherit)» inherits.
+    /// Server mode: the server's active provider; direct mode: the provider
+    /// this TUI dials.
+    fn inherited_provider_id(&self) -> Option<String> {
+        if self.resolved_connection_mode_snapshot() == "server" {
+            self.server_backend_state
+                .as_ref()
+                .map(|state| state.active_provider_id.clone())
         } else {
-            direct_models
-        };
-        (base_options, provider_options, models_by_provider)
+            self.connection_snapshot.provider.clone()
+        }
     }
 
     /// Open the create-profile modal. Looks up builtin agent names and
     /// the direct-provider catalog so dropdowns are populated.
     pub(super) fn open_agent_new_from_list(&mut self) {
         let (base_options, provider_options, models_by_provider) = self.agent_form_options();
-        self.modal = Some(AppModal::AgentNew(AgentNewModal::new(
-            base_options,
-            provider_options,
-            models_by_provider,
-        )));
+        let inherited = self.inherited_provider_id();
+        self.modal = Some(AppModal::AgentNew(
+            AgentNewModal::new(base_options, provider_options, models_by_provider)
+                .with_inherited_provider(inherited),
+        ));
     }
 
     /// Open the edit-profile modal for `name`, prefilled from disk (V4).
@@ -108,18 +104,29 @@ impl App {
             Ok(p) => p,
             Err(e) => {
                 if let Some(AppModal::AgentsList(modal)) = self.modal.as_mut() {
-                    modal.status = Some(format!("error loading profile '{}': {}", name, e));
+                    modal.status = Some(
+                        i18n::t(
+                            &self.lang,
+                            "agent-edit-load-failed",
+                            &[("name", &name), ("error", &e.to_string())],
+                        )
+                        .to_string(),
+                    );
                 }
                 return;
             }
         };
         let (base_options, provider_options, models_by_provider) = self.agent_form_options();
-        self.modal = Some(AppModal::AgentNew(AgentNewModal::new_for_edit(
-            base_options,
-            provider_options,
-            models_by_provider,
-            &existing,
-        )));
+        let inherited = self.inherited_provider_id();
+        self.modal = Some(AppModal::AgentNew(
+            AgentNewModal::new_for_edit(
+                base_options,
+                provider_options,
+                models_by_provider,
+                &existing,
+            )
+            .with_inherited_provider(inherited),
+        ));
     }
 
     /// Enter-key equivalent of pressing `[e]` on the currently highlighted
@@ -258,7 +265,15 @@ impl App {
         };
         let editing = modal.editing.clone();
         // Pull values out into owned types.
-        let name = modal.name.trim().to_string();
+        let display_name = modal.name.trim().to_string();
+        // The section key: derived from what the person wrote for a new
+        // profile; an existing one keeps the key it has, so editing never
+        // silently renames `oracle_deepseek` into `oracle-deepseek`.
+        let name = match editing.as_deref() {
+            Some(original) => original.to_string(),
+            None => profile_identifier(&display_name),
+        };
+        let display_name = (display_name != name).then_some(display_name);
         let base = modal
             .selected_base()
             .map(str::to_string)
@@ -303,34 +318,42 @@ impl App {
         let existing_names = load_profiles_from_path(&path)
             .map(|v| v.into_iter().map(|p| p.name).collect::<Vec<_>>())
             .unwrap_or_default();
-        let name_check = match editing.as_deref() {
-            Some(orig) => validate_profile_name_allow_existing(&name, &existing_names, orig),
-            None => validate_profile_name(&name, &existing_names),
-        };
-        if let Err(e) = name_check {
-            modal.error = Some(format!("{}", e));
-            return true;
-        }
-        if let Err(e) = validate_base(&base) {
-            modal.error = Some(format!("{}", e));
-            return true;
-        }
-        // Provider, if specified, must exist in the catalog.
-        if let Some(p) = provider.as_deref() {
-            let cwd = std::env::current_dir().ok();
-            let known: Vec<String> = load_direct_provider_catalog(cwd.as_deref())
+        let existing_names: Vec<String> = match editing.as_deref() {
+            Some(orig) => existing_names
                 .into_iter()
-                .map(|e| e.id)
-                .collect();
-            if !known.iter().any(|id| id == p) {
-                modal.error = Some(
-                    i18n::t(
-                        &self.lang,
-                        "agent-error-provider-not-found",
-                        &[("provider", &p)],
-                    )
-                    .to_string(),
-                );
+                .filter(|name| name != orig)
+                .collect(),
+            None => existing_names,
+        };
+        if let Some(problem) = profile_name_problem(&name, &existing_names) {
+            modal.error = Some(localized_name_error(&self.lang, problem, &name));
+            return true;
+        }
+        if base.trim().is_empty() {
+            modal.error =
+                Some(i18n::t_simple(&self.lang, "agent-error-base-required").to_string());
+            return true;
+        }
+        if !builtin_agent_names().iter().any(|n| n == &base) {
+            modal.error = Some(
+                i18n::t(
+                    &self.lang,
+                    "agent-error-base-not-found",
+                    &[("base", &base)],
+                )
+                .to_string(),
+            );
+            return true;
+        }
+        // The provider must exist in the runtime that will launch the
+        // profile — the same list the form offered, not the world catalogue.
+        if let Some(provider) = provider.as_deref() {
+            if let Some(message) = provider_runtime_error(
+                &self.lang,
+                provider,
+                &modal.runtime_provider_options,
+            ) {
+                modal.error = Some(message);
                 return true;
             }
         }
@@ -341,6 +364,7 @@ impl App {
         };
         let new = NewProfile {
             name: name.clone(),
+            display_name: display_name.clone(),
             base,
             provider,
             model,
@@ -368,7 +392,10 @@ impl App {
                 let message = i18n::t(
                     &self.lang,
                     status_key,
-                    &[("name", &name), ("path", &path.display().to_string())],
+                    &[
+                        ("name", &display_name.as_deref().unwrap_or(&name)),
+                        ("path", &path.display().to_string()),
+                    ],
                 )
                 .to_string();
                 list.status = Some(message.clone());
@@ -442,24 +469,77 @@ impl App {
     }
 }
 
-/// Provider ids to offer when creating an agent profile. Only the providers a
-/// spawned sub_agent/swarm member can actually resolve — NOT the full models.dev
-/// catalog (V2 fix). Server mode: the providers the server has configured.
-/// Direct mode: user-configured catalog entries (exclude `source == "models.dev"`).
-fn configured_provider_options(
+/// The reason a profile identifier is unusable, said in the user's language.
+/// The identifier is shown rather than the raw text typed: it is what the
+/// collision message and the TOML file both name.
+fn localized_name_error(lang: &LanguageIdentifier, problem: NameProblem, name: &str) -> String {
+    let key = match problem {
+        NameProblem::Empty => "agent-error-name-required",
+        NameProblem::Format => "agent-error-name-format",
+        NameProblem::Builtin => "agent-error-name-collision",
+        NameProblem::Exists => "agent-error-name-exists",
+    };
+    i18n::t(lang, key, &[("name", &name)]).to_string()
+}
+
+/// Gather the create/edit form's options for one runtime.
+///
+/// Server mode: the providers the server itself has configured — the runtime
+/// that will launch the profile. Direct mode: the providers this machine has
+/// actually configured (see `load_configured_provider_catalog`), never the
+/// whole models.dev catalogue.
+fn agent_form_options_for(
     is_server: bool,
-    server_provider_ids: &[String],
-    direct_catalog: &[(String, Option<String>)],
-) -> Vec<String> {
-    if is_server {
-        server_provider_ids.to_vec()
+    server_providers: &[(String, Vec<String>)],
+    anchor: Option<&Path>,
+) -> (Vec<String>, Vec<String>, Vec<(String, Vec<String>)>) {
+    let mut base_options = builtin_agent_names();
+    base_options.sort();
+
+    let (provider_options, models_by_provider) = if is_server {
+        (
+            server_providers
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect(),
+            server_providers.to_vec(),
+        )
     } else {
-        direct_catalog
-            .iter()
-            .filter(|(_, source)| source.as_deref() != Some("models.dev"))
-            .map(|(id, _)| id.clone())
-            .collect()
+        let configured = load_configured_provider_catalog(anchor);
+        (
+            configured.iter().map(|entry| entry.id.clone()).collect(),
+            configured
+                .iter()
+                .map(|entry| (entry.id.clone(), entry.models.clone()))
+                .collect(),
+        )
+    };
+    (base_options, provider_options, models_by_provider)
+}
+
+/// Why `provider` cannot be used by this runtime, naming the ones it does
+/// have. `None` when the runtime has it.
+fn provider_runtime_error(
+    lang: &LanguageIdentifier,
+    provider: &str,
+    available: &[String],
+) -> Option<String> {
+    if available.iter().any(|id| id == provider) {
+        return None;
     }
+    let listed = if available.is_empty() {
+        i18n::t_simple(lang, "agent-form-none").to_string()
+    } else {
+        available.join(", ")
+    };
+    Some(
+        i18n::t(
+            lang,
+            "agent-error-provider-not-in-runtime",
+            &[("provider", &provider), ("available", &listed)],
+        )
+        .to_string(),
+    )
 }
 
 enum ListAction {
@@ -473,25 +553,201 @@ mod tests {
     use super::super::agents_config_io::{
         append_profile_to_path, load_profiles_from_path, NewProfile,
     };
+    use super::super::agents_config_io::NameProblem;
     use super::super::modals::{AgentFormField, AgentNewModal, AgentsListModal};
     use tempfile::tempdir;
 
     #[test]
-    fn configured_options_server_mode_uses_server_providers() {
-        let server = vec!["local".to_string(), "minimax".to_string()];
-        let out = super::configured_provider_options(true, &server, &[]);
-        assert_eq!(out, vec!["local".to_string(), "minimax".to_string()]);
+    fn an_existing_identifier_is_said_in_spanish() {
+        let message =
+            super::localized_name_error(&crate::tui::i18n::lang_es(), NameProblem::Exists, "barato-multiusos");
+        assert_eq!(
+            message,
+            "Ya existe un perfil con el identificador 'barato-multiusos'"
+        );
     }
 
+    fn draw_agent_new(app: &mut super::App) -> String {
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 40)).unwrap();
+        terminal
+            .draw(|f| crate::tui::modals::render_agent_new_modal(f, app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    /// The form was entirely in English in a Spanish TUI: title, every field
+    /// label and the footer. The words now come from the locale files.
     #[test]
-    fn configured_options_direct_excludes_models_dev() {
-        let catalog = vec![
-            ("302ai".to_string(), Some("models.dev".to_string())),
-            ("mylocal".to_string(), None),
-            ("openai".to_string(), Some("models.dev".to_string())),
+    fn the_create_form_is_in_spanish() {
+        let mut app = super::App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.modal = Some(super::super::modals::AppModal::AgentNew(
+            AgentNewModal::new(
+                vec!["plan".into()],
+                vec!["opencode-go".into()],
+                vec![("opencode-go".into(), vec!["deepseek-v4.1-flash".into()])],
+            ),
+        ));
+        let screen = draw_agent_new(&mut app);
+        for expected in [
+            "Nuevo perfil de agente",
+            "Nombre (obligatorio)",
+            "Base (obligatorio)",
+            "Proveedor (opcional)",
+            "Modelo (opcional",
+            "Descripción (opcional)",
+            "Prompt de sistema (opcional)",
+            "Esfuerzo de razonamiento",
+            "Máximo de iteraciones",
+            "[Tab] siguiente",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "the create form is missing {expected:?} in Spanish:\n{screen}"
+            );
+        }
+    }
+
+    /// With «Provider: (inherit)» the Model field must offer the models of
+    /// the provider the session is on, not announce that it knows none.
+    #[test]
+    fn the_inherited_provider_offers_its_models() {
+        let models = vec![
+            (
+                "opencode-go".to_string(),
+                vec!["deepseek-v4.1-flash".to_string()],
+            ),
+            ("minimax".to_string(), vec!["m2".to_string()]),
         ];
-        let out = super::configured_provider_options(false, &[], &catalog);
-        assert_eq!(out, vec!["mylocal".to_string()]);
+        let mut m = AgentNewModal::new(
+            vec!["plan".into()],
+            vec!["opencode-go".into(), "minimax".into()],
+            models,
+        )
+        .with_inherited_provider(Some("opencode-go".into()));
+        assert_eq!(m.provider_index, 0, "(inherit) is the first entry");
+        assert!(
+            m.model_is_dropdown_mode(),
+            "the inherited provider has a known list, so Model is a dropdown"
+        );
+        assert_eq!(
+            m.current_model_options(),
+            vec![
+                "(inherit)".to_string(),
+                "deepseek-v4.1-flash".to_string()
+            ]
+        );
+        m.model_index = 1;
+        assert_eq!(m.selected_model().as_deref(), Some("deepseek-v4.1-flash"));
+    }
+
+    /// A profile is launched by the runtime the session is on. Offering a
+    /// local provider while in server mode created a profile whose two
+    /// members died at birth ("provider 'opencode-go' is not available to the
+    /// parent runtime"). The mismatch is now reported when the profile is
+    /// created, naming the providers that runtime does have.
+    #[test]
+    fn a_provider_this_runtime_lacks_is_reported_with_the_ones_it_has() {
+        let available = vec!["minimax".to_string(), "local".to_string()];
+        let message = super::provider_runtime_error(
+            &crate::tui::i18n::lang_es(),
+            "opencode-go",
+            &available,
+        )
+        .expect("a provider the runtime lacks is an error");
+        assert!(message.contains("opencode-go"), "{message}");
+        assert!(message.contains("minimax"), "{message}");
+        assert!(message.contains("local"), "{message}");
+        assert!(
+            super::provider_runtime_error(
+                &crate::tui::i18n::lang_es(),
+                "minimax",
+                &available
+            )
+            .is_none(),
+            "a provider the runtime has must pass"
+        );
+    }
+
+    /// The real catalogue merged with a single project provider file: the
+    /// form offers that one and none of models.dev's 200+. The old filter
+    /// (`source == "models.dev"`) matched nothing because the real marker is
+    /// `"cloud"`.
+    #[test]
+    fn the_create_form_offers_only_the_providers_configured_here() {
+        let dir = std::env::temp_dir().join(format!(
+            "blazer-agent-form-providers-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let blazer_dir = dir.join(".blazer");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        std::fs::write(
+            blazer_dir.join("providers.json"),
+            r#"{"providers": [{
+                "id": "opencode-go",
+                "baseUrl": "https://opencode.example/v1",
+                "defaultModel": "deepseek-v4.1-flash",
+                "models": ["deepseek-v4.1-flash"]
+            }]}"#,
+        )
+        .unwrap();
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("HOME", home),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let previous_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        let _guard = HomeGuard(previous_home);
+
+        let (_, providers, models) = super::agent_form_options_for(false, &[], Some(&dir));
+        assert_eq!(
+            providers,
+            vec!["opencode-go".to_string()],
+            "only what this machine configured"
+        );
+        assert!(
+            !providers.iter().any(|id| id == "morph"),
+            "morph is in models.dev, not on this machine: {providers:?}"
+        );
+        assert_eq!(
+            models,
+            vec![(
+                "opencode-go".to_string(),
+                vec!["deepseek-v4.1-flash".to_string()]
+            )]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Server mode answers from the server's own providers — the runtime that
+    /// will actually launch the profile.
+    #[test]
+    fn server_mode_offers_the_runtimes_providers() {
+        let server = vec![(
+            "minimax".to_string(),
+            vec!["m2".to_string()],
+        )];
+        let (_, providers, models) = super::agent_form_options_for(true, &server, None);
+        assert_eq!(providers, vec!["minimax".to_string()]);
+        assert_eq!(models, server);
     }
 
     #[test]
@@ -653,6 +909,7 @@ mod tests {
         let mut m = AgentsListModal::new(vec![
             ProfileEntry {
                 name: "a".into(),
+                display_name: None,
                 base: "plan".into(),
                 provider: None,
                 model: None,
@@ -660,6 +917,7 @@ mod tests {
             },
             ProfileEntry {
                 name: "b".into(),
+                display_name: None,
                 base: "plan".into(),
                 provider: None,
                 model: None,
@@ -680,6 +938,7 @@ mod tests {
         let path = dir.path().join("blazer-server.toml");
         let new = NewProfile {
             name: "ok_profile".into(),
+            display_name: None,
             base: "plan".into(),
             provider: None,
             model: None,

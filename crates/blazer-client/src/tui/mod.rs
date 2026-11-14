@@ -9,7 +9,6 @@ pub use self::modals::*;
 
 pub mod session_state;
 
-pub mod subagent_names;
 
 pub mod render;
 pub mod toast;

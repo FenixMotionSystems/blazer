@@ -370,6 +370,11 @@ pub enum AgentMessage {
         session_id: String,
         agent_type: String,
         objective: String,
+        /// The one name this member goes by everywhere. Chosen at birth in
+        /// the core and persisted in its `agent.json`; `None` only from a
+        /// surface old enough not to send it.
+        #[serde(default)]
+        name: Option<String>,
     },
 
     /// Swarm mode has ended; TUI should return to normal view.

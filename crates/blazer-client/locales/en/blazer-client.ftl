@@ -230,6 +230,32 @@ agent-error-name-exists = Profile '{ $name }' already exists
 agent-error-base-required = Base is required
 agent-error-base-not-found = Base '{ $base }' is not a builtin agent type
 agent-error-provider-not-found = Provider '{ $provider }' is not in the catalog
+agent-error-provider-not-in-runtime = Provider '{ $provider }' is not available in this runtime. Available: { $available }
+agent-form-title-new = New agent profile
+agent-form-title-edit = Edit agent profile
+agent-form-name = Name (required)
+agent-form-name-readonly = Name (read-only in edit mode)
+agent-form-base = Base (required) — ←/→ to cycle
+agent-form-provider = Provider (optional) — ←/→ to cycle
+agent-form-model = Model (optional) — ←/→ to cycle
+agent-form-model-free = Model (optional, free text — no model list)
+agent-form-description = Description (optional)
+agent-form-system-prompt = System prompt (optional)
+agent-form-reasoning-effort = Reasoning effort (optional: low, medium, high, max)
+agent-form-max-iterations = Max iterations (optional integer)
+agent-form-footer = [Tab] next  [Shift+Tab] prev  [Enter] save  [Esc] cancel
+agent-form-inherit = (inherit)
+agent-form-none = (none)
+agent-form-list-title = Agent profiles
+agent-form-list-empty = No profiles defined. Press [n] to create the first one.
+agent-form-list-count = { $count } profile(s) defined
+agent-form-list-footer = [n] new  [d] delete  [e] edit  [↑↓] navigate  [Esc] close
+agent-delete-confirm-question = Delete profile '{ $name }'?
+agent-delete-confirm-body = This removes the [agents.<name>] section from your config.
+agent-delete-confirm-keys = [Y] confirm    [N]/[Esc] cancel
+agent-delete-confirm-title = Delete profile
+agent-edit-load-failed = Could not load profile '{ $name }': { $error }
+agent-list-read-failed = /agents: could not read { $path }: { $error }
 
 # ==============================================================================
 # Model picker
@@ -535,6 +561,10 @@ welcome-hint = Write what you need in natural language.\nType / to see available
 subagent-swarm-member-result = Swarm member result
 subagent-async-result = Async sub-agent result
 subagent-failed = sub-agent failed
+subagent-finished-without-tools = finished without using any tool
+agent-status-closing = Closing this agent…
+agent-status-closed = The coordinator closed this agent
+agent-status-force-closed = Someone stopped this agent
 
 # ==============================================================================
 # Session picker
