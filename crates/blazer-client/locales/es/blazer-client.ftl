@@ -1612,3 +1612,7 @@ cmd-unknown-did-you-mean = `{ $command }` no es una orden. ¿Querías `{ $sugges
 cmd-next-turn =  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)
 cmd-key-in-subagent = En el panel de un subagente no se ejecutan órdenes, así que no envío una clave tecleada aquí. Escribe /key <servicio> en el panel principal.
 agent-delete-not-found = No existe un perfil llamado '{ $name }'.
+cmd-cost-unknown-arg = /cost '{ $arg }' no existe. Uso: /cost (pantalla) | /cost session | /cost accounts | /cost csv
+cmd-thinking-on = Pensamiento visible: los bloques de razonamiento se muestran en la conversación.
+cmd-thinking-off = Pensamiento oculto: los bloques de razonamiento no se muestran.
+cmd-lang-unknown = Idioma '{ $arg }' desconocido. Opciones: /lang es | /lang en

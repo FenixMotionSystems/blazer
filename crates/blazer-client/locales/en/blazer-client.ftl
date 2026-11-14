@@ -1613,3 +1613,7 @@ cmd-unknown-did-you-mean = `{ $command }` is not a command. Did you mean `{ $sug
 cmd-next-turn =  ·  takes effect on the next turn (the generation in flight keeps the previous setting)
 cmd-key-in-subagent = Commands do not run in a sub-agent panel, so a key typed here is not sent. Type /key <service> in the main panel.
 agent-delete-not-found = There is no profile named '{ $name }'.
+cmd-cost-unknown-arg = /cost '{ $arg }' does not exist. Usage: /cost (screen) | /cost session | /cost accounts | /cost csv
+cmd-thinking-on = Thinking shown: reasoning blocks are displayed in the conversation.
+cmd-thinking-off = Thinking hidden: reasoning blocks are not displayed.
+cmd-lang-unknown = Unknown language '{ $arg }'. Options: /lang es | /lang en

@@ -1235,11 +1235,26 @@ impl App {
                     self.open_cost_modal(super::app_cost_modal::CostView::Conversation)
                 }
                 Some("accounts") => self.open_cost_modal(super::app_cost_modal::CostView::Accounts),
-                _ => self.open_cost_modal(super::app_cost_modal::CostView::Models),
+                Some(other) => {
+                    let message = crate::tr!(self, "cmd-cost-unknown-arg", arg = other).to_string();
+                    self.push_system_message(message);
+                }
+                None => self.open_cost_modal(super::app_cost_modal::CostView::Models),
             },
             SyncCommand::Thinking => {
-                if let Some(s) = self.active_session_mut() {
+                let key = if let Some(s) = self.active_session_mut() {
                     s.show_thinking = !s.show_thinking;
+                    Some(if s.show_thinking {
+                        "cmd-thinking-on"
+                    } else {
+                        "cmd-thinking-off"
+                    })
+                } else {
+                    None
+                };
+                if let Some(key) = key {
+                    let message = crate::tui::i18n::t_simple(&self.lang, key).to_string();
+                    self.push_system_message(message);
                 }
             }
             SyncCommand::Attach => {
@@ -1491,7 +1506,11 @@ impl App {
                     let m = crate::tr!(self, "cmd-lang-changed-es").to_string();
                     self.push_system_message(m);
                 }
-                _ => {
+                Some(other) => {
+                    let m = crate::tr!(self, "cmd-lang-unknown", arg = other).to_string();
+                    self.push_system_message(m);
+                }
+                None => {
                     let current = if self.lang == i18n::lang_en() {
                         "en"
                     } else {
@@ -1900,5 +1919,48 @@ mod next_turn_tests {
         let before = provider_model_identity(&app);
         app.connection_snapshot.provider = Some("dos".into());
         assert_ne!(provider_model_identity(&app), before);
+    }
+}
+
+#[cfg(test)]
+mod argument_error_tests {
+    use super::*;
+
+    fn last_system_message(app: &App) -> String {
+        app.active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_unknown_cost_argument_is_an_error_not_the_models_screen() {
+        let mut app = App::default();
+        app.handle_command("/cost inventado");
+        assert!(app.modal.is_none(), "no screen for an unknown argument");
+        let text = last_system_message(&app);
+        assert!(text.contains("inventado"), "{text}");
+        assert!(text.contains("/cost"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_language_is_an_error_with_the_options() {
+        let mut app = App::default();
+        app.handle_command("/lang fr");
+        let text = last_system_message(&app);
+        assert!(text.contains("fr"), "{text}");
+        assert!(text.contains("es") && text.contains("en"), "{text}");
+    }
+
+    #[test]
+    fn thinking_says_which_state_it_left() {
+        let mut app = App::default();
+        app.handle_command("/thinking");
+        let first = last_system_message(&app);
+        assert!(!first.trim().is_empty(), "changing it must say something");
+        app.handle_command("/thinking");
+        let second = last_system_message(&app);
+        assert!(!second.trim().is_empty());
+        assert_ne!(first, second, "the two states must not read the same");
     }
 }
