@@ -315,7 +315,10 @@ impl AgentNewModal {
         existing: &NewProfile,
     ) -> Self {
         let mut m = Self::new(base_options, provider_options, models_by_provider);
-        m.name = existing.name.clone();
+        m.name = existing
+            .display_name
+            .clone()
+            .unwrap_or_else(|| existing.name.clone());
         m.editing = Some(existing.name.clone());
         m.focused_field = AgentFormField::Base;
 
@@ -4095,7 +4098,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 .unwrap_or_else(|| "provider=(inherit)".into());
             let mut spans = vec![
                 Span::styled(
-                    format!("{:<24}", p.name),
+                    format!("{:<24}", p.display()),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!(" base={:<10} ", p.base)),

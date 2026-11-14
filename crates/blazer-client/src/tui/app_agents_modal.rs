@@ -2,13 +2,14 @@
 
 use super::agents_config_io::{
     append_profile_to_path, builtin_agent_names, config_path, load_profile_full,
-    load_profiles_from_path, remove_profile_from_path, update_profile_in_path, validate_base,
-    validate_profile_name, validate_profile_name_allow_existing, AgentsConfigError, NewProfile,
+    load_profiles_from_path, profile_identifier, profile_name_problem, remove_profile_from_path,
+    update_profile_in_path, validate_base, AgentsConfigError, NameProblem, NewProfile,
 };
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
 use crate::tui::i18n;
 use blazer_common::llm::load_direct_provider_catalog;
+use unic_langid::LanguageIdentifier;
 
 impl App {
     /// Open the `/agents` list modal. Loads profiles from disk; on parse
@@ -258,7 +259,15 @@ impl App {
         };
         let editing = modal.editing.clone();
         // Pull values out into owned types.
-        let name = modal.name.trim().to_string();
+        let display_name = modal.name.trim().to_string();
+        // The section key: derived from what the person wrote for a new
+        // profile; an existing one keeps the key it has, so editing never
+        // silently renames `oracle_deepseek` into `oracle-deepseek`.
+        let name = match editing.as_deref() {
+            Some(original) => original.to_string(),
+            None => profile_identifier(&display_name),
+        };
+        let display_name = (display_name != name).then_some(display_name);
         let base = modal
             .selected_base()
             .map(str::to_string)
@@ -303,12 +312,15 @@ impl App {
         let existing_names = load_profiles_from_path(&path)
             .map(|v| v.into_iter().map(|p| p.name).collect::<Vec<_>>())
             .unwrap_or_default();
-        let name_check = match editing.as_deref() {
-            Some(orig) => validate_profile_name_allow_existing(&name, &existing_names, orig),
-            None => validate_profile_name(&name, &existing_names),
+        let existing_names: Vec<String> = match editing.as_deref() {
+            Some(orig) => existing_names
+                .into_iter()
+                .filter(|name| name != orig)
+                .collect(),
+            None => existing_names,
         };
-        if let Err(e) = name_check {
-            modal.error = Some(format!("{}", e));
+        if let Some(problem) = profile_name_problem(&name, &existing_names) {
+            modal.error = Some(localized_name_error(&self.lang, problem, &name));
             return true;
         }
         if let Err(e) = validate_base(&base) {
@@ -341,6 +353,7 @@ impl App {
         };
         let new = NewProfile {
             name: name.clone(),
+            display_name: display_name.clone(),
             base,
             provider,
             model,
@@ -368,7 +381,10 @@ impl App {
                 let message = i18n::t(
                     &self.lang,
                     status_key,
-                    &[("name", &name), ("path", &path.display().to_string())],
+                    &[
+                        ("name", &display_name.as_deref().unwrap_or(&name)),
+                        ("path", &path.display().to_string()),
+                    ],
                 )
                 .to_string();
                 list.status = Some(message.clone());
@@ -442,6 +458,19 @@ impl App {
     }
 }
 
+/// The reason a profile identifier is unusable, said in the user's language.
+/// The identifier is shown rather than the raw text typed: it is what the
+/// collision message and the TOML file both name.
+fn localized_name_error(lang: &LanguageIdentifier, problem: NameProblem, name: &str) -> String {
+    let key = match problem {
+        NameProblem::Empty => "agent-error-name-required",
+        NameProblem::Format => "agent-error-name-format",
+        NameProblem::Builtin => "agent-error-name-collision",
+        NameProblem::Exists => "agent-error-name-exists",
+    };
+    i18n::t(lang, key, &[("name", &name)]).to_string()
+}
+
 /// Provider ids to offer when creating an agent profile. Only the providers a
 /// spawned sub_agent/swarm member can actually resolve — NOT the full models.dev
 /// catalog (V2 fix). Server mode: the providers the server has configured.
@@ -473,8 +502,19 @@ mod tests {
     use super::super::agents_config_io::{
         append_profile_to_path, load_profiles_from_path, NewProfile,
     };
+    use super::super::agents_config_io::NameProblem;
     use super::super::modals::{AgentFormField, AgentNewModal, AgentsListModal};
     use tempfile::tempdir;
+
+    #[test]
+    fn an_existing_identifier_is_said_in_spanish() {
+        let message =
+            super::localized_name_error(&crate::tui::i18n::lang_es(), NameProblem::Exists, "barato-multiusos");
+        assert_eq!(
+            message,
+            "Ya existe un perfil con el identificador 'barato-multiusos'"
+        );
+    }
 
     #[test]
     fn configured_options_server_mode_uses_server_providers() {
@@ -653,6 +693,7 @@ mod tests {
         let mut m = AgentsListModal::new(vec![
             ProfileEntry {
                 name: "a".into(),
+                display_name: None,
                 base: "plan".into(),
                 provider: None,
                 model: None,
@@ -660,6 +701,7 @@ mod tests {
             },
             ProfileEntry {
                 name: "b".into(),
+                display_name: None,
                 base: "plan".into(),
                 provider: None,
                 model: None,
@@ -680,6 +722,7 @@ mod tests {
         let path = dir.path().join("blazer-server.toml");
         let new = NewProfile {
             name: "ok_profile".into(),
+            display_name: None,
             base: "plan".into(),
             provider: None,
             model: None,
