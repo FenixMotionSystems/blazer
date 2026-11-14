@@ -5404,6 +5404,26 @@ mod help_tests {
         }
     }
 
+    /// The paste shortcut that actually arrives on Windows is Ctrl+Alt+V, not
+    /// plain Alt+V alone: the help has to name it.
+    #[test]
+    fn the_paste_help_names_ctrl_alt_v() {
+        for lang_tag in ["es", "en"] {
+            let lang: unic_langid::LanguageIdentifier = lang_tag.parse().expect("valid tag");
+            let entry = help_entries()
+                .into_iter()
+                .find(|entry| {
+                    crate::tui::i18n::t_simple(&lang, entry.title_key).to_string() == "Ctrl+V"
+                })
+                .unwrap_or_else(|| panic!("{lang_tag}: no Ctrl+V help entry"));
+            let detail = crate::tui::i18n::t_simple(&lang, entry.detail_key).to_string();
+            assert!(
+                detail.contains("Ctrl+Alt+V"),
+                "{lang_tag}: {detail}"
+            );
+        }
+    }
+
     #[test]
     fn every_help_key_resolves_in_both_languages() {
         for lang_tag in ["es", "en"] {

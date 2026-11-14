@@ -1239,11 +1239,11 @@ help-key-ctrl-y-detail = Vuelve a aplicar la edición que Ctrl+Z acaba de deshac
 
 help-key-ctrl-v-title = Ctrl+V
 help-key-ctrl-v-summary = Pegar: el texto manda; sin texto, la imagen del portapapeles.
-help-key-ctrl-v-detail = Con texto en el portapapeles, lo pega en la posición del cursor. Si el texto es una o varias rutas de imágenes que existen (con o sin comillas, una por línea), las adjunta en vez de escribirlas. Sin texto, adjunta la imagen del portapapeles. Ojo: Windows Terminal y la terminal de VS Code se quedan Ctrl+V; ahí usa Alt+V. En el selector de providers pega también en el campo de la clave y en el formulario de proveedor personalizado.
+help-key-ctrl-v-detail = Con texto en el portapapeles, lo pega en la posición del cursor. Si el texto es una o varias rutas de imágenes que existen (con o sin comillas, una por línea), las adjunta en vez de escribirlas. Sin texto, adjunta la imagen del portapapeles. Ojo: Windows Terminal y la terminal de VS Code se quedan Ctrl+V; ahí pega la imagen con Ctrl+Alt+V (o Alt+V). En el selector de providers pega también en el campo de la clave y en el formulario de proveedor personalizado.
 
 help-key-alt-v-title = Alt+V
 help-key-alt-v-summary = Adjuntar la imagen del portapapeles, sin depender de Ctrl+V.
-help-key-alt-v-detail = Adjunta la imagen del portapapeles al siguiente mensaje aunque el portapapeles tenga también texto. Es el atajo que funciona en Windows Terminal y en la terminal de VS Code, que se quedan Ctrl+V para ellas: con una captura y nada de texto, la terminal no manda ningún pegado y este atajo llega igual.
+help-key-alt-v-detail = Adjunta la imagen del portapapeles al siguiente mensaje aunque el portapapeles tenga también texto. Es el atajo que funciona en Windows Terminal y en la terminal de VS Code, que se quedan Ctrl+V para ellas (allí también llega Ctrl+Alt+V): con una captura y nada de texto, la terminal no manda ningún pegado y este atajo llega igual.
 
 help-key-ctrl-w-title = Ctrl+W / Ctrl+Retroceso
 help-key-ctrl-w-summary = Borrar la palabra anterior al cursor.

@@ -1997,6 +1997,24 @@ mod argument_error_tests {
     }
 
     #[test]
+    fn an_invalid_mode_is_an_error_that_lists_the_real_modes() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let before = app.active_session().unwrap().mode.clone();
+        app.handle_command("/mode imposible");
+        let text = last_system_message(&app);
+        assert!(text.contains("imposible"), "{text}");
+        for mode in crate::tui::session_mode::PICKER_MODES {
+            assert!(text.contains(mode), "mode {mode} is missing: {text}");
+        }
+        assert!(
+            text.contains("auto"),
+            "auto was the one the model forgot: {text}"
+        );
+        assert_eq!(app.active_session().unwrap().mode, before);
+    }
+
+    #[test]
     fn thinking_says_which_state_it_left() {
         let mut app = App::default();
         app.handle_command("/thinking");

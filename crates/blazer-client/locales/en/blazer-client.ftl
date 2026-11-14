@@ -1240,11 +1240,11 @@ help-key-ctrl-y-detail = Reapplies the edit that Ctrl+Z just undid in the input.
 
 help-key-ctrl-v-title = Ctrl+V
 help-key-ctrl-v-summary = Paste: text wins; with no text, the clipboard image.
-help-key-ctrl-v-detail = With text on the clipboard, pastes it at the cursor. If the text is one or more image paths that exist (quoted or not, one per line), it attaches them instead of typing them. With no text, it attaches the clipboard image. Note: Windows Terminal and VS Code's terminal keep Ctrl+V for themselves; use Alt+V there. In the provider picker it also pastes into the key field and into the custom provider form.
+help-key-ctrl-v-detail = With text on the clipboard, pastes it at the cursor. If the text is one or more image paths that exist (quoted or not, one per line), it attaches them instead of typing them. With no text, it attaches the clipboard image. Note: Windows Terminal and VS Code's terminal keep Ctrl+V for themselves; paste the image with Ctrl+Alt+V (or Alt+V) there. In the provider picker it also pastes into the key field and into the custom provider form.
 
 help-key-alt-v-title = Alt+V
 help-key-alt-v-summary = Attach the clipboard image, without depending on Ctrl+V.
-help-key-alt-v-detail = Attaches the clipboard image to the next message even when the clipboard also holds text. It is the shortcut that works in Windows Terminal and in VS Code's terminal, which keep Ctrl+V for themselves: with a screenshot and no text, the terminal sends no paste at all and this shortcut still arrives.
+help-key-alt-v-detail = Attaches the clipboard image to the next message even when the clipboard also holds text. It is the shortcut that works in Windows Terminal and in VS Code's terminal, which keep Ctrl+V for themselves (Ctrl+Alt+V arrives there too): with a screenshot and no text, the terminal sends no paste at all and this shortcut still arrives.
 
 help-key-ctrl-w-title = Ctrl+W / Ctrl+Backspace
 help-key-ctrl-w-summary = Delete the word before the cursor.
