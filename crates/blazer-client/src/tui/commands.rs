@@ -254,9 +254,39 @@ impl App {
     pub(crate) fn handle_command(&mut self, cmd: &str) {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         let command = parts.first().copied().unwrap_or("");
+        let Some(spec) = crate::tui::utils::resolve_command_spec(command) else {
+            tracing::warn!(
+                target: "blazer::commands",
+                command,
+                "slash command did not resolve to a row"
+            );
+            self.push_system_message(format!(
+                "{command} is not a known command — please report it."
+            ));
+            self.save_history();
+            return;
+        };
 
-        match command {
-            "/clear" | "/c" => {
+        match spec.handler {
+            CommandHandler::Async(AsyncCommand::Compact) => {
+                // Queueing `/compact` from here is the safety net for callers
+                // that bypass `execute_or_queue_command`; its real handler is
+                // the async one.
+                self.command_queue.push(
+                    QueuedCommand::SlashCommand(cmd.to_string()),
+                    CommandPriority::High,
+                );
+            }
+            CommandHandler::Async(_) => {
+                // Reached only when something calls the sync dispatcher
+                // directly. Queue it so the async dispatcher runs it.
+                self.command_queue.push(
+                    QueuedCommand::SlashCommand(cmd.to_string()),
+                    CommandPriority::Normal,
+                );
+            }
+            CommandHandler::Sync(handler) => match handler {
+            SyncCommand::Clear => {
                 if let Some(s) = self.active_session_mut() {
                     s.messages.clear();
                     s.streaming_response = None;
@@ -265,17 +295,11 @@ impl App {
                 let m = crate::tr!(self, "cmd-buffer-cleared").to_string();
                 self.push_system_message(m);
             }
-            "/new" | "/n" => {
+            SyncCommand::New => {
                 let m = crate::tr!(self, "cmd-new-session-ready").to_string();
                 self.start_new_session(Some(m.as_str()));
             }
-            "/compact" | "/cmp" => {
-                self.command_queue.push(
-                    QueuedCommand::SlashCommand(cmd.to_string()),
-                    CommandPriority::High,
-                );
-            }
-            "/mode" | "/m" => {
+            SyncCommand::Mode => {
                 let msg = match parts
                     .get(1)
                     .map(|m| (*m, super::session_mode::canonical_mode(m)))
@@ -318,7 +342,7 @@ impl App {
                     }
                 }
             }
-            "/model" | "/lm" => {
+            SyncCommand::Model => {
                 let msg = match parts.get(1) {
                     Some(model) if !model.trim().is_empty() => {
                         self.set_model_for_current_connection(model.trim())
@@ -327,7 +351,7 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
-            "/effort" | "/e" => {
+            SyncCommand::Effort => {
                 let msg = match parts.get(1).copied() {
                     Some(value) if !value.trim().is_empty() => {
                         self.set_reasoning_effort_for_current_connection(Some(value))
@@ -336,12 +360,12 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
-            "/search" | "/s" => {
+            SyncCommand::Search => {
                 let msg =
                     self.search_providers_command(parts.get(1).copied(), parts.get(2).copied());
                 self.push_system_message(msg);
             }
-            "/provider" | "/p" => {
+            SyncCommand::Provider => {
                 // Snapshot-backed: which arm even runs (server vs direct)
                 // must match THIS process's own connection.
                 let connection_mode = self.resolved_connection_mode_snapshot();
@@ -1089,7 +1113,7 @@ impl App {
                     });
                 }
             }
-            "/apiformat" | "/af" => {
+            SyncCommand::Apiformat => {
                 let msg = match parts.get(1).copied() {
                     Some(fmt) if matches!(fmt.to_lowercase().as_str(), "openai" | "anthropic") => {
                         let fmt_lower = fmt.to_lowercase();
@@ -1116,7 +1140,7 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
-            "/server" | "/srv" => {
+            SyncCommand::Server => {
                 // `/server on` switches to server mode with the address already
                 // saved, instead of making the user type it again. The full
                 // story is in `server_command`.
@@ -1134,41 +1158,41 @@ impl App {
                     });
                 }
             }
-            "/usage" | "/uso" => {
+            SyncCommand::Usage => {
                 let message = self.usage_report();
                 self.push_system_message(message);
             }
-            "/status" | "/st" => {
+            SyncCommand::Status => {
                 self.open_status_modal();
             }
-            "/recap" | "/rc" => {
+            SyncCommand::Recap => {
                 self.start_recap();
             }
-            "/key" | "/k" => {
+            SyncCommand::Key => {
                 self.start_key_entry(&parts[1..]);
             }
-            "/probe" | "/pb" => {
+            SyncCommand::Probe => {
                 self.start_probe(&parts[1..]);
             }
-            "/todo" | "/todos" => {
+            SyncCommand::Todo => {
                 let message = self.todo_command(&parts[1..]);
                 self.push_system_message(message);
             }
-            "/skill" | "/skills" => {
+            SyncCommand::Skill => {
                 let message = self.skill_command(&parts[1..]);
                 self.push_system_message(message);
             }
-            "/permisos" | "/permissions" | "/perm" => {
+            SyncCommand::Permissions => {
                 let args = parts[1..].join(" ");
                 let m = self.permissions_command(&args);
                 self.push_system_message(m);
             }
-            "/extras" | "/ext" | "/conectores" | "/connectors" => {
+            SyncCommand::Extras => {
                 let args = parts[1..].join(" ");
                 let m = self.extras_command(&args);
                 self.push_system_message(m);
             }
-            "/cost" | "/spend" => match parts.get(1).copied() {
+            SyncCommand::Cost => match parts.get(1).copied() {
                 // The export stays a one-line answer; everything else is the
                 // screen.
                 Some("csv") => {
@@ -1181,33 +1205,33 @@ impl App {
                 Some("accounts") => self.open_cost_modal(super::app_cost_modal::CostView::Accounts),
                 _ => self.open_cost_modal(super::app_cost_modal::CostView::Models),
             },
-            "/thinking" | "/t" => {
+            SyncCommand::Thinking => {
                 if let Some(s) = self.active_session_mut() {
                     s.show_thinking = !s.show_thinking;
                 }
             }
-            "/attach" | "/att" => {
+            SyncCommand::Attach => {
                 let path_arg = parts.get(1).copied();
                 match attach_image(path_arg) {
                     Ok(path) => self.attach_image_at_cursor(path),
                     Err(e) => self.push_system_message(e),
                 }
             }
-            "/sessions" | "/ls" => {
+            SyncCommand::Sessions => {
                 let message = self.open_session_picker();
                 if !message.trim().is_empty() {
                     self.push_system_message(message);
                 }
             }
-            "/revert" | "/rv" => {
+            SyncCommand::Revert => {
                 if let Err(error) = self.open_revert_picker() {
                     self.push_system_message(error);
                 }
             }
-            "/models" | "/mods" => {
+            SyncCommand::Models => {
                 self.open_task_models_modal();
             }
-            "/generation" | "/gen" => match parts.get(1).copied() {
+            SyncCommand::Generation => match parts.get(1).copied() {
                 // `/gen key` files the fal key (the one generation needs);
                 // `/gen key openrouter` another service's.
                 Some("key") => {
@@ -1216,7 +1240,7 @@ impl App {
                 }
                 _ => self.open_generation_tiers_modal(),
             },
-            "/agents" | "/ag" => match (parts.get(1).copied(), parts.get(2).copied()) {
+            SyncCommand::Agents => match (parts.get(1).copied(), parts.get(2).copied()) {
                 (Some("new"), _) => {
                     self.open_agents_list();
                     self.open_agent_new_from_list();
@@ -1235,7 +1259,7 @@ impl App {
                 }
                 _ => self.open_agents_list(),
             },
-            "/ask" | "/a" => match parse_ask_command(cmd) {
+            SyncCommand::Ask => match parse_ask_command(cmd) {
                 Ok((profile, question)) => {
                     let message = build_ask_message(&profile, &question);
                     let priority = if self.is_agent_busy() {
@@ -1248,17 +1272,17 @@ impl App {
                 }
                 Err(error) => self.push_system_message(error),
             },
-            "/goal" | "/g" if parts.len() == 1 => {
+            SyncCommand::Goal if parts.len() == 1 => {
                 let m = self.goal_status_command(false);
                 self.push_system_message(m);
             }
-            "/goal" | "/g"
+            SyncCommand::Goal
                 if parts.len() == 2 && matches!(parts[1], "clear" | "stop" | "off" | "cancel") =>
             {
                 let m = self.goal_status_command(true);
                 self.push_system_message(m);
             }
-            "/goal" | "/g" => match parse_goal_command(cmd) {
+            SyncCommand::Goal => match parse_goal_command(cmd) {
                 Ok(objective) => {
                     if self.active_goal_objective.is_some() {
                         self.push_system_message(
@@ -1276,7 +1300,7 @@ impl App {
                 }
                 Err(error) => self.push_system_message(error),
             },
-            "/computer-use" | "/cu" => {
+            SyncCommand::ComputerUse => {
                 if blazer_core::tools::computer_use::is_computer_use_enabled() {
                     blazer_core::tools::computer_use::disable_computer_use();
                     self.push_system_message(
@@ -1289,7 +1313,7 @@ impl App {
                     );
                 }
             }
-            "/browser" | "/br" => {
+            SyncCommand::Browser => {
                 if blazer_core::tools::browser::is_browser_enabled() {
                     blazer_core::tools::browser::disable_browser();
                     let m = crate::tr!(self, "cmd-browser-disabled").to_string();
@@ -1303,7 +1327,7 @@ impl App {
             // The master skills switch. OFF is not a filter: `build_skills_prompt`
             // is never called, so the index never reaches the system prompt and
             // the agent has no idea skills exist. The messages say exactly that.
-            "/sk" => {
+            SyncCommand::Sk => {
                 use crate::tui::utils::{parse_skills_command, SkillsCommand};
                 let msg = match parse_skills_command(cmd) {
                     SkillsCommand::Status => {
@@ -1330,7 +1354,7 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
-            "/exa" => {
+            SyncCommand::Exa => {
                 use crate::tui::utils::{mask_secret, parse_exa_command, ExaCommand};
                 let namespace = self
                     .connection_snapshot
@@ -1397,10 +1421,10 @@ impl App {
                     }
                 }
             }
-            "/help" | "/h" | "/?" => {
+            SyncCommand::Help => {
                 self.open_help_modal();
             }
-            "/rename" | "/rn" => {
+            SyncCommand::Rename => {
                 let new_title = if parts.len() > 1 {
                     parts[1..].join(" ")
                 } else {
@@ -1417,7 +1441,7 @@ impl App {
                     self.push_system_message(message);
                 }
             }
-            "/theme" | "/th" => {
+            SyncCommand::Theme => {
                 let msg = match parts.get(1).copied() {
                     Some(name) if !name.trim().is_empty() => self.set_active_theme(name.trim()),
                     // P13 — no args opens the picker modal (live preview);
@@ -1429,12 +1453,12 @@ impl App {
             // Easter egg: replay the startup Matrix rain for a couple of
             // seconds. Registered in COMMANDS (with /mx alias) so it never
             // leaks to the LLM as a plain user message.
-            "/matrix" | "/mx" => {
+            SyncCommand::Matrix => {
                 if self.startup_complete {
                     self.matrix_started = Some(Instant::now());
                 }
             }
-            "/lang" | "/language" => match parts.get(1).copied() {
+            SyncCommand::Lang => match parts.get(1).copied() {
                 Some("en") => {
                     self.lang = i18n::lang_en();
                     let m = crate::tr!(self, "cmd-lang-changed-en").to_string();
@@ -1455,21 +1479,7 @@ impl App {
                     self.push_system_message(m);
                 }
             },
-            // Reaching this means the router resolved the command — so it has a
-            // row in COMMANDS and the menu offered it — and then no arm ran it.
-            // `every_listed_command_reaches_a_dispatcher_arm` is what keeps that
-            // from shipping; this is what makes it visible if it ever does,
-            // instead of the command quietly doing nothing.
-            unhandled => {
-                tracing::warn!(
-                    target: "blazer::commands",
-                    command = unhandled,
-                    "resolved slash command with no handler"
-                );
-                self.push_system_message(format!(
-                    "{unhandled} is listed but has no handler — please report it."
-                ));
-            }
+            },
         }
         self.save_history();
     }

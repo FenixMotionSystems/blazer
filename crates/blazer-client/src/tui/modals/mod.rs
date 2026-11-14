@@ -5288,7 +5288,7 @@ mod help_tests {
             .collect();
         let missing: Vec<&str> = crate::tui::utils::COMMANDS
             .iter()
-            .map(|(name, _, _)| *name)
+            .map(|spec| spec.name)
             .filter(|name| !titles.iter().any(|t| t.contains(&format!("/{name}"))))
             .collect();
         assert!(
@@ -5385,7 +5385,7 @@ mod help_tests {
                 .collect();
             let missing: Vec<&str> = crate::tui::utils::COMMANDS
                 .iter()
-                .map(|(_, short, _)| *short)
+                .flat_map(|spec| std::iter::once(spec.short).chain(spec.aliases.iter().copied()))
                 .filter(|short| {
                     let wanted = format!("/{short}");
                     !tokens.iter().any(|t| *t == wanted)

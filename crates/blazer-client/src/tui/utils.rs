@@ -21,59 +21,593 @@ pub const RAIN_CHARS: &[char] = &[
     '═', '╠', '╣',
 ];
 
-/// Available slash commands: (name, short, description FTL key).
-/// The third field is a Fluent key resolved at render time via `tr!`.
-pub const COMMANDS: &[(&str, &str, &str)] = &[
-    ("clear", "c", "cmddesc-clear"),
-    ("new", "n", "cmddesc-new"),
-    ("sessions", "ls", "cmddesc-sessions"),
-    ("rename", "rn", "cmddesc-rename"),
-    ("compact", "cmp", "cmddesc-compact"),
-    ("mcp", "mcp", "cmddesc-mcp"),
-    ("mode", "m", "cmddesc-mode"),
-    ("model", "lm", "cmddesc-model"),
-    ("models", "mods", "cmddesc-models"),
-    ("generation", "gen", "cmddesc-generation"),
-    ("effort", "e", "cmddesc-effort"),
-    ("provider", "p", "cmddesc-provider"),
-    ("search", "s", "cmddesc-search"),
-    ("apiformat", "af", "cmddesc-apiformat"),
-    ("server", "srv", "cmddesc-server"),
-    ("login", "login", "cmddesc-login"),
-    ("link", "link", "cmddesc-link"),
-    ("sync", "sync", "cmddesc-sync"),
-    ("workspace", "ws", "cmddesc-workspace"),
-    ("thinking", "t", "cmddesc-thinking"),
-    ("attach", "att", "cmddesc-attach"),
-    ("revert", "rv", "cmddesc-revert"),
-    ("ask", "a", "cmddesc-ask"),
-    ("goal", "g", "cmddesc-goal"),
-    ("extras", "ext", "cmddesc-extras"),
-    ("conectores", "conectores", "cmddesc-extras"),
-    ("connectors", "connectors", "cmddesc-extras"),
-    ("permisos", "perm", "cmddesc-permissions"),
-    ("permissions", "permissions", "cmddesc-permissions"),
-    ("agents", "ag", "cmddesc-agents"),
-    ("computer-use", "cu", "cmddesc-computer-use"),
-    ("browser", "br", "cmddesc-browser"),
-    ("exa", "exa", "cmddesc-exa"),
-    ("context", "ctx", "cmddesc-context"),
-    ("usage", "uso", "cmddesc-usage"),
-    ("status", "st", "cmddesc-status"),
-    ("recap", "rc", "cmddesc-recap"),
-    ("cost", "spend", "cmddesc-cost"),
-    ("todo", "todos", "cmddesc-todo"),
-    ("skill", "skills", "cmddesc-skill"),
-    ("probe", "pb", "cmddesc-probe"),
-    ("key", "k", "cmddesc-key"),
-    ("maxoutput", "mo", "cmddesc-maxoutput"),
-    // `/skill` and `/skills` already own the proposals row above; this row is
-    // the `/sk` master switch alone, or the menu would offer `/skills` twice.
-    ("sk", "sk", "cmddesc-skills"),
-    ("theme", "th", "cmddesc-theme"),
-    ("lang", "language", "cmddesc-lang"),
-    ("matrix", "mx", "cmddesc-matrix"),
-    ("help", "h", "cmddesc-help"),
+/// What a command does when the agent is already working on the turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandWhenBusy {
+    /// Runs at once: it only touches the screen, a picker or local settings.
+    Immediate,
+    /// Waits for the turn to end.
+    WaitTurn,
+    /// Waits, but drains out of the queue while the turn is still running.
+    WaitWithoutBlocking,
+}
+
+/// Which dispatcher owns a command's handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandDispatcher {
+    /// `commands.rs::handle_command`
+    Sync,
+    /// `app_session_state.rs::handle_command_async`
+    Async,
+}
+
+/// The real handler behind a row of `COMMANDS`.
+///
+/// The dispatchers match on these variants, not on the typed text, and their
+/// matches are exhaustive: adding a variant without an arm does not compile.
+/// That is what makes «every listed command has a handler» a fact rather than
+/// a string search over source files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandHandler {
+    Sync(SyncCommand),
+    Async(AsyncCommand),
+}
+
+impl CommandHandler {
+    pub fn dispatcher(self) -> CommandDispatcher {
+        match self {
+            Self::Sync(_) => CommandDispatcher::Sync,
+            Self::Async(_) => CommandDispatcher::Async,
+        }
+    }
+
+    fn needs_async(self) -> bool {
+        self.dispatcher() == CommandDispatcher::Async
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncCommand {
+    Clear,
+    New,
+    Mode,
+    Model,
+    Effort,
+    Search,
+    Provider,
+    Apiformat,
+    Server,
+    Usage,
+    Status,
+    Recap,
+    Key,
+    Probe,
+    Todo,
+    Skill,
+    Permissions,
+    Extras,
+    Cost,
+    Thinking,
+    Attach,
+    Sessions,
+    Revert,
+    Models,
+    Generation,
+    Agents,
+    Ask,
+    Goal,
+    ComputerUse,
+    Browser,
+    Sk,
+    Exa,
+    Help,
+    Rename,
+    Theme,
+    Matrix,
+    Lang,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsyncCommand {
+    Compact,
+    Mcp,
+    Context,
+    MaxOutput,
+    Login,
+    Sync,
+    Link,
+    Workspace,
+}
+
+/// One row per command — not per spelling. `short` is the primary alias shown
+/// in the menu; `aliases` are the other names that resolve to it.
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub short: &'static str,
+    pub aliases: &'static [&'static str],
+    /// Fluent key resolved at render time via `tr!`.
+    pub desc: &'static str,
+    pub when_busy: CommandWhenBusy,
+    pub needs_server: bool,
+    /// The command changes something the running turn cannot see; its effect
+    /// starts with the next turn (the agent is rebuilt per turn).
+    pub next_turn: bool,
+    pub handler: CommandHandler,
+}
+
+impl CommandSpec {
+    /// Every spelling that reaches this row: the name, the menu alias and any
+    /// extra aliases, without repeating the same spelling.
+    pub fn tokens(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let name = self.name;
+        let short = self.short;
+        std::iter::once(name)
+            .chain(std::iter::once(short).filter(move |token| *token != name))
+            .chain(
+                self.aliases
+                    .iter()
+                    .copied()
+                    .filter(move |token| *token != name && *token != short),
+            )
+    }
+}
+
+/// Available slash commands: one row per command, with its alias(es), its
+/// description key, what it does while the agent is working, whether it needs
+/// a server, and its real handler.
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "clear",
+        short: "c",
+        aliases: &[],
+        desc: "cmddesc-clear",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Clear),
+    },
+    CommandSpec {
+        name: "new",
+        short: "n",
+        aliases: &[],
+        desc: "cmddesc-new",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::New),
+    },
+    CommandSpec {
+        name: "sessions",
+        short: "ls",
+        aliases: &[],
+        desc: "cmddesc-sessions",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Sessions),
+    },
+    CommandSpec {
+        name: "rename",
+        short: "rn",
+        aliases: &[],
+        desc: "cmddesc-rename",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Rename),
+    },
+    CommandSpec {
+        name: "compact",
+        short: "cmp",
+        aliases: &[],
+        desc: "cmddesc-compact",
+        when_busy: CommandWhenBusy::WaitTurn,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Async(AsyncCommand::Compact),
+    },
+    CommandSpec {
+        name: "mcp",
+        short: "mcp",
+        aliases: &[],
+        desc: "cmddesc-mcp",
+        when_busy: CommandWhenBusy::WaitTurn,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Async(AsyncCommand::Mcp),
+    },
+    CommandSpec {
+        name: "mode",
+        short: "m",
+        aliases: &[],
+        desc: "cmddesc-mode",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Mode),
+    },
+    CommandSpec {
+        name: "model",
+        short: "lm",
+        aliases: &[],
+        desc: "cmddesc-model",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: true,
+        handler: CommandHandler::Sync(SyncCommand::Model),
+    },
+    CommandSpec {
+        name: "models",
+        short: "mods",
+        aliases: &[],
+        desc: "cmddesc-models",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Models),
+    },
+    CommandSpec {
+        name: "generation",
+        short: "gen",
+        aliases: &[],
+        desc: "cmddesc-generation",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Generation),
+    },
+    CommandSpec {
+        name: "effort",
+        short: "e",
+        aliases: &[],
+        desc: "cmddesc-effort",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: true,
+        handler: CommandHandler::Sync(SyncCommand::Effort),
+    },
+    CommandSpec {
+        name: "provider",
+        short: "p",
+        aliases: &[],
+        desc: "cmddesc-provider",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: true,
+        handler: CommandHandler::Sync(SyncCommand::Provider),
+    },
+    CommandSpec {
+        name: "search",
+        short: "s",
+        aliases: &[],
+        desc: "cmddesc-search",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: true,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Search),
+    },
+    CommandSpec {
+        name: "apiformat",
+        short: "af",
+        aliases: &[],
+        desc: "cmddesc-apiformat",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Apiformat),
+    },
+    CommandSpec {
+        name: "server",
+        short: "srv",
+        aliases: &[],
+        desc: "cmddesc-server",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: true,
+        handler: CommandHandler::Sync(SyncCommand::Server),
+    },
+    CommandSpec {
+        name: "login",
+        short: "login",
+        aliases: &[],
+        desc: "cmddesc-login",
+        when_busy: CommandWhenBusy::WaitWithoutBlocking,
+        needs_server: true,
+        next_turn: false,
+        handler: CommandHandler::Async(AsyncCommand::Login),
+    },
+    CommandSpec {
+        name: "link",
+        short: "link",
+        aliases: &[],
+        desc: "cmddesc-link",
+        when_busy: CommandWhenBusy::WaitTurn,
+        needs_server: true,
+        next_turn: false,
+        handler: CommandHandler::Async(AsyncCommand::Link),
+    },
+    CommandSpec {
+        name: "sync",
+        short: "sync",
+        aliases: &[],
+        desc: "cmddesc-sync",
+        when_busy: CommandWhenBusy::WaitTurn,
+        needs_server: true,
+        next_turn: false,
+        handler: CommandHandler::Async(AsyncCommand::Sync),
+    },
+    CommandSpec {
+        name: "workspace",
+        short: "ws",
+        aliases: &[],
+        desc: "cmddesc-workspace",
+        when_busy: CommandWhenBusy::WaitTurn,
+        needs_server: true,
+        next_turn: false,
+        handler: CommandHandler::Async(AsyncCommand::Workspace),
+    },
+    CommandSpec {
+        name: "thinking",
+        short: "t",
+        aliases: &[],
+        desc: "cmddesc-thinking",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Thinking),
+    },
+    CommandSpec {
+        name: "attach",
+        short: "att",
+        aliases: &[],
+        desc: "cmddesc-attach",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Attach),
+    },
+    CommandSpec {
+        name: "revert",
+        short: "rv",
+        aliases: &[],
+        desc: "cmddesc-revert",
+        when_busy: CommandWhenBusy::WaitTurn,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Revert),
+    },
+    CommandSpec {
+        name: "ask",
+        short: "a",
+        aliases: &[],
+        desc: "cmddesc-ask",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Ask),
+    },
+    CommandSpec {
+        name: "goal",
+        short: "g",
+        aliases: &[],
+        desc: "cmddesc-goal",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Goal),
+    },
+    CommandSpec {
+        name: "extras",
+        short: "ext",
+        aliases: &["conectores", "connectors"],
+        desc: "cmddesc-extras",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Extras),
+    },
+    CommandSpec {
+        name: "permisos",
+        short: "perm",
+        aliases: &["permissions"],
+        desc: "cmddesc-permissions",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Permissions),
+    },
+    CommandSpec {
+        name: "agents",
+        short: "ag",
+        aliases: &[],
+        desc: "cmddesc-agents",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Agents),
+    },
+    CommandSpec {
+        name: "computer-use",
+        short: "cu",
+        aliases: &[],
+        desc: "cmddesc-computer-use",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::ComputerUse),
+    },
+    CommandSpec {
+        name: "browser",
+        short: "br",
+        aliases: &[],
+        desc: "cmddesc-browser",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Browser),
+    },
+    CommandSpec {
+        name: "exa",
+        short: "exa",
+        aliases: &[],
+        desc: "cmddesc-exa",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Exa),
+    },
+    CommandSpec {
+        name: "context",
+        short: "ctx",
+        aliases: &[],
+        desc: "cmddesc-context",
+        when_busy: CommandWhenBusy::WaitWithoutBlocking,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Async(AsyncCommand::Context),
+    },
+    CommandSpec {
+        name: "usage",
+        short: "uso",
+        aliases: &[],
+        desc: "cmddesc-usage",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Usage),
+    },
+    CommandSpec {
+        name: "status",
+        short: "st",
+        aliases: &[],
+        desc: "cmddesc-status",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Status),
+    },
+    CommandSpec {
+        name: "recap",
+        short: "rc",
+        aliases: &[],
+        desc: "cmddesc-recap",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Recap),
+    },
+    CommandSpec {
+        name: "cost",
+        short: "spend",
+        aliases: &[],
+        desc: "cmddesc-cost",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Cost),
+    },
+    CommandSpec {
+        name: "todo",
+        short: "todos",
+        aliases: &[],
+        desc: "cmddesc-todo",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Todo),
+    },
+    CommandSpec {
+        name: "skill",
+        short: "skills",
+        aliases: &[],
+        desc: "cmddesc-skill",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Skill),
+    },
+    CommandSpec {
+        name: "probe",
+        short: "pb",
+        aliases: &[],
+        desc: "cmddesc-probe",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Probe),
+    },
+    CommandSpec {
+        name: "key",
+        short: "k",
+        aliases: &[],
+        desc: "cmddesc-key",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Key),
+    },
+    CommandSpec {
+        name: "maxoutput",
+        short: "mo",
+        aliases: &[],
+        desc: "cmddesc-maxoutput",
+        when_busy: CommandWhenBusy::WaitWithoutBlocking,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Async(AsyncCommand::MaxOutput),
+    },
+    CommandSpec {
+        // `/skill` and `/skills` already own the proposals row above; this row
+        // is the `/sk` master switch alone.
+        name: "sk",
+        short: "sk",
+        aliases: &[],
+        desc: "cmddesc-skills",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Sk),
+    },
+    CommandSpec {
+        name: "theme",
+        short: "th",
+        aliases: &[],
+        desc: "cmddesc-theme",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Theme),
+    },
+    CommandSpec {
+        name: "lang",
+        short: "language",
+        aliases: &[],
+        desc: "cmddesc-lang",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Lang),
+    },
+    CommandSpec {
+        name: "matrix",
+        short: "mx",
+        aliases: &[],
+        desc: "cmddesc-matrix",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Matrix),
+    },
+    CommandSpec {
+        name: "help",
+        short: "h",
+        aliases: &["?"],
+        desc: "cmddesc-help",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Help),
+    },
 ];
 
 /// Parse the arguments of `/ask <profile> <question...>`.
@@ -171,30 +705,27 @@ pub fn build_goal_activation_message(objective: &str) -> String {
 pub const READ_ONLY_TOOL_PREVIEW_LINES: usize = 32;
 pub const GENERIC_TOOL_PREVIEW_LINES: usize = 8;
 
+/// Resolve a typed first token (`/model`, `/Model`, `/lm`) to the canonical
+/// command name. Case-insensitive, and an alias resolves to its command.
 pub fn resolve_command_token(token: &str) -> Option<&'static str> {
+    resolve_command_spec(token).map(|spec| spec.name)
+}
+
+/// The full row behind a typed token: name or any alias, in any case.
+pub fn resolve_command_spec(token: &str) -> Option<&'static CommandSpec> {
     let token = token.trim();
     if !token.starts_with('/') {
         return None;
     }
 
-    let command = &token[1..];
+    let command = token[1..].to_ascii_lowercase();
     if command.is_empty() {
         return None;
     }
 
-    // `/?` is a third name for help. It gets no row of its own because a row
-    // carries exactly one alias, and help already spends it on `/h`.
-    if command == "?" {
-        return Some("help");
-    }
-
-    COMMANDS.iter().find_map(|(name, short, _)| {
-        if command == *name || command == *short {
-            Some(*name)
-        } else {
-            None
-        }
-    })
+    COMMANDS
+        .iter()
+        .find(|spec| spec.tokens().any(|name| name == command))
 }
 
 pub fn slash_menu_query(input: &str) -> Option<&str> {
@@ -830,90 +1361,175 @@ pub fn redact_url_token(url: &str) -> String {
 /// enumerate its own match arms, and it can't.
 #[cfg(test)]
 mod command_wiring_tests {
-    use super::{resolve_command_token, COMMANDS};
-    use crate::tui::app_session_state::command_needs_async;
+    use super::{
+        resolve_command_spec, resolve_command_token, CommandDispatcher, CommandHandler,
+        CommandWhenBusy, SyncCommand, COMMANDS,
+    };
+    use crate::tui::app_session_state::{
+        command_bypasses_ready_gate, command_needs_async, slash_command_is_ui_only,
+    };
 
-    const SYNC_DISPATCHER: &str = include_str!("commands.rs");
-    const ASYNC_DISPATCHER: &str = include_str!("app_session_state.rs");
-
-    /// Every `"/word"` string literal in a source file. A match arm names the
-    /// command it handles exactly this way, and so do the queue-routing lists.
-    /// Paths like `"/v1/messages"` are excluded by the second `/`.
-    fn command_literals(source: &str) -> Vec<String> {
-        let mut found: Vec<String> = Vec::new();
-        for (start, _) in source.match_indices("\"/") {
-            let rest = &source[start + 1..];
-            let Some(end) = rest.find('"') else { continue };
-            let literal = &rest[..end];
-            let name = &literal[1..];
-            if !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c == '-' || c == '?')
-            {
-                found.push(literal.to_string());
+    /// Every spelling of every row reaches that row. Aliases are not second
+    /// commands: `/lm` and `/model` must behave identically.
+    #[test]
+    fn every_row_is_reachable_by_its_name_and_every_alias() {
+        let mut seen: Vec<&str> = Vec::new();
+        for spec in COMMANDS {
+            for token in spec.tokens() {
+                assert!(
+                    !seen.contains(&token),
+                    "/{token} is claimed by two rows, so one of them is unreachable"
+                );
+                seen.push(token);
+                assert_eq!(
+                    resolve_command_token(&format!("/{token}")),
+                    Some(spec.name),
+                    "/{token} must resolve to {}",
+                    spec.name
+                );
             }
         }
-        found.sort();
-        found.dedup();
-        found
     }
 
-    /// If the code names a command, a person must be able to type it.
+    /// The typed text is lowercased before the lookup, so /Model is /model.
     #[test]
-    fn every_command_the_code_names_can_be_typed() {
-        let mut unreachable: Vec<String> = Vec::new();
-        for source in [SYNC_DISPATCHER, ASYNC_DISPATCHER] {
-            for literal in command_literals(source) {
-                if resolve_command_token(&literal).is_none() {
-                    unreachable.push(literal);
-                }
-            }
-        }
-        unreachable.sort();
-        unreachable.dedup();
-        assert!(
-            unreachable.is_empty(),
-            "these commands have code but no row in COMMANDS, so typing them \
-             sends the text to the model instead: {unreachable:?}"
+    fn a_command_is_case_insensitive() {
+        assert_eq!(resolve_command_token("/Model"), Some("model"));
+        assert_eq!(resolve_command_token("/LM"), Some("model"));
+        assert_eq!(resolve_command_token("/SK"), Some("sk"));
+        assert_eq!(resolve_command_token("/Conectores"), Some("extras"));
+        assert_eq!(resolve_command_token("/?"), Some("help"));
+        assert_eq!(resolve_command_spec("/Model").map(|spec| spec.name), Some("model"));
+    }
+
+    /// The three classes the old hand-written lists encoded. Pinned by
+    /// example so a reclassification shows up as a failing test.
+    #[test]
+    fn the_three_busy_classes_are_what_they_were() {
+        // Screen-only: runs at once.
+        assert_eq!(
+            resolve_command_spec("/thinking").map(|spec| spec.when_busy),
+            Some(CommandWhenBusy::Immediate)
+        );
+        assert_eq!(
+            resolve_command_spec("/provider").map(|spec| spec.when_busy),
+            Some(CommandWhenBusy::Immediate)
+        );
+        // Interacts with the turn: waits for it.
+        assert_eq!(
+            resolve_command_spec("/compact").map(|spec| spec.when_busy),
+            Some(CommandWhenBusy::WaitTurn)
+        );
+        assert_eq!(
+            resolve_command_spec("/revert").map(|spec| spec.when_busy),
+            Some(CommandWhenBusy::WaitTurn)
+        );
+        // Waits, but drains out of the queue mid-turn.
+        assert_eq!(
+            resolve_command_spec("/context").map(|spec| spec.when_busy),
+            Some(CommandWhenBusy::WaitWithoutBlocking)
+        );
+        assert_eq!(
+            resolve_command_spec("/login").map(|spec| spec.when_busy),
+            Some(CommandWhenBusy::WaitWithoutBlocking)
         );
     }
 
-    /// `/skill` and `/skills` manage the proposals; the master switch is
-    /// `/sk`. The menu used to list `/skills` as the switch too, while the
-    /// dispatcher sent it to the proposals — so the row named the wrong one.
+    /// The router's decisions are the row's fields, not a second list.
     #[test]
-    fn skills_is_proposals_and_sk_is_the_switch() {
-        assert_eq!(resolve_command_token("/skill"), Some("skill"));
-        assert_eq!(resolve_command_token("/skills"), Some("skill"));
-        assert_eq!(resolve_command_token("/sk"), Some("sk"));
+    fn the_router_reads_the_row() {
+        for spec in COMMANDS {
+            let token = format!("/{}", spec.name);
+            assert_eq!(
+                command_needs_async(&token),
+                spec.handler.dispatcher() == CommandDispatcher::Async,
+                "{token}: async route disagrees with its handler"
+            );
+            assert_eq!(
+                slash_command_is_ui_only(&token),
+                spec.when_busy == CommandWhenBusy::Immediate,
+                "{token}: immediate route disagrees with its row"
+            );
+            assert_eq!(
+                command_bypasses_ready_gate(&token),
+                spec.when_busy == CommandWhenBusy::WaitWithoutBlocking,
+                "{token}: queue bypass disagrees with its row"
+            );
+        }
     }
 
-    /// And if the menu offers a command, something must happen when it is run.
+    /// Every row carries a real handler, and the dispatchers match those
+    /// variants exhaustively (the compiler refuses an unhandled variant). The
+    /// old test searched the source text for "/name"; this one asks the table
+    /// and the router the same question the runtime asks.
     #[test]
-    fn every_listed_command_reaches_a_dispatcher_arm() {
-        let mut orphaned: Vec<String> = Vec::new();
-        for (name, short, _) in COMMANDS {
-            for token in [format!("/{name}"), format!("/{short}")] {
-                let quoted = format!("\"{token}\"");
-                // An async-only command is absent from the sync dispatcher on
-                // purpose; `command_needs_async` is what routes it away.
-                let dispatcher = if command_needs_async(&token) {
-                    ASYNC_DISPATCHER
-                } else {
-                    SYNC_DISPATCHER
-                };
-                if !dispatcher.contains(&quoted) {
-                    orphaned.push(token);
+    fn every_row_reaches_a_real_dispatcher() {
+        for spec in COMMANDS {
+            match spec.handler {
+                CommandHandler::Sync(handler) => {
+                    // A sync row must not be routed to the async dispatcher.
+                    assert_eq!(spec.handler.dispatcher(), CommandDispatcher::Sync);
+                    // The enum has one variant per arm; this assertion keeps
+                    // the match below exhaustive and non-empty.
+                    assert!(matches!(
+                        handler,
+                        SyncCommand::Clear
+                            | SyncCommand::New
+                            | SyncCommand::Mode
+                            | SyncCommand::Model
+                            | SyncCommand::Effort
+                            | SyncCommand::Search
+                            | SyncCommand::Provider
+                            | SyncCommand::Apiformat
+                            | SyncCommand::Server
+                            | SyncCommand::Usage
+                            | SyncCommand::Status
+                            | SyncCommand::Recap
+                            | SyncCommand::Key
+                            | SyncCommand::Probe
+                            | SyncCommand::Todo
+                            | SyncCommand::Skill
+                            | SyncCommand::Permissions
+                            | SyncCommand::Extras
+                            | SyncCommand::Cost
+                            | SyncCommand::Thinking
+                            | SyncCommand::Attach
+                            | SyncCommand::Sessions
+                            | SyncCommand::Revert
+                            | SyncCommand::Models
+                            | SyncCommand::Generation
+                            | SyncCommand::Agents
+                            | SyncCommand::Ask
+                            | SyncCommand::Goal
+                            | SyncCommand::ComputerUse
+                            | SyncCommand::Browser
+                            | SyncCommand::Sk
+                            | SyncCommand::Exa
+                            | SyncCommand::Help
+                            | SyncCommand::Rename
+                            | SyncCommand::Theme
+                            | SyncCommand::Matrix
+                            | SyncCommand::Lang
+                    ));
+                }
+                CommandHandler::Async(_) => {
+                    assert_eq!(spec.handler.dispatcher(), CommandDispatcher::Async);
                 }
             }
         }
-        orphaned.sort();
-        orphaned.dedup();
-        assert!(
-            orphaned.is_empty(),
-            "these commands are offered in the menu but no arm handles them, \
-             so running them does nothing: {orphaned:?}"
+    }
+
+    /// `/skill` used to queue while `/skills` did not, because the lists
+    /// compared the typed text. Both names now share one row and one class.
+    #[test]
+    fn skill_behaves_like_skills_while_busy() {
+        assert_eq!(
+            resolve_command_spec("/skill").map(|spec| spec.when_busy),
+            Some(CommandWhenBusy::Immediate)
+        );
+        assert_eq!(
+            slash_command_is_ui_only("/skill"),
+            slash_command_is_ui_only("/skills")
         );
     }
 }

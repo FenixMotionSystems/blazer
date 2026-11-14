@@ -1,148 +1,39 @@
 use super::*;
 
-/// Commands whose handler lives only in `handle_command_async` (it needs `.await`,
-/// e.g. network calls). The router MUST queue these so the async dispatcher runs
-/// them; otherwise they fall through to the sync `handle_command`, which has no arm
-/// for them and silently does nothing. Pure — unit-tested.
+/// Commands whose handler lives in `handle_command_async` (it needs `.await`,
+/// e.g. network calls). Read from the command's row: the table is the only
+/// place that says which dispatcher owns it. Pure — unit-tested.
 pub(super) fn command_needs_async(command: &str) -> bool {
-    matches!(
-        command,
-        "/compact"
-            | "/cmp"
-            | "/mcp"
-            | "/context"
-            | "/ctx"
-            | "/maxoutput"
-            | "/mo"
-            | "/login"
-            | "/sync"
-            | "/link"
-            | "/workspace"
-            | "/ws"
-    )
+    crate::tui::utils::resolve_command_spec(command)
+        .is_some_and(|spec| spec.handler.dispatcher() == CommandDispatcher::Async)
 }
 
 /// Commands allowed to drain out of the queue even while the agent is busy
-/// (`AppStatus` isn't `Ready`). Everything else in `command_needs_async`'s list
-/// interacts with the running agent turn (compaction, sync, mcp...) and
-/// genuinely has to wait. These don't: `/login` only performs a standalone
-/// HTTP request, and `/context`/`/maxoutput` only write local/server config —
-/// neither touches the active turn, so there's no reason to block them behind
-/// it. Pure — unit-tested.
+/// (`AppStatus` isn't `Ready`). This is the row's `WaitWithoutBlocking` class:
+/// they do not interact with the running turn, so there is no reason to block
+/// them behind it. Pure — unit-tested.
 pub(super) fn command_bypasses_ready_gate(command: &str) -> bool {
-    matches!(
-        command,
-        "/login" | "/context" | "/ctx" | "/maxoutput" | "/mo"
-    )
+    crate::tui::utils::resolve_command_spec(command)
+        .is_some_and(|spec| spec.when_busy == CommandWhenBusy::WaitWithoutBlocking)
 }
 
-/// Pure-UI slash commands: they open pickers/modals or touch only local UI
-/// state, never the running agent turn — so they execute IMMEDIATELY even
-/// while the agent is busy instead of sitting "En cola" behind it (reported
-/// live 2026-07-20: `/provider` queued during a swarm run). State-mutating
-/// commands (`/compact`, `/sync`, …) still queue. Pure — unit-tested.
+/// Slash commands that run IMMEDIATELY even while the agent is busy instead of
+/// sitting "En cola" behind it. Read from the row's `Immediate` class; there is
+/// no second list to keep in step. Pure — unit-tested.
 pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
-    matches!(
-        command,
-        "/clear"
-            | "/c"
-            | "/mode"
-            | "/m"
-            | "/thinking"
-            | "/t"
-            | "/effort"
-            | "/e"
-            | "/search"
-            | "/s"
-            | "/attach"
-            | "/att"
-            | "/sessions"
-            | "/ls"
-            | "/help"
-            | "/h"
-            | "/?"
-            | "/model"
-            | "/lm"
-            | "/provider"
-            | "/p"
-            | "/agents"
-            | "/ag"
-            | "/models"
-            | "/mods"
-            | "/generation"
-            | "/gen"
-            | "/matrix"
-            | "/mx"
-            // Writes only the local client config and prints one line. The
-            // running turn already has its agent built, so this genuinely
-            // cannot affect it — no reason to queue it behind one.
-            | "/extras"
-            | "/ext"
-            | "/conectores"
-            | "/connectors"
-            | "/permisos"
-            | "/permissions"
-            | "/perm"
-            | "/skills"
-            | "/sk"
-            // Reads counters already in memory and prints them. Reported live
-            // 2026-09-12: asking "how much quota is left" while a swarm ran
-            // sat "En cola" until the whole run ended — exactly when the answer
-            // stops being useful.
-            | "/usage"
-            | "/uso"
-            // The session portrait: a read-only modal over counters already
-            // in memory, same class as /usage.
-            | "/status"
-            | "/st"
-            // Repaint-only: theme and language touch rendering, never the turn.
-            | "/theme"
-            | "/th"
-            | "/lang"
-            | "/language"
-            // Requested 2026-10-21: a slash command answers INSTANTLY and is
-            // launchable mid-generation; its effect lands on the next turn
-            // (the agent is rebuilt per turn). `/server` here is "de server a
-            // directo" — the exact case that used to sit "En cola". Config
-            // writes (/apiformat, /server), independent work with its own
-            // feedback (/recap, /probe, /key), read-only screens (/cost) and
-            // capability toggles are that class. `/goal` and `/ask` answer at
-            // once and queue only their MESSAGE — the message waits its turn,
-            // the command never does.
-            | "/server"
-            | "/srv"
-            | "/apiformat"
-            | "/af"
-            | "/cost"
-            | "/spend"
-            | "/todo"
-            | "/todos"
-            | "/key"
-            | "/k"
-            | "/probe"
-            | "/pb"
-            | "/recap"
-            | "/rc"
-            | "/computer-use"
-            | "/cu"
-            | "/browser"
-            | "/br"
-            | "/exa"
-            | "/new"
-            | "/n"
-            | "/rename"
-            | "/rn"
-            | "/goal"
-            | "/g"
-            | "/ask"
-            | "/a"
-    )
+    crate::tui::utils::resolve_command_spec(command)
+        .is_some_and(|spec| spec.when_busy == CommandWhenBusy::Immediate)
 }
 
 impl App {
     pub(super) async fn handle_command_async(&mut self, cmd: &str) {
-        match cmd.split_whitespace().next().unwrap_or_default() {
-            "/compact" | "/cmp" => {
+        let token = cmd.split_whitespace().next().unwrap_or_default();
+        let Some(spec) = crate::tui::utils::resolve_command_spec(token) else {
+            self.handle_command(cmd);
+            return;
+        };
+        match spec.handler {
+            CommandHandler::Async(AsyncCommand::Compact) => {
                 // Compaction rewrites the transcript and runs a model turn on it.
                 if cmd.split_whitespace().nth(1) == Some("undo") {
                     self.undo_last_emergency_compaction_command();
@@ -152,13 +43,13 @@ impl App {
                     self.trigger_manual_compact().await;
                 }
             }
-            "/mcp" => {
+            CommandHandler::Async(AsyncCommand::Mcp) => {
                 let message = self.handle_mcp_command_async(cmd).await;
                 if !message.trim().is_empty() {
                     self.push_system_message(message);
                 }
             }
-            "/context" | "/ctx" => {
+            CommandHandler::Async(AsyncCommand::Context) => {
                 use crate::tui::utils::{parse_context_command, ContextCommand};
                 let model = self.active_model_name().unwrap_or_default();
                 match parse_context_command(cmd) {
@@ -232,7 +123,7 @@ impl App {
                     }
                 }
             }
-            "/maxoutput" | "/mo" => {
+            CommandHandler::Async(AsyncCommand::MaxOutput) => {
                 use crate::tui::utils::{parse_maxoutput_command, MaxOutputCommand};
                 let model = self.active_model_name().unwrap_or_default();
                 match parse_maxoutput_command(cmd) {
@@ -308,7 +199,7 @@ impl App {
                     }
                 }
             }
-            "/sync" => {
+            CommandHandler::Async(AsyncCommand::Sync) => {
                 let parts: Vec<&str> = cmd.split_whitespace().collect();
                 if parts.len() > 1 {
                     // Power-user / scripted form still works: `/sync push all`, `/sync list`, etc.
@@ -317,13 +208,13 @@ impl App {
                     self.open_sync_modal().await;
                 }
             }
-            "/link" => {
+            CommandHandler::Async(AsyncCommand::Link) => {
                 self.handle_link_command(cmd).await;
             }
-            "/workspace" | "/ws" => {
+            CommandHandler::Async(AsyncCommand::Workspace) => {
                 self.handle_workspace_command(cmd).await;
             }
-            "/login" => {
+            CommandHandler::Async(AsyncCommand::Login) => {
                 use crate::tui::utils::{mask_secret, parse_login_command, LoginCommand};
                 let lang = self.lang.clone();
                 match parse_login_command(cmd) {
@@ -414,7 +305,7 @@ impl App {
                     }
                 }
             }
-            _ => self.handle_command(cmd),
+            CommandHandler::Sync(_) => self.handle_command(cmd),
         }
     }
 

@@ -167,7 +167,7 @@ impl App {
                         && y >= region.rect.y
                         && y < region.rect.y + region.rect.height
                     {
-                        let cmd_name = COMMANDS[*cmd_idx].0;
+                        let cmd_name = COMMANDS[*cmd_idx].name;
                         self.execute_or_queue_command(format!("/{}", cmd_name));
                         if let Some(s) = self.active_session_mut() {
                             s.input.clear();
