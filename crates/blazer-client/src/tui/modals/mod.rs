@@ -1390,6 +1390,12 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-toolmode-title",
+            summary_key: "help-cmd-toolmode-summary",
+            detail_key: "help-cmd-toolmode-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-models-title",
             summary_key: "help-cmd-models-summary",
             detail_key: "help-cmd-models-detail",

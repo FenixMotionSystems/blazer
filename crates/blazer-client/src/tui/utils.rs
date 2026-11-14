@@ -113,6 +113,7 @@ pub enum AsyncCommand {
     Mcp,
     Context,
     MaxOutput,
+    ToolMode,
     Login,
     Sync,
     Link,
@@ -555,6 +556,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Async(AsyncCommand::MaxOutput),
+    },
+    CommandSpec {
+        name: "toolmode",
+        short: "tm",
+        aliases: &[],
+        desc: "cmddesc-toolmode",
+        when_busy: CommandWhenBusy::WaitWithoutBlocking,
+        needs_server: false,
+        next_turn: true,
+        handler: CommandHandler::Async(AsyncCommand::ToolMode),
     },
     CommandSpec {
         // `/skill` and `/skills` already own the proposals row above; this row

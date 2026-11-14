@@ -199,6 +199,11 @@ impl App {
                     }
                 }
             }
+            CommandHandler::Async(AsyncCommand::ToolMode) => {
+                let parts: Vec<&str> = cmd.split_whitespace().collect();
+                let args: Vec<&str> = parts.iter().skip(1).copied().collect();
+                self.toolmode_command(&args).await;
+            }
             CommandHandler::Async(AsyncCommand::Sync) => {
                 let parts: Vec<&str> = cmd.split_whitespace().collect();
                 if parts.len() > 1 {

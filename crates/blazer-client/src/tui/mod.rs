@@ -93,6 +93,7 @@ mod app_sync_modal;
 mod app_task_models_modal;
 mod app_theme;
 mod app_todo;
+mod app_toolmode;
 mod app_tool_approval;
 mod app_undo_redo;
 mod app_usage;

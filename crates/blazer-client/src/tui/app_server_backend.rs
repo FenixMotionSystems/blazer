@@ -898,6 +898,39 @@ impl App {
         Ok(())
     }
 
+    pub(super) async fn set_server_model_tool_mode(
+        &mut self,
+        provider_id: &str,
+        model: &str,
+        mode: Option<&str>,
+    ) -> Result<(), String> {
+        let base = Self::resolved_server_url();
+        let body = serde_json::json!({
+            "providerId": provider_id, "model": model, "mode": mode,
+        });
+        let res = Self::server_http_client()
+            .post(format!(
+                "{}/api/backend/set-model-tool-mode",
+                base.trim_end_matches('/')
+            ))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            let status_code = res.status().as_u16();
+            return Err(i18n::t(
+                &self.lang,
+                "toolmode-server-error",
+                &[("status", &status_code)],
+            )
+            .to_string());
+        }
+        self.clear_server_backend_cache();
+        let _ = self.refresh_server_backend_state();
+        Ok(())
+    }
+
     pub(super) async fn set_server_model_output_tokens(
         &mut self,
         provider_id: &str,
