@@ -2152,7 +2152,7 @@ pub fn render_subagent_cards(
                 Style::default().fg(status_color),
             ),
             Span::styled(
-                format!("{} · {}", agent_type, name),
+                format!("{} · {}", name, agent_type),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(" ─── {} ", elapsed)),

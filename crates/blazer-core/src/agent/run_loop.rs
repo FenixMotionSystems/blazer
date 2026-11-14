@@ -7362,6 +7362,73 @@ pub(crate) mod native_loop_tests {
         assert_eq!(agent.running_subagents.status(&sid), None);
     }
 
+    /// Point 9: the name is chosen at birth in the core, written in the
+    /// member's agent.json, reported to the coordinator, and accepted by the
+    /// tools that point at a member (here `swarm_close`). One agent, one name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_is_born_with_one_name_the_coordinator_can_use() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "member-result".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "do the thing",
+                "mode": "async",
+            }))
+            .await;
+        let parsed = serde_json::from_str::<serde_json::Value>(&result).expect("spawn json");
+        let sid = parsed["session_id"].as_str().expect("session_id").to_string();
+        let name = parsed["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .expect("the coordinator is told the member's name")
+            .to_string();
+
+        // The same name is in the member's sidecar: that is what a reload
+        // reads, not a name invented by whichever surface opened the panel.
+        let subagent_dir = crate::session::blazer_dir().join("sessions").join("subagent");
+        assert_eq!(
+            crate::subagent_name::read_name(&subagent_dir, &sid).as_deref(),
+            Some(name.as_str())
+        );
+
+        // The tools that point at a member accept the name as well as the id.
+        assert_eq!(
+            agent.running_subagents.resolve_member_id(&name).unwrap(),
+            sid
+        );
+        agent
+            .handle_swarm_close(&serde_json::json!({ "session_id": name }))
+            .await;
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            None,
+            "swarm_close resolved the member by name"
+        );
+    }
+
     /// Phase 3: batch `swarm_spawn` spawns ALL members ~concurrently and seeds
     /// EACH member with the full swarm context (coordinator id + every sibling
     /// session id) BEFORE its first turn — member #1 knows member #2 at birth
@@ -8485,6 +8552,7 @@ pub(crate) mod native_loop_tests {
                 session_id,
                 "execute",
                 "prior task",
+                "named-prior",
                 Some(&launch),
             );
         };

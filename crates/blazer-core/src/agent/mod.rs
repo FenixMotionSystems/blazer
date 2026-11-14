@@ -860,6 +860,9 @@ pub(crate) struct MemberTerminalContext {
     pub store: std::sync::Arc<crate::swarm_store::SwarmStore>,
     pub swarm_id: Option<crate::swarm_event::SwarmId>,
     pub launch: crate::swarm_store::AgentLaunchSpec,
+    /// The one name this member goes by; the notice the coordinator reads
+    /// must say «mote», not the uuid.
+    pub name: String,
 }
 
 enum MemberTurnInput {
@@ -986,7 +989,11 @@ fn emit_member_terminal_event(
         from: crate::swarm_event::AgentEndpoint {
             kind: crate::swarm_event::EndpointKind::Agent,
             session_id: Some(sender.clone()),
-            display_name: Some(role.clone()),
+            display_name: Some(if ctx.name.is_empty() {
+                role.clone()
+            } else {
+                ctx.name.clone()
+            }),
             role: Some(role),
         },
         to_session_id: target,
@@ -1430,6 +1437,7 @@ fn write_subagent_meta_sidecar(
     session_id: &str,
     agent_type: &str,
     objective: &str,
+    name: &str,
     launch: Option<&crate::swarm_store::AgentLaunchSpec>,
 ) {
     let dir = subagent_dir.join(session_id);
@@ -1437,6 +1445,9 @@ fn write_subagent_meta_sidecar(
         "agent_type": agent_type,
         "objective": objective,
     });
+    if !name.is_empty() {
+        meta["name"] = serde_json::Value::String(name.to_string());
+    }
     if let Some(launch) = launch {
         meta["launch"] = serde_json::to_value(launch).unwrap_or(serde_json::Value::Null);
     }
@@ -4557,6 +4568,32 @@ impl Agent {
         }
     }
 
+    /// Names already taken by the members alive right now, so a new member is
+    /// never handed a name a sibling is answering to.
+    fn live_subagent_names(&self) -> std::collections::HashSet<String> {
+        self.running_subagents
+            .list()
+            .into_iter()
+            .map(|member| member.name)
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// The name this sub-agent is born with: its own sidecar if it already
+    /// has one (resume), else the coordinator's proposal, else the first free
+    /// name. Chosen here, not in a surface, so it is the same everywhere.
+    fn assign_subagent_name(
+        &self,
+        subagent_dir: &std::path::Path,
+        session_id: &str,
+        requested: Option<&str>,
+    ) -> String {
+        let taken = self.live_subagent_names();
+        crate::subagent_name::assign_name(subagent_dir, session_id, requested, |name| {
+            taken.contains(name)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn launch_spec_for_runtime(
         &self,
@@ -4685,7 +4722,19 @@ impl Agent {
             subagent_dir.clone(),
             self.current_swarm_id(),
         );
-        write_subagent_meta_sidecar(&subagent_dir, &session_id, agent_type, &task, Some(&launch));
+        let name = self.assign_subagent_name(
+            &subagent_dir,
+            &session_id,
+            args.get("name").and_then(|value| value.as_str()),
+        );
+        write_subagent_meta_sidecar(
+            &subagent_dir,
+            &session_id,
+            agent_type,
+            &task,
+            &name,
+            Some(&launch),
+        );
 
         let builder = AgentBuilder::new()
             .main_provider(child_provider)
@@ -4742,6 +4791,7 @@ impl Agent {
                 session_id: session_id.clone(),
                 agent_type: agent_type.to_string(),
                 objective: task.clone(),
+                name: Some(name.clone()),
             })
             .await;
 
@@ -4766,7 +4816,8 @@ impl Agent {
                         child_cancel,
                         Some(member_host_tx),
                     )
-                };
+                }
+                .with_name(name.clone());
                 let token = handle.spawn_token.clone();
                 self.running_subagents.insert(handle);
                 token
@@ -4808,7 +4859,7 @@ impl Agent {
                     }
                 });
             }));
-            format!("{{\"session_id\": \"{}\"}}", session_id)
+            format!("{{\"session_id\": \"{}\", \"name\": \"{}\"}}", session_id, name)
         } else {
             // Blocking: start child on blocking thread, collect messages concurrently
             let _ = inject_tx;
@@ -4831,7 +4882,9 @@ impl Agent {
             if last_msg.trim().is_empty() {
                 last_msg = "(sub-agent completed with no output)".to_string();
             }
-            last_msg
+            // The coordinator talks about this agent by name; the result is
+            // where it learns it.
+            format!("[{name}]\n{last_msg}")
         }
     }
 
@@ -5222,11 +5275,13 @@ impl Agent {
             launch.provider_kind = provider_kind.to_string();
             launch.api_format = api_format.to_string();
         }
+        let name = self.assign_subagent_name(&subagent_dir, &session_id, None);
         write_subagent_meta_sidecar(
             &subagent_dir,
             &session_id,
             &agent_type,
             &task,
+            &name,
             Some(&launch),
         );
 
@@ -5312,6 +5367,7 @@ impl Agent {
                     store: std::sync::Arc::new(store),
                     swarm_id: swarm_id.clone(),
                     launch: launch.clone(),
+                    name: name.clone(),
                 }
             })
         } else {
@@ -5324,6 +5380,7 @@ impl Agent {
                 session_id: session_id.clone(),
                 agent_type: agent_type.to_string(),
                 objective: task.clone(),
+                name: Some(name.clone()),
             })
             .await;
 
@@ -5349,7 +5406,8 @@ impl Agent {
                     child_cancel,
                     Some(member_host_tx),
                 )
-            };
+            }
+            .with_name(name.clone());
             let token = handle.spawn_token.clone();
             self.running_subagents.insert(handle);
             token
@@ -5396,7 +5454,7 @@ impl Agent {
                 }
             });
         }));
-        serde_json::json!({"session_id": session_id, "resumed": true}).to_string()
+        serde_json::json!({"session_id": session_id, "name": name, "resumed": true}).to_string()
     }
 
     // -------------------------------------------------------------------------
@@ -6262,11 +6320,13 @@ impl Agent {
             subagent_dir.clone(),
             swarm_id.clone(),
         );
+        let name = self.assign_subagent_name(&subagent_dir, &session_id, member.name.as_deref());
         write_subagent_meta_sidecar(
             &subagent_dir,
             &session_id,
             agent_type,
             &member.objective,
+            &name,
             Some(&launch),
         );
 
@@ -6318,14 +6378,16 @@ impl Agent {
         child.pending_system_reminders.push(briefing);
 
         let (spawn_token, run_ended) = {
-            let handle = self.with_runtime_root(crate::swarm_registry::MemberHandle::new_swarm(
-                &session_id,
-                agent_type,
-                &member.objective,
-                inject_tx,
-                child.cancellation_token(),
-                Some(member_host_tx),
-            ));
+            let handle = self
+                .with_runtime_root(crate::swarm_registry::MemberHandle::new_swarm(
+                    &session_id,
+                    agent_type,
+                    &member.objective,
+                    inject_tx,
+                    child.cancellation_token(),
+                    Some(member_host_tx),
+                ))
+                .with_name(name.clone());
             let token = handle.spawn_token.clone();
             let run_ended = handle.run_ended.clone();
             self.running_subagents.insert(handle);
@@ -6348,6 +6410,7 @@ impl Agent {
                 session_id: session_id.clone(),
                 agent_type: agent_type.to_string(),
                 objective: member.objective.clone(),
+                name: Some(name.clone()),
             })
             .await;
 
@@ -6363,6 +6426,7 @@ impl Agent {
                 store: std::sync::Arc::new(store),
                 swarm_id: swarm_id.clone(),
                 launch: launch.clone(),
+                name: name.clone(),
             };
             if let Ok(member_id) = session_id.parse::<crate::swarm_event::AgentSessionId>() {
                 let now = chrono::Utc::now();
@@ -6479,10 +6543,23 @@ impl Agent {
         // briefing can name all its siblings (the sequential-spawn ID bug fix).
         // The per-member spawns are cheap builds; each member's real work runs
         // on its own blocking task, so the team starts ~concurrently.
-        let plan: Vec<(String, blazer_common::tools::SwarmSpawnMember)> = approved
-            .into_iter()
-            .map(|m| (uuid::Uuid::new_v4().to_string(), m))
-            .collect();
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
+        let mut taken_names = self.live_subagent_names();
+        let mut plan: Vec<(String, blazer_common::tools::SwarmSpawnMember)> = Vec::new();
+        for mut member in approved {
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let name = crate::subagent_name::assign_name(
+                &subagent_dir,
+                &session_id,
+                member.name.as_deref(),
+                |name| taken_names.contains(name),
+            );
+            taken_names.insert(name.clone());
+            member.name = Some(name);
+            plan.push((session_id, member));
+        }
 
         // Every spawn creates a first-class, persisted swarm identity. An
         // explicit `swarm_id` argument adds to an existing swarm instead
@@ -6532,6 +6609,7 @@ impl Agent {
                 "session_id": session_id,
                 "agent_type": member.agent_type.as_deref().unwrap_or("execute"),
                 "objective": member.objective,
+                "name": member.name,
             }));
         }
 

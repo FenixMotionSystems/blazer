@@ -18,6 +18,7 @@ pub mod session;
 pub mod session_owner;
 pub mod snapshot;
 pub mod subagent;
+pub mod subagent_name;
 pub mod swarm;
 pub use swarm::*;
 pub mod swarm_event;

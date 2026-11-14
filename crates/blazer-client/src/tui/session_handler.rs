@@ -192,10 +192,17 @@ impl App {
                             .chars()
                             .take(50)
                             .collect::<String>();
-                        s.current_tool_activity = Some(if hint.is_empty() {
+                        let activity = if hint.is_empty() {
                             verb.to_string()
                         } else {
                             format!("{} {}", verb, hint)
+                        };
+                        // The card says WHO is doing it: three agents in the
+                        // same grid all «reading session-registry.ts» told the
+                        // person nothing.
+                        s.current_tool_activity = Some(match s.sub_agent_name.as_deref() {
+                            Some(name) if !name.is_empty() => format!("{} · {}", name, activity),
+                            _ => activity,
                         });
                     }
                 }
@@ -1349,6 +1356,7 @@ impl App {
                 session_id: child_session_id,
                 agent_type,
                 objective,
+                name,
             } => {
                 if !self.sessions.contains_key(&child_session_id) {
                     let launched_in = self.sessions.get(session_id).and_then(|parent| {
@@ -1363,14 +1371,25 @@ impl App {
                     child_state.mode = agent_type.clone();
                     child_state.is_subagent = true;
                     child_state.parent_session_id = Some(session_id.to_string());
-                    // One name per panel: two members with the same name
-                    // cannot be told apart in the grid.
-                    let name = crate::tui::subagent_names::pick_name(&child_session_id, |name| {
-                        self.sessions
-                            .values()
-                            .any(|other| other.sub_agent_name.as_deref() == Some(name))
-                    });
-                    child_state.sub_agent_name = Some(name.to_string());
+                    // The name was chosen at birth in the core and persisted
+                    // in the member's agent.json. The TUI only reads it: an
+                    // old sender that omits it leaves the sidecar, and the id
+                    // is the last resort rather than a made-up third name.
+                    let subagent_dir = blazer_core::session::blazer_dir()
+                        .join("sessions")
+                        .join("subagent");
+                    let name = name
+                        .filter(|name| !name.trim().is_empty())
+                        .or_else(|| {
+                            blazer_core::subagent_name::read_name(
+                                &subagent_dir,
+                                &child_session_id,
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            format!("agente-{}", child_session_id.chars().take(8).collect::<String>())
+                        });
+                    child_state.sub_agent_name = Some(name.clone());
                     child_state.spawned_at = Some(std::time::Instant::now());
                     child_state.agent_type_name = Some(agent_type.clone());
                     // A freshly spawned member is starting its first turn right
@@ -1382,7 +1401,7 @@ impl App {
                     let obj_short: String = objective.chars().take(40).collect();
                     child_state.session = Some(SessionIndexEntry {
                         id: child_session_id.clone(),
-                        title: Some(format!("[{}] {}", agent_type, obj_short)),
+                        title: Some(format!("{} · {} — {}", name, agent_type, obj_short)),
                         preview: None,
                         project_dir: None,
                         agent_slug: None,
@@ -1818,6 +1837,7 @@ mod swarm_member_transcript_tests {
                 session_id: "child-1".into(),
                 agent_type: "explore".into(),
                 objective: "Investiga el módulo de scroll y reporta hallazgos".into(),
+                name: None,
             },
         );
 
@@ -1845,6 +1865,7 @@ mod swarm_panel_lifecycle_tests {
                 session_id: child_id.into(),
                 agent_type: "explore".into(),
                 objective: "do the thing".into(),
+                name: None,
             },
         );
     }
@@ -2045,6 +2066,30 @@ mod swarm_panel_lifecycle_tests {
             matches!(card.status, ToolStatus::Success { .. }),
             "a member that used tools reported: {:?}",
             card.status
+        );
+    }
+
+    /// The core chooses the name at birth and says it in the spawn message;
+    /// the TUI keeps that name, and it is the same one the list/title show.
+    #[test]
+    fn the_core_chosen_name_reaches_the_panel() {
+        let mut app = App::default();
+        let parent = app.active_session_id.clone().expect("default session");
+        app.handle_session_agent_message(
+            &parent,
+            AgentMessage::SwarmMemberAdded {
+                session_id: "child-named".into(),
+                agent_type: "explore".into(),
+                objective: "Revisa el gestor de correo y reporta".into(),
+                name: Some("mote".into()),
+            },
+        );
+
+        let child = &app.sessions["child-named"];
+        assert_eq!(child.sub_agent_name.as_deref(), Some("mote"));
+        assert_eq!(
+            child.session.as_ref().and_then(|s| s.title.as_deref()),
+            Some("mote · explore — Revisa el gestor de correo y reporta")
         );
     }
 
