@@ -4336,6 +4336,18 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
 mod openai_compat_tests {
     use super::*;
 
+    /// HOME and the explicit-catalog env vars are process-global. A test that
+    /// redirects them must not overlap with one that inspects the catalog
+    /// cache's identity, or the cache legitimately sees a different set of
+    /// source files mid-test.
+    static CATALOG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_catalog_env() -> std::sync::MutexGuard<'static, ()> {
+        CATALOG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Measured 2026-10-08 with `strace` on a quiet TUI: the header asked for
     /// the model name, and every answer re-read and re-parsed ~8 MB of model
     /// catalog (the baked snapshot plus `~/.blazer/models.json`), 26 times in
@@ -4372,6 +4384,7 @@ mod openai_compat_tests {
 
     #[test]
     fn the_catalog_is_reused_until_one_of_its_files_changes() {
+        let _env = lock_catalog_env();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("blazer-providers.json");
         let write = |id: &str| {
@@ -4684,6 +4697,7 @@ mod openai_compat_tests {
     /// answered from the providers files and the keys.
     #[test]
     fn only_providers_declared_on_this_machine_are_configured() {
+        let _env = lock_catalog_env();
         let dir = std::env::temp_dir().join(format!(
             "blazer-configured-providers-{}-{}",
             std::process::id(),
