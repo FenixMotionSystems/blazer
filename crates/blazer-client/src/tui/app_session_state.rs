@@ -2121,7 +2121,14 @@ mod queued_message_origin_tests {
         let direct = hub.claim_next(&member_id).unwrap().expect("the member's mailbox");
         assert_eq!(direct.event().body, "hazlo así");
         assert!(app.command_queue.is_empty());
-        assert!(app.sessions["member"].messages.is_empty(), "delivered, not started here");
+        // Painted the moment it is sent: it is the person's message in the
+        // panel it was typed in, even though the member starts it later.
+        let painted = app.sessions["member"]
+            .messages
+            .last()
+            .expect("the person's message must be visible in the panel");
+        assert_eq!(painted.content, "hazlo así");
+        assert!(matches!(painted.role, blazer_common::MessageRole::User));
     }
 
     /// The panel it was typed in is gone: the words go back to the composer
