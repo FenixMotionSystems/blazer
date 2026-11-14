@@ -1,5 +1,6 @@
 # Build the daemon
-FROM rust:1.91-slim-bookworm AS builder
+# Misma versión de Rust que el servidor y los PC de desarrollo.
+FROM rust:1.99-slim-bookworm AS builder
 # blazer-runner pulls openssl-sys (via blazer-common → reqwest); needs these to build.
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*

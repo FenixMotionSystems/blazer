@@ -13,7 +13,9 @@
 # ---------------------------------------------------------------------------
 # Etapa 1: compilar el binario Rust
 # ---------------------------------------------------------------------------
-FROM rust:1.91-slim-bookworm AS builder
+# Misma versión de Rust que en los PC de desarrollo: lo que pasa las pruebas
+# allí compila aquí (el 14-11 el runner, en 1.88, rompió un despliegue).
+FROM rust:1.99-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
