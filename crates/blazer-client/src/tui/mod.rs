@@ -1605,6 +1605,12 @@ impl App {
         let server_tool_base_url = (connection_mode == "server")
             .then(|| self.resolved_server_url_snapshot())
             .filter(|url| !url.trim().is_empty());
+        // The credential this TUI already uses for the relay and session sync.
+        // Server-side tools forward it; the server's own BLAZER_INTERNAL_TOKEN
+        // does not exist on this machine.
+        let server_auth_token = (connection_mode == "server")
+            .then(|| self.server_api_token_snapshot())
+            .flatten();
 
         let session_store_dir = Self::sessions_dir_for_workspace(&workspace_dir);
         let vision_configured =
@@ -1735,6 +1741,7 @@ impl App {
                     .unwrap_or_default()
             })
             .server_tool_base_url(server_tool_base_url.clone())
+            .server_auth_token(server_auth_token)
             .with_hook(Arc::new(WorkspaceChangeHook::new(
                 session_store_dir,
                 session_id.clone(),

@@ -80,6 +80,9 @@ pub struct AgentBuilder {
     user_generation: Option<UserAgentGenerationConfig>,
     search_keys: crate::tools::web::SearchKeys,
     server_tool_base_url: Option<String>,
+    /// Account credential for `/api/tools/execute` (server mode). Never
+    /// logged: the executor only sends it as a bearer.
+    server_auth_token: Option<String>,
     knowledge_search: Option<Arc<dyn crate::KnowledgeSearch>>,
     project_slug: Option<String>,
     swarm_events_tx: Option<mpsc::UnboundedSender<(String, AgentMessage)>>,
@@ -126,6 +129,7 @@ impl AgentBuilder {
             user_generation: None,
             search_keys: crate::tools::web::SearchKeys::new(),
             server_tool_base_url: None,
+            server_auth_token: None,
             knowledge_search: None,
             project_slug: None,
             swarm_events_tx: None,
@@ -351,6 +355,13 @@ impl AgentBuilder {
         self
     }
 
+    /// The account credential the TUI already uses for the relay and session
+    /// sync, so server-side tools work from another machine.
+    pub fn server_auth_token(mut self, token: Option<String>) -> Self {
+        self.server_auth_token = token;
+        self
+    }
+
     pub fn knowledge_search(mut self, ks: Arc<dyn crate::KnowledgeSearch>) -> Self {
         self.knowledge_search = Some(ks);
         self
@@ -536,6 +547,7 @@ impl AgentBuilder {
             user_generation,
             search_keys,
             server_tool_base_url,
+            server_auth_token,
             knowledge_search,
             project_slug,
             swarm_events_tx,
@@ -1126,6 +1138,7 @@ impl AgentBuilder {
                 te.set_claude_code_skills(claude_code_skills_enabled);
                 te.set_builtin_customize_skill(builtin_customize_skill);
                 te.set_server_tool_base_url(server_tool_base_url);
+                te.set_server_auth_token(server_auth_token);
                 te.set_knowledge_search(knowledge_search);
                 te.set_project_slug(project_slug);
                 te.set_mcp_tools(mcp_tools);
@@ -1370,6 +1383,29 @@ mod tests {
             .pending_system_reminders
             .iter()
             .any(|note| note.contains("nunca push sin validar")));
+    }
+
+    /// A TUI in `server` mode must hand its ACCOUNT credential to the agent:
+    /// `BLAZER_INTERNAL_TOKEN` only exists inside the server process, so a
+    /// request built from the TUI without this token goes out unauthenticated.
+    #[test]
+    fn the_agent_hands_its_account_credential_to_server_side_tool_calls() {
+        let store = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store.path().to_path_buf())
+            .session_id("server-tool-credential".into())
+            .server_tool_base_url(Some("http://127.0.0.1:9".into()))
+            .server_auth_token(Some("account-credential".into()))
+            .build(event_tx)
+            .expect("agent builds");
+        assert_eq!(
+            agent.tool_executor.server_auth_token_for_test().as_deref(),
+            Some("account-credential")
+        );
     }
 
     #[test]
