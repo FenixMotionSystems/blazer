@@ -912,7 +912,7 @@ fn build_message_lines(
             )
         } else if is_assistant {
             render_markdown_prefixed(
-                &msg.content,
+                msg.content.trim_end(),
                 inner.width as usize,
                 "▌ ",
                 Style::default().fg(theme.accent),
@@ -1407,7 +1407,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 }
             }
 
-            let content = &stream.content;
+            // The stream hides `<tool_call>` but keeps the newlines the model
+            // wrote before them, so the visible text has to end where the
+            // prose ends. Trimming at paint time leaves the stored text (the
+            // cache prefix) alone.
+            let content = stream.content.trim_end();
             let push_stream_lines = |lines: &mut Vec<Line>, current_y: &mut u16, text: &str| {
                 for rendered_line in render_markdown_prefixed(
                     text,
@@ -4255,5 +4259,99 @@ mod whole_card_click_tests {
 
         app.handle_click(2, first as u16);
         assert!(app.modal.is_some(), "the row must open the result");
+    }
+}
+
+#[cfg(test)]
+mod trailing_blank_lines_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    const WIDTH: u16 = 100;
+
+    fn screen_rows(app: &mut App) -> Vec<String> {
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(WIDTH, 20)).unwrap();
+        terminal
+            .draw(|frame| render_chat_area(frame, frame.area(), app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks(WIDTH as usize)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    /// A blank rendered line still carries the transcript's gutter ("▌ "), so
+    /// it is visible as bar-and-spaces rather than ordinary padding. The
+    /// streaming caret is the same shape once trailing spaces are trimmed;
+    /// what distinguishes the two is how many such rows follow the text.
+    fn is_blank_gutter_row(row: &str) -> bool {
+        row.trim_matches(|ch| ch == ' ' || ch == '│') == "▌"
+    }
+
+    fn row_with(rows: &[String], needle: &str) -> usize {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} not on screen: {rows:#?}"))
+    }
+
+    /// The live stream hides `<tool_call>` payloads but keeps the newlines the
+    /// model wrote before them; while the turn is being written those become
+    /// blank gutter lines under the text and stay there.
+    #[test]
+    fn a_streaming_answer_ends_where_the_prose_ends() {
+        let mut app = App::default();
+        let mut stream = StreamingResponse::new();
+        stream.content = "Listo: revisado el plan.\n\n\n\n\n\n\n".into();
+        app.active_session_mut().unwrap().streaming_response = Some(stream);
+
+        let rows = screen_rows(&mut app);
+        let text_row = row_with(&rows, "revisado el plan");
+        let blank_rows: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .skip(text_row + 1)
+            .filter(|(_, row)| is_blank_gutter_row(row))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            blank_rows,
+            vec![text_row + 1],
+            "only the caret belongs under the text; these are blank lines:\n{rows:#?}"
+        );
+    }
+
+    /// Same message after the turn settled: no caret, so no blank gutter rows
+    /// at all.
+    #[test]
+    fn a_settled_answer_has_no_blank_lines_under_it() {
+        let mut app = App::default();
+        app.active_session_mut().unwrap().messages.push(ChatMessage {
+            id: "settled".into(),
+            role: MessageRole::Assistant,
+            content: "Listo: revisado el plan.\n\n\n\n\n\n\n".into(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        });
+
+        let rows = screen_rows(&mut app);
+        let text_row = row_with(&rows, "revisado el plan");
+        let blank_rows: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .skip(text_row + 1)
+            .filter(|(_, row)| is_blank_gutter_row(row))
+            .map(|(index, _)| index)
+            .collect();
+        assert!(
+            blank_rows.is_empty(),
+            "blank lines under a settled answer:\n{rows:#?}"
+        );
     }
 }

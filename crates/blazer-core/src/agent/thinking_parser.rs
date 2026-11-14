@@ -312,13 +312,18 @@ pub fn visible_answer_text(content: &str) -> String {
     let mut parser = ThinkingParser::new();
     let mut messages = parser.feed(content);
     messages.extend(parser.flush());
-    messages
+    let visible: String = messages
         .into_iter()
         .filter_map(|message| match message {
             AgentMessage::ResponseChunk(text) => Some(text),
             _ => None,
         })
-        .collect()
+        .collect();
+    // The model writes `\n\n<tool_call>` before each call; hiding the calls
+    // left those newlines under the answer as blank lines. The stored text is
+    // untouched (it is the cache prefix); only what is shown ends where the
+    // prose ends.
+    visible.trim_end().to_string()
 }
 
 /// Largest suffix-prefix overlap across multiple candidate tags.
@@ -408,7 +413,7 @@ mod tests {
         );
         assert_eq!(
             visible_answer_text("Listo. <tool_call>{\"name\":\"bash\"}</tool_call>"),
-            "Listo. "
+            "Listo."
         );
     }
 
@@ -416,6 +421,20 @@ mod tests {
     fn visible_answer_text_keeps_a_fenced_example_of_the_tag() {
         let example = "ejemplo:\n```\n<tool_call>{\"name\":\"bash\"}</tool_call>\n```\nfin";
         assert_eq!(visible_answer_text(example), example);
+    }
+
+    /// The stored text carries the newlines the model wrote before each call:
+    /// with six calls it ended in seven, and hiding the calls left seven blank
+    /// lines under the answer. Visible text ends where the prose ends.
+    #[test]
+    fn visible_answer_text_leaves_no_blank_lines_before_hidden_tool_calls() {
+        let stored = "mientras leo el plan de diseño y las reglas del repo.\n\n\n\n\n\n\n\
+             <tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"a\"}}</tool_call>\
+             <tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"b\"}}</tool_call>";
+        assert_eq!(
+            visible_answer_text(stored),
+            "mientras leo el plan de diseño y las reglas del repo."
+        );
     }
 
     fn joined_response(all: &[AgentMessage]) -> String {
