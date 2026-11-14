@@ -730,10 +730,65 @@ impl App {
     pub(super) fn update_server_backend_cache(&mut self, state: ServerBackendStateView) {
         self.server_backend_state = Some(state);
         self.invalidate_max_context_cache();
+        self.server_backend_fetched_at = Some(std::time::Instant::now());
     }
 
     pub(super) fn clear_server_backend_cache(&mut self) {
         self.server_backend_state = None;
+        self.server_backend_fetched_at = None;
+    }
+
+    /// How long a cached `/api/backend` answer is trusted at turn start.
+    ///
+    /// Re-reading it on every turn costs one round trip on the local network,
+    /// which is nothing next to the model call that follows — but a person
+    /// sending several messages in a row would pay it each time for a value
+    /// that changes at most a few times a day.
+    pub(super) const SERVER_STATE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Refresh the cached server state if it is older than
+    /// [`SERVER_STATE_MAX_AGE`], so a tool-mode change reaches the agent this
+    /// turn instead of the next session.
+    ///
+    /// A failed read keeps the cache it already has and says nothing: the turn
+    /// is about to fail on its own if the server is unreachable, and a stale
+    /// tool mode is never worse than refusing to send. It does mark the cache
+    /// as just checked, so a dead server does not cost two timeouts per turn.
+    pub(super) fn refresh_server_backend_for_turn(&mut self) {
+        if self.server_state_is_fresh() {
+            return;
+        }
+        let server_url = self.resolved_server_url_snapshot();
+        match Self::fetch_server_backend_state(&server_url) {
+            Ok(state) => self.update_server_backend_cache(state),
+            Err(_) => {
+                self.server_backend_fetched_at = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    fn server_state_is_fresh(&self) -> bool {
+        self.server_backend_fetched_at
+            .is_some_and(|at| at.elapsed() < Self::SERVER_STATE_MAX_AGE)
+    }
+
+    /// Tool-calling mode for the turn about to be built. The one place turn
+    /// start calls, so a test can exercise what the agent actually gets.
+    ///
+    /// In server mode the answer belongs to the server and can change between
+    /// two turns (a `providers.json` edit, or `set-model-tool-mode` from the
+    /// web), so the cache is re-read when it has aged out first.
+    pub(super) fn tool_mode_for_turn(
+        &mut self,
+        connection_mode: &str,
+        model: &str,
+    ) -> blazer_common::llm::ToolMode {
+        if connection_mode == "server" {
+            self.refresh_server_backend_for_turn();
+            Self::server_tool_mode(self.server_backend_state.as_ref(), model)
+        } else {
+            self.resolved_tool_mode_snapshot(model)
+        }
     }
 
     pub(super) fn refresh_server_backend_state(
@@ -1056,5 +1111,128 @@ mod server_tool_mode_tests {
             ToolMode::Text
         );
         assert_eq!(App::server_tool_mode(None, "mimo-v2.6-pro"), ToolMode::Text);
+    }
+
+    /// A `[connection]` in server mode pointed at `url`, as a TUI started that
+    /// way would have snapshotted at boot.
+    fn server_mode_app(url: &str) -> App {
+        let mut app = App::default();
+        app.connection_snapshot = crate::tui::models::BlazerClientTomlConnection {
+            mode: Some("server".into()),
+            server_url: Some(url.into()),
+            ..Default::default()
+        };
+        app
+    }
+
+    /// One canned `/api/backend` answer per request, in order, on a local port.
+    /// The last answer repeats. Returns the URL.
+    fn pretend_server(bodies: Vec<&'static str>) -> String {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let bodies = std::sync::Arc::new(bodies);
+        let served = std::sync::Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let index = served.fetch_add(1, Ordering::SeqCst);
+                let body = bodies[index.min(bodies.len() - 1)];
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        url
+    }
+
+    const NATIVE_STATE: &str = r#"{
+        "activeProviderId": "qwencloud",
+        "activeProviderLabel": "Qwen",
+        "activeModel": "mimo-v2.6-pro",
+        "activeToolMode": "native",
+        "providers": []
+    }"#;
+
+    const TEXT_STATE: &str = r#"{
+        "activeProviderId": "qwencloud",
+        "activeProviderLabel": "Qwen",
+        "activeModel": "mimo-v2.6-pro",
+        "activeToolMode": "text",
+        "providers": []
+    }"#;
+
+    // 2026-11-13 (encargo 37): a server-mode session never learned that the
+    // server's tool mode had changed — the cache was read once and reused for
+    // the life of the process. Building the agent asks again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_mode_agent_picks_up_a_tool_mode_change_on_the_next_turn() {
+        let url = pretend_server(vec![TEXT_STATE, NATIVE_STATE]);
+        let mut app = server_mode_app(&url);
+
+        // Turn 1: the cache is empty, so this reads the server.
+        assert_eq!(
+            app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
+            ToolMode::Text
+        );
+
+        // Between turns the person switched the model to native tools on the
+        // server. Age the cache past its window, as a real pause would.
+        app.server_backend_fetched_at = Some(
+            std::time::Instant::now()
+                - App::SERVER_STATE_MAX_AGE
+                - std::time::Duration::from_secs(1),
+        );
+
+        // Turn 2 — what `handle_submit` hands the `AgentBuilder`.
+        assert_eq!(
+            app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
+            ToolMode::Native,
+            "the next turn must run with the mode the server reports now"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cache_inside_its_window_is_not_read_again() {
+        // The refresh is worth one round trip per turn, not one per keystroke
+        // burst: several messages in a row reuse the answer for a few seconds.
+        let url = pretend_server(vec![TEXT_STATE, NATIVE_STATE]);
+        let mut app = server_mode_app(&url);
+
+        assert_eq!(
+            app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
+            ToolMode::Text
+        );
+        assert_eq!(
+            app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
+            ToolMode::Text,
+            "the second call must have used the cache, not the second answer"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_refresh_keeps_the_mode_it_already_had() {
+        // A dead server must not silently downgrade the session to the text
+        // protocol: the turn is about to fail anyway, and losing native tools
+        // on a transient blip would be a second, unrelated failure.
+        let mut app = server_mode_app("http://127.0.0.1:1");
+        app.update_server_backend_cache(
+            serde_json::from_str::<ServerBackendStateView>(NATIVE_STATE).unwrap(),
+        );
+        app.server_backend_fetched_at = Some(
+            std::time::Instant::now()
+                - App::SERVER_STATE_MAX_AGE
+                - std::time::Duration::from_secs(1),
+        );
+
+        assert_eq!(
+            app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
+            ToolMode::Native
+        );
     }
 }

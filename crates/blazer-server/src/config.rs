@@ -1581,6 +1581,59 @@ impl Config {
     }
 
     pub fn normalized_provider_configs(&self) -> BTreeMap<String, LlmConfig> {
+        match self.normalized_provider_configs_strict() {
+            Ok(providers) => providers,
+            Err(error) => {
+                tracing::warn!("{error}; using the providers declared in the server config only");
+                let mut providers = self.config_provider_configs();
+                if providers.is_empty() {
+                    providers.insert("default".into(), self.llm.clone());
+                }
+                providers
+            }
+        }
+    }
+
+    /// `normalized_provider_configs`, but a `providers.json` that does not parse
+    /// is an error instead of "the person has no providers".
+    ///
+    /// The lenient form reads an unreadable store as empty, which is right for a
+    /// server starting up (it still has the TOML providers) and wrong for a
+    /// live reload: rebuilding from it would drop every provider the file used
+    /// to hold. A hand edit caught mid-write is exactly that case.
+    pub fn normalized_provider_configs_strict(
+        &self,
+    ) -> std::result::Result<BTreeMap<String, LlmConfig>, String> {
+        let mut providers = self.config_provider_configs();
+
+        // Runtime provider management writes here. Apply it last so edits made
+        // from the web/TUI survive a server restart, even when the provider was
+        // originally declared in blazer-server.toml.
+        if let Some(path) = blazer_common::llm::writable_providers_path() {
+            let store = blazer_common::providers_store::load_strict_at(&path)?;
+            for entry in store.providers {
+                providers.insert(
+                    entry.id.clone(),
+                    LlmConfig::from_catalog_entry(&self.llm, entry),
+                );
+            }
+            for disconnected in store.disconnected {
+                providers.remove(&disconnected);
+            }
+        }
+
+        if providers.is_empty() {
+            let mut providers = BTreeMap::new();
+            providers.insert("default".into(), self.llm.clone());
+            Ok(providers)
+        } else {
+            Ok(providers)
+        }
+    }
+
+    /// The providers this config alone declares: the shared catalog plus the
+    /// `[providers.*]` tables. No store, no fallback.
+    fn config_provider_configs(&self) -> BTreeMap<String, LlmConfig> {
         let mut providers = BTreeMap::new();
 
         for entry in load_direct_provider_catalog(self.config_dir.as_deref()) {
@@ -1594,28 +1647,7 @@ impl Config {
             providers.insert(id.clone(), config.clone());
         }
 
-        // Runtime provider management writes here. Apply it last so edits made
-        // from the web/TUI survive a server restart, even when the provider was
-        // originally declared in blazer-server.toml.
-        if let Some(path) = blazer_common::llm::writable_providers_path() {
-            for entry in blazer_common::providers_store::load_at(&path) {
-                providers.insert(
-                    entry.id.clone(),
-                    LlmConfig::from_catalog_entry(&self.llm, entry),
-                );
-            }
-            for disconnected in blazer_common::providers_store::disconnected_at(&path) {
-                providers.remove(&disconnected);
-            }
-        }
-
-        if providers.is_empty() {
-            let mut providers = BTreeMap::new();
-            providers.insert("default".into(), self.llm.clone());
-            providers
-        } else {
-            providers
-        }
+        providers
     }
 
     pub fn active_provider_id(&self) -> String {
