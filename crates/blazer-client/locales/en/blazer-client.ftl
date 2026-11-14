@@ -230,6 +230,7 @@ agent-error-name-exists = Profile '{ $name }' already exists
 agent-error-base-required = Base is required
 agent-error-base-not-found = Base '{ $base }' is not a builtin agent type
 agent-error-provider-not-found = Provider '{ $provider }' is not in the catalog
+agent-error-provider-not-in-runtime = Provider '{ $provider }' is not available in this runtime. Available: { $available }
 agent-form-title-new = New agent profile
 agent-form-title-edit = Edit agent profile
 agent-form-name = Name (required)

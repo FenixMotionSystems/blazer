@@ -8,7 +8,8 @@ use super::agents_config_io::{
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
 use crate::tui::i18n;
-use blazer_common::llm::load_direct_provider_catalog;
+use blazer_common::llm::load_configured_provider_catalog;
+use std::path::Path;
 use unic_langid::LanguageIdentifier;
 
 impl App {
@@ -51,45 +52,20 @@ impl App {
     /// API), the Model field falls back to free text in the modal — it never
     /// blocks profile creation.
     fn agent_form_options(&self) -> (Vec<String>, Vec<String>, Vec<(String, Vec<String>)>) {
-        let base_options: Vec<String> = {
-            let mut v = builtin_agent_names();
-            v.sort();
-            v
-        };
         let is_server = self.resolved_connection_mode_snapshot() == "server";
-        let server_ids: Vec<String> = self
+        let server_providers: Vec<(String, Vec<String>)> = self
             .server_backend_state
             .as_ref()
-            .map(|s| s.providers.iter().map(|p| p.id.clone()).collect())
-            .unwrap_or_default();
-        let server_models: Vec<(String, Vec<String>)> = self
-            .server_backend_state
-            .as_ref()
-            .map(|s| {
-                s.providers
+            .map(|state| {
+                state
+                    .providers
                     .iter()
-                    .map(|p| (p.id.clone(), p.models.clone()))
+                    .map(|provider| (provider.id.clone(), provider.models.clone()))
                     .collect()
             })
             .unwrap_or_default();
         let cwd = std::env::current_dir().ok();
-        let direct_entries = load_direct_provider_catalog(cwd.as_deref());
-        let direct: Vec<(String, Option<String>)> = direct_entries
-            .iter()
-            .map(|e| (e.id.clone(), e.source.clone()))
-            .collect();
-        let direct_models: Vec<(String, Vec<String>)> = direct_entries
-            .iter()
-            .filter(|e| e.source.as_deref() != Some("models.dev"))
-            .map(|e| (e.id.clone(), e.models.clone()))
-            .collect();
-        let provider_options = configured_provider_options(is_server, &server_ids, &direct);
-        let models_by_provider = if is_server {
-            server_models
-        } else {
-            direct_models
-        };
-        (base_options, provider_options, models_by_provider)
+        agent_form_options_for(is_server, &server_providers, cwd.as_deref())
     }
 
     /// The provider the current session runs on — what «(inherit)» inherits.
@@ -369,22 +345,15 @@ impl App {
             );
             return true;
         }
-        // Provider, if specified, must exist in the catalog.
-        if let Some(p) = provider.as_deref() {
-            let cwd = std::env::current_dir().ok();
-            let known: Vec<String> = load_direct_provider_catalog(cwd.as_deref())
-                .into_iter()
-                .map(|e| e.id)
-                .collect();
-            if !known.iter().any(|id| id == p) {
-                modal.error = Some(
-                    i18n::t(
-                        &self.lang,
-                        "agent-error-provider-not-found",
-                        &[("provider", &p)],
-                    )
-                    .to_string(),
-                );
+        // The provider must exist in the runtime that will launch the
+        // profile — the same list the form offered, not the world catalogue.
+        if let Some(provider) = provider.as_deref() {
+            if let Some(message) = provider_runtime_error(
+                &self.lang,
+                provider,
+                &modal.runtime_provider_options,
+            ) {
+                modal.error = Some(message);
                 return true;
             }
         }
@@ -513,24 +482,64 @@ fn localized_name_error(lang: &LanguageIdentifier, problem: NameProblem, name: &
     i18n::t(lang, key, &[("name", &name)]).to_string()
 }
 
-/// Provider ids to offer when creating an agent profile. Only the providers a
-/// spawned sub_agent/swarm member can actually resolve — NOT the full models.dev
-/// catalog (V2 fix). Server mode: the providers the server has configured.
-/// Direct mode: user-configured catalog entries (exclude `source == "models.dev"`).
-fn configured_provider_options(
+/// Gather the create/edit form's options for one runtime.
+///
+/// Server mode: the providers the server itself has configured — the runtime
+/// that will launch the profile. Direct mode: the providers this machine has
+/// actually configured (see `load_configured_provider_catalog`), never the
+/// whole models.dev catalogue.
+fn agent_form_options_for(
     is_server: bool,
-    server_provider_ids: &[String],
-    direct_catalog: &[(String, Option<String>)],
-) -> Vec<String> {
-    if is_server {
-        server_provider_ids.to_vec()
+    server_providers: &[(String, Vec<String>)],
+    anchor: Option<&Path>,
+) -> (Vec<String>, Vec<String>, Vec<(String, Vec<String>)>) {
+    let mut base_options = builtin_agent_names();
+    base_options.sort();
+
+    let (provider_options, models_by_provider) = if is_server {
+        (
+            server_providers
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect(),
+            server_providers.to_vec(),
+        )
     } else {
-        direct_catalog
-            .iter()
-            .filter(|(_, source)| source.as_deref() != Some("models.dev"))
-            .map(|(id, _)| id.clone())
-            .collect()
+        let configured = load_configured_provider_catalog(anchor);
+        (
+            configured.iter().map(|entry| entry.id.clone()).collect(),
+            configured
+                .iter()
+                .map(|entry| (entry.id.clone(), entry.models.clone()))
+                .collect(),
+        )
+    };
+    (base_options, provider_options, models_by_provider)
+}
+
+/// Why `provider` cannot be used by this runtime, naming the ones it does
+/// have. `None` when the runtime has it.
+fn provider_runtime_error(
+    lang: &LanguageIdentifier,
+    provider: &str,
+    available: &[String],
+) -> Option<String> {
+    if available.iter().any(|id| id == provider) {
+        return None;
     }
+    let listed = if available.is_empty() {
+        i18n::t_simple(lang, "agent-form-none").to_string()
+    } else {
+        available.join(", ")
+    };
+    Some(
+        i18n::t(
+            lang,
+            "agent-error-provider-not-in-runtime",
+            &[("provider", &provider), ("available", &listed)],
+        )
+        .to_string(),
+    )
 }
 
 enum ListAction {
@@ -640,22 +649,105 @@ mod tests {
         assert_eq!(m.selected_model().as_deref(), Some("deepseek-v4.1-flash"));
     }
 
+    /// A profile is launched by the runtime the session is on. Offering a
+    /// local provider while in server mode created a profile whose two
+    /// members died at birth ("provider 'opencode-go' is not available to the
+    /// parent runtime"). The mismatch is now reported when the profile is
+    /// created, naming the providers that runtime does have.
     #[test]
-    fn configured_options_server_mode_uses_server_providers() {
-        let server = vec!["local".to_string(), "minimax".to_string()];
-        let out = super::configured_provider_options(true, &server, &[]);
-        assert_eq!(out, vec!["local".to_string(), "minimax".to_string()]);
+    fn a_provider_this_runtime_lacks_is_reported_with_the_ones_it_has() {
+        let available = vec!["minimax".to_string(), "local".to_string()];
+        let message = super::provider_runtime_error(
+            &crate::tui::i18n::lang_es(),
+            "opencode-go",
+            &available,
+        )
+        .expect("a provider the runtime lacks is an error");
+        assert!(message.contains("opencode-go"), "{message}");
+        assert!(message.contains("minimax"), "{message}");
+        assert!(message.contains("local"), "{message}");
+        assert!(
+            super::provider_runtime_error(
+                &crate::tui::i18n::lang_es(),
+                "minimax",
+                &available
+            )
+            .is_none(),
+            "a provider the runtime has must pass"
+        );
     }
 
+    /// The real catalogue merged with a single project provider file: the
+    /// form offers that one and none of models.dev's 200+. The old filter
+    /// (`source == "models.dev"`) matched nothing because the real marker is
+    /// `"cloud"`.
     #[test]
-    fn configured_options_direct_excludes_models_dev() {
-        let catalog = vec![
-            ("302ai".to_string(), Some("models.dev".to_string())),
-            ("mylocal".to_string(), None),
-            ("openai".to_string(), Some("models.dev".to_string())),
-        ];
-        let out = super::configured_provider_options(false, &[], &catalog);
-        assert_eq!(out, vec!["mylocal".to_string()]);
+    fn the_create_form_offers_only_the_providers_configured_here() {
+        let dir = std::env::temp_dir().join(format!(
+            "blazer-agent-form-providers-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let blazer_dir = dir.join(".blazer");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        std::fs::write(
+            blazer_dir.join("providers.json"),
+            r#"{"providers": [{
+                "id": "opencode-go",
+                "baseUrl": "https://opencode.example/v1",
+                "defaultModel": "deepseek-v4.1-flash",
+                "models": ["deepseek-v4.1-flash"]
+            }]}"#,
+        )
+        .unwrap();
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("HOME", home),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let previous_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        let _guard = HomeGuard(previous_home);
+
+        let (_, providers, models) = super::agent_form_options_for(false, &[], Some(&dir));
+        assert_eq!(
+            providers,
+            vec!["opencode-go".to_string()],
+            "only what this machine configured"
+        );
+        assert!(
+            !providers.iter().any(|id| id == "morph"),
+            "morph is in models.dev, not on this machine: {providers:?}"
+        );
+        assert_eq!(
+            models,
+            vec![(
+                "opencode-go".to_string(),
+                vec!["deepseek-v4.1-flash".to_string()]
+            )]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Server mode answers from the server's own providers — the runtime that
+    /// will actually launch the profile.
+    #[test]
+    fn server_mode_offers_the_runtimes_providers() {
+        let server = vec![(
+            "minimax".to_string(),
+            vec!["m2".to_string()],
+        )];
+        let (_, providers, models) = super::agent_form_options_for(true, &server, None);
+        assert_eq!(providers, vec!["minimax".to_string()]);
+        assert_eq!(models, server);
     }
 
     #[test]

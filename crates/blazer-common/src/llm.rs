@@ -1702,6 +1702,57 @@ pub fn load_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProvider
     load_direct_provider_catalog_shared(anchor).as_ref().clone()
 }
 
+/// Ids of the providers declared in a providers file the user or the project
+/// owns (`provider_catalog_paths`), regardless of whether a key is present:
+/// writing an endpoint down *is* configuring it.
+fn declared_provider_ids(anchor: Option<&Path>) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for path in provider_catalog_paths(anchor) {
+        if !path.is_file() {
+            continue;
+        }
+        for entry in parse_provider_catalog_file(&path) {
+            ids.insert(entry.id);
+        }
+    }
+    ids
+}
+
+/// Whether this entry carries a usable credential: an inline `api_key`, or an
+/// `api_key_env` whose variable is set and non-empty. An entry that needs no
+/// key but declares neither (a bare catalogue row) does not count: it is a
+/// description of the world, not a configured endpoint.
+fn entry_has_available_key(entry: &DirectProviderCatalogEntry) -> bool {
+    entry
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|key| !key.is_empty())
+        || entry
+            .api_key_env
+            .as_deref()
+            .is_some_and(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+/// The providers this machine can actually dial: those declared in its own
+/// providers files, plus any that already have a key available. models.dev
+/// describes the world — `morph` is in it whether or not the user has an
+/// account — and offering that catalogue in a picker offers endpoints that
+/// fail when chosen.
+///
+/// One answer for both the agents form and the per-task model modal; the
+/// source marker (`"cloud"`) cannot tell them apart, which is what the old
+/// `source == "models.dev"` filter got wrong.
+pub fn load_configured_provider_catalog(
+    anchor: Option<&Path>,
+) -> Vec<DirectProviderCatalogEntry> {
+    let declared = declared_provider_ids(anchor);
+    load_direct_provider_catalog(anchor)
+        .into_iter()
+        .filter(|entry| declared.contains(&entry.id) || entry_has_available_key(entry))
+        .collect()
+}
+
 fn build_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
     let mut merged = std::collections::BTreeMap::new();
 
@@ -4622,6 +4673,71 @@ mod openai_compat_tests {
             "DeepSeek V4 Flash must end up WITHOUT vision, even though nothing \
              in this hand-written providers.json said so"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The agents form and the per-task model modal offered the whole
+    /// models.dev catalogue (morph included), though only the providers on
+    /// this machine can be dialled. The source marker they filtered on was
+    /// wrong — models.dev marks itself "cloud" — so the question has to be
+    /// answered from the providers files and the keys.
+    #[test]
+    fn only_providers_declared_on_this_machine_are_configured() {
+        let dir = std::env::temp_dir().join(format!(
+            "blazer-configured-providers-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let blazer_dir = dir.join(".blazer");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        std::fs::write(
+            blazer_dir.join("providers.json"),
+            r#"{"providers": [{
+                "id": "opencode-go",
+                "baseUrl": "https://opencode.example/v1",
+                "defaultModel": "deepseek-v4.1-flash",
+                "models": ["deepseek-v4.1-flash"]
+            }]}"#,
+        )
+        .unwrap();
+
+        // A temporary HOME, so the real ~/.blazer/providers.json (this
+        // developer's own providers) does not answer the question for the
+        // test. Restored even if an assertion below fails.
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("HOME", home),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let previous_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        let _guard = HomeGuard(previous_home);
+
+        let configured = load_configured_provider_catalog(Some(&dir));
+        let ids: Vec<&str> = configured.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["opencode-go"],
+            "only the provider this machine declared has an endpoint to call"
+        );
+        assert!(
+            !ids.iter().any(|id| *id == "morph"),
+            "morph exists in models.dev, not on this machine"
+        );
+        // The entry is the real merged one, models included.
+        let entry = configured
+            .iter()
+            .find(|entry| entry.id == "opencode-go")
+            .unwrap();
+        assert_eq!(entry.models, vec!["deepseek-v4.1-flash".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

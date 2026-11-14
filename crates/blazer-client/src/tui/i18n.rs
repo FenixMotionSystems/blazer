@@ -226,6 +226,7 @@ mod tests {
             "agent-error-name-exists",
             "agent-error-base-required",
             "agent-error-provider-not-found",
+            "agent-error-provider-not-in-runtime",
             "agent-max-iterations-invalid",
         ];
         for lang in [lang_es(), lang_en()] {

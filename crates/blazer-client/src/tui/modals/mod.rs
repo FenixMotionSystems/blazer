@@ -253,6 +253,11 @@ pub struct AgentNewModal {
     pub provider_index: usize,
     /// First entry is `"(inherit)"` representing None.
     pub provider_options: Vec<String>,
+    /// The providers the runtime will actually accept, without the
+    /// `"(inherit)"` sentinel. An existing profile may name one that has
+    /// since disappeared: it stays visible in `provider_options` so it can be
+    /// seen and replaced, but saving reports it against this list.
+    pub runtime_provider_options: Vec<String>,
     /// Provider id -> known models for that provider (from the same cached
     /// catalog the `/model` picker reads: `ServerBackendProviderView.models`
     /// in server mode, `DirectProviderCatalogEntry.models` in direct mode).
@@ -288,6 +293,7 @@ impl AgentNewModal {
         models_by_provider: Vec<(String, Vec<String>)>,
     ) -> Self {
         // Inject "(inherit)" sentinel as provider option #0.
+        let runtime_provider_options = provider_options.clone();
         let mut providers = vec!["(inherit)".to_string()];
         providers.extend(provider_options);
         Self {
@@ -297,6 +303,7 @@ impl AgentNewModal {
             base_options,
             provider_index: 0,
             provider_options: providers,
+            runtime_provider_options,
             models_by_provider,
             inherited_provider: None,
             model_index: 0,
@@ -355,8 +362,15 @@ impl AgentNewModal {
             m.base_index = pos;
         }
         if let Some(provider) = existing.provider.as_deref() {
-            if let Some(pos) = m.provider_options.iter().position(|p| p == provider) {
-                m.provider_index = pos;
+            match m.provider_options.iter().position(|p| p == provider) {
+                Some(pos) => m.provider_index = pos,
+                // The provider is gone from this runtime. Show it so the
+                // person can see what the profile points at; saving will
+                // explain it is not available and list the ones that are.
+                None => {
+                    m.provider_options.push(provider.to_string());
+                    m.provider_index = m.provider_options.len() - 1;
+                }
             }
         }
         // Model: prefer a dropdown slot matching the existing value; fall

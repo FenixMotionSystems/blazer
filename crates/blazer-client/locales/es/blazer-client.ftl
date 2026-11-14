@@ -230,6 +230,7 @@ agent-error-name-exists = Ya existe un perfil con el identificador '{ $name }'
 agent-error-base-required = La base es obligatoria
 agent-error-base-not-found = La base '{ $base }' no es un tipo de agente incorporado
 agent-error-provider-not-found = El proveedor '{ $provider }' no está en el catálogo
+agent-error-provider-not-in-runtime = El proveedor '{ $provider }' no existe en este runtime. Disponibles: { $available }
 agent-form-title-new = Nuevo perfil de agente
 agent-form-title-edit = Editar perfil de agente
 agent-form-name = Nombre (obligatorio)

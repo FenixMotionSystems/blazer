@@ -64,7 +64,7 @@ impl App {
             })
             .unwrap_or_default();
         let cwd = std::env::current_dir().ok();
-        let direct_catalog = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref());
+        let direct_catalog = blazer_common::llm::load_configured_provider_catalog(cwd.as_deref());
         let options: Vec<(Vec<String>, Vec<(String, Vec<String>)>)> = TaskSlot::ALL
             .iter()
             .map(|slot| task_model_options(*slot, is_server, &server_providers, &direct_catalog))
