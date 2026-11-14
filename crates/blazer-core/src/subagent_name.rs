@@ -22,7 +22,7 @@ static NAMES: &[&str] = &[
     "pyre", "quark", "rift", "skip", "tarn", "umb", "volt", "wasp", "xi", "yarrow", "zest", "alph",
     "brisk", "cove", "dale", "eddy", "fray", "glow", "helm", "inca", "jib", "knot", "lisp", "mast",
     "nest", "orb", "pell", "ream", "silt", "tuft", "wick", "yew", "zeal", "apex", "burr", "crag",
-    "dosk", "eel", "fizz", "grit", "hilt", "imp", "jest", "keel", "lime", "molt", "null", "ode",
+    "dosk", "eel", "fizz", "grit", "hilt", "imp", "jest", "keel", "lime", "molt", "ode",
     "pith", "quell", "rand", "scud", "tern", "ulm", "vane", "whim", "yarn", "zag", "abr", "blip",
     "clad", "dote", "emit", "fob", "gybe", "hulk", "ire", "jag", "knap", "laud", "mote", "nap",
     "oka", "pew", "quay", "rind", "swab", "tamp", "updo", "vow", "woad", "yore", "alb", "brig",
@@ -108,7 +108,15 @@ pub fn assign_name(
         return existing;
     }
     if let Some(name) = requested.and_then(requested_name) {
-        return name;
+        // Two live members answering to one name make every tool that takes a
+        // name refuse it as ambiguous; the second gets a number instead.
+        if !in_use(&name) {
+            return name;
+        }
+        return (2..)
+            .map(|n| format!("{name}-{n}"))
+            .find(|candidate| !in_use(candidate))
+            .expect("an unbounded range always yields a free name");
     }
     pick_name(session_id, in_use).to_string()
 }
@@ -180,5 +188,30 @@ mod tests {
         let first = assign_name(dir.path(), "member-a", None, |_| false);
         let second = assign_name(dir.path(), "member-b", None, |name| name == first);
         assert_ne!(first, second);
+    }
+
+    /// A coordinator that proposes the same name twice («explorer» for two
+    /// explorers) must not leave two members answering to it: tools that take
+    /// a name would then refuse it as ambiguous.
+    #[test]
+    fn a_proposed_name_already_in_use_gets_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            assign_name(dir.path(), "member-c", Some("explorer"), |name| name
+                == "explorer"),
+            "explorer-2"
+        );
+        assert_eq!(
+            assign_name(dir.path(), "member-d", Some("explorer"), |name| {
+                name == "explorer" || name == "explorer-2"
+            }),
+            "explorer-3"
+        );
+    }
+
+    /// `null` reads as "no value" wherever a name travels as JSON.
+    #[test]
+    fn the_list_does_not_offer_null() {
+        assert!(!NAMES.contains(&"null"));
     }
 }

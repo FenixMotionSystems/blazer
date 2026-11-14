@@ -212,7 +212,7 @@ provider-custom-api-key = API Key (opcional)
 # ==============================================================================
 # Agent config modal
 # ==============================================================================
-agent-name = Name
+agent-name = Nombre
 agent-description = Descripción (opcional)
 agent-system-prompt = Prompt de sistema
 agent-base = Base
