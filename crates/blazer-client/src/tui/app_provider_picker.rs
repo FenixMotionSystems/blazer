@@ -1694,12 +1694,23 @@ pub(super) fn provider_models_message(
             } else {
                 String::new()
             };
-            format!(
-                "Modelos disponibles en {}:\n{}{}\n\nUsa /model <id> para cambiar.",
-                base_url, preview, suffix
+            crate::tui::i18n::t(
+                lang,
+                "provider-models-direct-header",
+                &[
+                    ("url", &base_url.to_string()),
+                    ("preview", &preview),
+                    ("suffix", &suffix),
+                ],
             )
+            .to_string()
         }
-        Err(error) => format!("No se pudieron consultar modelos: {}", error),
+        Err(error) => crate::tui::i18n::t(
+            lang,
+            "provider-models-direct-failed",
+            &[("error", &error)],
+        )
+        .to_string(),
     }
 }
 

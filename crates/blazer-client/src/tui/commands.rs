@@ -412,7 +412,7 @@ impl App {
                             });
                         match active_provider_id
                             .ok_or_else(|| {
-                                "No se pudo resolver el provider activo del server.".to_string()
+                                crate::tr!(self, "provider-server-no-active").to_string()
                             })
                             .and_then(|provider_id| {
                                 Self::refresh_server_backend_models(&server_url, &provider_id)
@@ -443,20 +443,22 @@ impl App {
                                     } else {
                                         String::new()
                                     };
-                                    format!(
-                                        "Modelos anunciados por {}\nBase URL: {}\n{}{}\n\nUsa /model <id> para activar uno.",
-                                        provider_kind_label(&provider.provider),
-                                        provider.base_url,
-                                        preview,
-                                        suffix
+                                    crate::tr!(
+                                        self,
+                                        "provider-models-server-header",
+                                        provider = provider_kind_label(&provider.provider),
+                                        url = provider.base_url,
+                                        preview = preview,
+                                        suffix = suffix
                                     )
+                                    .to_string()
                                 } else {
                                     crate::tr!(self, "model-picker-active-provider-not-found")
                                         .to_string()
                                 }
                             }
                             Err(error) => {
-                                format!("No se pudieron leer los modelos del server: {}", error)
+                                crate::tr!(self, "provider-server-models-failed", error = error).to_string()
                             }
                         }
                     }
@@ -517,7 +519,7 @@ impl App {
                                 }
                             }
                             Err(error) => {
-                                format!("No se pudo leer el estado del server: {}", error)
+                                crate::tr!(self, "provider-server-state-failed", error = error).to_string()
                             }
                         }
                     }
@@ -542,28 +544,31 @@ impl App {
                         match oracle_id {
                             None => {
                                 let status = match current {
-                                    Some(ref id) => format!("Oracle provider: {}", id),
+                                    Some(ref id) => crate::tr!(self, "provider-oracle-active", id = id).to_string(),
                                     None => {
-                                        "Oracle provider: no configurado (deshabilitado)".into()
+                                        crate::tr!(self, "provider-oracle-none").to_string()
                                     }
                                 };
                                 if available.is_empty() {
                                     status
                                 } else {
-                                    format!(
-                                        "{}\n\nProviders disponibles:\n{}\n\n/provider oracle <id>  — activar\n/provider oracle clear — deshabilitar",
-                                        status, available
+                                    crate::tr!(
+                                        self,
+                                        "provider-oracle-help",
+                                        status = status,
+                                        available = available
                                     )
+                                    .to_string()
                                 }
                             }
                             Some("clear") | Some("none") | Some("disable") => {
                                 match Self::update_server_backend_routes(&server_url, None) {
                                     Ok(updated) => {
                                         self.update_server_backend_cache(updated);
-                                        "Oracle provider deshabilitado.".into()
+                                        crate::tr!(self, "provider-oracle-disabled").to_string()
                                     }
                                     Err(error) => {
-                                        format!("No se pudo deshabilitar el oracle: {}", error)
+                                        crate::tr!(self, "provider-oracle-disable-failed", error = error).to_string()
                                     }
                                 }
                             }
@@ -578,22 +583,22 @@ impl App {
                                             .configured_oracle_provider_id
                                             .as_deref()
                                             .unwrap_or(id.trim());
-                                        format!("Oracle provider configurado: {}", configured)
+                                        crate::tr!(self, "provider-oracle-set", id = configured).to_string()
                                     }
                                     Err(error) => {
-                                        format!("No se pudo configurar el oracle: {}", error)
+                                        crate::tr!(self, "provider-oracle-set-failed", error = error).to_string()
                                     }
                                 }
                             }
                             _ => {
-                                "Usa /provider oracle <provider_id> o /provider oracle clear".into()
+                                crate::tr!(self, "provider-oracle-usage").to_string()
                             }
                         }
                     }
                     ("server", Some("api-key")) => {
                         let api_key = parts.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
                         if api_key.trim().is_empty() {
-                            "Usa /provider api-key <token|clear>".to_string()
+                            crate::tr!(self, "provider-api-key-usage-server").to_string()
                         } else {
                             let server_url = self.resolved_server_url_snapshot();
                             let provider_id = self
@@ -626,23 +631,27 @@ impl App {
                                                 self.update_server_backend_cache(updated);
                                             }
                                             if key.is_empty() {
-                                                format!(
-                                                    "API key eliminada del provider '{}'.",
-                                                    provider_id
+                                                crate::tr!(
+                                                    self,
+                                                    "provider-api-key-removed",
+                                                    provider = provider_id
                                                 )
+                                                .to_string()
                                             } else {
-                                                format!(
-                                                    "API key actualizada para el provider '{}'.",
-                                                    provider_id
+                                                crate::tr!(
+                                                    self,
+                                                    "provider-api-key-updated",
+                                                    provider = provider_id
                                                 )
+                                                .to_string()
                                             }
                                         }
                                         Err(error) => {
-                                            format!("No se pudo actualizar la API key: {}", error)
+                                            crate::tr!(self, "provider-api-key-update-failed", error = error).to_string()
                                         }
                                     }
                                 }
-                                None => "No se pudo resolver el provider activo del server.".into(),
+                                None => crate::tr!(self, "provider-server-no-active").to_string(),
                             }
                         }
                     }
@@ -667,20 +676,20 @@ impl App {
                                 match Self::remove_server_provider(&server_url, &provider_id) {
                                     Ok(updated) => {
                                         self.update_server_backend_cache(updated);
-                                        format!(
-                                            "Provider '{}' desconectado del server.",
-                                            provider_id
-                                        )
+                                        crate::tr!(self, "provider-disconnected", label = provider_id).to_string()
                                     }
                                     Err(error) => {
-                                        format!(
-                                            "No se pudo desconectar '{}': {}",
-                                            provider_id, error
+                                        crate::tr!(
+                                            self,
+                                            "provider-disconnect-failed",
+                                            provider = provider_id,
+                                            error = error
                                         )
+                                        .to_string()
                                     }
                                 }
                             }
-                            None => "No se pudo resolver el provider a desconectar.".into(),
+                            None => crate::tr!(self, "provider-disconnect-no-provider").to_string(),
                         }
                     }
                     ("server", Some("add" | "custom")) => {
@@ -688,7 +697,7 @@ impl App {
                         let base_url = parts.get(3).map(|value| value.trim()).unwrap_or("");
                         let model = parts.get(4).map(|value| value.trim()).unwrap_or("");
                         if provider_id.is_empty() || base_url.is_empty() || model.is_empty() {
-                            "Usa /provider add <id> <base_url> <model> [label] [--api-key TOKEN | --api-key-env ENV] [--provider openai_compat|anthropic_compat]".into()
+                            crate::tr!(self, "provider-add-usage").to_string()
                         } else {
                             let mut label_parts = Vec::new();
                             let mut api_key: Option<String> = None;
@@ -787,14 +796,16 @@ impl App {
                                     &updated.active_provider_id,
                                     updated.active_model.as_deref(),
                                 );
-                                format!(
-                                    "Provider activo en server: {}\nModelo: {}",
-                                    Self::server_provider_display_name(&updated),
-                                    updated.active_model.unwrap_or_else(|| "—".into())
+                                crate::tr!(
+                                    self,
+                                    "provider-active-server",
+                                    provider = Self::server_provider_display_name(&updated),
+                                    model = updated.active_model.unwrap_or_else(|| "—".into())
                                 )
+                                .to_string()
                             }
                             Err(error) => {
-                                format!("No se pudo cambiar el provider del server: {}", error)
+                                crate::tr!(self, "provider-change-server-failed", error = error).to_string()
                             }
                         }
                     }
@@ -835,26 +846,30 @@ impl App {
                             )
                             .to_string()
                         }
-                        Err(error) => format!("Configura primero el provider: {}", error),
+                        Err(error) => {
+                            crate::tr!(self, "provider-not-configured-error", error = error).to_string()
+                        }
                     },
                     (_, Some("endpoint")) | (_, Some("base-url")) => {
                         let endpoint = parts.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
                         if endpoint.trim().is_empty() {
-                            "Usa /provider endpoint <url>".to_string()
+                            crate::tr!(self, "provider-endpoint-usage").to_string()
                         } else {
                             match self.update_client_connection(|connection| {
                                 connection.mode = Some("direct".into());
                                 connection.base_url = Some(endpoint.trim().to_string());
                             }) {
                                 Ok(path) => {
-                                    format!(
-                                        "Endpoint directo guardado en {}: {}",
-                                        path,
-                                        endpoint.trim()
+                                    crate::tr!(
+                                        self,
+                                        "provider-endpoint-saved",
+                                        path = path,
+                                        url = endpoint.trim()
                                     )
+                                    .to_string()
                                 }
                                 Err(error) => {
-                                    format!("No se pudo guardar el endpoint: {}", error)
+                                    crate::tr!(self, "provider-endpoint-failed", error = error).to_string()
                                 }
                             }
                         }
@@ -862,13 +877,13 @@ impl App {
                     (_, Some("api-key")) => {
                         let api_key = parts.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
                         if api_key.trim().is_empty() {
-                            "Usa /provider api-key <token>".to_string()
+                            crate::tr!(self, "provider-api-key-usage-direct").to_string()
                         } else {
                             // Snapshot-backed: the provider/namespace this key
                             // gets filed under is THIS process's own.
                             match Ok::<_, String>(self.connection_snapshot.clone()) {
                                 Err(error) => {
-                                    format!("No se pudo leer la config actual: {}", error)
+                                    crate::tr!(self, "provider-config-read-failed", error = error).to_string()
                                 }
                                 Ok(connection) => {
                                     if let Some(provider_id) = connection
@@ -907,20 +922,24 @@ impl App {
                                                             api_key.trim().to_lowercase().as_str(),
                                                             "clear" | "none" | "remove"
                                                         ) {
-                                                            format!(
-                                                        "Credencial eliminada de {} para {}. Config actualizada en {}",
-                                                        auth_path.display(),
-                                                        provider_id,
-                                                        config_path
-                                                    )
+                                                            crate::tr!(
+                                                                self,
+                                                                "provider-key-cleared",
+                                                                path = auth_path.display(),
+                                                                provider = provider_id,
+                                                                config = config_path
+                                                            )
+                                                            .to_string()
                                                         } else {
-                                                            format!(
-                                                        "API key guardada en {} bajo {}:{} y activada desde {}",
-                                                        auth_path.display(),
-                                                        auth_namespace,
-                                                        provider_id,
-                                                        config_path
-                                                    )
+                                                            crate::tr!(
+                                                                self,
+                                                                "provider-key-saved",
+                                                                path = auth_path.display(),
+                                                                namespace = auth_namespace,
+                                                                provider = provider_id,
+                                                                config = config_path
+                                                            )
+                                                            .to_string()
                                                         }
                                                     }
                                                     Err(error) => {
@@ -936,12 +955,11 @@ impl App {
                                                 }
                                             }
                                             Err(error) => {
-                                                format!("No se pudo guardar la API key: {}", error)
+                                                crate::tr!(self, "provider-key-save-failed", error = error).to_string()
                                             }
                                         }
                                     } else {
-                                        "Configura primero /provider <id> antes de guardar la API key."
-                                            .to_string()
+                                        crate::tr!(self, "provider-key-no-provider").to_string()
                                     }
                                 }
                             }
@@ -954,17 +972,19 @@ impl App {
                                 connection.api_key = None;
                                 connection.api_key_env = Some(var_name.trim().to_string());
                             }) {
-                                Ok(path) => format!(
-                                    "API key via env var {} guardada en {}",
-                                    var_name.trim(),
-                                    path
-                                ),
+                                Ok(path) => crate::tr!(
+                                    self,
+                                    "provider-key-env-saved",
+                                    var = var_name.trim(),
+                                    path = path
+                                )
+                                .to_string(),
                                 Err(error) => {
-                                    format!("No se pudo guardar api_key_env: {}", error)
+                                    crate::tr!(self, "provider-key-env-failed", error = error).to_string()
                                 }
                             }
                         }
-                        _ => "Usa /provider api-key-env <ENV_VAR>".to_string(),
+                        _ => crate::tr!(self, "provider-key-env-usage").to_string(),
                     },
                     (_, Some("remote")) => match (parts.get(2), parts.get(3)) {
                         (Some(provider), Some(api_key))
@@ -999,14 +1019,16 @@ impl App {
                                         }
                                     }
                                 }) {
-                                    Ok(config_path) => format!(
-                                        "Provider remoto {} guardado en {} y credencial almacenada en {} bajo {}:{}",
-                                        provider.trim(),
-                                        config_path,
-                                        auth_path.display(),
-                                        auth_namespace,
-                                        provider_trimmed
-                                    ),
+                                    Ok(config_path) => crate::tr!(
+                                        self,
+                                        "provider-remote-saved",
+                                        provider = provider.trim(),
+                                        config = config_path,
+                                        path = auth_path.display(),
+                                        namespace = auth_namespace,
+                                        id = provider_trimmed
+                                    )
+                                    .to_string(),
                                     Err(error) => {
                                         let path = auth_path.display().to_string();
                                         crate::tr!(
@@ -1019,11 +1041,11 @@ impl App {
                                     }
                                 },
                                 Err(error) => {
-                                    format!("No se pudo guardar provider remoto: {}", error)
+                                    crate::tr!(self, "provider-remote-failed", error = error).to_string()
                                 }
                             }
                         }
-                        _ => "Usa /provider remote <provider> <api-key>".to_string(),
+                        _ => crate::tr!(self, "provider-remote-usage").to_string(),
                     },
                     (_, Some("local")) => match parts.get(2) {
                         Some(provider) if !provider.trim().is_empty() => {
@@ -1049,17 +1071,19 @@ impl App {
                                     }
                                 }
                             }) {
-                                Ok(path) => format!(
-                                    "Provider local {} guardado en {}",
-                                    provider.trim(),
-                                    path
-                                ),
+                                Ok(path) => crate::tr!(
+                                    self,
+                                    "provider-local-saved",
+                                    provider = provider.trim(),
+                                    path = path
+                                )
+                                .to_string(),
                                 Err(error) => {
-                                    format!("No se pudo guardar provider local: {}", error)
+                                    crate::tr!(self, "provider-local-failed", error = error).to_string()
                                 }
                             }
                         }
-                        _ => "Usa /provider local <provider>".to_string(),
+                        _ => crate::tr!(self, "provider-local-usage").to_string(),
                     },
                     (_, Some(provider_name)) => {
                         let provider_trimmed = provider_name.trim().to_string();
@@ -1117,13 +1141,15 @@ impl App {
                                 // vez" is not something anyone should have to
                                 // know.
                                 self.refresh_declared_contexts();
-                                format!(
-                                    "Provider activo: {}  —  guardado en {}",
-                                    provider_name.trim(),
-                                    path
+                                crate::tr!(
+                                    self,
+                                    "provider-active-direct",
+                                    provider = provider_name.trim(),
+                                    path = path
                                 )
+                                .to_string()
                             }
-                            Err(error) => format!("No se pudo guardar el provider: {}", error),
+                            Err(error) => crate::tr!(self, "provider-save-failed", error = error).to_string(),
                         }
                     }
                 };
@@ -1152,22 +1178,24 @@ impl App {
                         match self.update_client_connection(|connection| {
                             connection.api_format = Some(fmt_lower.clone());
                         }) {
-                            Ok(path) => {
-                                format!("Formato de API: {}  —  guardado en {}", fmt_lower, path)
+                            Ok(path) => crate::tr!(
+                                self,
+                                "apiformat-saved",
+                                format = fmt_lower,
+                                path = path
+                            )
+                            .to_string(),
+                            Err(error) => {
+                                crate::tr!(self, "apiformat-save-failed", error = error).to_string()
                             }
-                            Err(error) => format!("No se pudo guardar el formato: {}", error),
                         }
                     }
-                    Some(other) => format!(
-                        "Formato '{}' desconocido. Opciones: openai | anthropic",
-                        other
-                    ),
+                    Some(other) => {
+                        crate::tr!(self, "apiformat-unknown", format = other).to_string()
+                    }
                     None => {
                         let current = self.resolved_api_format_snapshot();
-                        format!(
-                            "Formato actual: {}  —  Usa /apiformat openai o /apiformat anthropic",
-                            current
-                        )
+                        crate::tr!(self, "apiformat-current", format = current).to_string()
                     }
                 };
                 self.push_system_message(msg);
@@ -1323,9 +1351,8 @@ impl App {
             SyncCommand::Goal => match parse_goal_command(cmd) {
                 Ok(objective) => {
                     if self.active_goal_objective.is_some() {
-                        self.push_system_message(
-                            "Reemplazando el objetivo activo anterior.".to_string(),
-                        );
+                        let message = crate::tr!(self, "goal-replacing").to_string();
+                        self.push_system_message(message);
                     }
                     let message = build_goal_activation_message(&objective);
                     let priority = if self.is_agent_busy() {
@@ -1336,19 +1363,20 @@ impl App {
                     self.command_queue
                         .push(QueuedCommand::UserMessage(message), priority);
                 }
-                Err(error) => self.push_system_message(error),
+                Err(_) => {
+                    let message = crate::tr!(self, "goal-usage").to_string();
+                    self.push_system_message(message);
+                }
             },
             SyncCommand::ComputerUse => {
                 if blazer_core::tools::computer_use::is_computer_use_enabled() {
                     blazer_core::tools::computer_use::disable_computer_use();
-                    self.push_system_message(
-                        "Computer-use tools DISABLED (screenshot, mouse, keyboard).".to_string(),
-                    );
+                    let message = crate::tr!(self, "cmd-computer-use-disabled").to_string();
+                    self.push_system_message(message);
                 } else {
                     blazer_core::tools::computer_use::enable_computer_use();
-                    self.push_system_message(
-                        "Computer-use tools ENABLED (screenshot, mouse, keyboard).".to_string(),
-                    );
+                    let message = crate::tr!(self, "cmd-computer-use-enabled").to_string();
+                    self.push_system_message(message);
                 }
             }
             SyncCommand::Browser => {
@@ -1446,15 +1474,14 @@ impl App {
                                 .ok()
                                 .filter(|v| !v.trim().is_empty())
                                 .is_some();
-                        let status = if configured {
-                            "configurada"
+                        let state = if configured {
+                            crate::tr!(self, "exa-configured").to_string()
                         } else {
-                            "sin configurar"
+                            crate::tr!(self, "exa-not-configured").to_string()
                         };
-                        self.push_system_message(format!(
-                            "Exa: {}.  Uso: /exa <api-key>  |  /exa clear",
-                            status
-                        ));
+                        let message =
+                            crate::tr!(self, "exa-status", state = state).to_string();
+                        self.push_system_message(message);
                     }
                 }
             }
@@ -1985,5 +2012,92 @@ mod argument_error_tests {
         let second = last_system_message(&app);
         assert!(!second.trim().is_empty());
         assert_ne!(first, second, "the two states must not read the same");
+    }
+}
+
+#[cfg(test)]
+mod localized_command_texts {
+    use super::*;
+    use crate::tui::i18n::{lang_en, lang_es};
+
+    fn last_message(app: &App) -> String {
+        app.active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn search_speaks_the_ui_language_in_direct_mode() {
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+
+        app.lang = lang_es();
+        let spanish = app.search_providers_command(None, None);
+        app.lang = lang_en();
+        let english = app.search_providers_command(None, None);
+
+        assert!(spanish.contains("modo directo"), "{spanish}");
+        assert!(english.contains("direct mode"), "{english}");
+        assert_ne!(spanish, english);
+    }
+
+    #[test]
+    fn provider_usage_and_apiformat_errors_are_translated() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.handle_command("/provider api-key-env");
+        let spanish = last_message(&app);
+        app.handle_command("/apiformat nada");
+        let spanish_format = last_message(&app);
+        assert!(spanish.contains("Usa /provider api-key-env"), "{spanish}");
+        assert!(spanish_format.contains("desconocido"), "{spanish_format}");
+
+        app.lang = lang_en();
+        app.handle_command("/provider api-key-env");
+        let english = last_message(&app);
+        app.handle_command("/apiformat nada");
+        let english_format = last_message(&app);
+        assert!(english.contains("Use /provider api-key-env"), "{english}");
+        assert!(english_format.contains("Unknown format"), "{english_format}");
+    }
+
+    #[test]
+    fn goal_and_exa_answer_in_the_ui_language() {
+        let mut app = App::default();
+        app.lang = lang_en();
+        app.active_goal_objective = Some("algo".into());
+        app.handle_command("/goal otra cosa");
+        assert!(
+            last_message(&app).contains("Replacing the previous"),
+            "{}",
+            last_message(&app)
+        );
+        app.handle_command("/exa");
+        let exa = last_message(&app);
+        assert!(exa.contains("Exa:"), "{exa}");
+        assert!(exa.contains("Usage: /exa"), "{exa}");
+
+        app.lang = lang_es();
+        app.handle_command("/exa");
+        let exa_es = last_message(&app);
+        assert!(exa_es.contains("Uso: /exa"), "{exa_es}");
+    }
+
+    #[test]
+    fn the_remaining_fixed_texts_exist_in_both_languages() {
+        for key in [
+            "cmd-computer-use-enabled",
+            "cmd-computer-use-disabled",
+            "agent-deleted",
+            "agent-delete-failed",
+            "agent-delete-not-found",
+        ] {
+            let es = crate::tui::i18n::t_simple(&lang_es(), key).to_string();
+            let en = crate::tui::i18n::t_simple(&lang_en(), key).to_string();
+            assert!(!es.starts_with("{missing"), "{key} missing in es");
+            assert!(!en.starts_with("{missing"), "{key} missing in en");
+            assert_ne!(es, en, "{key} is not translated");
+        }
     }
 }
