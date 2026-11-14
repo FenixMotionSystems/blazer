@@ -1330,31 +1330,6 @@ impl App {
                     s.pending_images = pasted;
                 }
             }
-            QueuedCommand::Steer(text) => {
-                let steer_msg = format!(
-                    "[User has steered the task. This is a direction change, not an error.\nStop the current approach. New instruction follows.]\n{}",
-                    text
-                );
-                if let Some(s) = self.active_session() {
-                    if let Some(tx) = &s.agent_host_tx {
-                        let _ = tx.send(HostMessage::Cancel);
-                    }
-                }
-                if let Some(s) = self.active_session_mut() {
-                    s.agent_host_tx = None;
-                    if let Some(f) = s.agent_run_active.take() {
-                        f.store(false, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    s.streaming_response = None;
-                    s.pending_approvals.clear();
-                    s.suppress_next_empty_stream_warning = true;
-                }
-                self.status = AppStatus::Ready;
-                self.command_queue.push(
-                    QueuedCommand::UserMessage(steer_msg),
-                    CommandPriority::Interrupt,
-                );
-            }
         }
     }
 
@@ -1366,8 +1341,7 @@ impl App {
             QueuedCommand::UserTurn { text, images }
             | QueuedCommand::Reminder { text, images, .. } => (text, images),
             QueuedCommand::UserMessage(text)
-            | QueuedCommand::SlashCommand(text)
-            | QueuedCommand::Steer(text) => (text, Vec::new()),
+            | QueuedCommand::SlashCommand(text) => (text, Vec::new()),
         };
         if let Some(s) = self.active_session_mut() {
             s.input = if s.input.trim().is_empty() {

@@ -39,9 +39,6 @@ pub enum HostMessage {
     /// Cancel current operation
     Cancel,
 
-    /// Configure agent settings
-    Configure { config: AgentConfig },
-
     /// Approve the agent's plan (Plan Mode)
     ApprovePlan,
 
@@ -405,26 +402,6 @@ pub struct ContextFile {
     pub path: String,
     pub content: String,
     pub language: Option<String>,
-}
-
-/// Agent configuration
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AgentConfig {
-    pub model_name: String,
-    pub temperature: f32,
-    pub max_tokens: u32,
-    pub system_prompt: Option<String>,
-}
-
-impl Default for AgentConfig {
-    fn default() -> Self {
-        Self {
-            model_name: "default".into(),
-            temperature: 0.7,
-            max_tokens: 4096,
-            system_prompt: None,
-        }
-    }
 }
 
 #[cfg(test)]

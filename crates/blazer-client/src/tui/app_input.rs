@@ -322,9 +322,6 @@ impl App {
                     s.pending_images.extend(images);
                 }
             }
-            QueuedCommand::Steer(text) => {
-                self.prefill_input(text);
-            }
         }
         true
     }
@@ -342,7 +339,6 @@ fn queued_command_summary(queued: &QueuedCommand) -> String {
                 format!("{text} (+{} img)", images.len())
             }
         }
-        QueuedCommand::Steer(text) => format!("steer: {}", text),
     };
     truncate_inline(&summary, 120)
 }

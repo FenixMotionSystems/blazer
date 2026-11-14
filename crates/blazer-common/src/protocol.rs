@@ -187,12 +187,6 @@ pub enum ClientMessage {
         content: String,
     },
 
-    // Commands (/mode, /clear, etc)
-    Command {
-        cmd: String,
-        args: Vec<String>,
-    },
-
     // Control
     StopGeneration,
     ApproveToolExecution {

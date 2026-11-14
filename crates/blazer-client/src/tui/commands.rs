@@ -881,12 +881,8 @@ impl App {
                         } else {
                             // Snapshot-backed: the provider/namespace this key
                             // gets filed under is THIS process's own.
-                            match Ok::<_, String>(self.connection_snapshot.clone()) {
-                                Err(error) => {
-                                    crate::tr!(self, "provider-config-read-failed", error = error).to_string()
-                                }
-                                Ok(connection) => {
-                                    if let Some(provider_id) = connection
+                            let connection = self.connection_snapshot.clone();
+                            if let Some(provider_id) = connection
                                         .provider
                                         .clone()
                                         .filter(|value| !value.trim().is_empty())
@@ -961,10 +957,8 @@ impl App {
                                     } else {
                                         crate::tr!(self, "provider-key-no-provider").to_string()
                                     }
-                                }
                             }
                         }
-                    }
                     (_, Some("api-key-env")) => match parts.get(2) {
                         Some(var_name) if !var_name.trim().is_empty() => {
                             match self.update_client_connection(|connection| {

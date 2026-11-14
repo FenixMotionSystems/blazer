@@ -4585,10 +4585,6 @@ async fn handle_client_message(
                 state_c.session_manager.remove(&session_id_c).await;
             });
         }
-
-        ClientMessage::Command { cmd, args } => {
-            warn!("ClientMessage::Command not yet implemented: cmd={cmd} args={args:?}");
-        }
     }
     Ok(())
 }

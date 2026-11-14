@@ -483,8 +483,7 @@ mod reminder_dispatch_tests {
             .iter()
             .map(|command| match command {
                 QueuedCommand::SlashCommand(text)
-                | QueuedCommand::UserMessage(text)
-                | QueuedCommand::Steer(text) => text.clone(),
+                | QueuedCommand::UserMessage(text) => text.clone(),
                 QueuedCommand::UserTurn { text, .. }
                 | QueuedCommand::Reminder { text, .. } => text.clone(),
             })
