@@ -839,6 +839,39 @@ pub fn looks_like_slash_command(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '?')
 }
 
+/// True when a slash line carries a credential as an argument. Those lines are
+/// executed but never kept in the composer history (and, in a sub-agent panel
+/// where commands are not executed, never sent as a message).
+pub fn command_carries_secret(input: &str) -> bool {
+    let parts: Vec<&str> = input.split_whitespace().collect();
+    let Some(spec) = parts.first().and_then(|token| resolve_command_spec(token)) else {
+        return false;
+    };
+    let is_clear = |value: &str| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "clear" | "none" | "remove"
+        )
+    };
+    match spec.name {
+        // `/exa` with no argument reports status; `/exa clear` removes the key.
+        "exa" => parts
+            .get(1)
+            .is_some_and(|value| !is_clear(value) && *value != "status"),
+        // `/provider api-key <token>` and `/provider remote <id> <token>`.
+        // `api-key-env` names an environment variable, not the secret.
+        "provider" => match parts.get(1).copied() {
+            Some("api-key") => parts.get(2).is_some_and(|value| !is_clear(value)),
+            Some("remote") => parts.len() >= 4,
+            _ => false,
+        },
+        // `/login <usuario> <contraseña>` is a session, not a key, but the
+        // password is just as secret in the history.
+        "login" => parts.len() >= 3,
+        _ => false,
+    }
+}
+
 /// The system-prompt section that tells the model which orders exist. Built
 /// from `COMMANDS`, in table order, with no data that changes between turns
 /// (the same language gives the same bytes). The description text comes from
@@ -1785,6 +1818,23 @@ mod command_prompt_tests {
         assert_eq!(suggest_command("/etc"), None);
         assert_eq!(suggest_command("/foo"), None);
         assert_eq!(unknown_command_reply(&lang_es(), "/etc/hosts"), None);
+    }
+
+    #[test]
+    fn a_line_with_a_key_is_recognised() {
+        assert!(super::command_carries_secret("/exa sk-live-123"));
+        assert!(super::command_carries_secret("/provider api-key sk-live-123"));
+        assert!(super::command_carries_secret(
+            "/provider remote openai sk-live-123"
+        ));
+        assert!(super::command_carries_secret("/login javiju contraseña"));
+        assert!(!super::command_carries_secret("/exa"));
+        assert!(!super::command_carries_secret("/exa clear"));
+        assert!(!super::command_carries_secret("/provider api-key clear"));
+        assert!(!super::command_carries_secret("/provider api-key"));
+        assert!(!super::command_carries_secret("/provider models"));
+        assert!(!super::command_carries_secret("/key exa"));
+        assert!(!super::command_carries_secret("una clave en prosa"));
     }
 
     #[test]

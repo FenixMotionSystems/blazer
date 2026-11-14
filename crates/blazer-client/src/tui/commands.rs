@@ -889,8 +889,7 @@ impl App {
                                                 &provider_id,
                                             )
                                         } else {
-                                            store_provider_api_key(
-                                                &auth_namespace,
+                                            self.store_key_for_service(
                                                 &provider_id,
                                                 api_key.trim(),
                                             )
@@ -980,7 +979,7 @@ impl App {
                                 .auth_namespace
                                 .clone()
                                 .unwrap_or_else(|| "tui".into());
-                            match store_provider_api_key(&auth_namespace, &provider_trimmed, api_key.trim()) {
+                            match self.store_key_for_service(&provider_trimmed, api_key.trim()) {
                                 Ok(auth_path) => match self.update_client_connection(|connection| {
                                     connection.mode = Some("direct".into());
                                     connection.provider = Some(provider_trimmed.clone());
@@ -1396,8 +1395,7 @@ impl App {
                     .unwrap_or_else(|| "tui".to_string());
                 match parse_exa_command(cmd) {
                     ExaCommand::Set(key) => {
-                        match blazer_common::store_provider_api_key(
-                            &namespace,
+                        match self.store_key_for_service(
                             blazer_common::EXA_PROVIDER_ID,
                             key.trim(),
                         ) {

@@ -78,6 +78,24 @@ pub fn valid_provider_id(id: &str) -> bool {
 }
 
 impl App {
+    /// The one place the TUI files an API key that arrived as an argument.
+    /// `/key <servicio>` opens a masked field; `/exa <clave>`,
+    /// `/provider api-key` and `/provider remote` are argument forms that go
+    /// through here, so all of them write to the same credential store with the
+    /// same namespace rules. `/login` is not one of these: it is a session.
+    pub(super) fn store_key_for_service(
+        &self,
+        service: &str,
+        key: &str,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        let namespace = self
+            .connection_snapshot
+            .auth_namespace
+            .clone()
+            .unwrap_or_else(|| "tui".to_string());
+        blazer_common::store_provider_api_key(&namespace, service, key.trim())
+    }
+
     /// `/key`: no argument says how it works; `/key fal` opens the field.
     pub(super) fn start_key_entry(&mut self, args: &[&str]) {
         let Some(provider) = args.first().map(|a| a.trim().to_lowercase()) else {

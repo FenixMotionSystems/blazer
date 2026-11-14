@@ -1287,6 +1287,19 @@ impl App {
                 .map(|s| s.input.trim().to_string())
                 .unwrap_or_default();
             if !input.is_empty() {
+                // Commands are not executed in a sub-agent panel: they would go
+                // to the parent as plain text. A credential typed here must not
+                // travel at all.
+                if command_carries_secret(&input) {
+                    let message =
+                        i18n::t_simple(&self.lang, "cmd-key-in-subagent").to_string();
+                    self.push_system_message(message);
+                    if let Some(s) = self.active_session_mut() {
+                        s.input.clear();
+                        s.input_cursor = 0;
+                    }
+                    return;
+                }
                 if self.enqueue_direct_user_message(&active_id, &parent_id, &input) {
                     if let Some(s) = self.active_session_mut() {
                         s.input_history.push(input);
@@ -1393,7 +1406,7 @@ impl App {
                 return;
             }
             let user_input = s.input.trim().to_string();
-            if !user_input.is_empty() {
+            if !user_input.is_empty() && !command_carries_secret(&user_input) {
                 s.input_history.push(user_input.clone());
                 s.input_history_index = None;
             }
@@ -3398,5 +3411,52 @@ mod cancelled_turn_tool_card_tests {
             frozen.starts_with("1m"),
             "expected the 90s the turn lasted, got {frozen}"
         );
+    }
+}
+
+#[cfg(test)]
+mod api_key_history_tests {
+    use super::*;
+
+    /// A key typed as an argument must not come back with the up arrow. It
+    /// never reached the transcript (slash commands are not user messages),
+    /// but the composer history kept the raw line.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_typed_as_an_argument_is_not_kept_in_input_history() {
+        let home = tempfile::TempDir::new().unwrap();
+        let previous = std::env::var_os("HOME");
+        std::env::set_var("HOME", home.path());
+
+        let secret = "sk-test-NOT-A-REAL-KEY-123456";
+        let mut app = App::default();
+        app.active_session_mut().unwrap().input = format!("/exa {secret}");
+        app.handle_submit().await;
+
+        let history = &app.active_session().unwrap().input_history;
+        assert!(
+            !history.iter().any(|line| line.contains(secret)),
+            "the key is still in the input history: {history:?}"
+        );
+
+        // And nothing on disk: slash commands never become user messages, so
+        // the transcript did not see the line at all.
+        let sessions = App::local_sessions_dir();
+        if sessions.exists() {
+            for entry in walkdir::WalkDir::new(&sessions).into_iter().flatten() {
+                if entry.file_type().is_file() {
+                    let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+                    assert!(
+                        !text.contains(secret),
+                        "the key was written to {}",
+                        entry.path().display()
+                    );
+                }
+            }
+        }
+
+        match previous {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
     }
 }
