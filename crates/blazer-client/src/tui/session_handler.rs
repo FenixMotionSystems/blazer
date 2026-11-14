@@ -756,6 +756,48 @@ impl App {
                         MessageRole::Assistant
                     }
                 };
+                // A user message that reaches a member's panel is the
+                // person's own text, with its time — not `[running]` and an
+                // XML envelope. If this panel painted it on send (same
+                // correlation id), it is already there: the read notice only
+                // marks it delivered, and repainting would show it twice.
+                if event.kind == blazer_core::AgentEventKind::UserMessage {
+                    let is_member_panel = self
+                        .sessions
+                        .get(session_id)
+                        .is_some_and(|state| state.is_subagent);
+                    if addressed_to_panel && is_member_panel {
+                        let already_painted = self.sessions.get(session_id).is_some_and(|state| {
+                            event.correlation_id.as_deref().is_some_and(|id| {
+                                state.messages.iter().any(|message| message.id == id)
+                            })
+                        });
+                        if !already_painted {
+                            let content = blazer_core::sanitize_user_content(&event.body);
+                            if !content.trim().is_empty()
+                                && !blazer_core::is_hidden_injected_user_content(&content)
+                            {
+                                if let Some(state) = self.sessions.get_mut(session_id) {
+                                    state.messages.push(ChatMessage {
+                                        id: event
+                                            .correlation_id
+                                            .clone()
+                                            .unwrap_or_else(|| event.event_id.to_string()),
+                                        role: MessageRole::User,
+                                        content,
+                                        thinking: None,
+                                        tools: vec![],
+                                        attachments: vec![],
+                                        kind: None,
+                                        timestamp: event.created_at,
+                                    });
+                                }
+                                self.pin_session_to_bottom_unless_reading(session_id);
+                            }
+                        }
+                    }
+                    return;
+                }
                 // A message between agents is not lifecycle news: it is drawn
                 // as the card of the message, and the member's state is left
                 // alone.

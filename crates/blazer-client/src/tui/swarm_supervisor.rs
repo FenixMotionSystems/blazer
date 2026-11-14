@@ -6,7 +6,7 @@ use std::collections::HashSet;
 #[cfg(test)]
 use blazer_core::MailboxWake;
 
-use super::App;
+use super::*;
 
 impl App {
     /// Resolve either the TUI panel key or the canonical persisted Agent id to
@@ -364,6 +364,7 @@ impl App {
             .and_then(|store| store.get_member(&child_id).ok().flatten())
             .and_then(|record| record.swarm_id);
         let correlation_id = uuid::Uuid::new_v4().to_string();
+        let message_id = correlation_id.clone();
         let created_at = chrono::Utc::now();
         let base_sequence = created_at.timestamp_nanos_opt().unwrap_or(0).max(0) as u64;
         let sender = blazer_core::AgentEndpoint {
@@ -402,7 +403,27 @@ impl App {
             created_at,
             sequence: base_sequence.saturating_add(1),
         };
-        hub.send_event(&direct).is_ok() && hub.send_event(&audit).is_ok()
+        if hub.send_event(&direct).is_err() || hub.send_event(&audit).is_err() {
+            return false;
+        }
+        // Painted NOW: the message is the person's, and it exists the moment
+        // it is sent. Waiting for the child to read it and for a `try_send`
+        // to survive a full channel is how it used to vanish entirely.
+        // The id is the correlation id, so the read notice can find it.
+        if let Some(child) = self.sessions.get_mut(child_key) {
+            child.messages.push(ChatMessage {
+                id: message_id,
+                role: MessageRole::User,
+                content: text.to_string(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                kind: None,
+                timestamp: created_at,
+            });
+        }
+        self.pin_session_to_bottom_unless_reading(child_key);
+        true
     }
 }
 
@@ -517,7 +538,54 @@ mod tests {
             "comprueba exactamente esto"
         ));
 
+        // Painted at once, as the person's message and with its time — not
+        // left invisible until (and only if) a `try_send` reaches the panel.
+        let painted = app.sessions["child-panel"]
+            .messages
+            .last()
+            .expect("the message must be visible immediately");
+        assert!(matches!(painted.role, MessageRole::User));
+        assert_eq!(painted.content, "comprueba exactamente esto");
+        let painted_id = painted.id.clone();
+
         let direct = hub.claim_next(&child_id).unwrap().unwrap();
+        assert_eq!(
+            direct.event().correlation_id.as_deref(),
+            Some(painted_id.as_str()),
+            "the painted message carries the event's correlation id"
+        );
+        // When the child reads it, the panel is told; that must mark it
+        // delivered, not paint a second copy.
+        let before = app.sessions["child-panel"].messages.len();
+        app.handle_session_agent_message(
+            "child-panel",
+            blazer_core::AgentMessage::SwarmEvent {
+                event: direct.event().clone(),
+                status: blazer_core::AgentLifecycleStatus::Running,
+            },
+        );
+        assert_eq!(
+            app.sessions["child-panel"].messages.len(),
+            before,
+            "the read notice must not duplicate the message"
+        );
+
+        // A user message that ARRIVES at a panel (typed in another surface)
+        // is painted as its clean text, never as `[running]` plus XML.
+        let mut foreign = event_to(&child_id, 99);
+        foreign.kind = AgentEventKind::UserMessage;
+        foreign.body = "escrito desde otra ventana".into();
+        foreign.correlation_id = Some(uuid::Uuid::new_v4().to_string());
+        app.handle_session_agent_message(
+            "child-panel",
+            blazer_core::AgentMessage::SwarmEvent {
+                event: foreign,
+                status: blazer_core::AgentLifecycleStatus::Running,
+            },
+        );
+        let arrived = app.sessions["child-panel"].messages.last().unwrap();
+        assert_eq!(arrived.content, "escrito desde otra ventana");
+        assert!(!arrived.content.contains("<agent_event"));
         let audit = hub.claim_next(&parent_id).unwrap().unwrap();
         assert_eq!(direct.event().body, "comprueba exactamente esto");
         assert_eq!(audit.event().body, "comprueba exactamente esto");
