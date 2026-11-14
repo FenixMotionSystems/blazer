@@ -2068,6 +2068,8 @@ mod tests {
             preview: None,
             project_dir: project.map(str::to_string),
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: None,
             created_at: "2026-08-04T00:00:00Z".to_string(),
             last_updated: "2026-08-04T00:00:00Z".to_string(),

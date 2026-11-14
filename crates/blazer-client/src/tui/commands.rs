@@ -1863,6 +1863,8 @@ mod rename_tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: None,
             created_at: "2026-11-11T00:00:00Z".into(),
             last_updated: "2026-11-11T00:00:00Z".into(),
