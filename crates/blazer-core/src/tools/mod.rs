@@ -1375,7 +1375,8 @@ impl ToolExecutor {
                 artifact::publish(&args, effective.as_deref()).await
             }
 
-            // Network tools — executed locally when the runtime allows outbound access
+            // Network tools — run on this host in direct mode; in server mode
+            // the ones marked `is_server_side()` are forwarded to the server.
             ToolType::WebFetch => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {

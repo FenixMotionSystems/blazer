@@ -3,7 +3,7 @@
 use super::agents_config_io::{
     append_profile_to_path, builtin_agent_names, config_path, load_profile_full,
     load_profiles_from_path, profile_identifier, profile_name_problem, remove_profile_from_path,
-    update_profile_in_path, AgentsConfigError, NameProblem, NewProfile,
+    update_profile_in_path, AgentsConfigError, NameProblem, NewProfile, ProfileEntry,
 };
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
@@ -13,6 +13,52 @@ use std::path::Path;
 use unic_langid::LanguageIdentifier;
 
 impl App {
+    /// The confirmation modal for `/agents delete <nombre>`, built without
+    /// touching disk so the behaviour can be tested. `None` when the profile
+    /// does not exist (there is nothing to confirm).
+    pub(super) fn agent_delete_confirm_for(
+        name: &str,
+        profiles: Vec<ProfileEntry>,
+    ) -> Option<AppModal> {
+        let selected = profiles.iter().position(|profile| profile.name == name)?;
+        let mut list = AgentsListModal::new(profiles);
+        list.selected = selected;
+        Some(AppModal::AgentDeleteConfirm {
+            name: name.to_string(),
+            return_to: Box::new(list),
+        })
+    }
+
+    /// `/agents delete <nombre>` no longer removes the profile on the spot:
+    /// it opens the same confirmation the list's `d` key uses.
+    pub(super) fn confirm_agent_delete(&mut self, name: &str) {
+        let path = config_path();
+        match load_profiles_from_path(&path) {
+            Ok(profiles) => match Self::agent_delete_confirm_for(name, profiles) {
+                Some(modal) => {
+                    self.modal = Some(modal);
+                    self.modal_scroll = 0;
+                }
+                None => {
+                    let message = i18n::t(&self.lang, "agent-delete-not-found", &[("name", &name)])
+                        .to_string();
+                    self.push_system_message(message);
+                }
+            },
+            Err(e) => self.push_system_message(
+                i18n::t(
+                    &self.lang,
+                    "agent-list-read-failed",
+                    &[
+                        ("path", &path.display().to_string()),
+                        ("error", &e.to_string()),
+                    ],
+                )
+                .to_string(),
+            ),
+        }
+    }
+
     /// Open the `/agents` list modal. Loads profiles from disk; on parse
     /// failure surfaces the error in the chat and does not open the modal.
     pub(super) fn open_agents_list(&mut self) {
@@ -556,6 +602,39 @@ mod tests {
     use super::super::agents_config_io::NameProblem;
     use super::super::modals::{AgentFormField, AgentNewModal, AgentsListModal};
     use tempfile::tempdir;
+
+    fn profile(name: &str) -> super::super::agents_config_io::ProfileEntry {
+        super::super::agents_config_io::ProfileEntry {
+            name: name.to_string(),
+            display_name: None,
+            base: "base".into(),
+            provider: None,
+            model: None,
+            description: None,
+        }
+    }
+
+    /// `/agents delete <nombre>` asks first. The command hands the same
+    /// confirmation the list's `d` key opens, with the row preselected.
+    #[test]
+    fn deleting_a_profile_opens_a_confirmation_with_it_selected() {
+        let profiles = vec![profile("uno"), profile("dos"), profile("tres")];
+        let modal = super::App::agent_delete_confirm_for("dos", profiles).expect("profile exists");
+        match modal {
+            super::AppModal::AgentDeleteConfirm { name, return_to } => {
+                assert_eq!(name, "dos");
+                assert_eq!(return_to.selected, 1);
+                assert_eq!(return_to.selected_name().as_deref(), Some("dos"));
+            }
+            _ => panic!("expected the delete confirmation modal"),
+        }
+    }
+
+    #[test]
+    fn deleting_a_profile_that_does_not_exist_does_not_confirm_anything() {
+        let profiles = vec![profile("uno")];
+        assert!(super::App::agent_delete_confirm_for("nadie", profiles).is_none());
+    }
 
     #[test]
     fn an_existing_identifier_is_said_in_spanish() {

@@ -78,6 +78,14 @@ impl App {
     /// a millisecond.
     ///
     pub(super) fn active_model_provider_label(&self) -> String {
+        // A turn is running with the model it was built with. A `/model` or
+        // `/provider` typed meanwhile lands on the next turn; the header must
+        // not claim it is already in use.
+        if self.is_agent_busy() {
+            if let Some(label) = &self.turn_model_label {
+                return label.clone();
+            }
+        }
         if let Some((at, label)) = self.cached_model_label.borrow().as_ref() {
             if at.elapsed() < MODEL_LABEL_TTL {
                 return label.clone();
@@ -88,7 +96,7 @@ impl App {
         label
     }
 
-    fn resolve_model_provider_label(&self) -> String {
+    pub(super) fn resolve_model_provider_label(&self) -> String {
         match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
                 if let Some(state) = &self.server_backend_state {
@@ -270,6 +278,7 @@ impl App {
                 .map_or("chat".to_string(), |s| s.mode.clone());
             self.cached_system_prompt_connection_mode = Some(conn_mode);
             self.cached_system_prompt_session_mode = Some(session_mode);
+            self.cached_system_prompt_lang = Some(self.lang.to_string());
             self.cached_system_prompt_for_metrics = Some(prompt);
         }
 
@@ -615,9 +624,11 @@ impl App {
         let session_mode = self
             .active_session()
             .map_or("chat".to_string(), |s| s.mode.clone());
+        let lang = self.lang.to_string();
         if let Some(ref cached) = self.cached_system_prompt_for_metrics {
             if self.cached_system_prompt_connection_mode.as_deref() == Some(&conn_mode)
                 && self.cached_system_prompt_session_mode.as_deref() == Some(&session_mode)
+                && self.cached_system_prompt_lang.as_deref() == Some(lang.as_str())
             {
                 return Some(cached.clone());
             }
@@ -637,10 +648,11 @@ impl App {
         );
         let prompt_tools = prompt_tools_from_host_manifest(None);
         Some(format!(
-            "{}\n\n{}\n\n{}",
+            "{}\n\n{}\n\n{}\n\n{}",
             build_tool_definitions(None, &prompt_tools),
             Agent::permission_mode_system_prompt(&permission_mode),
-            base_prompt
+            base_prompt,
+            commands_prompt_section(&self.lang)
         ))
     }
 }

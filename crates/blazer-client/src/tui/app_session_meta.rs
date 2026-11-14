@@ -543,6 +543,12 @@ pub(super) fn naming_inputs(
 ) -> (Option<String>, Option<String>, Option<String>) {
     let text_of = |message: &ChatMessage| {
         let trimmed = message.content.trim();
+        // A slash line is an order, known or not, never a title. A path that
+        // starts with `/` is not command-shaped, so `/etc/hosts` can still
+        // name a session.
+        if matches!(message.role, MessageRole::User) && looks_like_slash_command(trimmed) {
+            return None;
+        }
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     };
     let first_user = messages
@@ -596,6 +602,28 @@ mod tests {
         assert_eq!(first_user.as_deref(), Some("hola, arregla el bug"));
         assert_eq!(last_user.as_deref(), Some("hola, arregla el bug"));
         assert_eq!(last_assistant.as_deref(), Some("voy a mirar el código"));
+    }
+
+    /// A slash line is an order, known or not, and never a title. A path that
+    /// starts with `/` is not command-shaped, so it still can name a session.
+    #[test]
+    fn naming_inputs_skip_slash_commands_but_not_paths() {
+        let messages = vec![
+            msg(MessageRole::User, "/mdoe auto"),
+            msg(MessageRole::User, "arregla el bug de /etc/hosts"),
+            msg(MessageRole::Assistant, "voy a mirar el código"),
+        ];
+        let (first_user, last_user, _) = naming_inputs(&messages);
+        assert_eq!(
+            first_user.as_deref(),
+            Some("arregla el bug de /etc/hosts")
+        );
+        assert_eq!(last_user.as_deref(), Some("arregla el bug de /etc/hosts"));
+
+        let only_command = vec![msg(MessageRole::User, "/foo")];
+        let (first_user, last_user, _) = naming_inputs(&only_command);
+        assert_eq!(first_user, None);
+        assert_eq!(last_user, None);
     }
 
     #[test]

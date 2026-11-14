@@ -93,6 +93,7 @@ mod app_sync_modal;
 mod app_task_models_modal;
 mod app_theme;
 mod app_todo;
+mod app_toolmode;
 mod app_tool_approval;
 mod app_undo_redo;
 mod app_usage;
@@ -565,6 +566,8 @@ pub struct App {
     /// Moved prices found by the periodic read, waiting to be announced once.
     price_notice_inbox: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     probe_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_probe::ProbeOutcome>>>,
+    /// Background `/provider models` results in direct mode.
+    models_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_provider_picker::ModelsOutcome>>>,
 
     /// Durable swarm runtime used by the TUI host. The mailbox owns delivery;
     /// this handle and queue only schedule the exact addressed session.
@@ -609,6 +612,13 @@ pub struct App {
     cached_system_prompt_connection_mode: Option<String>,
     /// Session mode when system prompt was last computed (for invalidation).
     cached_system_prompt_session_mode: Option<String>,
+    /// Language when system prompt was last computed: the command section is
+    /// translated, so a `/lang` change moves the cached prefix.
+    cached_system_prompt_lang: Option<String>,
+    /// The model the turn in flight was built with. The header keeps showing
+    /// it while the agent works, so `/model` or `/provider` mid-turn cannot
+    /// make the bar claim the new one is already in use.
+    turn_model_label: Option<String>,
     pub(crate) backend_refresh_tx: Option<
         tokio::sync::mpsc::UnboundedSender<std::result::Result<ServerBackendStateView, String>>,
     >,
@@ -775,6 +785,7 @@ impl Default for App {
             price_refresh_next: None,
             price_notice_inbox: std::sync::Arc::default(),
             probe_inbox: std::sync::Arc::default(),
+            models_inbox: std::sync::Arc::default(),
             mailbox_hub: None,
             targeted_wakes: swarm_supervisor::TargetedWakeQueue::default(),
             supershell_event_rx: blazer_core::tools::global_shell_registry().subscribe(),
@@ -793,6 +804,8 @@ impl Default for App {
             cached_system_prompt_for_metrics: None,
             cached_system_prompt_connection_mode: None,
             cached_system_prompt_session_mode: None,
+            cached_system_prompt_lang: None,
+            turn_model_label: None,
             backend_refresh_tx: None,
             refreshing_backend: false,
             transcript_height_cache:
@@ -1249,6 +1262,16 @@ impl App {
         self.handle_submit_kind(SubmitKind::Typed).await;
     }
 
+    /// Record a composer line for the up-arrow history. A command with a
+    /// credential as an argument is executed but never remembered.
+    fn remember_input(session: &mut session_state::TuiSessionState, input: &str) {
+        if input.is_empty() || command_carries_secret(input) {
+            return;
+        }
+        session.input_history.push(input.to_string());
+        session.input_history_index = None;
+    }
+
     async fn handle_submit_kind(&mut self, kind: SubmitKind) {
         // Anything but a typed message carries no input of its own.
         let internal_mailbox_turn = kind != SubmitKind::Typed;
@@ -1278,10 +1301,22 @@ impl App {
                 .map(|s| s.input.trim().to_string())
                 .unwrap_or_default();
             if !input.is_empty() {
+                // Commands are not executed in a sub-agent panel: they would go
+                // to the parent as plain text. A credential typed here must not
+                // travel at all.
+                if command_carries_secret(&input) {
+                    let message =
+                        i18n::t_simple(&self.lang, "cmd-key-in-subagent").to_string();
+                    self.push_system_message(message);
+                    if let Some(s) = self.active_session_mut() {
+                        s.input.clear();
+                        s.input_cursor = 0;
+                    }
+                    return;
+                }
                 if self.enqueue_direct_user_message(&active_id, &parent_id, &input) {
                     if let Some(s) = self.active_session_mut() {
-                        s.input_history.push(input);
-                        s.input_history_index = None;
+                        Self::remember_input(s, &input);
                         s.input_draft.clear();
                         s.input.clear();
                         s.input_cursor = 0;
@@ -1384,10 +1419,7 @@ impl App {
                 return;
             }
             let user_input = s.input.trim().to_string();
-            if !user_input.is_empty() {
-                s.input_history.push(user_input.clone());
-                s.input_history_index = None;
-            }
+            Self::remember_input(s, &user_input);
             s.input_draft.clear();
             s.input.clear();
             s.input_cursor = 0;
@@ -1396,6 +1428,15 @@ impl App {
         };
 
         let first_token = user_input.split_whitespace().next().unwrap_or_default();
+        // A near-miss of a real command is answered here, without a model
+        // round trip: `/mdoe auto` used to reach the model and title the
+        // session. A path (`/etc/hosts`) has no suggestion and falls through.
+        if !internal_mailbox_turn && resolve_command_token(first_token).is_none() {
+            if let Some(message) = unknown_command_reply(&self.lang, first_token) {
+                self.push_system_message(message);
+                return;
+            }
+        }
         if !internal_mailbox_turn && resolve_command_token(first_token).is_some() {
             self.execute_or_queue_command(user_input);
             return;
@@ -1479,6 +1520,7 @@ impl App {
             return;
         }
 
+        self.turn_model_label = Some(self.resolve_model_provider_label());
         self.status = AppStatus::Generating;
         if kind != SubmitKind::Compact {
             if let Some(s) = self.active_session_mut() {
@@ -1599,7 +1641,14 @@ impl App {
         // Memory goes to the agent apart: it keeps the block the session
         // started with, so a memory saved mid-session does not move the head
         // of the cached prefix.
-        let system_prompt = base_system_prompt;
+        //
+        // The command list is built from `COMMANDS` (never hand-written) and in
+        // table order, so two turns in the same language send the same bytes.
+        let system_prompt = format!(
+            "{}\n\n{}",
+            base_system_prompt,
+            commands_prompt_section(&self.lang)
+        );
 
         let server_tool_base_url = (connection_mode == "server")
             .then(|| self.resolved_server_url_snapshot())
@@ -3372,5 +3421,31 @@ mod cancelled_turn_tool_card_tests {
             frozen.starts_with("1m"),
             "expected the 90s the turn lasted, got {frozen}"
         );
+    }
+}
+
+#[cfg(test)]
+mod api_key_history_tests {
+    use super::*;
+
+    /// A key typed as an argument must not come back with the up arrow. This
+    /// is the exact recorder `handle_submit` uses; it needs no HOME and no
+    /// credential store, so it cannot leak into other tests or touch disk.
+    #[test]
+    fn a_key_typed_as_an_argument_is_not_kept_in_input_history() {
+        let mut session = session_state::TuiSessionState::new("s".into());
+        let secret = "sk-test-NOT-A-REAL-KEY-123456";
+        App::remember_input(&mut session, &format!("/exa {secret}"));
+        assert!(
+            !session
+                .input_history
+                .iter()
+                .any(|line| line.contains(secret)),
+            "the key is still in the input history: {:?}",
+            session.input_history
+        );
+
+        App::remember_input(&mut session, "una pregunta normal");
+        assert_eq!(session.input_history, vec!["una pregunta normal"]);
     }
 }

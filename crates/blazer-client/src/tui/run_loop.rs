@@ -796,6 +796,9 @@ where
         if app.poll_probe_inbox() {
             needs_redraw = true;
         }
+        if app.poll_models_inbox() {
+            needs_redraw = true;
+        }
         if app.tick_price_refresh() {
             needs_redraw = true;
         }
@@ -1791,7 +1794,7 @@ where
                                         } else if let Some(selected) = app.command_menu_selected {
                                             let filtered = app.filtered_commands();
                                             if let Some(&cmd_idx) = filtered.get(selected) {
-                                                let cmd_name = COMMANDS[cmd_idx].0;
+                                                let cmd_name = COMMANDS[cmd_idx].name;
                                                 app.execute_or_queue_command(format!("/{}", cmd_name));
                                             }
                                             if let Some(s) = app.active_session_mut() {
@@ -2457,7 +2460,7 @@ where
                                     if let Some(sel) = app.command_menu_selected {
                                         let filtered = app.filtered_commands();
                                         if let Some(&cmd_idx) = filtered.get(sel) {
-                                            let cmd_name = COMMANDS[cmd_idx].0;
+                                            let cmd_name = COMMANDS[cmd_idx].name;
                                             if let Some(s) = app.active_session_mut() {
                                                 s.input = format!("/{} ", cmd_name);
                                                 s.input_cursor = s.input.len();
@@ -2632,7 +2635,7 @@ where
                                             let filtered = app.filtered_commands();
                                             let sel = app.command_menu_selected.unwrap_or(0);
                                             if let Some(&cmd_idx) = filtered.get(sel) {
-                                                let cmd_name = COMMANDS[cmd_idx].0;
+                                                let cmd_name = COMMANDS[cmd_idx].name;
                                                 if let Some(s) = app.active_session_mut() {
                                                     s.input = format!("/{} ", cmd_name);
                                                     s.input_cursor = s.input.len();

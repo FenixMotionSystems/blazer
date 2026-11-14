@@ -1390,6 +1390,12 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-toolmode-title",
+            summary_key: "help-cmd-toolmode-summary",
+            detail_key: "help-cmd-toolmode-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-models-title",
             summary_key: "help-cmd-models-summary",
             detail_key: "help-cmd-models-detail",
@@ -5288,7 +5294,7 @@ mod help_tests {
             .collect();
         let missing: Vec<&str> = crate::tui::utils::COMMANDS
             .iter()
-            .map(|(name, _, _)| *name)
+            .map(|spec| spec.name)
             .filter(|name| !titles.iter().any(|t| t.contains(&format!("/{name}"))))
             .collect();
         assert!(
@@ -5385,7 +5391,7 @@ mod help_tests {
                 .collect();
             let missing: Vec<&str> = crate::tui::utils::COMMANDS
                 .iter()
-                .map(|(_, short, _)| *short)
+                .flat_map(|spec| std::iter::once(spec.short).chain(spec.aliases.iter().copied()))
                 .filter(|short| {
                     let wanted = format!("/{short}");
                     !tokens.iter().any(|t| *t == wanted)
@@ -5394,6 +5400,26 @@ mod help_tests {
             assert!(
                 missing.is_empty(),
                 "{lang_tag}: these aliases are missing from the help titles: {missing:?}"
+            );
+        }
+    }
+
+    /// The paste shortcut that actually arrives on Windows is Ctrl+Alt+V, not
+    /// plain Alt+V alone: the help has to name it.
+    #[test]
+    fn the_paste_help_names_ctrl_alt_v() {
+        for lang_tag in ["es", "en"] {
+            let lang: unic_langid::LanguageIdentifier = lang_tag.parse().expect("valid tag");
+            let entry = help_entries()
+                .into_iter()
+                .find(|entry| {
+                    crate::tui::i18n::t_simple(&lang, entry.title_key).to_string() == "Ctrl+V"
+                })
+                .unwrap_or_else(|| panic!("{lang_tag}: no Ctrl+V help entry"));
+            let detail = crate::tui::i18n::t_simple(&lang, entry.detail_key).to_string();
+            assert!(
+                detail.contains("Ctrl+Alt+V"),
+                "{lang_tag}: {detail}"
             );
         }
     }

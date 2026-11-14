@@ -898,6 +898,39 @@ impl App {
         Ok(())
     }
 
+    pub(super) async fn set_server_model_tool_mode(
+        &mut self,
+        provider_id: &str,
+        model: &str,
+        mode: Option<&str>,
+    ) -> Result<(), String> {
+        let base = Self::resolved_server_url();
+        let body = serde_json::json!({
+            "providerId": provider_id, "model": model, "mode": mode,
+        });
+        let res = Self::server_http_client()
+            .post(format!(
+                "{}/api/backend/set-model-tool-mode",
+                base.trim_end_matches('/')
+            ))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            let status_code = res.status().as_u16();
+            return Err(i18n::t(
+                &self.lang,
+                "toolmode-server-error",
+                &[("status", &status_code)],
+            )
+            .to_string());
+        }
+        self.clear_server_backend_cache();
+        let _ = self.refresh_server_backend_state();
+        Ok(())
+    }
+
     pub(super) async fn set_server_model_output_tokens(
         &mut self,
         provider_id: &str,
@@ -974,10 +1007,7 @@ impl App {
         tier: Option<&str>,
     ) -> String {
         if Self::resolved_connection_mode() != "server" {
-            return "En modo directo los niveles de búsqueda aún no se configuran desde la TUI: \
-                    la clave y el nivel salen de las variables de entorno. En modo servidor, \
-                    `/search` los gestiona."
-                .to_string();
+            return crate::tui::i18n::t_simple(&self.lang, "search-direct-mode").to_string();
         }
         let base = Self::server_http_base_url(&Self::resolved_server_url());
         let token = Self::server_api_token();
@@ -1014,15 +1044,35 @@ impl App {
             let url = format!("{base}/api/tools/search-tier/{provider}");
             return match request("PUT".into(), url, Some(serde_json::json!({ "tier": tier }))) {
                 Ok(value) => match value.get("error").and_then(|e| e.as_str()) {
-                    Some(error) => format!("No se pudo cambiar el nivel: {error}"),
-                    None => format!("{provider}: nivel {tier}"),
+                    Some(error) => crate::tui::i18n::t(
+                        &self.lang,
+                        "search-tier-failed",
+                        &[("error", &error.to_string())],
+                    )
+                    .to_string(),
+                    None => crate::tui::i18n::t(
+                        &self.lang,
+                        "search-tier-set",
+                        &[("provider", &provider.to_string()), ("tier", &tier.to_string())],
+                    )
+                    .to_string(),
                 },
-                Err(error) => format!("No se pudo cambiar el nivel: {error}"),
+                Err(error) => crate::tui::i18n::t(
+                    &self.lang,
+                    "search-tier-failed",
+                    &[("error", &error.to_string())],
+                )
+                .to_string(),
             };
         }
 
         match request("GET".into(), format!("{base}/api/tools/search-keys"), None) {
-            Err(error) => format!("No se pudo leer la cadena de búsqueda: {error}"),
+            Err(error) => crate::tui::i18n::t(
+                &self.lang,
+                "search-read-failed",
+                &[("error", &error.to_string())],
+            )
+            .to_string(),
             Ok(value) => {
                 let providers = value
                     .get("providers")
@@ -1030,9 +1080,10 @@ impl App {
                     .cloned()
                     .unwrap_or_default();
                 if providers.is_empty() {
-                    return "No hay proveedores de búsqueda configurados.".to_string();
+                    return crate::tui::i18n::t_simple(&self.lang, "search-none").to_string();
                 }
-                let mut out = String::from("Proveedores de búsqueda (en orden de gasto):\n");
+                let mut out = crate::tui::i18n::t_simple(&self.lang, "search-header").to_string();
+                out.push('\n');
                 for (index, entry) in providers.iter().enumerate() {
                     let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                     let configured = entry
@@ -1042,7 +1093,7 @@ impl App {
                     let tier = entry
                         .get("tier")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("por defecto");
+                        .unwrap_or("—");
                     let tiers = entry
                         .get("tiers")
                         .and_then(|v| v.as_array())
@@ -1053,20 +1104,40 @@ impl App {
                                 .join(", ")
                         })
                         .unwrap_or_default();
-                    out.push_str(&format!(
-                        "  {}. {} — {} · nivel: {}{}\n",
-                        index + 1,
-                        id,
-                        if configured { "con clave" } else { "SIN CLAVE" },
-                        tier,
-                        if tiers.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" (posibles: {tiers})")
-                        }
-                    ));
+                    let state = if configured {
+                        crate::tui::i18n::t_simple(&self.lang, "search-with-key").to_string()
+                    } else {
+                        crate::tui::i18n::t_simple(&self.lang, "search-without-key").to_string()
+                    };
+                    let tiers_suffix = if tiers.is_empty() {
+                        String::new()
+                    } else {
+                        crate::tui::i18n::t(
+                            &self.lang,
+                            "search-tier-possible",
+                            &[("tiers", &tiers)],
+                        )
+                        .to_string()
+                    };
+                    out.push_str(
+                        &crate::tui::i18n::t(
+                            &self.lang,
+                            "search-line",
+                            &[
+                                ("index", &(index + 1).to_string()),
+                                ("id", &id.to_string()),
+                                ("state", &state),
+                                ("tier", &tier.to_string()),
+                                ("tiers", &tiers_suffix),
+                            ],
+                        )
+                        .to_string(),
+                    );
+                    out.push('\n');
                 }
-                out.push_str("Cambiar: /search <proveedor> <nivel>");
+                out.push_str(
+                    &crate::tui::i18n::t_simple(&self.lang, "search-change").to_string(),
+                );
                 out
             }
         }

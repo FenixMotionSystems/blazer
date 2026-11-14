@@ -11,8 +11,11 @@ impl App {
         COMMANDS
             .iter()
             .enumerate()
-            .filter(|(_, (name, short, _))| {
-                prefix.is_empty() || name.starts_with(prefix) || short.starts_with(prefix)
+            .filter(|(_, spec)| {
+                prefix.is_empty()
+                    || spec.name.starts_with(prefix)
+                    || spec.short.starts_with(prefix)
+                    || spec.aliases.iter().any(|alias| alias.starts_with(prefix))
             })
             .map(|(i, _)| i)
             .collect()

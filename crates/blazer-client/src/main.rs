@@ -27,7 +27,6 @@ mod log_filter;
 mod logrotate;
 mod tui;
 mod update;
-mod workspace;
 
 #[cfg(feature = "demo")]
 mod demo;

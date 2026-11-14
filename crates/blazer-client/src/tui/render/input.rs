@@ -444,7 +444,8 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
     let mut lines: Vec<Line> = Vec::new();
 
     for (visual_idx, &cmd_idx) in filtered.iter().enumerate() {
-        let (name, short, desc) = COMMANDS[cmd_idx];
+        let spec = &COMMANDS[cmd_idx];
+        let (name, short, desc) = (spec.name, spec.short, spec.desc);
         let is_sel = visual_idx == selected;
 
         let (bullet, style_main, style_dim) = if is_sel {

@@ -3,11 +3,34 @@ use super::*;
 /// A settings change made mid-generation cannot retarget the call in flight —
 /// say so instead of leaving the person guessing when it lands. Quiet when the
 /// agent is idle: then it lands now.
-fn next_turn_note(busy: bool) -> &'static str {
+pub(super) fn next_turn_note(lang: &unic_langid::LanguageIdentifier, busy: bool) -> String {
     if busy {
-        "  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)"
+        crate::tui::i18n::t_simple(lang, "cmd-next-turn").to_string()
     } else {
-        ""
+        String::new()
+    }
+}
+
+/// What model and provider the settings currently say. Used to tell a real
+/// provider change from `/provider models` and the other read-only forms, so
+/// only the changes get the «next turn» note.
+pub(super) fn provider_model_identity(app: &App) -> (String, Option<String>, Option<String>) {
+    let mode = app.resolved_connection_mode_snapshot();
+    if mode == "server" {
+        match app.server_backend_state.as_ref() {
+            Some(state) => (
+                mode,
+                Some(state.active_provider_id.clone()),
+                state.active_model.clone(),
+            ),
+            None => (mode, None, None),
+        }
+    } else {
+        (
+            mode,
+            app.connection_snapshot.provider.clone(),
+            app.connection_snapshot.model.clone(),
+        )
     }
 }
 
@@ -254,9 +277,39 @@ impl App {
     pub(crate) fn handle_command(&mut self, cmd: &str) {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         let command = parts.first().copied().unwrap_or("");
+        let Some(spec) = crate::tui::utils::resolve_command_spec(command) else {
+            tracing::warn!(
+                target: "blazer::commands",
+                command,
+                "slash command did not resolve to a row"
+            );
+            self.push_system_message(format!(
+                "{command} is not a known command — please report it."
+            ));
+            self.save_history();
+            return;
+        };
 
-        match command {
-            "/clear" | "/c" => {
+        match spec.handler {
+            CommandHandler::Async(AsyncCommand::Compact) => {
+                // Queueing `/compact` from here is the safety net for callers
+                // that bypass `execute_or_queue_command`; its real handler is
+                // the async one.
+                self.command_queue.push(
+                    QueuedCommand::SlashCommand(cmd.to_string()),
+                    CommandPriority::High,
+                );
+            }
+            CommandHandler::Async(_) => {
+                // Reached only when something calls the sync dispatcher
+                // directly. Queue it so the async dispatcher runs it.
+                self.command_queue.push(
+                    QueuedCommand::SlashCommand(cmd.to_string()),
+                    CommandPriority::Normal,
+                );
+            }
+            CommandHandler::Sync(handler) => match handler {
+            SyncCommand::Clear => {
                 if let Some(s) = self.active_session_mut() {
                     s.messages.clear();
                     s.streaming_response = None;
@@ -265,17 +318,11 @@ impl App {
                 let m = crate::tr!(self, "cmd-buffer-cleared").to_string();
                 self.push_system_message(m);
             }
-            "/new" | "/n" => {
+            SyncCommand::New => {
                 let m = crate::tr!(self, "cmd-new-session-ready").to_string();
                 self.start_new_session(Some(m.as_str()));
             }
-            "/compact" | "/cmp" => {
-                self.command_queue.push(
-                    QueuedCommand::SlashCommand(cmd.to_string()),
-                    CommandPriority::High,
-                );
-            }
-            "/mode" | "/m" => {
+            SyncCommand::Mode => {
                 let msg = match parts
                     .get(1)
                     .map(|m| (*m, super::session_mode::canonical_mode(m)))
@@ -296,7 +343,9 @@ impl App {
                             .to_string()
                     }
                     Some((other, None)) => {
-                        crate::tr!(self, "cmd-mode-invalid", mode = other).to_string()
+                        let modes = crate::tui::session_mode::PICKER_MODES.join(", ");
+                        crate::tr!(self, "cmd-mode-invalid", mode = other, modes = modes)
+                            .to_string()
                     }
                     None => {
                         self.open_mode_picker();
@@ -318,7 +367,9 @@ impl App {
                     }
                 }
             }
-            "/model" | "/lm" => {
+            SyncCommand::Model => {
+                // The setter adds the next-turn note only when the model or
+                // provider really changed; opening the picker changed nothing.
                 let msg = match parts.get(1) {
                     Some(model) if !model.trim().is_empty() => {
                         self.set_model_for_current_connection(model.trim())
@@ -327,7 +378,7 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
-            "/effort" | "/e" => {
+            SyncCommand::Effort => {
                 let msg = match parts.get(1).copied() {
                     Some(value) if !value.trim().is_empty() => {
                         self.set_reasoning_effort_for_current_connection(Some(value))
@@ -336,16 +387,17 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
-            "/search" | "/s" => {
+            SyncCommand::Search => {
                 let msg =
                     self.search_providers_command(parts.get(1).copied(), parts.get(2).copied());
                 self.push_system_message(msg);
             }
-            "/provider" | "/p" => {
+            SyncCommand::Provider => {
                 // Snapshot-backed: which arm even runs (server vs direct)
                 // must match THIS process's own connection.
+                let identity_before = provider_model_identity(self);
                 let connection_mode = self.resolved_connection_mode_snapshot();
-                let msg = match (connection_mode.as_str(), parts.get(1).copied()) {
+                let mut msg = match (connection_mode.as_str(), parts.get(1).copied()) {
                     ("server", None) => self.open_provider_picker(),
                     ("server", Some("models")) => {
                         let server_url = self.resolved_server_url_snapshot();
@@ -360,7 +412,7 @@ impl App {
                             });
                         match active_provider_id
                             .ok_or_else(|| {
-                                "No se pudo resolver el provider activo del server.".to_string()
+                                crate::tr!(self, "provider-server-no-active").to_string()
                             })
                             .and_then(|provider_id| {
                                 Self::refresh_server_backend_models(&server_url, &provider_id)
@@ -391,20 +443,22 @@ impl App {
                                     } else {
                                         String::new()
                                     };
-                                    format!(
-                                        "Modelos anunciados por {}\nBase URL: {}\n{}{}\n\nUsa /model <id> para activar uno.",
-                                        provider_kind_label(&provider.provider),
-                                        provider.base_url,
-                                        preview,
-                                        suffix
+                                    crate::tr!(
+                                        self,
+                                        "provider-models-server-header",
+                                        provider = provider_kind_label(&provider.provider),
+                                        url = provider.base_url,
+                                        preview = preview,
+                                        suffix = suffix
                                     )
+                                    .to_string()
                                 } else {
                                     crate::tr!(self, "model-picker-active-provider-not-found")
                                         .to_string()
                                 }
                             }
                             Err(error) => {
-                                format!("No se pudieron leer los modelos del server: {}", error)
+                                crate::tr!(self, "provider-server-models-failed", error = error).to_string()
                             }
                         }
                     }
@@ -465,7 +519,7 @@ impl App {
                                 }
                             }
                             Err(error) => {
-                                format!("No se pudo leer el estado del server: {}", error)
+                                crate::tr!(self, "provider-server-state-failed", error = error).to_string()
                             }
                         }
                     }
@@ -490,28 +544,31 @@ impl App {
                         match oracle_id {
                             None => {
                                 let status = match current {
-                                    Some(ref id) => format!("Oracle provider: {}", id),
+                                    Some(ref id) => crate::tr!(self, "provider-oracle-active", id = id).to_string(),
                                     None => {
-                                        "Oracle provider: no configurado (deshabilitado)".into()
+                                        crate::tr!(self, "provider-oracle-none").to_string()
                                     }
                                 };
                                 if available.is_empty() {
                                     status
                                 } else {
-                                    format!(
-                                        "{}\n\nProviders disponibles:\n{}\n\n/provider oracle <id>  — activar\n/provider oracle clear — deshabilitar",
-                                        status, available
+                                    crate::tr!(
+                                        self,
+                                        "provider-oracle-help",
+                                        status = status,
+                                        available = available
                                     )
+                                    .to_string()
                                 }
                             }
                             Some("clear") | Some("none") | Some("disable") => {
                                 match Self::update_server_backend_routes(&server_url, None) {
                                     Ok(updated) => {
                                         self.update_server_backend_cache(updated);
-                                        "Oracle provider deshabilitado.".into()
+                                        crate::tr!(self, "provider-oracle-disabled").to_string()
                                     }
                                     Err(error) => {
-                                        format!("No se pudo deshabilitar el oracle: {}", error)
+                                        crate::tr!(self, "provider-oracle-disable-failed", error = error).to_string()
                                     }
                                 }
                             }
@@ -526,22 +583,22 @@ impl App {
                                             .configured_oracle_provider_id
                                             .as_deref()
                                             .unwrap_or(id.trim());
-                                        format!("Oracle provider configurado: {}", configured)
+                                        crate::tr!(self, "provider-oracle-set", id = configured).to_string()
                                     }
                                     Err(error) => {
-                                        format!("No se pudo configurar el oracle: {}", error)
+                                        crate::tr!(self, "provider-oracle-set-failed", error = error).to_string()
                                     }
                                 }
                             }
                             _ => {
-                                "Usa /provider oracle <provider_id> o /provider oracle clear".into()
+                                crate::tr!(self, "provider-oracle-usage").to_string()
                             }
                         }
                     }
                     ("server", Some("api-key")) => {
                         let api_key = parts.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
                         if api_key.trim().is_empty() {
-                            "Usa /provider api-key <token|clear>".to_string()
+                            crate::tr!(self, "provider-api-key-usage-server").to_string()
                         } else {
                             let server_url = self.resolved_server_url_snapshot();
                             let provider_id = self
@@ -574,23 +631,27 @@ impl App {
                                                 self.update_server_backend_cache(updated);
                                             }
                                             if key.is_empty() {
-                                                format!(
-                                                    "API key eliminada del provider '{}'.",
-                                                    provider_id
+                                                crate::tr!(
+                                                    self,
+                                                    "provider-api-key-removed",
+                                                    provider = provider_id
                                                 )
+                                                .to_string()
                                             } else {
-                                                format!(
-                                                    "API key actualizada para el provider '{}'.",
-                                                    provider_id
+                                                crate::tr!(
+                                                    self,
+                                                    "provider-api-key-updated",
+                                                    provider = provider_id
                                                 )
+                                                .to_string()
                                             }
                                         }
                                         Err(error) => {
-                                            format!("No se pudo actualizar la API key: {}", error)
+                                            crate::tr!(self, "provider-api-key-update-failed", error = error).to_string()
                                         }
                                     }
                                 }
-                                None => "No se pudo resolver el provider activo del server.".into(),
+                                None => crate::tr!(self, "provider-server-no-active").to_string(),
                             }
                         }
                     }
@@ -615,20 +676,20 @@ impl App {
                                 match Self::remove_server_provider(&server_url, &provider_id) {
                                     Ok(updated) => {
                                         self.update_server_backend_cache(updated);
-                                        format!(
-                                            "Provider '{}' desconectado del server.",
-                                            provider_id
-                                        )
+                                        crate::tr!(self, "provider-disconnected", label = provider_id).to_string()
                                     }
                                     Err(error) => {
-                                        format!(
-                                            "No se pudo desconectar '{}': {}",
-                                            provider_id, error
+                                        crate::tr!(
+                                            self,
+                                            "provider-disconnect-failed",
+                                            provider = provider_id,
+                                            error = error
                                         )
+                                        .to_string()
                                     }
                                 }
                             }
-                            None => "No se pudo resolver el provider a desconectar.".into(),
+                            None => crate::tr!(self, "provider-disconnect-no-provider").to_string(),
                         }
                     }
                     ("server", Some("add" | "custom")) => {
@@ -636,7 +697,7 @@ impl App {
                         let base_url = parts.get(3).map(|value| value.trim()).unwrap_or("");
                         let model = parts.get(4).map(|value| value.trim()).unwrap_or("");
                         if provider_id.is_empty() || base_url.is_empty() || model.is_empty() {
-                            "Usa /provider add <id> <base_url> <model> [label] [--api-key TOKEN | --api-key-env ENV] [--provider openai_compat|anthropic_compat]".into()
+                            crate::tr!(self, "provider-add-usage").to_string()
                         } else {
                             let mut label_parts = Vec::new();
                             let mut api_key: Option<String> = None;
@@ -735,74 +796,80 @@ impl App {
                                     &updated.active_provider_id,
                                     updated.active_model.as_deref(),
                                 );
-                                format!(
-                                    "Provider activo en server: {}\nModelo: {}",
-                                    Self::server_provider_display_name(&updated),
-                                    updated.active_model.unwrap_or_else(|| "—".into())
+                                crate::tr!(
+                                    self,
+                                    "provider-active-server",
+                                    provider = Self::server_provider_display_name(&updated),
+                                    model = updated.active_model.unwrap_or_else(|| "—".into())
                                 )
+                                .to_string()
                             }
                             Err(error) => {
-                                format!("No se pudo cambiar el provider del server: {}", error)
+                                crate::tr!(self, "provider-change-server-failed", error = error).to_string()
                             }
                         }
                     }
                     (_, None) => self.open_provider_picker(),
                     (_, Some("models")) => match self.active_provider_config_snapshot() {
                         Ok(provider_config) => {
-                            match tokio::task::block_in_place(|| {
-                                tokio::runtime::Handle::current()
-                                    .block_on(fetch_openai_compat_models(&provider_config))
-                            }) {
-                                Ok(models) => {
-                                    let preview = models
-                                        .iter()
-                                        .take(20)
-                                        .map(|model| format!("  - {}", model))
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    let suffix = if models.len() > 20 {
-                                        let count = models.len() - 20;
-                                        crate::tr!(
-                                            self,
-                                            "provider-models-more-suffix",
-                                            count = count
-                                        )
-                                        .to_string()
-                                    } else {
-                                        String::new()
-                                    };
-                                    format!(
-                                        "Modelos disponibles en {}:\n{}{}\n\nUsa /model <id> para cambiar.",
-                                        provider_config.base_url,
-                                        preview,
-                                        suffix
-                                    )
+                            // Off the UI thread: the fetch used to block the
+                            // whole screen. The answer lands in the session
+                            // that asked, through `poll_models_inbox`.
+                            let Some(session_id) = self.active_session_id.clone() else {
+                                return;
+                            };
+                            let inbox = self.models_inbox.clone();
+                            let lang = self.lang.clone();
+                            let base_url = provider_config.base_url.clone();
+                            let display_url = base_url.clone();
+                            tokio::spawn(async move {
+                                let result = blazer_common::llm::fetch_openai_compat_models(
+                                    &provider_config,
+                                )
+                                .await
+                                .map_err(|error| error.to_string());
+                                let message =
+                                    super::app_provider_picker::provider_models_message(
+                                        &lang, &base_url, result,
+                                    );
+                                if let Ok(mut queue) = inbox.lock() {
+                                    queue.push(super::app_provider_picker::ModelsOutcome {
+                                        session_id,
+                                        message,
+                                    });
                                 }
-                                Err(error) => {
-                                    format!("No se pudieron consultar modelos: {}", error)
-                                }
-                            }
+                            });
+                            crate::tr!(
+                                self,
+                                "provider-models-fetching",
+                                provider = display_url
+                            )
+                            .to_string()
                         }
-                        Err(error) => format!("Configura primero el provider: {}", error),
+                        Err(error) => {
+                            crate::tr!(self, "provider-not-configured-error", error = error).to_string()
+                        }
                     },
                     (_, Some("endpoint")) | (_, Some("base-url")) => {
                         let endpoint = parts.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
                         if endpoint.trim().is_empty() {
-                            "Usa /provider endpoint <url>".to_string()
+                            crate::tr!(self, "provider-endpoint-usage").to_string()
                         } else {
                             match self.update_client_connection(|connection| {
                                 connection.mode = Some("direct".into());
                                 connection.base_url = Some(endpoint.trim().to_string());
                             }) {
                                 Ok(path) => {
-                                    format!(
-                                        "Endpoint directo guardado en {}: {}",
-                                        path,
-                                        endpoint.trim()
+                                    crate::tr!(
+                                        self,
+                                        "provider-endpoint-saved",
+                                        path = path,
+                                        url = endpoint.trim()
                                     )
+                                    .to_string()
                                 }
                                 Err(error) => {
-                                    format!("No se pudo guardar el endpoint: {}", error)
+                                    crate::tr!(self, "provider-endpoint-failed", error = error).to_string()
                                 }
                             }
                         }
@@ -810,16 +877,12 @@ impl App {
                     (_, Some("api-key")) => {
                         let api_key = parts.iter().skip(2).copied().collect::<Vec<_>>().join(" ");
                         if api_key.trim().is_empty() {
-                            "Usa /provider api-key <token>".to_string()
+                            crate::tr!(self, "provider-api-key-usage-direct").to_string()
                         } else {
                             // Snapshot-backed: the provider/namespace this key
                             // gets filed under is THIS process's own.
-                            match Ok::<_, String>(self.connection_snapshot.clone()) {
-                                Err(error) => {
-                                    format!("No se pudo leer la config actual: {}", error)
-                                }
-                                Ok(connection) => {
-                                    if let Some(provider_id) = connection
+                            let connection = self.connection_snapshot.clone();
+                            if let Some(provider_id) = connection
                                         .provider
                                         .clone()
                                         .filter(|value| !value.trim().is_empty())
@@ -837,8 +900,7 @@ impl App {
                                                 &provider_id,
                                             )
                                         } else {
-                                            store_provider_api_key(
-                                                &auth_namespace,
+                                            self.store_key_for_service(
                                                 &provider_id,
                                                 api_key.trim(),
                                             )
@@ -856,20 +918,24 @@ impl App {
                                                             api_key.trim().to_lowercase().as_str(),
                                                             "clear" | "none" | "remove"
                                                         ) {
-                                                            format!(
-                                                        "Credencial eliminada de {} para {}. Config actualizada en {}",
-                                                        auth_path.display(),
-                                                        provider_id,
-                                                        config_path
-                                                    )
+                                                            crate::tr!(
+                                                                self,
+                                                                "provider-key-cleared",
+                                                                path = auth_path.display(),
+                                                                provider = provider_id,
+                                                                config = config_path
+                                                            )
+                                                            .to_string()
                                                         } else {
-                                                            format!(
-                                                        "API key guardada en {} bajo {}:{} y activada desde {}",
-                                                        auth_path.display(),
-                                                        auth_namespace,
-                                                        provider_id,
-                                                        config_path
-                                                    )
+                                                            crate::tr!(
+                                                                self,
+                                                                "provider-key-saved",
+                                                                path = auth_path.display(),
+                                                                namespace = auth_namespace,
+                                                                provider = provider_id,
+                                                                config = config_path
+                                                            )
+                                                            .to_string()
                                                         }
                                                     }
                                                     Err(error) => {
@@ -885,17 +951,14 @@ impl App {
                                                 }
                                             }
                                             Err(error) => {
-                                                format!("No se pudo guardar la API key: {}", error)
+                                                crate::tr!(self, "provider-key-save-failed", error = error).to_string()
                                             }
                                         }
                                     } else {
-                                        "Configura primero /provider <id> antes de guardar la API key."
-                                            .to_string()
+                                        crate::tr!(self, "provider-key-no-provider").to_string()
                                     }
-                                }
                             }
                         }
-                    }
                     (_, Some("api-key-env")) => match parts.get(2) {
                         Some(var_name) if !var_name.trim().is_empty() => {
                             match self.update_client_connection(|connection| {
@@ -903,17 +966,19 @@ impl App {
                                 connection.api_key = None;
                                 connection.api_key_env = Some(var_name.trim().to_string());
                             }) {
-                                Ok(path) => format!(
-                                    "API key via env var {} guardada en {}",
-                                    var_name.trim(),
-                                    path
-                                ),
+                                Ok(path) => crate::tr!(
+                                    self,
+                                    "provider-key-env-saved",
+                                    var = var_name.trim(),
+                                    path = path
+                                )
+                                .to_string(),
                                 Err(error) => {
-                                    format!("No se pudo guardar api_key_env: {}", error)
+                                    crate::tr!(self, "provider-key-env-failed", error = error).to_string()
                                 }
                             }
                         }
-                        _ => "Usa /provider api-key-env <ENV_VAR>".to_string(),
+                        _ => crate::tr!(self, "provider-key-env-usage").to_string(),
                     },
                     (_, Some("remote")) => match (parts.get(2), parts.get(3)) {
                         (Some(provider), Some(api_key))
@@ -928,7 +993,7 @@ impl App {
                                 .auth_namespace
                                 .clone()
                                 .unwrap_or_else(|| "tui".into());
-                            match store_provider_api_key(&auth_namespace, &provider_trimmed, api_key.trim()) {
+                            match self.store_key_for_service(&provider_trimmed, api_key.trim()) {
                                 Ok(auth_path) => match self.update_client_connection(|connection| {
                                     connection.mode = Some("direct".into());
                                     connection.provider = Some(provider_trimmed.clone());
@@ -948,14 +1013,16 @@ impl App {
                                         }
                                     }
                                 }) {
-                                    Ok(config_path) => format!(
-                                        "Provider remoto {} guardado en {} y credencial almacenada en {} bajo {}:{}",
-                                        provider.trim(),
-                                        config_path,
-                                        auth_path.display(),
-                                        auth_namespace,
-                                        provider_trimmed
-                                    ),
+                                    Ok(config_path) => crate::tr!(
+                                        self,
+                                        "provider-remote-saved",
+                                        provider = provider.trim(),
+                                        config = config_path,
+                                        path = auth_path.display(),
+                                        namespace = auth_namespace,
+                                        id = provider_trimmed
+                                    )
+                                    .to_string(),
                                     Err(error) => {
                                         let path = auth_path.display().to_string();
                                         crate::tr!(
@@ -968,11 +1035,11 @@ impl App {
                                     }
                                 },
                                 Err(error) => {
-                                    format!("No se pudo guardar provider remoto: {}", error)
+                                    crate::tr!(self, "provider-remote-failed", error = error).to_string()
                                 }
                             }
                         }
-                        _ => "Usa /provider remote <provider> <api-key>".to_string(),
+                        _ => crate::tr!(self, "provider-remote-usage").to_string(),
                     },
                     (_, Some("local")) => match parts.get(2) {
                         Some(provider) if !provider.trim().is_empty() => {
@@ -998,17 +1065,19 @@ impl App {
                                     }
                                 }
                             }) {
-                                Ok(path) => format!(
-                                    "Provider local {} guardado en {}",
-                                    provider.trim(),
-                                    path
-                                ),
+                                Ok(path) => crate::tr!(
+                                    self,
+                                    "provider-local-saved",
+                                    provider = provider.trim(),
+                                    path = path
+                                )
+                                .to_string(),
                                 Err(error) => {
-                                    format!("No se pudo guardar provider local: {}", error)
+                                    crate::tr!(self, "provider-local-failed", error = error).to_string()
                                 }
                             }
                         }
-                        _ => "Usa /provider local <provider>".to_string(),
+                        _ => crate::tr!(self, "provider-local-usage").to_string(),
                     },
                     (_, Some(provider_name)) => {
                         let provider_trimmed = provider_name.trim().to_string();
@@ -1066,16 +1135,23 @@ impl App {
                                 // vez" is not something anyone should have to
                                 // know.
                                 self.refresh_declared_contexts();
-                                format!(
-                                    "Provider activo: {}  —  guardado en {}",
-                                    provider_name.trim(),
-                                    path
+                                crate::tr!(
+                                    self,
+                                    "provider-active-direct",
+                                    provider = provider_name.trim(),
+                                    path = path
                                 )
+                                .to_string()
                             }
-                            Err(error) => format!("No se pudo guardar el provider: {}", error),
+                            Err(error) => crate::tr!(self, "provider-save-failed", error = error).to_string(),
                         }
                     }
                 };
+                if self.is_agent_busy()
+                    && provider_model_identity(self) != identity_before
+                {
+                    msg.push_str(&next_turn_note(&self.lang, true));
+                }
                 if let Some(s) = self.active_session_mut() {
                     s.messages.push(ChatMessage {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -1089,34 +1165,36 @@ impl App {
                     });
                 }
             }
-            "/apiformat" | "/af" => {
+            SyncCommand::Apiformat => {
                 let msg = match parts.get(1).copied() {
                     Some(fmt) if matches!(fmt.to_lowercase().as_str(), "openai" | "anthropic") => {
                         let fmt_lower = fmt.to_lowercase();
                         match self.update_client_connection(|connection| {
                             connection.api_format = Some(fmt_lower.clone());
                         }) {
-                            Ok(path) => {
-                                format!("Formato de API: {}  —  guardado en {}", fmt_lower, path)
+                            Ok(path) => crate::tr!(
+                                self,
+                                "apiformat-saved",
+                                format = fmt_lower,
+                                path = path
+                            )
+                            .to_string(),
+                            Err(error) => {
+                                crate::tr!(self, "apiformat-save-failed", error = error).to_string()
                             }
-                            Err(error) => format!("No se pudo guardar el formato: {}", error),
                         }
                     }
-                    Some(other) => format!(
-                        "Formato '{}' desconocido. Opciones: openai | anthropic",
-                        other
-                    ),
+                    Some(other) => {
+                        crate::tr!(self, "apiformat-unknown", format = other).to_string()
+                    }
                     None => {
                         let current = self.resolved_api_format_snapshot();
-                        format!(
-                            "Formato actual: {}  —  Usa /apiformat openai o /apiformat anthropic",
-                            current
-                        )
+                        crate::tr!(self, "apiformat-current", format = current).to_string()
                     }
                 };
                 self.push_system_message(msg);
             }
-            "/server" | "/srv" => {
+            SyncCommand::Server => {
                 // `/server on` switches to server mode with the address already
                 // saved, instead of making the user type it again. The full
                 // story is in `server_command`.
@@ -1134,41 +1212,41 @@ impl App {
                     });
                 }
             }
-            "/usage" | "/uso" => {
+            SyncCommand::Usage => {
                 let message = self.usage_report();
                 self.push_system_message(message);
             }
-            "/status" | "/st" => {
+            SyncCommand::Status => {
                 self.open_status_modal();
             }
-            "/recap" | "/rc" => {
+            SyncCommand::Recap => {
                 self.start_recap();
             }
-            "/key" | "/k" => {
+            SyncCommand::Key => {
                 self.start_key_entry(&parts[1..]);
             }
-            "/probe" | "/pb" => {
+            SyncCommand::Probe => {
                 self.start_probe(&parts[1..]);
             }
-            "/todo" | "/todos" => {
+            SyncCommand::Todo => {
                 let message = self.todo_command(&parts[1..]);
                 self.push_system_message(message);
             }
-            "/skill" | "/skills" => {
+            SyncCommand::Skill => {
                 let message = self.skill_command(&parts[1..]);
                 self.push_system_message(message);
             }
-            "/permisos" | "/permissions" | "/perm" => {
+            SyncCommand::Permissions => {
                 let args = parts[1..].join(" ");
                 let m = self.permissions_command(&args);
                 self.push_system_message(m);
             }
-            "/extras" | "/ext" | "/conectores" | "/connectors" => {
+            SyncCommand::Extras => {
                 let args = parts[1..].join(" ");
                 let m = self.extras_command(&args);
                 self.push_system_message(m);
             }
-            "/cost" | "/spend" => match parts.get(1).copied() {
+            SyncCommand::Cost => match parts.get(1).copied() {
                 // The export stays a one-line answer; everything else is the
                 // screen.
                 Some("csv") => {
@@ -1179,35 +1257,50 @@ impl App {
                     self.open_cost_modal(super::app_cost_modal::CostView::Conversation)
                 }
                 Some("accounts") => self.open_cost_modal(super::app_cost_modal::CostView::Accounts),
-                _ => self.open_cost_modal(super::app_cost_modal::CostView::Models),
+                Some(other) => {
+                    let message = crate::tr!(self, "cmd-cost-unknown-arg", arg = other).to_string();
+                    self.push_system_message(message);
+                }
+                None => self.open_cost_modal(super::app_cost_modal::CostView::Models),
             },
-            "/thinking" | "/t" => {
-                if let Some(s) = self.active_session_mut() {
+            SyncCommand::Thinking => {
+                let key = if let Some(s) = self.active_session_mut() {
                     s.show_thinking = !s.show_thinking;
+                    Some(if s.show_thinking {
+                        "cmd-thinking-on"
+                    } else {
+                        "cmd-thinking-off"
+                    })
+                } else {
+                    None
+                };
+                if let Some(key) = key {
+                    let message = crate::tui::i18n::t_simple(&self.lang, key).to_string();
+                    self.push_system_message(message);
                 }
             }
-            "/attach" | "/att" => {
+            SyncCommand::Attach => {
                 let path_arg = parts.get(1).copied();
                 match attach_image(path_arg) {
                     Ok(path) => self.attach_image_at_cursor(path),
                     Err(e) => self.push_system_message(e),
                 }
             }
-            "/sessions" | "/ls" => {
+            SyncCommand::Sessions => {
                 let message = self.open_session_picker();
                 if !message.trim().is_empty() {
                     self.push_system_message(message);
                 }
             }
-            "/revert" | "/rv" => {
+            SyncCommand::Revert => {
                 if let Err(error) = self.open_revert_picker() {
                     self.push_system_message(error);
                 }
             }
-            "/models" | "/mods" => {
+            SyncCommand::Models => {
                 self.open_task_models_modal();
             }
-            "/generation" | "/gen" => match parts.get(1).copied() {
+            SyncCommand::Generation => match parts.get(1).copied() {
                 // `/gen key` files the fal key (the one generation needs);
                 // `/gen key openrouter` another service's.
                 Some("key") => {
@@ -1216,26 +1309,17 @@ impl App {
                 }
                 _ => self.open_generation_tiers_modal(),
             },
-            "/agents" | "/ag" => match (parts.get(1).copied(), parts.get(2).copied()) {
+            SyncCommand::Agents => match (parts.get(1).copied(), parts.get(2).copied()) {
                 (Some("new"), _) => {
                     self.open_agents_list();
                     self.open_agent_new_from_list();
                 }
                 (Some("delete"), Some(name)) => {
-                    let name = name.to_string();
-                    let path = crate::tui::agents_config_io::config_path();
-                    match crate::tui::agents_config_io::remove_profile_from_path(&path, &name) {
-                        Ok(()) => self.push_system_message(format!(
-                            "Profile '{}' deleted from {}",
-                            name,
-                            path.display()
-                        )),
-                        Err(e) => self.push_system_message(format!("/agents delete: {}", e)),
-                    }
+                    self.confirm_agent_delete(name);
                 }
                 _ => self.open_agents_list(),
             },
-            "/ask" | "/a" => match parse_ask_command(cmd) {
+            SyncCommand::Ask => match parse_ask_command(cmd) {
                 Ok((profile, question)) => {
                     let message = build_ask_message(&profile, &question);
                     let priority = if self.is_agent_busy() {
@@ -1248,22 +1332,21 @@ impl App {
                 }
                 Err(error) => self.push_system_message(error),
             },
-            "/goal" | "/g" if parts.len() == 1 => {
+            SyncCommand::Goal if parts.len() == 1 => {
                 let m = self.goal_status_command(false);
                 self.push_system_message(m);
             }
-            "/goal" | "/g"
+            SyncCommand::Goal
                 if parts.len() == 2 && matches!(parts[1], "clear" | "stop" | "off" | "cancel") =>
             {
                 let m = self.goal_status_command(true);
                 self.push_system_message(m);
             }
-            "/goal" | "/g" => match parse_goal_command(cmd) {
+            SyncCommand::Goal => match parse_goal_command(cmd) {
                 Ok(objective) => {
                     if self.active_goal_objective.is_some() {
-                        self.push_system_message(
-                            "Reemplazando el objetivo activo anterior.".to_string(),
-                        );
+                        let message = crate::tr!(self, "goal-replacing").to_string();
+                        self.push_system_message(message);
                     }
                     let message = build_goal_activation_message(&objective);
                     let priority = if self.is_agent_busy() {
@@ -1274,22 +1357,23 @@ impl App {
                     self.command_queue
                         .push(QueuedCommand::UserMessage(message), priority);
                 }
-                Err(error) => self.push_system_message(error),
+                Err(_) => {
+                    let message = crate::tr!(self, "goal-usage").to_string();
+                    self.push_system_message(message);
+                }
             },
-            "/computer-use" | "/cu" => {
+            SyncCommand::ComputerUse => {
                 if blazer_core::tools::computer_use::is_computer_use_enabled() {
                     blazer_core::tools::computer_use::disable_computer_use();
-                    self.push_system_message(
-                        "Computer-use tools DISABLED (screenshot, mouse, keyboard).".to_string(),
-                    );
+                    let message = crate::tr!(self, "cmd-computer-use-disabled").to_string();
+                    self.push_system_message(message);
                 } else {
                     blazer_core::tools::computer_use::enable_computer_use();
-                    self.push_system_message(
-                        "Computer-use tools ENABLED (screenshot, mouse, keyboard).".to_string(),
-                    );
+                    let message = crate::tr!(self, "cmd-computer-use-enabled").to_string();
+                    self.push_system_message(message);
                 }
             }
-            "/browser" | "/br" => {
+            SyncCommand::Browser => {
                 if blazer_core::tools::browser::is_browser_enabled() {
                     blazer_core::tools::browser::disable_browser();
                     let m = crate::tr!(self, "cmd-browser-disabled").to_string();
@@ -1303,7 +1387,7 @@ impl App {
             // The master skills switch. OFF is not a filter: `build_skills_prompt`
             // is never called, so the index never reaches the system prompt and
             // the agent has no idea skills exist. The messages say exactly that.
-            "/sk" => {
+            SyncCommand::Sk => {
                 use crate::tui::utils::{parse_skills_command, SkillsCommand};
                 let msg = match parse_skills_command(cmd) {
                     SkillsCommand::Status => {
@@ -1330,7 +1414,7 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
-            "/exa" => {
+            SyncCommand::Exa => {
                 use crate::tui::utils::{mask_secret, parse_exa_command, ExaCommand};
                 let namespace = self
                     .connection_snapshot
@@ -1339,8 +1423,7 @@ impl App {
                     .unwrap_or_else(|| "tui".to_string());
                 match parse_exa_command(cmd) {
                     ExaCommand::Set(key) => {
-                        match blazer_common::store_provider_api_key(
-                            &namespace,
+                        match self.store_key_for_service(
                             blazer_common::EXA_PROVIDER_ID,
                             key.trim(),
                         ) {
@@ -1385,22 +1468,21 @@ impl App {
                                 .ok()
                                 .filter(|v| !v.trim().is_empty())
                                 .is_some();
-                        let status = if configured {
-                            "configurada"
+                        let state = if configured {
+                            crate::tr!(self, "exa-configured").to_string()
                         } else {
-                            "sin configurar"
+                            crate::tr!(self, "exa-not-configured").to_string()
                         };
-                        self.push_system_message(format!(
-                            "Exa: {}.  Uso: /exa <api-key>  |  /exa clear",
-                            status
-                        ));
+                        let message =
+                            crate::tr!(self, "exa-status", state = state).to_string();
+                        self.push_system_message(message);
                     }
                 }
             }
-            "/help" | "/h" | "/?" => {
+            SyncCommand::Help => {
                 self.open_help_modal();
             }
-            "/rename" | "/rn" => {
+            SyncCommand::Rename => {
                 let new_title = if parts.len() > 1 {
                     parts[1..].join(" ")
                 } else {
@@ -1417,7 +1499,7 @@ impl App {
                     self.push_system_message(message);
                 }
             }
-            "/theme" | "/th" => {
+            SyncCommand::Theme => {
                 let msg = match parts.get(1).copied() {
                     Some(name) if !name.trim().is_empty() => self.set_active_theme(name.trim()),
                     // P13 — no args opens the picker modal (live preview);
@@ -1429,12 +1511,12 @@ impl App {
             // Easter egg: replay the startup Matrix rain for a couple of
             // seconds. Registered in COMMANDS (with /mx alias) so it never
             // leaks to the LLM as a plain user message.
-            "/matrix" | "/mx" => {
+            SyncCommand::Matrix => {
                 if self.startup_complete {
                     self.matrix_started = Some(Instant::now());
                 }
             }
-            "/lang" | "/language" => match parts.get(1).copied() {
+            SyncCommand::Lang => match parts.get(1).copied() {
                 Some("en") => {
                     self.lang = i18n::lang_en();
                     let m = crate::tr!(self, "cmd-lang-changed-en").to_string();
@@ -1445,7 +1527,11 @@ impl App {
                     let m = crate::tr!(self, "cmd-lang-changed-es").to_string();
                     self.push_system_message(m);
                 }
-                _ => {
+                Some(other) => {
+                    let m = crate::tr!(self, "cmd-lang-unknown", arg = other).to_string();
+                    self.push_system_message(m);
+                }
+                None => {
                     let current = if self.lang == i18n::lang_en() {
                         "en"
                     } else {
@@ -1455,21 +1541,7 @@ impl App {
                     self.push_system_message(m);
                 }
             },
-            // Reaching this means the router resolved the command — so it has a
-            // row in COMMANDS and the menu offered it — and then no arm ran it.
-            // `every_listed_command_reaches_a_dispatcher_arm` is what keeps that
-            // from shipping; this is what makes it visible if it ever does,
-            // instead of the command quietly doing nothing.
-            unhandled => {
-                tracing::warn!(
-                    target: "blazer::commands",
-                    command = unhandled,
-                    "resolved slash command with no handler"
-                );
-                self.push_system_message(format!(
-                    "{unhandled} is listed but has no handler — please report it."
-                ));
-            }
+            },
         }
         self.save_history();
     }
@@ -1828,5 +1900,216 @@ mod rename_tests {
             Some("Nuevo titulo"),
             "the header shows the new title"
         );
+    }
+}
+
+#[cfg(test)]
+mod next_turn_tests {
+    use super::*;
+    use crate::tui::i18n::{lang_en, lang_es};
+
+    #[test]
+    fn the_note_is_silent_when_idle_and_translated_when_busy() {
+        assert!(next_turn_note(&lang_es(), false).is_empty());
+        assert!(next_turn_note(&lang_es(), true).contains("siguiente turno"));
+        assert!(next_turn_note(&lang_en(), true).contains("next turn"));
+    }
+
+    #[test]
+    fn a_mid_turn_model_change_does_not_move_the_header() {
+        let mut app = App::default();
+        app.turn_model_label = Some("modelo-viejo".into());
+        app.status = AppStatus::Generating;
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("proveedor".into());
+        app.connection_snapshot.model = Some("modelo-nuevo".into());
+
+        assert_eq!(
+            app.active_model_provider_label(),
+            "modelo-viejo",
+            "the header must describe the turn in flight"
+        );
+    }
+
+    /// `/model` with no argument only opens the selector. It used to get the
+    /// next-turn note anyway, which was a lie: nothing had changed yet.
+    #[test]
+    fn opening_the_model_picker_mid_turn_does_not_announce_a_change() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.status = AppStatus::Generating;
+        app.handle_command("/model");
+
+        let text = app
+            .active_session()
+            .map(|session| {
+                session
+                    .messages
+                    .iter()
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        assert!(!text.contains("siguiente turno"), "{text}");
+    }
+
+    #[test]
+    fn the_identity_sees_a_real_provider_change() {
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("uno".into());
+        app.connection_snapshot.model = Some("m1".into());
+        let before = provider_model_identity(&app);
+        app.connection_snapshot.provider = Some("dos".into());
+        assert_ne!(provider_model_identity(&app), before);
+    }
+}
+
+#[cfg(test)]
+mod argument_error_tests {
+    use super::*;
+
+    fn last_system_message(app: &App) -> String {
+        app.active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_unknown_cost_argument_is_an_error_not_the_models_screen() {
+        let mut app = App::default();
+        app.handle_command("/cost inventado");
+        assert!(app.modal.is_none(), "no screen for an unknown argument");
+        let text = last_system_message(&app);
+        assert!(text.contains("inventado"), "{text}");
+        assert!(text.contains("/cost"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_language_is_an_error_with_the_options() {
+        let mut app = App::default();
+        app.handle_command("/lang fr");
+        let text = last_system_message(&app);
+        assert!(text.contains("fr"), "{text}");
+        assert!(text.contains("es") && text.contains("en"), "{text}");
+    }
+
+    #[test]
+    fn an_invalid_mode_is_an_error_that_lists_the_real_modes() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let before = app.active_session().unwrap().mode.clone();
+        app.handle_command("/mode imposible");
+        let text = last_system_message(&app);
+        assert!(text.contains("imposible"), "{text}");
+        for mode in crate::tui::session_mode::PICKER_MODES {
+            assert!(text.contains(mode), "mode {mode} is missing: {text}");
+        }
+        assert!(
+            text.contains("auto"),
+            "auto was the one the model forgot: {text}"
+        );
+        assert_eq!(app.active_session().unwrap().mode, before);
+    }
+
+    #[test]
+    fn thinking_says_which_state_it_left() {
+        let mut app = App::default();
+        app.handle_command("/thinking");
+        let first = last_system_message(&app);
+        assert!(!first.trim().is_empty(), "changing it must say something");
+        app.handle_command("/thinking");
+        let second = last_system_message(&app);
+        assert!(!second.trim().is_empty());
+        assert_ne!(first, second, "the two states must not read the same");
+    }
+}
+
+#[cfg(test)]
+mod localized_command_texts {
+    use super::*;
+    use crate::tui::i18n::{lang_en, lang_es};
+
+    fn last_message(app: &App) -> String {
+        app.active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn search_speaks_the_ui_language_in_direct_mode() {
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+
+        app.lang = lang_es();
+        let spanish = app.search_providers_command(None, None);
+        app.lang = lang_en();
+        let english = app.search_providers_command(None, None);
+
+        assert!(spanish.contains("modo directo"), "{spanish}");
+        assert!(english.contains("direct mode"), "{english}");
+        assert_ne!(spanish, english);
+    }
+
+    #[test]
+    fn provider_usage_and_apiformat_errors_are_translated() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.handle_command("/provider api-key-env");
+        let spanish = last_message(&app);
+        app.handle_command("/apiformat nada");
+        let spanish_format = last_message(&app);
+        assert!(spanish.contains("Usa /provider api-key-env"), "{spanish}");
+        assert!(spanish_format.contains("desconocido"), "{spanish_format}");
+
+        app.lang = lang_en();
+        app.handle_command("/provider api-key-env");
+        let english = last_message(&app);
+        app.handle_command("/apiformat nada");
+        let english_format = last_message(&app);
+        assert!(english.contains("Use /provider api-key-env"), "{english}");
+        assert!(english_format.contains("Unknown format"), "{english_format}");
+    }
+
+    #[test]
+    fn goal_and_exa_answer_in_the_ui_language() {
+        let mut app = App::default();
+        app.lang = lang_en();
+        app.active_goal_objective = Some("algo".into());
+        app.handle_command("/goal otra cosa");
+        assert!(
+            last_message(&app).contains("Replacing the previous"),
+            "{}",
+            last_message(&app)
+        );
+        app.handle_command("/exa");
+        let exa = last_message(&app);
+        assert!(exa.contains("Exa:"), "{exa}");
+        assert!(exa.contains("Usage: /exa"), "{exa}");
+
+        app.lang = lang_es();
+        app.handle_command("/exa");
+        let exa_es = last_message(&app);
+        assert!(exa_es.contains("Uso: /exa"), "{exa_es}");
+    }
+
+    #[test]
+    fn the_remaining_fixed_texts_exist_in_both_languages() {
+        for key in [
+            "cmd-computer-use-enabled",
+            "cmd-computer-use-disabled",
+            "agent-deleted",
+            "agent-delete-failed",
+            "agent-delete-not-found",
+        ] {
+            let es = crate::tui::i18n::t_simple(&lang_es(), key).to_string();
+            let en = crate::tui::i18n::t_simple(&lang_en(), key).to_string();
+            assert!(!es.starts_with("{missing"), "{key} missing in es");
+            assert!(!en.starts_with("{missing"), "{key} missing in en");
+            assert_ne!(es, en, "{key} is not translated");
+        }
     }
 }

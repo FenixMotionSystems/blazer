@@ -132,6 +132,29 @@ impl App {
         }
     }
 
+    /// The effort the model will actually use, as a label ("auto" when unset).
+    /// Read from the snapshot/state, not disk, so a mid-turn comparison is
+    /// about this process's own settings.
+    fn current_reasoning_effort_value(&self) -> String {
+        if self.resolved_connection_mode_snapshot() == "server" {
+            self.server_backend_state
+                .as_ref()
+                .and_then(|state| {
+                    state
+                        .providers
+                        .iter()
+                        .find(|provider| provider.id == state.active_provider_id)
+                        .and_then(|provider| provider.reasoning_effort_for_active_model())
+                })
+                .unwrap_or_else(|| "auto".into())
+        } else {
+            self.connection_snapshot
+                .reasoning_effort
+                .clone()
+                .unwrap_or_else(|| "auto".into())
+        }
+    }
+
     /// Resolves (provider_id, model) for reasoning-effort capability lookups
     /// (`valid_efforts_for_provider`), covering both connection modes. Empty
     /// strings when unknown fall back to the generic OpenAI-compatible entry.
@@ -171,6 +194,12 @@ impl App {
         };
 
         let label = effort.as_deref().unwrap_or("auto");
+        let effort_before = self.current_reasoning_effort_value();
+        let next_turn = if self.is_agent_busy() && effort_before != label {
+            super::commands::next_turn_note(&self.lang, true)
+        } else {
+            String::new()
+        };
 
         // Warn if the chosen effort isn't valid for the current provider/model.
         //
@@ -245,11 +274,13 @@ impl App {
                                     Self::server_provider_display_name(&updated),
                                     model
                                 );
-                                if let Some(warn) = provider_warning {
+                                let mut message = if let Some(warn) = provider_warning {
                                     format!("{}{}", base, warn)
                                 } else {
                                     base
-                                }
+                                };
+                                message.push_str(&next_turn);
+                                message
                             }
                             Err(error) => {
                                 format!(
@@ -274,11 +305,13 @@ impl App {
                         "Reasoning effort activo: {}  —  guardado en {}",
                         label, path
                     );
-                    if let Some(warn) = provider_warning {
+                    let mut message = if let Some(warn) = provider_warning {
                         format!("{}{}", base, warn)
                     } else {
                         base
-                    }
+                    };
+                    message.push_str(&next_turn);
+                    message
                 }
                 Err(error) => format!("No se pudo guardar el reasoning effort: {}", error),
             },
@@ -291,7 +324,8 @@ impl App {
             return tr!(self, "model-usage").into_owned();
         }
 
-        let msg = match self.resolved_connection_mode_snapshot().as_str() {
+        let identity_before = super::commands::provider_model_identity(self);
+        let mut msg = match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
                 let server_url = self.resolved_server_url_snapshot();
                 let active_provider_id = self
@@ -366,6 +400,14 @@ impl App {
                 Err(error) => tr!(self, "model-save-failed", error = error).to_string(),
             },
         };
+
+        // A model set while the agent works lands on the next turn; choosing
+        // the same one again is not a change and must not claim one.
+        if self.is_agent_busy()
+            && super::commands::provider_model_identity(self) != identity_before
+        {
+            msg.push_str(&super::commands::next_turn_note(&self.lang, true));
+        }
 
         self.invalidate_max_context_cache();
         if !self.context_is_declared() {
