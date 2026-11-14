@@ -193,6 +193,67 @@ macro_rules! tr {
 mod tests {
     use super::*;
 
+    // `/agents` had every form label hard-coded in English, in both locales.
+    // A missing key now means the form shows `{missing: ...}` in the language
+    // the person is reading.
+    #[test]
+    fn agent_form_keys_resolve_in_both_languages() {
+        let simple = [
+            "agent-form-title-new",
+            "agent-form-title-edit",
+            "agent-form-name",
+            "agent-form-name-readonly",
+            "agent-form-base",
+            "agent-form-provider",
+            "agent-form-model",
+            "agent-form-model-free",
+            "agent-form-description",
+            "agent-form-system-prompt",
+            "agent-form-reasoning-effort",
+            "agent-form-max-iterations",
+            "agent-form-footer",
+            "agent-form-inherit",
+            "agent-form-none",
+            "agent-form-list-title",
+            "agent-form-list-empty",
+            "agent-form-list-footer",
+            "agent-delete-confirm-title",
+            "agent-delete-confirm-body",
+            "agent-delete-confirm-keys",
+            "agent-error-name-required",
+            "agent-error-name-format",
+            "agent-error-name-collision",
+            "agent-error-name-exists",
+            "agent-error-base-required",
+            "agent-error-provider-not-found",
+            "agent-max-iterations-invalid",
+        ];
+        for lang in [lang_es(), lang_en()] {
+            for key in simple {
+                let msg = t_simple(&lang, key);
+                assert!(
+                    !msg.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {msg}"
+                );
+            }
+            for key in ["agent-form-list-count", "agent-delete-confirm-question"] {
+                let msg = t(&lang, key, &[("count", &3u8), ("name", &"barato")]);
+                assert!(
+                    !msg.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {msg}"
+                );
+            }
+        }
+        assert_eq!(
+            t_simple(&lang_es(), "agent-form-title-new"),
+            "Nuevo perfil de agente"
+        );
+        assert_eq!(
+            t_simple(&lang_en(), "agent-form-title-new"),
+            "New agent profile"
+        );
+    }
+
     // Regression: app_server_backend.rs calls `t(&lang, "server-http-status",
     // &[("status", ...)])` at 5 call sites, but the key never made it into
     // either .ftl file — every HTTP-error path showed the literal fallback

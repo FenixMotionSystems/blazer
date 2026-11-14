@@ -213,23 +213,48 @@ provider-custom-api-key = API Key (opcional)
 # Agent config modal
 # ==============================================================================
 agent-name = Name
-agent-description = Description
-agent-system-prompt = System Prompt
+agent-description = Descripción (opcional)
+agent-system-prompt = Prompt de sistema
 agent-base = Base
-agent-provider = Provider (optional)
-agent-max-iterations = Max iterations
-agent-recommended-model = Recommended model
-agent-cancel = Cancel
-agent-save = Save
-agent-delete = Delete
-agent-new = New agent
+agent-provider = Proveedor (opcional)
+agent-max-iterations = Máximo de iteraciones
+agent-recommended-model = Modelo recomendado
+agent-cancel = Cancelar
+agent-save = Guardar
+agent-delete = Borrar
+agent-new = Nuevo agente
 agent-error-name-required = El nombre no puede estar vacío
 agent-error-name-format = El nombre '{ $name }' no se puede usar como identificador
 agent-error-name-collision = '{ $name }' es un tipo de agente incorporado; elige otro nombre
 agent-error-name-exists = Ya existe un perfil con el identificador '{ $name }'
-agent-error-base-required = Base is required
-agent-error-base-not-found = Base '{ $base }' is not a builtin agent type
-agent-error-provider-not-found = Provider '{ $provider }' is not in the catalog
+agent-error-base-required = La base es obligatoria
+agent-error-base-not-found = La base '{ $base }' no es un tipo de agente incorporado
+agent-error-provider-not-found = El proveedor '{ $provider }' no está en el catálogo
+agent-form-title-new = Nuevo perfil de agente
+agent-form-title-edit = Editar perfil de agente
+agent-form-name = Nombre (obligatorio)
+agent-form-name-readonly = Nombre (solo lectura al editar)
+agent-form-base = Base (obligatorio) — ←/→ para cambiar
+agent-form-provider = Proveedor (opcional) — ←/→ para cambiar
+agent-form-model = Modelo (opcional) — ←/→ para cambiar
+agent-form-model-free = Modelo (opcional, texto libre — sin lista de modelos)
+agent-form-description = Descripción (opcional)
+agent-form-system-prompt = Prompt de sistema (opcional)
+agent-form-reasoning-effort = Esfuerzo de razonamiento (opcional: bajo, medio, alto, máximo)
+agent-form-max-iterations = Máximo de iteraciones (opcional, entero)
+agent-form-footer = [Tab] siguiente  [Mayús+Tab] anterior  [Enter] guardar  [Esc] cancelar
+agent-form-inherit = (heredar)
+agent-form-none = (ninguno)
+agent-form-list-title = Perfiles de agente
+agent-form-list-empty = No hay perfiles. Pulsa [n] para crear el primero.
+agent-form-list-count = { $count } perfil(es) definidos
+agent-form-list-footer = [n] nuevo  [d] borrar  [e] editar  [↑↓] navegar  [Esc] cerrar
+agent-delete-confirm-question = ¿Borrar el perfil '{ $name }'?
+agent-delete-confirm-body = Esto quita la sección [agents.<name>] de tu configuración.
+agent-delete-confirm-keys = [Y] confirmar    [N]/[Esc] cancelar
+agent-delete-confirm-title = Borrar perfil
+agent-edit-load-failed = No se pudo cargar el perfil '{ $name }': { $error }
+agent-list-read-failed = /agents: no se pudo leer { $path }: { $error }
 
 # ==============================================================================
 # Model picker
@@ -495,13 +520,13 @@ tool-activity-more = … { $count } más
 # ==============================================================================
 # Agent profiles
 # ==============================================================================
-agent-edit-not-implemented = edit not implemented yet — use external editor for now
-agent-deleted = Profile '{ $name }' deleted
-agent-delete-failed = Delete failed: { $error }
-agent-max-iterations-invalid = Max iterations must be a positive integer
-agent-created = Profile '{ $name }' created at { $path }
-agent-updated = Profile '{ $name }' updated at { $path }
-agent-write-failed = Write failed: { $error }
+agent-edit-not-implemented = editar aún no está implementado — usa un editor externo por ahora
+agent-deleted = Perfil '{ $name }' borrado
+agent-delete-failed = No se pudo borrar: { $error }
+agent-max-iterations-invalid = El máximo de iteraciones debe ser un entero positivo
+agent-created = Perfil '{ $name }' creado en { $path }
+agent-updated = Perfil '{ $name }' actualizado en { $path }
+agent-write-failed = No se pudo escribir: { $error }
 
 # ==============================================================================
 # Run loop — connection messages

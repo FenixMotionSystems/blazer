@@ -9,6 +9,7 @@ use crate::tui::tools_ui::ToolModal;
 use crate::tui::utils::*;
 use crate::tui::App;
 use blazer_core::SessionIndexEntry;
+use crate::tui::i18n;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -4072,17 +4073,19 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(70, 60, f.area());
     app.modal_rendered_area = Some(area);
 
+    let lang = app.lang.clone();
     let modal = match app.modal.as_mut() {
         Some(AppModal::AgentsList(m)) => m,
         _ => return,
     };
+    let t = |key: &str| i18n::t_simple(&lang, key).to_string();
 
     f.render_widget(Clear, area);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" Agent profiles ")
+        .title(format!(" {} ", t("agent-form-list-title")))
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
@@ -4102,9 +4105,14 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .split(inner);
 
     let subtitle = if modal.profiles.is_empty() {
-        String::from("No profiles defined. Press [n] to create the first one.")
+        t("agent-form-list-empty")
     } else {
-        format!("{} profile(s) defined", modal.profiles.len())
+        i18n::t(
+            &lang,
+            "agent-form-list-count",
+            &[("count", &modal.profiles.len())],
+        )
+        .to_string()
     };
     f.render_widget(
         Paragraph::new(subtitle).style(Style::default().fg(theme.fg_dim)),
@@ -4152,8 +4160,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     );
 
     f.render_widget(
-        Paragraph::new("[n] new  [d] delete  [e] edit  [↑↓] navegar  [Esc] cerrar")
-            .style(Style::default().fg(theme.fg_dim)),
+        Paragraph::new(t("agent-form-list-footer")).style(Style::default().fg(theme.fg_dim)),
         chunks[3],
     );
 }
@@ -4162,23 +4169,25 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(70, 80, f.area());
     app.modal_rendered_area = Some(area);
 
+    let lang = app.lang.clone();
     let modal = match app.modal.as_mut() {
         Some(AppModal::AgentNew(m)) => m,
         _ => return,
     };
+    let t = |key: &str| i18n::t_simple(&lang, key).to_string();
 
     f.render_widget(Clear, area);
 
     let is_editing = modal.editing.is_some();
     let title = if is_editing {
-        " Edit agent profile "
+        t("agent-form-title-edit")
     } else {
-        " New agent profile "
+        t("agent-form-title-new")
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(title)
+        .title(format!(" {} ", title))
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
@@ -4216,14 +4225,14 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     // moving a TOML section, an edge case the editor doesn't handle).
     let name_focus = modal.focused_field == AgentFormField::Name;
     let name_title = if is_editing {
-        "Name (read-only in edit mode)"
+        t("agent-form-name-readonly")
     } else {
-        "Name (required)"
+        t("agent-form-name")
     };
     let name_color = if is_editing { theme.fg_dim } else { theme.fg };
     f.render_widget(
         Paragraph::new(modal.name.as_str())
-            .block(field_block(name_title, name_focus, theme))
+            .block(field_block(&name_title, name_focus, theme))
             .style(Style::default().fg(name_color)),
         chunks[0],
     );
@@ -4233,14 +4242,11 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let base_text = modal
         .selected_base()
         .map(|s| format!("< {} >", s))
-        .unwrap_or_else(|| "< (none) >".into());
+        .unwrap_or_else(|| format!("< {} >", t("agent-form-none")));
+    let base_title = t("agent-form-base");
     f.render_widget(
         Paragraph::new(base_text)
-            .block(field_block(
-                "Base (required) — ←/→ to cycle",
-                base_focus,
-                theme,
-            ))
+            .block(field_block(&base_title, base_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[1],
     );
@@ -4250,85 +4256,89 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let prov_text = modal
         .provider_options
         .get(modal.provider_index)
-        .map(|s| format!("< {} >", s))
-        .unwrap_or_else(|| "< (none) >".into());
+        .map(|value| {
+            let shown = if value == "(inherit)" {
+                t("agent-form-inherit")
+            } else {
+                value.clone()
+            };
+            format!("< {} >", shown)
+        })
+        .unwrap_or_else(|| format!("< {} >", t("agent-form-none")));
+    let provider_title = t("agent-form-provider");
     f.render_widget(
         Paragraph::new(prov_text)
-            .block(field_block(
-                "Provider (optional) — ←/→ to cycle",
-                prov_focus,
-                theme,
-            ))
+            .block(field_block(&provider_title, prov_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[2],
     );
 
-    // Model — dropdown when the selected provider has a known model list,
-    // otherwise a free-text field (e.g. direct-mode providers whose catalog
-    // entry has never been refreshed against the API).
+    // Model — dropdown when the selected provider (or the inherited one) has
+    // a known model list, otherwise a free-text field (e.g. direct-mode
+    // providers whose catalog entry has never been refreshed against the API).
     let model_focus = modal.focused_field == AgentFormField::Model;
     let model_dropdown = modal.model_is_dropdown_mode();
     let (model_title, model_text) = if model_dropdown {
         let options = modal.current_model_options();
         let text = options
             .get(modal.model_index)
-            .map(|s| format!("< {} >", s))
-            .unwrap_or_else(|| "< (inherit) >".into());
-        ("Model (optional) — ←/→ to cycle", text)
+            .map(|value| {
+                let shown = if value == "(inherit)" {
+                    t("agent-form-inherit")
+                } else {
+                    value.clone()
+                };
+                format!("< {} >", shown)
+            })
+            .unwrap_or_else(|| format!("< {} >", t("agent-form-inherit")));
+        (t("agent-form-model"), text)
     } else {
-        (
-            "Model (optional, free text — no known model list for this provider)",
-            modal.model_text.clone(),
-        )
+        (t("agent-form-model-free"), modal.model_text.clone())
     };
     f.render_widget(
         Paragraph::new(model_text)
-            .block(field_block(model_title, model_focus, theme))
+            .block(field_block(&model_title, model_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[3],
     );
 
     // Description
     let desc_focus = modal.focused_field == AgentFormField::Description;
+    let desc_title = t("agent-form-description");
     f.render_widget(
         Paragraph::new(modal.description.as_str())
-            .block(field_block("Description (optional)", desc_focus, theme))
+            .block(field_block(&desc_title, desc_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[4],
     );
 
     // System prompt
     let sp_focus = modal.focused_field == AgentFormField::SystemPrompt;
+    let sp_title = t("agent-form-system-prompt");
     f.render_widget(
         Paragraph::new(modal.system_prompt.as_str())
             .wrap(Wrap { trim: false })
-            .block(field_block("System prompt (optional)", sp_focus, theme))
+            .block(field_block(&sp_title, sp_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[5],
     );
 
     // Reasoning effort
     let effort_focus = modal.focused_field == AgentFormField::ReasoningEffort;
+    let effort_title = t("agent-form-reasoning-effort");
     f.render_widget(
         Paragraph::new(modal.reasoning_effort.as_str())
-            .block(field_block(
-                "Reasoning effort (optional: low, medium, high, max)",
-                effort_focus,
-                theme,
-            ))
+            .block(field_block(&effort_title, effort_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[6],
     );
 
     // Max iterations
     let mx_focus = modal.focused_field == AgentFormField::MaxIterations;
+    let mx_title = t("agent-form-max-iterations");
     f.render_widget(
         Paragraph::new(modal.max_iterations.as_str())
-            .block(field_block(
-                "Max iterations (optional integer)",
-                mx_focus,
-                theme,
-            ))
+            .block(field_block(&mx_title, mx_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[7],
     );
@@ -4340,9 +4350,9 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         );
     }
 
+    let footer = t("agent-form-footer");
     f.render_widget(
-        Paragraph::new("[Tab] next  [Shift+Tab] prev  [Enter] save  [Esc] cancel")
-            .style(Style::default().fg(theme.fg_dim)),
+        Paragraph::new(footer).style(Style::default().fg(theme.fg_dim)),
         chunks[9],
     );
 }
@@ -4451,6 +4461,7 @@ pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &T
     let area = centered_rect(50, 25, f.area());
     app.modal_rendered_area = Some(area);
 
+    let lang = app.lang.clone();
     let name = match app.modal.as_ref() {
         Some(AppModal::AgentDeleteConfirm { name, .. }) => name.clone(),
         _ => return,
@@ -4461,7 +4472,10 @@ pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &T
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" Delete profile ")
+        .title(format!(
+            " {} ",
+            i18n::t_simple(&lang, "agent-delete-confirm-title")
+        ))
         .border_style(Style::default().fg(theme.error));
     f.render_widget(block, area);
 
@@ -4473,18 +4487,18 @@ pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &T
     let lines = vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!("Delete profile '{}'?", name),
+            i18n::t(&lang, "agent-delete-confirm-question", &[("name", &name)]).to_string(),
             Style::default()
                 .fg(theme.primary)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(Span::raw(
-            "This removes the [agents.<name>] section from your config.",
+            i18n::t_simple(&lang, "agent-delete-confirm-body").to_string(),
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "[Y] confirm    [N]/[Esc] cancel",
+            i18n::t_simple(&lang, "agent-delete-confirm-keys").to_string(),
             Style::default().fg(theme.fg_dim),
         )),
     ];

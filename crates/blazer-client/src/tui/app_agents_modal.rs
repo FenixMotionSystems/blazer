@@ -3,7 +3,7 @@
 use super::agents_config_io::{
     append_profile_to_path, builtin_agent_names, config_path, load_profile_full,
     load_profiles_from_path, profile_identifier, profile_name_problem, remove_profile_from_path,
-    update_profile_in_path, validate_base, AgentsConfigError, NameProblem, NewProfile,
+    update_profile_in_path, AgentsConfigError, NameProblem, NewProfile,
 };
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
@@ -19,11 +19,17 @@ impl App {
         let profiles = match load_profiles_from_path(&path) {
             Ok(p) => p,
             Err(e) => {
-                self.push_system_message(format!(
-                    "/agents: error reading {}: {}",
-                    path.display(),
-                    e
-                ));
+                self.push_system_message(
+                    i18n::t(
+                        &self.lang,
+                        "agent-list-read-failed",
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("error", &e.to_string()),
+                        ],
+                    )
+                    .to_string(),
+                );
                 return;
             }
         };
@@ -122,7 +128,14 @@ impl App {
             Ok(p) => p,
             Err(e) => {
                 if let Some(AppModal::AgentsList(modal)) = self.modal.as_mut() {
-                    modal.status = Some(format!("error loading profile '{}': {}", name, e));
+                    modal.status = Some(
+                        i18n::t(
+                            &self.lang,
+                            "agent-edit-load-failed",
+                            &[("name", &name), ("error", &e.to_string())],
+                        )
+                        .to_string(),
+                    );
                 }
                 return;
             }
@@ -340,8 +353,20 @@ impl App {
             modal.error = Some(localized_name_error(&self.lang, problem, &name));
             return true;
         }
-        if let Err(e) = validate_base(&base) {
-            modal.error = Some(format!("{}", e));
+        if base.trim().is_empty() {
+            modal.error =
+                Some(i18n::t_simple(&self.lang, "agent-error-base-required").to_string());
+            return true;
+        }
+        if !builtin_agent_names().iter().any(|n| n == &base) {
+            modal.error = Some(
+                i18n::t(
+                    &self.lang,
+                    "agent-error-base-not-found",
+                    &[("base", &base)],
+                )
+                .to_string(),
+            );
             return true;
         }
         // Provider, if specified, must exist in the catalog.
@@ -531,6 +556,55 @@ mod tests {
             message,
             "Ya existe un perfil con el identificador 'barato-multiusos'"
         );
+    }
+
+    fn draw_agent_new(app: &mut super::App) -> String {
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 40)).unwrap();
+        terminal
+            .draw(|f| crate::tui::modals::render_agent_new_modal(f, app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    /// The form was entirely in English in a Spanish TUI: title, every field
+    /// label and the footer. The words now come from the locale files.
+    #[test]
+    fn the_create_form_is_in_spanish() {
+        let mut app = super::App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.modal = Some(super::super::modals::AppModal::AgentNew(
+            AgentNewModal::new(
+                vec!["plan".into()],
+                vec!["opencode-go".into()],
+                vec![("opencode-go".into(), vec!["deepseek-v4.1-flash".into()])],
+            ),
+        ));
+        let screen = draw_agent_new(&mut app);
+        for expected in [
+            "Nuevo perfil de agente",
+            "Nombre (obligatorio)",
+            "Base (obligatorio)",
+            "Proveedor (opcional)",
+            "Modelo (opcional",
+            "Descripción (opcional)",
+            "Prompt de sistema (opcional)",
+            "Esfuerzo de razonamiento",
+            "Máximo de iteraciones",
+            "[Tab] siguiente",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "the create form is missing {expected:?} in Spanish:\n{screen}"
+            );
+        }
     }
 
     /// With «Provider: (inherit)» the Model field must offer the models of
