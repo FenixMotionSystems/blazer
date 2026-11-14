@@ -2652,8 +2652,13 @@ impl ToolType {
                     "aspect_ratio": { "type": "string", "description": "\"1:1\", \"16:9\", \"9:16\", \"4:3\", \"3:4\"." },
                     "quality": { "type": "string", "description": "\"low\", \"medium\", \"high\" — where the model offers it; higher costs more." },
                     "count": { "type": "integer", "description": "How many images (default 1). Each one costs." },
-                    "output_format": { "type": "string", "description": "\"png\", \"jpeg\" or \"webp\"." },
+                    "output_format": { "type": "string", "description": "\"png\", \"jpeg\", \"webp\" or \"gif\" (an animation), where the model offers it." },
                     "background": { "type": "string", "description": "\"transparent\", \"opaque\" or \"auto\", where supported. For a cut-out (product, icon, sticker) use \"transparent\" instead of asking for a plain backdrop in the prompt." },
+                    "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high"], "description": "How much the model plans before rendering (GPT Image 2.6). Independent of quality; more can help dense text and layouts but costs more." },
+                    "enable_safety_checker": { "type": "boolean", "description": "Set false only when the caller is authorised to relax screening, where the model offers it." },
+                    "markup_image_url": { "type": "string", "description": "Transparent PNG with annotations (circles, arrows, notes) marking the area to edit, same size as the first image. GPT Image 2.6 edit." },
+                    "frame_count": { "type": "integer", "description": "GIF only: frames, 2 to 16 (model default 9)." },
+                    "frame_duration_ms": { "type": "integer", "description": "GIF only: milliseconds per frame (model default 200)." },
                     "seed": { "type": "integer" },
                     "model_options": { "type": "object", "description": "Switches particular to the chosen model, by name (for example {\"enable_prompt_expansion\": false}). Usually left out: the person sets them on the approval card." },
                     "description": { "type": "string", "description": "One sentence for the person: what this image is for." }
@@ -4271,7 +4276,7 @@ impl ToolType {
                 "stuck_on: str, question: str, context_summary?: str, relevant_files?: [str]"
             }
             Self::GenerateImage => {
-                "prompt: str, output_path: str, model?: str, image?: str (to edit), references?: [str], aspect_ratio?: str, quality?: str, count?: int, output_format?: str, background?: str, seed?: int, description?: str"
+                "prompt: str, output_path: str, model?: str, image?: str (to edit), references?: [str], aspect_ratio?: str, quality?: str, count?: int, output_format?: str (png/jpeg/webp/gif), background?: str, reasoning_effort?: str, enable_safety_checker?: bool, markup_image_url?: str, frame_count?: int, frame_duration_ms?: int, seed?: int, description?: str"
             }
             Self::GenerateVideo => {
                 "prompt: str, output_path: str, model?: str, first_frame?: str, last_frame?: str, reference_images?: [str], reference_videos?: [str], reference_audios?: [str], lipsync_audio?: str, video?: str (to edit), duration?: int (s), resolution?: str, aspect_ratio?: str, audio?: bool, negative_prompt?: str, seed?: int, description?: str"

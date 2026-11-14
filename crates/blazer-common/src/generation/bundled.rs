@@ -6,8 +6,8 @@
 //! not cost a schema download on every first call. Unknown endpoints still go
 //! through `FalSchemaReader` (fetched and cached).
 //!
-//! These are the files fetched from fal on 2026-10-02 into
-//! `fixtures/fal_schemas/`; a test checks every catalog endpoint is here.
+//! The GPT Image 2.6 files were fetched from fal on 2026-11-14; the rest on
+//! 2026-10-02. A test checks every catalog endpoint is here.
 
 macro_rules! bundled {
     ($($endpoint:literal => $file:literal),* $(,)?) => {
@@ -28,10 +28,10 @@ macro_rules! bundled {
 bundled! {
     "meta/muse-image/text-to-image" => "meta__muse-image__text-to-image.json",
     "meta/muse-image/edit" => "meta__muse-image__edit.json",
-    "openai/gpt-image-2.5/flare/text-to-image" => "openai__gpt-image-2.5__flare__text-to-image.json",
-    "openai/gpt-image-2.5/flare/edit" => "openai__gpt-image-2.5__flare__edit.json",
-    "openai/gpt-image-2.5/sunburst/text-to-image" => "openai__gpt-image-2.5__sunburst__text-to-image.json",
-    "openai/gpt-image-2.5/sunburst/edit" => "openai__gpt-image-2.5__sunburst__edit.json",
+    "openai/gpt-image-2.6/flare/text-to-image" => "openai__gpt-image-2.6__flare__text-to-image.json",
+    "openai/gpt-image-2.6/flare/edit" => "openai__gpt-image-2.6__flare__edit.json",
+    "openai/gpt-image-2.6/sunburst/text-to-image" => "openai__gpt-image-2.6__sunburst__text-to-image.json",
+    "openai/gpt-image-2.6/sunburst/edit" => "openai__gpt-image-2.6__sunburst__edit.json",
     "bytedance/seedance-2.0/text-to-video" => "bytedance__seedance-2.0__text-to-video.json",
     "bytedance/seedance-2.0/image-to-video" => "bytedance__seedance-2.0__image-to-video.json",
     "bytedance/seedance-2.0/reference-to-video" => "bytedance__seedance-2.0__reference-to-video.json",
@@ -66,12 +66,83 @@ mod tests {
     }
 
     #[test]
+    fn gpt_image_26_openapi_31_reads_every_new_parameter() {
+        // fal published 2.6 as OpenAPI 3.1.0: nullable values are `anyOf`
+        // with a `null` branch, and every switch has its default in the schema.
+        for endpoint in [
+            "openai/gpt-image-2.6/flare/text-to-image",
+            "openai/gpt-image-2.6/flare/edit",
+            "openai/gpt-image-2.6/sunburst/text-to-image",
+            "openai/gpt-image-2.6/sunburst/edit",
+        ] {
+            let parsed =
+                bundled_parsed(endpoint).unwrap_or_else(|| panic!("{endpoint} is not bundled"));
+            let reasoning = &parsed.properties["reasoning_effort"];
+            assert_eq!(
+                reasoning.enum_values,
+                ["low", "medium", "high"],
+                "{endpoint}"
+            );
+            assert_eq!(reasoning.default_value, Some("high".into()), "{endpoint}");
+            assert_eq!(
+                parsed.properties["enable_safety_checker"]
+                    .type_name
+                    .as_deref(),
+                Some("boolean"),
+                "{endpoint}"
+            );
+            assert_eq!(
+                parsed.properties["enable_safety_checker"].default_value,
+                Some(true.into()),
+                "{endpoint}"
+            );
+            let output = &parsed.properties["output_format"];
+            assert!(
+                output.enum_values.contains(&"gif".to_string()),
+                "{endpoint}"
+            );
+            assert_eq!(output.default_value, Some("png".into()), "{endpoint}");
+            assert_eq!(
+                parsed.properties["frame_count"].type_name.as_deref(),
+                Some("integer"),
+                "{endpoint}"
+            );
+            assert_eq!(
+                parsed.properties["frame_count"].default_value,
+                Some(9.into()),
+                "{endpoint}"
+            );
+            assert_eq!(
+                parsed.properties["frame_duration_ms"].default_value,
+                Some(200.into()),
+                "{endpoint}"
+            );
+            if endpoint.ends_with("/edit") {
+                assert_eq!(
+                    parsed.properties["markup_image_url"].type_name.as_deref(),
+                    Some("string"),
+                    "{endpoint}: nullable via anyOf"
+                );
+                assert_eq!(
+                    parsed.properties["mask_url"].type_name.as_deref(),
+                    Some("string"),
+                    "{endpoint}: nullable via anyOf"
+                );
+            }
+            assert_eq!(
+                parsed.properties["quality"].default_value,
+                Some("high".into())
+            );
+        }
+    }
+
+    #[test]
     fn muse_has_no_effort_and_flare_does() {
-        // Checked against fal's schemas 2026-10-02: Muse takes no quality at
-        // all, so its tier has no effort to set.
+        // Checked against fal's schemas (2.6 on 2026-11-14): Muse takes no
+        // quality at all, so its tier has no effort to set.
         let muse = bundled_parsed("meta/muse-image/text-to-image").unwrap();
         assert!(!muse.properties.contains_key("quality"));
-        let flare = bundled_parsed("openai/gpt-image-2.5/flare/text-to-image").unwrap();
+        let flare = bundled_parsed("openai/gpt-image-2.6/flare/text-to-image").unwrap();
         assert_eq!(
             flare.properties["quality"].enum_values,
             ["auto", "low", "medium", "high", "xhigh", "max"]

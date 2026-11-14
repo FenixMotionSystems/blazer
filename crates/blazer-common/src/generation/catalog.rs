@@ -37,9 +37,46 @@ pub struct ModelFamily {
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<PriceHint>,
+    /// Dollars per 1024×1024 image, by quality. A family brings its own table
+    /// in JSON; an empty map means the estimate declares the price unknown.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub price_by_quality: BTreeMap<String, f64>,
 }
 
 impl ModelFamily {
+    fn with_quality_prices(mut self, prices: &[(&str, f64)]) -> Self {
+        self.price_by_quality = prices
+            .iter()
+            .map(|(quality, usd)| (quality.to_string(), *usd))
+            .collect();
+        self
+    }
+
+    /// What is wrong with a family read from JSON, if anything. One bad entry
+    /// is skipped; the rest of the catalog keeps working.
+    fn problem(&self) -> Option<String> {
+        if self.id.trim().is_empty() {
+            return Some("sin id".to_string());
+        }
+        if self.display_name.trim().is_empty() {
+            return Some("sin nombre visible".to_string());
+        }
+        if self.endpoints.is_empty() {
+            return Some("sin endpoints".to_string());
+        }
+        for (operation, endpoint) in &self.endpoints {
+            let looks_like_fal = endpoint.contains('/')
+                && !endpoint.trim().is_empty()
+                && !endpoint.chars().any(char::is_whitespace);
+            if !looks_like_fal {
+                return Some(format!(
+                    "el endpoint de «{}» no parece un id de fal: «{endpoint}»",
+                    operation.label()
+                ));
+            }
+        }
+        None
+    }
     fn matches(&self, query: &str) -> bool {
         let q = query.trim();
         self.id.eq_ignore_ascii_case(q)
@@ -53,6 +90,17 @@ impl ModelFamily {
     }
 }
 
+fn report_once(warning: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut warned = warned.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.insert(warning.to_string()) {
+        tracing::warn!(target: "blazer::generation", "{warning}");
+    }
+}
+
 /// A model reference resolved to something a client can call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedModel {
@@ -62,11 +110,17 @@ pub struct ResolvedModel {
     /// What to show the person: "Muse Image", or the raw id.
     pub display_name: String,
     pub price: Option<PriceHint>,
+    /// The family's per-quality 1024×1024 table; empty when it has none.
+    pub price_by_quality: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerationCatalog {
     pub families: Vec<ModelFamily>,
+    /// Problems found while reading `generation-models.json`; the baked
+    /// families still work. `load()` reports each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl Default for GenerationCatalog {
@@ -93,12 +147,13 @@ fn fal_family(
             .collect(),
         aliases: aliases.iter().map(|a| a.to_string()).collect(),
         price: None,
+        price_by_quality: BTreeMap::new(),
     }
 }
 
 impl GenerationCatalog {
     /// The families Blazer knows by name. Endpoints checked against fal's
-    /// published schemas on 2026-10-02.
+    /// published schemas on 2026-11-14 (GPT Image 2.6) and 2026-10-02 (the rest).
     pub fn baked() -> Self {
         use GenerationKind::{Image, Video};
         use GenerationOperation::*;
@@ -116,24 +171,30 @@ impl GenerationCatalog {
                 ),
                 fal_family(
                     "flare",
-                    "GPT Image 2.5 Flare",
+                    "GPT Image 2.6 Flare",
                     Image,
                     &[
-                        (CreateImage, "openai/gpt-image-2.5/flare/text-to-image"),
-                        (EditImage, "openai/gpt-image-2.5/flare/edit"),
+                        (CreateImage, "openai/gpt-image-2.6/flare/text-to-image"),
+                        (EditImage, "openai/gpt-image-2.6/flare/edit"),
                     ],
                     &["gpt-image-flare"],
-                ),
+                )
+                // fal publishes one real-world 1024×1024 figure for 2.6:
+                // ~$0.053 at high quality and low reasoning (family page,
+                // read 2026-11-14). No low/medium/xhigh/max table is
+                // published, so those qualities honestly say «unknown».
+                .with_quality_prices(&[("high", 0.053)]),
                 fal_family(
                     "sunburst",
-                    "GPT Image 2.5 Sunburst",
+                    "GPT Image 2.6 Sunburst",
                     Image,
                     &[
-                        (CreateImage, "openai/gpt-image-2.5/sunburst/text-to-image"),
-                        (EditImage, "openai/gpt-image-2.5/sunburst/edit"),
+                        (CreateImage, "openai/gpt-image-2.6/sunburst/text-to-image"),
+                        (EditImage, "openai/gpt-image-2.6/sunburst/edit"),
                     ],
                     &["gpt-image-sunburst"],
-                ),
+                )
+                .with_quality_prices(&[("high", 0.053)]),
                 fal_family(
                     "seedance",
                     "Seedance 2.0",
@@ -197,7 +258,117 @@ impl GenerationCatalog {
                     &["gemini-omni"],
                 ),
             ],
+            warnings: Vec::new(),
         }
+    }
+
+    /// `~/.blazer/generation-models.json` (or `BLAZER_GENERATION_MODELS_FILE`).
+    pub fn home_path() -> Option<std::path::PathBuf> {
+        if let Some(path) =
+            std::env::var_os("BLAZER_GENERATION_MODELS_FILE").filter(|p| !p.is_empty())
+        {
+            return Some(std::path::PathBuf::from(path));
+        }
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| {
+                std::path::PathBuf::from(home)
+                    .join(".blazer")
+                    .join("generation-models.json")
+            })
+    }
+
+    /// The baked families plus what the person's JSON adds or replaces. Read
+    /// every time it is called (opening `/generacion`, a generation), so a new
+    /// model does not need a restart.
+    pub fn load() -> Self {
+        let catalog = Self::home_path()
+            .map(|path| Self::load_from(&path))
+            .unwrap_or_else(Self::baked);
+        for warning in &catalog.warnings {
+            report_once(warning);
+        }
+        catalog
+    }
+
+    /// Like `load`, from an explicit path. Problems become `warnings` and the
+    /// baked families stay usable; this function never fails.
+    pub fn load_from(path: &std::path::Path) -> Self {
+        let mut catalog = Self::baked();
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return catalog,
+            Err(error) => {
+                catalog
+                    .warnings
+                    .push(format!("{}: {error}", path.display()));
+                return catalog;
+            }
+        };
+        let value: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                // serde_json's message carries "at line N column M".
+                catalog
+                    .warnings
+                    .push(format!("{}: {error}", path.display()));
+                return catalog;
+            }
+        };
+        let items = match value {
+            serde_json::Value::Array(items) => items,
+            serde_json::Value::Object(mut object) => {
+                match object
+                    .remove("families")
+                    .or_else(|| object.remove("models"))
+                {
+                    Some(serde_json::Value::Array(items)) => items,
+                    _ => {
+                        catalog.warnings.push(format!(
+                            "{}: expected a list of families (at the top level or under «families»)",
+                            path.display()
+                        ));
+                        return catalog;
+                    }
+                }
+            }
+            _ => {
+                catalog
+                    .warnings
+                    .push(format!("{}: expected a list of families", path.display()));
+                return catalog;
+            }
+        };
+        for (index, item) in items.into_iter().enumerate() {
+            let family = match serde_json::from_value::<ModelFamily>(item) {
+                Ok(family) => family,
+                Err(error) => {
+                    catalog.warnings.push(format!(
+                        "{}: familia #{}: {error}",
+                        path.display(),
+                        index + 1
+                    ));
+                    continue;
+                }
+            };
+            if let Some(problem) = family.problem() {
+                catalog.warnings.push(format!(
+                    "{}: familia «{}»: {problem}",
+                    path.display(),
+                    family.id
+                ));
+                continue;
+            }
+            match catalog
+                .families
+                .iter_mut()
+                .find(|existing| existing.id.eq_ignore_ascii_case(&family.id))
+            {
+                Some(existing) => *existing = family,
+                None => catalog.families.push(family),
+            }
+        }
+        catalog
     }
 
     pub fn find(&self, query: &str) -> Option<&ModelFamily> {
@@ -224,6 +395,7 @@ impl GenerationCatalog {
                 target: model.trim().to_string(),
                 display_name: model.trim().to_string(),
                 price: None,
+                price_by_quality: BTreeMap::new(),
             });
         }
         let bare = q.strip_prefix("fal:").unwrap_or(q);
@@ -242,6 +414,7 @@ impl GenerationCatalog {
                     target: endpoint.clone(),
                     display_name: family.display_name.clone(),
                     price: family.price.clone(),
+                    price_by_quality: family.price_by_quality.clone(),
                 }),
                 None => Err(format!(
                     "{} no sabe «{}»; sabe: {}",
@@ -262,6 +435,7 @@ impl GenerationCatalog {
                 target: bare.to_string(),
                 display_name: bare.to_string(),
                 price: None,
+                price_by_quality: BTreeMap::new(),
             });
         }
         Err(format!(
@@ -302,6 +476,136 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn flare_and_sunburst_resolve_to_gpt_image_26() {
+        let catalog = GenerationCatalog::baked();
+        for (name, model, shown) in [
+            ("flare", "flare", "GPT Image 2.6 Flare"),
+            ("gpt-image-flare", "flare", "GPT Image 2.6 Flare"),
+            ("sunburst", "sunburst", "GPT Image 2.6 Sunburst"),
+            ("gpt-image-sunburst", "sunburst", "GPT Image 2.6 Sunburst"),
+        ] {
+            let create = catalog.resolve(name, CreateImage).unwrap();
+            assert_eq!(
+                create.target,
+                format!("openai/gpt-image-2.6/{model}/text-to-image")
+            );
+            assert_eq!(create.display_name, shown);
+            let edit = catalog.resolve(name, EditImage).unwrap();
+            assert_eq!(edit.target, format!("openai/gpt-image-2.6/{model}/edit"));
+        }
+    }
+
+    #[test]
+    fn families_are_added_and_replaced_from_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation-models.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "families": [
+                    {
+                        "id": "flare",
+                        "display_name": "GPT Image 2.7 Flare",
+                        "provider": "fal",
+                        "kind": "image",
+                        "endpoints": {
+                            "create_image": "openai/gpt-image-2.7/flare/text-to-image",
+                            "edit_image": "openai/gpt-image-2.7/flare/edit"
+                        },
+                        "aliases": ["gpt-image-flare"],
+                        "price_by_quality": {"high": 0.07}
+                    },
+                    {
+                        "id": "banana",
+                        "display_name": "Nano Banana Pro",
+                        "provider": "fal",
+                        "kind": "image",
+                        "endpoints": {"create_image": "fal-ai/nano-banana-pro/text-to-image"},
+                        "aliases": ["banana"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let catalog = GenerationCatalog::load_from(&path);
+        assert!(catalog.warnings.is_empty(), "{:?}", catalog.warnings);
+        assert_eq!(
+            catalog.find("flare").unwrap().display_name,
+            "GPT Image 2.7 Flare",
+            "a family with the same id replaces the baked one"
+        );
+        assert_eq!(
+            catalog.resolve("flare", CreateImage).unwrap().target,
+            "openai/gpt-image-2.7/flare/text-to-image"
+        );
+        assert_eq!(catalog.find("banana").unwrap().id, "banana");
+        assert_eq!(
+            catalog.families.iter().filter(|f| f.id == "flare").count(),
+            1,
+            "replaced, not appended"
+        );
+        assert_eq!(
+            catalog.find("flare").unwrap().price_by_quality["high"],
+            0.07
+        );
+        let resolved = catalog.resolve("flare", CreateImage).unwrap();
+        assert_eq!(
+            resolved.price_by_quality["high"], 0.07,
+            "the price table travels with the resolved model"
+        );
+        assert!(
+            catalog
+                .resolve("banana", CreateImage)
+                .unwrap()
+                .price_by_quality
+                .is_empty(),
+            "a family without a table declares the price unknown"
+        );
+    }
+
+    #[test]
+    fn a_broken_models_file_warns_and_keeps_the_baked_families() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation-models.json");
+        std::fs::write(&path, "{ \"families\": [ oops").unwrap();
+        let catalog = GenerationCatalog::load_from(&path);
+        assert_eq!(catalog.families, GenerationCatalog::baked().families);
+        let warnings = catalog.warnings.join(" | ");
+        assert!(
+            warnings.contains("line") || warnings.contains("column"),
+            "a syntax error says where: {warnings}"
+        );
+    }
+
+    #[test]
+    fn a_family_with_a_bad_endpoint_is_skipped_with_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation-models.json");
+        std::fs::write(
+            &path,
+            r#"{"families": [
+                {"id": "good", "display_name": "Good", "provider": "fal", "kind": "image",
+                 "endpoints": {"create_image": "fal-ai/good/text-to-image"}},
+                {"id": "bad", "display_name": "Bad", "provider": "fal", "kind": "image",
+                 "endpoints": {"create_image": "not-an-endpoint"}}
+            ]}"#,
+        )
+        .unwrap();
+        let catalog = GenerationCatalog::load_from(&path);
+        assert!(catalog.find("good").is_some(), "the valid one still loads");
+        assert!(
+            catalog.find("bad").is_none(),
+            "a family whose endpoint is not a fal id is not used"
+        );
+        let warnings = catalog.warnings.join(" | ");
+        assert!(warnings.contains("bad"), "{warnings}");
+        assert!(
+            catalog.find("flare").is_some(),
+            "the baked families are still there"
+        );
     }
 
     #[test]
