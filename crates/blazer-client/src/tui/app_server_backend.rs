@@ -759,7 +759,10 @@ impl App {
             return;
         }
         let server_url = self.resolved_server_url_snapshot();
-        match Self::fetch_server_backend_state(&server_url) {
+        // With a deadline: this runs with the keyboard blocked, and the plain
+        // fetch has none — a server that accepts and never answers froze the
+        // TUI on Enter (review 14-11).
+        match Self::fetch_server_backend_state_within(&server_url, Some(Self::SERVER_PROBE_TIMEOUT)) {
             Ok(state) => self.update_server_backend_cache(state),
             Err(_) => {
                 self.server_backend_fetched_at = Some(std::time::Instant::now());
@@ -1233,6 +1236,40 @@ mod server_tool_mode_tests {
         assert_eq!(
             app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
             ToolMode::Native
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_never_answers_does_not_freeze_the_turn() {
+        // The refresh runs with the keyboard blocked (`block_in_place` on the
+        // UI loop). A server that accepts the connection and then says nothing
+        // (aura asleep behind Tailscale, a black-holed address) must cost a
+        // short wait, never the whole TCP timeout.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                held.push(stream);
+            }
+        });
+        let mut app = server_mode_app(&url);
+        app.update_server_backend_cache(
+            serde_json::from_str::<ServerBackendStateView>(NATIVE_STATE).unwrap(),
+        );
+        app.server_backend_fetched_at = Some(
+            std::time::Instant::now()
+                - App::SERVER_STATE_MAX_AGE
+                - std::time::Duration::from_secs(1),
+        );
+
+        let started = std::time::Instant::now();
+        let mode = app.tool_mode_for_turn("server", "mimo-v2.6-pro");
+        assert_eq!(mode, ToolMode::Native, "the cached mode is kept");
+        assert!(
+            started.elapsed() <= App::SERVER_PROBE_TIMEOUT + std::time::Duration::from_secs(1),
+            "the turn waited {:?} on a silent server",
+            started.elapsed()
         );
     }
 }
