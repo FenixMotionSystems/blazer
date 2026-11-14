@@ -1258,6 +1258,16 @@ impl App {
         self.handle_submit_kind(SubmitKind::Typed).await;
     }
 
+    /// Record a composer line for the up-arrow history. A command with a
+    /// credential as an argument is executed but never remembered.
+    fn remember_input(session: &mut session_state::TuiSessionState, input: &str) {
+        if input.is_empty() || command_carries_secret(input) {
+            return;
+        }
+        session.input_history.push(input.to_string());
+        session.input_history_index = None;
+    }
+
     async fn handle_submit_kind(&mut self, kind: SubmitKind) {
         // Anything but a typed message carries no input of its own.
         let internal_mailbox_turn = kind != SubmitKind::Typed;
@@ -1302,8 +1312,7 @@ impl App {
                 }
                 if self.enqueue_direct_user_message(&active_id, &parent_id, &input) {
                     if let Some(s) = self.active_session_mut() {
-                        s.input_history.push(input);
-                        s.input_history_index = None;
+                        Self::remember_input(s, &input);
                         s.input_draft.clear();
                         s.input.clear();
                         s.input_cursor = 0;
@@ -1406,10 +1415,7 @@ impl App {
                 return;
             }
             let user_input = s.input.trim().to_string();
-            if !user_input.is_empty() && !command_carries_secret(&user_input) {
-                s.input_history.push(user_input.clone());
-                s.input_history_index = None;
-            }
+            Self::remember_input(s, &user_input);
             s.input_draft.clear();
             s.input.clear();
             s.input_cursor = 0;
@@ -3418,45 +3424,24 @@ mod cancelled_turn_tool_card_tests {
 mod api_key_history_tests {
     use super::*;
 
-    /// A key typed as an argument must not come back with the up arrow. It
-    /// never reached the transcript (slash commands are not user messages),
-    /// but the composer history kept the raw line.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_key_typed_as_an_argument_is_not_kept_in_input_history() {
-        let home = tempfile::TempDir::new().unwrap();
-        let previous = std::env::var_os("HOME");
-        std::env::set_var("HOME", home.path());
-
+    /// A key typed as an argument must not come back with the up arrow. This
+    /// is the exact recorder `handle_submit` uses; it needs no HOME and no
+    /// credential store, so it cannot leak into other tests or touch disk.
+    #[test]
+    fn a_key_typed_as_an_argument_is_not_kept_in_input_history() {
+        let mut session = session_state::TuiSessionState::new("s".into());
         let secret = "sk-test-NOT-A-REAL-KEY-123456";
-        let mut app = App::default();
-        app.active_session_mut().unwrap().input = format!("/exa {secret}");
-        app.handle_submit().await;
-
-        let history = &app.active_session().unwrap().input_history;
+        App::remember_input(&mut session, &format!("/exa {secret}"));
         assert!(
-            !history.iter().any(|line| line.contains(secret)),
-            "the key is still in the input history: {history:?}"
+            !session
+                .input_history
+                .iter()
+                .any(|line| line.contains(secret)),
+            "the key is still in the input history: {:?}",
+            session.input_history
         );
 
-        // And nothing on disk: slash commands never become user messages, so
-        // the transcript did not see the line at all.
-        let sessions = App::local_sessions_dir();
-        if sessions.exists() {
-            for entry in walkdir::WalkDir::new(&sessions).into_iter().flatten() {
-                if entry.file_type().is_file() {
-                    let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-                    assert!(
-                        !text.contains(secret),
-                        "the key was written to {}",
-                        entry.path().display()
-                    );
-                }
-            }
-        }
-
-        match previous {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
+        App::remember_input(&mut session, "una pregunta normal");
+        assert_eq!(session.input_history, vec!["una pregunta normal"]);
     }
 }

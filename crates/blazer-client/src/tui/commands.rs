@@ -3,7 +3,7 @@ use super::*;
 /// A settings change made mid-generation cannot retarget the call in flight —
 /// say so instead of leaving the person guessing when it lands. Quiet when the
 /// agent is idle: then it lands now.
-fn next_turn_note(lang: &unic_langid::LanguageIdentifier, busy: bool) -> String {
+pub(super) fn next_turn_note(lang: &unic_langid::LanguageIdentifier, busy: bool) -> String {
     if busy {
         crate::tui::i18n::t_simple(lang, "cmd-next-turn").to_string()
     } else {
@@ -14,7 +14,7 @@ fn next_turn_note(lang: &unic_langid::LanguageIdentifier, busy: bool) -> String 
 /// What model and provider the settings currently say. Used to tell a real
 /// provider change from `/provider models` and the other read-only forms, so
 /// only the changes get the «next turn» note.
-fn provider_model_identity(app: &App) -> (String, Option<String>, Option<String>) {
+pub(super) fn provider_model_identity(app: &App) -> (String, Option<String>, Option<String>) {
     let mode = app.resolved_connection_mode_snapshot();
     if mode == "server" {
         match app.server_backend_state.as_ref() {
@@ -368,23 +368,23 @@ impl App {
                 }
             }
             SyncCommand::Model => {
-                let mut msg = match parts.get(1) {
+                // The setter adds the next-turn note only when the model or
+                // provider really changed; opening the picker changed nothing.
+                let msg = match parts.get(1) {
                     Some(model) if !model.trim().is_empty() => {
                         self.set_model_for_current_connection(model.trim())
                     }
                     _ => self.open_model_picker(),
                 };
-                msg.push_str(&next_turn_note(&self.lang, self.is_agent_busy()));
                 self.push_system_message(msg);
             }
             SyncCommand::Effort => {
-                let mut msg = match parts.get(1).copied() {
+                let msg = match parts.get(1).copied() {
                     Some(value) if !value.trim().is_empty() => {
                         self.set_reasoning_effort_for_current_connection(Some(value))
                     }
                     _ => self.open_effort_picker(),
                 };
-                msg.push_str(&next_turn_note(&self.lang, self.is_agent_busy()));
                 self.push_system_message(msg);
             }
             SyncCommand::Search => {
@@ -1908,6 +1908,29 @@ mod next_turn_tests {
             "modelo-viejo",
             "the header must describe the turn in flight"
         );
+    }
+
+    /// `/model` with no argument only opens the selector. It used to get the
+    /// next-turn note anyway, which was a lie: nothing had changed yet.
+    #[test]
+    fn opening_the_model_picker_mid_turn_does_not_announce_a_change() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.status = AppStatus::Generating;
+        app.handle_command("/model");
+
+        let text = app
+            .active_session()
+            .map(|session| {
+                session
+                    .messages
+                    .iter()
+                    .map(|message| message.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        assert!(!text.contains("siguiente turno"), "{text}");
     }
 
     #[test]

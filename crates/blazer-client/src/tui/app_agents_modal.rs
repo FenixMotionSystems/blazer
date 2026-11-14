@@ -13,8 +13,6 @@ use std::path::Path;
 use unic_langid::LanguageIdentifier;
 
 impl App {
-    /// Open the `/agents` list modal. Loads profiles from disk; on parse
-    /// failure surfaces the error in the chat and does not open the modal.
     /// The confirmation modal for `/agents delete <nombre>`, built without
     /// touching disk so the behaviour can be tested. `None` when the profile
     /// does not exist (there is nothing to confirm).
@@ -61,6 +59,8 @@ impl App {
         }
     }
 
+    /// Open the `/agents` list modal. Loads profiles from disk; on parse
+    /// failure surfaces the error in the chat and does not open the modal.
     pub(super) fn open_agents_list(&mut self) {
         let path = config_path();
         let profiles = match load_profiles_from_path(&path) {
