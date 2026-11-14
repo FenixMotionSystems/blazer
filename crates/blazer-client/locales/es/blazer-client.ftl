@@ -562,6 +562,9 @@ subagent-swarm-member-result = Resultado de un miembro del swarm
 subagent-async-result = Resultado de un sub-agente asíncrono
 subagent-failed = el sub-agente falló
 subagent-finished-without-report = terminó sin informe
+agent-status-closing = Cerrando este agente…
+agent-status-closed = El coordinador cerró este agente
+agent-status-force-closed = Alguien detuvo este agente
 
 # ==============================================================================
 # Session picker

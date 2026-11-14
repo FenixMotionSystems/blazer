@@ -711,6 +711,37 @@ impl App {
                 let addressed_to_panel = self
                     .canonical_session_id_for_key(session_id)
                     .is_some_and(|panel_id| panel_id == event.to_session_id);
+                // A close is news about the panel: what it was writing is
+                // finished, so its cards settle into a message that comes
+                // BEFORE the notice. Left open, the live tail (no timestamp)
+                // painted them under the notice, hours out of order.
+                let closing_notice = matches!(
+                    &status,
+                    blazer_core::AgentLifecycleStatus::Closing
+                        | blazer_core::AgentLifecycleStatus::Closed
+                        | blazer_core::AgentLifecycleStatus::ForceClosed
+                );
+                let closes_member = matches!(
+                    &status,
+                    blazer_core::AgentLifecycleStatus::Closed
+                        | blazer_core::AgentLifecycleStatus::ForceClosed
+                        | blazer_core::AgentLifecycleStatus::Crashed
+                        | blazer_core::AgentLifecycleStatus::Failed
+                );
+                if closing_notice {
+                    let open = self
+                        .sessions
+                        .get(session_id)
+                        .and_then(|s| s.streaming_response.as_ref())
+                        .is_some_and(|stream| {
+                            !stream.thinking.trim().is_empty()
+                                || !stream.content.trim().is_empty()
+                                || !stream.tool_results.is_empty()
+                        });
+                    if open {
+                        self.seal_streaming_message(session_id, is_active);
+                    }
+                }
                 let role = match &event.from.kind {
                     blazer_core::EndpointKind::User => MessageRole::User,
                     blazer_core::EndpointKind::Runtime => MessageRole::System,
@@ -749,11 +780,42 @@ impl App {
                             | blazer_core::AgentLifecycleStatus::WaitingCoordinator
                             | blazer_core::AgentLifecycleStatus::Closing
                     );
+                    if closes_member {
+                        // The close is terminal for this live generation. The
+                        // stream is already sealed above; without clearing the
+                        // rest, the panel's liveness predicate kept it on
+                        // screen — «explore · mote 322m» five hours later —
+                        // because no turn-end event ever followed.
+                        s.is_agent_running = false;
+                        s.sub_agent_turn_active = false;
+                        s.agent_host_tx = None;
+                        s.current_tool_activity = None;
+                        s.pending_approvals.clear();
+                        s.pending_user_question = None;
+                    }
                     if addressed_to_panel {
+                        let content = if closing_notice {
+                            let key = match status {
+                                blazer_core::AgentLifecycleStatus::Closing => {
+                                    "agent-status-closing"
+                                }
+                                blazer_core::AgentLifecycleStatus::ForceClosed => {
+                                    "agent-status-force-closed"
+                                }
+                                _ => "agent-status-closed",
+                            };
+                            i18n::t_simple(&self.lang, key).to_string()
+                        } else {
+                            format!("[{}]\n{}", status, event.project_for_model())
+                        };
                         s.messages.push(ChatMessage {
                             id: event.event_id.to_string(),
-                            role,
-                            content: format!("[{}]\n{}", status, event.project_for_model()),
+                            role: if closing_notice {
+                                MessageRole::System
+                            } else {
+                                role
+                            },
+                            content,
                             thinking: None,
                             tools: vec![],
                             attachments: vec![],
@@ -2045,6 +2107,159 @@ mod swarm_panel_lifecycle_tests {
                 .is_some_and(|s| s.sub_agent_turn_active),
             "a ToolRequest must also mark the member live (tool-first turn)"
         );
+    }
+
+    fn lifecycle_event(
+        from: &blazer_core::AgentSessionId,
+        to: &blazer_core::AgentSessionId,
+        kind: blazer_core::AgentEventKind,
+    ) -> blazer_core::AgentEventEnvelope {
+        blazer_core::AgentEventEnvelope {
+            version: 1,
+            event_id: blazer_core::AgentEventId::new(),
+            swarm_id: None,
+            from: blazer_core::AgentEndpoint {
+                kind: blazer_core::EndpointKind::Agent,
+                session_id: Some(from.clone()),
+                display_name: Some("mote".into()),
+                role: Some("explore".into()),
+            },
+            to_session_id: to.clone(),
+            kind,
+            body: String::new(),
+            description: None,
+            correlation_id: None,
+            reason: None,
+            wake_policy: blazer_core::WakePolicy::NeverWake,
+            created_at: chrono::Utc::now(),
+            sequence: 1,
+        }
+    }
+
+    /// `swarm_close` on a member with a tool in flight: the panel used to keep
+    /// saying «explore · mote 322m» for hours, because the two lifecycle
+    /// events never cleared the live flags and no turn-end event followed.
+    #[test]
+    fn a_closed_member_with_a_tool_in_flight_leaves_the_panel() {
+        let mut app = App::default();
+        let parent = app.active_session_id.clone().expect("default session");
+        let child = blazer_core::AgentSessionId::new();
+        spawn_member(&mut app, &parent, child.as_str());
+        app.sessions.get_mut(child.as_str()).unwrap().streaming_response =
+            Some(StreamingResponse::new());
+        app.handle_session_agent_message(
+            child.as_str(),
+            AgentMessage::ToolRequest {
+                tool_id: "read-1".into(),
+                tool_name: "read_file".into(),
+                args: serde_json::json!({"path": "session-registry.ts"}),
+                requires_approval: false,
+                risk_warning: None,
+            },
+        );
+        assert_eq!(app.live_sub_agents_ordered(), vec![child.to_string()]);
+
+        let parent_id: blazer_core::AgentSessionId = parent.parse().unwrap();
+        app.handle_session_agent_message(
+            child.as_str(),
+            AgentMessage::SwarmEvent {
+                event: lifecycle_event(&child, &parent_id, blazer_core::AgentEventKind::Closed),
+                status: blazer_core::AgentLifecycleStatus::Closing,
+            },
+        );
+        app.handle_session_agent_message(
+            child.as_str(),
+            AgentMessage::SwarmEvent {
+                event: lifecycle_event(&child, &parent_id, blazer_core::AgentEventKind::Closed),
+                status: blazer_core::AgentLifecycleStatus::Closed,
+            },
+        );
+
+        assert!(
+            app.live_sub_agents_ordered().is_empty(),
+            "a closed member must leave the panel"
+        );
+        let state = &app.sessions[child.as_str()];
+        assert!(
+            state.streaming_response.is_none(),
+            "the tool card must have settled into its message"
+        );
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|message| message.tools.iter().any(|tool| tool.id == "read-1")),
+            "the in-flight tool is preserved, not thrown away with the stream"
+        );
+    }
+
+    /// The close notices reached the coordinator panel as raw
+    /// `[closing]\n<agent_event …>` and landed ABOVE tool cards that had
+    /// finished a second earlier, in a message with no timestamp. They are a
+    /// readable status line, and the open reply is closed before them.
+    #[test]
+    fn close_notices_are_readable_and_come_after_the_tool_cards() {
+        let mut app = App::default();
+        let parent = app.active_session_id.clone().expect("default session");
+        let parent_id: blazer_core::AgentSessionId = parent.parse().unwrap();
+        let child = blazer_core::AgentSessionId::new();
+
+        // The coordinator has a tool card streaming.
+        app.sessions.get_mut(&parent).unwrap().streaming_response = Some(StreamingResponse::new());
+        app.handle_session_agent_message(
+            &parent,
+            AgentMessage::ToolRequest {
+                tool_id: "read-coord".into(),
+                tool_name: "read_file".into(),
+                args: serde_json::json!({"path": "a"}),
+                requires_approval: false,
+                risk_warning: None,
+            },
+        );
+
+        app.handle_session_agent_message(
+            &parent,
+            AgentMessage::SwarmEvent {
+                event: lifecycle_event(&child, &parent_id, blazer_core::AgentEventKind::Closed),
+                status: blazer_core::AgentLifecycleStatus::Closing,
+            },
+        );
+
+        let session = &app.sessions[&parent];
+        assert!(
+            session.streaming_response.is_none(),
+            "the reply must settle before the notice"
+        );
+        let cards_at = session
+            .messages
+            .iter()
+            .position(|message| message.tools.iter().any(|tool| tool.id == "read-coord"))
+            .expect("tool card in its message");
+        let notice_at = session
+            .messages
+            .iter()
+            .position(|message| message.content.contains("Cerrando este agente"))
+            .expect("readable closing notice");
+        assert!(
+            cards_at < notice_at,
+            "the cards came before the close: {cards_at} vs {notice_at}"
+        );
+        assert!(
+            !session.messages[notice_at].content.contains("<agent_event"),
+            "the notice must not be raw XML: {}",
+            session.messages[notice_at].content
+        );
+
+        app.handle_session_agent_message(
+            &parent,
+            AgentMessage::SwarmEvent {
+                event: lifecycle_event(&child, &parent_id, blazer_core::AgentEventKind::Closed),
+                status: blazer_core::AgentLifecycleStatus::Closed,
+            },
+        );
+        let last = app.sessions[&parent].messages.last().unwrap();
+        assert_eq!(last.content, "El coordinador cerró este agente");
+        assert!(!last.content.contains("<agent_event"));
     }
 
     #[test]

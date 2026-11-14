@@ -562,6 +562,9 @@ subagent-swarm-member-result = Swarm member result
 subagent-async-result = Async sub-agent result
 subagent-failed = sub-agent failed
 subagent-finished-without-report = finished without a report
+agent-status-closing = Closing this agent…
+agent-status-closed = The coordinator closed this agent
+agent-status-force-closed = Someone stopped this agent
 
 # ==============================================================================
 # Session picker

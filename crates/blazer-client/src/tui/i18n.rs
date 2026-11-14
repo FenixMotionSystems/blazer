@@ -227,6 +227,9 @@ mod tests {
             "agent-error-base-required",
             "agent-error-provider-not-found",
             "agent-error-provider-not-in-runtime",
+            "agent-status-closing",
+            "agent-status-closed",
+            "agent-status-force-closed",
             "agent-max-iterations-invalid",
         ];
         for lang in [lang_es(), lang_en()] {
