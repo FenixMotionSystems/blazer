@@ -728,6 +728,160 @@ pub fn resolve_command_spec(token: &str) -> Option<&'static CommandSpec> {
         .find(|spec| spec.tokens().any(|name| name == command))
 }
 
+/// Damerau–Levenshtein distance (optimal string alignment), counting an
+/// adjacent transposition as one edit: `/mdoe` is one letter away from
+/// `/mode`, not two.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// A typo close enough to a real command to answer without spending a turn.
+///
+/// Only the first token counts, only a command-looking word (no `/`, no `.`)
+/// is considered, and the budget is one edit for short names and two for
+/// longer ones — so `/etc` or `/home/user` are left to the model as text. A
+/// tie between two equally close commands is not guessed.
+pub fn suggest_command(token: &str) -> Option<&'static str> {
+    let token = token.trim();
+    if resolve_command_spec(token).is_some() {
+        return None;
+    }
+    let word = token.strip_prefix('/')?;
+    if word.is_empty() || word.contains('/') || word.contains('.') {
+        return None;
+    }
+    let word = word.to_ascii_lowercase();
+    let max_distance = if word.chars().count() <= 4 { 1 } else { 2 };
+
+    let mut best: Option<(usize, &'static str)> = None;
+    let mut tied = false;
+    for spec in COMMANDS {
+        for name in spec.tokens() {
+            if word.chars().count().abs_diff(name.chars().count()) > max_distance {
+                continue;
+            }
+            let distance = edit_distance(&word, name);
+            if distance == 0 || distance > max_distance {
+                continue;
+            }
+            match best {
+                None => best = Some((distance, spec.name)),
+                Some((best_distance, best_name)) => {
+                    if distance < best_distance {
+                        best = Some((distance, spec.name));
+                        tied = false;
+                    } else if distance == best_distance && best_name != spec.name {
+                        tied = true;
+                    }
+                }
+            }
+        }
+    }
+    if tied {
+        None
+    } else {
+        best.map(|(_, name)| name)
+    }
+}
+
+/// The TUI's own answer to a near-miss command, or `None` when the text should
+/// go on to the model. Kept pure so the behaviour (and the path exception) can
+/// be tested without a running App.
+pub fn unknown_command_reply(
+    lang: &unic_langid::LanguageIdentifier,
+    token: &str,
+) -> Option<String> {
+    let suggestion = format!("/{}", suggest_command(token)?);
+    Some(
+        crate::tui::i18n::t(
+            lang,
+            "cmd-unknown-did-you-mean",
+            &[("command", &token), ("suggestion", &suggestion)],
+        )
+        .to_string(),
+    )
+}
+
+/// True when the first token looks like a command someone typed (known or
+/// not): a slash followed by letters, digits or `-`, with no path separator.
+/// Used so a slash line never becomes a session title, while `/etc/hosts`
+/// keeps behaving like the path it is.
+pub fn looks_like_slash_command(text: &str) -> bool {
+    let Some(token) = text.split_whitespace().next() else {
+        return false;
+    };
+    let Some(word) = token.strip_prefix('/') else {
+        return false;
+    };
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '?')
+}
+
+/// The system-prompt section that tells the model which orders exist. Built
+/// from `COMMANDS`, in table order, with no data that changes between turns
+/// (the same language gives the same bytes). The description text comes from
+/// Fluent; the mode list comes from `PICKER_MODES`.
+pub fn commands_prompt_section(lang: &unic_langid::LanguageIdentifier) -> String {
+    commands_prompt_section_for(lang, COMMANDS)
+}
+
+pub fn commands_prompt_section_for(
+    lang: &unic_langid::LanguageIdentifier,
+    specs: &[CommandSpec],
+) -> String {
+    let mut out = String::from(crate::tui::i18n::t_simple(lang, "prompt-commands-intro"));
+    out.push('\n');
+    for spec in specs {
+        let mut names = format!("/{}", spec.name);
+        for alias in spec.tokens().skip(1) {
+            names.push_str(&format!(", /{alias}"));
+        }
+        let mut notes: Vec<String> = Vec::new();
+        if spec.needs_server {
+            notes.push(crate::tui::i18n::t_simple(lang, "prompt-commands-needs-server").to_string());
+        }
+        if spec.next_turn {
+            notes.push(crate::tui::i18n::t_simple(lang, "prompt-commands-next-turn").to_string());
+        }
+        let note = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", notes.join("; "))
+        };
+        out.push_str(&format!(
+            "- {names} — {}{note}\n",
+            crate::tui::i18n::t_simple(lang, spec.desc)
+        ));
+    }
+    let modes = crate::tui::session_mode::PICKER_MODES.join(", ");
+    out.push_str(
+        &crate::tui::i18n::t(lang, "prompt-commands-modes", &[("modes", &modes)]).to_string(),
+    );
+    out
+}
+
 pub fn slash_menu_query(input: &str) -> Option<&str> {
     let trimmed = input.trim_start();
     if !trimmed.starts_with('/') {
@@ -1531,6 +1685,115 @@ mod command_wiring_tests {
             slash_command_is_ui_only("/skill"),
             slash_command_is_ui_only("/skills")
         );
+    }
+}
+
+#[cfg(test)]
+mod command_prompt_tests {
+    use super::{
+        commands_prompt_section, commands_prompt_section_for, looks_like_slash_command,
+        suggest_command, unknown_command_reply, CommandHandler, CommandSpec, CommandWhenBusy,
+        SyncCommand,
+    };
+    use crate::tui::i18n::{lang_en, lang_es};
+    use crate::tui::session_mode::PICKER_MODES;
+
+    const TEST_COMMAND: CommandSpec = CommandSpec {
+        name: "zztest",
+        short: "zt",
+        aliases: &[],
+        desc: "cmddesc-help",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Help),
+    };
+
+    #[test]
+    fn the_section_is_built_from_the_table() {
+        let section = commands_prompt_section_for(&lang_es(), &[TEST_COMMAND]);
+        assert!(section.contains("/zztest"), "{section}");
+        assert!(section.contains("/zt"), "the alias must be listed: {section}");
+        assert!(section.contains("Mostrar comandos disponibles"), "{section}");
+    }
+
+    #[test]
+    fn every_listed_command_is_in_the_prompt() {
+        for lang in [lang_es(), lang_en()] {
+            let section = commands_prompt_section(&lang);
+            for spec in super::COMMANDS {
+                assert!(
+                    section.contains(&format!("/{}", spec.name)),
+                    "/{} is missing from the prompt section",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_section_is_identical_in_two_consecutive_builds() {
+        for lang in [lang_es(), lang_en()] {
+            let first = commands_prompt_section(&lang);
+            let second = commands_prompt_section(&lang);
+            assert_eq!(first, second, "the cached prefix must not move");
+        }
+    }
+
+    #[test]
+    fn the_mode_line_comes_from_the_picker() {
+        let section = commands_prompt_section(&lang_es());
+        for mode in PICKER_MODES {
+            assert!(
+                section.contains(mode),
+                "mode {mode} is missing from the prompt: {section}"
+            );
+        }
+        assert!(
+            section.contains("auto"),
+            "the model used to think auto did not exist: {section}"
+        );
+    }
+
+    /// The section rides in every request, so it must stay a section and not a
+    /// second manual. Spanish is the longer of the two.
+    #[test]
+    fn the_section_stays_small() {
+        let section = commands_prompt_section(&lang_es());
+        eprintln!("command prompt section: {} bytes", section.len());
+        assert!(
+            section.len() < 16_384,
+            "the command section grew to {} bytes",
+            section.len()
+        );
+    }
+
+    #[test]
+    fn a_near_miss_is_corrected_without_a_turn() {
+        assert_eq!(suggest_command("/mdoe"), Some("mode"));
+        assert_eq!(suggest_command("/provder"), Some("provider"));
+        assert_eq!(suggest_command("/skils"), Some("skill"));
+        let reply = unknown_command_reply(&lang_es(), "/mdoe").expect("a near miss is answered");
+        assert!(reply.contains("/mode"), "{reply}");
+        assert!(reply.contains("/mdoe"), "{reply}");
+    }
+
+    #[test]
+    fn a_path_or_a_distant_word_goes_to_the_model() {
+        assert_eq!(suggest_command("/etc/hosts"), None);
+        assert_eq!(suggest_command("/home/user/proyectos"), None);
+        assert_eq!(suggest_command("/etc"), None);
+        assert_eq!(suggest_command("/foo"), None);
+        assert_eq!(unknown_command_reply(&lang_es(), "/etc/hosts"), None);
+    }
+
+    #[test]
+    fn a_slash_line_is_command_shaped_but_a_path_is_not() {
+        assert!(looks_like_slash_command("/mdoe auto"));
+        assert!(looks_like_slash_command("/Model"));
+        assert!(looks_like_slash_command("/?"));
+        assert!(!looks_like_slash_command("/etc/hosts"));
+        assert!(!looks_like_slash_command("hola /mdoe"));
     }
 }
 

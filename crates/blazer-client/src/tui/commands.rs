@@ -320,7 +320,9 @@ impl App {
                             .to_string()
                     }
                     Some((other, None)) => {
-                        crate::tr!(self, "cmd-mode-invalid", mode = other).to_string()
+                        let modes = crate::tui::session_mode::PICKER_MODES.join(", ");
+                        crate::tr!(self, "cmd-mode-invalid", mode = other, modes = modes)
+                            .to_string()
                     }
                     None => {
                         self.open_mode_picker();

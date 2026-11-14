@@ -609,6 +609,9 @@ pub struct App {
     cached_system_prompt_connection_mode: Option<String>,
     /// Session mode when system prompt was last computed (for invalidation).
     cached_system_prompt_session_mode: Option<String>,
+    /// Language when system prompt was last computed: the command section is
+    /// translated, so a `/lang` change moves the cached prefix.
+    cached_system_prompt_lang: Option<String>,
     pub(crate) backend_refresh_tx: Option<
         tokio::sync::mpsc::UnboundedSender<std::result::Result<ServerBackendStateView, String>>,
     >,
@@ -793,6 +796,7 @@ impl Default for App {
             cached_system_prompt_for_metrics: None,
             cached_system_prompt_connection_mode: None,
             cached_system_prompt_session_mode: None,
+            cached_system_prompt_lang: None,
             backend_refresh_tx: None,
             refreshing_backend: false,
             transcript_height_cache:
@@ -1396,6 +1400,15 @@ impl App {
         };
 
         let first_token = user_input.split_whitespace().next().unwrap_or_default();
+        // A near-miss of a real command is answered here, without a model
+        // round trip: `/mdoe auto` used to reach the model and title the
+        // session. A path (`/etc/hosts`) has no suggestion and falls through.
+        if !internal_mailbox_turn && resolve_command_token(first_token).is_none() {
+            if let Some(message) = unknown_command_reply(&self.lang, first_token) {
+                self.push_system_message(message);
+                return;
+            }
+        }
         if !internal_mailbox_turn && resolve_command_token(first_token).is_some() {
             self.execute_or_queue_command(user_input);
             return;
@@ -1599,7 +1612,14 @@ impl App {
         // Memory goes to the agent apart: it keeps the block the session
         // started with, so a memory saved mid-session does not move the head
         // of the cached prefix.
-        let system_prompt = base_system_prompt;
+        //
+        // The command list is built from `COMMANDS` (never hand-written) and in
+        // table order, so two turns in the same language send the same bytes.
+        let system_prompt = format!(
+            "{}\n\n{}",
+            base_system_prompt,
+            commands_prompt_section(&self.lang)
+        );
 
         let server_tool_base_url = (connection_mode == "server")
             .then(|| self.resolved_server_url_snapshot())

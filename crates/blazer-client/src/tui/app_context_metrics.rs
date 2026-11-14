@@ -270,6 +270,7 @@ impl App {
                 .map_or("chat".to_string(), |s| s.mode.clone());
             self.cached_system_prompt_connection_mode = Some(conn_mode);
             self.cached_system_prompt_session_mode = Some(session_mode);
+            self.cached_system_prompt_lang = Some(self.lang.to_string());
             self.cached_system_prompt_for_metrics = Some(prompt);
         }
 
@@ -615,9 +616,11 @@ impl App {
         let session_mode = self
             .active_session()
             .map_or("chat".to_string(), |s| s.mode.clone());
+        let lang = self.lang.to_string();
         if let Some(ref cached) = self.cached_system_prompt_for_metrics {
             if self.cached_system_prompt_connection_mode.as_deref() == Some(&conn_mode)
                 && self.cached_system_prompt_session_mode.as_deref() == Some(&session_mode)
+                && self.cached_system_prompt_lang.as_deref() == Some(lang.as_str())
             {
                 return Some(cached.clone());
             }
@@ -637,10 +640,11 @@ impl App {
         );
         let prompt_tools = prompt_tools_from_host_manifest(None);
         Some(format!(
-            "{}\n\n{}\n\n{}",
+            "{}\n\n{}\n\n{}\n\n{}",
             build_tool_definitions(None, &prompt_tools),
             Agent::permission_mode_system_prompt(&permission_mode),
-            base_prompt
+            base_prompt,
+            commands_prompt_section(&self.lang)
         ))
     }
 }
