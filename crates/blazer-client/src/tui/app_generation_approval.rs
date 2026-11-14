@@ -20,7 +20,7 @@ use super::*;
 use blazer_common::generation::{
     describe::ModelOption,
     keys::provider_key,
-    pricing::{self, CostBasis, GenerationCost},
+    pricing::{self, CostBasis, GenerationCost, PricePageEstimate},
     proposal::{GenerationProposal, ModelChoice, OptionValues, ResolvedChoice},
     GenerationCatalog, GenerationKind, GenerationProvider, GenerationSlot, GenerationTiersConfig,
 };
@@ -81,6 +81,8 @@ struct View {
     values: OptionValues,
     choices: Vec<ModelChoice>,
     cost: Option<GenerationCost>,
+    /// The family's price-page data, even when the quality has no figure.
+    price_page: Option<PricePageEstimate>,
     warnings: Vec<String>,
     /// The model's own switches.
     options: Vec<ModelOption>,
@@ -119,7 +121,7 @@ impl GenerationApprovalModal {
             file_cursor: proposal.output_path.len(),
             proposal,
             tiers,
-            catalog: GenerationCatalog::baked(),
+            catalog: GenerationCatalog::load(),
             focus: Field::Prompt,
             prices: Arc::new(Mutex::new(PriceStatus::Loading)),
             typical: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -134,7 +136,7 @@ impl GenerationApprovalModal {
             Ok(r) => self.proposal.extra_options(r),
             Err(_) => Vec::new(),
         };
-        let (values, cost, warnings) = match &resolved {
+        let (values, cost, price_page, warnings) = match &resolved {
             Ok(r) => (
                 self.proposal.option_values(r),
                 self.proposal.estimate(r).or_else(|| {
@@ -144,15 +146,17 @@ impl GenerationApprovalModal {
                         .get(&r.endpoint)
                         .and_then(|answer| answer.clone().ok())
                 }),
+                self.proposal.price_page_estimate(r),
                 self.proposal.warnings(r),
             ),
-            Err(_) => (OptionValues::default(), None, Vec::new()),
+            Err(_) => (OptionValues::default(), None, None, Vec::new()),
         };
         View {
             resolved,
             values,
             choices: self.proposal.model_choices(&self.tiers, &self.catalog),
             cost,
+            price_page,
             warnings,
             options,
         }
@@ -777,6 +781,14 @@ fn selector_labeled(
     Line::from(spans)
 }
 
+fn option_label(app: &App, option: &ModelOption) -> String {
+    match option.name.as_str() {
+        "background" => tr!(app, "genapp-background").to_string(),
+        "reasoning_effort" => tr!(app, "genapp-reasoning-effort").to_string(),
+        _ => option.label.clone(),
+    }
+}
+
 fn cost_line(
     app: &App,
     theme: &Theme,
@@ -791,33 +803,74 @@ fn cost_line(
             } else {
                 ""
             };
+            let how = match &cost.detail {
+                Some(detail) => {
+                    let key = if detail.count == 1 {
+                        "genapp-cost-price-page-one"
+                    } else {
+                        "genapp-cost-price-page"
+                    };
+                    i18n::t(
+                        &app.lang,
+                        key,
+                        &[
+                            ("count", &detail.count),
+                            ("quality", &detail.quality),
+                            ("width", &detail.width),
+                            ("height", &detail.height),
+                        ],
+                    )
+                    .to_string()
+                }
+                None => cost.how.clone(),
+            };
             Span::styled(
-                format!("{sign}{}  ({})", money(cost.usd), cost.how),
+                format!("{sign}{}  ({how})", money(cost.usd)),
                 Style::default()
                     .fg(theme.success)
                     .add_modifier(Modifier::BOLD),
             )
         }
         None => {
-            let status = modal
-                .prices
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let provider_is_fal = view
-                .resolved
-                .as_ref()
-                .map(|r| r.provider == GenerationProvider::Fal)
-                .unwrap_or(false);
-            let text = match (&status, provider_is_fal) {
-                (PriceStatus::Loading, true) => tr!(app, "genapp-cost-loading").to_string(),
-                (PriceStatus::Failed(why), true) => {
-                    i18n::t(&app.lang, "genapp-cost-failed", &[("why", why)]).to_string()
-                }
-                (_, true) => tr!(app, "genapp-cost-unknown").to_string(),
-                (_, false) => tr!(app, "genapp-cost-not-published").to_string(),
-            };
-            Span::styled(text, Style::default().fg(theme.warning))
+            // The family knows this quality has no published figure: say
+            // exactly what is unknown instead of a generic message.
+            let unknown = view.price_page.as_ref().and_then(|price| {
+                price.usd_per_image.is_none().then(|| {
+                    i18n::t(
+                        &app.lang,
+                        "genapp-cost-price-page-unknown",
+                        &[
+                            ("quality", &price.quality),
+                            ("width", &price.width),
+                            ("height", &price.height),
+                        ],
+                    )
+                    .to_string()
+                })
+            });
+            if let Some(text) = unknown {
+                Span::styled(text, Style::default().fg(theme.warning))
+            } else {
+                let status = modal
+                    .prices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let provider_is_fal = view
+                    .resolved
+                    .as_ref()
+                    .map(|r| r.provider == GenerationProvider::Fal)
+                    .unwrap_or(false);
+                let text = match (&status, provider_is_fal) {
+                    (PriceStatus::Loading, true) => tr!(app, "genapp-cost-loading").to_string(),
+                    (PriceStatus::Failed(why), true) => {
+                        i18n::t(&app.lang, "genapp-cost-failed", &[("why", why)]).to_string()
+                    }
+                    (_, true) => tr!(app, "genapp-cost-unknown").to_string(),
+                    (_, false) => tr!(app, "genapp-cost-not-published").to_string(),
+                };
+                Span::styled(text, Style::default().fg(theme.warning))
+            }
         }
     };
     Line::from(vec![name, body])
@@ -1013,7 +1066,7 @@ fn build_lines(
         };
         lines.push(selector_labeled(
             theme,
-            format!("{:<20}", option.label),
+            format!("{:<20}", option_label(app, option)),
             modal.focus == Field::Option(index),
             shown,
             None,
@@ -1567,6 +1620,52 @@ mod tests {
         .unwrap();
         let screen = draw(&mut app_with(m), 110, 40);
         assert!(screen.contains("generate_image"), "{screen}");
+    }
+
+    #[test]
+    fn the_card_is_all_spanish_including_the_background_and_the_price_sentence() {
+        let _guard = blazer_common::generation::pricing::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pricing::forget_fal_prices();
+        let rate = pricing::parse_fal_pricing(&json!({"prices": [
+            {"endpoint_id": "openai/gpt-image-2.6/flare/text-to-image", "unit_price": 1.0, "unit": "units"}
+        ]}));
+        pricing::seed_fal_prices_for_tests(&rate);
+        let mut args = call();
+        args["model"] = json!("flare");
+        let m = GenerationApprovalModal::new(
+            "t".into(),
+            "s".into(),
+            "generate_image",
+            &args,
+            GenerationTiersConfig::default(),
+        )
+        .unwrap();
+        let mut app = app_with(m);
+        app.lang = i18n::lang_es();
+        let screen = draw(&mut app, 120, 50);
+        pricing::forget_fal_prices();
+        assert!(
+            screen.contains("Fondo"),
+            "background is translated: {screen}"
+        );
+        assert!(
+            !screen.contains("Background"),
+            "no English label is left: {screen}"
+        );
+        assert!(
+            screen.contains("Esfuerzo de razonamiento"),
+            "the new 2.6 switch is translated too: {screen}"
+        );
+        assert!(
+            screen.contains("1 imagen en calidad high")
+                && screen.contains("según la página de precios de fal"),
+            "the price sentence is Spanish and comes from the .ftl: {screen}"
+        );
+        for english in ["image at", "per fal's price page", "bigger images"] {
+            assert!(!screen.contains(english), "{english} leaked: {screen}");
+        }
     }
 
     #[test]

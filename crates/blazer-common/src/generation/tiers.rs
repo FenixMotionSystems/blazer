@@ -23,7 +23,7 @@ impl GenerationTierId {
         }
     }
 
-    /// Spark clashed with Meta's Muse Spark and Flare with GPT Image 2.5
+    /// Spark clashed with Meta's Muse Spark and Flare with GPT Image 2.6
     /// Flare, so the defaults are Ember, Bolt and Blaze (decided 2026-09-28).
     /// The video names are not decided yet; they share these until they are.
     pub fn default_nickname(&self) -> &'static str {

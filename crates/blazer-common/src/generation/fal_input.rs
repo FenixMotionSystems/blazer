@@ -474,9 +474,39 @@ mod tests {
     }
 
     #[test]
+    fn gpt_image_26_gif_and_its_new_switches_reach_the_body() {
+        let mut model_options = BTreeMap::new();
+        model_options.insert("reasoning_effort".into(), json!("medium"));
+        model_options.insert("enable_safety_checker".into(), json!(false));
+        model_options.insert("markup_image_url".into(), json!("https://x/mark.png"));
+        model_options.insert("frame_count".into(), json!(12));
+        model_options.insert("frame_duration_ms".into(), json!(150));
+        let input = build_fal_input(
+            &schema("openai/gpt-image-2.6/flare/edit"),
+            &request(
+                GenerationOperation::EditImage,
+                &[(GenerationSlot::Src, &["https://x/src.png"])],
+                GenerationOptions {
+                    output_format: Some("gif".into()),
+                    model_options,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(input.body["output_format"], "gif");
+        assert_eq!(input.body["reasoning_effort"], "medium");
+        assert_eq!(input.body["enable_safety_checker"], false);
+        assert_eq!(input.body["markup_image_url"], "https://x/mark.png");
+        assert_eq!(input.body["frame_count"], 12);
+        assert_eq!(input.body["frame_duration_ms"], 150);
+        assert!(input.notes.is_empty(), "{:?}", input.notes);
+    }
+
+    #[test]
     fn flare_turns_a_ratio_into_its_named_size() {
         let input = build_fal_input(
-            &schema("openai/gpt-image-2.5/flare/text-to-image"),
+            &schema("openai/gpt-image-2.6/flare/text-to-image"),
             &request(
                 GenerationOperation::CreateImage,
                 &[],
@@ -497,7 +527,7 @@ mod tests {
     #[test]
     fn an_edit_with_references_sends_the_image_first_then_the_references() {
         let input = build_fal_input(
-            &schema("openai/gpt-image-2.5/sunburst/edit"),
+            &schema("openai/gpt-image-2.6/sunburst/edit"),
             &request(
                 GenerationOperation::EditImage,
                 &[

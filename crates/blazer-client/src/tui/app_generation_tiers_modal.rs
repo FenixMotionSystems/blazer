@@ -51,7 +51,7 @@ fn kind_of(row: usize) -> GenerationKind {
 }
 
 fn family_ids(kind: GenerationKind) -> Vec<String> {
-    GenerationCatalog::baked()
+    GenerationCatalog::load()
         .families_for(kind)
         .map(|f| f.id.clone())
         .collect()
@@ -157,7 +157,7 @@ impl GenerationTiersModal {
         let provider = if model.starts_with("openrouter:") {
             GenerationProvider::OpenRouter
         } else {
-            GenerationCatalog::baked()
+            GenerationCatalog::load()
                 .find(&model)
                 .map(|f| f.provider.clone())
                 .unwrap_or(GenerationProvider::Fal)
@@ -431,6 +431,30 @@ mod tests {
 
     fn modal() -> GenerationTiersModal {
         GenerationTiersModal::new(GenerationTiersConfig::default())
+    }
+
+    #[test]
+    fn a_family_from_json_appears_in_the_generation_list_without_recompiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation-models.json");
+        std::fs::write(
+            &path,
+            r#"{"families": [{
+                "id": "banana",
+                "display_name": "Nano Banana Pro",
+                "provider": "fal",
+                "kind": "image",
+                "endpoints": {"create_image": "fal-ai/nano-banana-pro/text-to-image"}
+            }]}"#,
+        )
+        .unwrap();
+        std::env::set_var("BLAZER_GENERATION_MODELS_FILE", &path);
+        let ids = family_ids(GenerationKind::Image);
+        std::env::remove_var("BLAZER_GENERATION_MODELS_FILE");
+        assert!(
+            ids.contains(&"banana".to_string()),
+            "the file is read when /generacion opens: {ids:?}"
+        );
     }
 
     #[test]

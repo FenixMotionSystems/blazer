@@ -109,6 +109,7 @@ const NOT_SWITCHES: &[&str] = &[
     "seed",
     "negative_prompt",
     "output_format",
+    "svg_model",
     "enable_safety_checker",
     "safety_tolerance",
     "sync_mode",
@@ -133,7 +134,7 @@ fn humanize(name: &str) -> String {
 /// has (audio, thinking, prompt expansion…), read from the bundled schema of
 /// its endpoint. Empty when nothing is known about the model.
 pub fn model_extra_options(model: &str, kind: GenerationKind) -> Vec<ModelOption> {
-    let catalog = GenerationCatalog::baked();
+    let catalog = GenerationCatalog::load();
     let model = model.trim();
     let bare = model.strip_prefix("fal:").unwrap_or(model);
     let endpoints: Vec<String> = match catalog.find(bare).filter(|f| f.kind == kind) {
@@ -187,7 +188,7 @@ pub fn tier_options(tier: &GenerationTierConfig, kind: GenerationKind) -> TierOp
 /// What `model` accepts, by name: a family ("muse"), a fal endpoint id or an
 /// `openrouter:` id. `provider_hint` names the provider when nothing else does.
 pub fn model_options(model: &str, kind: GenerationKind, provider_hint: &str) -> TierOptions {
-    let catalog = GenerationCatalog::baked();
+    let catalog = GenerationCatalog::load();
     let model = model.trim();
     if let Some(family) = catalog.find(model).filter(|f| f.kind == kind) {
         let mut options = TierOptions {
@@ -430,7 +431,7 @@ mod tests {
         after.image[0].default_effort = Some("low".into());
         let note = describe_tier_changes(&before, &after).unwrap();
         assert!(
-            note.contains("model Muse Image → GPT Image 2.5 Flare"),
+            note.contains("model Muse Image → GPT Image 2.6 Flare"),
             "{note}"
         );
         assert!(note.contains("default effort none → low"), "{note}");
