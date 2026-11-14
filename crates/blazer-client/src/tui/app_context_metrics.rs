@@ -78,6 +78,14 @@ impl App {
     /// a millisecond.
     ///
     pub(super) fn active_model_provider_label(&self) -> String {
+        // A turn is running with the model it was built with. A `/model` or
+        // `/provider` typed meanwhile lands on the next turn; the header must
+        // not claim it is already in use.
+        if self.is_agent_busy() {
+            if let Some(label) = &self.turn_model_label {
+                return label.clone();
+            }
+        }
         if let Some((at, label)) = self.cached_model_label.borrow().as_ref() {
             if at.elapsed() < MODEL_LABEL_TTL {
                 return label.clone();
@@ -88,7 +96,7 @@ impl App {
         label
     }
 
-    fn resolve_model_provider_label(&self) -> String {
+    pub(super) fn resolve_model_provider_label(&self) -> String {
         match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
                 if let Some(state) = &self.server_backend_state {

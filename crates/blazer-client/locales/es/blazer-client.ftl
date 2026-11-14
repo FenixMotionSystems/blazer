@@ -1609,3 +1609,4 @@ prompt-commands-needs-server = solo en modo servidor
 prompt-commands-next-turn = vale desde el siguiente turno
 prompt-commands-modes = Modos de sesión que acepta /mode: { $modes }. Cualquier otro valor es un error y no cambia nada.
 cmd-unknown-did-you-mean = `{ $command }` no es una orden. ¿Querías `{ $suggestion }`? No he enviado nada al modelo.
+cmd-next-turn =  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)

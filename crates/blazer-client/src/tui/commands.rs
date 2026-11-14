@@ -3,11 +3,34 @@ use super::*;
 /// A settings change made mid-generation cannot retarget the call in flight —
 /// say so instead of leaving the person guessing when it lands. Quiet when the
 /// agent is idle: then it lands now.
-fn next_turn_note(busy: bool) -> &'static str {
+fn next_turn_note(lang: &unic_langid::LanguageIdentifier, busy: bool) -> String {
     if busy {
-        "  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)"
+        crate::tui::i18n::t_simple(lang, "cmd-next-turn").to_string()
     } else {
-        ""
+        String::new()
+    }
+}
+
+/// What model and provider the settings currently say. Used to tell a real
+/// provider change from `/provider models` and the other read-only forms, so
+/// only the changes get the «next turn» note.
+fn provider_model_identity(app: &App) -> (String, Option<String>, Option<String>) {
+    let mode = app.resolved_connection_mode_snapshot();
+    if mode == "server" {
+        match app.server_backend_state.as_ref() {
+            Some(state) => (
+                mode,
+                Some(state.active_provider_id.clone()),
+                state.active_model.clone(),
+            ),
+            None => (mode, None, None),
+        }
+    } else {
+        (
+            mode,
+            app.connection_snapshot.provider.clone(),
+            app.connection_snapshot.model.clone(),
+        )
     }
 }
 
@@ -345,21 +368,23 @@ impl App {
                 }
             }
             SyncCommand::Model => {
-                let msg = match parts.get(1) {
+                let mut msg = match parts.get(1) {
                     Some(model) if !model.trim().is_empty() => {
                         self.set_model_for_current_connection(model.trim())
                     }
                     _ => self.open_model_picker(),
                 };
+                msg.push_str(&next_turn_note(&self.lang, self.is_agent_busy()));
                 self.push_system_message(msg);
             }
             SyncCommand::Effort => {
-                let msg = match parts.get(1).copied() {
+                let mut msg = match parts.get(1).copied() {
                     Some(value) if !value.trim().is_empty() => {
                         self.set_reasoning_effort_for_current_connection(Some(value))
                     }
                     _ => self.open_effort_picker(),
                 };
+                msg.push_str(&next_turn_note(&self.lang, self.is_agent_busy()));
                 self.push_system_message(msg);
             }
             SyncCommand::Search => {
@@ -370,8 +395,9 @@ impl App {
             SyncCommand::Provider => {
                 // Snapshot-backed: which arm even runs (server vs direct)
                 // must match THIS process's own connection.
+                let identity_before = provider_model_identity(self);
                 let connection_mode = self.resolved_connection_mode_snapshot();
-                let msg = match (connection_mode.as_str(), parts.get(1).copied()) {
+                let mut msg = match (connection_mode.as_str(), parts.get(1).copied()) {
                     ("server", None) => self.open_provider_picker(),
                     ("server", Some("models")) => {
                         let server_url = self.resolved_server_url_snapshot();
@@ -1102,6 +1128,11 @@ impl App {
                         }
                     }
                 };
+                if self.is_agent_busy()
+                    && provider_model_identity(self) != identity_before
+                {
+                    msg.push_str(&next_turn_note(&self.lang, true));
+                }
                 if let Some(s) = self.active_session_mut() {
                     s.messages.push(ChatMessage {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -1840,5 +1871,45 @@ mod rename_tests {
             Some("Nuevo titulo"),
             "the header shows the new title"
         );
+    }
+}
+
+#[cfg(test)]
+mod next_turn_tests {
+    use super::*;
+    use crate::tui::i18n::{lang_en, lang_es};
+
+    #[test]
+    fn the_note_is_silent_when_idle_and_translated_when_busy() {
+        assert!(next_turn_note(&lang_es(), false).is_empty());
+        assert!(next_turn_note(&lang_es(), true).contains("siguiente turno"));
+        assert!(next_turn_note(&lang_en(), true).contains("next turn"));
+    }
+
+    #[test]
+    fn a_mid_turn_model_change_does_not_move_the_header() {
+        let mut app = App::default();
+        app.turn_model_label = Some("modelo-viejo".into());
+        app.status = AppStatus::Generating;
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("proveedor".into());
+        app.connection_snapshot.model = Some("modelo-nuevo".into());
+
+        assert_eq!(
+            app.active_model_provider_label(),
+            "modelo-viejo",
+            "the header must describe the turn in flight"
+        );
+    }
+
+    #[test]
+    fn the_identity_sees_a_real_provider_change() {
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("uno".into());
+        app.connection_snapshot.model = Some("m1".into());
+        let before = provider_model_identity(&app);
+        app.connection_snapshot.provider = Some("dos".into());
+        assert_ne!(provider_model_identity(&app), before);
     }
 }

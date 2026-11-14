@@ -612,6 +612,10 @@ pub struct App {
     /// Language when system prompt was last computed: the command section is
     /// translated, so a `/lang` change moves the cached prefix.
     cached_system_prompt_lang: Option<String>,
+    /// The model the turn in flight was built with. The header keeps showing
+    /// it while the agent works, so `/model` or `/provider` mid-turn cannot
+    /// make the bar claim the new one is already in use.
+    turn_model_label: Option<String>,
     pub(crate) backend_refresh_tx: Option<
         tokio::sync::mpsc::UnboundedSender<std::result::Result<ServerBackendStateView, String>>,
     >,
@@ -797,6 +801,7 @@ impl Default for App {
             cached_system_prompt_connection_mode: None,
             cached_system_prompt_session_mode: None,
             cached_system_prompt_lang: None,
+            turn_model_label: None,
             backend_refresh_tx: None,
             refreshing_backend: false,
             transcript_height_cache:
@@ -1492,6 +1497,7 @@ impl App {
             return;
         }
 
+        self.turn_model_label = Some(self.resolve_model_provider_label());
         self.status = AppStatus::Generating;
         if kind != SubmitKind::Compact {
             if let Some(s) = self.active_session_mut() {
