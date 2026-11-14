@@ -257,6 +257,11 @@ pub struct AgentNewModal {
     /// in server mode, `DirectProviderCatalogEntry.models` in direct mode).
     /// Used to build the Model dropdown for whichever provider is selected.
     pub models_by_provider: Vec<(String, Vec<String>)>,
+    /// The provider the session is on. With «Provider: (inherit)» selected,
+    /// the Model field offers this provider's models: an inherited profile
+    /// runs on the same provider, so listing nothing forced the person to
+    /// type a model the catalogue already knew.
+    pub inherited_provider: Option<String>,
     /// Selected index into `current_model_options()` when the selected
     /// provider has a known model list (dropdown mode).
     pub model_index: usize,
@@ -292,6 +297,7 @@ impl AgentNewModal {
             provider_index: 0,
             provider_options: providers,
             models_by_provider,
+            inherited_provider: None,
             model_index: 0,
             model_text: String::new(),
             description: String::new(),
@@ -301,6 +307,28 @@ impl AgentNewModal {
             error: None,
             editing: None,
         }
+    }
+
+    /// Tell the form which provider the session is on, so «(inherit)» can
+    /// offer that provider's models. When the form already carries a free-text
+    /// model that turns out to be in that list (editing an inherited profile),
+    /// it moves back to the dropdown instead of being sent as a loose string.
+    pub fn with_inherited_provider(mut self, provider: Option<String>) -> Self {
+        self.inherited_provider = provider;
+        if self.model_is_dropdown_mode() {
+            let typed = self.model_text.trim().to_string();
+            if !typed.is_empty() {
+                if let Some(pos) = self
+                    .current_model_options()
+                    .iter()
+                    .position(|option| option == &typed)
+                {
+                    self.model_index = pos;
+                    self.model_text.clear();
+                }
+            }
+        }
+        self
     }
 
     /// Build a modal prefilled from an existing profile record, for the
@@ -487,12 +515,15 @@ impl AgentNewModal {
         }
     }
 
-    /// Model options for the CURRENTLY selected provider: `"(inherit)"` plus
-    /// that provider's known models (empty when the provider has none cached,
-    /// or when provider is `(inherit)` — leaving only the sentinel).
+    /// Model options for the CURRENTLY selected provider — or the inherited
+    /// one when «(inherit)» is selected: `"(inherit)"` plus that provider's
+    /// known models (empty when the provider has none cached).
     pub fn current_model_options(&self) -> Vec<String> {
         let mut out = vec!["(inherit)".to_string()];
-        if let Some(provider) = self.selected_provider() {
+        let provider = self
+            .selected_provider()
+            .or(self.inherited_provider.as_deref());
+        if let Some(provider) = provider {
             if let Some(entry) = self
                 .models_by_provider
                 .iter()

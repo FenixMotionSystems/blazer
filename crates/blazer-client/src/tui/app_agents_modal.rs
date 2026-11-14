@@ -86,15 +86,28 @@ impl App {
         (base_options, provider_options, models_by_provider)
     }
 
+    /// The provider the current session runs on — what «(inherit)» inherits.
+    /// Server mode: the server's active provider; direct mode: the provider
+    /// this TUI dials.
+    fn inherited_provider_id(&self) -> Option<String> {
+        if self.resolved_connection_mode_snapshot() == "server" {
+            self.server_backend_state
+                .as_ref()
+                .map(|state| state.active_provider_id.clone())
+        } else {
+            self.connection_snapshot.provider.clone()
+        }
+    }
+
     /// Open the create-profile modal. Looks up builtin agent names and
     /// the direct-provider catalog so dropdowns are populated.
     pub(super) fn open_agent_new_from_list(&mut self) {
         let (base_options, provider_options, models_by_provider) = self.agent_form_options();
-        self.modal = Some(AppModal::AgentNew(AgentNewModal::new(
-            base_options,
-            provider_options,
-            models_by_provider,
-        )));
+        let inherited = self.inherited_provider_id();
+        self.modal = Some(AppModal::AgentNew(
+            AgentNewModal::new(base_options, provider_options, models_by_provider)
+                .with_inherited_provider(inherited),
+        ));
     }
 
     /// Open the edit-profile modal for `name`, prefilled from disk (V4).
@@ -115,12 +128,16 @@ impl App {
             }
         };
         let (base_options, provider_options, models_by_provider) = self.agent_form_options();
-        self.modal = Some(AppModal::AgentNew(AgentNewModal::new_for_edit(
-            base_options,
-            provider_options,
-            models_by_provider,
-            &existing,
-        )));
+        let inherited = self.inherited_provider_id();
+        self.modal = Some(AppModal::AgentNew(
+            AgentNewModal::new_for_edit(
+                base_options,
+                provider_options,
+                models_by_provider,
+                &existing,
+            )
+            .with_inherited_provider(inherited),
+        ));
     }
 
     /// Enter-key equivalent of pressing `[e]` on the currently highlighted
@@ -514,6 +531,39 @@ mod tests {
             message,
             "Ya existe un perfil con el identificador 'barato-multiusos'"
         );
+    }
+
+    /// With «Provider: (inherit)» the Model field must offer the models of
+    /// the provider the session is on, not announce that it knows none.
+    #[test]
+    fn the_inherited_provider_offers_its_models() {
+        let models = vec![
+            (
+                "opencode-go".to_string(),
+                vec!["deepseek-v4.1-flash".to_string()],
+            ),
+            ("minimax".to_string(), vec!["m2".to_string()]),
+        ];
+        let mut m = AgentNewModal::new(
+            vec!["plan".into()],
+            vec!["opencode-go".into(), "minimax".into()],
+            models,
+        )
+        .with_inherited_provider(Some("opencode-go".into()));
+        assert_eq!(m.provider_index, 0, "(inherit) is the first entry");
+        assert!(
+            m.model_is_dropdown_mode(),
+            "the inherited provider has a known list, so Model is a dropdown"
+        );
+        assert_eq!(
+            m.current_model_options(),
+            vec![
+                "(inherit)".to_string(),
+                "deepseek-v4.1-flash".to_string()
+            ]
+        );
+        m.model_index = 1;
+        assert_eq!(m.selected_model().as_deref(), Some("deepseek-v4.1-flash"));
     }
 
     #[test]
