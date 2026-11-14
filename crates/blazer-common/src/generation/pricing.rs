@@ -11,6 +11,7 @@
 //!
 //! Nothing here invents a price: no rate, no number.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -195,51 +196,93 @@ pub fn parse_typical_call(answer: &Value) -> Result<GenerationCost, String> {
         usd: total,
         basis: CostBasis::Estimated,
         how: "average of past calls, per fal".to_string(),
+        detail: None,
     })
 }
 
-/// Dollars for one 1024×1024 image of GPT Image 2.5 (Flare and Sunburst), by
-/// quality, as fal's model pages print them (read 2026-10-03). fal's price API
-/// lists these endpoints as «1 unit = $1», a placeholder: the real charge
-/// depends on quality, size and prompt length, so it cannot come from there.
-const GPT_IMAGE_25_1024: [(&str, f64); 5] = [
-    ("low", 0.00588),
-    ("medium", 0.01317),
-    ("high", 0.05268),
-    ("xhigh", 0.09366),
-    ("max", 0.21072),
-];
+/// Where a per-image figure comes from. Serializable so any surface (the TUI,
+/// the server, the web card) can phrase it in its own language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriceBasis {
+    /// The model family's table, as fal's model page publishes it.
+    FalPricePage,
+}
 
-/// A forecast for the endpoints whose published rate is a placeholder. `None`
-/// for any other endpoint, or a quality the table does not have.
+/// A forecast for one image family at its canonical 1024×1024 size.
+///
+/// The family brings this table in its JSON (`price_by_quality`): a new model
+/// needs no code. A quality the table does not list is not guessed: the
+/// estimate says it does not know it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PricePageEstimate {
+    pub basis: PriceBasis,
+    /// The endpoint asked, so a web card can name it.
+    pub endpoint: String,
+    pub count: u32,
+    pub quality: String,
+    pub width: u32,
+    pub height: u32,
+    /// Dollars per image at this quality; `None` when the page has no figure.
+    pub usd_per_image: Option<f64>,
+}
+
+impl PricePageEstimate {
+    /// The total, only when the price is actually known. Never $0 for unknown.
+    pub fn cost(&self) -> Option<GenerationCost> {
+        let each = self.usd_per_image?;
+        Some(GenerationCost {
+            usd: each * self.count.max(1) as f64,
+            basis: CostBasis::Estimated,
+            how: String::new(),
+            detail: Some(self.clone()),
+        })
+    }
+
+    /// English words for logs and the tool result (what the model reads).
+    pub fn english(&self) -> String {
+        match self.usd_per_image {
+            Some(_) => format!(
+                "{} image{} at {} quality, {}×{} per fal's price page — bigger images, longer prompts and higher reasoning cost more",
+                self.count,
+                if self.count == 1 { "" } else { "s" },
+                self.quality,
+                self.width,
+                self.height
+            ),
+            None => format!(
+                "fal's price page publishes no {} price for a {}×{} image",
+                self.quality, self.width, self.height
+            ),
+        }
+    }
+}
+
+/// A forecast for a family whose fal rate is the «1 unit = $1» placeholder.
+/// `None` when the unit is a real per-image rate or the family brings no table.
 ///
 /// `quality` is what the call asked for; `None` means the model's default,
-/// which fal says is «high». A larger image or a longer prompt costs more, so
-/// the figure says it is for 1024×1024.
+/// which fal says is «high». The table is for 1024×1024; a larger image or a
+/// longer prompt costs more, and `english` says so.
 pub fn placeholder_rate_estimate(
     endpoint: &str,
     price: &FalPrice,
     quality: Option<&str>,
     count: u32,
-) -> Option<GenerationCost> {
-    if !endpoint.starts_with("openai/gpt-image-2.5/")
-        || price.unit.trim().to_ascii_lowercase() != "units"
-    {
+    price_by_quality: &BTreeMap<String, f64>,
+) -> Option<PricePageEstimate> {
+    if price.unit.trim().to_ascii_lowercase() != "units" || price_by_quality.is_empty() {
         return None;
     }
     let quality = quality.unwrap_or("high").trim().to_ascii_lowercase();
-    let each = GPT_IMAGE_25_1024
-        .iter()
-        .find(|(name, _)| *name == quality)?
-        .1;
-    let count = count.max(1);
-    Some(GenerationCost {
-        usd: each * count as f64,
-        basis: CostBasis::Estimated,
-        how: format!(
-            "{count} image{} at {quality} quality, 1024×1024 per fal's price page — bigger images and longer prompts cost more",
-            if count == 1 { "" } else { "s" }
-        ),
+    Some(PricePageEstimate {
+        basis: PriceBasis::FalPricePage,
+        endpoint: endpoint.to_string(),
+        count: count.max(1),
+        quality: quality.clone(),
+        width: 1024,
+        height: 1024,
+        usd_per_image: price_by_quality.get(&quality).copied(),
     })
 }
 
@@ -285,6 +328,7 @@ pub fn token_priced_estimate(
             tokens / 1000.0,
             money(rate)
         ),
+        detail: None,
     })
 }
 
@@ -298,7 +342,8 @@ pub struct EstimateInput {
 }
 
 /// How sure a figure is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CostBasis {
     /// units billed × the published rate: what the provider charged.
     Billed,
@@ -308,12 +353,29 @@ pub enum CostBasis {
     Estimated,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// A cost figure. Serializable so it can travel through the server to the web
+/// card, which writes the sentence in its own language.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerationCost {
     pub usd: f64,
     pub basis: CostBasis,
-    /// Plain words for the figure: "1 image × $0.011".
+    /// Plain words for the figure: "1 image × $0.011". Empty when `detail`
+    /// carries the data a surface phrases itself.
     pub how: String,
+    /// Structured basis, when the figure came from a family's price table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<PricePageEstimate>,
+}
+
+impl GenerationCost {
+    /// English words for logs and the tool result (what the model reads). The
+    /// TUI and the web use `detail` and their own translations instead.
+    pub fn how_english(&self) -> String {
+        self.detail
+            .as_ref()
+            .map(PricePageEstimate::english)
+            .unwrap_or_else(|| self.how.clone())
+    }
 }
 
 fn money(value: f64) -> String {
@@ -361,12 +423,13 @@ pub fn estimate(price: &FalPrice, input: &EstimateInput) -> Option<GenerationCos
                 base
             }
         },
+        detail: None,
     })
 }
 
 /// The real figure after a job: the units fal billed × its rate.
 pub fn billed(price: &FalPrice, units: f64) -> GenerationCost {
-    // «1 unit = $1» is how fal lists GPT Image 2.5: the billed «units» are the
+    // «1 unit = $1» is how fal lists GPT Image 2.6: the billed «units» are the
     // dollars themselves (checked against fal's billing events, 2026-10-03).
     // «0.0043 units × $1.00» only confuses; say what happened.
     let how = if price.unit.trim().eq_ignore_ascii_case("units")
@@ -388,6 +451,7 @@ pub fn billed(price: &FalPrice, units: f64) -> GenerationCost {
         usd: units * price.unit_price,
         basis: CostBasis::Billed,
         how,
+        detail: None,
     }
 }
 
@@ -397,6 +461,7 @@ pub fn reported(usd: f64) -> GenerationCost {
         usd,
         basis: CostBasis::Reported,
         how: "reported by the provider".to_string(),
+        detail: None,
     }
 }
 
@@ -434,59 +499,93 @@ mod tests {
     }
 
     #[test]
-    fn gpt_image_25_is_forecast_from_its_quality_not_from_the_placeholder_rate() {
-        let placeholder = per("units", 1.0);
+    fn gpt_image_26_uses_the_family_price_and_admits_unknown_qualities() {
+        let table = BTreeMap::from([("high".to_string(), 0.053)]);
+        let rate = per("units", 1.0);
         let high = placeholder_rate_estimate(
-            "openai/gpt-image-2.5/flare/text-to-image",
-            &placeholder,
+            "openai/gpt-image-2.6/flare/text-to-image",
+            &rate,
             None,
             1,
+            &table,
         )
         .unwrap();
+        assert_eq!(high.quality, "high", "the model's default");
+        assert_eq!(high.width, 1024);
+        assert_eq!(high.height, 1024);
+        assert_eq!(high.usd_per_image, Some(0.053));
+        assert_eq!(high.basis, PriceBasis::FalPricePage);
+        let cost = high.cost().expect("a known quality becomes a cost");
+        assert!((cost.usd - 0.053).abs() < 1e-9);
+        assert_eq!(cost.basis, CostBasis::Estimated);
         assert!(
-            (high.usd - 0.05268).abs() < 1e-9,
-            "the default is high: {}",
-            high.usd
+            cost.how.is_empty(),
+            "the phrase is not baked into common: a surface writes it"
         );
-        let low = placeholder_rate_estimate(
-            "openai/gpt-image-2.5/sunburst/edit",
-            &placeholder,
+        assert_eq!(cost.detail.as_ref().unwrap().quality, "high");
+
+        let unknown = placeholder_rate_estimate(
+            "openai/gpt-image-2.6/sunburst/edit",
+            &rate,
             Some("LOW"),
             2,
+            &table,
         )
         .unwrap();
-        assert!((low.usd - 0.01176).abs() < 1e-9);
-        assert_eq!(low.basis, CostBasis::Estimated);
+        assert_eq!(unknown.quality, "low");
+        assert_eq!(unknown.count, 2);
+        assert_eq!(unknown.usd_per_image, None, "fal publishes no low price");
         assert!(
-            low.how.contains("1024"),
-            "says what size it is for: {}",
-            low.how
+            unknown.cost().is_none(),
+            "an unknown quality is not guessed nor shown as $0"
         );
         assert!(
+            unknown.english().contains("no low price"),
+            "{}",
+            unknown.english()
+        );
+
+        assert!(
             placeholder_rate_estimate(
-                "openai/gpt-image-2.5/flare/edit",
-                &placeholder,
-                Some("ultra"),
-                1
+                "openai/gpt-image-2.6/flare/edit",
+                &rate,
+                None,
+                1,
+                &BTreeMap::new()
             )
             .is_none(),
-            "an unknown quality is not guessed"
-        );
-        assert!(
-            placeholder_rate_estimate("meta/muse-image/text-to-image", &placeholder, None, 1)
-                .is_none(),
-            "only the endpoints with a placeholder rate"
+            "a family without a table knows no price"
         );
         assert!(
             placeholder_rate_estimate(
-                "openai/gpt-image-2.5/flare/edit",
+                "openai/gpt-image-2.6/flare/edit",
                 &per("images", 0.05),
                 None,
-                1
+                1,
+                &table
             )
             .is_none(),
             "a real per-image rate wins"
         );
+    }
+
+    #[test]
+    fn a_cost_with_its_detail_survives_serde_for_the_web() {
+        let table = BTreeMap::from([("high".to_string(), 0.053)]);
+        let cost = placeholder_rate_estimate(
+            "openai/gpt-image-2.6/flare/text-to-image",
+            &per("units", 1.0),
+            None,
+            2,
+            &table,
+        )
+        .unwrap()
+        .cost()
+        .unwrap();
+        let text = serde_json::to_string(&cost).unwrap();
+        let back: GenerationCost = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, cost);
+        assert_eq!(back.detail.unwrap().count, 2);
     }
 
     #[test]

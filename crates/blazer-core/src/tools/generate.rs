@@ -59,6 +59,27 @@ fn infer_operation(
 }
 
 fn options_from(args: &Value) -> GenerationOptions {
+    // Model switches the agent can name directly as tool arguments; they are
+    // folded into `model_options`, which is what the provider adapter reads.
+    const MODEL_SWITCH_ARGS: &[&str] = &[
+        "reasoning_effort",
+        "enable_safety_checker",
+        "markup_image_url",
+        "frame_count",
+        "frame_duration_ms",
+    ];
+    let mut model_options: BTreeMap<String, serde_json::Value> = args
+        .get("model_options")
+        .and_then(Value::as_object)
+        .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    for name in MODEL_SWITCH_ARGS {
+        if let Some(value) = args.get(*name) {
+            model_options
+                .entry((*name).to_string())
+                .or_insert_with(|| value.clone());
+        }
+    }
     GenerationOptions {
         duration_secs: args
             .get("duration")
@@ -73,11 +94,7 @@ fn options_from(args: &Value) -> GenerationOptions {
         count: args.get("count").and_then(Value::as_u64).map(|c| c as u32),
         output_format: str_arg(args, "output_format").map(str::to_string),
         background: str_arg(args, "background").map(str::to_string),
-        model_options: args
-            .get("model_options")
-            .and_then(Value::as_object)
-            .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default(),
+        model_options,
     }
 }
 
@@ -162,11 +179,18 @@ fn expand(raw: &str, base: &Path) -> PathBuf {
 /// `-2`… before the extension when there are several. The extension follows
 /// what the provider actually returned when the request did not name one.
 fn destination(output: &Path, index: usize, total: usize, media_type: Option<&str>) -> PathBuf {
-    let ext = output
+    let requested = output
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_string)
-        .or_else(|| media_type.and_then(extension_for).map(str::to_string));
+        .map(|e| e.to_ascii_lowercase());
+    let returned = media_type.and_then(extension_for).map(str::to_string);
+    // An animation is a different kind of file, not a PNG someone renamed:
+    // when the provider returns a GIF, the name it is saved under ends .gif.
+    let ext = if returned.as_deref() == Some("gif") {
+        Some("gif".to_string())
+    } else {
+        requested.or(returned)
+    };
     let stem = output
         .file_stem()
         .and_then(|s| s.to_str())
@@ -320,7 +344,7 @@ pub async fn preflight(kind: GenerationKind, args: &Value) -> Result<(), String>
         .find_by_nick_or_id(kind, &model)
         .map(|tier| tier.model.clone())
         .unwrap_or(model);
-    let resolved = GenerationCatalog::baked().resolve(&model, request.operation)?;
+    let resolved = GenerationCatalog::load().resolve(&model, request.operation)?;
     api_key(&resolved.provider).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -369,14 +393,17 @@ async fn settle_cost(
             duration_secs: request.options.duration_secs,
         },
     )
-    // Endpoints listed as «1 unit = $1» (GPT Image 2.5) price by quality.
+    // Endpoints listed as «1 unit = $1» (GPT Image 2.6) price by the family's
+    // per-quality table.
     .or_else(|| {
         pricing::placeholder_rate_estimate(
             &resolved.target,
             &price,
             request.options.quality.as_deref(),
             count,
+            &resolved.price_by_quality,
         )
+        .and_then(|estimate| estimate.cost())
     })
     .or_else(|| {
         pricing::token_priced_estimate(
@@ -400,12 +427,14 @@ fn cost_line(cost: &Option<GenerationCost>, provider: &str) -> String {
                 format!("${:.4}", cost.usd)
             };
             match cost.basis {
-                CostBasis::Billed => format!("{amount} ({}, billed by {provider})", cost.how),
+                CostBasis::Billed => {
+                    format!("{amount} ({}, billed by {provider})", cost.how_english())
+                }
                 CostBasis::Reported => format!("{amount} (reported by {provider})"),
                 CostBasis::Estimated => {
                     format!(
                         "about {amount} (estimate: {}; {provider} did not report what it billed)",
-                        cost.how
+                        cost.how_english()
                     )
                 }
             }
@@ -428,7 +457,7 @@ pub async fn generate(kind: GenerationKind, args: &Value) -> Result<GenerationRe
         apply_default_effort(kind, &mut request.options, effort);
     }
     let model = tier.map(|tier| tier.model).unwrap_or(model);
-    let resolved = GenerationCatalog::baked()
+    let resolved = GenerationCatalog::load()
         .resolve(&model, request.operation)
         .map_err(|e| anyhow!(e))?;
     let key = api_key(&resolved.provider)?;
@@ -663,6 +692,70 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_family_from_json_resolves_on_generation_without_a_restart() {
+        let _guard = ENV.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation-models.json");
+        std::fs::write(
+            &path,
+            r#"{"families": [{
+                "id": "banana",
+                "display_name": "Nano Banana Pro",
+                "provider": "fal",
+                "kind": "image",
+                "endpoints": {"create_image": "fal-ai/nano-banana-pro/text-to-image"}
+            }]}"#,
+        )
+        .unwrap();
+        std::env::set_var("BLAZER_GENERATION_MODELS_FILE", &path);
+        std::env::set_var("FAL_KEY", "test-key-not-real");
+        let result = preflight(
+            GenerationKind::Image,
+            &json!({"prompt": "p", "output_path": "out.png", "model": "banana"}),
+        )
+        .await;
+        std::env::remove_var("BLAZER_GENERATION_MODELS_FILE");
+        std::env::remove_var("FAL_KEY");
+        assert_eq!(result, Ok(()), "{result:?}");
+    }
+
+    #[test]
+    fn a_gif_is_saved_with_a_gif_extension_even_if_the_call_named_png() {
+        assert_eq!(
+            destination(Path::new("/p/animation"), 0, 1, Some("image/gif")),
+            Path::new("/p/animation.gif")
+        );
+        assert_eq!(
+            destination(Path::new("/p/hero.png"), 0, 1, Some("image/gif")),
+            Path::new("/p/hero.gif"),
+            "GIF bytes are not left in a .png file"
+        );
+        assert_eq!(mime_for(Path::new("/p/hero.gif")), "image/gif");
+        assert_eq!(extension_for("image/gif"), Some("gif"));
+    }
+
+    #[test]
+    fn the_new_gpt_image_switches_reach_the_model_from_tool_arguments() {
+        let options = options_from(&json!({
+            "reasoning_effort": "medium",
+            "enable_safety_checker": false,
+            "markup_image_url": "https://x/markup.png",
+            "frame_count": 12,
+            "frame_duration_ms": 150,
+            "output_format": "gif"
+        }));
+        assert_eq!(options.model_options["reasoning_effort"], json!("medium"));
+        assert_eq!(options.model_options["enable_safety_checker"], json!(false));
+        assert_eq!(
+            options.model_options["markup_image_url"],
+            json!("https://x/markup.png")
+        );
+        assert_eq!(options.model_options["frame_count"], json!(12));
+        assert_eq!(options.model_options["frame_duration_ms"], json!(150));
+        assert_eq!(options.output_format.as_deref(), Some("gif"));
+    }
+
     #[test]
     fn the_tier_default_effort_fills_in_only_what_the_call_left_out() {
         let mut image = GenerationOptions::default();
@@ -695,7 +788,7 @@ mod tests {
         let resolved = GenerationCatalog::baked()
             .resolve(&family, GenerationOperation::EditImage)
             .unwrap();
-        assert_eq!(resolved.target, "openai/gpt-image-2.5/flare/edit");
+        assert_eq!(resolved.target, "openai/gpt-image-2.6/flare/edit");
     }
 
     // ---- a whole generation against a pretend fal -----------------------

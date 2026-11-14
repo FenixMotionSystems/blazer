@@ -9,7 +9,10 @@
 
 use super::catalog::GenerationCatalog;
 use super::describe::{model_extra_options, model_options, ModelOption};
-use super::pricing::{cached_fal_price, estimate, EstimateInput, GenerationCost};
+use super::pricing::{
+    cached_fal_price, estimate, placeholder_rate_estimate, EstimateInput, GenerationCost,
+    PricePageEstimate,
+};
 use super::tiers::GenerationTiersConfig;
 use super::types::{GenerationKind, GenerationOperation, GenerationProvider, GenerationSlot};
 use serde_json::{json, Map, Value};
@@ -147,6 +150,8 @@ pub struct ResolvedChoice {
     pub default_effort: Option<String>,
     /// The model name to read options for (the tier's model, or the call's).
     pub model_name: String,
+    /// The family's per-quality 1024×1024 table; empty when it has none.
+    pub price_by_quality: BTreeMap<String, f64>,
 }
 
 /// What the chosen model lets the person pick.
@@ -285,6 +290,7 @@ impl GenerationProposal {
             tier_label: tier.map(|t| t.display_label()),
             default_effort: tier.and_then(|t| t.default_effort.clone()),
             model_name,
+            price_by_quality: resolved.price_by_quality,
         })
     }
 
@@ -374,15 +380,11 @@ impl GenerationProposal {
                 duration_secs: seconds,
             },
         )
-        // A rate fal lists as «1 unit = $1» is a placeholder (GPT Image 2.5):
-        // the quality chosen is what decides the price.
+        // A rate fal lists as «1 unit = $1» is a placeholder: the family's
+        // per-quality table is what decides the price (GPT Image 2.6).
         .or_else(|| {
-            super::pricing::placeholder_rate_estimate(
-                &resolved.endpoint,
-                &price,
-                effort,
-                self.count,
-            )
+            self.price_page_estimate(resolved)
+                .and_then(|estimate| estimate.cost())
         })
         // Token-priced video (Seedance): resolution and length decide it.
         .or_else(|| {
@@ -394,6 +396,27 @@ impl GenerationProposal {
                 self.count,
             )
         })
+    }
+
+    /// The family's price-page data even when the quality has no published
+    /// figure: a screen can then say exactly what it does not know. Serializable
+    /// so it can travel to the server and the web card.
+    pub fn price_page_estimate(&self, resolved: &ResolvedChoice) -> Option<PricePageEstimate> {
+        if resolved.provider != GenerationProvider::Fal {
+            return None;
+        }
+        let price = cached_fal_price(&resolved.endpoint)?;
+        let quality = self
+            .effort
+            .as_deref()
+            .or(resolved.default_effort.as_deref());
+        placeholder_rate_estimate(
+            &resolved.endpoint,
+            &price,
+            quality,
+            self.count,
+            &resolved.price_by_quality,
+        )
     }
 
     /// The switches particular to the chosen model (thinking, prompt expansion,
@@ -665,7 +688,7 @@ mod tests {
         let sunburst = proposal.resolve(&tiers(), &catalog()).unwrap();
         assert!(
             !proposal.option_values(&sunburst).efforts.is_empty(),
-            "GPT Image 2.5 takes a quality setting"
+            "GPT Image 2.6 takes a quality setting"
         );
     }
 
