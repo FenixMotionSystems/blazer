@@ -125,6 +125,56 @@ fn skip_repeated_opens(mut after_open: &str) -> &str {
     after_open
 }
 
+/// Byte position just after the `)` that closes a `<function=name(…)` call,
+/// counting nested parentheses and ignoring those inside JSON strings.
+fn function_call_paren_end(slice: &str) -> Option<usize> {
+    let open = slice.find('(')?;
+    let bytes = slice.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, byte) in bytes.iter().enumerate().skip(open) {
+        if in_string {
+            match byte {
+                b'\\' if !escaped => escaped = true,
+                b'"' if !escaped => in_string = false,
+                _ => escaped = false,
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Every bare `<function=name(…)` call in `text`, in order. Only the exact
+/// marker starts a call; prose that mentions the word does not.
+fn parse_bare_function_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallRequest> {
+    let mut calls = Vec::new();
+    let mut from = 0;
+    while let Some(relative) = text[from..].find("<function=") {
+        let at = from + relative;
+        let rest = &text[at..];
+        let end = function_call_paren_end(rest).unwrap_or(rest.len());
+        match parse_xml_tool_call(&rest[..end]) {
+            Some((name, args)) => calls.push(resolve_call(name, args, allowed_tools)),
+            None => calls.push(malformed_call(&rest[..end])),
+        }
+        from = at + end.max(1);
+    }
+    calls
+}
+
 /// Does this unterminated payload still look like the beginning of a tool
 /// call? A JSON object/array (possibly cut mid-way) or one of the XML function
 /// shapes: those are truncated calls and the fallback keeps them. Anything
@@ -142,6 +192,16 @@ fn looks_like_tool_payload(raw: &str) -> bool {
 }
 
 pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallRequest> {
+    // Qwen's text protocol wrote a call with no `<tool_call>` wrapper:
+    // `<function=read_file("path": "…", "limit": 400)`. Nothing in the block
+    // scanner starts on `<function=`, so without this the call did not exist
+    // and the model, told its format was wrong, spent its turn apologising.
+    if find_next_tool_open(text).is_none() {
+        let bare = parse_bare_function_calls(text, allowed_tools);
+        if !bare.is_empty() {
+            return bare;
+        }
+    }
     let mut calls = Vec::new();
     let mut declined: Option<&str> = None;
     let mut remaining = text;
@@ -683,6 +743,17 @@ fn parse_xml_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
                 .next()?
                 .ok()?;
             return args.is_object().then_some((name, args));
+        }
+        // `<function=read_file("path": "…", "limit": 400)`: a JSON object
+        // body with the braces left off. The name is already read; what
+        // follows is the argument list in parentheses.
+        if let Some(body) = after_name.trim_start().strip_prefix('(') {
+            let body = body.trim_end();
+            let body = body.strip_suffix(')').unwrap_or(body);
+            let wrapped = format!("{{{body}}}");
+            if let Ok(serde_json::Value::Object(args)) = serde_json::from_str(&wrapped) {
+                return Some((name, serde_json::Value::Object(args)));
+            }
         }
         let name_end = name_len + rest[name_len..].find(GT_CH)?;
         let body_start = name_end + 1;
@@ -1648,6 +1719,33 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].arguments["path"], "src/main.rs");
+    }
+
+    /// Qwen's text protocol wrote calls as
+    /// `<function=read_file("path": "…", "limit": 400)`: the name, then a JSON
+    /// object body with the braces left off. The XML parser knew
+    /// `<function=name>…</function>` but not this, so three calls were lost
+    /// and the member answered with prose ("Reintento con el formato
+    /// correcto") and no work.
+    #[test]
+    fn parses_a_qwen_function_equals_call_with_parenthesised_arguments() {
+        let text = r#"<function=read_file("path": "src/main.rs", "limit": 400)"#;
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1, "the call must not be dropped: {calls:?}");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "src/main.rs");
+        assert_eq!(calls[0].arguments["limit"], 400);
+    }
+
+    /// The same shape inside the wrapper the text protocol normally uses.
+    #[test]
+    fn parses_a_qwen_function_equals_call_inside_a_tool_call_block() {
+        let text = r#"<tool_call><function=read_file("path": "a.rs", "limit": 400)</tool_call>"#;
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1, "the call must not be dropped: {calls:?}");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "a.rs");
+        assert_eq!(calls[0].arguments["limit"], 400);
     }
 
     #[test]
