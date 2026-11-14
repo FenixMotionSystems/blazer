@@ -566,6 +566,8 @@ pub struct App {
     /// Moved prices found by the periodic read, waiting to be announced once.
     price_notice_inbox: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     probe_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_probe::ProbeOutcome>>>,
+    /// Background `/provider models` results in direct mode.
+    models_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_provider_picker::ModelsOutcome>>>,
 
     /// Durable swarm runtime used by the TUI host. The mailbox owns delivery;
     /// this handle and queue only schedule the exact addressed session.
@@ -783,6 +785,7 @@ impl Default for App {
             price_refresh_next: None,
             price_notice_inbox: std::sync::Arc::default(),
             probe_inbox: std::sync::Arc::default(),
+            models_inbox: std::sync::Arc::default(),
             mailbox_hub: None,
             targeted_wakes: swarm_supervisor::TargetedWakeQueue::default(),
             supershell_event_rx: blazer_core::tools::global_shell_registry().subscribe(),

@@ -801,39 +801,39 @@ impl App {
                     (_, None) => self.open_provider_picker(),
                     (_, Some("models")) => match self.active_provider_config_snapshot() {
                         Ok(provider_config) => {
-                            match tokio::task::block_in_place(|| {
-                                tokio::runtime::Handle::current()
-                                    .block_on(fetch_openai_compat_models(&provider_config))
-                            }) {
-                                Ok(models) => {
-                                    let preview = models
-                                        .iter()
-                                        .take(20)
-                                        .map(|model| format!("  - {}", model))
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    let suffix = if models.len() > 20 {
-                                        let count = models.len() - 20;
-                                        crate::tr!(
-                                            self,
-                                            "provider-models-more-suffix",
-                                            count = count
-                                        )
-                                        .to_string()
-                                    } else {
-                                        String::new()
-                                    };
-                                    format!(
-                                        "Modelos disponibles en {}:\n{}{}\n\nUsa /model <id> para cambiar.",
-                                        provider_config.base_url,
-                                        preview,
-                                        suffix
-                                    )
+                            // Off the UI thread: the fetch used to block the
+                            // whole screen. The answer lands in the session
+                            // that asked, through `poll_models_inbox`.
+                            let Some(session_id) = self.active_session_id.clone() else {
+                                return;
+                            };
+                            let inbox = self.models_inbox.clone();
+                            let lang = self.lang.clone();
+                            let base_url = provider_config.base_url.clone();
+                            let display_url = base_url.clone();
+                            tokio::spawn(async move {
+                                let result = blazer_common::llm::fetch_openai_compat_models(
+                                    &provider_config,
+                                )
+                                .await
+                                .map_err(|error| error.to_string());
+                                let message =
+                                    super::app_provider_picker::provider_models_message(
+                                        &lang, &base_url, result,
+                                    );
+                                if let Ok(mut queue) = inbox.lock() {
+                                    queue.push(super::app_provider_picker::ModelsOutcome {
+                                        session_id,
+                                        message,
+                                    });
                                 }
-                                Err(error) => {
-                                    format!("No se pudieron consultar modelos: {}", error)
-                                }
-                            }
+                            });
+                            crate::tr!(
+                                self,
+                                "provider-models-fetching",
+                                provider = display_url
+                            )
+                            .to_string()
                         }
                         Err(error) => format!("Configura primero el provider: {}", error),
                     },

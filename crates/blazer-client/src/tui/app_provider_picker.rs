@@ -1660,3 +1660,107 @@ mod tests {
         assert!(should_offer_chatgpt_link(&[]));
     }
 }
+
+/// Result of the background `/provider models` fetch in direct mode. It
+/// carries the session it was asked from, so switching panels before the
+/// network answers does not deliver the list to the wrong one.
+pub(super) struct ModelsOutcome {
+    pub session_id: String,
+    pub message: String,
+}
+
+/// The text a finished direct-mode `/provider models` leaves in the chat.
+pub(super) fn provider_models_message(
+    lang: &unic_langid::LanguageIdentifier,
+    base_url: &str,
+    result: Result<Vec<String>, String>,
+) -> String {
+    match result {
+        Ok(models) => {
+            let preview = models
+                .iter()
+                .take(20)
+                .map(|model| format!("  - {model}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let suffix = if models.len() > 20 {
+                let count = models.len() - 20;
+                crate::tui::i18n::t(
+                    lang,
+                    "provider-models-more-suffix",
+                    &[("count", &count)],
+                )
+                .to_string()
+            } else {
+                String::new()
+            };
+            format!(
+                "Modelos disponibles en {}:\n{}{}\n\nUsa /model <id> para cambiar.",
+                base_url, preview, suffix
+            )
+        }
+        Err(error) => format!("No se pudieron consultar modelos: {}", error),
+    }
+}
+
+impl App {
+    /// Drain the background `/provider models` results, one per requesting
+    /// session. Called once per frame, like the probe and recap inboxes.
+    pub(super) fn poll_models_inbox(&mut self) -> bool {
+        let finished = match self.models_inbox.lock() {
+            Ok(mut queue) if !queue.is_empty() => std::mem::take(&mut *queue),
+            _ => return false,
+        };
+        for outcome in finished {
+            if let Some(session) = self.sessions.get_mut(&outcome.session_id) {
+                session.messages.push(ChatMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: MessageRole::System,
+                    content: outcome.message,
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    kind: None,
+                    timestamp: chrono::Utc::now(),
+                });
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod models_inbox_tests {
+    use super::*;
+
+    #[test]
+    fn the_finished_fetch_is_a_normal_models_message() {
+        let text = provider_models_message(
+            &crate::tui::i18n::lang_es(),
+            "http://localhost:8081",
+            Ok(vec!["m1".into(), "m2".into()]),
+        );
+        assert!(text.contains("m1") && text.contains("m2"), "{text}");
+        assert!(text.contains("/model"), "{text}");
+    }
+
+    #[test]
+    fn the_result_lands_in_the_session_that_asked() {
+        let mut app = App::default();
+        let session_id = app.active_session_id.clone().unwrap();
+        app.models_inbox
+            .lock()
+            .unwrap()
+            .push(ModelsOutcome {
+                session_id: session_id.clone(),
+                message: "lista lista".into(),
+            });
+        assert!(app.poll_models_inbox());
+        let messages = &app.sessions.get(&session_id).unwrap().messages;
+        assert_eq!(
+            messages.last().map(|message| message.content.as_str()),
+            Some("lista lista")
+        );
+        assert!(!app.poll_models_inbox(), "an empty inbox changes nothing");
+    }
+}

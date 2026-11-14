@@ -1637,3 +1637,4 @@ toolmode-why-catalog-no = the catalog does not say the model advertises tool cal
 toolmode-why-api-format = provider not in the catalog; the API format decides ({ $format })
 toolmode-why-server = the server resolves it for the active model ({ $mode })
 toolmode-why-server-other = the server only describes its active model; text for this one
+provider-models-fetching = Fetching the models from { $provider } in the background…
