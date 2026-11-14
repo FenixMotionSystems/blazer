@@ -42,6 +42,14 @@ pub(super) struct ThinkingParser {
     /// client. Resets when the block closes (or never opens) so a later
     /// `<tool_call>` in the same stream still announces.
     pending_announced: bool,
+    /// While swallowing a `<tool_call>` block: are we inside a JSON string?
+    /// and is the current byte escaped? The `sub_agent_resume` message
+    /// contains a literal `</tool_call>` inside a string; closing at the
+    /// first occurrence cut the payload there and spilled the rest onto the
+    /// screen. State persists across chunks because the parser drops the
+    /// bytes it has scanned.
+    tool_call_in_string: bool,
+    tool_call_escape: bool,
 }
 
 impl ThinkingParser {
@@ -64,6 +72,8 @@ impl ThinkingParser {
             answer_started: false,
             in_code_fence: false,
             pending_announced: false,
+            tool_call_in_string: false,
+            tool_call_escape: false,
         }
     }
 
@@ -174,6 +184,10 @@ impl ThinkingParser {
                                 out.push(AgentMessage::ResponseChunk(chunk));
                             }
                             self.pending = self.pending[pos + tag.len()..].to_string();
+                            if next == ParseState::InToolCall {
+                                self.tool_call_in_string = false;
+                                self.tool_call_escape = false;
+                            }
                             self.state = next;
                         }
                     }
@@ -253,7 +267,7 @@ impl ThinkingParser {
                             break;
                         }
                     }
-                    if let Some(pos) = self.pending.find("</tool_call>") {
+                    if let Some(pos) = self.tool_call_close_position() {
                         // drop tool_call content silently
                         self.pending = self.pending[pos + "</tool_call>".len()..].to_string();
                         self.state = ParseState::Normal;
@@ -287,6 +301,45 @@ impl ThinkingParser {
             }
         }
         out
+    }
+
+    /// Byte position of the `</tool_call>` that closes the block: the first
+    /// one OUTSIDE a JSON string. A closing tag inside the arguments (the
+    /// resume message's literal example) is data, not markup.
+    ///
+    /// Advances `tool_call_in_string` / `tool_call_escape` as it scans, so a
+    /// block split across chunks is still read as one string. The caller drops
+    /// the scanned bytes; the state survives because it is on `self`.
+    fn tool_call_close_position(&mut self) -> Option<usize> {
+        let bytes = self.pending.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if self.tool_call_in_string {
+                match bytes[index] {
+                    b'\\' if !self.tool_call_escape => {
+                        self.tool_call_escape = true;
+                    }
+                    b'"' if !self.tool_call_escape => {
+                        self.tool_call_in_string = false;
+                    }
+                    _ => {
+                        self.tool_call_escape = false;
+                    }
+                }
+                index += 1;
+                continue;
+            }
+            if bytes[index] == b'"' {
+                self.tool_call_in_string = true;
+                index += 1;
+                continue;
+            }
+            if bytes[index..].starts_with(b"</tool_call>") {
+                return Some(index);
+            }
+            index += 1;
+        }
+        None
     }
 
     pub(super) fn flush(&mut self) -> Vec<AgentMessage> {
@@ -434,6 +487,21 @@ mod tests {
         assert_eq!(
             visible_answer_text(stored),
             "mientras leo el plan de diseño y las reglas del repo."
+        );
+    }
+
+    /// The `sub_agent_resume` message carries a literal example inside a JSON
+    /// string. Closing the block at the first `</tool_call>` closed at the one
+    /// INSIDE the string and the rest of the call spilled onto the screen.
+    #[test]
+    fn a_tool_call_block_closes_outside_its_json_strings() {
+        let stored = "<tool_call>{\"name\": \"sub_agent_resume\", \"arguments\": \
+            {\"message\": \"Ejemplo: <tool_call>{\\\"name\\\": \\\"read_file\\\"}</tool_call> \
+            no pegues ficheros enteros.\", \"attach\": \"standalone\"}}</tool_call>";
+        assert_eq!(
+            visible_answer_text(stored),
+            "",
+            "the whole call is hidden, nested closing tag included"
         );
     }
 

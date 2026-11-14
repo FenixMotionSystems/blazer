@@ -561,6 +561,7 @@ welcome-hint = Escribe lo que necesitas en lenguaje natural.\nEscribe / para ver
 subagent-swarm-member-result = Resultado de un miembro del swarm
 subagent-async-result = Resultado de un sub-agente asíncrono
 subagent-failed = el sub-agente falló
+subagent-finished-without-report = terminó sin informe
 
 # ==============================================================================
 # Session picker

@@ -606,13 +606,52 @@ impl App {
                 status,
                 tool_name,
             } => {
+                // The notice wakes the parent: what it writes next is another
+                // reply, not more of the one it had finished. Closed here, the
+                // woken turn's reasoning and text stop landing inside the
+                // previous message (17:18→17:19, Qwen swarm).
+                let open = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.thinking.trim().is_empty()
+                            || !stream.content.trim().is_empty()
+                            || !stream.tool_results.is_empty()
+                    });
+                if open {
+                    self.seal_streaming_message(session_id, is_active);
+                }
+
                 let success = status != "error";
                 let tool_name = tool_name.unwrap_or_else(|| "sub_agent_result".to_string());
-                let description = if tool_name == "swarm_member_result" {
+                // A member that finished with only prose and never asked for a
+                // tool did no work to report on. It is not a success: the
+                // coordinator would read «Success» over two sentences of
+                // intention and assume the task happened.
+                let child_used_tools = self.sessions.get(&child_session_id).is_some_and(|child| {
+                    child.messages.iter().any(|message| !message.tools.is_empty())
+                        || child
+                            .streaming_response
+                            .as_ref()
+                            .is_some_and(|stream| !stream.tool_results.is_empty())
+                });
+                let without_report =
+                    success && self.sessions.contains_key(&child_session_id) && !child_used_tools;
+                let failure_message = if without_report {
+                    i18n::t_simple(&self.lang, "subagent-finished-without-report").to_string()
+                } else {
+                    i18n::t_simple(&self.lang, "subagent-failed").to_string()
+                };
+                let mut description = if tool_name == "swarm_member_result" {
                     i18n::t_simple(&self.lang, "subagent-swarm-member-result").to_string()
                 } else {
                     i18n::t_simple(&self.lang, "subagent-async-result").to_string()
                 };
+                if without_report {
+                    description = format!("{} · {}", description, failure_message);
+                }
+                let effective_success = success && !without_report;
                 let tool_id = format!("{}-{}", tool_name.replace('_', "-"), child_session_id);
                 let agent_name = self
                     .sessions
@@ -628,20 +667,20 @@ impl App {
                             "status": status,
                             "agent_name": agent_name,
                         }),
-                        status: if success {
+                        status: if effective_success {
                             ToolStatus::Success { duration_ms: 0 }
                         } else {
                             ToolStatus::Error {
-                                message: i18n::t_simple(&self.lang, "subagent-failed").to_string(),
+                                message: failure_message.clone(),
                             }
                         },
                         result: Some(ToolExecutionResult {
-                            success,
+                            success: effective_success,
                             output,
-                            error: if success {
+                            error: if effective_success {
                                 None
                             } else {
-                                Some(i18n::t_simple(&self.lang, "subagent-failed").to_string())
+                                Some(failure_message.clone())
                             },
                             metadata: ToolMetadata {
                                 duration_ms: 0,
@@ -1748,6 +1787,33 @@ mod swarm_panel_lifecycle_tests {
         );
     }
 
+    /// Give a member a finished tool card, so it counts as having done work.
+    fn note_tool_use(app: &mut App, child_id: &str) {
+        if let Some(child) = app.sessions.get_mut(child_id) {
+            child.messages.push(blazer_common::ChatMessage {
+                id: "tool-card".into(),
+                role: MessageRole::Assistant,
+                content: String::new(),
+                thinking: None,
+                tools: vec![blazer_common::ToolExecution {
+                    id: "read-1".into(),
+                    tool_name: "read_file".into(),
+                    args: serde_json::json!({"path": "a"}),
+                    status: ToolStatus::Success { duration_ms: 1 },
+                    result: Some(blazer_common::ToolExecutionResult {
+                        success: true,
+                        output: "contenido".into(),
+                        error: None,
+                        metadata: Default::default(),
+                    }),
+                }],
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Utc::now(),
+            });
+        }
+    }
+
     fn complete_turn(app: &mut App, child_id: &str) {
         app.handle_session_agent_message(
             child_id,
@@ -1765,6 +1831,158 @@ mod swarm_panel_lifecycle_tests {
                 turn_cache_write_input_tokens: None,
                 finish_reason: None,
             },
+        );
+    }
+
+    /// A turn woken by a background notice is a turn: the reply the
+    /// coordinator had written is closed, and what it writes on waking gets a
+    /// message of its own. Left open, the second turn's reasoning and text
+    /// were painted inside the previous message (17:18→17:19, Qwen swarm).
+    #[test]
+    fn a_turn_woken_by_a_sub_agent_result_opens_its_own_message() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default session");
+        spawn_member(&mut app, &coord, "child-1");
+        complete_turn(&mut app, "child-1");
+
+        // The answer the person read before the member finished.
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::ThinkingChunk("Primero lo pienso.".into()),
+        );
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::ResponseChunk("Primera respuesta.".into()),
+        );
+
+        // The member's result arrives and wakes the coordinator.
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::SubAgentResult {
+                session_id: "child-1".into(),
+                output: "encontré la causa".into(),
+                status: "success".into(),
+                tool_name: Some("sub_agent_result".into()),
+            },
+        );
+
+        // The woken turn.
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::ThinkingChunk("Ahora lo segundo.".into()),
+        );
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::ResponseChunk("Segunda respuesta.".into()),
+        );
+
+        let session = &app.sessions[&coord];
+        let first = session
+            .messages
+            .iter()
+            .find(|message| message.content.contains("Primera respuesta."))
+            .expect("the first reply was closed into its own message");
+        assert!(
+            first
+                .thinking
+                .as_deref()
+                .is_some_and(|thinking| thinking.contains("Primero lo pienso.")),
+            "the first reply keeps its own reasoning: {first:?}"
+        );
+        let stream = session
+            .streaming_response
+            .as_ref()
+            .expect("the woken turn is still streaming");
+        assert!(stream.content.contains("Segunda respuesta."));
+        assert!(
+            !stream.content.contains("Primera respuesta."),
+            "the woken turn wrote inside the previous message: {:?}",
+            stream.content
+        );
+        assert_eq!(
+            session
+                .messages
+                .iter()
+                .filter(|message| {
+                    matches!(message.role, MessageRole::Assistant)
+                        && !message.content.trim().is_empty()
+                })
+                .count(),
+            1,
+            "one settled answer; the second is still being written"
+        );
+    }
+
+    /// A member that finished with two sentences of intent and no call at all
+    /// has no report to give. The card used to say «Success».
+    #[test]
+    fn a_member_that_ended_without_a_report_is_not_success() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default session");
+        spawn_member(&mut app, &coord, "child-1");
+        // What the member wrote: intention only, no tool was ever requested.
+        app.handle_session_agent_message(
+            "child-1",
+            AgentMessage::ResponseChunk(
+                "Voy a revisar el encargo. Estado concreto: todavía nada.".into(),
+            ),
+        );
+        complete_turn(&mut app, "child-1");
+
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::SubAgentResult {
+                session_id: "child-1".into(),
+                output: "Voy a revisar el encargo. Estado concreto: todavía nada.".into(),
+                status: "success".into(),
+                tool_name: Some("sub_agent_result".into()),
+            },
+        );
+
+        let card = app.sessions[&coord]
+            .messages
+            .last()
+            .and_then(|message| message.tools.first())
+            .expect("the result card")
+            .clone();
+        assert!(
+            matches!(card.status, ToolStatus::Error { .. }),
+            "a result with no report is not a success: {:?}",
+            card.status
+        );
+        let summary = crate::tui::render::utils::tool_card_summary(&card.tool_name, &card.args);
+        assert!(
+            summary.contains("sin informe"),
+            "the card must say it ended without a report: {summary}"
+        );
+    }
+
+    /// A member that did work still reads as a success.
+    #[test]
+    fn a_member_that_used_a_tool_is_still_success() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default session");
+        spawn_member(&mut app, &coord, "child-2");
+        note_tool_use(&mut app, "child-2");
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::SubAgentResult {
+                session_id: "child-2".into(),
+                output: "leí el fichero".into(),
+                status: "success".into(),
+                tool_name: Some("sub_agent_result".into()),
+            },
+        );
+
+        let card = app.sessions[&coord]
+            .messages
+            .last()
+            .and_then(|message| message.tools.first())
+            .expect("the result card");
+        assert!(
+            matches!(card.status, ToolStatus::Success { .. }),
+            "a member that used tools reported: {:?}",
+            card.status
         );
     }
 
@@ -1974,6 +2192,7 @@ mod swarm_panel_lifecycle_tests {
         let mut app = App::default();
         let coord = app.active_session_id.clone().expect("default session");
         spawn_member(&mut app, &coord, "child-1");
+        note_tool_use(&mut app, "child-1");
         app.sessions.get_mut("child-1").unwrap().sub_agent_name = Some("Fenix".into());
 
         app.handle_session_agent_message(

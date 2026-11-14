@@ -561,6 +561,7 @@ welcome-hint = Write what you need in natural language.\nType / to see available
 subagent-swarm-member-result = Swarm member result
 subagent-async-result = Async sub-agent result
 subagent-failed = sub-agent failed
+subagent-finished-without-report = finished without a report
 
 # ==============================================================================
 # Session picker
