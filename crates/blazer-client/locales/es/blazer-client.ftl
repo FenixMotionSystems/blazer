@@ -1611,3 +1611,4 @@ prompt-commands-modes = Modos de sesión que acepta /mode: { $modes }. Cualquier
 cmd-unknown-did-you-mean = `{ $command }` no es una orden. ¿Querías `{ $suggestion }`? No he enviado nada al modelo.
 cmd-next-turn =  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)
 cmd-key-in-subagent = En el panel de un subagente no se ejecutan órdenes, así que no envío una clave tecleada aquí. Escribe /key <servicio> en el panel principal.
+agent-delete-not-found = No existe un perfil llamado '{ $name }'.

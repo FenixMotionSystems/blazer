@@ -1278,16 +1278,7 @@ impl App {
                     self.open_agent_new_from_list();
                 }
                 (Some("delete"), Some(name)) => {
-                    let name = name.to_string();
-                    let path = crate::tui::agents_config_io::config_path();
-                    match crate::tui::agents_config_io::remove_profile_from_path(&path, &name) {
-                        Ok(()) => self.push_system_message(format!(
-                            "Profile '{}' deleted from {}",
-                            name,
-                            path.display()
-                        )),
-                        Err(e) => self.push_system_message(format!("/agents delete: {}", e)),
-                    }
+                    self.confirm_agent_delete(name);
                 }
                 _ => self.open_agents_list(),
             },

@@ -1612,3 +1612,4 @@ prompt-commands-modes = Session modes /mode accepts: { $modes }. Any other value
 cmd-unknown-did-you-mean = `{ $command }` is not a command. Did you mean `{ $suggestion }`? Nothing was sent to the model.
 cmd-next-turn =  ·  takes effect on the next turn (the generation in flight keeps the previous setting)
 cmd-key-in-subagent = Commands do not run in a sub-agent panel, so a key typed here is not sent. Type /key <service> in the main panel.
+agent-delete-not-found = There is no profile named '{ $name }'.
