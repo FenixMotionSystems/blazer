@@ -21,6 +21,9 @@ pub enum Cli {
     Tui,
     Version,
     Help,
+    /// `blazer <comando> --help`: the page for THAT command, not the general
+    /// one. Every program in a terminal answers `--help` on every subcommand.
+    HelpFor(String),
     /// Look for a newer release; install it unless `check_only`.
     Update {
         check_only: bool,
@@ -115,6 +118,14 @@ const TUI_FLAGS_WITH_VALUE: &[&str] = &["--resume", "--lang"];
 pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Cli, ParseError> {
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
 
+    // A subcommand's own `--help` wins over everything it was typed next to:
+    // `blazer run --help` must not complain that `run` has no prompt.
+    if wants_help(&args) {
+        if let Some(topic) = help_topic(&args) {
+            return Ok(Cli::HelpFor(topic));
+        }
+    }
+
     if let Some(first) = args.first() {
         match *first {
             "version" => return Ok(Cli::Version),
@@ -178,6 +189,52 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Cli, ParseError> {
     }
 
     Ok(Cli::Tui)
+}
+
+/// Flags whose next token is their value, so `--cwd -h` names a folder called
+/// `-h` and is not a request for help.
+const FLAGS_WITH_VALUE: &[&str] = &[
+    "--cwd",
+    "--model",
+    "--provider",
+    "--mode",
+    "--permissions",
+    "--profile",
+    "--name",
+    "--max-cost",
+    "--max-steps",
+    "--output",
+    "--format",
+    "--reason",
+    "--answer",
+    "--resume",
+    "--lang",
+];
+
+/// Whether the command line asks for help somewhere it is not a flag's value.
+fn wants_help(args: &[&str]) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        matches!(*arg, "--help" | "-h")
+            && !(index > 0 && FLAGS_WITH_VALUE.contains(&args[index - 1]))
+    })
+}
+
+/// Which command's page was asked for. The plain words at the start name it —
+/// `agents watch` is a page of its own — and a leading flag means nobody
+/// named a command at all (that is `blazer <flags> --help`, the general help).
+fn help_topic(args: &[&str]) -> Option<String> {
+    let first = (*args.first()?).to_string();
+    if first.starts_with('-') {
+        return None;
+    }
+    let mut topic = first;
+    if topic == "agents" {
+        if let Some(second) = args.get(1).filter(|word| !word.starts_with('-')) {
+            topic.push(' ');
+            topic.push_str(second);
+        }
+    }
+    Some(topic)
 }
 
 fn take_value<'a>(args: &[&'a str], index: &mut usize, flag: &str) -> Result<&'a str, ParseError> {
@@ -583,6 +640,175 @@ pub fn help_text() -> String {
     out
 }
 
+/// `blazer <comando> --help`: the page for that command.
+///
+/// A page of its own, in the language the rest of the command line speaks
+/// (Spanish, like `blazer help`): what the command is for, how it is written
+/// and every option it takes. A topic nobody knows falls back to the general
+/// help rather than to an error — the person asking for help should never be
+/// told they got that wrong.
+pub fn command_help(topic: &str) -> String {
+    let paint = Paint::new();
+    let (usage, about, list_title, entries): (&str, &str, &str, &[(&str, &str)]) = match topic {
+        "run" => (
+            "blazer run \"<prompt>\" [opciones]",
+            "Un agente sin pantalla sobre ese prompt. Devuelve su respuesta final.",
+            "OPCIONES",
+            &[
+                ("--cwd <ruta>", "Dónde trabaja el agente."),
+                ("--model <nombre>", "El modelo que usa."),
+                ("--provider <id>", "El proveedor de ese modelo."),
+                ("--mode <modo>", "auto, plan, accept-edits, yolo…"),
+                ("--profile <nombre>", "Un perfil de agente configurado."),
+                ("--name <nombre>", "Nombre con el que se le controla después."),
+                ("--max-cost <dinero>", "Lo para al llegar a ese gasto."),
+                ("--max-steps <n>", "Número máximo de pasos."),
+                ("--output text|jsonl", "Cómo informa de lo que hace."),
+                ("--wait-replies", "Espera a que le contestes los permisos."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
+        "agents" => (
+            "blazer agents <subcomando>",
+            "Los agentes sin pantalla de este ordenador.",
+            "SUBCOMANDOS",
+            &[
+                (
+                    "serve [--daemon]",
+                    "El anfitrión que los ejecuta en segundo plano.",
+                ),
+                ("list", "Cuáles hay y en qué estado."),
+                ("show <nombre>", "Todo lo que se sabe de uno."),
+                ("watch [nombres…]", "Sigue a los agentes y cuenta lo que les pasa."),
+                ("send <nombre> \"<mensaje>\"", "Escríbele como si fueras su persona."),
+                ("stop <nombre>", "Páralo."),
+            ],
+        ),
+        "agents serve" => (
+            "blazer agents serve [--daemon]",
+            "El anfitrión que ejecuta los agentes sin pantalla.",
+            "OPCIONES",
+            &[
+                ("--daemon", "Se queda en segundo plano."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
+        "agents list" => (
+            "blazer agents list",
+            "Los agentes de este ordenador y su estado.",
+            "OPCIONES",
+            &[("-h, --help", "Esta ayuda.")],
+        ),
+        "agents show" => (
+            "blazer agents show <nombre>",
+            "Todo lo que se sabe de un agente: estado, tarea y última respuesta.",
+            "OPCIONES",
+            &[
+                ("<nombre>", "El nombre con el que se lanzó."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
+        "agents watch" => (
+            "blazer agents watch [nombres…] [opciones]",
+            "Sigue a los agentes y cuenta lo que les pasa.",
+            "OPCIONES",
+            &[
+                (
+                    "<nombres…>",
+                    "A quién sigue. Sin nombres, a todos.",
+                ),
+                ("--jsonl", "Una línea JSON por evento, para leerlo con un programa."),
+                ("--events", "Cuenta también cada paso, no solo los cambios de estado."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
+        "agents send" => (
+            "blazer agents send <nombre> \"<mensaje>\"",
+            "Escribe a un agente como si fueras su persona.",
+            "OPCIONES",
+            &[
+                ("<nombre>", "El nombre con el que se lanzó."),
+                ("<mensaje>", "Lo que le dices, entre comillas."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
+        "agents stop" => (
+            "blazer agents stop <nombre>",
+            "Para un agente.",
+            "OPCIONES",
+            &[
+                ("<nombre>", "El nombre con el que se lanzó."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
+        "reply" => (
+            "blazer reply <nombre> <id> --allow|--deny|--answer",
+            "Contesta un permiso o una pregunta de un agente.",
+            "OPCIONES",
+            &[
+                ("--allow", "Lo permite."),
+                ("--deny [motivo]", "Lo niega, y le dice por qué."),
+                ("--answer \"<texto>\"", "Contesta su pregunta."),
+                ("--reason \"<texto>\"", "El motivo, cuando no va detrás de --deny."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
+        "attach" => (
+            "blazer attach <nombre>",
+            "Abre la interfaz sobre un agente que corre sin pantalla.",
+            "OPCIONES",
+            &[
+                ("<nombre>", "El nombre con el que se lanzó."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
+        "mcp" => (
+            "blazer mcp",
+            "Habla MCP por stdio con las herramientas de agentes.",
+            "OPCIONES",
+            &[("-h, --help", "Esta ayuda.")],
+        ),
+        "update" | "upgrade" => (
+            "blazer update [--check]",
+            "Busca una versión nueva y la instala.",
+            "OPCIONES",
+            &[
+                ("--check", "Solo mira si hay una nueva; no instala nada."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
+        "doctor" => (
+            "blazer doctor",
+            "Revisa instalación, configuración y credenciales.",
+            "OPCIONES",
+            &[("-h, --help", "Esta ayuda.")],
+        ),
+        "version" => (
+            "blazer version",
+            "La versión instalada, el commit y la plataforma.",
+            "OPCIONES",
+            &[("-h, --help", "Esta ayuda.")],
+        ),
+        _ => return help_text(),
+    };
+
+    let mut out = banner(&paint);
+    let _ = writeln!(out, "  {}\n", about);
+    let _ = writeln!(out, "{}", paint.bold("USO"));
+    let _ = writeln!(out, "  {}\n", paint.brand(usage));
+    let _ = writeln!(out, "{}", paint.bold(list_title));
+    for (name, description) in entries {
+        let _ = writeln!(out, "  {:<26} {}", paint.brand(name), description);
+    }
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "  {}",
+        paint.dim("Todo lo demás que acepta blazer, en «blazer help».")
+    );
+    out
+}
+
 /// What to print when the command line did not make sense.
 pub fn error_text(error: &ParseError) -> String {
     let paint = Paint {
@@ -852,5 +1078,95 @@ mod tests {
         ] {
             assert!(text.contains(command), "help never mentions {command}");
         }
+    }
+
+    /// Every program in a terminal answers `--help` on every subcommand — and
+    /// with its own page, not the general one. Typing it used to say
+    /// "No conozco la opción «--help»" (seen 15-11, when `blazer run` shipped).
+    #[test]
+    fn every_subcommand_answers_help_with_its_own_options() {
+        let pages: &[(&str, &[&str])] = &[
+            (
+                "run",
+                &[
+                    "--cwd",
+                    "--model",
+                    "--provider",
+                    "--mode",
+                    "--profile",
+                    "--name",
+                    "--max-cost",
+                    "--max-steps",
+                    "--output",
+                    "--wait-replies",
+                ],
+            ),
+            ("agents", &["serve", "list", "show", "watch", "send", "stop"]),
+            ("agents serve", &["--daemon"]),
+            ("agents list", &[]),
+            ("agents show", &["<nombre>"]),
+            ("agents watch", &["--jsonl", "--events"]),
+            ("agents send", &["<nombre>", "<mensaje>"]),
+            ("agents stop", &["<nombre>"]),
+            ("reply", &["--allow", "--deny", "--answer"]),
+            ("attach", &["<nombre>"]),
+            ("mcp", &[]),
+            ("update", &["--check"]),
+            ("doctor", &[]),
+            ("version", &[]),
+        ];
+
+        for (topic, options) in pages {
+            for flag in ["--help", "-h"] {
+                let mut argv: Vec<&str> = topic.split(' ').collect();
+                argv.push(flag);
+                match parse(&argv) {
+                    Ok(Cli::HelpFor(asked)) => {
+                        assert_eq!(&asked, topic, "`blazer {}` shows its own page", argv.join(" "))
+                    }
+                    other => panic!(
+                        "`blazer {}` must answer {flag}, got {other:?}",
+                        argv.join(" ")
+                    ),
+                }
+            }
+            let text = command_help(topic);
+            assert!(
+                text.contains(topic),
+                "the page for `{topic}` names the command:\n{text}"
+            );
+            for option in *options {
+                assert!(
+                    text.contains(option),
+                    "the page for `{topic}` never mentions {option}:\n{text}"
+                );
+            }
+        }
+    }
+
+    /// `--help` after a flag that takes a value IS that value: `--cwd -h` is a
+    /// folder called `-h`, not a cry for help.
+    #[test]
+    fn help_is_not_read_as_the_value_of_a_flag() {
+        assert_eq!(
+            parse(&["run", "--cwd", "-h", "arregla"]),
+            Ok(Cli::Run(RunOptions {
+                prompt: "arregla".into(),
+                cwd: Some("-h".into()),
+                output: "text".into(),
+                ..RunOptions::default()
+            }))
+        );
+    }
+
+    /// The page a subcommand shows is a page of its own, not the general help
+    /// with a different title: `blazer agents watch --help` must not send the
+    /// reader through `blazer help`'s command list to find `--jsonl`.
+    #[test]
+    fn a_nested_page_is_not_the_parent_one() {
+        let agents = command_help("agents");
+        let watch = command_help("agents watch");
+        assert_ne!(agents, watch);
+        assert!(watch.contains("--jsonl") && !agents.contains("--jsonl"));
     }
 }

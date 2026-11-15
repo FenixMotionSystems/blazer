@@ -104,6 +104,12 @@ async fn main() -> Result<()> {
             print!("{}", cli::help_text());
             return Ok(());
         }
+        // `blazer run --help` and the rest: a page per subcommand, and exit 0
+        // — asking for help is never a mistake.
+        Ok(cli::Cli::HelpFor(topic)) => {
+            print!("{}", cli::command_help(&topic));
+            return Ok(());
+        }
         Ok(cli::Cli::Update { check_only }) => return update::run_cli(check_only).await,
         Ok(cli::Cli::Doctor) => return doctor::run().await,
         Ok(cli::Cli::Run(options)) => {
