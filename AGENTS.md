@@ -63,8 +63,8 @@ prompt on every request.
 | `/provider` | `provider`, `apiformat`, `key`, `search`, `exa`, `probe` |
 | `/server` | `server`, `login`, `link`, `sync`, `workspace` |
 | `/status` | `status`, `usage`, `cost`, `recap` |
-| `/skills` | `skill` (proposals: `/skills pending`), `sk` |
-| `/tools` | `computer-use`, `browser`, `extras`, `thinking`, the commit co-author |
+| `/skills` | `pending` (the proposals), `on` / `off` (the switch, `/sk`) |
+| `/tools` | `computer-use`, `browser`, `extras`, `thinking`, `coauthor` |
 
 Loose orders, which overlap with nothing: `/mode`, `/attach`, `/ask`, `/goal`,
 `/agents`, `/permisos`, `/todo`, `/theme`, `/lang`, `/help`, `/matrix`, `/mcp`.
