@@ -127,6 +127,11 @@ pub struct LaunchSpec {
     pub max_steps: Option<usize>,
     pub origin: String,
     pub wait_replies: bool,
+    /// Whether this agent's commits carry the Blazer co-author line. Absent
+    /// (`true`) keeps the environment's answer (`BLAZER_COAUTHOR`), which is
+    /// what the TUI uses; `false` is `blazer run --no-coauthor` and the MCP's
+    /// `coauthor: false`.
+    pub coauthor: bool,
 }
 
 impl LaunchSpec {
@@ -143,6 +148,7 @@ impl LaunchSpec {
             max_steps,
             origin,
             wait_replies,
+            coauthor,
         } = req
         else {
             return Err(anyhow!("not a start request"));
@@ -169,6 +175,7 @@ impl LaunchSpec {
             max_steps: *max_steps,
             origin,
             wait_replies: *wait_replies,
+            coauthor: *coauthor,
         })
     }
 }
@@ -759,6 +766,10 @@ struct PersistedAgent {
     max_steps: Option<usize>,
     #[serde(default)]
     wait_replies: bool,
+    /// Persisted so a recovered agent keeps its own answer about signing
+    /// commits; a record from before this field signs like the default.
+    #[serde(default = "coauthor_default")]
+    coauthor: bool,
     #[serde(default)]
     last_prompt: String,
     #[serde(default)]
@@ -792,6 +803,7 @@ fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
         max_cost: slot.spec.max_cost,
         max_steps: slot.spec.max_steps,
         wait_replies: slot.spec.wait_replies,
+        coauthor: slot.spec.coauthor,
         last_prompt: slot.spec.prompt.clone(),
         crash_pending: slot.crash_pending,
         pending_stops: slot.stops.iter().cloned().collect(),
@@ -840,6 +852,7 @@ impl PersistedAgent {
             max_steps: self.max_steps,
             origin: self.origin.clone(),
             wait_replies: self.wait_replies,
+            coauthor: self.coauthor,
         }
     }
 }
@@ -1777,6 +1790,7 @@ impl Host {
                     .unwrap_or_else(|| sessions_dir.clone()),
             )
             .workspace_dir(spec.cwd.clone())
+            .coauthor(Some(spec.coauthor))
             .host_message_receiver(host_rx)
             .skills_enabled(true)
             .with_hook(Arc::new(PolicyHook))
@@ -3561,6 +3575,7 @@ mod tests {
             max_steps: None,
             origin: "cli".into(),
             wait_replies: false,
+            coauthor: true,
         }
     }
 
@@ -5403,6 +5418,107 @@ mod tests {
         assert!(
             lists.is_dir() && std::fs::read_dir(&lists).unwrap().flatten().next().is_some(),
             "the list must live under the host's data root: {lists:?}"
+        );
+    }
+
+    /// Encargo 44, punto 8: the co-author line is a per-agent answer, because
+    /// one process runs several agents and the environment cannot be turned
+    /// off for just one of them. The environment stays the default.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_agent_that_was_asked_signs_as_co_author() {
+        fn repo_at(dir: &Path) {
+            std::fs::create_dir_all(dir).unwrap();
+            let run = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .expect("git is available");
+                assert!(status.success(), "git {args:?} failed in {}", dir.display());
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.name", "Prueba"]);
+            run(&["config", "user.email", "prueba@example.com"]);
+        }
+        fn last_message(dir: &Path) -> String {
+            let out = std::process::Command::new("git")
+                .args(["log", "-1", "--format=%B"])
+                .current_dir(dir)
+                .output()
+                .expect("git log");
+            String::from_utf8_lossy(&out.stdout).to_string()
+        }
+        fn commit_call(dir: &Path, message: &str) -> String {
+            format!(
+                "<tool_call>{{\"name\": \"git\", \"arguments\": {{\"subcommand\": \"commit\", \"args\": [\"--allow-empty\", \"-m\", \"{message}\"], \"cwd\": \"{}\"}}}}</tool_call>",
+                dir.display()
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let signed = dir.path().join("con-firma");
+        let unsigned = dir.path().join("sin-firma");
+        repo_at(&signed);
+        repo_at(&unsigned);
+        let host = host_with(dir.path());
+
+        let mut with = spec(&signed, "commitea");
+        with.coauthor = true;
+        let (first, _, _) = host
+            .start_with_test_provider(
+                with,
+                ScriptedProvider::new(vec![
+                    text(&commit_call(&signed, "uno")),
+                    text("hecho"),
+                ]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        let mut without = spec(&unsigned, "commitea");
+        without.coauthor = false;
+        let (second, _, _) = host
+            .start_with_test_provider(
+                without,
+                ScriptedProvider::new(vec![
+                    text(&commit_call(&unsigned, "dos")),
+                    text("hecho"),
+                ]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        for name in [&first, &second] {
+            let stop = host
+                .wait_stop(&[name.clone()], Some(Duration::from_secs(20)))
+                .await
+                .expect("the agent must stop");
+            assert!(
+                matches!(stop.body, StopKind::Finished { .. }),
+                "the turn must finish: {:?}",
+                stop.body
+            );
+        }
+
+        assert!(
+            last_message(&signed).contains("uno"),
+            "the signed agent must have committed: {:?}",
+            last_message(&signed)
+        );
+        assert!(
+            last_message(&unsigned).contains("dos"),
+            "the unsigned agent must have committed: {:?}",
+            last_message(&unsigned)
+        );
+        assert!(
+            last_message(&signed).contains("Co-Authored-By: Blazer <blazer@fenixmotionsystems.com>"),
+            "the agent asked to sign must sign: {:?}",
+            last_message(&signed)
+        );
+        assert!(
+            !last_message(&unsigned).contains("Co-Authored-By: Blazer"),
+            "the agent asked not to sign must not: {:?}",
+            last_message(&unsigned)
         );
     }
 

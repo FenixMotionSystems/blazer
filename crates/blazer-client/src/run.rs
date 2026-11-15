@@ -58,6 +58,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
         max_steps,
         origin: "cli".into(),
         wait_replies: options.wait_replies,
+        coauthor: !options.no_coauthor,
     };
     let paths = RuntimePaths::default_runtime();
     let started = host::request(&paths, &request).await?;

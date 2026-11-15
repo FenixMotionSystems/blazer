@@ -216,6 +216,10 @@ pub struct ToolExecutor {
     /// and a command without `cwd` resolved against the folder the process was
     /// started in, so one agent edited and compiled in another's worktree.
     workspace_dir: std::sync::Mutex<Option<PathBuf>>,
+    /// Whether this agent's `git` commits carry the Blazer co-author line.
+    /// `None` (the TUI) leaves it to `BLAZER_COAUTHOR`; the host decides per
+    /// agent, because one process runs several (encargo 44, point 8).
+    coauthor: std::sync::Mutex<Option<bool>>,
     /// The tools this agent was actually given. Only used when there is no
     /// server manifest (TUI, embedded): `host_capabilities` and `tool_search`
     /// then describe THIS list instead of saying nothing / everything.
@@ -838,6 +842,29 @@ impl ToolExecutor {
         *self.workspace_dir.lock().unwrap() = dir;
     }
 
+    /// Whether this agent's commits carry the Blazer co-author line. Unset
+    /// keeps the environment's answer (`BLAZER_COAUTHOR`), which is what the
+    /// TUI relies on.
+    pub fn set_coauthor(&mut self, sign: Option<bool>) {
+        *self.coauthor.lock().unwrap() = sign;
+    }
+
+    /// The co-author to hand the `git` tool: `None` is the built-in signature,
+    /// `"off"` signs nothing. An agent that answered for itself wins; an agent
+    /// that said nothing keeps whatever `BLAZER_COAUTHOR` says.
+    fn coauthor_setting(&self) -> Option<String> {
+        match *self.coauthor.lock().unwrap() {
+            Some(false) => Some("off".to_string()),
+            Some(true) => Some(
+                std::env::var("BLAZER_COAUTHOR")
+                    .ok()
+                    .filter(|value| !bash::coauthor_is_off(value))
+                    .unwrap_or_else(|| bash::DEFAULT_COAUTHOR.to_string()),
+            ),
+            None => std::env::var("BLAZER_COAUTHOR").ok(),
+        }
+    }
+
     /// The folder a tool call belongs to: the root the manifest names (a TUI's
     /// local manifest, a server workspace) or, when the runtime handed none,
     /// the folder this agent was built for.
@@ -863,6 +890,7 @@ impl ToolExecutor {
             host_capabilities_manifest: None,
             switched_manifest: std::sync::Mutex::new(None),
             workspace_dir: std::sync::Mutex::new(None),
+            coauthor: std::sync::Mutex::new(None),
             offered_tools: None,
             ledger_context: std::sync::Mutex::new(None),
             image_analysis_runtime: None,
@@ -893,6 +921,7 @@ impl ToolExecutor {
             host_capabilities_manifest,
             switched_manifest: std::sync::Mutex::new(None),
             workspace_dir: std::sync::Mutex::new(None),
+            coauthor: std::sync::Mutex::new(None),
             offered_tools: None,
             ledger_context: std::sync::Mutex::new(None),
             image_analysis_runtime,
@@ -1407,7 +1436,13 @@ impl ToolExecutor {
                             );
                         }
                     }
-                    bash::execute_git(&git_args, self.injection_tx.clone(), cancel.clone()).await
+                    bash::execute_git_with_coauthor(
+                        &git_args,
+                        self.injection_tx.clone(),
+                        cancel.clone(),
+                        self.coauthor_setting().as_deref(),
+                    )
+                    .await
                 }
             }
             ToolType::WorkspaceExec => {

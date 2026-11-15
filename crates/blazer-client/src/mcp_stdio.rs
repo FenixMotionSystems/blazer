@@ -125,6 +125,12 @@ async fn call_tool(paths: &RuntimePaths, params: &Value) -> Result<String> {
                 // The whole point of the MCP face: a permission waits for the
                 // caller instead of being silently refused.
                 wait_replies: true,
+                // Absent means the environment's answer; `false` is an agent
+                // whose commits carry no co-author line.
+                coauthor: args
+                    .get("coauthor")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
             };
             match host::request(paths, &request).await? {
                 Response::Started {
@@ -269,7 +275,8 @@ fn tool_definitions() -> Vec<Value> {
                     "profile": {"type": "string"},
                     "name": {"type": "string"},
                     "max_cost": {"type": "number"},
-                    "max_steps": {"type": "integer"}
+                    "max_steps": {"type": "integer"},
+                    "coauthor": {"type": "boolean", "description": "Whether the commits this agent makes carry `Co-Authored-By: Blazer <blazer@fenixmotionsystems.com>`. Default true; false is for agents whose commits must not be signed."}
                 },
                 "required": ["prompt", "cwd"]
             }

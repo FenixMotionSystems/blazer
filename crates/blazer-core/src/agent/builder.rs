@@ -60,6 +60,9 @@ pub struct AgentBuilder {
     session_store_dir: Option<PathBuf>,
     durable_event_root: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
+    /// Whether this agent's `git` commits carry the co-author line. Unset (the
+    /// TUI) keeps `BLAZER_COAUTHOR`'s answer.
+    coauthor: Option<bool>,
     compaction_config: CompactionConfig,
     hooks: Vec<Arc<dyn AgentHook>>,
     mcp_executor: Option<Arc<dyn super::McpToolExecutor>>,
@@ -108,6 +111,7 @@ impl AgentBuilder {
             session_store_dir: None,
             durable_event_root: None,
             workspace_root: None,
+            coauthor: None,
             plans_scope: PlansScope::default(),
             compaction_config: CompactionConfig::default(),
             hooks: Vec::new(),
@@ -278,6 +282,13 @@ impl AgentBuilder {
 
     pub fn workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.workspace_root = Some(root.into());
+        self
+    }
+
+    /// Whether this agent's `git` commits carry the Blazer co-author line.
+    /// Unset keeps the environment's answer, which is what the TUI does.
+    pub fn coauthor(mut self, sign: Option<bool>) -> Self {
+        self.coauthor = sign;
         self
     }
 
@@ -538,6 +549,7 @@ impl AgentBuilder {
             session_store_dir,
             durable_event_root,
             workspace_root,
+            coauthor,
             plans_scope,
             compaction_config,
             hooks,
@@ -1145,6 +1157,7 @@ impl AgentBuilder {
                 te.injection_tx = Some(tool_tx);
                 te.set_offered_tools(&offered_tools);
                 te.set_workspace_dir(workspace_dir.clone());
+                te.set_coauthor(coauthor);
                 te.set_ledger_context(sid.clone(), is_subagent);
                 te.set_search_keys(search_keys);
                 te.set_notice_tx(event_tx.clone());
