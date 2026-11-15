@@ -319,6 +319,18 @@ impl AgentBuilder {
         self
     }
 
+    /// Hard cap on the model/tool loop for one turn. The headless host exposes
+    /// it as `--max-steps`; the TUI leaves it at the profile default.
+    pub fn max_iterations(mut self, max: usize) -> Self {
+        if max > 0 {
+            self.config.max_iterations = max;
+            if let Some(definition) = self.agent_definition.as_mut() {
+                definition.max_iterations = Some(max);
+            }
+        }
+        self
+    }
+
     pub fn with_ask_user_tool_enabled(mut self, enabled: bool) -> Self {
         self.config.ask_user_tool_enabled = enabled;
         self

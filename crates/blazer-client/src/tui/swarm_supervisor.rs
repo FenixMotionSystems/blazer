@@ -490,6 +490,7 @@ mod tests {
             model: None,
             provider_id: None,
             parent_session_id: None,
+            origin: None,
             created_at: now.clone(),
             last_updated: now,
         });

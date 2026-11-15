@@ -956,6 +956,7 @@ mod tests {
             model: None,
             provider_id: None,
             parent_session_id: None,
+            origin: None,
             created_at: last_updated.into(),
             last_updated: last_updated.into(),
         }

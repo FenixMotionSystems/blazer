@@ -183,6 +183,7 @@ mod mention_index_tests {
             model: None,
             provider_id: None,
             parent_session_id: None,
+            origin: None,
             created_at: String::new(),
             last_updated: String::new(),
         }

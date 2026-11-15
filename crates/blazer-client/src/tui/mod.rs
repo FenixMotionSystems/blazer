@@ -611,6 +611,10 @@ pub struct App {
         tokio::sync::mpsc::UnboundedSender<(String, blazer_core::protocol::AgentMessage)>,
     pub(crate) session_events_rx:
         tokio::sync::mpsc::UnboundedReceiver<(String, blazer_core::protocol::AgentMessage)>,
+    /// `blazer attach <nombre>`: this TUI is a window onto a headless agent.
+    /// Typing here goes to the host instead of starting a local agent, and the
+    /// session file is re-read while the host writes it.
+    pub(crate) attached_agent: Option<String>,
     pub(crate) session_metadata_inflight: std::collections::HashSet<String>,
     /// Title attempts started per session in this run (see `SESSION_TITLE_MAX_ATTEMPTS`).
     pub(crate) session_title_attempts: std::collections::HashMap<String, u32>,
@@ -840,6 +844,7 @@ impl Default for App {
             active_session_id: Some(initial_id),
             session_events_tx,
             session_events_rx,
+            attached_agent: None,
             session_metadata_inflight: std::collections::HashSet::new(),
             session_title_attempts: std::collections::HashMap::new(),
             recap_inflight: std::collections::HashSet::new(),
@@ -882,6 +887,10 @@ impl Default for App {
 impl App {
     pub fn new() -> Self {
         let mut app = Self::default();
+        app.attached_agent = std::env::var("BLAZER_ATTACH_AGENT")
+            .ok()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
         load_dotenv_for_path(None);
         // Read `[connection]` ONCE, here, at process startup — see the field
         // doc on `connection_snapshot`. `client_config_path_for_write` is the
@@ -1435,6 +1444,47 @@ impl App {
         // refused message stays in the box. Slash commands are checked where
         // they run, since /new and friends never start a turn.
         let first_token = raw.split_whitespace().next().unwrap_or_default();
+        // Attached to a headless agent: plain text goes to the host, not to a
+        // second local agent on the same session. Slash commands still run
+        // here (they are TUI/configuration, not work for the agent).
+        if let Some(agent) = self.attached_agent.clone() {
+            if !internal_mailbox_turn
+                && !raw.is_empty()
+                && resolve_command_token(first_token).is_none()
+            {
+                let request = crate::agents_proto::Request::Send {
+                    name: agent.clone(),
+                    message: raw.clone(),
+                };
+                match crate::host::request(&crate::host::RuntimePaths::default_runtime(), &request)
+                    .await
+                {
+                    Ok(crate::agents_proto::Response::Ack)
+                    | Ok(crate::agents_proto::Response::Ok) => {
+                        self.push_user_message(raw.clone());
+                        if let Some(s) = self.active_session_mut() {
+                            Self::remember_input(s, &raw);
+                            s.input.clear();
+                            s.input_cursor = 0;
+                        }
+                        self.status = AppStatus::Ready;
+                    }
+                    Ok(crate::agents_proto::Response::Error { message }) => {
+                        self.status = AppStatus::Error(message);
+                    }
+                    Ok(_) => {
+                        self.status =
+                            AppStatus::Error("respuesta inesperada del anfitrión".into());
+                    }
+                    Err(error) => {
+                        self.status = AppStatus::Error(format!(
+                            "no pude escribir al agente {agent}: {error:#}"
+                        ));
+                    }
+                }
+                return;
+            }
+        }
         let starts_turn =
             internal_mailbox_turn || (!raw.is_empty() && resolve_command_token(first_token).is_none());
         if starts_turn && !self.active_session_may_start_turn(internal_mailbox_turn) {

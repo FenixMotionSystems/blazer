@@ -852,6 +852,7 @@ impl App {
                     model,
                     provider_id,
                     parent_session_id: None,
+                    origin: None,
                     created_at: now.clone(),
                     last_updated: now,
                 });
@@ -1138,6 +1139,7 @@ impl App {
             model: None,
             provider_id: None,
             parent_session_id: None,
+            origin: None,
             created_at: now.clone(),
             last_updated: now,
         };
@@ -1868,6 +1870,7 @@ mod queued_message_origin_tests {
             model: None,
             provider_id: None,
             parent_session_id: None,
+            origin: None,
             created_at: now.clone(),
             last_updated: now,
         });

@@ -28,6 +28,13 @@ mod logrotate;
 mod tui;
 mod update;
 
+mod agents_proto;
+mod host;
+mod run;
+mod agents_cli;
+mod mcp_stdio;
+mod attach;
+
 #[cfg(feature = "demo")]
 mod demo;
 
@@ -99,6 +106,26 @@ async fn main() -> Result<()> {
         }
         Ok(cli::Cli::Update { check_only }) => return update::run_cli(check_only).await,
         Ok(cli::Cli::Doctor) => return doctor::run().await,
+        Ok(cli::Cli::Run(options)) => {
+            let code = run::run_cli(options).await?;
+            std::process::exit(code);
+        }
+        Ok(cli::Cli::Agents(command)) => {
+            let code = agents_cli::run_cli(command).await?;
+            std::process::exit(code);
+        }
+        Ok(cli::Cli::Reply(options)) => {
+            let code = agents_cli::reply_cli(options).await?;
+            std::process::exit(code);
+        }
+        Ok(cli::Cli::Mcp) => {
+            let code = mcp_stdio::run_cli().await?;
+            std::process::exit(code);
+        }
+        Ok(cli::Cli::Attach { name }) => {
+            let code = attach::attach_cli(&name).await?;
+            std::process::exit(code);
+        }
         Err(error) => {
             eprint!("{}", cli::error_text(&error));
             // 2, not 1: by convention a usage error is distinct from a command

@@ -1,0 +1,320 @@
+//! Wire types shared by the headless agent host and its clients.
+//!
+//! The host, `blazer run`, `blazer agents …` and `blazer mcp` all live in this
+//! binary, so this is a private protocol: one JSON object per line over a Unix
+//! socket (a named pipe on Windows). Keeping it in its own module is what lets
+//! the socket layer, the CLI and the MCP wrapper agree without importing each
+//! other.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// What a client asks the host to do.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Request {
+    /// Start an agent. The host answers once the agent has a name and a
+    /// session, not when it finishes.
+    Start {
+        prompt: String,
+        cwd: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        max_cost: Option<f64>,
+        #[serde(default)]
+        max_steps: Option<usize>,
+        /// `cli` or `mcp`. Persisted with the session so the TUI can badge it.
+        origin: String,
+        /// MCP (and `blazer run --wait-replies`) answer permissions and
+        /// questions. Plain CLI runs reject them with a reason.
+        #[serde(default)]
+        wait_replies: bool,
+    },
+    List,
+    Show {
+        name: String,
+        #[serde(default)]
+        since: Option<u64>,
+    },
+    /// Block until one agent stops. The host streams events; the client is
+    /// expected to read until the process is interrupted.
+    Watch {
+        #[serde(default)]
+        names: Vec<String>,
+        #[serde(default)]
+        events: bool,
+    },
+    Reply {
+        name: String,
+        id: String,
+        /// `allow`, `deny` or `answer`.
+        decision: String,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        answer: Option<String>,
+    },
+    Send {
+        name: String,
+        message: String,
+    },
+    Stop {
+        name: String,
+    },
+    Ping,
+    /// Test/maintenance hook: stop every agent and close the host.
+    Shutdown,
+}
+
+/// What the host answers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Ok,
+    Ack,
+    Started {
+        name: String,
+        session_id: String,
+        queued: bool,
+    },
+    Agents {
+        agents: Vec<AgentSummary>,
+        #[serde(default)]
+        max_concurrent: usize,
+    },
+    Agent {
+        agent: AgentSummary,
+        events: Vec<TraceRecord>,
+    },
+    /// One stop event, in `watch` streams and as the answer to `agent_wait`.
+    Event { event: StopEvent },
+    /// One live trace line (`watch --events`).
+    Trace { record: TraceRecord },
+    Error { message: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentSummary {
+    pub name: String,
+    pub session_id: String,
+    /// `queued`, `running`, `waiting_permission`, `waiting_question`,
+    /// `finished`, `budget`, `context_full`, `error`, `stopped`, `crashed`.
+    pub status: String,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub cwd: String,
+    pub mode: String,
+    pub origin: String,
+    pub started_at: String,
+    pub updated_at: String,
+    /// What the agent is doing right now, for `list`/`show`.
+    pub current: Option<String>,
+    pub cost_usd: Option<f64>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub context_tokens: u64,
+    pub queued: bool,
+    /// The permission or question it is waiting on, if any.
+    pub pending: Option<PendingInfo>,
+    /// The last finished-turn report, kept so `list` can show the outcome.
+    pub report: Option<RunReport>,
+    /// Children this agent launched (sub-agents and swarm members), hung under
+    /// their parent. Live ones come from the core registry; finished ones from
+    /// their on-disk sidecar.
+    #[serde(default)]
+    pub children: Vec<ChildSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChildSummary {
+    pub name: String,
+    pub session_id: String,
+    pub agent_type: String,
+    #[serde(default)]
+    pub objective: String,
+    pub status: String,
+    #[serde(default)]
+    pub current: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingInfo {
+    pub id: String,
+    /// `permission` or `question`.
+    pub kind: String,
+    pub tool: Option<String>,
+    pub args: Option<Value>,
+    pub question: Option<String>,
+    pub options: Vec<String>,
+    pub risk_warning: Option<String>,
+}
+
+/// What `finished` carries: enough for the launching agent to review the work
+/// without reading the whole transcript.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunReport {
+    pub response: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub diff_stat: Option<String>,
+    #[serde(default)]
+    pub outside_paths: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<PermissionNote>,
+    #[serde(default)]
+    pub questions: Vec<QuestionNote>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    /// Why the turn ended when it was not a plain finish.
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PermissionNote {
+    pub id: String,
+    pub tool: String,
+    pub args: Value,
+    /// `allow`, `deny`, `denied_by_policy`, or `auto_rejected_no_one_to_ask`.
+    pub decision: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QuestionNote {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub answer: Option<String>,
+    /// False when nobody was there to answer and the agent was told to decide.
+    pub answered: bool,
+}
+
+/// Every event that stops an agent, with the detail its surface needs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StopKind {
+    Finished { report: RunReport },
+    Permission {
+        id: String,
+        tool: String,
+        args: Value,
+        #[serde(default)]
+        risk_warning: Option<String>,
+        /// False when nobody could answer and the host already rejected it.
+        #[serde(default)]
+        answerable: bool,
+    },
+    Question {
+        id: String,
+        question: String,
+        options: Vec<String>,
+        allow_freeform: bool,
+        /// False when nobody could answer and the host told the model to decide.
+        #[serde(default)]
+        answerable: bool,
+    },
+    ContextFull {
+        context_tokens: u64,
+        max_context_tokens: u64,
+    },
+    Budget {
+        cost_usd: Option<f64>,
+        max_cost: Option<f64>,
+        reason: String,
+    },
+    Error {
+        message: String,
+    },
+    Stopped,
+    Crashed {
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StopEvent {
+    pub seq: u64,
+    pub agent: String,
+    pub ts: String,
+    #[serde(flatten)]
+    pub body: StopKind,
+}
+
+/// A line of the live trace (`agents show`, `watch --events`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TraceRecord {
+    pub seq: u64,
+    pub ts: String,
+    /// `text`, `tool_started`, `tool_finished`, `permission`, `question`,
+    /// `notice`.
+    pub kind: String,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_event_is_one_flat_json_object() {
+        // `watch --jsonl` prints one object per line, so the kind has to sit
+        // beside the envelope rather than nested under it.
+        let event = StopEvent {
+            seq: 7,
+            agent: "agente-1".into(),
+            ts: "2026-11-15T00:00:00Z".into(),
+            body: StopKind::Finished {
+                report: RunReport {
+                    response: "hecho".into(),
+                    ..Default::default()
+                },
+            },
+        };
+        let encoded = serde_json::to_value(&event).unwrap();
+        assert_eq!(encoded["kind"], "finished");
+        assert_eq!(encoded["seq"], 7);
+        assert_eq!(encoded["report"]["response"], "hecho");
+        assert!(encoded.get("body").is_none());
+    }
+
+    #[test]
+    fn an_old_request_without_optional_fields_still_parses() {
+        let parsed: Request = serde_json::from_str(
+            r#"{"type":"start","prompt":"hola","cwd":"/tmp","origin":"cli"}"#,
+        )
+        .unwrap();
+        match parsed {
+            Request::Start {
+                wait_replies,
+                max_cost,
+                ..
+            } => {
+                assert!(!wait_replies);
+                assert_eq!(max_cost, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

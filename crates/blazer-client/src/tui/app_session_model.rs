@@ -253,6 +253,7 @@ mod tests {
             model: None,
             provider_id: None,
             parent_session_id: None,
+            origin: None,
             created_at: "2026-07-01T00:00:00Z".into(),
             last_updated: "2026-07-01T00:00:00Z".into(),
         }

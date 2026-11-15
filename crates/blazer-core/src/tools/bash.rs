@@ -1805,4 +1805,47 @@ mod process_tree_tests {
         process_tree::kill_pid(pid);
         assert_gone(pid, "the background shell").await;
     }
+
+    /// 15-11, after a live `sudo true` wrote its 2FA prompt over the TUI and
+    /// hung: a command must leave the controlling terminal behind, so anything
+    /// that wants a password fails at once with its own error instead of
+    /// fighting the interface for the terminal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commands_run_without_a_controlling_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("cmd.log");
+        let command = "echo SID=$(ps -o sid= -p $$ | tr -d ' '); cat </dev/tty";
+        let mut child = spawn_shell_child(command, None, &log).expect("spawn");
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .expect("a command that asks for the terminal must fail at once, not hang")
+            .expect("wait");
+        assert!(!status.success(), "opening /dev/tty must fail");
+        let text = std::fs::read_to_string(&log).expect("log");
+        assert!(
+            text.contains("/dev/tty"),
+            "the failure names the terminal: {text}"
+        );
+        assert!(
+            text.contains("No such device")
+                || text.contains("not a tty")
+                || text.contains("No existe el dispositivo")
+                || text.contains("no es un dispositivo"),
+            "the shell says why it cannot open the terminal: {text}"
+        );
+        let child_sid: i32 = text
+            .lines()
+            .find_map(|line| line.strip_prefix("SID="))
+            .expect("the command prints its session id")
+            .trim()
+            .parse()
+            .expect("numeric sid");
+        // SAFETY: getsid takes no pointers.
+        let parent_sid = unsafe { libc::getsid(0) };
+        assert_ne!(
+            child_sid, parent_sid,
+            "the command must run in its own session, not the interface's"
+        );
+    }
 }

@@ -556,6 +556,7 @@ where
 
     let start_time = Instant::now();
     let mut last_draw_time = Instant::now();
+    let mut last_attach_refresh = Instant::now();
     let mut last_modal_was_image_preview = false;
     let mut last_terminal_title: Option<String> = None;
     // Opt-in frame timings for reproducing transcript-length regressions.
@@ -801,6 +802,18 @@ where
         }
         if app.tick_price_refresh() {
             needs_redraw = true;
+        }
+        // `blazer attach`: the headless agent writes the session file from
+        // another process. Re-reading it once a second is what makes an
+        // attached window show what the agent is doing without inventing a
+        // second event channel.
+        if app.attached_agent.is_some()
+            && last_attach_refresh.elapsed() >= Duration::from_secs(1)
+        {
+            last_attach_refresh = Instant::now();
+            if app.refresh_attached_session() {
+                needs_redraw = true;
+            }
         }
 
         // Periodically retry backend state when disconnected (fixes 16k default context).
