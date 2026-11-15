@@ -52,7 +52,32 @@ fn unregister(pid: u32) {
 /// and never reach the TUI's own group.
 pub fn configure(cmd: &mut Command) {
     #[cfg(unix)]
-    cmd.process_group(0);
+    {
+        // A command must not keep the interface's controlling terminal. On
+        // 2026-11-15 a `sudo true` in a headless agent found the TUI's tty,
+        // painted its 2FA prompt over the screen and waited forever. A new
+        // session has no controlling terminal, so `/dev/tty` fails at once
+        // ("No such device or address") and the tool reports that error
+        // instead of hanging.
+        //
+        // `setsid` also makes the child its own process-group leader, which is
+        // what `stop()` needs to signal the whole tree. Do not call
+        // `process_group`/`setpgid` before it: a group leader may not become a
+        // session leader (`EPERM`), and the child would stay on the terminal.
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `setsid` takes no arguments and is async-signal-safe, which
+        // is the whole contract of `pre_exec`.
+        unsafe {
+            cmd.as_std_mut().pre_exec(|| {
+                if libc::setsid() == -1 {
+                    // Do not report failure: a test harness or a container may
+                    // already have detached this process. stdin is null either
+                    // way, so a password prompt still cannot reach a screen.
+                }
+                Ok(())
+            });
+        }
+    }
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
 }
@@ -232,6 +257,22 @@ fn signal_tree(pid: u32, how: Kill) {
     signal_group(pid, how);
 }
 
+/// Whether anything is still alive in this process group (zombies excluded).
+#[cfg(unix)]
+fn group_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill` takes no pointers. Signal 0 only asks whether the group
+    // exists.
+    unsafe { libc::kill(-pid, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn group_alive(_pid: u32) -> bool {
+    false
+}
+
 /// A running command with the group it owns.
 ///
 /// Dropping it without waiting kills what is left of the group: a caller that
@@ -302,6 +343,14 @@ impl ChildTree {
         signal_tree(pid, Kill::Kill);
         if left.is_err() {
             let _ = self.child.wait().await;
+        }
+        // SIGKILL is delivery, not disappearance: a killed grandchild can
+        // still answer `kill -0` for a moment until its new parent reaps it.
+        // Give the group a short, bounded window so callers that ask "is it
+        // gone?" right after stopping get a truthful yes.
+        let deadline = std::time::Instant::now() + Duration::from_millis(1_000);
+        while std::time::Instant::now() < deadline && group_alive(pid) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         self.forget();
     }
