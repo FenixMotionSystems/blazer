@@ -917,10 +917,7 @@ impl Host {
         {
             let mut state = self.lock();
             for record in records {
-                let live = matches!(
-                    record.status.as_str(),
-                    "running" | "queued" | "waiting_permission" | "waiting_question"
-                );
+                let live = status_is_live(&record.status);
                 let status = if live {
                     "crashed".to_string()
                 } else {
@@ -1062,12 +1059,20 @@ impl Host {
             spec.provider = Some(resolved.provider_id.clone());
         }
         let mut state = self.lock();
-        let name = match spec.name.clone() {
-            Some(name) if !name.trim().is_empty() => {
-                if state.agents.contains_key(&name) {
+        let name = match spec.name.clone().filter(|name| !name.trim().is_empty()) {
+            Some(name) => {
+                if state
+                    .agents
+                    .get(&name)
+                    .is_some_and(|slot| status_is_live(&slot.summary.status))
+                {
                     return Err(anyhow!("ya hay un agente llamado «{name}»"));
                 }
-                name
+                // A finished agent's name is free again, but its record stays:
+                // the new agent takes `-2`, `-3`… instead of being turned away
+                // (encargo 44, point 5 — sub-agents have worked this way since
+                // 36). A live one still owns its name, above.
+                host_agent_name(&name, |candidate| state.agents.contains_key(candidate))
             }
             _ => loop {
                 let candidate = format!("agente-{}", state.next_name);
@@ -2606,6 +2611,28 @@ fn spec_provider_id(_spec: &LaunchSpec, name: &str, host: &Host) -> Option<Strin
 
 fn summary_of(slot: &AgentSlot) -> AgentSummary {
     slot.summary.clone()
+}
+
+/// Whether this status belongs to an agent that is still working. Everything
+/// else is a stop, and a stopped agent's name is free for new work.
+fn status_is_live(status: &str) -> bool {
+    matches!(
+        status,
+        "running" | "queued" | "waiting_permission" | "waiting_question"
+    )
+}
+
+/// The name the host gives an agent whose requested name is no longer free:
+/// the same `-2`, `-3`… a sub-agent gets, so two agents are never told apart
+/// by the same handle.
+fn host_agent_name(requested: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(requested) {
+        return requested.to_string();
+    }
+    (2..)
+        .map(|n| format!("{requested}-{n}"))
+        .find(|candidate| !taken(candidate))
+        .expect("an unbounded range always yields a free name")
 }
 
 fn stop_status(kind: &StopKind) -> &'static str {
@@ -5098,6 +5125,70 @@ mod tests {
             line.contains("\"agent\":\"enc42\""),
             "the jsonl line must carry the agent: {line}"
         );
+    }
+
+    /// Encargo 44, punto 5: the name of an agent that has finished is free
+    /// again — the next one takes `-2`, `-3`… like sub-agents have since 36 —
+    /// while a name a live agent still answers to keeps being an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_finished_agents_name_is_reused_with_a_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "primero");
+        launch.name = Some("enc42".into());
+        let (first, _, _) = host
+            .start_with_test_provider(
+                launch.clone(),
+                ScriptedProvider::new(vec![text("uno")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert_eq!(first, "enc42");
+        let stop = host
+            .wait_stop(&[first.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the first agent must finish");
+        assert!(matches!(stop.body, StopKind::Finished { .. }));
+
+        let (second, _, _) = host
+            .start_with_test_provider(
+                launch.clone(),
+                ScriptedProvider::new(vec![text("dos")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert_eq!(second, "enc42-2", "the finished name is not a wall");
+        host.wait_stop(&[second.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the second agent must finish");
+
+        // A live agent still owns its name.
+        let blocking = Arc::new(BlockingProvider::new());
+        let mut live = spec(dir.path(), "trabaja");
+        live.name = Some("vivo".into());
+        let (live_name, _, _) = host
+            .start_with_test_provider(live, blocking.clone(), "fake", "fake-model")
+            .unwrap();
+        assert_eq!(live_name, "vivo");
+        let mut again = spec(dir.path(), "otra cosa");
+        again.name = Some("vivo".into());
+        let error = host
+            .start_with_test_provider(
+                again,
+                ScriptedProvider::new(vec![text("no")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("ya hay un agente llamado «vivo»"),
+            "a live name must still be refused: {error}"
+        );
+        blocking.release();
+        let _ = host.stop(&live_name);
     }
 
     /// Encargo 44, punto 3: a full context used to kill the agent — the stop
