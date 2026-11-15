@@ -18,6 +18,11 @@ pub struct ToolModal {
     pub left_lines: Vec<DiffLine>,
     pub right_lines: Vec<DiffLine>,
     pub output_lines: Vec<String>,
+    /// The output is markdown written by an agent (a subagent's report), not
+    /// text produced by a command or read out of a file. It is the tool's
+    /// NAME that says which, never the content: a `#` in a script is a
+    /// comment and would become a heading if guessed from the text.
+    pub output_markdown: bool,
     pub is_diff: bool,
     pub is_creation: bool,
 }
@@ -283,13 +288,33 @@ pub fn render_tool_modal(f: &mut ratatui::Frame, app: &App, modal: &ToolModal, t
             "Archivo Nuevo",
         );
     } else if !modal.output_lines.is_empty() {
-        let mut lines = Vec::new();
-        for (i, line) in modal.output_lines.iter().enumerate() {
-            lines.push(Line::from(vec![
-                Span::styled(format!("{:4} ", i + 1), Style::default().fg(theme.fg_dim)),
-                Span::styled(line, Style::default().fg(theme.fg)),
-            ]));
-        }
+        // A subagent's report is markdown and this is where it is read: it goes
+        // through the same formatter as the model's own messages, so headings,
+        // lists, tables and code read as themselves instead of as their syntax.
+        // Everything else — a command's output, a file — is text, keeps its
+        // line numbers and stays exactly as it came.
+        let lines: Vec<Line> = if modal.output_markdown {
+            super::messages::render_markdown_prefixed(
+                &modal.output_lines.join("\n"),
+                content_area.width as usize,
+                "",
+                Style::default(),
+                Style::default().fg(theme.fg),
+                theme,
+            )
+        } else {
+            modal
+                .output_lines
+                .iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    Line::from(vec![
+                        Span::styled(format!("{:4} ", i + 1), Style::default().fg(theme.fg_dim)),
+                        Span::styled(line.clone(), Style::default().fg(theme.fg)),
+                    ])
+                })
+                .collect()
+        };
         let scroll = app
             .modal_scroll
             .min(lines.len().saturating_sub(content_area.height as usize));
@@ -410,3 +435,105 @@ fn render_diff_column(
 
     f.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), inner);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blazer_common::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
+    use crate::tui::modals::AppModal;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn tool(name: &str, output: &str) -> ToolExecution {
+        ToolExecution {
+            id: "t1".into(),
+            tool_name: name.into(),
+            args: serde_json::json!({}),
+            status: ToolStatus::Success { duration_ms: 12 },
+            result: Some(ToolExecutionResult {
+                success: true,
+                output: output.into(),
+                error: None,
+                metadata: ToolMetadata::default(),
+            }),
+        }
+    }
+
+    /// What the modal paints, row by row, as text.
+    fn modal_text(tool_execution: &ToolExecution) -> String {
+        let mut app = App::default();
+        app.open_tool_modal(tool_execution);
+        let modal = match app.modal.clone() {
+            Some(AppModal::Tool(modal)) => modal,
+            _ => panic!("the tool modal must be open"),
+        };
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|f| render_tool_modal(f, &app, &modal, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|row| {
+                (0..buffer.area.width)
+                    .map(|col| buffer[(col, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A subagent's report IS markdown — the agents are told to write one, with
+    /// headings, lists, tables and code — and it used to be painted as plain
+    /// text: the person read the almohadillas, the asterisks and the pipes. It
+    /// goes through the same formatter as the model's own messages.
+    #[test]
+    fn a_sub_agent_report_is_painted_as_markdown() {
+        let report = "# Informe\n\nResumen con **negrita**.\n\n- uno\n- dos\n\n\
+| Paso | Estado |\n|---|---|\n| build | ok |\n\n```rust\nlet x = 1;\n```\n";
+
+        let text = modal_text(&tool("sub_agent_result", report));
+
+        assert!(text.contains("Informe"), "the heading text is there:\n{text}");
+        assert!(
+            !text.contains("# Informe"),
+            "the almohadilla is markdown syntax, not content:\n{text}"
+        );
+        assert!(
+            text.contains("negrita") && !text.contains("**negrita**"),
+            "bold is a style, not asterisks:\n{text}"
+        );
+        assert!(
+            text.contains("• uno"),
+            "a list is a list:\n{text}"
+        );
+        assert!(
+            !text.contains("| Paso |") && text.contains("Paso") && text.contains("build"),
+            "a table is drawn, not shown as pipes:\n{text}"
+        );
+        assert!(
+            !text.contains("```") && text.contains("let x = 1;"),
+            "a code block shows its code, not its fence:\n{text}"
+        );
+    }
+
+    /// The other way round: `#` in the output of a command is a comment in a
+    /// script, not a heading. Shell output and file contents stay exactly as
+    /// they came.
+    #[test]
+    fn bash_output_is_never_read_as_markdown() {
+        let output = "#!/bin/bash\n# arranca el servidor\n./servidor --port 8080\n";
+
+        let text = modal_text(&tool("bash", output));
+
+        assert!(
+            text.contains("# arranca el servidor"),
+            "a comment is a comment:\n{text}"
+        );
+        assert!(
+            text.contains("#!/bin/bash"),
+            "the shebang survives too:\n{text}"
+        );
+    }
+}
+
