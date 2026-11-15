@@ -595,9 +595,10 @@ rewind-nav-hint = ↑↓ navigate · Enter choose · Esc close
 rewind-role-user = you
 rewind-role-assistant = agent
 rewind-scope-title = What goes back?
-rewind-scope-summary = This message and the ones after it are removed ({ $count } in all).
+rewind-scope-summary = Going back in the conversation removes this message and the ones after it ({ $count } in all).
 rewind-scope-conversation = Only the conversation
 rewind-scope-conversation-and-files = The conversation and the files
+rewind-scope-files-only = Only the files (the conversation stays as it is)
 rewind-scope-hint = ↑↓ choose · Enter apply · Esc back to the list
 rewind-cut = Conversation cut: { $count } message(s) removed.
 rewind-files-restored = Files restored to the point of "{ $file }".
@@ -1088,7 +1089,7 @@ help-cmd-attach-detail = Attaches an image to the next message. Without args pas
 
 help-cmd-rewind-title = /rewind, /revert, /rv
 help-cmd-rewind-summary = Go back to a message: cut the conversation there and, if you want, the files.
-help-cmd-rewind-detail = Opens this session's messages, newest first. Once one is chosen it asks what goes back: "only the conversation" removes that message and every one after it; "the conversation and the files" also puts the files back as they were at that moment (the newest snapshot taken before the message; the agent saves one before every edit). If the session touched no file, or there is no snapshot that far back, the conversation is cut anyway and the message says so. `/revert` and `/rv` do the same.
+help-cmd-rewind-detail = Opens this session's messages, newest first. Once one is chosen it asks what goes back: "only the conversation" removes that message and every one after it; "the conversation and the files" also puts the files back as they were at that moment (the newest snapshot taken before the message; the agent saves one before every edit); "only the files" puts the files back and keeps the whole conversation. If the session touched no file, or there is no snapshot that far back, the conversation is cut anyway and the message says so. `/revert` and `/rv` do the same.
 
 help-cmd-fork-title = /fork
 help-cmd-fork-summary = Copy this session into a new one, leaving this one intact.

@@ -27,6 +27,22 @@ pub struct RewindEntry {
 pub enum RewindScope {
     Conversation,
     ConversationAndFiles,
+    /// The files back to that message, the conversation untouched: what the
+    /// old `/revert` snapshot screen was for.
+    FilesOnly,
+}
+
+impl RewindScope {
+    /// The choices in the order the question lists them.
+    pub const ALL: [RewindScope; 3] = [
+        RewindScope::Conversation,
+        RewindScope::ConversationAndFiles,
+        RewindScope::FilesOnly,
+    ];
+
+    pub fn from_index(index: usize) -> Self {
+        Self::ALL[index.min(Self::ALL.len() - 1)]
+    }
 }
 
 /// The picker: the messages, and then the scope question.
@@ -36,7 +52,8 @@ pub struct RewindPickerModal {
     pub selected: usize,
     /// `Some(index in the transcript)` while the scope question is open.
     pub confirming: Option<usize>,
-    /// 0 = only the conversation, 1 = the conversation and the files.
+    /// Index into [`RewindScope::ALL`]: 0 = only the conversation, 1 = the
+    /// conversation and the files, 2 = only the files.
     pub scope: usize,
 }
 
@@ -52,11 +69,7 @@ impl RewindPickerModal {
     }
 
     pub fn scope(&self) -> RewindScope {
-        if self.scope == 0 {
-            RewindScope::Conversation
-        } else {
-            RewindScope::ConversationAndFiles
-        }
+        RewindScope::from_index(self.scope)
     }
 }
 
@@ -140,8 +153,9 @@ impl App {
             return false;
         };
         if modal.confirming.is_some() {
-            // The second step is a list of two: the choices, not the messages.
-            modal.scope = if delta < 0 { 0 } else { 1 };
+            // The second step is the list of choices, not the messages.
+            let last = RewindScope::ALL.len() as isize - 1;
+            modal.scope = (modal.scope as isize + delta).clamp(0, last) as usize;
             return true;
         }
         let last = modal.entries.len().saturating_sub(1);
@@ -169,14 +183,9 @@ impl App {
         }
 
         let (index, scope) = match self.modal.as_ref() {
-            Some(AppModal::RewindPicker(modal)) => (
-                modal.confirming.unwrap_or_default(),
-                if modal.scope == 0 {
-                    RewindScope::Conversation
-                } else {
-                    RewindScope::ConversationAndFiles
-                },
-            ),
+            Some(AppModal::RewindPicker(modal)) => {
+                (modal.confirming.unwrap_or_default(), modal.scope())
+            }
             _ => return true,
         };
 
@@ -213,6 +222,10 @@ impl App {
             }
             None => return i18n::t_simple(&self.lang, "no-active-session").to_string(),
         };
+
+        if scope == RewindScope::FilesOnly {
+            return self.restore_files_for_rewind(workspace, cutoff, session_id.as_deref());
+        }
 
         let mut message = i18n::t(
             &self.lang,
@@ -455,6 +468,21 @@ mod tests {
             "{answer}"
         );
         assert_eq!(texts(&restoring), vec!["uno", "dos"]);
+
+        // Only the files: what the old `/revert` screen did. The edit goes
+        // back and the whole conversation stays.
+        std::fs::write(&file, "segunda").unwrap();
+        let mut files_only = app_with(vec![
+            message(MessageRole::User, "uno", later - 20),
+            message(MessageRole::User, "dos", later),
+            message(MessageRole::Assistant, "tres", later),
+        ]);
+        if let Some(session) = files_only.active_session_mut() {
+            session.session = restoring.active_session().and_then(|s| s.session.clone());
+        }
+        let answer = files_only.rewind_to_message_in(2, RewindScope::FilesOnly, workspace.path());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "primera", "{answer}");
+        assert_eq!(texts(&files_only), vec!["uno", "dos", "tres"], "the conversation stays");
     }
 
     /// No snapshot that early: the conversation is cut, and the person is told
@@ -504,6 +532,17 @@ mod tests {
             Some(AppModal::RewindPicker(modal)) => assert_eq!(modal.scope, 1),
             _ => panic!("the picker is still open"),
         }
+        // Three choices: the third is only the files, and it stops there.
+        app.move_rewind_picker_selection(1);
+        app.move_rewind_picker_selection(1);
+        match app.modal.as_ref() {
+            Some(AppModal::RewindPicker(modal)) => {
+                assert_eq!(modal.scope, 2);
+                assert_eq!(modal.scope(), RewindScope::FilesOnly);
+            }
+            _ => panic!("the picker is still open"),
+        }
+        app.move_rewind_picker_selection(-1);
         assert!(app.cancel_rewind_picker());
         assert!(matches!(app.modal, Some(AppModal::RewindPicker(_))), "Esc goes back to the list");
         assert!(app.cancel_rewind_picker());

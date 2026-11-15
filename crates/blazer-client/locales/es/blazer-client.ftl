@@ -595,9 +595,10 @@ rewind-nav-hint = ↑↓ navegar · Enter elegir · Esc cerrar
 rewind-role-user = tú
 rewind-role-assistant = agente
 rewind-scope-title = ¿Qué vuelve atrás?
-rewind-scope-summary = Se quitan este mensaje y los siguientes ({ $count } en total).
+rewind-scope-summary = Volver a la conversación quita este mensaje y los siguientes ({ $count } en total).
 rewind-scope-conversation = Solo la conversación
 rewind-scope-conversation-and-files = La conversación y los archivos
+rewind-scope-files-only = Solo los archivos (la conversación sigue igual)
 rewind-scope-hint = ↑↓ elegir · Enter aplicar · Esc volver a la lista
 rewind-cut = Conversación cortada: { $count } mensaje(s) fuera.
 rewind-files-restored = Archivos restaurados al punto de «{ $file }».
@@ -1087,7 +1088,7 @@ help-cmd-attach-detail = Adjunta una imagen al siguiente mensaje. Sin argumentos
 
 help-cmd-rewind-title = /rewind, /revert, /rv
 help-cmd-rewind-summary = Volver a un mensaje: cortar la conversación ahí y, si quieres, los archivos.
-help-cmd-rewind-detail = Abre la lista de mensajes de esta sesión, del más nuevo al más viejo. Al elegir uno, pregunta qué vuelve atrás: «solo la conversación» quita ese mensaje y todos los siguientes; «la conversación y los archivos» hace lo mismo y además devuelve los archivos al estado que tenían en ese momento (la última instantánea tomada antes del mensaje; las instantáneas las guarda el agente antes de cada edición). Si la sesión no tocó ningún archivo, o no hay instantánea tan atrás, la conversación se corta igual y el aviso lo dice. `/revert` y `/rv` hacen lo mismo.
+help-cmd-rewind-detail = Abre la lista de mensajes de esta sesión, del más nuevo al más viejo. Al elegir uno, pregunta qué vuelve atrás: «solo la conversación» quita ese mensaje y todos los siguientes; «la conversación y los archivos» hace lo mismo y además devuelve los archivos al estado que tenían en ese momento (la última instantánea tomada antes del mensaje; las instantáneas las guarda el agente antes de cada edición); «solo los archivos» devuelve los archivos y deja la conversación entera. Si la sesión no tocó ningún archivo, o no hay instantánea tan atrás, la conversación se corta igual y el aviso lo dice. `/revert` y `/rv` hacen lo mismo.
 
 help-cmd-fork-title = /fork
 help-cmd-fork-summary = Copiar esta sesión en otra nueva, dejando esta intacta.

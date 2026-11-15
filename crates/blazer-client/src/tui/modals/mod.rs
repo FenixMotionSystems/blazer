@@ -854,6 +854,7 @@ pub fn render_rewind_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         for (index, key) in [
             "rewind-scope-conversation",
             "rewind-scope-conversation-and-files",
+            "rewind-scope-files-only",
         ]
         .iter()
         .enumerate()
