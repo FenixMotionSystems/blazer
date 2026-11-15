@@ -842,6 +842,8 @@ server-routes-unavailable = The server does not expose routes (old version) — 
 # ==============================================================================
 cmddesc-clear = Clear the chat
 cmddesc-new = Create a new session
+cmddesc-session = Session orders: new, saved, rename, compact, clear
+cmddesc-skills-family = Skills orders: the proposals and the switch
 cmddesc-sessions = Open the saved-sessions picker
 cmddesc-rename = Give this session a title that auto-titling won't overwrite
 cmddesc-compact = Compact this session: summarize the old part and carry on
@@ -970,6 +972,19 @@ help-cmd-sessions-title = /sessions, /ls
 help-cmd-sessions-summary = Open the saved sessions picker.
 help-cmd-sessions-detail = Opens a filterable list of all saved sessions. Select one to resume that conversation.
 
+help-cmd-session-title = /session
+help-cmd-session-summary = The session orders in one: what to do with this conversation.
+help-cmd-session-detail =
+    `/session` gathers the orders that touch the conversation. They are written
+    with their own name underneath, and each one still works on its own as
+    before: `/session new` (also `/new`) starts a new conversation;
+    `/session sessions` (also `/sessions`) opens the saved list;
+    `/session rename <title>` (also `/rename`) fixes the title;
+    `/session compact` (also `/compact`) summarizes the old part in this same
+    session; `/session clear` (also `/clear`) clears the screen without touching
+    the context. A bare `/session` shows this list and sends nothing to the
+    model.
+
 help-cmd-compact-title = /compact, /cmp
 help-cmd-compact-summary = Compact this session's history without leaving it.
 help-cmd-compact-detail = Summarizes older messages to free up context space and leaves the summary as a marker in this same session, which carries on from there. Automatic compaction does the same when the window fills; /compact forces it when you want.
@@ -984,7 +999,7 @@ help-cmd-mode-detail = Switches the agent's permission mode: chat, ask, edit, au
 
 help-cmd-model-title = /model, /lm
 help-cmd-model-summary = Change the LLM model on the fly.
-help-cmd-model-detail = Opens a filterable model picker to switch the active LLM model without restarting.
+help-cmd-model-detail = Opens a filterable model picker to switch the active LLM model without restarting.\n`/model` is also the family of everything that touches the model's window: `/model models`, `/model effort`, `/model context`, `/model maxoutput`, `/model toolmode` and `/model generation` do exactly the same as their standalone shortcuts (`/models`, `/effort`, `/context`, `/maxoutput`, `/toolmode`, `/gen`).
 
 help-cmd-effort-title = /effort, /e
 help-cmd-effort-summary = View/change thinking effort level.
@@ -1000,7 +1015,7 @@ help-cmd-search-detail = With no arguments it shows the chain in the order it ge
 
 help-cmd-provider-title = /provider, /p
 help-cmd-provider-summary = Open the provider selector.
-help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments. For one that is not listed (PrimaLabs, a local llama.cpp, any OpenAI-compatible endpoint), pick "Custom provider…" at the end of the picker and fill in id, base URL (e.g. https://api.primalabs.ai/v1), model and key. In direct mode it is saved to ~/.blazer/providers.json with the key kept apart in the credential store; in server mode it is added to the server.
+help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments. For one that is not listed (PrimaLabs, a local llama.cpp, any OpenAI-compatible endpoint), pick "Custom provider…" at the end of the picker and fill in id, base URL (e.g. https://api.primalabs.ai/v1), model and key. In direct mode it is saved to ~/.blazer/providers.json with the key kept apart in the credential store; in server mode it is added to the server.\n`/provider` is also the family: `/provider apiformat`, `/provider key`, `/provider search`, `/provider exa` and `/provider probe` do the same as their shortcuts.
 
 help-filter-hint = type to filter (regex)
 
@@ -1017,6 +1032,9 @@ help-cmd-server-detail =
     `/server direct` (or `off`, `disable`) returns to direct mode, where the
     TUI talks to the provider itself.
     The WebSocket URL and the config file live in `/status`.
+    `/server` is also the family of what needs the server: `/server login`,
+    `/server link`, `/server sync` and `/server workspace` do the same as their
+    shortcuts.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Log in to blazer-server (saves the JWT).
@@ -1073,16 +1091,16 @@ help-cmd-rename-title = /rename, /rn
 help-cmd-rename-summary = Rename the current session (fixed, not overwritten).
 help-cmd-rename-detail = Sets a permanent title for the current session. The title is stored and not overwritten by auto-generated titles.
 
-help-cmd-skills-title = /sk
-help-cmd-skills-summary = Turn the agent's skills on or off (only /sk; no argument: current state).
-help-cmd-skills-detail = /sk on injects the skills index back into the system prompt. /sk off removes it entirely: the agent never sees the index, so it does not know skills exist and cannot invoke them — this is not a filter, it is total blindness. Stored in [ui] skills_enabled in blazer-client.toml and applied on the next turn, no restart. /skill and /skills list and manage the skill proposals; this switch is only /sk.
+help-cmd-sk-title = /sk
+help-cmd-sk-summary = Turn the agent's skills on or off (only /sk; no argument: current state).
+help-cmd-sk-detail = /sk on injects the skills index back into the system prompt. /sk off removes it entirely: the agent never sees the index, so it does not know skills exist and cannot invoke them — this is not a filter, it is total blindness. Stored in [ui] skills_enabled in blazer-client.toml and applied on the next turn, no restart. `/skills pending` lists this session's proposals (also `/skill`); this switch is `/sk`, or `/skills on` and `/skills off`.
 help-cmd-exa-title = /exa
 help-cmd-exa-summary = Manage Exa API key (set, clear, status).
 help-cmd-exa-detail = Subcommands: set <key> (saves key), clear (deletes key), status (shows masked key). Exa is used for web search and retrieval.
 
 help-cmd-status-title = /status, /st
 help-cmd-status-summary = Session detail: context, windows and cache.
-help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money.
+help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money.\n`/status` is also the family of state and spend: `/status usage`, `/status cost` and `/status recap` do the same as their shortcuts.
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Recap of where you left off.
 help-cmd-recap-detail = Drops a short card into the chat with the conversation's goal, what has been done, what is stuck and the next step. A cheap model writes it in a separate call, so it spends none of the agent's context and never shows up in what the main model reads. The model is the one you set in /models (the "Recap" slot); with none set, the cheapest paid one of your provider, or the active one on a short transcript. With OpenRouter or OpenCode, which mix free and uneven models, it does not choose for you: it tells you and waits until you set one. It appears by itself when you reopen a session after closing the TUI (with a "Generating recap…" notice while it arrives, reusing the last saved one if the conversation has not moved); with the TUI open it never fires on its own.
@@ -1571,7 +1589,17 @@ todo-cmd-usage = Usage: `/todo`, `/todo release [Lx]`, `/todo delete Lx`.
 queue-already-empty = The queue was already empty.
 
 cmddesc-skill = Skills proposed in this session: save or drop them
-help-cmd-skill-title = /skill, /skills
+help-cmd-skills-title = /skills
+help-cmd-skills-summary = The skills orders: the proposals and the switch.
+help-cmd-skills-detail =
+    `/skills` gathers the two things that used to be loose and confusingly
+    named: `/skills pending` (also `/skill`) shows the skills Blazer has
+    proposed in this session, to save or drop them; `/skills on` and
+    `/skills off` (also `/sk on` and `/sk off`) turn the agent's skills on or
+    off, and `/sk` with no argument says how they stand. A bare `/skills` shows
+    this list and sends nothing to the model.
+
+help-cmd-skill-title = /skill
 help-cmd-skill-summary = The skills Blazer proposes in this session.
 help-cmd-skill-detail = After a turn with real work, Blazer may propose saving what it learned as a skill. Nothing is saved until you accept: `/skill yes` saves the latest proposal as written, `/skill no` drops it and `/skill` lists them with their id (`/skill yes P2` for a given one). You can also tell the agent ("yes, save it"). If you go on without mentioning it, it is not saved, but it stays listed in this session.
 skill-proposal-notice = 💡 Skill proposal { $id }: **{ $name }** — { $description }. Saved only if you accept: `/skill yes` · `/skill no`, or tell the agent.
@@ -1614,6 +1642,9 @@ swarm-msg-mode-if-idle = message: wakes the recipient if idle
 swarm-msg-mode-interrupt = urgent notice: interrupts what the recipient is doing
 
 prompt-commands-intro = Commands the person can type in the TUI. You cannot run them: if their message looks like a command that does not exist or is misspelled, tell them which one they meant and what it does, and that they should type it to run it.
+cmd-family-unknown = I don't know "{ $word }" inside /{ $family }. This is what there is:
+cmd-family-list = Orders of /{ $family } (written /{ $family } <order>):
+cmd-family-line =   /{ $family } { $sub } — { $desc }
 prompt-commands-needs-server = server mode only
 prompt-commands-next-turn = takes effect from the next turn
 prompt-commands-modes = Session modes /mode accepts: { $modes }. Any other value is an error and changes nothing.

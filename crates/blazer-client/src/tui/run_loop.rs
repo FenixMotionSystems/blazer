@@ -1701,7 +1701,8 @@ where
                                             let filtered = app.filtered_commands();
                                             if let Some(&cmd_idx) = filtered.get(selected) {
                                                 let cmd_name = COMMANDS[cmd_idx].name;
-                                                app.execute_or_queue_command(format!("/{}", cmd_name));
+                                                let spelling = app.command_menu_spelling(cmd_name);
+                                                app.execute_or_queue_command(spelling);
                                             }
                                             if let Some(s) = app.active_session_mut() {
                                                 s.input.clear();
@@ -2367,8 +2368,9 @@ where
                                         let filtered = app.filtered_commands();
                                         if let Some(&cmd_idx) = filtered.get(sel) {
                                             let cmd_name = COMMANDS[cmd_idx].name;
+                                            let spelling = app.command_menu_spelling(cmd_name);
                                             if let Some(s) = app.active_session_mut() {
-                                                s.input = format!("/{} ", cmd_name);
+                                                s.input = format!("{spelling} ");
                                                 s.input_cursor = s.input.len();
                                             }
                                             app.command_menu_selected = None;
@@ -2542,8 +2544,9 @@ where
                                             let sel = app.command_menu_selected.unwrap_or(0);
                                             if let Some(&cmd_idx) = filtered.get(sel) {
                                                 let cmd_name = COMMANDS[cmd_idx].name;
+                                                let spelling = app.command_menu_spelling(cmd_name);
                                                 if let Some(s) = app.active_session_mut() {
-                                                    s.input = format!("/{} ", cmd_name);
+                                                    s.input = format!("{spelling} ");
                                                     s.input_cursor = s.input.len();
                                                 }
                                                 app.command_menu_selected = None;

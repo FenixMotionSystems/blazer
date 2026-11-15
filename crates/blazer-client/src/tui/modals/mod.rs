@@ -1163,6 +1163,12 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-session-title",
+            summary_key: "help-cmd-session-summary",
+            detail_key: "help-cmd-session-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-new-title",
             summary_key: "help-cmd-new-summary",
             detail_key: "help-cmd-new-detail",
@@ -1325,9 +1331,9 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
-            title_key: "help-cmd-skills-title",
-            summary_key: "help-cmd-skills-summary",
-            detail_key: "help-cmd-skills-detail",
+            title_key: "help-cmd-sk-title",
+            summary_key: "help-cmd-sk-summary",
+            detail_key: "help-cmd-sk-detail",
         },
         HelpEntry {
             category: HelpCategory::Comando,
@@ -1358,6 +1364,12 @@ pub fn help_entries() -> Vec<HelpEntry> {
             title_key: "help-cmd-todo-title",
             summary_key: "help-cmd-todo-summary",
             detail_key: "help-cmd-todo-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
+            title_key: "help-cmd-skills-title",
+            summary_key: "help-cmd-skills-summary",
+            detail_key: "help-cmd-skills-detail",
         },
         HelpEntry {
             category: HelpCategory::Comando,

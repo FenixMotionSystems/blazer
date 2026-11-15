@@ -162,6 +162,7 @@ mod paste;
 mod prompt_guard;
 pub mod chrome;
 mod clipboard;
+mod command_families;
 mod config_paths;
 mod image_utils;
 mod list_filter;
@@ -1581,13 +1582,15 @@ impl App {
         // A near-miss of a real command is answered here, without a model
         // round trip: `/mdoe auto` used to reach the model and title the
         // session. A path (`/etc/hosts`) has no suggestion and falls through.
-        if !internal_mailbox_turn && resolve_command_token(first_token).is_none() {
+        // Families count as commands: `/session` is an order, not a message.
+        let known_command = crate::tui::command_families::is_known_command(&user_input);
+        if !internal_mailbox_turn && !known_command {
             if let Some(message) = unknown_command_reply(&self.lang, first_token) {
                 self.push_system_message(message);
                 return;
             }
         }
-        if !internal_mailbox_turn && resolve_command_token(first_token).is_some() {
+        if !internal_mailbox_turn && known_command {
             self.execute_or_queue_command(user_input);
             return;
         }

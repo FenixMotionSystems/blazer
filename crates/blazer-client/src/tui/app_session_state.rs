@@ -27,6 +27,13 @@ pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
 
 impl App {
     pub(super) async fn handle_command_async(&mut self, cmd: &str) {
+        // Same normalisation as the sync dispatcher: a queued `/model effort
+        // high` runs `/effort high`.
+        let normalized = match crate::tui::command_families::normalize_command_line(cmd) {
+            crate::tui::command_families::CommandLine::Row(line) => line,
+            _ => cmd.to_string(),
+        };
+        let cmd = normalized.as_str();
         let token = cmd.split_whitespace().next().unwrap_or_default();
         let Some(spec) = crate::tui::utils::resolve_command_spec(token) else {
             self.handle_command(cmd);
@@ -1280,10 +1287,11 @@ impl App {
     }
 
     pub(super) fn refresh_command_menu(&mut self) {
-        let input_empty = self
-            .active_session()
-            .map_or(true, |s| slash_menu_query(&s.input).is_none());
-        if input_empty {
+        let menu_open = self.active_session().is_some_and(|s| {
+            slash_menu_query(&s.input).is_some()
+                || crate::tui::command_families::family_being_typed(&s.input).is_some()
+        });
+        if !menu_open {
             self.command_menu_selected = None;
             return;
         }
@@ -1298,6 +1306,14 @@ impl App {
     }
 
     pub(super) fn execute_or_queue_command(&mut self, cmd: String) {
+        // The family spelling is normalised BEFORE routing: `/session compact`
+        // has to wait for the turn like `/compact`, and the queue must hold
+        // the row's spelling.
+        let cmd = match crate::tui::command_families::normalize_command_line(&cmd) {
+            crate::tui::command_families::CommandLine::Row(line) => line,
+            crate::tui::command_families::CommandLine::UnknownSubcommand { .. }
+            | crate::tui::command_families::CommandLine::Passthrough(_) => cmd,
+        };
         let command = cmd.split_whitespace().next().unwrap_or_default();
         let immediate_while_busy = slash_command_is_ui_only(command);
         if self.is_agent_busy() && !immediate_while_busy || command_needs_async(command) {

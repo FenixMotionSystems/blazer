@@ -70,6 +70,7 @@ impl CommandHandler {
 pub enum SyncCommand {
     Clear,
     New,
+    FamilyHelp,
     Mode,
     Model,
     Effort,
@@ -176,6 +177,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::New),
+    },
+    CommandSpec {
+        name: "session",
+        short: "session",
+        aliases: &[],
+        desc: "cmddesc-session",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::FamilyHelp),
     },
     CommandSpec {
         name: "sessions",
@@ -519,13 +530,23 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "skill",
-        short: "skills",
+        short: "skill",
         aliases: &[],
         desc: "cmddesc-skill",
         when_busy: CommandWhenBusy::Immediate,
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Skill),
+    },
+    CommandSpec {
+        name: "skills",
+        short: "skills",
+        aliases: &[],
+        desc: "cmddesc-skills-family",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::FamilyHelp),
     },
     CommandSpec {
         name: "probe",
@@ -854,7 +875,13 @@ pub fn looks_like_slash_command(text: &str) -> bool {
 /// executed but never kept in the composer history (and, in a sub-agent panel
 /// where commands are not executed, never sent as a message).
 pub fn command_carries_secret(input: &str) -> bool {
-    let parts: Vec<&str> = input.split_whitespace().collect();
+    // A family spelling can carry the key: `/provider key sk-…` is `/key sk-…`.
+    let line = match crate::tui::command_families::normalize_command_line(input) {
+        crate::tui::command_families::CommandLine::Row(line)
+        | crate::tui::command_families::CommandLine::Passthrough(line) => line,
+        crate::tui::command_families::CommandLine::UnknownSubcommand { .. } => input.to_string(),
+    };
+    let parts: Vec<&str> = line.split_whitespace().collect();
     let Some(spec) = parts.first().and_then(|token| resolve_command_spec(token)) else {
         return false;
     };
@@ -884,20 +911,49 @@ pub fn command_carries_secret(input: &str) -> bool {
 }
 
 /// The system-prompt section that tells the model which orders exist. Built
-/// from `COMMANDS`, in table order, with no data that changes between turns
-/// (the same language gives the same bytes). The description text comes from
-/// Fluent; the mode list comes from `PICKER_MODES`.
+/// from `COMMANDS` and `FAMILIES`, in table order, with no data that changes
+/// between turns (the same language gives the same bytes). The description text
+/// comes from Fluent; the mode list comes from `PICKER_MODES`.
+///
+/// One line per family, with its subcommands in parentheses, and one line per
+/// loose order. The shortcuts are not listed: `/effort` is `/model effort`, and
+/// the family line already says so.
 pub fn commands_prompt_section(lang: &unic_langid::LanguageIdentifier) -> String {
-    commands_prompt_section_for(lang, COMMANDS)
+    commands_prompt_section_for(lang, COMMANDS, crate::tui::command_families::FAMILIES)
 }
 
 pub fn commands_prompt_section_for(
     lang: &unic_langid::LanguageIdentifier,
     specs: &[CommandSpec],
+    families: &[crate::tui::command_families::CommandFamily],
 ) -> String {
     let mut out = String::from(crate::tui::i18n::t_simple(lang, "prompt-commands-intro"));
     out.push('\n');
+    let desc_of = |name: &str| {
+        specs
+            .iter()
+            .find(|spec| spec.name == name)
+            .map(|spec| crate::tui::i18n::t_simple(lang, spec.desc).to_string())
+            .unwrap_or_default()
+    };
+    for family in families {
+        let subs = family
+            .subcommands
+            .iter()
+            .map(|sub| sub.sub)
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "- /{} ({subs}) — {}\n",
+            family.name,
+            desc_of(family.name)
+        ));
+    }
+    let spoken = crate::tui::command_families::rows_spoken_for_by_a_family(families);
     for spec in specs {
+        if spoken.iter().any(|name| *name == spec.name) {
+            continue;
+        }
         let mut names = format!("/{}", spec.name);
         for alias in spec.tokens().skip(1) {
             names.push_str(&format!(", /{alias}"));
@@ -1673,6 +1729,7 @@ mod command_wiring_tests {
                         handler,
                         SyncCommand::Clear
                             | SyncCommand::New
+                            | SyncCommand::FamilyHelp
                             | SyncCommand::Mode
                             | SyncCommand::Model
                             | SyncCommand::Effort
@@ -1737,8 +1794,9 @@ mod command_prompt_tests {
     use super::{
         commands_prompt_section, commands_prompt_section_for, looks_like_slash_command,
         suggest_command, unknown_command_reply, CommandHandler, CommandSpec, CommandWhenBusy,
-        SyncCommand,
+        SyncCommand, COMMANDS,
     };
+    use crate::tui::command_families::FAMILIES;
     use crate::tui::i18n::{lang_en, lang_es};
     use crate::tui::session_mode::PICKER_MODES;
 
@@ -1755,23 +1813,77 @@ mod command_prompt_tests {
 
     #[test]
     fn the_section_is_built_from_the_table() {
-        let section = commands_prompt_section_for(&lang_es(), &[TEST_COMMAND]);
+        let section = commands_prompt_section_for(&lang_es(), &[TEST_COMMAND], &[]);
         assert!(section.contains("/zztest"), "{section}");
         assert!(section.contains("/zt"), "the alias must be listed: {section}");
         assert!(section.contains("Mostrar comandos disponibles"), "{section}");
     }
 
+    /// Whether the section gives this order a line of its own. The boundary
+    /// matters: `/mo` is a substring of `/model`, not a line.
+    fn has_own_line(section: &str, name: &str) -> bool {
+        [" ", ",", " ("]
+            .iter()
+            .any(|separator| section.contains(&format!("- /{name}{separator}")))
+    }
+
+    /// A family is one line with its subcommands, a loose order is one line,
+    /// and a shortcut is no line at all — `/effort` is `/model effort`, and the
+    /// family line already says so. This is where the old ~1 000 tokens went.
     #[test]
-    fn every_listed_command_is_in_the_prompt() {
+    fn families_and_loose_orders_are_listed_and_shortcuts_are_not() {
         for lang in [lang_es(), lang_en()] {
             let section = commands_prompt_section(&lang);
-            for spec in super::COMMANDS {
+            for family in FAMILIES {
                 assert!(
-                    section.contains(&format!("/{}", spec.name)),
-                    "/{} is missing from the prompt section",
-                    spec.name
+                    has_own_line(&section, family.name),
+                    "{} is missing: {section}",
+                    family.name
                 );
+                for sub in family.subcommands {
+                    assert!(
+                        section.contains(sub.sub),
+                        "{} {} is missing: {section}",
+                        family.name,
+                        sub.sub
+                    );
+                }
             }
+            for spec in COMMANDS {
+                let is_family = FAMILIES.iter().any(|family| family.name == spec.name);
+                let is_member = FAMILIES.iter().any(|family| {
+                    family
+                        .subcommands
+                        .iter()
+                        .any(|candidate| candidate.row == spec.name)
+                });
+                if is_family || !is_member {
+                    assert!(
+                        has_own_line(&section, spec.name),
+                        "/{} is missing from the prompt: {section}",
+                        spec.name
+                    );
+                } else {
+                    assert!(
+                        !has_own_line(&section, spec.name),
+                        "/{} is a shortcut and must not get its own line: {section}",
+                        spec.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// The names people already have in their fingers are the ones that must
+    /// not be advertised: they are spellings of a family member.
+    #[test]
+    fn the_daily_shortcuts_are_not_advertised() {
+        let section = commands_prompt_section(&lang_es());
+        for shortcut in ["lm", "mods", "ctx", "uso", "spend", "cmp", "ls", "tm", "mo"] {
+            assert!(
+                !has_own_line(&section, shortcut),
+                "/{shortcut} is a shortcut and must not be in the prompt: {section}"
+            );
         }
     }
 
@@ -1800,13 +1912,14 @@ mod command_prompt_tests {
     }
 
     /// The section rides in every request, so it must stay a section and not a
-    /// second manual. Spanish is the longer of the two.
+    /// second manual. Spanish is the longer of the two, and grouping the orders
+    /// cut it from 4 025 bytes to about a third: this pins the gain.
     #[test]
     fn the_section_stays_small() {
         let section = commands_prompt_section(&lang_es());
         eprintln!("command prompt section: {} bytes", section.len());
         assert!(
-            section.len() < 16_384,
+            section.len() < 2_400,
             "the command section grew to {} bytes",
             section.len()
         );
@@ -1816,7 +1929,10 @@ mod command_prompt_tests {
     fn a_near_miss_is_corrected_without_a_turn() {
         assert_eq!(suggest_command("/mdoe"), Some("mode"));
         assert_eq!(suggest_command("/provder"), Some("provider"));
-        assert_eq!(suggest_command("/skils"), Some("skill"));
+        // `/skils` is one edit away from both `/skill` and `/skills`, and a tie
+        // is not guessed: one letter fewer and the answer is unique again.
+        assert_eq!(suggest_command("/skils"), None);
+        assert_eq!(suggest_command("/skil"), Some("skill"));
         let reply = unknown_command_reply(&lang_es(), "/mdoe").expect("a near miss is answered");
         assert!(reply.contains("/mode"), "{reply}");
         assert!(reply.contains("/mdoe"), "{reply}");

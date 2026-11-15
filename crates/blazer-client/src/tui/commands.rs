@@ -278,6 +278,24 @@ impl App {
 
 impl App {
     pub(crate) fn handle_command(&mut self, cmd: &str) {
+        // A family spelling is the same order as its row: `/model effort high`
+        // is `/effort high`. Normalised here, so every caller reaches the same
+        // handler — the composer, the queue and the pickers alike.
+        let normalized = match crate::tui::command_families::normalize_command_line(cmd) {
+            crate::tui::command_families::CommandLine::Row(line) => line,
+            crate::tui::command_families::CommandLine::UnknownSubcommand { family, word } => {
+                let text = crate::tui::command_families::family_help_text(
+                    &self.lang,
+                    family,
+                    Some(&word),
+                );
+                self.push_system_message(text);
+                self.save_history();
+                return;
+            }
+            crate::tui::command_families::CommandLine::Passthrough(line) => line,
+        };
+        let cmd = normalized.as_str();
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         let command = parts.first().copied().unwrap_or("");
         let Some(spec) = crate::tui::utils::resolve_command_spec(command) else {
@@ -324,6 +342,19 @@ impl App {
             SyncCommand::New => {
                 let m = crate::tr!(self, "cmd-new-session-ready").to_string();
                 self.start_new_session(Some(m.as_str()));
+            }
+            SyncCommand::FamilyHelp => {
+                // A family typed on its own: what it holds, and nothing else.
+                // It is answered here, so it never becomes a message for the
+                // model (the failure this grouping exists to prevent).
+                let message = crate::tui::command_families::family_of(command)
+                    .map(|family| {
+                        crate::tui::command_families::family_help_text(&self.lang, family, None)
+                    })
+                    .unwrap_or_default();
+                if !message.trim().is_empty() {
+                    self.push_system_message(message);
+                }
             }
             SyncCommand::Mode => {
                 let msg = match parts
@@ -1948,6 +1979,110 @@ mod rename_tests {
             Some("Nuevo titulo"),
             "the header shows the new title"
         );
+    }
+}
+
+#[cfg(test)]
+mod family_dispatch_tests {
+    use super::*;
+    use crate::tui::i18n::lang_es;
+
+    fn last_message(app: &App) -> String {
+        app.active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default()
+    }
+
+    fn user_messages(app: &App) -> usize {
+        app.active_session()
+            .map(|session| {
+                session
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(message.role, MessageRole::User))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// `/session clear` and `/clear` are one order written two ways.
+    #[test]
+    fn a_family_spelling_does_the_same_as_its_shortcut() {
+        let mut by_shortcut = App::default();
+        by_shortcut.lang = lang_es();
+        by_shortcut.handle_command("/clear");
+        let mut by_family = App::default();
+        by_family.lang = lang_es();
+        by_family.handle_command("/session clear");
+
+        assert!(!last_message(&by_shortcut).trim().is_empty());
+        assert_eq!(last_message(&by_shortcut), last_message(&by_family));
+    }
+
+    /// The spelling that carries its own argument: `/skills on` is `/sk on`.
+    #[test]
+    fn a_subcommand_arg_reaches_the_row() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.handle_command("/skills pending");
+        let by_family = last_message(&app);
+
+        let mut shortcut = App::default();
+        shortcut.lang = lang_es();
+        shortcut.handle_command("/skill");
+
+        assert_eq!(by_family, last_message(&shortcut));
+        assert!(!by_family.trim().is_empty(), "the person gets an answer");
+    }
+
+    /// A family alone never reaches the model: it answers with what it holds.
+    #[test]
+    fn a_bare_family_lists_its_subcommands_and_is_not_a_message() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.handle_command("/session");
+
+        let answer = last_message(&app);
+        assert!(answer.contains("/session new"), "{answer}");
+        assert!(answer.contains("/session compact"), "{answer}");
+        assert_eq!(user_messages(&app), 0, "nothing was sent as a user message");
+    }
+
+    /// A word the family does not know is answered by the family, with the
+    /// list — also not a message for the model.
+    #[test]
+    fn an_unknown_subcommand_answers_with_the_list() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.handle_command("/session inventado");
+
+        let answer = last_message(&app);
+        assert!(answer.contains("inventado"), "{answer}");
+        assert!(answer.contains("/session new"), "{answer}");
+        assert_eq!(user_messages(&app), 0);
+    }
+
+    /// While the agent works, `/session compact` must wait for the turn like
+    /// `/compact`: the queue keeps the row's spelling, not the family's.
+    #[test]
+    fn a_family_spelling_is_routed_and_queued_as_its_row() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.status = AppStatus::Generating;
+
+        app.execute_or_queue_command("/session compact".to_string());
+        assert!(
+            matches!(
+                app.command_queue.peek(),
+                Some(QueuedCommand::SlashCommand(cmd)) if cmd == "/compact"
+            ),
+            "the queue holds the row spelling"
+        );
+
+        // A family that answers on the screen runs at once, even mid-turn.
+        app.execute_or_queue_command("/session".to_string());
+        assert!(last_message(&app).contains("/session new"));
     }
 }
 
