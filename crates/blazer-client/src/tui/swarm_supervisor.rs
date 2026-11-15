@@ -488,6 +488,7 @@ mod tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: None,
+            origin: None,
             created_at: now.clone(),
             last_updated: now,
         });

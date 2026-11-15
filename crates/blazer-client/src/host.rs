@@ -1,0 +1,3252 @@
+//! The headless agent host: the process that keeps agents alive without a
+//! screen.
+//!
+//! `blazer run`, `blazer agents …` and `blazer mcp` are all thin clients of
+//! this. The agents themselves run here, with the same `AgentBuilder` the TUI
+//! uses, so tools, providers, profiles and compaction behave identically.
+//!
+//! Two rules shape the code:
+//!
+//! * **No stop is lost.** Every stop is appended to the agent's queue before
+//!   anybody is told. A `watch` that arrives late still sees it.
+//! * **No silent refusal.** A permission or question nobody answered is
+//!   rejected with a reason the model can read, and the reason is kept for the
+//!   final report.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use futures::FutureExt;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use blazer_common::cost::{estimate_turn_cost, TokenUsage};
+use blazer_common::llm::{self, LlmProvider, ProviderConfig, ProviderKind};
+use blazer_core::hooks::{AgentHook, HookPreToolUseResult, HookToolContext};
+use blazer_core::{AgentBuilder, AgentMessage, HostMessage, PermissionMode};
+
+use crate::agents_proto::*;
+
+pub const DEFAULT_MAX_CONCURRENT: usize = 3;
+const TRACE_LIMIT: usize = 5_000;
+
+/// Where the host socket and its clients meet. Tests point this at a tempdir;
+/// the product uses `~/.blazer/agents`.
+#[derive(Clone, Debug)]
+pub struct RuntimePaths {
+    pub dir: PathBuf,
+}
+
+impl RuntimePaths {
+    pub fn default_runtime() -> Self {
+        if let Some(dir) = std::env::var_os("BLAZER_AGENTS_DIR") {
+            return Self {
+                dir: PathBuf::from(dir),
+            };
+        }
+        let base = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        Self {
+            dir: base.join(".blazer").join("agents"),
+        }
+    }
+
+    pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    #[cfg(unix)]
+    pub fn socket_path(&self) -> PathBuf {
+        self.dir.join("host.sock")
+    }
+}
+
+/// A start order, already normalized. Kept separate from `Request::Start` so
+/// tests and the MCP wrapper can launch without faking a wire message.
+#[derive(Clone, Debug)]
+pub struct LaunchSpec {
+    pub prompt: String,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub mode: String,
+    pub profile: Option<String>,
+    pub name: Option<String>,
+    pub max_cost: Option<f64>,
+    pub max_steps: Option<usize>,
+    pub origin: String,
+    pub wait_replies: bool,
+}
+
+impl LaunchSpec {
+    pub fn from_request(req: &Request) -> Result<Self> {
+        let Request::Start {
+            prompt,
+            cwd,
+            model,
+            provider,
+            mode,
+            profile,
+            name,
+            max_cost,
+            max_steps,
+            origin,
+            wait_replies,
+        } = req
+        else {
+            return Err(anyhow!("not a start request"));
+        };
+        let origin = origin.trim().to_string();
+        if origin != "cli" && origin != "mcp" {
+            return Err(anyhow!(
+                "origen inválido «{origin}»: solo `cli` o `mcp`"
+            ));
+        }
+        let cwd = PathBuf::from(cwd);
+        if !cwd.is_dir() {
+            return Err(anyhow!("la carpeta «{}» no existe", cwd.display()));
+        }
+        Ok(Self {
+            prompt: prompt.clone(),
+            cwd,
+            model: model.clone(),
+            provider: provider.clone(),
+            mode: mode.clone().unwrap_or_else(|| "auto".into()),
+            profile: profile.clone(),
+            name: name.clone(),
+            max_cost: *max_cost,
+            max_steps: *max_steps,
+            origin,
+            wait_replies: *wait_replies,
+        })
+    }
+}
+
+pub fn permission_mode_for(name: &str) -> PermissionMode {
+    match name.trim().to_lowercase().as_str() {
+        "ask" => PermissionMode::Ask,
+        "edit" => PermissionMode::AcceptEdits,
+        "auto" => PermissionMode::BypassPermissions,
+        "yolo" => PermissionMode::Yolo,
+        "plan" => PermissionMode::Plan,
+        "chat" | "default" => PermissionMode::Default,
+        _ => PermissionMode::BypassPermissions,
+    }
+}
+
+/// Tools that are refused whatever the mode says and whatever the caller
+/// answers. The guardrails cover irreversible filesystem damage; this covers
+/// the two rules the design reserves for the launcher: publishing code and
+/// spending money on generated media.
+pub fn always_denied_reason(tool: &str, args: &Value) -> Option<String> {
+    match tool {
+        "generate_image" | "generate_video" => Some(
+            "Generar imágenes o vídeo cuesta dinero y está siempre denegado en agentes sin \
+             pantalla, en cualquier modo y aunque quien los lanza lo apruebe. No lo repitas: \
+             describe lo que querías generar en el informe."
+                .to_string(),
+        ),
+        "bash" | "workspace_exec" | "super_shell_spawn" | "super_shell_write" => {
+            let command = args
+                .get("command")
+                .or_else(|| args.get("text"))
+                .and_then(Value::as_str)?;
+            command_has_git_push(command).then(|| {
+                "`git push` está siempre denegado en agentes sin pantalla: publica código fuera \
+                 de esta máquina y ningún modo puede aprobarlo. Haz el commit local y deja el \
+                 push para la persona."
+                    .to_string()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// True when a shell command contains a `git push`, including through
+/// `bash -c "…"`, `sudo git -C dir push` and surrounded by other commands.
+///
+/// Deliberately does not use the command classifier: that file belongs to the
+/// permissions work, and this is a product rule, not a risk level.
+pub fn command_has_git_push(command: &str) -> bool {
+    for segment in command.split([';', '&', '|', '\n', '\r']) {
+        let tokens: Vec<String> = segment
+            .split_whitespace()
+            .map(|token| token.trim_matches(|c| c == '"' || c == '\'').to_string())
+            .collect();
+        for (index, token) in tokens.iter().enumerate() {
+            if token != "git" && !token.ends_with("/git") {
+                continue;
+            }
+            let mut cursor = index + 1;
+            while cursor < tokens.len() {
+                let next = tokens[cursor].as_str();
+                if next == "push" {
+                    return true;
+                }
+                if next == "-C" || next == "--git-dir" || next == "--work-tree" || next == "-c" {
+                    cursor += 2;
+                    continue;
+                }
+                if next.starts_with('-') {
+                    cursor += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
+// =============================================================================
+// Provider resolution
+// =============================================================================
+
+/// The host's always-deny policy, enforced at the last gate before execution.
+///
+/// The event loop catches most of these to explain and record them, but a tool
+/// the mode lets run straight through never asks for approval — and would slip
+/// past an event-only check. A hook sees every call.
+struct PolicyHook;
+
+impl AgentHook for PolicyHook {
+    fn name(&self) -> &str {
+        "headless_always_denied"
+    }
+
+    fn pre_tool_use(&self, context: HookToolContext) -> anyhow::Result<HookPreToolUseResult> {
+        Ok(HookPreToolUseResult {
+            system_reminder: None,
+            blocked: always_denied_reason(context.name, context.args),
+        })
+    }
+}
+
+struct ResolvedProvider {
+    provider: Arc<dyn LlmProvider>,
+    provider_id: String,
+    model: String,
+    catalog: HashMap<String, llm::ProviderConfig>,
+}
+
+fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
+    let profile = spec
+        .profile
+        .as_deref()
+        .and_then(|name| profile_settings(&spec.cwd, name));
+    let spec = &LaunchSpec {
+        model: spec
+            .model
+            .clone()
+            .or_else(|| profile.as_ref().and_then(|profile| profile.model.clone())),
+        provider: spec
+            .provider
+            .clone()
+            .or_else(|| profile.as_ref().and_then(|profile| profile.provider.clone())),
+        ..spec.clone()
+    };
+    let connection = read_connection(&spec.cwd);
+    let mode = connection
+        .as_ref()
+        .and_then(|c| c.mode.clone())
+        .unwrap_or_else(|| "direct".into());
+    let model = spec
+        .model
+        .clone()
+        .or_else(|| connection.as_ref().and_then(|c| c.model_name.clone()))
+        .or_else(|| connection.as_ref().and_then(|c| c.model.clone()))
+        .unwrap_or_default();
+
+    if mode == "server" {
+        let server_url = connection
+            .as_ref()
+            .and_then(|c| c.server_url.clone())
+            .unwrap_or_else(|| "http://localhost:8080".into());
+        if model.trim().is_empty() {
+            return Err(anyhow!(
+                "modo server sin modelo: pasa --model o configúralo en client.toml"
+            ));
+        }
+        let mut config = llm::server_relay_provider_config(&server_url, model.clone())?;
+        config.api_key = connection.as_ref().and_then(|c| c.api_key.clone());
+        return Ok(ResolvedProvider {
+            provider: llm::create_provider(config),
+            provider_id: "server".into(),
+            model,
+            catalog: HashMap::new(),
+        });
+    }
+
+    let catalog_entries = llm::load_direct_provider_catalog(Some(&spec.cwd));
+    let provider_id = spec
+        .provider
+        .clone()
+        .or_else(|| connection.as_ref().and_then(|c| c.provider.clone()))
+        .unwrap_or_else(|| "custom".into());
+    let normalized = blazer_common::models_dev::normalize_provider_id(&provider_id);
+
+    // A model name may be unique in the catalogue; when no provider was named,
+    // let it pick the one that owns the model instead of silently running the
+    // active provider's default model.
+    let entry = if let Some(id) = spec.provider.as_deref() {
+        catalog_entries
+            .iter()
+            .find(|entry| blazer_common::models_dev::normalize_provider_id(&entry.id) == 
+                blazer_common::models_dev::normalize_provider_id(id))
+    } else if let Some(wanted) = spec.model.as_deref() {
+        catalog_entries.iter().find(|entry| {
+            entry
+                .models
+                .iter()
+                .any(|model| model.eq_ignore_ascii_case(wanted))
+        })
+    } else {
+        catalog_entries
+            .iter()
+            .find(|entry| blazer_common::models_dev::normalize_provider_id(&entry.id) == normalized)
+    };
+
+    let Some(entry) = entry else {
+        // Flexible custom endpoint: the old `provider = "custom"` in client.toml.
+        let base_url = connection
+            .as_ref()
+            .and_then(|c| c.base_url.clone())
+            .ok_or_else(|| anyhow!(
+                "no encuentro el proveedor «{provider_id}» ni una base_url en client.toml"
+            ))?;
+        let model = if model.trim().is_empty() {
+            return Err(anyhow!(
+                "el proveedor «{provider_id}» no declara modelo: pasa --model"
+            ));
+        } else {
+            model
+        };
+        let kind = connection
+            .as_ref()
+            .and_then(|c| c.api_format.as_deref())
+            .map(ProviderKind::from_str)
+            .unwrap_or(ProviderKind::OpenAiCompat);
+        let config = ProviderConfig {
+            provider: kind,
+            base_url,
+            api_key: connection.as_ref().and_then(|c| c.api_key.clone()),
+            model_name: Some(model.clone()),
+            reasoning_effort: connection.as_ref().and_then(|c| c.reasoning_effort.clone()),
+            ..ProviderConfig::default()
+        };
+        let mut catalog = HashMap::new();
+        catalog.insert(provider_id.clone(), config.clone());
+        return Ok(ResolvedProvider {
+            provider: llm::create_provider(config),
+            provider_id,
+            model,
+            catalog,
+        });
+    };
+
+    let model = if !model.trim().is_empty()
+        && (spec.model.is_some()
+            || entry
+                .models
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(&model)))
+    {
+        model
+    } else {
+        entry
+            .default_model
+            .clone()
+            .or_else(|| entry.models.first().cloned())
+            .unwrap_or_else(|| model.clone())
+    };
+    if model.trim().is_empty() {
+        return Err(anyhow!("el proveedor «{}» no declara modelo", entry.id));
+    }
+
+    let namespace = connection
+        .as_ref()
+        .and_then(|c| c.auth_namespace.clone())
+        .unwrap_or_else(|| "tui".into());
+    let namespaces = blazer_common::auth_lookup_namespaces(Some(namespace.as_str()));
+    let key = blazer_common::resolve_provider_api_key(&namespaces, &entry.id)
+        .or_else(|| entry.api_key.clone())
+        .or_else(|| {
+            entry
+                .api_key_env
+                .as_deref()
+                .and_then(|name| std::env::var(name).ok())
+        });
+
+    // Build the config once per configured provider so a profile or a resume
+    // can switch provider without re-reading the catalogue.
+    let mut catalog = HashMap::new();
+    for candidate in &catalog_entries {
+        let candidate_key = blazer_common::resolve_provider_api_key(&namespaces, &candidate.id)
+            .or_else(|| candidate.api_key.clone())
+            .or_else(|| {
+                candidate
+                    .api_key_env
+                    .as_deref()
+                    .and_then(|name| std::env::var(name).ok())
+            });
+        catalog.insert(
+            candidate.id.clone(),
+            llm::provider_config_for_entry(candidate, None, candidate_key),
+        );
+    }
+    let mut config = llm::provider_config_for_entry(entry, Some(&model), key);
+    if let Some(effort) = connection.as_ref().and_then(|c| c.reasoning_effort.clone()) {
+        config.reasoning_effort = Some(effort);
+    }
+    catalog.insert(entry.id.clone(), config.clone());
+    Ok(ResolvedProvider {
+        provider: llm::create_provider(config),
+        provider_id: entry.id.clone(),
+        model,
+        catalog,
+    })
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ClientToml {
+    connection: Option<ConnectionToml>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ConnectionToml {
+    mode: Option<String>,
+    provider: Option<String>,
+    auth_namespace: Option<String>,
+    server_url: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    model_name: Option<String>,
+    api_key: Option<String>,
+    api_format: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ProfileSettings {
+    base: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    system_prompt: Option<String>,
+    max_iterations: Option<usize>,
+}
+
+fn profile_settings(cwd: &Path, name: &str) -> Option<ProfileSettings> {
+    let mut paths = Vec::new();
+    for candidate in ["blazer-config.toml", "blazer-server.toml"] {
+        let path = cwd.join(candidate);
+        if path.exists() {
+            paths.push(path);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let path = home.join(".blazer").join("config.toml");
+        if path.exists() {
+            paths.push(path);
+        }
+    }
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = toml::from_str::<toml::Value>(&text) else {
+            continue;
+        };
+        let Some(profile) = value
+            .get("agents")
+            .and_then(|agents| agents.get(name))
+            .and_then(|profile| profile.as_table())
+        else {
+            continue;
+        };
+        let get = |key: &str| {
+            profile
+                .get(key)
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        };
+        return Some(ProfileSettings {
+            base: get("base"),
+            provider: get("provider"),
+            model: get("model"),
+            system_prompt: get("system_prompt"),
+            max_iterations: profile
+                .get("max_iterations")
+                .and_then(|value| value.as_integer())
+                .and_then(|value| usize::try_from(value).ok()),
+        });
+    }
+    None
+}
+
+fn read_connection(cwd: &Path) -> Option<ConnectionToml> {
+    let path = find_client_config_path(cwd)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    toml::from_str::<ClientToml>(&text)
+        .ok()
+        .and_then(|config| config.connection)
+}
+
+fn find_client_config_path(cwd: &Path) -> Option<PathBuf> {
+    let mut dir = cwd;
+    loop {
+        let candidate = dir.join("blazer-client.toml");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent,
+            None => break,
+        }
+    }
+    dirs::home_dir().map(|home| home.join(".blazer").join("client.toml"))
+}
+
+// =============================================================================
+// Host state
+// =============================================================================
+
+#[derive(Clone, Debug)]
+enum ReplyDecision {
+    Allow,
+    Deny { reason: Option<String> },
+    Answer(String),
+}
+
+struct PendingRequest {
+    info: PendingInfo,
+    reply: Option<oneshot::Sender<ReplyDecision>>,
+}
+
+#[derive(Clone, Debug)]
+enum HostEvent {
+    Stop(StopEvent),
+    Trace(TraceRecord),
+}
+
+impl HostEvent {
+    fn seq(&self) -> u64 {
+        match self {
+            Self::Stop(event) => event.seq,
+            Self::Trace(event) => event.seq,
+        }
+    }
+}
+
+struct AgentSlot {
+    spec: LaunchSpec,
+    resolved: ResolvedProvider,
+    summary: AgentSummary,
+    cancel: CancellationToken,
+    host_tx: Option<mpsc::UnboundedSender<HostMessage>>,
+    pending: Option<PendingRequest>,
+    stops: VecDeque<StopEvent>,
+    trace: Vec<TraceRecord>,
+    tool_args: HashMap<String, Value>,
+    write_paths: Vec<String>,
+    touched_paths: Vec<String>,
+    permissions: Vec<PermissionNote>,
+    questions: Vec<QuestionNote>,
+    response: String,
+    error: Option<String>,
+    forced_stop: Option<StopKind>,
+    steps: usize,
+    tool_stop_requested: bool,
+    finished_turn: bool,
+}
+
+pub struct HostState {
+    agents: HashMap<String, AgentSlot>,
+    next_seq: u64,
+    next_name: u64,
+    live: usize,
+    max_concurrent: usize,
+    broadcast: broadcast::Sender<HostEvent>,
+}
+
+pub struct Host {
+    state: Arc<Mutex<HostState>>,
+    permits: Arc<Semaphore>,
+    sessions_root: Option<PathBuf>,
+    /// Where durable child results live. The same root the TUI uses by default,
+    /// so a parent hosted here and a TUI parent read the same mailbox shape.
+    mailbox_root: Option<PathBuf>,
+    /// Wakes `wait_stop` when a stop is queued. A queue + notification rather
+    /// than the broadcast channel: a stop is delivered to exactly one waiting
+    /// consumer, and the queued copy must not come back a second time.
+    stop_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Host {
+    pub fn new(max_concurrent: usize) -> Self {
+        let (broadcast, _) = broadcast::channel(512);
+        Self {
+            state: Arc::new(Mutex::new(HostState {
+                agents: HashMap::new(),
+                next_seq: 1,
+                next_name: 1,
+                live: 0,
+                max_concurrent: max_concurrent.max(1),
+                broadcast,
+            })),
+            permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            sessions_root: None,
+            mailbox_root: Some(blazer_core::session::blazer_dir().join("swarm-runtime")),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Tests only: point durable child results at a tempdir instead of the
+    /// user's `~/.blazer/swarm-runtime`.
+    pub fn with_mailbox_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.mailbox_root = Some(root.into());
+        self
+    }
+
+    /// Tests only: force the session store root instead of deriving it from
+    /// the workspace. The product always uses the workspace's own sessions
+    /// directory so the TUI can list these agents like any other.
+    pub fn with_sessions_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.sessions_root = Some(root.into());
+        self
+    }
+
+    pub fn max_concurrent(&self) -> usize {
+        self.lock().max_concurrent
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HostState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().agents.is_empty()
+    }
+
+    /// No agent is working, queued or waiting for an answer. Finished and
+    /// recent agents stay in the map for `list`, so `is_empty` is not the
+    /// right question for "may the host close?": it would keep the process
+    /// alive forever after the first run.
+    pub fn is_idle(&self) -> bool {
+        !self.lock().agents.values().any(|slot| {
+            matches!(
+                slot.summary.status.as_str(),
+                "queued" | "running" | "waiting_permission" | "waiting_question"
+            )
+        })
+    }
+
+    /// Start an agent with a provider chosen from the host configuration.
+    pub fn start(self: &Arc<Self>, spec: LaunchSpec) -> Result<(String, String, bool)> {
+        let resolved = resolved_provider(&spec)?;
+        self.start_with_provider(spec, resolved)
+    }
+
+    fn start_with_provider(
+        self: &Arc<Self>,
+        mut spec: LaunchSpec,
+        resolved: ResolvedProvider,
+    ) -> Result<(String, String, bool)> {
+        if spec.prompt.trim().is_empty() {
+            return Err(anyhow!("el prompt está vacío"));
+        }
+        // What the agent actually runs with, profile included. The builder
+        // compares provider/model to decide whether a child shares this
+        // provider, so these have to be the resolved values, not the flags.
+        if spec.model.is_none() {
+            spec.model = Some(resolved.model.clone());
+        }
+        if spec.provider.is_none() {
+            spec.provider = Some(resolved.provider_id.clone());
+        }
+        let mut state = self.lock();
+        let name = match spec.name.clone() {
+            Some(name) if !name.trim().is_empty() => {
+                if state.agents.contains_key(&name) {
+                    return Err(anyhow!("ya hay un agente llamado «{name}»"));
+                }
+                name
+            }
+            _ => loop {
+                let candidate = format!("agente-{}", state.next_name);
+                state.next_name += 1;
+                if !state.agents.contains_key(&candidate) {
+                    break candidate;
+                }
+            },
+        };
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let now = blazer_core::now_ts();
+        let queued = state.live >= state.max_concurrent;
+        if !queued {
+            state.live += 1;
+        }
+        let cancel = CancellationToken::new();
+        let summary = AgentSummary {
+            name: name.clone(),
+            session_id: session_id.clone(),
+            status: if queued { "queued" } else { "running" }.into(),
+            model: Some(resolved.model.clone()),
+            provider: Some(resolved.provider_id.clone()),
+            cwd: spec.cwd.to_string_lossy().to_string(),
+            mode: spec.mode.clone(),
+            origin: spec.origin.clone(),
+            started_at: now.clone(),
+            updated_at: now,
+            current: if queued {
+                Some("en cola".into())
+            } else {
+                Some("arrancando".into())
+            },
+            cost_usd: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            context_tokens: 0,
+            queued,
+            pending: None,
+            report: None,
+            children: Vec::new(),
+        };
+        state.agents.insert(
+            name.clone(),
+            AgentSlot {
+                spec,
+                resolved,
+                summary,
+                cancel: cancel.clone(),
+                host_tx: None,
+                pending: None,
+                stops: VecDeque::new(),
+                trace: Vec::new(),
+                tool_args: HashMap::new(),
+                write_paths: Vec::new(),
+                touched_paths: Vec::new(),
+                permissions: Vec::new(),
+                questions: Vec::new(),
+                response: String::new(),
+                error: None,
+                forced_stop: None,
+                steps: 0,
+                tool_stop_requested: false,
+                finished_turn: false,
+            },
+        );
+        drop(state);
+
+        let host = Arc::clone(self);
+        let spawned_name = name.clone();
+        tokio::spawn(async move {
+            host.run_agent(&spawned_name).await;
+        });
+        Ok((name, session_id, queued))
+    }
+
+    /// Tests: start with a provider double. The agent still goes through the
+    /// real event loop and session store.
+    pub fn start_with_test_provider(
+        self: &Arc<Self>,
+        spec: LaunchSpec,
+        provider: Arc<dyn LlmProvider>,
+        provider_id: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Result<(String, String, bool)> {
+        self.start_with_provider(
+            spec,
+            ResolvedProvider {
+                provider,
+                provider_id: provider_id.into(),
+                model: model.into(),
+                catalog: HashMap::new(),
+            },
+        )
+    }
+
+    pub fn list(&self) -> Vec<AgentSummary> {
+        let mut agents: Vec<_> = self
+            .lock()
+            .agents
+            .values()
+            .map(summary_of)
+            .collect();
+        for agent in &mut agents {
+            self.enrich_children(agent);
+        }
+        agents.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+        agents
+    }
+
+    pub fn show(&self, name: &str, since: Option<u64>) -> Option<(AgentSummary, Vec<TraceRecord>)> {
+        let state = self.lock();
+        let slot = state.agents.get(name)?;
+        let since = since.unwrap_or(0);
+        let events = slot
+            .trace
+            .iter()
+            .filter(|event| event.seq > since)
+            .cloned()
+            .collect();
+        let mut summary = summary_of(slot);
+        drop(state);
+        self.enrich_children(&mut summary);
+        Some((summary, events))
+    }
+
+    /// Hang this agent's children under it, live ones first.
+    ///
+    /// Live children come from the same process-wide registry the TUI reads;
+    /// finished ones only have their `agent.json` sidecar, which is enough for
+    /// a name, a type and an objective. Deduplicated by session id so a child
+    /// that closed while we scanned does not appear twice.
+    fn enrich_children(&self, summary: &mut AgentSummary) {
+        let registry = blazer_core::swarm_registry::registry_for_session(&summary.session_id);
+        let mut seen = HashSet::new();
+        for member in registry.list() {
+            seen.insert(member.session_id.clone());
+            summary.children.push(ChildSummary {
+                name: member.name.clone(),
+                session_id: member.session_id.clone(),
+                agent_type: member.agent_type.clone(),
+                objective: member.objective.clone(),
+                status: format!("{:?}", member.status).to_lowercase(),
+                current: Some(member.objective.clone()).filter(|text| !text.is_empty()),
+            });
+        }
+        let sidecars = blazer_core::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
+        let Ok(entries) = std::fs::read_dir(sidecars) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path().join("agent.json");
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let parent = value
+                .pointer("/launch/parent_session_id")
+                .or_else(|| value.get("parent_session_id"))
+                .and_then(Value::as_str);
+            if parent != Some(summary.session_id.as_str()) {
+                continue;
+            }
+            let session_id = entry.file_name().to_string_lossy().to_string();
+            if !seen.insert(session_id.clone()) {
+                continue;
+            }
+            summary.children.push(ChildSummary {
+                name: value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                session_id,
+                agent_type: value
+                    .get("agent_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sub_agent")
+                    .to_string(),
+                objective: value
+                    .get("objective")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                status: "finished".into(),
+                current: None,
+            });
+        }
+    }
+
+    /// Take the stops an agent has queued, oldest first. This is the "nobody
+    /// was watching" path: they wait here until a client asks.
+    pub fn drain_stops(&self, names: &[String]) -> Vec<StopEvent> {
+        let mut state = self.lock();
+        let filter: Option<HashSet<&str>> =
+            (!names.is_empty()).then(|| names.iter().map(String::as_str).collect());
+        let mut out = Vec::new();
+        for slot in state.agents.values_mut() {
+            while let Some(event) = slot.stops.pop_front() {
+                if filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.contains(event.agent.as_str()))
+                {
+                    out.push(event);
+                }
+            }
+        }
+        out.sort_by_key(|event| event.seq);
+        out
+    }
+
+    /// Wait for the next stop (used by tests and the MCP `agent_wait`).
+    pub async fn wait_stop(&self, names: &[String], timeout: Option<Duration>) -> Option<StopEvent> {
+        let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+        loop {
+            let queued = self.drain_stops(names);
+            if let Some(event) = queued.into_iter().next() {
+                return Some(event);
+            }
+            let notified = self.stop_notify.notified();
+            // Re-check after arming the notification: a stop that landed in
+            // that window has already called `notify_one`, whose permit is
+            // kept, but checking the queue first avoids waiting at all.
+            let queued = self.drain_stops(names);
+            if let Some(event) = queued.into_iter().next() {
+                return Some(event);
+            }
+            let wait = async {
+                if let Some(deadline) = deadline {
+                    tokio::time::timeout_at(deadline, notified).await.ok()
+                } else {
+                    notified.await;
+                    Some(())
+                }
+            };
+            if wait.await.is_none() {
+                return None;
+            }
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<HostEvent> {
+        self.lock().broadcast.subscribe()
+    }
+
+    pub fn reply(
+        &self,
+        name: &str,
+        id: &str,
+        decision: &str,
+        reason: Option<String>,
+        answer: Option<String>,
+    ) -> Result<()> {
+        let mut state = self.lock();
+        let slot = state
+            .agents
+            .get_mut(name)
+            .ok_or_else(|| anyhow!("no hay un agente llamado «{name}»"))?;
+        let Some(pending) = slot.pending.take() else {
+            return Err(anyhow!("«{name}» no tiene ninguna petición pendiente"));
+        };
+        if pending.info.id != id {
+            let wanted = pending.info.id.clone();
+            slot.pending = Some(pending);
+            return Err(anyhow!(
+                "la petición pendiente de «{name}» es «{wanted}», no «{id}»"
+            ));
+        }
+        let decision = match decision {
+            "allow" => {
+                let policy = pending
+                    .info
+                    .tool
+                    .as_deref()
+                    .zip(pending.info.args.as_ref())
+                    .and_then(|(tool, args)| always_denied_reason(tool, args));
+                match policy {
+                    Some(reason) => ReplyDecision::Deny { reason: Some(reason) },
+                    None => ReplyDecision::Allow,
+                }
+            }
+            "deny" => ReplyDecision::Deny { reason },
+            "answer" => ReplyDecision::Answer(
+                answer.ok_or_else(|| anyhow!("`--answer` necesita un texto"))?,
+            ),
+            other => {
+                slot.pending = Some(pending);
+                return Err(anyhow!("decisión desconocida «{other}»"));
+            }
+        };
+        if let Some(tx) = pending.reply {
+            let _ = tx.send(decision);
+        }
+        if let Some(summary_pending) = slot.summary.pending.take() {
+            let _ = summary_pending;
+        }
+        slot.summary.updated_at = blazer_core::now_ts();
+        Ok(())
+    }
+
+    pub fn send(self: &Arc<Self>, name: &str, message: &str) -> Result<()> {
+        let host_tx = {
+            let state = self.lock();
+            let slot = state
+                .agents
+                .get(name)
+                .ok_or_else(|| anyhow!("no hay un agente llamado «{name}»"))?;
+            if slot.summary.status == "queued" {
+                return Err(anyhow!("«{name}» está en cola; espera a que arranque"));
+            }
+            slot.host_tx.clone()
+        };
+        if let Some(tx) = host_tx {
+            tx.send(HostMessage::Steer {
+                text: message.to_string(),
+            })
+            .map_err(|_| anyhow!("«{name}» ya no escucha"))?;
+            return Ok(());
+        }
+        // It stopped: a fresh agent on the same session resumes the history.
+        self.resume(name, message)
+    }
+
+    fn resume(self: &Arc<Self>, name: &str, message: &str) -> Result<()> {
+        let spec = {
+            let mut state = self.lock();
+            let slot = state
+                .agents
+                .get_mut(name)
+                .ok_or_else(|| anyhow!("no hay un agente llamado «{name}»"))?;
+            if !matches!(
+                slot.summary.status.as_str(),
+                "finished" | "stopped" | "crashed" | "error" | "budget" | "context_full"
+            ) {
+                return Err(anyhow!("«{name}» sigue trabajando"));
+            }
+            slot.cancel = CancellationToken::new();
+            slot.summary.status = "running".into();
+            slot.summary.current = Some("reanudando".into());
+            slot.summary.updated_at = blazer_core::now_ts();
+            slot.summary.queued = false;
+            slot.response.clear();
+            slot.error = None;
+            slot.forced_stop = None;
+            slot.finished_turn = false;
+            slot.host_tx = None;
+            let mut spec = slot.spec.clone();
+            spec.prompt = message.to_string();
+            spec
+        };
+        {
+            let mut state = self.lock();
+            state.live += 1;
+        }
+        let host = Arc::clone(self);
+        let name = name.to_string();
+        tokio::spawn(async move {
+            host.run_agent_with_prompt(&name, spec.prompt).await;
+        });
+        Ok(())
+    }
+
+    pub fn stop(&self, name: &str) -> Result<()> {
+        let state = self.lock();
+        let slot = state
+            .agents
+            .get(name)
+            .ok_or_else(|| anyhow!("no hay un agente llamado «{name}»"))?;
+        slot.cancel.cancel();
+        Ok(())
+    }
+
+    pub fn stop_all(&self) {
+        let state = self.lock();
+        for slot in state.agents.values() {
+            slot.cancel.cancel();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // The agent task
+    // -------------------------------------------------------------------------
+
+    async fn run_agent(self: Arc<Self>, name: &str) {
+        let prompt = {
+            let state = self.lock();
+            match state.agents.get(name) {
+                Some(slot) => slot.spec.prompt.clone(),
+                None => return,
+            }
+        };
+        self.run_agent_with_prompt(name, prompt).await;
+    }
+
+    async fn run_agent_with_prompt(self: Arc<Self>, name: &str, prompt: String) {
+        let (spec, resolved, cancel, queued) = {
+            let state = self.lock();
+            let Some(slot) = state.agents.get(name) else {
+                return;
+            };
+            (
+                slot.spec.clone(),
+                slot.resolved.provider.clone(),
+                slot.cancel.clone(),
+                slot.summary.queued,
+            )
+        };
+
+        // A queued agent holds no permit and no session yet: it waits here so
+        // the limit is a concurrency limit, not a rejection.
+        if queued {
+            let permit = tokio::select! {
+                permit = self.permits.clone().acquire_owned() => permit.ok(),
+                _ = cancel.cancelled() => None,
+            };
+            let Some(_permit) = permit else {
+                self.finish_slot(name, StopKind::Stopped);
+                return;
+            };
+            let mut state = self.lock();
+            if let Some(slot) = state.agents.get_mut(name) {
+                slot.summary.queued = false;
+                slot.summary.status = "running".into();
+                slot.summary.current = Some("arrancando".into());
+                slot.summary.updated_at = blazer_core::now_ts();
+            }
+        } else {
+            // We took a live slot at start; acquiring the permit is a no-op
+            // unless another path already filled the quota.
+            let _ = self.permits.clone().acquire_owned().await;
+        }
+
+        let sessions_dir = self
+            .sessions_root
+            .clone()
+            .unwrap_or_else(|| blazer_core::blazer_sessions_dir_for_project(&spec.cwd));
+        if let Err(error) = std::fs::create_dir_all(&sessions_dir) {
+            self.finish_slot(
+                name,
+                StopKind::Error {
+                    message: format!(
+                        "no se pudo crear la carpeta de sesiones {}: {error}",
+                        sessions_dir.display()
+                    ),
+                },
+            );
+            return;
+        }
+        let session_id = {
+            let state = self.lock();
+            match state.agents.get(name) {
+                Some(slot) => slot.summary.session_id.clone(),
+                None => return,
+            }
+        };
+        let _ = blazer_core::set_session_origin_in_dir(&sessions_dir, &session_id, &spec.origin);
+
+        let (event_tx, event_rx) = mpsc::channel(512);
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (swarm_tx, mut swarm_rx) = mpsc::unbounded_channel();
+        {
+            let mut state = self.lock();
+            if let Some(slot) = state.agents.get_mut(name) {
+                slot.host_tx = Some(host_tx.clone());
+                slot.summary.current = Some("pensando".into());
+                slot.summary.updated_at = blazer_core::now_ts();
+            }
+        }
+
+        let system_prompt = blazer_common::build_system_prompt_with_workspace(
+            &blazer_common::PromptProfile {
+                assistant_name: "Blazer".into(),
+                surface: blazer_common::ClientSurface::Tui,
+                workload: blazer_common::PromptWorkload::Coding,
+                execution_mode: blazer_common::PromptExecutionMode::Direct,
+                additional_instructions: Some(format!(
+                    "You are running with no screen, launched from {}. Nobody is watching a \
+                     terminal. When a tool needs a person, say exactly what and why in your final \
+                     report. Your working folder is {}.",
+                    spec.origin,
+                    spec.cwd.display()
+                )),
+            },
+            Some(&spec.cwd),
+        );
+
+        let mut builder = AgentBuilder::new()
+            .main_provider(resolved)
+            .context_window_tokens(agent_context_window(&spec))
+            .system_prompt(system_prompt)
+            .tool_runtime_hint(format!(
+                "Current workspace root: {}. Work inside it unless the prompt says otherwise.",
+                spec.cwd.display()
+            ))
+            .session_store_dir(sessions_dir)
+            .session_id(session_id.clone())
+            .workspace_root(spec.cwd.clone())
+            .workspace_dir(spec.cwd.clone())
+            .host_message_receiver(host_rx)
+            .skills_enabled(true)
+            .with_hook(Arc::new(PolicyHook))
+            .swarm_events_tx(swarm_tx)
+            .with_auto_approve_read_only(false);
+        // A profile is a base agent plus prompt/limit overrides, applied with
+        // the same builder calls the TUI uses. The explicit mode wins after
+        // it, exactly like `/mode`.
+        let profile = spec
+            .profile
+            .as_deref()
+            .and_then(|name| profile_settings(&spec.cwd, name));
+        if let Some(profile) = &profile {
+            if let Some(base) = profile.base.as_deref() {
+                builder = builder.use_builtin_agent(base);
+            }
+            builder = builder.profile_overrides(
+                profile.system_prompt.as_deref(),
+                profile.max_iterations,
+            );
+        }
+        builder = builder
+            .permission_mode(permission_mode_for(&spec.mode))
+            .model_name(spec.model.clone().unwrap_or_else(|| "desconocido".into()))
+            .provider_id_opt(spec_provider_id(&spec, name, &self));
+        if let Some(root) = self.mailbox_root.as_deref() {
+            builder = builder.durable_event_root_opt(Some(root));
+        }
+        if let Some(steps) = spec.max_steps {
+            builder = builder.max_iterations(steps.max(1));
+        }
+        if !self.provider_catalog(name).is_empty() {
+            builder = builder.provider_catalog(self.provider_catalog(name));
+        }
+
+        let mut agent = match builder.build(event_tx) {
+            Ok(agent) => agent,
+            Err(error) => {
+                self.finish_slot(
+                    name,
+                    StopKind::Error {
+                        message: format!("no se pudo construir el agente: {error:#}"),
+                    },
+                );
+                return;
+            }
+        };
+
+        // Two tasks, on purpose:
+        //
+        // * the agent runs its turn and then `serve_wakes_until_settled`, the
+        //   SAME core loop the server uses to stay reachable after a child
+        //   finishes. That is the shared path: the TUI schedules the parent's
+        //   next turn from its own screen loop, the server and this host do it
+        //   from core, and no notification code is duplicated here.
+        // * the event handler drains the agent's messages while that happens,
+        //   so approvals and questions are answered and a full channel never
+        //   blocks the agent mid-turn.
+        let handler_host = Arc::clone(&self);
+        let handler_name = name.to_string();
+        let handler_tx = host_tx.clone();
+        let handler = tokio::spawn(async move {
+            let mut cancelled = false;
+            let mut event_rx = event_rx;
+            while let Some(event) = event_rx.recv().await {
+                handler_host
+                    .apply_event(&handler_name, &handler_tx, event, &mut cancelled)
+                    .await;
+            }
+        });
+        // Child results also travel on the TUI's display bridge. Drain it so
+        // `agents show` can say a child reported, and so the unbounded channel
+        // never grows without a reader.
+        let bridge_host = Arc::clone(&self);
+        let bridge_name = name.to_string();
+        let bridge = tokio::spawn(async move {
+            while let Some((parent, message)) = swarm_rx.recv().await {
+                bridge_host.observe_child_message(&bridge_name, &parent, message);
+            }
+        });
+
+        let run = std::panic::AssertUnwindSafe(agent.run_with_images(prompt, Vec::new()))
+            .catch_unwind()
+            .await;
+        match run {
+            Ok(Ok(())) => {
+                // Park until every child that is still working has reported.
+                // Returns at once when there was none, so a childless agent
+                // keeps the plain one-turn behaviour.
+                let settle = std::panic::AssertUnwindSafe(agent.serve_wakes_until_settled())
+                    .catch_unwind()
+                    .await;
+                match settle {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => self.note_error(name, format!("{error:#}")),
+                    Err(_) => {
+                        drop(agent);
+                        let _ = handler.await;
+                        let _ = bridge.await;
+                        self.finish_slot(
+                            name,
+                            StopKind::Crashed {
+                                message: "el proceso del agente terminó sin cerrar".into(),
+                            },
+                        );
+                        return;
+                    }
+                }
+            }
+            Ok(Err(error)) => self.note_error(name, format!("{error:#}")),
+            Err(_) => {
+                drop(agent);
+                let _ = handler.await;
+                let _ = bridge.await;
+                self.finish_slot(
+                    name,
+                    StopKind::Crashed {
+                        message: "el proceso del agente terminó sin cerrar".into(),
+                    },
+                );
+                return;
+            }
+        }
+
+        drop(agent);
+        drop(host_tx);
+        let _ = handler.await;
+        let _ = bridge.await;
+        self.finish_turn(name, &spec);
+    }
+
+    /// Observe a child result on the display bridge. The wake itself goes
+    /// through core (`serve_wakes_until_settled`); this only keeps the text
+    /// visible in `agents show` and in the parent's report.
+    fn observe_child_message(&self, name: &str, parent: &str, message: AgentMessage) {
+        if parent.is_empty() {
+            return;
+        }
+        if let AgentMessage::SubAgentResult {
+            session_id,
+            output,
+            status,
+            ..
+        } = &message
+        {
+            self.trace(
+                name,
+                "child_result",
+                Some(session_id.clone()),
+                short_text(&format!("{status}: {output}")),
+            );
+        }
+    }
+
+    fn provider_catalog(&self, name: &str) -> HashMap<String, ProviderConfig> {
+        self.lock()
+            .agents
+            .get(name)
+            .map(|slot| slot.resolved.catalog.clone())
+            .unwrap_or_default()
+    }
+
+    fn note_error(&self, name: &str, message: String) {
+        let mut state = self.lock();
+        if let Some(slot) = state.agents.get_mut(name) {
+            slot.error = Some(message);
+            slot.summary.status = "error".into();
+            slot.summary.updated_at = blazer_core::now_ts();
+        }
+    }
+
+    async fn apply_event(
+        &self,
+        name: &str,
+        host_tx: &mpsc::UnboundedSender<HostMessage>,
+        event: AgentMessage,
+        cancelled: &mut bool,
+    ) {
+        match event {
+            AgentMessage::ResponseChunk(text) => {
+                let mut state = self.lock();
+                if let Some(slot) = state.agents.get_mut(name) {
+                    slot.response.push_str(&text);
+                    slot.summary.current = Some("respondiendo".into());
+                    slot.summary.updated_at = blazer_core::now_ts();
+                }
+            }
+            AgentMessage::ToolRequest {
+                tool_id,
+                tool_name,
+                args,
+                requires_approval,
+                risk_warning,
+            } => {
+                self.trace(name, "tool_requested", Some(tool_name.clone()), summarize_args(&tool_name, &args));
+                {
+                    let mut state = self.lock();
+                    if let Some(slot) = state.agents.get_mut(name) {
+                        slot.tool_args.insert(tool_id.clone(), args.clone());
+                        note_touched_paths(slot, &tool_name, &args);
+                        slot.summary.current = Some(format!("herramienta {tool_name}"));
+                        slot.summary.updated_at = blazer_core::now_ts();
+                    }
+                }
+                // The policy is above every mode and every approval: `git push`
+                // and paid media never run, and the model always hears why.
+                // When the tool would have asked, answer its approval with the
+                // refusal so it does not wait; when it would have run straight
+                // away, the hook blocks it before execution.
+                if let Some(reason) = always_denied_reason(&tool_name, &args) {
+                    self.emit_stop(
+                        name,
+                        StopKind::Permission {
+                            id: tool_id.clone(),
+                            tool: tool_name.clone(),
+                            args: args.clone(),
+                            risk_warning: risk_warning.clone(),
+                            answerable: false,
+                        },
+                    );
+                    if requires_approval {
+                        let _ = host_tx.send(HostMessage::ApproveWithResult {
+                            tool_id: tool_id.clone(),
+                            result: reason.clone(),
+                            is_error: true,
+                            approval_origin: Some("denied_by_policy".into()),
+                        });
+                    }
+                    self.record_permission(
+                        name,
+                        PermissionNote {
+                            id: tool_id.clone(),
+                            tool: tool_name,
+                            args,
+                            decision: "denied_by_policy".into(),
+                            reason: Some(reason),
+                        },
+                    );
+                    return;
+                }
+                if !requires_approval {
+                    return;
+                }
+                let wait_replies = self
+                    .lock()
+                    .agents
+                    .get(name)
+                    .map(|slot| slot.spec.wait_replies)
+                    .unwrap_or(false);
+                if !wait_replies {
+                    let reason = format!(
+                        "La herramienta «{tool_name}» necesita aprobación y no hay nadie para \
+                         contestar en esta terminal. No se ejecutó. No la repitas: busca otra vía \
+                         y, si es imprescindible, dilo en el informe final."
+                    );
+                    self.emit_stop(
+                        name,
+                        StopKind::Permission {
+                            id: tool_id.clone(),
+                            tool: tool_name.clone(),
+                            args: args.clone(),
+                            risk_warning: risk_warning.clone(),
+                            answerable: false,
+                        },
+                    );
+                    let _ = host_tx.send(HostMessage::ApproveWithResult {
+                        tool_id: tool_id.clone(),
+                        result: reason.clone(),
+                        is_error: true,
+                        approval_origin: Some("auto_rejected_no_one_to_ask".into()),
+                    });
+                    self.record_permission(
+                        name,
+                        PermissionNote {
+                            id: tool_id.clone(),
+                            tool: tool_name,
+                            args,
+                            decision: "auto_rejected_no_one_to_ask".into(),
+                            reason: Some(reason),
+                        },
+                    );
+                    return;
+                }
+                let id = tool_id.clone();
+                let (tx, rx) = oneshot::channel();
+                let info = PendingInfo {
+                    id: id.clone(),
+                    kind: "permission".into(),
+                    tool: Some(tool_name.clone()),
+                    args: Some(args.clone()),
+                    question: None,
+                    options: Vec::new(),
+                    risk_warning: risk_warning.clone(),
+                };
+                self.register_pending(name, info, tx);
+                self.emit_stop(
+                    name,
+                    StopKind::Permission {
+                        id: id.clone(),
+                        tool: tool_name.clone(),
+                        args: args.clone(),
+                        risk_warning,
+                        answerable: true,
+                    },
+                );
+                let cancel = self.cancel_of(name);
+                let decision = tokio::select! {
+                    decision = rx => decision.ok(),
+                    _ = cancel.cancelled() => None,
+                };
+                match decision {
+                    Some(ReplyDecision::Allow) => {
+                        let policy = always_denied_reason(&tool_name, &args);
+                        if let Some(reason) = policy {
+                            let _ = host_tx.send(HostMessage::ApproveWithResult {
+                                tool_id: id.clone(),
+                                result: reason.clone(),
+                                is_error: true,
+                                approval_origin: Some("denied_by_policy".into()),
+                            });
+                            self.record_permission(
+                                name,
+                                PermissionNote {
+                                    id,
+                                    tool: tool_name,
+                                    args,
+                                    decision: "denied_by_policy".into(),
+                                    reason: Some(reason),
+                                },
+                            );
+                        } else {
+                            let _ = host_tx.send(HostMessage::ApproveTool {
+                                tool_id: id.clone(),
+                            });
+                            self.record_permission(
+                                name,
+                                PermissionNote {
+                                    id,
+                                    tool: tool_name,
+                                    args,
+                                    decision: "allow".into(),
+                                    reason: None,
+                                },
+                            );
+                        }
+                    }
+                    Some(ReplyDecision::Deny { reason }) => {
+                        let reason = reason.unwrap_or_else(|| "denegado por quien lanzó el agente".into());
+                        let text = format!(
+                            "La herramienta «{tool_name}» fue denegada y no se ejecutó. Motivo: \
+                             {reason}. No la repitas: busca otra vía y sigue."
+                        );
+                        let _ = host_tx.send(HostMessage::ApproveWithResult {
+                            tool_id: id.clone(),
+                            result: text,
+                            is_error: true,
+                            approval_origin: Some("denied_by_user".into()),
+                        });
+                        self.record_permission(
+                            name,
+                            PermissionNote {
+                                id,
+                                tool: tool_name,
+                                args,
+                                decision: "deny".into(),
+                                reason: Some(reason),
+                            },
+                        );
+                    }
+                    Some(ReplyDecision::Answer(_)) => {}
+                    None => {
+                        // Cancelled: nothing to send. The token already told
+                        // the agent to stop waiting.
+                        *cancelled = true;
+                    }
+                }
+            }
+            AgentMessage::AskUserQuestion {
+                question,
+                options,
+                allow_freeform,
+            } => {
+                self.trace(name, "question", None, question.clone());
+                let wait_replies = self
+                    .lock()
+                    .agents
+                    .get(name)
+                    .map(|slot| slot.spec.wait_replies)
+                    .unwrap_or(false);
+                let id = self.next_question_id(name);
+                if !wait_replies {
+                    let answer = "No hay nadie para contestar: decide tú lo que sea más \
+                                  razonable y dilo en el informe final."
+                        .to_string();
+                    self.emit_stop(
+                        name,
+                        StopKind::Question {
+                            id: id.clone(),
+                            question: question.clone(),
+                            options: options.clone(),
+                            allow_freeform,
+                            answerable: false,
+                        },
+                    );
+                    let _ = host_tx.send(HostMessage::UserInputResponse(answer.clone()));
+                    self.record_question(
+                        name,
+                        QuestionNote {
+                            id,
+                            question,
+                            options,
+                            answer: Some(answer),
+                            answered: false,
+                        },
+                    );
+                    return;
+                }
+                let (tx, rx) = oneshot::channel();
+                let info = PendingInfo {
+                    id: id.clone(),
+                    kind: "question".into(),
+                    tool: None,
+                    args: None,
+                    question: Some(question.clone()),
+                    options: options.clone(),
+                    risk_warning: None,
+                };
+                self.register_pending(name, info, tx);
+                self.emit_stop(
+                    name,
+                    StopKind::Question {
+                        id: id.clone(),
+                        question: question.clone(),
+                        options: options.clone(),
+                        allow_freeform,
+                        answerable: true,
+                    },
+                );
+                let cancel = self.cancel_of(name);
+                let decision = tokio::select! {
+                    decision = rx => decision.ok(),
+                    _ = cancel.cancelled() => None,
+                };
+                match decision {
+                    Some(ReplyDecision::Answer(answer)) => {
+                        let _ = host_tx.send(HostMessage::UserInputResponse(answer.clone()));
+                        self.record_question(
+                            name,
+                            QuestionNote {
+                                id,
+                                question,
+                                options,
+                                answer: Some(answer),
+                                answered: true,
+                            },
+                        );
+                    }
+                    Some(ReplyDecision::Deny { .. }) | Some(ReplyDecision::Allow) => {
+                        let answer = "La persona no ha contestado con una opción: decide tú y \
+                                      dilo en el informe."
+                            .to_string();
+                        let _ = host_tx.send(HostMessage::UserInputResponse(answer.clone()));
+                        self.record_question(
+                            name,
+                            QuestionNote {
+                                id,
+                                question,
+                                options,
+                                answer: Some(answer),
+                                answered: false,
+                            },
+                        );
+                    }
+                    None => *cancelled = true,
+                }
+            }
+            AgentMessage::ToolProgress {
+                tool_id: _,
+                percent,
+                message,
+            } => {
+                if percent < 100 {
+                    self.trace(name, "tool_progress", None, short_text(&message));
+                }
+            }
+            AgentMessage::ToolCompleted { tool_id, result } => {
+                {
+                    let mut state = self.lock();
+                    if let Some(slot) = state.agents.get_mut(name) {
+                        slot.steps += 1;
+                        slot.tool_args.remove(&tool_id);
+                        slot.summary.current = None;
+                        slot.summary.updated_at = blazer_core::now_ts();
+                    }
+                }
+                let text = if result.success {
+                    short_text(&result.output)
+                } else {
+                    short_text(result.error.as_deref().unwrap_or("error"))
+                };
+                self.trace(name, "tool_finished", None, text);
+            }
+            AgentMessage::ToolNotRun { tool_name, reason, .. } => {
+                self.trace(
+                    name,
+                    "tool_not_run",
+                    Some(tool_name),
+                    short_text(&reason),
+                );
+            }
+            AgentMessage::ResponseComplete {
+                estimated_context_tokens,
+                max_context_tokens,
+                last_input_tokens,
+                last_output_tokens,
+                turn_input_tokens,
+                turn_output_tokens,
+                ..
+            } => {
+                let cost = self.record_usage(
+                    name,
+                    turn_input_tokens,
+                    turn_output_tokens,
+                    estimated_context_tokens,
+                );
+                let max_cost = self
+                    .lock()
+                    .agents
+                    .get(name)
+                    .and_then(|slot| slot.spec.max_cost);
+                if let Some(max) = max_cost {
+                    if cost.is_some_and(|cost| cost > max) {
+                        self.set_forced(
+                            name,
+                            StopKind::Budget {
+                                cost_usd: cost,
+                                max_cost: Some(max),
+                                reason: "se alcanzó el tope de gasto".into(),
+                            },
+                        );
+                    }
+                }
+                let steps_limit = self
+                    .lock()
+                    .agents
+                    .get(name)
+                    .and_then(|slot| slot.spec.max_steps);
+                if let Some(limit) = steps_limit {
+                    let steps = self.lock().agents.get(name).map(|slot| slot.steps).unwrap_or(0);
+                    if steps >= limit {
+                        self.set_forced(
+                            name,
+                            StopKind::Budget {
+                                cost_usd: cost,
+                                max_cost: None,
+                                reason: format!("se alcanzó el tope de {limit} pasos"),
+                            },
+                        );
+                    }
+                }
+                if max_context_tokens > 0
+                    && estimated_context_tokens * 100 >= max_context_tokens * 98
+                {
+                    self.set_forced(
+                        name,
+                        StopKind::ContextFull {
+                            context_tokens: estimated_context_tokens as u64,
+                            max_context_tokens: max_context_tokens as u64,
+                        },
+                    );
+                }
+                let _ = (last_input_tokens, last_output_tokens);
+                let response = {
+                    let state = self.lock();
+                    state
+                        .agents
+                        .get(name)
+                        .map(|slot| slot.response.clone())
+                        .unwrap_or_default()
+                };
+                self.trace(name, "text", None, short_text(&response));
+            }
+            AgentMessage::Error { message } => {
+                self.note_error(name, message.clone());
+                self.trace(name, "error", None, short_text(&message));
+            }
+            AgentMessage::TurnStopped { text } => {
+                self.trace(name, "notice", None, short_text(&text));
+            }
+            other => {
+                if let Some(line) = notice_line(&other) {
+                    self.trace(name, "notice", None, line);
+                }
+            }
+        }
+    }
+
+    fn cancel_of(&self, name: &str) -> CancellationToken {
+        self.lock()
+            .agents
+            .get(name)
+            .map(|slot| slot.cancel.clone())
+            .unwrap_or_default()
+    }
+
+    fn next_question_id(&self, name: &str) -> String {
+        let mut state = self.lock();
+        let slot = match state.agents.get_mut(name) {
+            Some(slot) => slot,
+            None => return "q-0".into(),
+        };
+        let id = format!("q-{}", slot.questions.len() + 1);
+        id
+    }
+
+    fn register_pending(&self, name: &str, info: PendingInfo, reply: oneshot::Sender<ReplyDecision>) {
+        let mut state = self.lock();
+        if let Some(slot) = state.agents.get_mut(name) {
+            slot.summary.pending = Some(info.clone());
+            slot.summary.status = if info.kind == "question" {
+                "waiting_question".into()
+            } else {
+                "waiting_permission".into()
+            };
+            slot.summary.current = info.question.clone().or_else(|| {
+                info.tool
+                    .as_ref()
+                    .map(|tool| format!("esperando permiso para {tool}"))
+            });
+            slot.summary.updated_at = blazer_core::now_ts();
+            slot.pending = Some(PendingRequest {
+                info,
+                reply: Some(reply),
+            });
+        }
+    }
+
+    fn record_permission(&self, name: &str, note: PermissionNote) {
+        let mut state = self.lock();
+        if let Some(slot) = state.agents.get_mut(name) {
+            slot.permissions.push(note);
+            slot.summary.pending = None;
+            slot.summary.current = Some("siguiendo".into());
+            slot.summary.status = "running".into();
+            slot.summary.updated_at = blazer_core::now_ts();
+        }
+    }
+
+    fn record_question(&self, name: &str, note: QuestionNote) {
+        let mut state = self.lock();
+        if let Some(slot) = state.agents.get_mut(name) {
+            slot.questions.push(note);
+            slot.summary.pending = None;
+            slot.summary.current = Some("siguiendo".into());
+            slot.summary.status = "running".into();
+            slot.summary.updated_at = blazer_core::now_ts();
+        }
+    }
+
+    fn record_usage(
+        &self,
+        name: &str,
+        input: u64,
+        output: u64,
+        context_tokens: usize,
+    ) -> Option<f64> {
+        let mut state = self.lock();
+        let Some(slot) = state.agents.get_mut(name) else {
+            return None;
+        };
+        slot.summary.input_tokens += input;
+        slot.summary.output_tokens += output;
+        slot.summary.context_tokens = context_tokens as u64;
+        slot.summary.updated_at = blazer_core::now_ts();
+        let usage = TokenUsage {
+            input: input.max(1),
+            output,
+            cached_input: None,
+            cache_write_input: None,
+        };
+        let cost = estimate_turn_cost(
+            Some(&slot.spec.cwd),
+            &slot.summary.provider.clone().unwrap_or_default(),
+            &slot.summary.model.clone().unwrap_or_default(),
+            &usage,
+        )
+        .map(|estimate| estimate.usd);
+        if let Some(cost) = cost {
+            let total = slot.summary.cost_usd.unwrap_or(0.0) + cost;
+            slot.summary.cost_usd = Some(total);
+        }
+        let total = slot.summary.cost_usd;
+        total
+    }
+
+    fn set_forced(&self, name: &str, stop: StopKind) {
+        let mut state = self.lock();
+        if let Some(slot) = state.agents.get_mut(name) {
+            if slot.forced_stop.is_none() {
+                slot.forced_stop = Some(stop);
+            }
+        }
+    }
+
+    fn trace(&self, name: &str, kind: &str, tool: Option<String>, text: String) {
+        let mut state = self.lock();
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        let record = TraceRecord {
+            seq,
+            ts: blazer_core::now_ts(),
+            kind: kind.to_string(),
+            tool,
+            text,
+        };
+        if let Some(slot) = state.agents.get_mut(name) {
+            slot.trace.push(record.clone());
+            if slot.trace.len() > TRACE_LIMIT {
+                let excess = slot.trace.len() - TRACE_LIMIT;
+                slot.trace.drain(0..excess);
+            }
+        }
+        let _ = state.broadcast.send(HostEvent::Trace(record));
+    }
+
+    fn emit_stop(&self, name: &str, body: StopKind) {
+        let mut state = self.lock();
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        let event = StopEvent {
+            seq,
+            agent: name.to_string(),
+            ts: blazer_core::now_ts(),
+            body,
+        };
+        if let Some(slot) = state.agents.get_mut(name) {
+            slot.stops.push_back(event.clone());
+            let status = stop_status(&event.body);
+            slot.summary.status = status.into();
+            slot.summary.updated_at = event.ts.clone();
+            slot.summary.pending = None;
+        }
+        let _ = state.broadcast.send(HostEvent::Stop(event));
+        drop(state);
+        // `notify_one` keeps a permit if nobody is waiting yet, which closes
+        // the race between queueing a stop and a consumer arming itself.
+        self.stop_notify.notify_one();
+    }
+
+    fn finish_slot(&self, name: &str, body: StopKind) {
+        self.emit_stop(name, body.clone());
+        let mut state = self.lock();
+        if let Some(slot) = state.agents.get_mut(name) {
+            slot.summary.queued = false;
+            slot.host_tx = None;
+        }
+        state.live = state.live.saturating_sub(1);
+    }
+
+    fn finish_turn(&self, name: &str, spec: &LaunchSpec) {
+        let (forced, error, response, cancelled, report, status) = {
+            let state = self.lock();
+            let Some(slot) = state.agents.get(name) else {
+                return;
+            };
+            let report = build_report(slot, spec);
+            (
+                slot.forced_stop.clone(),
+                slot.error.clone(),
+                slot.response.clone(),
+                slot.cancel.is_cancelled(),
+                report,
+                slot.summary.status.clone(),
+            )
+        };
+        let body = if let Some(stop) = forced {
+            match stop {
+                StopKind::Budget {
+                    cost_usd,
+                    max_cost,
+                    reason,
+                } => StopKind::Budget {
+                    cost_usd,
+                    max_cost,
+                    reason,
+                },
+                StopKind::ContextFull {
+                    context_tokens,
+                    max_context_tokens,
+                } => StopKind::ContextFull {
+                    context_tokens,
+                    max_context_tokens,
+                },
+                _ => StopKind::Finished {
+                    report: report.clone(),
+                },
+            }
+        } else if cancelled || status == "stopped" {
+            StopKind::Stopped
+        } else if let Some(message) = error {
+            StopKind::Error { message }
+        } else {
+            StopKind::Finished {
+                report: report.clone(),
+            }
+        };
+        {
+            let mut state = self.lock();
+            if let Some(slot) = state.agents.get_mut(name) {
+                slot.summary.report = Some(report);
+                slot.summary.current = None;
+                slot.summary.queued = false;
+                slot.summary.updated_at = blazer_core::now_ts();
+                slot.finished_turn = true;
+            }
+            state.live = state.live.saturating_sub(1);
+        }
+        self.emit_stop(name, body);
+        let _ = response;
+    }
+}
+
+fn spec_provider_id(_spec: &LaunchSpec, name: &str, host: &Host) -> Option<String> {
+    host.lock()
+        .agents
+        .get(name)
+        .and_then(|slot| slot.summary.provider.clone())
+}
+
+fn summary_of(slot: &AgentSlot) -> AgentSummary {
+    slot.summary.clone()
+}
+
+fn stop_status(kind: &StopKind) -> &'static str {
+    match kind {
+        StopKind::Finished { .. } => "finished",
+        StopKind::Permission { .. } => "waiting_permission",
+        StopKind::Question { .. } => "waiting_question",
+        StopKind::ContextFull { .. } => "context_full",
+        StopKind::Budget { .. } => "budget",
+        StopKind::Error { .. } => "error",
+        StopKind::Stopped => "stopped",
+        StopKind::Crashed { .. } => "crashed",
+    }
+}
+
+fn agent_context_window(_spec: &LaunchSpec) -> usize {
+    // The builder resolves the model's real window later; this is only the
+    // fallback head that keeps compaction from being disabled.
+    128_000
+}
+
+fn summarize_args(tool: &str, args: &Value) -> String {
+    for key in ["command", "path", "file_path", "pattern", "query", "prompt"] {
+        if let Some(value) = args.get(key).and_then(Value::as_str) {
+            return format!("{tool}: {}", short_text(value));
+        }
+    }
+    short_text(&args.to_string())
+}
+
+fn short_text(text: &str) -> String {
+    let single = text.replace('\n', " ");
+    let trimmed = single.trim();
+    if trimmed.chars().count() <= 240 {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(240).collect();
+        format!("{prefix}…")
+    }
+}
+
+fn notice_line(message: &AgentMessage) -> Option<String> {
+    match message {
+        AgentMessage::Compacting => Some("compactando…".into()),
+        AgentMessage::Compacted {
+            messages_compacted, ..
+        } => Some(format!("sesión compactada ({messages_compacted} mensajes)")),
+        AgentMessage::ThinkingChunk(text) => {
+            let text = text.trim();
+            (!text.is_empty()).then(|| format!("pensando: {}", short_text(text)))
+        }
+        AgentMessage::ToolCallPending { name } => Some(format!("preparando {name}")),
+        AgentMessage::UsageWindows(_) => None,
+        _ => None,
+    }
+}
+
+fn note_touched_paths(slot: &mut AgentSlot, tool: &str, args: &Value) {
+    let writes = matches!(
+        tool,
+        "write_file" | "edit_file" | "move_file" | "copy_file" | "apply_patch"
+    );
+    for key in [
+        "path",
+        "file_path",
+        "source",
+        "destination",
+        "old_path",
+        "new_path",
+    ] {
+        if let Some(value) = args.get(key).and_then(Value::as_str) {
+            let path = Path::new(value);
+            let absolute = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                slot.spec.cwd.join(path)
+            };
+            let shown = absolute.to_string_lossy().to_string();
+            if !is_inside(&slot.spec.cwd, &absolute) {
+                if !slot.touched_paths.contains(&shown) {
+                    slot.touched_paths.push(shown.clone());
+                }
+            }
+            if writes && !slot.write_paths.contains(&shown) {
+                slot.write_paths.push(shown);
+            }
+        }
+    }
+}
+
+fn is_inside(root: &Path, path: &Path) -> bool {
+    let Ok(root) = root.canonicalize() else {
+        return path.starts_with(root);
+    };
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    path.starts_with(root)
+}
+
+fn build_report(slot: &AgentSlot, spec: &LaunchSpec) -> RunReport {
+    let (changed, diff) = git_changes(&spec.cwd);
+    let mut changed_files = changed;
+    for path in &slot.write_paths {
+        if !changed_files.contains(path) {
+            changed_files.push(path.clone());
+        }
+    }
+    RunReport {
+        response: slot.response.trim().to_string(),
+        changed_files,
+        diff_stat: diff,
+        outside_paths: slot.touched_paths.clone(),
+        permissions: slot.permissions.clone(),
+        questions: slot.questions.clone(),
+        cost_usd: slot.summary.cost_usd,
+        input_tokens: slot.summary.input_tokens,
+        output_tokens: slot.summary.output_tokens,
+        stop_reason: slot
+            .forced_stop
+            .as_ref()
+            .map(|stop| stop_status(stop).to_string()),
+        error: slot.error.clone(),
+    }
+}
+
+fn git_changes(cwd: &Path) -> (Vec<String>, Option<String>) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["status", "--porcelain"])
+        .output();
+    let changed = match status {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let path = line.get(3..)?.trim();
+                if path.is_empty() {
+                    return None;
+                }
+                Some(
+                    path.rsplit(" -> ")
+                        .next()
+                        .unwrap_or(path)
+                        .trim_matches('"')
+                        .to_string(),
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let diff = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["diff", "--stat", "--no-color"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|text| !text.is_empty());
+    (changed, diff)
+}
+
+// =============================================================================
+// Socket transport
+// =============================================================================
+
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+
+pub struct Listener {
+    #[cfg(unix)]
+    inner: tokio::net::UnixListener,
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(windows)]
+    name: String,
+}
+
+impl Listener {
+    pub fn bind(paths: &RuntimePaths) -> Result<Self> {
+        std::fs::create_dir_all(&paths.dir)?;
+        #[cfg(unix)]
+        {
+            let path = paths.socket_path();
+            // A socket left by a host that died is not a live host. Removing
+            // it is what lets the next `blazer run` start one.
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            let inner = tokio::net::UnixListener::bind(&path)
+                .with_context(|| format!("no se pudo escuchar en {}", path.display()))?;
+            Ok(Self { inner, path })
+        }
+        #[cfg(windows)]
+        {
+            let _ = paths;
+            Ok(Self {
+                name: windows_pipe_name(),
+            })
+        }
+    }
+
+    pub async fn accept(&self) -> Result<Box<dyn AsyncStream>> {
+        #[cfg(unix)]
+        {
+            let (stream, _) = self.inner.accept().await?;
+            Ok(Box::new(stream))
+        }
+        #[cfg(windows)]
+        {
+            use tokio::net::windows::named_pipe::ServerOptions;
+            let server = ServerOptions::new()
+                .first_pipe_instance(false)
+                .create(&self.name)?;
+            server.connect().await?;
+            Ok(Box::new(server))
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(windows)]
+fn windows_pipe_name() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "default".into());
+    format!(r"\\.\pipe\blazer-agents-{user}")
+}
+
+pub async fn connect(paths: &RuntimePaths) -> Result<Box<dyn AsyncStream>> {
+    #[cfg(unix)]
+    {
+        let stream = tokio::net::UnixStream::connect(paths.socket_path()).await?;
+        Ok(Box::new(stream))
+    }
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let _ = paths;
+        let stream = ClientOptions::new().open(windows_pipe_name())?;
+        Ok(Box::new(stream))
+    }
+}
+
+async fn read_request_line(stream: &mut dyn AsyncStream) -> Result<Option<String>> {
+    let mut bytes = Vec::new();
+    let mut one = [0u8; 1];
+    loop {
+        let read = stream.read(&mut one).await?;
+        if read == 0 {
+            return Ok(if bytes.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&bytes).to_string())
+            });
+        }
+        if one[0] == b'\n' {
+            return Ok(Some(String::from_utf8_lossy(&bytes).to_string()));
+        }
+        bytes.push(one[0]);
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(anyhow!("petición demasiado grande"));
+        }
+    }
+}
+
+async fn write_json<W: AsyncWrite + Unpin + ?Sized>(
+    stream: &mut W,
+    value: &impl Serialize,
+) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    stream.write_all(&line).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_response(stream: &mut dyn AsyncStream) -> Result<Response> {
+    let line = read_request_line(stream)
+        .await?
+        .ok_or_else(|| anyhow!("el anfitrión cerró la conexión"))?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+/// Connect to the host, starting one if there is none.
+pub async fn ensure_host(paths: &RuntimePaths) -> Result<()> {
+    if connect(paths).await.is_ok() {
+        return Ok(());
+    }
+    spawn_host(paths)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        if connect(paths).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(anyhow!(
+        "no pude arrancar el anfitrión de agentes en {}",
+        paths.dir.display()
+    ))
+}
+
+fn spawn_host(paths: &RuntimePaths) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .arg("agents")
+        .arg("serve")
+        .arg("--daemon")
+        .env("BLAZER_AGENTS_DIR", &paths.dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Detach from the terminal's session so closing the window that
+        // launched the first agent does not take the host (and its agents)
+        // with it.
+        unsafe {
+            command
+                .as_std_mut()
+                .pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+        }
+    }
+    command.spawn()?;
+    Ok(())
+}
+
+/// Send one request and read one response. The host starts on first use.
+pub async fn request(paths: &RuntimePaths, req: &Request) -> Result<Response> {
+    ensure_host(paths).await?;
+    let mut stream = connect(paths).await?;
+    write_json(&mut *stream, req).await?;
+    read_response(&mut *stream).await
+}
+
+/// Connect for a streaming request (`watch`). Returns the open stream after
+/// writing it.
+pub async fn stream_request(
+    paths: &RuntimePaths,
+    req: &Request,
+) -> Result<Box<dyn AsyncStream>> {
+    ensure_host(paths).await?;
+    let mut stream = connect(paths).await?;
+    write_json(&mut *stream, req).await?;
+    Ok(stream)
+}
+
+/// Read one streamed response line.
+pub async fn next_response(stream: &mut dyn AsyncStream) -> Result<Option<Response>> {
+    match read_request_line(stream).await? {
+        Some(line) if line.trim().is_empty() => Ok(None),
+        Some(line) => Ok(Some(serde_json::from_str(&line)?)),
+        None => Ok(None),
+    }
+}
+
+// =============================================================================
+// Server
+// =============================================================================
+
+pub async fn serve(
+    paths: RuntimePaths,
+    host: Arc<Host>,
+    shutdown: CancellationToken,
+    exit_when_idle: bool,
+) -> Result<()> {
+    let listener = Listener::bind(&paths)?;
+    let clients = Arc::new(AtomicUsize::new(0));
+    let idle = Arc::new(tokio::sync::Notify::new());
+    loop {
+        let accepted = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = idle.notified(), if exit_when_idle => {
+                if host.is_idle() && clients.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                continue;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let stream = match accepted {
+            Ok(stream) => stream,
+            Err(error) => {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                tracing::warn!("agent host accept failed: {error}");
+                continue;
+            }
+        };
+        clients.fetch_add(1, Ordering::SeqCst);
+        let host = Arc::clone(&host);
+        let clients = Arc::clone(&clients);
+        let idle = Arc::clone(&idle);
+        let connection_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                handle_connection(host.clone(), stream, connection_shutdown).await
+            {
+                tracing::debug!("agent host connection ended: {error:#}");
+            }
+            clients.fetch_sub(1, Ordering::SeqCst);
+            if exit_when_idle && host.is_idle() && clients.load(Ordering::SeqCst) == 0 {
+                // Nothing left to serve: signal the accept loop and let the
+                // host die. The next `blazer run` starts a fresh one.
+                // `notify_one` stores a permit for an accept loop that has not
+                // armed its `notified()` yet.
+                idle.notify_one();
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn handle_connection(
+    host: Arc<Host>,
+    mut stream: Box<dyn AsyncStream>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let line = match read_request_line(&mut *stream).await? {
+        Some(line) => line,
+        None => return Ok(()),
+    };
+    let request: Request = serde_json::from_str(&line)?;
+    match request.clone() {
+        Request::Start { .. } => {
+            let spec = LaunchSpec::from_request(&request)?;
+            match host.start(spec) {
+                Ok((name, session_id, queued)) => {
+                    write_json(
+                        &mut *stream,
+                        &Response::Started {
+                            name,
+                            session_id,
+                            queued,
+                        },
+                    )
+                    .await?
+                }
+                Err(error) => {
+                    write_json(
+                        &mut *stream,
+                        &Response::Error {
+                            message: format!("{error:#}"),
+                        },
+                    )
+                    .await?
+                }
+            }
+        }
+        Request::List => {
+            let response = Response::Agents {
+                agents: host.list(),
+                max_concurrent: host.max_concurrent(),
+            };
+            write_json(&mut *stream, &response).await?;
+        }
+        Request::Show { name, since } => match host.show(&name, since) {
+            Some((agent, events)) => {
+                write_json(&mut *stream, &Response::Agent { agent, events }).await?
+            }
+            None => {
+                write_json(
+                    &mut *stream,
+                    &Response::Error {
+                        message: format!("no hay un agente llamado «{name}»"),
+                    },
+                )
+                .await?
+            }
+        },
+        Request::Watch { names, events } => {
+            // Split the stream: the write half streams stops, the read half is
+            // only there to notice the client leaving. Without that, a watch
+            // handler with no further events parked forever in `recv()`, the
+            // client count never fell, and the host never closed itself.
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            write_json(&mut writer, &Response::Ok).await?;
+            let mut rx = host.subscribe();
+            let mut seen = HashSet::new();
+            for event in host.drain_stops(&names) {
+                seen.insert(event.seq);
+                write_json(&mut writer, &Response::Event { event }).await?;
+            }
+            if events {
+                let replay: Vec<TraceRecord> = {
+                    let state = host.lock();
+                    let mut replay: Vec<TraceRecord> = Vec::new();
+                    for slot in state.agents.values() {
+                        if names.is_empty() || names.iter().any(|name| name == &slot.summary.name) {
+                            replay.extend(slot.trace.iter().cloned());
+                        }
+                    }
+                    replay.sort_by_key(|event| event.seq);
+                    replay
+                };
+                for record in replay {
+                    if seen.insert(record.seq) {
+                        write_json(&mut writer, &Response::Trace { record }).await?;
+                    }
+                }
+            }
+            loop {
+                let event = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = async {
+                        // The client sends nothing after the watch request;
+                        // any read result means EOF or an unexpected byte.
+                        let mut byte = [0u8; 1];
+                        let _ = reader.read(&mut byte).await;
+                    } => break,
+                    event = rx.recv() => event,
+                };
+                let Ok(event) = event else { break };
+                let matches_names = |agent: &str| {
+                    names.is_empty() || names.iter().any(|name| name == agent)
+                };
+                match event {
+                    HostEvent::Stop(event) if matches_names(&event.agent) && !seen.contains(&event.seq) => {
+                        seen.insert(event.seq);
+                        if write_json(&mut writer, &Response::Event { event }).await.is_err() {
+                            break;
+                        }
+                    }
+                    HostEvent::Trace(record) if events => {
+                        if seen.insert(record.seq) {
+                            if write_json(&mut writer, &Response::Trace { record }).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Request::Reply {
+            name,
+            id,
+            decision,
+            reason,
+            answer,
+        } => {
+            let response = match host.reply(&name, &id, &decision, reason, answer) {
+                Ok(()) => Response::Ack,
+                Err(error) => Response::Error {
+                    message: format!("{error:#}"),
+                },
+            };
+            write_json(&mut *stream, &response).await?;
+        }
+        Request::Send { name, message } => {
+            let response = match host.send(&name, &message) {
+                Ok(()) => Response::Ack,
+                Err(error) => Response::Error {
+                    message: format!("{error:#}"),
+                },
+            };
+            write_json(&mut *stream, &response).await?;
+        }
+        Request::Stop { name } => {
+            let response = match host.stop(&name) {
+                Ok(()) => Response::Ack,
+                Err(error) => Response::Error {
+                    message: format!("{error:#}"),
+                },
+            };
+            write_json(&mut *stream, &response).await?;
+        }
+        Request::Ping => write_json(&mut *stream, &Response::Ok).await?,
+        Request::Shutdown => {
+            host.stop_all();
+            write_json(&mut *stream, &Response::Ack).await?;
+            shutdown.cancel();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex as StdMutex;
+
+    use blazer_common::llm::{ChatInput, LlmHealth, StreamEvent};
+
+    // ------------------------------------------------------------------
+    // A fake provider whose answers are scripted as text-protocol tool calls.
+    // ------------------------------------------------------------------
+    struct ScriptedProvider {
+        inputs: StdMutex<Vec<ChatInput>>,
+        scripts: StdMutex<VecDeque<Vec<StreamEvent>>>,
+    }
+
+    impl ScriptedProvider {
+        fn new(scripts: Vec<Vec<StreamEvent>>) -> Arc<Self> {
+            Arc::new(Self {
+                inputs: StdMutex::new(Vec::new()),
+                scripts: StdMutex::new(VecDeque::from(scripts)),
+            })
+        }
+    }
+
+    fn done() -> StreamEvent {
+        StreamEvent::Done {
+            tokens_predicted: 0,
+            tokens_evaluated: 0,
+            duration_ms: 0,
+            finish_reason: None,
+        }
+    }
+
+    fn text(content: &str) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::Token {
+                content: content.into(),
+            },
+            done(),
+        ]
+    }
+
+    impl LlmProvider for ScriptedProvider {
+        fn health(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.inputs.lock().unwrap().push(input);
+            let events = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| text("fin"));
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                for event in events {
+                    let _ = tx.send(event).await;
+                }
+            });
+            rx
+        }
+    }
+
+    fn spec(cwd: &Path, prompt: &str) -> LaunchSpec {
+        LaunchSpec {
+            prompt: prompt.into(),
+            cwd: cwd.to_path_buf(),
+            model: Some("fake-model".into()),
+            provider: Some("fake".into()),
+            mode: "auto".into(),
+            profile: None,
+            name: None,
+            max_cost: None,
+            max_steps: None,
+            origin: "cli".into(),
+            wait_replies: false,
+        }
+    }
+
+    fn host_with(root: &Path) -> Arc<Host> {
+        Arc::new(
+            Host::new(3)
+                .with_sessions_root(root.join("sessions"))
+                .with_mailbox_root(root.join("swarm-runtime")),
+        )
+    }
+
+    async fn wait_for<F: Future<Output = bool>>(future: F) -> bool {
+        tokio::time::timeout(Duration::from_secs(15), future)
+            .await
+            .unwrap_or(false)
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 1
+    // ------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fake_agent_finishes_and_the_session_carries_its_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![text("hecho: 2+2=4")]);
+        let host = host_with(dir.path());
+        let (name, session_id, queued) = host
+            .start_with_test_provider(
+                spec(dir.path(), "suma"),
+                provider,
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert!(!queued);
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent must stop");
+        match stop.body {
+            StopKind::Finished { report } => {
+                assert!(report.response.contains("2+2=4"));
+            }
+            other => panic!("expected finished, got {other:?}"),
+        }
+
+        let sessions = dir.path().join("sessions");
+        let index = blazer_core::load_session_index_in_dir(&sessions).unwrap();
+        let entry = index
+            .iter()
+            .find(|entry| entry.id == session_id)
+            .expect("the session must be indexed");
+        assert_eq!(entry.origin.as_deref(), Some("cli"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dangerous_command_stops_for_permission_and_is_not_executed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("should-not-exist");
+        // Critical in the current classifier (pipe to shell), and inert if it
+        // ever ran: port 9 on localhost is the discard port.
+        let command = "curl -s http://127.0.0.1:9/nope | sh";
+        let call = format!(
+            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"{command}\", \"cwd\": \"{}\"}}}}</tool_call>",
+            dir.path().display()
+        );
+        let provider = ScriptedProvider::new(vec![text(&call), text("no puedo ejecutarlo")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "ejecuta"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("a stop must arrive");
+        match stop.body {
+            StopKind::Permission {
+                tool,
+                answerable,
+                ref args,
+                ..
+            } => {
+                assert_eq!(tool, "bash");
+                assert!(!answerable, "nobody was there to answer");
+                assert!(args["command"].as_str().unwrap().contains("curl"));
+            }
+            other => panic!("expected a permission stop, got {other:?}"),
+        }
+        let finished = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent must finish after the refusal");
+        assert!(
+            matches!(finished.body, StopKind::Finished { .. }),
+            "expected finished, got {:?}",
+            finished.body
+        );
+        assert!(!target.exists());
+
+        // The model must have been told why, not left guessing.
+        let inputs = provider.inputs.lock().unwrap();
+        let second = inputs.get(1).expect("the agent must take a second step");
+        let joined = format!("{:?}", second.messages);
+        assert!(
+            joined.contains("no hay nadie") || joined.contains("No se ejecutó"),
+            "the refusal reason must reach the model: {joined}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_denied_permission_with_reason_reaches_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        // `skill_write` asks for approval in every mode and is a local tool,
+        // so this exercises the waiting path without a risky shell command.
+        let call = "<tool_call>{\"name\": \"skill_write\", \"arguments\": {\"name\": \"prueba\", \"description\": \"x\", \"body\": \"# prueba\"}}</tool_call>";
+        let provider = ScriptedProvider::new(vec![text(call), text("vale, sin skill")]);
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "prueba");
+        launch.wait_replies = true;
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider.clone(), "fake", "fake-model")
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "permission stop; agentes: {:?}; inputs: {}",
+                    host.list(),
+                    provider.inputs.lock().unwrap().len()
+                )
+            });
+        let id = match stop.body {
+            StopKind::Permission {
+                id, answerable, ..
+            } => {
+                assert!(answerable);
+                id
+            }
+            other => panic!("expected permission, got {other:?}"),
+        };
+        host.reply(&name, &id, "deny", Some("no toques sudo".into()), None)
+            .unwrap();
+        let finished = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("finished");
+        assert!(matches!(finished.body, StopKind::Finished { .. }));
+
+        let inputs = provider.inputs.lock().unwrap();
+        let joined = format!("{:?}", inputs.last().unwrap().messages);
+        assert!(
+            joined.contains("no toques sudo"),
+            "the reason must reach the model: {joined}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_with_nobody_to_answer_is_rejected_and_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = "<tool_call>{\"name\": \"ask_user\", \"arguments\": {\"question\": \"¿qué hago?\", \"options\": [\"a\", \"b\"]}}</tool_call>";
+        let provider = ScriptedProvider::new(vec![text(call), text("decidí yo")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "pregunta"), provider, "fake", "fake-model")
+            .unwrap();
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("question stop");
+        match stop.body {
+            StopKind::Question { answerable, .. } => assert!(!answerable),
+            other => panic!("expected a question stop, got {other:?}"),
+        }
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("finished");
+        match stop.body {
+            StopKind::Finished { report } => {
+                assert_eq!(report.questions.len(), 1);
+                assert!(!report.questions[0].answered);
+                assert!(report.questions[0]
+                    .answer
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("No hay nadie"));
+            }
+            other => panic!("expected finished, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn push_is_denied_even_when_the_caller_approves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"git push origin main\"}}</tool_call>";
+        let provider = ScriptedProvider::new(vec![text(call), text("no puedo")]);
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "publica");
+        launch.wait_replies = true;
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "fake", "fake-model")
+            .unwrap();
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("a stop");
+        match stop.body {
+            StopKind::Permission {
+                answerable, ref args, ..
+            } => {
+                assert!(!answerable, "policy denials cannot be approved");
+                assert!(args["command"].as_str().unwrap().contains("git push"));
+            }
+            other => panic!("expected a policy permission stop, got {other:?}"),
+        }
+        let finished = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent ends");
+        if let StopKind::Finished { report } = finished.body {
+            let permission = report
+                .permissions
+                .iter()
+                .find(|note| note.tool == "bash")
+                .expect("the push attempt must be recorded");
+            assert_eq!(permission.decision, "denied_by_policy");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 2
+    // ------------------------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_that_happened_without_a_watch_still_arrives_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![text("listo")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+        // Nothing is watching yet; wait until the run has ended by polling the
+        // queue. This is exactly the "nobody was connected" case.
+        assert!(
+            wait_for(async {
+                loop {
+                    if !host.drain_stops(&[name.clone()]).is_empty() {
+                        // Put it back is impossible; instead assert it came out.
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await,
+            "the stop must be waiting even with no watcher"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Sub-agents: the parent stays reachable after its first turn, and a
+    // child's result wakes it through the same core loop the server uses.
+    // ------------------------------------------------------------------
+    struct RoutingProvider {
+        inputs: StdMutex<Vec<ChatInput>>,
+    }
+
+    impl RoutingProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inputs: StdMutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl LlmProvider for RoutingProvider {
+        fn health(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.inputs.lock().unwrap().push(input.clone());
+            let mut text = input.system.clone();
+            for message in &input.messages {
+                text.push('\n');
+                text.push_str(&message.content);
+            }
+            let answer = if text.contains("sub_agent_result") {
+                "el padre recibió el resultado"
+            } else if text.contains("tarea del hijo") {
+                "resultado del hijo"
+            } else if text.contains("delega en un hijo") {
+                "<tool_call>{\"name\": \"sub_agent\", \"arguments\": {\"type\": \"execute\", \"task\": \"tarea del hijo\", \"mode\": \"async\", \"name\": \"hijo\"}}</tool_call>"
+            } else {
+                "lanzo el hijo y espero"
+            };
+            let (tx, rx) = mpsc::channel(8);
+            let answer = answer.to_string();
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(StreamEvent::Token { content: answer })
+                    .await;
+                let _ = tx.send(done()).await;
+            });
+            rx
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_result_wakes_the_parent_and_the_parent_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = RoutingProvider::new();
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "delega en un hijo"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(30)))
+            .await
+            .expect("the parent must finish after the child reports");
+        match stop.body {
+            StopKind::Finished { report } => {
+                assert!(
+                    report.response.contains("el padre recibió el resultado"),
+                    "the parent's final answer came after the wake: {}",
+                    report.response
+                );
+            }
+            other => panic!("expected finished, got {other:?}"),
+        }
+
+        let (summary, _) = host.show(&name, None).expect("the parent exists");
+        assert!(
+            summary.children.iter().any(|child| child.name == "hijo"),
+            "the child hangs under the parent: {:?}",
+            summary.children
+        );
+        let inputs = provider.inputs.lock().unwrap();
+        assert!(
+            inputs
+                .iter()
+                .any(|input| input.messages.iter().any(|message| message
+                    .content
+                    .contains("resultado del hijo"))),
+            "the child result reached the parent's context"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_host_closes_itself_when_no_agent_or_client_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![text("listo")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+        let _ = host
+            .wait_stop(&[name], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent finishes");
+        // Finished agents stay in the map so `list` can show recent work, but
+        // the host is free to close: it asks about live work, not map size.
+        assert!(!host.is_empty(), "the recent agent is still listed");
+        assert!(
+            host.is_idle(),
+            "a host whose only agents are finished has nothing to serve"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_local_socket_round_trips_list_and_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let host = host_with(dir.path());
+        let shutdown = CancellationToken::new();
+        let server_host = host.clone();
+        let server_paths = paths.clone();
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            serve(server_paths, server_host, server_shutdown, false).await
+        });
+        // Wait for the socket to exist before asking it anything.
+        let mut ready = false;
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "the host must listen on the local socket");
+
+        let provider = ScriptedProvider::new(vec![text("por el socket")]);
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+
+        match request(&paths, &Request::List).await.unwrap() {
+            Response::Agents { agents, .. } => {
+                assert!(agents.iter().any(|agent| agent.name == name));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let mut stream = stream_request(
+            &paths,
+            &Request::Watch {
+                names: vec![name.clone()],
+                events: false,
+            },
+        )
+        .await
+        .unwrap();
+        let event = loop {
+            match next_response(&mut *stream).await.unwrap() {
+                Some(Response::Event { event }) => break event,
+                Some(_) => continue,
+                None => panic!("watch closed before a stop"),
+            }
+        };
+        assert_eq!(event.agent, name);
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_fourth_agent_waits_in_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime")),
+        );
+        let provider = Arc::new(BlockingProvider::new());
+        let mut names = Vec::new();
+        for index in 0..4 {
+            let (name, _, queued) = host
+                .start_with_test_provider(
+                    spec(dir.path(), &format!("tarea {index}")),
+                    provider.clone(),
+                    "fake",
+                    "fake-model",
+                )
+                .unwrap();
+            names.push((name, queued));
+        }
+        assert_eq!(
+            names.iter().filter(|(_, queued)| *queued).count(),
+            1,
+            "exactly the fourth agent must be queued: {names:?}"
+        );
+        assert!(names[3].1, "the fourth is the queued one");
+        provider.release();
+        for (name, _) in &names {
+            let _ = host.stop(name);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cost_budget_ends_the_turn_as_budget_not_as_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = format!(
+            "<tool_call>{{\"name\": \"list_dir\", \"arguments\": {{\"path\": \"{}\"}}}}</tool_call>",
+            dir.path().display()
+        );
+        let provider = ScriptedProvider::new(vec![text(&call), text("gasté")]);
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "gasta");
+        // A step budget is deterministic without a priced catalogue; it uses
+        // exactly the same stop path as `--max-cost`.
+        launch.max_steps = Some(1);
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "fake", "fake-model")
+            .unwrap();
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("budget stop");
+        assert!(
+            matches!(stop.body, StopKind::Budget { .. }),
+            "expected budget, got {:?}",
+            stop.body
+        );
+    }
+
+    struct BlockingProvider {
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl BlockingProvider {
+        fn new() -> Self {
+            Self {
+                release: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+
+        fn release(&self) {
+            self.release.notify_waiters();
+        }
+    }
+
+    impl LlmProvider for BlockingProvider {
+        fn health(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            _input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            let release = self.release.clone();
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                release.notified().await;
+                let _ = tx
+                    .send(StreamEvent::Token {
+                        content: "fin".into(),
+                    })
+                    .await;
+                let _ = tx.send(done()).await;
+            });
+            rx
+        }
+    }
+}

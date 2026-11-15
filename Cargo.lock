@@ -686,6 +686,7 @@ dependencies = [
  "fluent-bundle",
  "futures",
  "image",
+ "libc",
  "mimalloc",
  "ratatui",
  "ratatui-image",

@@ -27,6 +27,67 @@ pub enum Cli {
     },
     /// Report on the installation so a bug report can carry facts.
     Doctor,
+    /// `blazer run "<prompt>"`: one agent, headless.
+    Run(RunOptions),
+    /// `blazer agents …`: the host and the controls over its agents.
+    Agents(AgentsCommand),
+    /// `blazer reply <nombre> <id> --allow|--deny|--answer`.
+    Reply(ReplyOptions),
+    /// `blazer mcp`: the stdio MCP wrapper around the host.
+    Mcp,
+    /// `blazer attach <nombre>`: open the TUI on a headless agent.
+    Attach {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunOptions {
+    pub prompt: String,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub mode: Option<String>,
+    pub profile: Option<String>,
+    pub name: Option<String>,
+    pub max_cost: Option<String>,
+    pub max_steps: Option<String>,
+    /// `text` (default) or `jsonl`.
+    pub output: String,
+    pub wait_replies: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentsCommand {
+    Serve {
+        daemon: bool,
+    },
+    List,
+    Show {
+        name: String,
+    },
+    Watch {
+        names: Vec<String>,
+        jsonl: bool,
+        events: bool,
+    },
+    Send {
+        name: String,
+        message: String,
+    },
+    Stop {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyOptions {
+    pub name: String,
+    pub id: String,
+    /// `allow`, `deny` or `answer`.
+    pub decision: String,
+    pub reason: Option<String>,
+    pub answer: Option<String>,
 }
 
 /// An argument we could not make sense of, with the text to show for it.
@@ -64,6 +125,18 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Cli, ParseError> {
                 })
             }
             "doctor" => return Ok(Cli::Doctor),
+            "run" => return parse_run(&args[1..]),
+            "agents" => return parse_agents(&args[1..]),
+            "reply" => return parse_reply(&args[1..]),
+            "mcp" => return Ok(Cli::Mcp),
+            "attach" => {
+                let name = args.get(1).ok_or_else(|| ParseError {
+                    message: "`blazer attach` necesita el nombre del agente.".into(),
+                })?;
+                return Ok(Cli::Attach {
+                    name: (*name).to_string(),
+                });
+            }
             _ => {}
         }
     }
@@ -105,6 +178,193 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Cli, ParseError> {
     }
 
     Ok(Cli::Tui)
+}
+
+fn take_value<'a>(args: &[&'a str], index: &mut usize, flag: &str) -> Result<&'a str, ParseError> {
+    *index += 1;
+    args.get(*index).copied().ok_or_else(|| ParseError {
+        message: format!("`{flag}` necesita un valor."),
+    })
+}
+
+fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
+    let mut options = RunOptions {
+        output: "text".into(),
+        ..RunOptions::default()
+    };
+    let mut prompt: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index] {
+            "--cwd" => options.cwd = Some(take_value(args, &mut index, "--cwd")?.into()),
+            "--model" => options.model = Some(take_value(args, &mut index, "--model")?.into()),
+            "--provider" => {
+                options.provider = Some(take_value(args, &mut index, "--provider")?.into())
+            }
+            "--mode" | "--permissions" => {
+                options.mode = Some(take_value(args, &mut index, "--mode")?.into())
+            }
+            "--profile" => {
+                options.profile = Some(take_value(args, &mut index, "--profile")?.into())
+            }
+            "--name" => options.name = Some(take_value(args, &mut index, "--name")?.into()),
+            "--max-cost" => {
+                options.max_cost = Some(take_value(args, &mut index, "--max-cost")?.into())
+            }
+            "--max-steps" => {
+                options.max_steps = Some(take_value(args, &mut index, "--max-steps")?.into())
+            }
+            "--output" | "--format" => {
+                options.output = take_value(args, &mut index, "--output")?.into()
+            }
+            "--wait-replies" => options.wait_replies = true,
+            other if other.starts_with('-') => {
+                return Err(ParseError {
+                    message: format!("No conozco la opción «{other}» de `blazer run`."),
+                })
+            }
+            other => prompt.push(other.to_string()),
+        }
+        index += 1;
+    }
+    if prompt.is_empty() {
+        return Err(ParseError {
+            message: "`blazer run` necesita un prompt entre comillas.".into(),
+        });
+    }
+    if options.output != "text" && options.output != "jsonl" {
+        return Err(ParseError {
+            message: format!(
+                "salida desconocida «{}»: usa `text` o `jsonl`.",
+                options.output
+            ),
+        });
+    }
+    options.prompt = prompt.join(" ");
+    Ok(Cli::Run(options))
+}
+
+fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
+    let Some(command) = args.first() else {
+        return Err(ParseError {
+            message: "`blazer agents` necesita un subcomando: serve, list, show, watch, send, stop."
+                .into(),
+        });
+    };
+    match *command {
+        "serve" => Ok(Cli::Agents(AgentsCommand::Serve {
+            daemon: args.iter().any(|arg| *arg == "--daemon"),
+        })),
+        "list" => Ok(Cli::Agents(AgentsCommand::List)),
+        "show" => {
+            let name = args.get(1).ok_or_else(|| ParseError {
+                message: "`blazer agents show` necesita un nombre.".into(),
+            })?;
+            Ok(Cli::Agents(AgentsCommand::Show {
+                name: (*name).to_string(),
+            }))
+        }
+        "watch" => {
+            let mut names = Vec::new();
+            let mut jsonl = false;
+            let mut events = false;
+            for arg in &args[1..] {
+                match *arg {
+                    "--jsonl" => jsonl = true,
+                    "--events" => events = true,
+                    other if other.starts_with('-') => {
+                        return Err(ParseError {
+                            message: format!("No conozco la opción «{other}» de `agents watch`."),
+                        })
+                    }
+                    name => names.push(name.to_string()),
+                }
+            }
+            Ok(Cli::Agents(AgentsCommand::Watch {
+                names,
+                jsonl,
+                events,
+            }))
+        }
+        "send" => {
+            let name = args.get(1).ok_or_else(|| ParseError {
+                message: "`blazer agents send` necesita un nombre.".into(),
+            })?;
+            let message = args.get(2).ok_or_else(|| ParseError {
+                message: "`blazer agents send` necesita un mensaje.".into(),
+            })?;
+            Ok(Cli::Agents(AgentsCommand::Send {
+                name: (*name).to_string(),
+                message: (*message).to_string(),
+            }))
+        }
+        "stop" => {
+            let name = args.get(1).ok_or_else(|| ParseError {
+                message: "`blazer agents stop` necesita un nombre.".into(),
+            })?;
+            Ok(Cli::Agents(AgentsCommand::Stop {
+                name: (*name).to_string(),
+            }))
+        }
+        other => Err(ParseError {
+            message: format!("Subcomando de `blazer agents` desconocido: «{other}»."),
+        }),
+    }
+}
+
+fn parse_reply(args: &[&str]) -> Result<Cli, ParseError> {
+    let name = args.first().ok_or_else(|| ParseError {
+        message: "`blazer reply` necesita el nombre del agente y el id.".into(),
+    })?;
+    let id = args.get(1).ok_or_else(|| ParseError {
+        message: "`blazer reply` necesita el id de la petición.".into(),
+    })?;
+    let mut decision = None;
+    let mut reason = None;
+    let mut answer = None;
+    let mut index = 2;
+    while index < args.len() {
+        match args[index] {
+            "--allow" => decision = Some("allow".to_string()),
+            "--deny" => {
+                decision = Some("deny".to_string());
+                // An optional reason follows `--deny` unless the next token is
+                // another flag or another command's value.
+                if let Some(next) = args.get(index + 1) {
+                    if !next.starts_with('-') {
+                        reason = Some((*next).to_string());
+                        index += 1;
+                    }
+                }
+            }
+            "--answer" => {
+                decision = Some("answer".to_string());
+                answer = Some(take_value(args, &mut index, "--answer")?.to_string());
+            }
+            "--reason" => reason = Some(take_value(args, &mut index, "--reason")?.to_string()),
+            other => {
+                return Err(ParseError {
+                    message: format!("No conozco la opción «{other}» de `blazer reply`."),
+                })
+            }
+        }
+        index += 1;
+    }
+    let decision = decision.ok_or_else(|| ParseError {
+        message: "`blazer reply` necesita `--allow`, `--deny` o `--answer`.".into(),
+    })?;
+    if decision == "answer" && answer.is_none() {
+        return Err(ParseError {
+            message: "`--answer` necesita un texto.".into(),
+        });
+    }
+    Ok(Cli::Reply(ReplyOptions {
+        name: (*name).to_string(),
+        id: (*id).to_string(),
+        decision,
+        reason,
+        answer,
+    }))
 }
 
 // =============================================================================
@@ -258,6 +518,20 @@ pub fn help_text() -> String {
     let _ = writeln!(out, "{}", paint.bold("COMANDOS"));
     for (name, description) in [
         (
+            "run",
+            "Un agente sin pantalla. Devuelve su respuesta final.",
+        ),
+        (
+            "agents",
+            "Lista, mira, espera, escribe o para los agentes sin pantalla.",
+        ),
+        (
+            "reply",
+            "Contesta un permiso o una pregunta de un agente.",
+        ),
+        ("attach", "Abre la interfaz sobre un agente sin pantalla."),
+        ("mcp", "Habla MCP por stdio con las siete herramientas de agentes."),
+        (
             "version",
             "La versión instalada, el commit y la plataforma.",
         ),
@@ -272,6 +546,20 @@ pub fn help_text() -> String {
         ),
     ] {
         let _ = writeln!(out, "  {:<12} {}", paint.brand(name), description);
+    }
+    out.push('\n');
+
+    let _ = writeln!(out, "{}", paint.bold("AGENTES SIN PANTALLA"));
+    for (flag, description) in [
+        (
+            "run \"<prompt>\"",
+            "--cwd, --model, --mode, --profile, --name, --max-cost, --output text|jsonl",
+        ),
+        ("agents list|show|watch", "watch admite --jsonl y --events."),
+        ("agents send|stop", "Escribe a un agente o páralo."),
+        ("reply <nombre> <id>", "--allow | --deny [motivo] | --answer \"…\""),
+    ] {
+        let _ = writeln!(out, "  {:<22} {}", paint.brand(flag), description);
     }
     out.push('\n');
 
@@ -348,6 +636,72 @@ mod tests {
             parse(&["update", "--check"]),
             Ok(Cli::Update { check_only: true })
         );
+    }
+
+    #[test]
+    fn run_parses_the_prompt_and_the_flags_the_design_names() {
+        assert_eq!(
+            parse(&[
+                "run",
+                "arregla el test",
+                "--cwd",
+                "/tmp/x",
+                "--model",
+                "mimo",
+                "--mode",
+                "auto",
+                "--profile",
+                "barato",
+                "--name",
+                "sonda",
+                "--max-cost",
+                "0.20",
+                "--max-steps",
+                "40",
+                "--output",
+                "jsonl",
+            ]),
+            Ok(Cli::Run(RunOptions {
+                prompt: "arregla el test".into(),
+                cwd: Some("/tmp/x".into()),
+                model: Some("mimo".into()),
+                provider: None,
+                mode: Some("auto".into()),
+                profile: Some("barato".into()),
+                name: Some("sonda".into()),
+                max_cost: Some("0.20".into()),
+                max_steps: Some("40".into()),
+                output: "jsonl".into(),
+                wait_replies: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn agents_watch_accepts_names_and_jsonl_and_events() {
+        assert_eq!(
+            parse(&["agents", "watch", "a", "b", "--jsonl", "--events"]),
+            Ok(Cli::Agents(AgentsCommand::Watch {
+                names: vec!["a".into(), "b".into()],
+                jsonl: true,
+                events: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn reply_needs_one_decision_and_a_deny_takes_its_reason() {
+        assert_eq!(
+            parse(&["reply", "agente-1", "p1", "--deny", "toca la red"]),
+            Ok(Cli::Reply(ReplyOptions {
+                name: "agente-1".into(),
+                id: "p1".into(),
+                decision: "deny".into(),
+                reason: Some("toca la red".into()),
+                answer: None,
+            }))
+        );
+        assert!(parse(&["reply", "agente-1", "p1"]).is_err());
     }
 
     #[test]
@@ -493,7 +847,9 @@ mod tests {
     #[test]
     fn help_lists_every_command_it_accepts() {
         let text = help_text();
-        for command in ["version", "help", "update", "doctor"] {
+        for command in [
+            "version", "help", "update", "doctor", "run", "agents", "reply", "attach", "mcp",
+        ] {
             assert!(text.contains(command), "help never mentions {command}");
         }
     }

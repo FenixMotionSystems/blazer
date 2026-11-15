@@ -671,6 +671,7 @@ mod tests {
                 project_dir: Some(App::current_workspace_dir().to_string_lossy().to_string()),
                 agent_slug: None,
                 parent_session_id: None,
+                origin: None,
                 created_at: now.clone(),
                 last_updated: now,
             });
@@ -786,6 +787,7 @@ mod tests {
                 project_dir: None,
                 agent_slug: None,
                 parent_session_id: None,
+                origin: None,
                 created_at: now.clone(),
                 last_updated: now,
             });
@@ -822,6 +824,7 @@ mod tests {
                 project_dir: None,
                 agent_slug: None,
                 parent_session_id: None,
+                origin: None,
                 created_at: now.clone(),
                 last_updated: now,
             });

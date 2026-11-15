@@ -181,6 +181,7 @@ mod mention_index_tests {
             project_dir: Some(project_dir.to_string()),
             agent_slug: None,
             parent_session_id: None,
+            origin: None,
             created_at: String::new(),
             last_updated: String::new(),
         }

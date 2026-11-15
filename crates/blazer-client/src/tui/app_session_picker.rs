@@ -304,6 +304,40 @@ impl App {
         self.load_session_from_picker_entry_in_dir(entry, &Self::local_sessions_dir())
     }
 
+    /// Re-read the attached headless session from disk, in place.
+    ///
+    /// The host is a different process, so its messages arrive in the session
+    /// file, not on this window's event channel. Polling the file is the same
+    /// source of truth the picker uses, and it keeps the transcript, the tool
+    /// cards and the cost panel consistent with what the agent actually wrote.
+    pub(super) fn refresh_attached_session(&mut self) -> bool {
+        let Some(id) = self.active_disk_session_id() else {
+            return false;
+        };
+        let sessions_dir = Self::local_sessions_dir();
+        let Ok(Some((_, messages))) = load_local_protocol_session(&sessions_dir, &id) else {
+            return false;
+        };
+        let Some(state) = self.active_session_mut() else {
+            return false;
+        };
+        let same = state.messages.len() == messages.len()
+            && state
+                .messages
+                .last()
+                .zip(messages.last())
+                .is_some_and(|(old, new)| {
+                    old.content == new.content
+                        && std::mem::discriminant(&old.role) == std::mem::discriminant(&new.role)
+                });
+        if same {
+            return false;
+        }
+        state.messages = messages;
+        state.scroll_offset = usize::MAX;
+        true
+    }
+
     pub(super) fn load_session_from_picker_entry_in_dir(
         &mut self,
         entry: &SessionIndexEntry,
@@ -406,6 +440,7 @@ impl App {
                 project_dir: Some(session.workspace.clone()),
                 agent_slug: None,
                 parent_session_id: None,
+                origin: entry.origin.clone(),
                 created_at: session.created_at.to_rfc3339(),
                 last_updated: session.updated_at.to_rfc3339(),
             });
@@ -491,6 +526,7 @@ mod listing_tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: None,
+            origin: None,
             created_at: String::new(),
             last_updated: last_updated.to_string(),
         }
@@ -525,6 +561,7 @@ mod delete_arming_tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: None,
+            origin: None,
             created_at: String::new(),
             last_updated: String::new(),
         }

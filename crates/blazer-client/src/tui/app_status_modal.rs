@@ -443,6 +443,7 @@ mod tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: None,
+            origin: None,
             created_at: "2026-11-11T00:00:00Z".into(),
             last_updated: "2026-11-11T00:00:00Z".into(),
         });

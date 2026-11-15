@@ -3364,6 +3364,18 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 /// a glance rather than relying on a subtle grey→white shade.
 const SESSION_SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
+/// The badge a session picker row wears when the session was not started by
+/// the TUI. `None` for an ordinary session: old index files have no origin and
+/// must not grow a badge.
+pub fn session_origin_badge(origin: Option<&str>) -> Option<String> {
+    match origin {
+        Some("mcp") => Some("[mcp]".into()),
+        Some("cli") => Some("[cli]".into()),
+        Some(other) => Some(format!("[{other}]")),
+        None => None,
+    }
+}
+
 pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(80, 80, f.area());
     app.modal_rendered_area = Some(area);
@@ -3526,6 +3538,18 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 Span::styled(format!(" [{}] ", age), date_style),
                 Span::styled(entry.last_updated.clone(), date_style),
             ];
+            if let Some(badge) = session_origin_badge(entry.origin.as_deref()) {
+                header.push(Span::styled(
+                    format!(" {badge}"),
+                    if is_selected {
+                        Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD)
+                    },
+                ));
+            }
             if is_elsewhere {
                 header.push(Span::styled(
                     format!(" {}", elsewhere_label),
@@ -5616,4 +5640,16 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     )));
 
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+#[cfg(test)]
+mod origin_badge_tests {
+    use super::session_origin_badge;
+
+    #[test]
+    fn headless_sessions_wear_their_origin_and_tui_sessions_wear_nothing() {
+        assert_eq!(session_origin_badge(Some("mcp")).as_deref(), Some("[mcp]"));
+        assert_eq!(session_origin_badge(Some("cli")).as_deref(), Some("[cli]"));
+        assert_eq!(session_origin_badge(None), None);
+    }
 }

@@ -2069,6 +2069,7 @@ mod tests {
             project_dir: project.map(str::to_string),
             agent_slug: None,
             parent_session_id: None,
+            origin: None,
             created_at: "2026-08-04T00:00:00Z".to_string(),
             last_updated: "2026-08-04T00:00:00Z".to_string(),
         };

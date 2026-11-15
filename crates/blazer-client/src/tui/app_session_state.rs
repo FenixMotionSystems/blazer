@@ -848,6 +848,7 @@ impl App {
                     project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
                     agent_slug: None,
                     parent_session_id: None,
+                    origin: None,
                     created_at: now.clone(),
                     last_updated: now,
                 });
@@ -1132,6 +1133,7 @@ impl App {
             project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
             agent_slug: None,
             parent_session_id: None,
+            origin: None,
             created_at: now.clone(),
             last_updated: now,
         };
@@ -1860,6 +1862,7 @@ mod queued_message_origin_tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: None,
+            origin: None,
             created_at: now.clone(),
             last_updated: now,
         });
