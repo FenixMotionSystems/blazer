@@ -1,0 +1,478 @@
+//! How a local surface talks to `blazer-server` when the connection is in
+//! server mode.
+//!
+//! Both the TUI and the headless host of `blazer run` build their agent in this
+//! process, and they used to do it with two different recipes. The host's was
+//! the older one: it sent `client.toml`'s provider key to a relay that sits
+//! behind the accounts layer (a 401 for anyone logged in), never named the
+//! provider the session was on, and handed its child agents an empty provider
+//! catalog, so a child on any other server provider died at birth. The TUI had
+//! already been fixed (encargo 40); the pieces live here so the two cannot
+//! drift apart again.
+//!
+//! Nothing here decides or executes anything on the server: the relay only
+//! routes the model call. Tools, files and shell stay in this process.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::time::Duration;
+
+use blazer_common::llm::{self, ProviderConfig, ToolMode};
+
+use crate::tui::models::{ServerBackendProviderView, ServerBackendStateView};
+
+/// How long a server-mode start waits for `/api/backend`. The relay itself
+/// bounds the model call; this only bounds the question "which providers do
+/// you have", which a LAN answers in single-digit milliseconds.
+pub(crate) const STATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The credential this installation logs in to `blazer-server` with — the
+/// token the TUI minted at `/login`, under the auth store's `blazer-server`
+/// slot. `[connection] api_key` in `client.toml` is a provider key and is not
+/// it: sending that one is how a logged-in server-mode run came back 401.
+pub(crate) fn token(auth_namespace: Option<&str>) -> Option<String> {
+    std::env::var("BLAZER_API_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+        .or_else(|| {
+            let namespace = auth_namespace.unwrap_or("tui");
+            let namespaces = blazer_common::auth_lookup_namespaces(Some(namespace));
+            blazer_common::resolve_provider_api_key(
+                &namespaces,
+                blazer_common::BLAZER_SERVER_PROVIDER_ID,
+            )
+        })
+}
+
+pub(crate) fn http_base(server_url: &str) -> String {
+    blazer_common::normalize_http_base_url(server_url)
+}
+
+/// A client that carries `token` on every request. The relay and the rest of
+/// the API are behind `api_auth::require_token`, which reads the bearer
+/// header.
+pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = token {
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+    }
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("valid blazer-server HTTP client configuration")
+}
+
+/// Run `future` to completion from code that is not async. Server-mode
+/// resolution is synchronous (it feeds `AgentBuilder` through sync builders),
+/// and both callers already run inside the process runtime, so this parks the
+/// worker instead of spawning a second runtime.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for one blocking server request")
+            .block_on(future),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum FetchError {
+    /// The server answered 401/403: reachable, but it did not accept the
+    /// bearer we sent (or we sent none).
+    Unauthorized,
+    Status(u16),
+    Api(String),
+    Transport(String),
+}
+
+/// One blocking read of `/api/backend`: the server's providers, its active
+/// pair and the tool protocol it resolved for it.
+pub(crate) fn fetch_state(
+    client: &reqwest::Client,
+    server_url: &str,
+    timeout: Option<Duration>,
+) -> Result<ServerBackendStateView, FetchError> {
+    let base = http_base(server_url);
+    block_on(async move {
+        let request = client.get(format!("{}/api/backend", base));
+        let request = match timeout {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        };
+        let res = request
+            .send()
+            .await
+            .map_err(|error| FetchError::Transport(error.to_string()))?;
+        if !res.status().is_success() {
+            let status = res.status();
+            return Err(if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                FetchError::Unauthorized
+            } else {
+                FetchError::Status(status.as_u16())
+            });
+        }
+        let value = res
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|error| FetchError::Transport(error.to_string()))?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(FetchError::Api(error.to_string()));
+        }
+        serde_json::from_value::<ServerBackendStateView>(value)
+            .map_err(|error| FetchError::Transport(error.to_string()))
+    })
+}
+
+/// The server's tool protocol for one `(provider, model)` that is not the
+/// active pair — `activeToolMode` only describes the active model.
+pub(crate) fn fetch_model_tool_mode(
+    client: &reqwest::Client,
+    server_url: &str,
+    provider_id: &str,
+    model: &str,
+) -> Result<ToolMode, String> {
+    let base = http_base(server_url);
+    let provider_id = provider_id.trim();
+    let model = model.trim();
+    if provider_id.is_empty() || model.is_empty() {
+        return Err("providerId and model are required".to_string());
+    }
+    block_on(async move {
+        let url = format!(
+            "{}/api/backend/model-metadata?providerId={}&model={}",
+            base,
+            urlencoding::encode(provider_id),
+            urlencoding::encode(model)
+        );
+        let res = client.get(url).send().await.map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            return Err(format!("model-metadata failed with {}", res.status()));
+        }
+        let value = res
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
+        }
+        Ok(match value.get("toolMode").and_then(|v| v.as_str()) {
+            Some("native") => ToolMode::Native,
+            _ => ToolMode::Text,
+        })
+    })
+}
+
+pub(crate) fn provider<'a>(
+    state: &'a ServerBackendStateView,
+    provider_id: &str,
+) -> Option<&'a ServerBackendProviderView> {
+    let wanted = provider_id.trim();
+    state
+        .providers
+        .iter()
+        .find(|provider| provider.id.trim() == wanted)
+}
+
+/// The model a provider runs on unless someone names another one.
+pub(crate) fn model_for(provider: &ServerBackendProviderView) -> Option<String> {
+    provider
+        .active_model
+        .clone()
+        .or_else(|| provider.models.first().cloned())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum PairError {
+    /// The server does not have that provider. A server-mode agent can only
+    /// run on a provider the server is configured with.
+    UnknownProvider {
+        provider_id: String,
+        available: Vec<String>,
+    },
+    NoModel {
+        provider_id: String,
+    },
+}
+
+/// The `(provider, model)` a server-mode agent runs on: what the launcher
+/// asked for (a flag, a profile, the session's own pair), and otherwise the
+/// server's active pair.
+pub(crate) fn pair(
+    state: &ServerBackendStateView,
+    requested_provider: Option<&str>,
+    requested_model: Option<&str>,
+) -> Result<(String, String), PairError> {
+    let provider_id = requested_provider
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| state.active_provider_id.trim().to_string());
+    let Some(provider) = provider(state, &provider_id) else {
+        return Err(PairError::UnknownProvider {
+            provider_id,
+            available: state
+                .providers
+                .iter()
+                .map(|provider| provider.id.clone())
+                .collect(),
+        });
+    };
+    let model = requested_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| model_for(provider))
+        .ok_or_else(|| PairError::NoModel {
+            provider_id: provider_id.clone(),
+        })?;
+    Ok((provider_id, model))
+}
+
+/// The context window the server declares for `(provider, model)`: its
+/// per-model table, then the provider's own. `None` means nobody declared one
+/// and the caller keeps its fallback.
+pub(crate) fn context_window(
+    provider: &ServerBackendProviderView,
+    model: &str,
+) -> Option<usize> {
+    provider
+        .model_context_sizes
+        .get(model.trim())
+        .copied()
+        .filter(|value| *value > 0)
+        .map(|value| value as usize)
+        .or_else(|| {
+            provider
+                .context_size
+                .filter(|value| *value > 0)
+                .map(|value| value as usize)
+        })
+}
+
+/// Native or text tool calling for `(provider, model)` in server mode. The
+/// server resolved it for its own active pair and publishes that in
+/// `/api/backend`; any other pair is asked about through `lookup`
+/// (`/api/backend/model-metadata`) and is text when nobody can say — a wrong
+/// native assumption reaches the model as a broken request, while the text
+/// protocol works with every model.
+pub(crate) fn session_tool_mode(
+    state: Option<&ServerBackendStateView>,
+    provider_id: Option<&str>,
+    model: &str,
+    lookup: &mut dyn FnMut(&str, &str) -> Option<ToolMode>,
+) -> ToolMode {
+    let model = model.trim();
+    let provider_id = provider_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            state
+                .map(|state| state.active_provider_id.trim().to_string())
+                .filter(|value| !value.is_empty())
+        });
+    let Some(provider_id) = provider_id else {
+        return ToolMode::Text;
+    };
+    if let Some(state) = state {
+        let same_pair = state.active_provider_id.trim() == provider_id
+            && state.active_model.as_deref().map(str::trim) == Some(model);
+        if same_pair {
+            return match state.active_tool_mode.as_deref() {
+                Some("native") => ToolMode::Native,
+                _ => ToolMode::Text,
+            };
+        }
+    }
+    lookup(&provider_id, model).unwrap_or(ToolMode::Text)
+}
+
+/// The relay client for one `(provider, model)` of the server: the token, and
+/// the provider id on every request so a bare model name that two providers
+/// list is not ambiguous.
+pub(crate) fn relay_client(
+    server_url: &str,
+    token: Option<&str>,
+    provider_id: &str,
+    model: &str,
+) -> Result<ProviderConfig, String> {
+    let mut config = llm::server_relay_provider_config(server_url, model)
+        .map_err(|error| error.to_string())?;
+    config.api_key = token.map(str::to_string);
+    config.extra_body = Some(serde_json::json!({
+        "provider_id": provider_id,
+    }));
+    Ok(config)
+}
+
+/// Every provider the server has, each as a client of the relay that names its
+/// own `provider_id`. A child pinned to another provider then reaches that
+/// provider through the server instead of dying with "provider 'X' is not
+/// available to the parent runtime". Tools still run in this process.
+pub(crate) fn child_catalog(
+    state: &ServerBackendStateView,
+    server_url: &str,
+    token: Option<&str>,
+    lookup: &mut dyn FnMut(&str, &str) -> Option<ToolMode>,
+) -> HashMap<String, ProviderConfig> {
+    let mut catalog = HashMap::new();
+    for provider in &state.providers {
+        let Some(model) = model_for(provider) else {
+            continue;
+        };
+        let Ok(mut config) = relay_client(server_url, token, &provider.id, &model) else {
+            continue;
+        };
+        config.vision_supported = provider.vision_supported;
+        config.max_tokens = provider.model_output_tokens.get(&model).copied();
+        config.context_window_tokens = context_window(provider, &model);
+        config.tool_mode = Some(session_tool_mode(
+            Some(state),
+            Some(&provider.id),
+            &model,
+            lookup,
+        ));
+        catalog.insert(provider.id.clone(), config);
+    }
+    catalog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(json: serde_json::Value) -> ServerBackendStateView {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn two_providers() -> ServerBackendStateView {
+        state(serde_json::json!({
+            "activeProviderId": "qwencloud",
+            "activeProviderLabel": "Qwen",
+            "activeModel": "qwen4-max-preview",
+            "activeToolMode": "native",
+            "providers": [
+                {
+                    "id": "qwencloud",
+                    "label": "Qwen",
+                    "provider": "openai",
+                    "baseUrl": "https://qwen.example",
+                    "activeModel": "qwen4-max-preview",
+                    "models": ["qwen4-max-preview"],
+                    "contextSize": 262144,
+                    "modelContextSizes": {"qwen4-max-preview": 262144},
+                    "modelOutputTokens": {"qwen4-max-preview": 32768},
+                    "visionSupported": false
+                },
+                {
+                    "id": "deepseek",
+                    "label": "DeepSeek",
+                    "provider": "openai",
+                    "baseUrl": "https://deepseek.example",
+                    "activeModel": "deepseek-v4.1-flash",
+                    "models": ["deepseek-v4.1-flash"],
+                    "contextSize": 1000000,
+                    "modelContextSizes": {"deepseek-v4.1-flash": 1000000},
+                    "modelOutputTokens": {"deepseek-v4.1-flash": 8192},
+                    "visionSupported": true
+                }
+            ]
+        }))
+    }
+
+    #[test]
+    fn the_server_without_a_named_pair_is_the_one_its_state_names() {
+        let state = two_providers();
+        assert_eq!(
+            pair(&state, None, None).unwrap(),
+            ("qwencloud".to_string(), "qwen4-max-preview".to_string())
+        );
+        // What `blazer run --provider/--model` sends: both, untouched.
+        assert_eq!(
+            pair(&state, Some("deepseek"), Some("deepseek-v4.1-flash")).unwrap(),
+            (
+                "deepseek".to_string(),
+                "deepseek-v4.1-flash".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_provider_the_server_does_not_have_is_an_error_that_names_the_ones_it_does() {
+        let state = two_providers();
+        assert_eq!(
+            pair(&state, Some("nadie"), None).unwrap_err(),
+            PairError::UnknownProvider {
+                provider_id: "nadie".into(),
+                available: vec!["qwencloud".into(), "deepseek".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn the_relay_client_names_the_provider_it_routes_to() {
+        let config = relay_client("http://127.0.0.1:1", Some("t0k"), "deepseek", "deepseek-v4.1-flash")
+            .unwrap();
+        assert_eq!(config.api_key.as_deref(), Some("t0k"));
+        assert_eq!(
+            config.extra_body.as_ref().unwrap()["provider_id"],
+            "deepseek"
+        );
+        assert_eq!(config.model_name.as_deref(), Some("deepseek-v4.1-flash"));
+    }
+
+    #[test]
+    fn a_child_catalog_entry_carries_the_providers_own_model_window_and_tool_protocol() {
+        let state = two_providers();
+        let mut asked: Vec<(String, String)> = Vec::new();
+        let mut lookup = |provider_id: &str, model: &str| {
+            asked.push((provider_id.to_string(), model.to_string()));
+            Some(ToolMode::Native)
+        };
+        let catalog = child_catalog(&state, "http://127.0.0.1:1", Some("t0k"), &mut lookup);
+
+        let deepseek = catalog.get("deepseek").expect("the other provider is there");
+        assert_eq!(
+            deepseek.extra_body.as_ref().unwrap()["provider_id"],
+            "deepseek"
+        );
+        assert_eq!(deepseek.model_name.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(deepseek.max_tokens, Some(8192));
+        assert_eq!(deepseek.context_window_tokens, Some(1_000_000));
+        // Not the active pair, so it had to be asked.
+        assert_eq!(deepseek.tool_mode, Some(ToolMode::Native));
+        assert!(asked.iter().any(|(p, m)| p == "deepseek" && m == "deepseek-v4.1-flash"));
+        // The active pair costs no round trip: the state already says.
+        let qwen = catalog.get("qwencloud").expect("the active provider is there");
+        assert_eq!(qwen.tool_mode, Some(ToolMode::Native));
+        assert!(!asked.iter().any(|(p, _)| p == "qwencloud"));
+    }
+
+    #[test]
+    fn a_pair_nobody_can_describe_keeps_the_text_protocol() {
+        let state = two_providers();
+        let mut lookup = |_: &str, _: &str| None;
+        assert_eq!(
+            session_tool_mode(Some(&state), Some("deepseek"), "deepseek-v4.1-flash", &mut lookup),
+            ToolMode::Text
+        );
+        assert_eq!(
+            session_tool_mode(Some(&state), Some("qwencloud"), "qwen4-max-preview", &mut lookup),
+            ToolMode::Native,
+            "the server's own answer for its active pair is authoritative"
+        );
+        assert_eq!(
+            session_tool_mode(None, None, "m", &mut lookup),
+            ToolMode::Text
+        );
+    }
+}

@@ -33,6 +33,7 @@ mod host;
 mod run;
 mod agents_cli;
 mod mcp_stdio;
+mod server_agent;
 mod attach;
 
 #[cfg(feature = "demo")]

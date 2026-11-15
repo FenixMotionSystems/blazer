@@ -811,7 +811,7 @@ impl App {
     }
 
     /// Read `[agent.generation]` from a TOML config file path.
-    pub(super) fn generation_config_from_toml(
+    pub(crate) fn generation_config_from_toml(
         path: &std::path::Path,
     ) -> blazer_core::UserAgentGenerationConfig {
         std::fs::read_to_string(path)
