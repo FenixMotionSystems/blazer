@@ -822,6 +822,12 @@ pub struct SessionIndexEntry {
     pub agent_slug: Option<String>,
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// Which surface owns this session when it did not start in the TUI:
+    /// `cli` for `blazer run`, `mcp` for an agent started through the MCP.
+    /// `None` is an ordinary TUI session: old index files parse untouched and
+    /// the picker shows no badge for them.
+    #[serde(default)]
+    pub origin: Option<String>,
     pub created_at: String,
     pub last_updated: String,
 }
@@ -991,11 +997,48 @@ pub fn update_session_index_in_dir(
                 project_dir: project_dir.map(|s| s.to_string()),
                 agent_slug: agent_slug.map(|s| s.to_string()),
                 parent_session_id: None,
+                origin: None,
                 created_at: ts.clone(),
                 last_updated: ts,
             });
         }
 
+        write_index_atomic(&index_path, &entries)
+    })
+}
+
+/// Mark one session as belonging to a headless surface (`cli` or `mcp`).
+///
+/// A dedicated writer rather than another parameter on
+/// `update_session_index_in_dir`: that function is called from a dozen places
+/// that know nothing about origins, and widening it would force every one of
+/// them to carry a `None` for a value only the agent host sets.
+pub fn set_session_origin_in_dir(
+    base_dir: impl AsRef<Path>,
+    session_id: &str,
+    origin: &str,
+) -> anyhow::Result<()> {
+    let base_dir = base_dir.as_ref();
+    let index_path = base_dir.join("index.json");
+    with_index_lock(base_dir, || {
+        let mut entries = read_index_for_write(&index_path)?;
+        let ts = now_ts();
+        if let Some(existing) = entries.iter_mut().find(|e| e.id == session_id) {
+            existing.origin = Some(origin.to_string());
+            existing.last_updated = ts;
+        } else {
+            entries.push(SessionIndexEntry {
+                id: session_id.to_string(),
+                title: None,
+                preview: None,
+                project_dir: None,
+                agent_slug: None,
+                parent_session_id: None,
+                origin: Some(origin.to_string()),
+                created_at: ts.clone(),
+                last_updated: ts,
+            });
+        }
         write_index_atomic(&index_path, &entries)
     })
 }
@@ -3360,6 +3403,7 @@ mod index_title_reconcile_tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: None,
+            origin: None,
             created_at: "2026-07-01T00:00:00Z".into(),
             last_updated: "2026-07-01T00:00:00Z".into(),
         }
@@ -3867,6 +3911,7 @@ mod parent_session_id_tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: None,
+            origin: None,
             created_at: "t1".into(),
             last_updated: "t1".into(),
         };
@@ -3877,6 +3922,7 @@ mod parent_session_id_tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: Some("a".into()),
+            origin: None,
             created_at: "t2".into(),
             last_updated: "t2".into(),
         };
@@ -3887,6 +3933,7 @@ mod parent_session_id_tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: Some("b".into()),
+            origin: None,
             created_at: "t3".into(),
             last_updated: "t3".into(),
         };
@@ -3914,6 +3961,7 @@ mod parent_session_id_tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: Some("b".into()),
+            origin: None,
             created_at: "t1".into(),
             last_updated: "t1".into(),
         };
@@ -3924,6 +3972,7 @@ mod parent_session_id_tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: Some("a".into()),
+            origin: None,
             created_at: "t2".into(),
             last_updated: "t2".into(),
         };
@@ -3950,6 +3999,7 @@ mod parent_session_id_tests {
             project_dir: None,
             agent_slug: None,
             parent_session_id: Some("nonexistent".into()),
+            origin: None,
             created_at: "t1".into(),
             last_updated: "t1".into(),
         };
