@@ -480,7 +480,7 @@ impl App {
     pub(super) fn active_provider_config_snapshot(
         &self,
     ) -> std::result::Result<ProviderConfig, String> {
-        Self::active_provider_config_for(&self.connection_snapshot)
+        Self::active_provider_config_for(&self.session_connection_snapshot())
     }
 
     pub(super) fn server_http_base_url(server_url: &str) -> String {

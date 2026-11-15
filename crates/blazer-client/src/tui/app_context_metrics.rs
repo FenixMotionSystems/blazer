@@ -98,13 +98,15 @@ impl App {
 
     pub(super) fn resolve_model_provider_label(&self) -> String {
         match self.resolved_connection_mode_snapshot().as_str() {
-            "server" => {
-                if let Some(state) = &self.server_backend_state {
-                    state.active_model.clone().unwrap_or_else(|| "—".into())
-                } else {
-                    "sincronizando...".into()
-                }
-            }
+            "server" => self
+                .session_model_pair()
+                .0
+                .or_else(|| {
+                    self.server_backend_state
+                        .as_ref()
+                        .and_then(|state| state.active_model.clone())
+                })
+                .unwrap_or_else(|| "—".into()),
             "offline" => "offline".into(),
             _ => self
                 .llm_from_env_snapshot()
@@ -525,7 +527,7 @@ impl App {
 
     /// `resolved_max_output_tokens_for`, against `self.connection_snapshot`.
     pub(super) fn resolved_max_output_tokens_snapshot(&self, model: &str) -> Option<u32> {
-        Self::resolved_max_output_tokens_for(&self.connection_snapshot, model)
+        Self::resolved_max_output_tokens_for(&self.session_connection_snapshot(), model)
     }
 
     /// (value, declared) for the `/maxoutput` status line. `None` means no

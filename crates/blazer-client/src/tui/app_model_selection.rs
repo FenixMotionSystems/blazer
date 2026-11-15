@@ -327,77 +327,41 @@ impl App {
         let identity_before = super::commands::provider_model_identity(self);
         let mut msg = match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
-                let server_url = self.resolved_server_url_snapshot();
-                let active_provider_id = self
-                    .server_backend_state
-                    .as_ref()
-                    .map(|state| state.active_provider_id.clone())
+                // The model is a property of the session. `/model` no longer
+                // calls `select`, which moved the whole server's active model
+                // and every other session with it.
+                let provider_id = self
+                    .session_model_pair()
+                    .1
+                    .or_else(|| {
+                        self.server_backend_state
+                            .as_ref()
+                            .map(|state| state.active_provider_id.clone())
+                    })
                     .or_else(|| {
                         self.refresh_server_backend_state()
                             .ok()
                             .map(|state| state.active_provider_id)
                     });
-
-                match active_provider_id {
-                    Some(provider_id) => {
-                        match Self::select_server_backend(&server_url, &provider_id, Some(trimmed))
-                        {
-                            Ok(updated) => {
-                                self.update_server_backend_cache(updated.clone());
-                                let _ = self.remember_server_backend_selection(
-                                    &updated.active_provider_id,
-                                    updated.active_model.as_deref().or(Some(trimmed)),
-                                );
-                                let active_model = updated
-                                    .active_model
-                                    .clone()
-                                    .unwrap_or_else(|| trimmed.to_string());
-                                let provider = Self::server_provider_display_name(&updated);
-                                tr!(
-                                    self,
-                                    "model-active-server",
-                                    model = active_model,
-                                    provider = provider
-                                )
-                                .to_string()
-                            }
-                            Err(error) => {
-                                tr!(self, "model-change-server-failed", error = error).to_string()
-                            }
-                        }
+                let Some(provider_id) = provider_id else {
+                    return tr!(self, "model-no-active-provider").into_owned();
+                };
+                match self.set_focused_session_pair(Some(provider_id), Some(trimmed.to_string())) {
+                    Ok(()) => {
+                        self.persist_focused_session_pair();
+                        tr!(self, "model-active-session", model = trimmed).to_string()
                     }
-                    None => tr!(self, "model-no-active-provider").into_owned(),
+                    Err(error) => return error,
                 }
             }
-            _ => match self.update_client_connection(|connection| {
-                connection.mode = Some("direct".into());
-                connection.model = Some(trimmed.to_string());
-                connection.model_name = None;
-            }) {
-                Ok(path) => {
-                    let saved =
-                        tr!(self, "model-active-saved", model = trimmed, path = path).to_string();
-                    // A saved effort outlives the model it was chosen for. Not
-                    // offering `max` in the picker is not enough: the value is
-                    // already in client.toml and goes out on the next request,
-                    // which is how a model switch turned into
-                    // `reasoning_effort 'max' is not supported`. Drop it here,
-                    // and say so — silently changing a setting the user picked
-                    // is worse than the error.
-                    match self.clamp_effort_to_model() {
-                        Some(dropped) => format!(
-                            "{saved}\n{}",
-                            tr!(
-                                self,
-                                "effort-dropped-for-model",
-                                effort = dropped,
-                                model = trimmed
-                            )
-                        ),
-                        None => saved,
-                    }
+            _ => match self.set_focused_session_pair(None, Some(trimmed.to_string())) {
+                Ok(()) => {
+                    self.persist_focused_session_pair();
+                    tr!(self, "model-active-session", model = trimmed).to_string()
                 }
-                Err(error) => tr!(self, "model-save-failed", error = error).to_string(),
+                // A refused change is not a change: do not append the
+                // context/next-turn notes to the refusal notice.
+                Err(error) => return error,
             },
         };
 

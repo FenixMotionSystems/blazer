@@ -384,6 +384,7 @@ impl App {
         let existing_key = self.session_key_for_runtime_id(&entry.id);
         let freshly_loaded = existing_key.is_none();
         let key = existing_key.unwrap_or_else(|| entry.id.clone());
+        let mut inherited_default_model: Option<String> = None;
         if !freshly_loaded {
             self.active_session_id = Some(key.clone());
             // A read-only session is re-read on every open: the window that
@@ -399,14 +400,35 @@ impl App {
             // session stays untouched in its own slot.
             let mut state = session_state::TuiSessionState::new(entry.id.clone());
             state.mode = session.mode.clone();
+            // The transcript is authoritative; the index is the mirror a
+            // session downloaded from an older server may be missing.
+            let stored = blazer_core::load_session_model_pair_in_dir(sessions_dir, &entry.id);
+            let stored = if stored.is_empty() {
+                blazer_core::SessionModelPair {
+                    model: entry.model.clone(),
+                    provider_id: entry.provider_id.clone(),
+                }
+            } else {
+                stored
+            };
+            let from_default = stored.is_empty();
+            let (default_model, default_provider) = self.default_session_pair();
+            let model = stored.model.clone().or(default_model);
+            let provider_id = stored.provider_id.clone().or(default_provider);
+            state.model = model.clone();
+            state.provider_id = provider_id.clone();
+            state.model_pair_pending = from_default;
+            if from_default {
+                inherited_default_model = model.clone();
+            }
             state.session = Some(SessionIndexEntry {
                 id: session.id.clone(),
                 title: Some(session.name.clone()),
                 preview: session.preview.clone(),
                 project_dir: Some(session.workspace.clone()),
                 agent_slug: None,
-                model: None,
-                provider_id: None,
+                model,
+                provider_id,
                 parent_session_id: None,
                 created_at: session.created_at.to_rfc3339(),
                 last_updated: session.updated_at.to_rfc3339(),
@@ -452,7 +474,16 @@ impl App {
             AppStatus::Ready
         };
 
-        Ok(i18n::t(&self.lang, "session-loaded", &[("title", &loaded_title)]).to_string())
+        let mut loaded_message =
+            i18n::t(&self.lang, "session-loaded", &[("title", &loaded_title)]).to_string();
+        if let Some(model) = inherited_default_model {
+            loaded_message.push('\n');
+            loaded_message.push_str(
+                &i18n::t(&self.lang, "session-model-defaulted", &[("model", &model)]).to_string(),
+            );
+        }
+
+        Ok(loaded_message)
     }
 
     pub(super) fn load_session_history_messages(session_id: &str) -> Option<Vec<ChatMessage>> {

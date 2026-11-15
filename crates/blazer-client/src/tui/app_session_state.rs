@@ -841,14 +841,16 @@ impl App {
         {
             if let Some(s) = self.active_session_mut() {
                 let now = chrono::Utc::now().to_rfc3339();
+                let model = s.model.clone();
+                let provider_id = s.provider_id.clone();
                 s.session = Some(SessionIndexEntry {
                     id: uuid::Uuid::new_v4().to_string(),
                     title: Some("Blazer Session".into()),
                     preview: None,
                     project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
                     agent_slug: None,
-                    model: None,
-                    provider_id: None,
+                    model,
+                    provider_id,
                     parent_session_id: None,
                     created_at: now.clone(),
                     last_updated: now,

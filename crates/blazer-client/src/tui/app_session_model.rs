@@ -1,0 +1,494 @@
+use super::*;
+
+impl App {
+    /// The model/provider pair recorded on the focused session. `(None, None)`
+    /// means the session predates the pair (or never had one picked).
+    pub(super) fn session_model_pair(&self) -> (Option<String>, Option<String>) {
+        let Some(session) = self.active_session() else {
+            return (None, None);
+        };
+        (
+            session.model.clone().filter(|value| !value.trim().is_empty()),
+            session
+                .provider_id
+                .clone()
+                .filter(|value| !value.trim().is_empty()),
+        )
+    }
+
+    /// The pair a session born without one inherits: this installation's
+    /// default. `client.toml` in direct mode, the server's current state in
+    /// server mode.
+    pub(super) fn default_session_pair(&self) -> (Option<String>, Option<String>) {
+        if self.resolved_connection_mode_snapshot() == "server" {
+            let provider = self
+                .server_backend_state
+                .as_ref()
+                .map(|state| state.active_provider_id.clone())
+                .or_else(|| {
+                    self.connection_snapshot
+                        .server_provider
+                        .clone()
+                        .filter(|value| !value.trim().is_empty())
+                });
+            let model = self
+                .server_backend_state
+                .as_ref()
+                .and_then(|state| state.active_model.clone())
+                .or_else(|| self.preferred_server_model_snapshot());
+            return (
+                model.filter(|value| !value.trim().is_empty()),
+                provider.filter(|value| !value.trim().is_empty()),
+            );
+        }
+        (
+            self.connection_snapshot
+                .model_name
+                .clone()
+                .or_else(|| self.connection_snapshot.model.clone())
+                .filter(|value| !value.trim().is_empty()),
+            self.connection_snapshot
+                .provider
+                .clone()
+                .filter(|value| !value.trim().is_empty()),
+        )
+    }
+
+    /// `[connection]` as this session needs it: same process snapshot, but
+    /// with the session's provider and model on top. Provider-scoped fields
+    /// (endpoint, key, api format) are dropped when the session is on another
+    /// provider, because keeping the previous provider's endpoint is exactly
+    /// how a session's model ends up sent to the wrong upstream.
+    pub(super) fn session_connection_snapshot(&self) -> BlazerClientTomlConnection {
+        let (model, provider) = self.session_model_pair();
+        Self::connection_for_pair(&self.connection_snapshot, provider.as_deref(), model.as_deref())
+    }
+
+    /// Pure core of [`session_connection_snapshot`], so tests and detached
+    /// callers can build the same connection without an `App`.
+    pub(super) fn connection_for_pair(
+        connection: &BlazerClientTomlConnection,
+        provider_id: Option<&str>,
+        model: Option<&str>,
+    ) -> BlazerClientTomlConnection {
+        let mut effective = connection.clone();
+        if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
+            effective.model = Some(model.to_string());
+            effective.model_name = None;
+        }
+        let Some(provider) = provider_id.map(str::trim).filter(|value| !value.is_empty()) else {
+            return effective;
+        };
+        let same_provider = effective
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|current| current.eq_ignore_ascii_case(provider));
+        if same_provider {
+            return effective;
+        }
+
+        effective.provider = Some(provider.to_string());
+        // `custom` is a process-level endpoint, not a catalog provider: it has
+        // no base URL of its own, so the `[connection]` one is what it means.
+        if provider.eq_ignore_ascii_case("custom") {
+            return effective;
+        }
+        // Whatever the previous provider pointed at must not survive.
+        effective.base_url = None;
+        effective.api_format = None;
+        effective.api_key = None;
+        effective.api_key_env = None;
+
+        if provider.eq_ignore_ascii_case("chatgpt") {
+            effective.base_url =
+                Some(blazer_common::chatgpt_oauth::SUBSCRIPTION_ENDPOINT.to_string());
+            effective.api_format = Some("responses".into());
+        } else if let Some(cwd) = std::env::current_dir().ok() {
+            if let Some(entry) = resolve_direct_provider(Some(&cwd), provider) {
+                effective.base_url = Some(entry.base_url);
+            }
+        }
+        effective
+    }
+
+    /// Put a pair on the focused session. Refuses a read-only session and
+    /// returns the same notice a refused send uses.
+    pub(super) fn set_focused_session_pair(
+        &mut self,
+        provider_id: Option<String>,
+        model: Option<String>,
+    ) -> std::result::Result<(), String> {
+        if self.active_session_is_read_only() {
+            return Err(i18n::t_simple(&self.lang, "session-read-only-send").to_string());
+        }
+        let provider_id = provider_id.filter(|value| !value.trim().is_empty());
+        let model = model.filter(|value| !value.trim().is_empty());
+        let Some(session) = self.active_session_mut() else {
+            return Err("no focused session".to_string());
+        };
+        if let Some(provider) = provider_id.clone() {
+            session.provider_id = Some(provider);
+        }
+        if let Some(model) = model.clone() {
+            session.model = Some(model);
+        }
+        session.model_pair_pending = true;
+        self.reset_session_model_caches();
+        Ok(())
+    }
+
+    /// Persist the focused session's pair now when it already has a transcript.
+    /// A session that has not been created yet keeps `model_pair_pending` and
+    /// records it at its first turn.
+    pub(super) fn persist_focused_session_pair(&mut self) {
+        self.persist_focused_session_pair_in_dir(&Self::local_sessions_dir());
+    }
+
+    pub(super) fn persist_focused_session_pair_in_dir(&mut self, sessions_dir: &Path) {
+        // Server sessions live on the server; their pair will travel with the
+        // request and be persisted through the session API (later step). Do
+        // not create a local ghost transcript for them here.
+        if self.resolved_connection_mode_snapshot() == "server" {
+            return;
+        }
+        let Some(session) = self.active_session() else {
+            return;
+        };
+        if session.read_only || !session.model_pair_pending {
+            return;
+        }
+        let Some(entry) = session.session.as_ref() else {
+            return;
+        };
+        let (Some(model), Some(provider)) = (session.model.clone(), session.provider_id.clone())
+        else {
+            return;
+        };
+        let session_id = entry.id.clone();
+
+        if let Ok(mut store) = SessionStore::new_in_dir(sessions_dir, &session_id) {
+            if store.append_model_pair(&provider, &model).is_err() {
+                return;
+            }
+        } else {
+            return;
+        }
+
+        if let Some(session) = self.active_session_mut() {
+            session.model_pair_pending = false;
+            if let Some(entry) = session.session.as_mut() {
+                entry.model = Some(model);
+                entry.provider_id = Some(provider);
+            }
+        }
+    }
+
+    /// First-turn flush for a pair inherited from the default or picked
+    /// before the session file existed.
+    pub(super) fn flush_pending_session_pair(&mut self) {
+        self.persist_focused_session_pair();
+    }
+
+    pub(super) fn reset_session_model_caches(&mut self) {
+        self.cached_model_label.borrow_mut().take();
+        self.invalidate_max_context_cache();
+    }
+
+    /// `/provider <id>` in direct mode: the provider belongs to this session,
+    /// not to `client.toml`. When the catalogue knows a default model for it,
+    /// that is what the session starts on.
+    pub(super) fn set_direct_session_provider(&mut self, provider: &str) -> String {
+        let provider = provider.trim();
+        let model = if provider.eq_ignore_ascii_case("chatgpt") {
+            Some(blazer_common::chatgpt_oauth::DEFAULT_SUBSCRIPTION_MODEL.to_string())
+        } else {
+            std::env::current_dir()
+                .ok()
+                .and_then(|cwd| resolve_direct_provider(Some(&cwd), provider))
+                .and_then(|entry| entry.default_model)
+        };
+
+        match self.set_focused_session_pair(Some(provider.to_string()), model) {
+            Ok(()) => {
+                self.persist_focused_session_pair();
+                let (model, _) = self.session_model_pair();
+                let model = model.unwrap_or_else(|| "—".into());
+                i18n::t(
+                    &self.lang,
+                    "provider-active-session",
+                    &[("provider", &provider), ("model", &model)],
+                )
+                .to_string()
+            }
+            Err(error) => error,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::i18n::lang_es;
+    use blazer_core::SessionIndexEntry;
+
+    fn direct_app_with_connection() -> App {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("custom".into());
+        app.connection_snapshot.base_url = Some("http://localhost:1234/v1".into());
+        app.connection_snapshot.model = Some("process-model".into());
+        app.connection_snapshot.model_name = None;
+        app
+    }
+
+    fn picker_entry(id: &str) -> SessionIndexEntry {
+        SessionIndexEntry {
+            id: id.to_string(),
+            title: Some("Sesión".into()),
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            created_at: "2026-07-01T00:00:00Z".into(),
+            last_updated: "2026-07-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn two_sessions_keep_two_models() {
+        let mut app = direct_app_with_connection();
+        let first = app.active_session_id.clone().unwrap();
+        app.active_session_mut().unwrap().model = Some("modelo-a".into());
+        app.active_session_mut().unwrap().provider_id = Some("custom".into());
+
+        app.new_session();
+        let second = app.active_session_id.clone().unwrap();
+        app.active_session_mut().unwrap().model = Some("modelo-b".into());
+        app.active_session_mut().unwrap().provider_id = Some("custom".into());
+
+        assert_eq!(
+            app.session_connection_snapshot().model.as_deref(),
+            Some("modelo-b")
+        );
+        app.active_session_id = Some(first);
+        assert_eq!(
+            app.session_connection_snapshot().model.as_deref(),
+            Some("modelo-a")
+        );
+        app.active_session_id = Some(second);
+        assert_eq!(
+            app.session_connection_snapshot().model.as_deref(),
+            Some("modelo-b")
+        );
+    }
+
+    #[test]
+    fn a_new_session_inherits_the_focused_sessions_pair() {
+        let mut app = direct_app_with_connection();
+        app.active_session_mut().unwrap().provider_id = Some("anthropic".into());
+        app.active_session_mut().unwrap().model = Some("claude-de-la-sesion".into());
+
+        app.new_session();
+
+        let (model, provider) = app.session_model_pair();
+        assert_eq!(model.as_deref(), Some("claude-de-la-sesion"));
+        assert_eq!(provider.as_deref(), Some("anthropic"));
+    }
+
+    #[test]
+    fn switching_back_restores_each_sessions_pair() {
+        let mut app = direct_app_with_connection();
+        let first = app.active_session_id.clone().unwrap();
+        app.set_focused_session_pair(Some("openai".into()), Some("gpt-uno".into()))
+            .unwrap();
+
+        app.new_session();
+        let second = app.active_session_id.clone().unwrap();
+        app.set_focused_session_pair(Some("anthropic".into()), Some("claude-dos".into()))
+            .unwrap();
+
+        app.active_session_id = Some(first.clone());
+        assert_eq!(app.session_model_pair().0.as_deref(), Some("gpt-uno"));
+        app.active_session_id = Some(second);
+        assert_eq!(app.session_model_pair().0.as_deref(), Some("claude-dos"));
+    }
+
+    #[test]
+    fn model_and_provider_do_not_write_client_toml() {
+        let mut app = direct_app_with_connection();
+        let connection_before = app.connection_snapshot.clone();
+
+        app.set_model_for_current_connection("modelo-de-sesion");
+        assert_eq!(app.session_model_pair().0.as_deref(), Some("modelo-de-sesion"));
+        assert_eq!(
+            app.connection_snapshot.model, connection_before.model,
+            "the process default must not move with the session"
+        );
+
+        app.set_focused_session_pair(Some("anthropic".into()), Some("claude-x".into()))
+            .unwrap();
+        assert_eq!(
+            app.connection_snapshot.provider, connection_before.provider,
+            "the process provider must not move with the session"
+        );
+    }
+
+    #[test]
+    fn the_turn_uses_the_sessions_provider_and_model() {
+        let mut app = direct_app_with_connection();
+        app.set_focused_session_pair(Some("custom".into()), Some("modelo-de-sesion".into()))
+            .unwrap();
+
+        let llm = app.llm_from_env_snapshot().unwrap();
+        assert_eq!(llm.model, "modelo-de-sesion");
+        assert_eq!(llm.endpoint, "http://localhost:1234/v1");
+    }
+
+    #[test]
+    fn a_session_on_another_configured_provider_builds_its_own_config() {
+        let app = {
+            let mut app = direct_app_with_connection();
+            app.set_focused_session_pair(Some("anthropic".into()), Some("claude-x".into()))
+                .unwrap();
+            app
+        };
+
+        let connection = app.session_connection_snapshot();
+        assert_eq!(connection.provider.as_deref(), Some("anthropic"));
+        assert_ne!(
+            connection.base_url.as_deref(),
+            Some("http://localhost:1234/v1"),
+            "the previous provider's endpoint must not carry over"
+        );
+        assert!(
+            connection.api_format.is_none(),
+            "the api format is resolved for the session provider, not inherited"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_session_without_a_pair_uses_the_default_and_says_so() {
+        let sessions_dir = tempfile::tempdir().unwrap();
+        let id = "old-session";
+        let mut store = SessionStore::new_in_dir(sessions_dir.path(), id).unwrap();
+        store.ensure_open().unwrap();
+        store
+            .append_metadata(Some("Vieja"), None, Some("chat"))
+            .unwrap();
+        drop(store);
+
+        let mut app = direct_app_with_connection();
+        app.sessions.clear();
+        app.active_session_id = None;
+        let message = app
+            .load_session_from_picker_entry_in_dir(&picker_entry(id), sessions_dir.path())
+            .unwrap();
+
+        let (model, provider) = app.session_model_pair();
+        assert_eq!(model.as_deref(), Some("process-model"));
+        assert_eq!(provider.as_deref(), Some("custom"));
+        assert!(app.active_session().unwrap().model_pair_pending);
+        assert!(
+            message.contains("no guardaba modelo"),
+            "the default must be announced once: {message}"
+        );
+    }
+
+    #[test]
+    fn the_tui_does_not_call_select_on_model_or_provider() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "base-model",
+                "providers": [
+                    {
+                        "id": "local",
+                        "label": "Local",
+                        "provider": "openai",
+                        "baseUrl": "http://local",
+                        "activeModel": "base-model",
+                        "models": ["base-model", "otro"]
+                    },
+                    {
+                        "id": "cloud",
+                        "label": "Cloud",
+                        "provider": "openai",
+                        "baseUrl": "http://cloud",
+                        "activeModel": "cloud-model",
+                        "models": ["cloud-model"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+
+        let message = app.set_model_for_current_connection("otro");
+        assert!(message.contains("otro"), "{message}");
+        assert_eq!(app.session_model_pair().0.as_deref(), Some("otro"));
+        assert_eq!(
+            app.server_backend_state
+                .as_ref()
+                .unwrap()
+                .active_model
+                .as_deref(),
+            Some("base-model"),
+            "changing a session must not move the server's active model"
+        );
+
+        app.handle_command("/provider cloud");
+        assert_eq!(app.session_model_pair().1.as_deref(), Some("cloud"));
+        assert_eq!(app.session_model_pair().0.as_deref(), Some("cloud-model"));
+        assert_eq!(
+            app.server_backend_state.as_ref().unwrap().active_provider_id,
+            "local",
+            "changing a session must not move the server's active provider"
+        );
+    }
+
+    #[test]
+    fn a_pending_pair_is_written_on_the_first_turn() {
+        let sessions_dir = tempfile::tempdir().unwrap();
+        let id = "pending-session";
+        let mut store = SessionStore::new_in_dir(sessions_dir.path(), id).unwrap();
+        store.ensure_open().unwrap();
+        drop(store);
+
+        let mut app = direct_app_with_connection();
+        app.sessions.clear();
+        app.active_session_id = None;
+        app.load_session_from_picker_entry_in_dir(&picker_entry(id), sessions_dir.path())
+            .unwrap();
+        assert!(app.active_session().unwrap().model_pair_pending);
+
+        app.persist_focused_session_pair_in_dir(sessions_dir.path());
+
+        let pair = blazer_core::load_session_model_pair_in_dir(sessions_dir.path(), id);
+        assert_eq!(pair.model.as_deref(), Some("process-model"));
+        assert_eq!(pair.provider_id.as_deref(), Some("custom"));
+        assert!(!app.active_session().unwrap().model_pair_pending);
+    }
+
+    #[test]
+    fn a_read_only_session_refuses_a_model_change() {
+        let mut app = direct_app_with_connection();
+        app.active_session_mut().unwrap().model = Some("modelo-fijo".into());
+        app.active_session_mut().unwrap().read_only = true;
+
+        let message = app.set_model_for_current_connection("modelo-nuevo");
+
+        assert_eq!(app.session_model_pair().0.as_deref(), Some("modelo-fijo"));
+        assert_eq!(
+            message,
+            i18n::t_simple(&app.lang, "session-read-only-send").to_string()
+        );
+    }
+}
