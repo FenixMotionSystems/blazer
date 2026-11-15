@@ -25,10 +25,15 @@ pub(crate) struct OpenAiChatRequest {
     #[serde(default)]
     messages: Vec<OpenAiChatMessage>,
     /// Optional routing hint: a configured provider id, or
-    /// "provider_id/model-name" to also override the model. Unknown values
-    /// fall back to the active provider (previous behavior).
+    /// "provider_id/model-name" to also override the model. An explicit pair
+    /// that does not resolve is an error; only a request that names nothing
+    /// falls back to the active provider.
     #[serde(default)]
     model: Option<String>,
+    /// The provider the session belongs to. Typed (not left in `extra`) so a
+    /// bare model only has to be unambiguous against this provider.
+    #[serde(default)]
+    provider_id: Option<String>,
     /// OpenAI tool definitions: [{"type":"function","function":{…}}]
     /// (the flat {name,description,parameters} shape is tolerated too).
     #[serde(default)]
@@ -186,7 +191,13 @@ pub async fn relay_chat_completions(
     }
 
     let (provider, request_options, limits) =
-        match resolve_relay_provider(&state, request.model.as_deref()).await {
+        match resolve_relay_provider(
+            &state,
+            request.provider_id.as_deref(),
+            request.model.as_deref(),
+        )
+        .await
+        {
             Ok(resolved) => resolved,
             Err(error) => {
                 return (
@@ -277,17 +288,18 @@ pub async fn relay_chat_completions(
         })
 }
 
-/// Resolve the upstream client for a relay request: an explicit `model`
-/// selects a configured provider by id — "provider_id" or
-/// "provider_id/model-name" (which also rebuilds the client with the
-/// requested model) — without changing the global active provider. Anything
-/// else falls back to the active provider (previous behavior).
+/// Resolve the upstream client for a relay request. `provider_id` and `model`
+/// are taken as the pair they are: an explicit provider wins, a bare model is
+/// resolved against the providers' lists, and a named pair that does not
+/// resolve is an error. Only a request that names neither falls back to the
+/// active provider.
 ///
 /// Also returns the resolved provider's lowered TOML `request_options`, so
 /// the caller can lay them UNDER the request's explicit params (precedence:
 /// ProviderConfig defaults < TOML request_options < explicit request params).
 async fn resolve_relay_provider(
     state: &AppState,
+    provider_id: Option<&str>,
     model: Option<&str>,
 ) -> Result<
     (
@@ -297,54 +309,21 @@ async fn resolve_relay_provider(
     ),
     String,
 > {
-    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
-        let (provider_id, model_override) = match model.split_once('/') {
-            Some((pid, rest)) if !rest.is_empty() => (pid, Some(rest)),
-            _ => (model, None),
-        };
-        if let Ok(handle) = state
-            .backend
-            .provider_handle_for(provider_id, model_override)
-            .await
-        {
-            // `provider_handle_for` hands back a client built for exactly the
-            // (provider, model) asked for, and caches it. Rebuilding here — as
-            // this used to, back when the handle only rewrote the model name —
-            // would now construct a second client per request and throw away
-            // the cached one, on the hottest path there is.
-            let request_options = lowered_request_options(&handle.config);
-            return Ok((
-                handle.client,
-                request_options,
-                handle.config.stream_limits(),
-            ));
-        }
-        // Not a provider id: surfaces usually send BARE model names (and model
-        // ids can themselves contain '/'), so resolve against the providers'
-        // model lists before giving up. Without this, every such request fell
-        // back to the active provider — one GPU serving an entire swarm.
-        if let Ok(handle) = state.backend.provider_handle_for_model(model).await {
-            let request_options = lowered_request_options(&handle.config);
-            return Ok((
-                handle.client,
-                request_options,
-                handle.config.stream_limits(),
-            ));
-        }
-        warn!("relay: model '{model}' did not resolve to a provider; using the active provider");
-    }
-    state
+    let handle = state
         .backend
-        .active_provider_handle()
+        .provider_handle_for_request(provider_id, model)
         .await
-        .map(|handle| {
-            (
-                handle.client,
-                lowered_request_options(&handle.config),
-                handle.config.stream_limits(),
-            )
-        })
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    // `provider_handle_for_request` hands back a client built for exactly the
+    // pair asked for, and caches it. Rebuilding here would construct a second
+    // client per request and throw away the cached one, on the hottest path
+    // there is.
+    let request_options = lowered_request_options(&handle.config);
+    Ok((
+        handle.client,
+        request_options,
+        handle.config.stream_limits(),
+    ))
 }
 
 /// The relay's own deadlines: double the provider's.
@@ -2011,5 +1990,18 @@ mod tests {
         let backstop = relay_backstop(limits);
         assert!(backstop.first_byte > limits.first_byte);
         assert!(backstop.silence > limits.silence);
+    }
+
+    /// `provider_id` is a typed routing field, not an opaque key that would
+    /// travel to the upstream provider in `extra`.
+    #[test]
+    fn a_request_with_provider_id_keeps_it_typed_out_of_extra() {
+        let request: OpenAiChatRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"model":"m","provider_id":"p"}"#,
+        )
+        .unwrap();
+        assert_eq!(request.model.as_deref(), Some("m"));
+        assert_eq!(request.provider_id.as_deref(), Some("p"));
+        assert!(!request.extra.contains_key("provider_id"));
     }
 }

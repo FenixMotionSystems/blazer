@@ -29,10 +29,14 @@ pub(crate) struct BackendCompleteRequest {
     #[serde(default)]
     temperature: Option<f32>,
     /// The model the CALLER wants, resolved against the server's providers by
-    /// `provider_handle_for_model`. Absent — every pre-2026-08 caller — keeps
+    /// `provider_handle_for_request`. Absent — every pre-2026-08 caller — keeps
     /// the configured route exactly as it was.
     #[serde(default)]
     model: Option<String>,
+    /// The provider the session belongs to. Typed alongside `model`; a named
+    /// pair that does not resolve is an error, not a silent fallback.
+    #[serde(default)]
+    provider_id: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -48,10 +52,13 @@ pub(crate) struct BackendCompleteResponse {
 pub(crate) struct BackendTitleRequest {
     message: String,
     /// The model the CALLER wants, resolved against the server's providers by
-    /// `provider_handle_for_model`. Absent — every pre-2026-08 caller — keeps
+    /// `provider_handle_for_request`. Absent — every pre-2026-08 caller — keeps
     /// the configured title route exactly as it was.
     #[serde(default)]
     model: Option<String>,
+    /// The provider the session belongs to, paired with `model`.
+    #[serde(default)]
+    provider_id: Option<String>,
 }
 
 /// A requested model, or `None` when the caller did not really ask for one.
@@ -1079,34 +1086,24 @@ pub(crate) async fn backend_complete_handler(
         );
     }
 
-    let active = match requested_model(request.model.as_deref()) {
-        Some(model) => match state.backend.provider_handle_for_model(model).await {
-            Ok(handle) => handle,
-            // Asking for a model nobody serves must not cost the caller their
-            // completion — but it must not silently pretend either, which is
-            // what the reported provider/model in the response is for.
-            Err(error) => {
-                tracing::warn!(target: "blazer::backend", %model, %error, "requested model unavailable, using the configured route");
-                match state.backend.active_provider_handle().await {
-                    Ok(active) => active,
-                    Err(e) => {
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            axum::Json(serde_json::json!({ "error": e.to_string() })),
-                        );
-                    }
-                }
-            }
-        },
-        None => match state.backend.active_provider_handle().await {
-            Ok(active) => active,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    axum::Json(serde_json::json!({ "error": e.to_string() })),
-                );
-            }
-        },
+    let active = match state
+        .backend
+        .provider_handle_for_request(
+            request.provider_id.as_deref(),
+            requested_model(request.model.as_deref()),
+        )
+        .await
+    {
+        Ok(handle) => handle,
+        // A named provider/model that does not resolve is an error. Quietly
+        // using the active provider would spend the caller's tokens on a
+        // model it did not ask for.
+        Err(error) => {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "error": error.to_string() })),
+            );
+        }
     };
 
     let mut config = active.config.to_provider_config_for(&active.id);
@@ -1180,8 +1177,14 @@ pub(crate) async fn backend_title_handler(
         );
     }
     let requested = requested_model(request.model.as_deref());
-    match super::generate_title(state.clone(), message, requested).await {
-        Some(generated) if requested.is_some() => (
+    let requested_provider = request
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let names_a_pair = requested.is_some() || requested_provider.is_some();
+    match super::generate_title(state.clone(), message, requested_provider, requested).await {
+        Some(generated) if names_a_pair => (
             StatusCode::OK,
             axum::Json(serde_json::json!({
                 "title": generated.title,

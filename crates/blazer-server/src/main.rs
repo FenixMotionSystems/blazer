@@ -817,25 +817,29 @@ pub(crate) struct GeneratedTitle {
 pub(crate) async fn generate_title(
     state: Arc<AppState>,
     user_message: &str,
+    requested_provider: Option<&str>,
     requested_model: Option<&str>,
 ) -> Option<GeneratedTitle> {
-    let handle = match requested_model {
-        Some(model) => match state.backend.provider_handle_for_model(model).await {
+    let names_a_pair = requested_provider.is_some() || requested_model.is_some();
+    let handle = if names_a_pair {
+        match state
+            .backend
+            .provider_handle_for_request(requested_provider, requested_model)
+            .await
+        {
             Ok(handle) => handle,
-            // Asking for a model nobody serves must not cost the caller their
-            // title — but it must not silently pretend either, which is what
-            // the reported provider/model in the response is for.
+            // A title must not cost the caller; falling back to the configured
+            // title route is allowed here, and the response says what was used.
             Err(error) => {
-                tracing::warn!(target: "blazer::backend", %model, %error, "requested model unavailable, using the configured title route");
+                tracing::warn!(target: "blazer::backend", %error, "requested title pair unavailable, using the configured title route");
                 state.backend.title_provider_handle().await.ok()?
             }
-        },
-        None => {
-            if !state.backend.has_title_provider().await {
-                return None;
-            }
-            state.backend.title_provider_handle().await.ok()?
         }
+    } else {
+        if !state.backend.has_title_provider().await {
+            return None;
+        }
+        state.backend.title_provider_handle().await.ok()?
     };
     let provider_id = handle.id.clone();
     let model = handle.config.model_name.clone();
@@ -922,7 +926,7 @@ async fn ensure_session_metadata(
     }
 
     // Preferred path: the dedicated title route (separate, parallel endpoint).
-    let mut title = generate_title(state.clone(), representative_user, None)
+    let mut title = generate_title(state.clone(), representative_user, None, None)
         .await
         .map(|generated| generated.title);
     // The title model emits no summary; use a heuristic preview on the happy path.
@@ -3288,22 +3292,16 @@ async fn handle_client_message(
                 || (model.is_some() && !model.as_ref().unwrap().trim().is_empty());
 
             let active_backend = if client_has_specified_model {
-                let pid = provider_id.as_deref().unwrap_or("");
-                match state
+                // The pair the client named, as a pair. A model-only message
+                // must resolve by model — not by asking for provider "" and
+                // silently landing on the active provider.
+                state
                     .backend
-                    .provider_handle_for(pid, model.as_deref())
+                    .provider_handle_for_request(provider_id.as_deref(), model.as_deref())
                     .await
-                {
-                    Ok(h) => h,
-                    Err(e) => {
-                        tracing::warn!(
-                            "requested provider '{}' unresolved ({}); using active",
-                            pid,
-                            e
-                        );
-                        backend_routes.agent.clone()
-                    }
-                }
+                    .map_err(|error| {
+                        anyhow::anyhow!("requested model/provider did not resolve: {error}")
+                    })?
             } else if let Some(ref agent) = project_agent {
                 if let Some(ref rec_model) = agent.recommended_model {
                     // recommended_model is a free-text MODEL name (the agent

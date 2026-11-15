@@ -1274,6 +1274,57 @@ impl BackendManager {
         Ok(handle)
     }
 
+    /// Resolve the upstream handle for one request from the pair the caller
+    /// named. This is the ONE resolution the relay, the server-side `Message`
+    /// and `complete`/`title` share.
+    ///
+    /// A named provider or model that does not resolve is an error: falling
+    /// back to the active provider used to send a session's turn to a
+    /// different upstream, silently. The fallback is only for a request that
+    /// names nothing.
+    pub async fn provider_handle_for_request(
+        &self,
+        provider_id: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<BackendProviderHandle> {
+        let provider_id = provider_id.map(str::trim).filter(|value| !value.is_empty());
+        let model = model.map(str::trim).filter(|value| !value.is_empty());
+
+        if let Some(provider_id) = provider_id {
+            return self
+                .provider_handle_for(provider_id, model)
+                .await
+                .map_err(|error| {
+                    anyhow!(
+                        "provider '{provider_id}'{} did not resolve: {error}",
+                        model.map(|m| format!(" with model '{m}'")).unwrap_or_default()
+                    )
+                });
+        }
+
+        let Some(model) = model else {
+            return self.active_provider_handle().await;
+        };
+
+        // `provider_id/model-name`, but model ids can contain '/': only treat
+        // the prefix as a provider when a provider with that id exists.
+        if let Some((prefix, rest)) = model.split_once('/') {
+            if !rest.is_empty() {
+                if let Ok(handle) = self.provider_handle_for(prefix, Some(rest)).await {
+                    return Ok(handle);
+                }
+            }
+        }
+        // A bare token may be a provider id (its default model), which is how
+        // the relay has always read it. Only then try it as a model name.
+        if let Ok(handle) = self.provider_handle_for(model, None).await {
+            return Ok(handle);
+        }
+        self.provider_handle_for_model(model)
+            .await
+            .map_err(|error| anyhow!("model '{model}' did not resolve to a provider: {error}"))
+    }
+
     pub async fn fim_provider_handle(&self) -> Result<BackendProviderHandle> {
         Ok(self.route_handles().await?.fim)
     }
@@ -4685,6 +4736,144 @@ pub(crate) mod tests {
             .await
             .is_err());
         assert!(manager.provider_handle_for_model("  ").await.is_err());
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_provider_routes_the_request_to_that_provider() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-request-pair.json");
+        let auth_path = unique_temp_path("auth-request-pair.json");
+        let routes_path = unique_temp_path("routes-request-pair.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "ornith-1.0-35b"));
+        let mut cloud = local_provider("Cloud", "mimo-v2-300b");
+        cloud.models.push("glm-5.2".into());
+        config.providers.insert("cloud".into(), cloud);
+
+        let manager = BackendManager::new(&config).unwrap();
+        let handle = manager
+            .provider_handle_for_request(Some("cloud"), Some("glm-5.2"))
+            .await
+            .unwrap();
+        assert_eq!(handle.id, "cloud");
+        assert_eq!(handle.config.model_name.as_deref(), Some("glm-5.2"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The server-side `Message` used to send `model` with no provider and
+    /// call `provider_handle_for("", …)`, which failed and silently fell back
+    /// to the active provider. A model-only request must resolve by model.
+    #[tokio::test]
+    async fn a_model_only_request_resolves_by_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-model-only.json");
+        let auth_path = unique_temp_path("auth-model-only.json");
+        let routes_path = unique_temp_path("routes-model-only.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "ornith-1.0-35b"));
+        config
+            .providers
+            .insert("cloud".into(), local_provider("Cloud", "mimo-v2-300b"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let handle = manager
+            .provider_handle_for_request(None, Some("mimo-v2-300b"))
+            .await
+            .unwrap();
+        assert_eq!(handle.id, "cloud");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_unknown_provider_does_not_fall_back_to_the_default() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-unknown-pair.json");
+        let auth_path = unique_temp_path("auth-unknown-pair.json");
+        let routes_path = unique_temp_path("routes-unknown-pair.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "ornith-1.0-35b"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let result = manager
+            .provider_handle_for_request(Some("gone"), Some("ornith-1.0-35b"))
+            .await;
+        let error = match result {
+            Ok(_) => panic!("a named provider that does not exist must be an error"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("gone"), "{error}");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn two_sessions_with_two_models_do_not_change_each_other() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-two-sessions.json");
+        let auth_path = unique_temp_path("auth-two-sessions.json");
+        let routes_path = unique_temp_path("routes-two-sessions.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "ornith-1.0-35b"));
+        config
+            .providers
+            .insert("cloud".into(), local_provider("Cloud", "mimo-v2-300b"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let first = manager
+            .provider_handle_for_request(Some("local"), Some("ornith-1.0-35b"))
+            .await
+            .unwrap();
+        let second = manager
+            .provider_handle_for_request(Some("cloud"), Some("mimo-v2-300b"))
+            .await
+            .unwrap();
+        assert_eq!(first.id, "local");
+        assert_eq!(second.id, "cloud");
+        assert_eq!(
+            manager.snapshot().await.unwrap().active_provider_id,
+            "local",
+            "routing a session must not move the server's active provider"
+        );
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
