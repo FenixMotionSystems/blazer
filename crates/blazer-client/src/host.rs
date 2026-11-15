@@ -234,6 +234,27 @@ struct ResolvedProvider {
     provider_id: String,
     model: String,
     catalog: HashMap<String, llm::ProviderConfig>,
+    /// Native or text tool calling for the main agent. `None` leaves it to
+    /// the builder's fallback (server mode, until encargo 42 resolves it from
+    /// the server like the TUI does).
+    tool_mode: Option<llm::ToolMode>,
+}
+
+/// The tool-calling mode for a direct connection, decided by the same rule
+/// the TUI applies (`blazer_common::llm::direct_connection_tool_mode`).
+fn host_tool_mode(
+    connection: Option<&ConnectionToml>,
+    provider_id: Option<&str>,
+    model: &str,
+    catalog: &[llm::DirectProviderCatalogEntry],
+) -> llm::ToolMode {
+    let forced = connection
+        .and_then(|c| c.tool_mode.as_deref())
+        .and_then(llm::parse_tool_mode_setting);
+    let api_format = connection
+        .and_then(|c| c.api_format.as_deref())
+        .unwrap_or("openai");
+    llm::direct_connection_tool_mode(forced, provider_id, api_format, model, catalog)
 }
 
 fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
@@ -281,6 +302,7 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             provider_id: "server".into(),
             model,
             catalog: HashMap::new(),
+            tool_mode: None,
         });
     }
 
@@ -343,11 +365,18 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         };
         let mut catalog = HashMap::new();
         catalog.insert(provider_id.clone(), config.clone());
+        let tool_mode = host_tool_mode(
+            connection.as_ref(),
+            Some(&provider_id),
+            &model,
+            &catalog_entries,
+        );
         return Ok(ResolvedProvider {
             provider: llm::create_provider(config),
             provider_id,
             model,
             catalog,
+            tool_mode: Some(tool_mode),
         });
     };
 
@@ -406,11 +435,18 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         config.reasoning_effort = Some(effort);
     }
     catalog.insert(entry.id.clone(), config.clone());
+    let tool_mode = host_tool_mode(
+        connection.as_ref(),
+        Some(&entry.id),
+        &model,
+        &catalog_entries,
+    );
     Ok(ResolvedProvider {
         provider: llm::create_provider(config),
         provider_id: entry.id.clone(),
         model,
         catalog,
+        tool_mode: Some(tool_mode),
     })
 }
 
@@ -431,6 +467,7 @@ struct ConnectionToml {
     api_key: Option<String>,
     api_format: Option<String>,
     reasoning_effort: Option<String>,
+    tool_mode: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1038,6 +1075,29 @@ impl Host {
                 provider_id: provider_id.into(),
                 model: model.into(),
                 catalog: HashMap::new(),
+                tool_mode: None,
+            },
+        )
+    }
+
+    /// Tests: like `start_with_test_provider`, with the tool-calling mode a
+    /// real resolution would have produced.
+    pub fn start_with_test_provider_in_tool_mode(
+        self: &Arc<Self>,
+        spec: LaunchSpec,
+        provider: Arc<dyn LlmProvider>,
+        provider_id: impl Into<String>,
+        model: impl Into<String>,
+        tool_mode: llm::ToolMode,
+    ) -> Result<(String, String, bool)> {
+        self.start_with_provider(
+            spec,
+            ResolvedProvider {
+                provider,
+                provider_id: provider_id.into(),
+                model: model.into(),
+                catalog: HashMap::new(),
+                tool_mode: Some(tool_mode),
             },
         )
     }
@@ -1058,6 +1118,7 @@ impl Host {
                 provider_id: provider_id.into(),
                 model: model.into(),
                 catalog: HashMap::new(),
+                tool_mode: None,
             });
         }
     }
@@ -1533,6 +1594,11 @@ impl Host {
             .with_hook(Arc::new(PolicyHook))
             .swarm_events_tx(swarm_tx)
             .with_auto_approve_read_only(false);
+        // Without this the builder falls back to the text protocol, and a
+        // model trained on native calls answers in its own markup.
+        if let Some(mode) = resolved.tool_mode {
+            builder = builder.tool_mode(mode);
+        }
         // A profile is a base agent plus prompt/limit overrides, applied with
         // the same builder calls the TUI uses. The explicit mode wins after
         // it, exactly like `/mode`.
@@ -3084,6 +3150,75 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(15), future)
             .await
             .unwrap_or(false)
+    }
+
+    // ------------------------------------------------------------------
+    // Tool-calling mode (15-11): the host must ask, like the TUI does
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn the_host_reads_the_tool_mode_the_way_the_tui_does() {
+        use blazer_common::llm::{DirectProviderCatalogEntry, ToolMode};
+        let mut entry = DirectProviderCatalogEntry {
+            id: "opencode-go".into(),
+            base_url: "http://localhost".into(),
+            ..Default::default()
+        };
+        entry.model_tool_call.insert("deepseek-v4.1-flash".into(), true);
+        let catalog = vec![entry];
+
+        // Nothing forced: the catalogue's flag makes it native.
+        assert_eq!(
+            host_tool_mode(None, Some("opencode-go"), "deepseek-v4.1-flash", &catalog),
+            ToolMode::Native
+        );
+        // `[connection] tool_mode = "text"` wins, as in the TUI.
+        let forced = ConnectionToml {
+            tool_mode: Some("text".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            host_tool_mode(Some(&forced), Some("opencode-go"), "deepseek-v4.1-flash", &catalog),
+            ToolMode::Text
+        );
+        // An endpoint the catalogue does not know follows its API format.
+        let responses = ConnectionToml {
+            api_format: Some("responses".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            host_tool_mode(Some(&responses), Some("custom"), "m", &catalog),
+            ToolMode::Native
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_native_tool_mode_reaches_the_request_as_native_tools() {
+        // Before this, the host never called `AgentBuilder::tool_mode`, every
+        // headless agent ran the text protocol, and DeepSeek's own markup for
+        // a tool call ended the run as if it were the answer.
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![text("hecho")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider_in_tool_mode(
+                spec(dir.path(), "lee algo"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+                blazer_common::llm::ToolMode::Native,
+            )
+            .unwrap();
+        host.wait_stop(&[name], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent must stop");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let first = inputs.first().expect("one request");
+        assert!(
+            first.tools.as_ref().is_some_and(|tools| !tools.is_empty()),
+            "a native-mode agent must advertise its tools natively"
+        );
     }
 
     // ------------------------------------------------------------------
