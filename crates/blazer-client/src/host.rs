@@ -265,7 +265,13 @@ pub fn command_has_git_push(command: &str) -> bool {
 /// The event loop catches most of these to explain and record them, but a tool
 /// the mode lets run straight through never asks for approval — and would slip
 /// past an event-only check. A hook sees every call.
-struct PolicyHook;
+struct PolicyHook {
+    /// Set when the agent reached its spending or step cap. The cancel that
+    /// ends the turn is read at the agent's next step, and a fast agent can
+    /// fit more tool calls before it: refusing every tool from here closes
+    /// that gap.
+    capped: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl AgentHook for PolicyHook {
     fn name(&self) -> &str {
@@ -273,9 +279,18 @@ impl AgentHook for PolicyHook {
     }
 
     fn pre_tool_use(&self, context: HookToolContext) -> anyhow::Result<HookPreToolUseResult> {
+        let blocked = if self.capped.load(std::sync::atomic::Ordering::SeqCst) {
+            Some(
+                "Se alcanzó el tope de gasto o de pasos de este agente: no se ejecuta nada más. \
+                 Termina con un resumen de lo hecho y de lo que falta."
+                    .to_string(),
+            )
+        } else {
+            always_denied_reason(context.name, context.args)
+        };
         Ok(HookPreToolUseResult {
             system_reminder: None,
-            blocked: always_denied_reason(context.name, context.args),
+            blocked,
         })
     }
 }
@@ -739,11 +754,24 @@ struct AgentSlot {
     error: Option<String>,
     forced_stop: Option<StopKind>,
     steps: usize,
+    /// What the calls of the turn in progress have added to the summary so
+    /// far (`LlmCallUsage`). The turn's own total replaces it when the turn
+    /// ends, so nothing is counted twice.
+    live_usage: LiveUsage,
+    /// Shared with this agent's `PolicyHook`: once set, no tool runs.
+    capped: Arc<std::sync::atomic::AtomicBool>,
     tool_stop_requested: bool,
     finished_turn: bool,
     /// A crash stop has not reached a `watch`/`wait` yet. Persisted so the
     /// stop survives the host process too.
     crash_pending: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LiveUsage {
+    input: u64,
+    output: u64,
+    cost: f64,
 }
 
 /// One agent as the host remembers it across restarts. The transcript stays
@@ -1035,6 +1063,8 @@ impl Host {
                         error: None,
                         forced_stop: None,
                         steps: 0,
+                        live_usage: LiveUsage::default(),
+                        capped: Arc::default(),
                         tool_stop_requested: false,
                         finished_turn: true,
                         crash_pending,
@@ -1191,6 +1221,8 @@ impl Host {
                 error: None,
                 forced_stop: None,
                 steps: 0,
+                live_usage: LiveUsage::default(),
+                capped: Arc::default(),
                 tool_stop_requested: false,
                 finished_turn: false,
                 crash_pending: false,
@@ -1298,10 +1330,12 @@ impl Host {
     }
 
     pub fn list(&self) -> Vec<AgentSummary> {
+        let now = chrono::Utc::now();
         let mut agents: Vec<_> = self
             .lock()
             .agents
             .values()
+            .filter(|slot| listed(&slot.summary, !slot.stops.is_empty() || slot.crash_pending, now))
             .map(summary_of)
             .collect();
         for agent in &mut agents {
@@ -1591,6 +1625,10 @@ impl Host {
             slot.response.clear();
             slot.error = None;
             slot.forced_stop = None;
+            // A resumed agent may work again; whether a cap still holds is
+            // decided afresh by its next call.
+            slot.capped
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             slot.finished_turn = false;
             slot.host_tx = None;
             slot.spec.prompt = message.to_string();
@@ -1739,14 +1777,18 @@ impl Host {
         let (event_tx, event_rx) = mpsc::channel(512);
         let (host_tx, host_rx) = mpsc::unbounded_channel();
         let (swarm_tx, mut swarm_rx) = mpsc::unbounded_channel();
-        {
+        let capped = {
             let mut state = self.lock();
-            if let Some(slot) = state.agents.get_mut(name) {
-                slot.host_tx = Some(host_tx.clone());
-                slot.summary.current = Some("pensando".into());
-                slot.summary.updated_at = blazer_core::now_ts();
+            match state.agents.get_mut(name) {
+                Some(slot) => {
+                    slot.host_tx = Some(host_tx.clone());
+                    slot.summary.current = Some("pensando".into());
+                    slot.summary.updated_at = blazer_core::now_ts();
+                    slot.capped.clone()
+                }
+                None => Arc::default(),
             }
-        }
+        };
 
         let system_prompt = blazer_common::build_system_prompt_with_workspace(
             &blazer_common::PromptProfile {
@@ -1797,7 +1839,7 @@ impl Host {
             .coauthor((!spec.coauthor).then_some(false))
             .host_message_receiver(host_rx)
             .skills_enabled(true)
-            .with_hook(Arc::new(PolicyHook))
+            .with_hook(Arc::new(PolicyHook { capped }))
             .swarm_events_tx(swarm_tx)
             .with_auto_approve_read_only(false);
         // Without this the builder falls back to the text protocol, and a
@@ -2306,6 +2348,7 @@ impl Host {
                         slot.summary.updated_at = blazer_core::now_ts();
                     }
                 }
+                self.enforce_caps(name);
                 let text = if result.success {
                     short_text(&result.output)
                 } else {
@@ -2320,6 +2363,14 @@ impl Host {
                     Some(tool_name),
                     short_text(&reason),
                 );
+            }
+            AgentMessage::LlmCallUsage {
+                input_tokens,
+                output_tokens,
+                ..
+            } => {
+                self.record_call_usage(name, input_tokens, output_tokens);
+                self.enforce_caps(name);
             }
             AgentMessage::ResponseComplete {
                 estimated_context_tokens,
@@ -2515,6 +2566,17 @@ impl Host {
         let Some(slot) = state.agents.get_mut(name) else {
             return None;
         };
+        // The turn's own total is the truth: take back what its calls added
+        // on the way, then add the total once.
+        let live = std::mem::take(&mut slot.live_usage);
+        slot.summary.input_tokens = slot.summary.input_tokens.saturating_sub(live.input);
+        slot.summary.output_tokens = slot.summary.output_tokens.saturating_sub(live.output);
+        if live.cost > 0.0 {
+            slot.summary.cost_usd = slot
+                .summary
+                .cost_usd
+                .map(|total| (total - live.cost).max(0.0));
+        }
         slot.summary.input_tokens += input;
         slot.summary.output_tokens += output;
         slot.summary.context_tokens = context_tokens as u64;
@@ -2538,6 +2600,87 @@ impl Host {
         }
         let total = slot.summary.cost_usd;
         total
+    }
+
+    /// One model call inside a turn: the context it measured, and its tokens
+    /// and price added on account until the turn's total replaces them.
+    fn record_call_usage(&self, name: &str, input: u64, output: u64) {
+        let mut state = self.lock();
+        let Some(slot) = state.agents.get_mut(name) else {
+            return;
+        };
+        if input > 0 {
+            // The prompt of the call just made is the conversation as it
+            // stands: the best measure of the context there is mid-turn.
+            slot.summary.context_tokens = input;
+        }
+        slot.summary.input_tokens += input;
+        slot.summary.output_tokens += output;
+        slot.live_usage.input += input;
+        slot.live_usage.output += output;
+        let usage = TokenUsage {
+            input: input.max(1),
+            output,
+            cached_input: None,
+            cache_write_input: None,
+        };
+        if let Some(cost) = estimate_turn_cost(
+            Some(&slot.spec.cwd),
+            &slot.summary.provider.clone().unwrap_or_default(),
+            &slot.summary.model.clone().unwrap_or_default(),
+            &usage,
+        )
+        .map(|estimate| estimate.usd)
+        {
+            slot.summary.cost_usd = Some(slot.summary.cost_usd.unwrap_or(0.0) + cost);
+            slot.live_usage.cost += cost;
+        }
+        slot.summary.updated_at = blazer_core::now_ts();
+    }
+
+    /// Stop the turn now when the agent has reached its spending or step cap.
+    /// Read only at the end of a turn, a cap let an agent go on for the rest of
+    /// a turn that can last hours.
+    fn enforce_caps(&self, name: &str) {
+        let stop = {
+            let state = self.lock();
+            let Some(slot) = state.agents.get(name) else {
+                return;
+            };
+            if slot.forced_stop.is_some() {
+                return;
+            }
+            let cost = slot.summary.cost_usd;
+            if let Some(max) = slot.spec.max_cost.filter(|max| cost.is_some_and(|cost| cost > *max)) {
+                Some(StopKind::Budget {
+                    cost_usd: cost,
+                    max_cost: Some(max),
+                    reason: "se alcanzó el tope de gasto".into(),
+                })
+            } else if let Some(limit) = slot.spec.max_steps.filter(|limit| slot.steps >= *limit) {
+                Some(StopKind::Budget {
+                    cost_usd: cost,
+                    max_cost: None,
+                    reason: format!("se alcanzó el tope de {limit} pasos"),
+                })
+            } else {
+                None
+            }
+        };
+        let Some(stop) = stop else {
+            return;
+        };
+        self.set_forced(name, stop);
+        let state = self.lock();
+        if let Some(slot) = state.agents.get(name) {
+            slot.capped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(tx) = state.agents.get(name).and_then(|slot| slot.host_tx.as_ref()) {
+            // The same message Esc sends: the turn and its command stop, and
+            // `finish_turn` reports the forced stop rather than `stopped`.
+            let _ = tx.send(HostMessage::Cancel);
+        }
     }
 
     fn set_forced(&self, name: &str, stop: StopKind) {
@@ -2682,6 +2825,22 @@ fn spec_provider_id(_spec: &LaunchSpec, name: &str, host: &Host) -> Option<Strin
 
 fn summary_of(slot: &AgentSlot) -> AgentSummary {
     slot.summary.clone()
+}
+
+/// How long a stopped agent stays in `list` after its last change.
+const LIST_KEEPS_STOPPED_FOR: chrono::Duration = chrono::Duration::hours(24);
+
+/// Whether `list` shows this agent: anything working, anything with a stop
+/// nobody has collected yet, and what stopped in the last day. Older ones
+/// buried the live agents under the morning's runs. They are only left out
+/// of the list: `show`, `send` and `attach` still reach them by name.
+fn listed(summary: &AgentSummary, undelivered_stop: bool, now: chrono::DateTime<chrono::Utc>) -> bool {
+    if status_is_live(&summary.status) || undelivered_stop {
+        return true;
+    }
+    chrono::DateTime::parse_from_rfc3339(&summary.updated_at)
+        .map(|at| now.signed_duration_since(at.with_timezone(&chrono::Utc)) < LIST_KEEPS_STOPPED_FOR)
+        .unwrap_or(true)
 }
 
 /// Whether this status belongs to an agent that is still working. Everything
@@ -3530,6 +3689,38 @@ mod tests {
         let gone = PathBuf::from(format!("{} (deleted)", dir.path().join("nada").display()));
         assert_eq!(launchable_exe(gone.clone()), gone);
         assert_eq!(launchable_exe(installed.clone()), installed);
+    }
+
+    #[test]
+    fn the_list_leaves_out_agents_that_stopped_more_than_a_day_ago() {
+        let now = chrono::Utc::now();
+        let summary = |status: &str, hours_ago: i64| AgentSummary {
+            name: "a".into(),
+            session_id: "s".into(),
+            status: status.into(),
+            model: None,
+            provider: None,
+            cwd: "/x".into(),
+            mode: "auto".into(),
+            origin: "mcp".into(),
+            started_at: (now - chrono::Duration::hours(hours_ago + 1)).to_rfc3339(),
+            updated_at: (now - chrono::Duration::hours(hours_ago)).to_rfc3339(),
+            current: None,
+            cost_usd: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            context_tokens: 0,
+            queued: false,
+            pending: None,
+            report: None,
+            children: Vec::new(),
+        };
+        assert!(listed(&summary("finished", 2), false, now));
+        assert!(!listed(&summary("finished", 30), false, now));
+        assert!(!listed(&summary("crashed", 30), false, now));
+        // Still working, or a stop nobody collected: always listed.
+        assert!(listed(&summary("running", 30), false, now));
+        assert!(listed(&summary("crashed", 30), true, now));
     }
 
     #[test]
@@ -5094,6 +5285,153 @@ mod tests {
             matches!(stop.body, StopKind::Budget { .. }),
             "expected budget, got {:?}",
             stop.body
+        );
+    }
+
+    fn done_with_usage(input: i64, output: i64) -> StreamEvent {
+        StreamEvent::Done {
+            tokens_predicted: output as _,
+            tokens_evaluated: input as _,
+            duration_ms: 0,
+            finish_reason: None,
+        }
+    }
+
+    /// First call: a tool call that reports its usage. Second call: held until
+    /// released, so the test can look at the agent in the middle of its turn.
+    struct UsageThenHold {
+        first: String,
+        release: Arc<tokio::sync::Notify>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LlmProvider for UsageThenHold {
+        fn health(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            _input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let first = self.first.clone();
+            let release = self.release.clone();
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                if call == 0 {
+                    let _ = tx.send(StreamEvent::Token { content: first }).await;
+                    let _ = tx.send(done_with_usage(50_000, 300)).await;
+                } else {
+                    release.notified().await;
+                    let _ = tx
+                        .send(StreamEvent::Token {
+                            content: "fin".into(),
+                        })
+                        .await;
+                    let _ = tx.send(done_with_usage(51_000, 10)).await;
+                }
+            });
+            rx
+        }
+    }
+
+    /// A turn can last hours (a whole encargo is one turn). Context and tokens
+    /// only moved when it ended, so `agent_list` showed a working agent at
+    /// 0 tokens and a spending cap could not act until the end. They follow
+    /// every model call now, and the turn's own total still counts once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn context_and_tokens_follow_each_model_call_while_the_turn_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(UsageThenHold {
+            first: format!(
+                "<tool_call>{{\"name\": \"list_dir\", \"arguments\": {{\"path\": \"{}\"}}}}</tool_call>",
+                dir.path().display()
+            ),
+            release: Arc::new(tokio::sync::Notify::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "mira"), provider.clone(), "fake", "fake-model")
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mid = loop {
+            let summary = host
+                .list()
+                .into_iter()
+                .find(|agent| agent.name == name)
+                .expect("listed");
+            if summary.context_tokens > 0 || std::time::Instant::now() > deadline {
+                break summary;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(mid.status, "running", "still in its first turn");
+        assert_eq!(mid.context_tokens, 50_000);
+        assert_eq!(mid.input_tokens, 50_000);
+        assert_eq!(mid.output_tokens, 300);
+
+        // The second call may not be waiting yet; keep releasing until it ends.
+        let stop = loop {
+            provider.release.notify_waiters();
+            if let Some(stop) = host
+                .wait_stop(&[name.clone()], Some(Duration::from_millis(200)))
+                .await
+            {
+                break stop;
+            }
+        };
+        assert!(matches!(stop.body, StopKind::Finished { .. }), "{:?}", stop.body);
+        let end = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .expect("listed");
+        assert_eq!(end.input_tokens, 101_000, "each call counted once");
+        assert_eq!(end.output_tokens, 310);
+        assert_eq!(end.context_tokens, 51_000);
+    }
+
+    /// The step cap used to be read only when the turn ended, so an agent past
+    /// it kept calling tools for the rest of a turn that could be hours long.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_cap_ends_the_turn_as_soon_as_it_is_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = |file: &str| {
+            text(&format!(
+                "<tool_call>{{\"name\": \"write_file\", \"arguments\": {{\"path\": \"{}\", \"content\": \"x\"}}}}</tool_call>",
+                dir.path().join(file).display()
+            ))
+        };
+        let provider = ScriptedProvider::new(vec![call("uno.txt"), call("dos.txt"), call("tres.txt"), text("fin")]);
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "escribe");
+        launch.max_steps = Some(1);
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "fake", "fake-model")
+            .unwrap();
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("budget stop");
+        assert!(matches!(stop.body, StopKind::Budget { .. }), "{:?}", stop.body);
+        assert!(dir.path().join("uno.txt").exists());
+        assert!(
+            !dir.path().join("tres.txt").exists(),
+            "the agent kept working past its step cap"
         );
     }
 
