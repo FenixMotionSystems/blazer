@@ -1194,10 +1194,12 @@ fn expand_vars(raw: &str, ctx: &RiskContext, cwd: Option<&str>) -> String {
         ("%programfiles%", "C:/Program Files"),
         ("$env:programfiles(x86)", "C:/Program Files (x86)"),
         ("%programfiles(x86)%", "C:/Program Files (x86)"),
-        ("$pwd", cwd.unwrap_or("")),
-        ("${pwd}", cwd.unwrap_or("")),
     ] {
         s = replace_ci(&s, needle, value);
+    }
+    if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
+        s = replace_ci(&s, "$pwd", cwd);
+        s = replace_ci(&s, "${pwd}", cwd);
     }
     if s == "~" {
         s = home;
