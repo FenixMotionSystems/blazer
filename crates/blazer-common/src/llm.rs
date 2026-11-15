@@ -1892,6 +1892,57 @@ pub fn resolve_tool_mode(
     }
 }
 
+/// Read a `[connection] tool_mode` value. An unreadable value is not a reason
+/// to pick a mode for the user, so it reads as "not set".
+pub fn parse_tool_mode_setting(raw: &str) -> Option<ToolMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "native" => Some(ToolMode::Native),
+        "text" => Some(ToolMode::Text),
+        "auto" => Some(ToolMode::Auto),
+        _ => None,
+    }
+}
+
+/// The tool-calling mode for a direct connection to `(provider, model)`.
+///
+/// One rule for every surface that builds an agent on this machine (the TUI
+/// and the headless host of `blazer run`), so they cannot drift apart: the
+/// host once built its agent without asking, fell back to the text protocol,
+/// and a model trained on native calls answered in its own markup that nobody
+/// parsed.
+///
+/// Order: the user's `[connection] tool_mode` wins outright; then the
+/// catalogue (per-model override, else native wherever the model is flagged
+/// for tool calls); a provider the catalogue does not know follows its API
+/// format, where only the Responses API is native.
+pub fn direct_connection_tool_mode(
+    forced: Option<ToolMode>,
+    provider_id: Option<&str>,
+    api_format: &str,
+    model: &str,
+    catalog: &[DirectProviderCatalogEntry],
+) -> ToolMode {
+    if let Some(forced) = forced {
+        return forced;
+    }
+    let Some(provider_id) = provider_id else {
+        return ToolMode::Text;
+    };
+    let wanted = crate::models_dev::normalize_provider_id(provider_id);
+    let Some(entry) = catalog.iter().find(|entry| entry.id == wanted) else {
+        return match api_format {
+            "responses" => ToolMode::Native,
+            _ => ToolMode::Text,
+        };
+    };
+    resolve_tool_mode(
+        Some(entry),
+        Some(ToolMode::Auto),
+        model_tool_call_flag(entry, model, catalog),
+        model,
+    )
+}
+
 /// Reserve used by the compaction budget when no output limit is declared.
 /// This is NOT the request's max output tokens: it only sizes how much of the
 /// context window compaction keeps free for the next response, so it keeps a
@@ -5781,6 +5832,50 @@ mod native_tool_tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    // ── direct_connection_tool_mode: one rule for the TUI and the headless host ──
+
+    #[test]
+    fn a_direct_model_the_catalogue_flags_for_tool_calls_runs_native() {
+        // The headless host (encargo 39) built its agent without a tool mode,
+        // fell back to the text protocol, and DeepSeek answered with its own
+        // DSML markup that nobody parsed: the run "finished" on its first turn.
+        let mut entry = catalog_with_tool_modes(&[]);
+        entry.model_tool_call.insert("deepseek-v4.1-flash".into(), true);
+        let catalog = vec![entry];
+        assert_eq!(
+            direct_connection_tool_mode(None, Some("provider"), "openai", "deepseek-v4.1-flash", &catalog),
+            ToolMode::Native
+        );
+    }
+
+    #[test]
+    fn the_users_forced_tool_mode_wins_over_the_catalogue() {
+        let mut entry = catalog_with_tool_modes(&[]);
+        entry.model_tool_call.insert("m".into(), true);
+        let catalog = vec![entry];
+        assert_eq!(
+            direct_connection_tool_mode(Some(ToolMode::Text), Some("provider"), "openai", "m", &catalog),
+            ToolMode::Text
+        );
+    }
+
+    #[test]
+    fn an_unknown_direct_provider_follows_its_api_format() {
+        let catalog: Vec<DirectProviderCatalogEntry> = Vec::new();
+        assert_eq!(
+            direct_connection_tool_mode(None, Some("custom"), "responses", "m", &catalog),
+            ToolMode::Native
+        );
+        assert_eq!(
+            direct_connection_tool_mode(None, Some("custom"), "openai", "m", &catalog),
+            ToolMode::Text
+        );
+        assert_eq!(
+            direct_connection_tool_mode(None, None, "responses", "m", &catalog),
+            ToolMode::Text
+        );
     }
 
     /// The literal body Kimi returns. Every Kimi model on the official

@@ -33,6 +33,7 @@ use blazer_core::hooks::{AgentHook, HookPreToolUseResult, HookToolContext};
 use blazer_core::{AgentBuilder, AgentMessage, HostMessage, PermissionMode};
 
 use crate::agents_proto::*;
+use crate::server_agent;
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 3;
 const TRACE_LIMIT: usize = 5_000;
@@ -234,6 +235,44 @@ struct ResolvedProvider {
     provider_id: String,
     model: String,
     catalog: HashMap<String, llm::ProviderConfig>,
+    /// Native or text tool calling for the main agent. `None` leaves it to
+    /// the builder's fallback (server mode, until encargo 42 resolves it from
+    /// the server like the TUI does).
+    tool_mode: Option<llm::ToolMode>,
+    /// The model's real context window, when known. `None` keeps the host's
+    /// fallback (server mode, until encargo 42 asks the server for it).
+    context_window: Option<usize>,
+}
+
+/// The context window for a direct connection, decided like the TUI does:
+/// the user's `[connection.model_context_sizes]` first, then the catalogue
+/// (the provider's own table, then the lab that publishes the model).
+fn host_context_window(
+    connection: Option<&ConnectionToml>,
+    provider_id: &str,
+    model: &str,
+    catalog: &[llm::DirectProviderCatalogEntry],
+) -> Option<usize> {
+    connection
+        .and_then(|c| crate::tui::resolve_context_from_map(&c.model_context_sizes, model))
+        .or_else(|| crate::tui::model_context_from_catalog(catalog, provider_id, model))
+}
+
+/// The tool-calling mode for a direct connection, decided by the same rule
+/// the TUI applies (`blazer_common::llm::direct_connection_tool_mode`).
+fn host_tool_mode(
+    connection: Option<&ConnectionToml>,
+    provider_id: Option<&str>,
+    model: &str,
+    catalog: &[llm::DirectProviderCatalogEntry],
+) -> llm::ToolMode {
+    let forced = connection
+        .and_then(|c| c.tool_mode.as_deref())
+        .and_then(llm::parse_tool_mode_setting);
+    let api_format = connection
+        .and_then(|c| c.api_format.as_deref())
+        .unwrap_or("openai");
+    llm::direct_connection_tool_mode(forced, provider_id, api_format, model, catalog)
 }
 
 fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
@@ -269,18 +308,55 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             .as_ref()
             .and_then(|c| c.server_url.clone())
             .unwrap_or_else(|| "http://localhost:8080".into());
-        if model.trim().is_empty() {
-            return Err(anyhow!(
-                "modo server sin modelo: pasa --model o configúralo en client.toml"
-            ));
-        }
-        let mut config = llm::server_relay_provider_config(&server_url, model.clone())?;
-        config.api_key = connection.as_ref().and_then(|c| c.api_key.clone());
+        // The relay sits behind the accounts layer, so the credential is the
+        // token `/login` minted (auth store, `blazer-server` slot), never
+        // `[connection] api_key`: that is a provider key, and sending it is a
+        // 401 on the first request.
+        let token = server_agent::token(connection.as_ref().and_then(|c| c.auth_namespace.as_deref()))
+            .ok_or_else(no_server_session)?;
+        let client = server_agent::http_client(Some(&token));
+        let state = server_agent::fetch_state(
+            &client,
+            &server_url,
+            Some(server_agent::STATE_TIMEOUT),
+        )
+        .map_err(|error| server_state_error(&error, &server_url))?;
+        // `blazer run --provider X --model Y` sends both; with neither, the
+        // server's own active pair is the one to run on.
+        let (provider_id, model) =
+            server_agent::pair(&state, spec.provider.as_deref(), Some(model.as_str()))
+                .map_err(server_pair_error)?;
+        let mut tool_modes: HashMap<(String, String), llm::ToolMode> = HashMap::new();
+        let mut lookup = |provider_id: &str, model: &str| {
+            let key = (provider_id.to_string(), model.to_string());
+            if let Some(mode) = tool_modes.get(&key) {
+                return Some(*mode);
+            }
+            let mode = server_agent::fetch_model_tool_mode(
+                &client, &server_url, provider_id, model,
+            )
+            .ok()?;
+            tool_modes.insert(key, mode);
+            Some(mode)
+        };
+        let tool_mode = server_agent::session_tool_mode(
+            Some(&state),
+            Some(&provider_id),
+            &model,
+            &mut lookup,
+        );
+        let config = server_agent::relay_client(&server_url, Some(&token), Some(&provider_id), &model)
+            .map_err(|error| anyhow!("{error}"))?;
+        let catalog = server_agent::child_catalog(&state, &server_url, Some(&token), &mut lookup);
+        let context_window = server_agent::provider(&state, &provider_id)
+            .and_then(|provider| server_agent::context_window(provider, &model));
         return Ok(ResolvedProvider {
             provider: llm::create_provider(config),
-            provider_id: "server".into(),
+            provider_id,
             model,
-            catalog: HashMap::new(),
+            catalog,
+            tool_mode: Some(tool_mode),
+            context_window,
         });
     }
 
@@ -343,11 +419,21 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         };
         let mut catalog = HashMap::new();
         catalog.insert(provider_id.clone(), config.clone());
+        let tool_mode = host_tool_mode(
+            connection.as_ref(),
+            Some(&provider_id),
+            &model,
+            &catalog_entries,
+        );
+        let context_window =
+            host_context_window(connection.as_ref(), &provider_id, &model, &catalog_entries);
         return Ok(ResolvedProvider {
             provider: llm::create_provider(config),
             provider_id,
             model,
             catalog,
+            tool_mode: Some(tool_mode),
+            context_window,
         });
     };
 
@@ -406,11 +492,21 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         config.reasoning_effort = Some(effort);
     }
     catalog.insert(entry.id.clone(), config.clone());
+    let tool_mode = host_tool_mode(
+        connection.as_ref(),
+        Some(&entry.id),
+        &model,
+        &catalog_entries,
+    );
+    let context_window =
+        host_context_window(connection.as_ref(), &entry.id, &model, &catalog_entries);
     Ok(ResolvedProvider {
         provider: llm::create_provider(config),
         provider_id: entry.id.clone(),
         model,
         catalog,
+        tool_mode: Some(tool_mode),
+        context_window,
     })
 }
 
@@ -431,6 +527,9 @@ struct ConnectionToml {
     api_key: Option<String>,
     api_format: Option<String>,
     reasoning_effort: Option<String>,
+    tool_mode: Option<String>,
+    #[serde(default)]
+    model_context_sizes: std::collections::BTreeMap<String, u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -499,18 +598,42 @@ fn read_connection(cwd: &Path) -> Option<ConnectionToml> {
 }
 
 fn find_client_config_path(cwd: &Path) -> Option<PathBuf> {
+    if let Some(path) = find_up(cwd, "blazer-client.toml") {
+        return Some(path);
+    }
+    dirs::home_dir().map(|home| home.join(".blazer").join("client.toml"))
+}
+
+fn find_up(cwd: &Path, name: &str) -> Option<PathBuf> {
     let mut dir = cwd;
     loop {
-        let candidate = dir.join("blazer-client.toml");
+        let candidate = dir.join(name);
         if candidate.exists() {
             return Some(candidate);
         }
-        match dir.parent() {
-            Some(parent) => dir = parent,
-            None => break,
-        }
+        dir = dir.parent()?;
     }
-    dirs::home_dir().map(|home| home.join(".blazer").join("client.toml"))
+}
+
+/// `[agent]` defaults and `[agents.*]` profiles, from the file the TUI reads
+/// for this connection mode, walked from the agent's own folder. Without them
+/// a coordinator cannot name a profile, and a profile is the only way to put a
+/// child on a provider other than the parent's.
+fn user_generation_for(cwd: &Path, mode: &str) -> blazer_core::UserAgentGenerationConfig {
+    let file = if mode == "server" {
+        "blazer-server.toml"
+    } else {
+        "blazer-client.toml"
+    };
+    find_up(cwd, file)
+        .or_else(|| {
+            dirs::home_dir()
+                .map(|home| home.join(".blazer").join("config.toml"))
+                .filter(|path| path.exists())
+        })
+        .as_deref()
+        .map(crate::tui::App::generation_config_from_toml)
+        .unwrap_or_default()
 }
 
 // =============================================================================
@@ -1038,6 +1161,31 @@ impl Host {
                 provider_id: provider_id.into(),
                 model: model.into(),
                 catalog: HashMap::new(),
+                tool_mode: None,
+                context_window: None,
+            },
+        )
+    }
+
+    /// Tests: like `start_with_test_provider`, with the tool-calling mode a
+    /// real resolution would have produced.
+    pub fn start_with_test_provider_in_tool_mode(
+        self: &Arc<Self>,
+        spec: LaunchSpec,
+        provider: Arc<dyn LlmProvider>,
+        provider_id: impl Into<String>,
+        model: impl Into<String>,
+        tool_mode: llm::ToolMode,
+    ) -> Result<(String, String, bool)> {
+        self.start_with_provider(
+            spec,
+            ResolvedProvider {
+                provider,
+                provider_id: provider_id.into(),
+                model: model.into(),
+                catalog: HashMap::new(),
+                tool_mode: Some(tool_mode),
+                context_window: None,
             },
         )
     }
@@ -1058,6 +1206,8 @@ impl Host {
                 provider_id: provider_id.into(),
                 model: model.into(),
                 catalog: HashMap::new(),
+                tool_mode: None,
+                context_window: None,
             });
         }
     }
@@ -1518,7 +1668,11 @@ impl Host {
 
         let mut builder = AgentBuilder::new()
             .main_provider(resolved.provider.clone())
-            .context_window_tokens(agent_context_window(&spec))
+            .context_window_tokens(
+                resolved
+                    .context_window
+                    .unwrap_or_else(|| agent_context_window(&spec)),
+            )
             .system_prompt(system_prompt)
             .tool_runtime_hint(format!(
                 "Current workspace root: {}. Work inside it unless the prompt says otherwise.",
@@ -1533,6 +1687,11 @@ impl Host {
             .with_hook(Arc::new(PolicyHook))
             .swarm_events_tx(swarm_tx)
             .with_auto_approve_read_only(false);
+        // Without this the builder falls back to the text protocol, and a
+        // model trained on native calls answers in its own markup.
+        if let Some(mode) = resolved.tool_mode {
+            builder = builder.tool_mode(mode);
+        }
         // A profile is a base agent plus prompt/limit overrides, applied with
         // the same builder calls the TUI uses. The explicit mode wins after
         // it, exactly like `/mode`.
@@ -1552,7 +1711,16 @@ impl Host {
         builder = builder
             .permission_mode(permission_mode_for(&spec.mode))
             .model_name(spec.model.clone().unwrap_or_else(|| "desconocido".into()))
-            .provider_id_opt(spec_provider_id(&spec, name, &self));
+            .provider_id_opt(spec_provider_id(&spec, name, &self))
+            // The `[agents.*]` profiles this installation configured, so the
+            // coordinator can hand work to a child on another provider.
+            .user_generation(user_generation_for(
+                &spec.cwd,
+                read_connection(&spec.cwd)
+                    .and_then(|connection| connection.mode)
+                    .unwrap_or_else(|| "direct".into())
+                    .as_str(),
+            ));
         if let Some(root) = self.mailbox_root.as_deref() {
             builder = builder.durable_event_root_opt(Some(root));
         }
@@ -2383,9 +2551,60 @@ fn stop_status(kind: &StopKind) -> &'static str {
     }
 }
 
+/// Server mode with no credential at all: say what to do instead of letting a
+/// bare 401 come back from the relay.
+fn no_server_session() -> anyhow::Error {
+    anyhow!(
+        "no hay sesión iniciada con el servidor: abre la TUI y conéctala (`/server on` y `/login`), \
+         o exporta BLAZER_API_TOKEN con un token válido"
+    )
+}
+
+fn server_state_error(error: &server_agent::FetchError, server_url: &str) -> anyhow::Error {
+    use server_agent::FetchError;
+    match error {
+        FetchError::Unauthorized => anyhow!(
+            "el servidor {server_url} ha rechazado la credencial guardada: renueva la sesión en la \
+             TUI (`/login`) o exporta BLAZER_API_TOKEN"
+        ),
+        FetchError::Status(status) => anyhow!(
+            "el servidor {server_url} contestó {status} al preguntarle por sus proveedores"
+        ),
+        FetchError::Api(message) => {
+            anyhow!("el servidor {server_url} devolvió un error: {message}")
+        }
+        FetchError::Transport(message) => {
+            anyhow!("no se pudo hablar con el servidor {server_url}: {message}")
+        }
+    }
+}
+
+/// A pair the server cannot run: named here, before the agent exists, so the
+/// launcher reads it instead of watching the first turn die.
+fn server_pair_error(error: server_agent::PairError) -> anyhow::Error {
+    use server_agent::PairError;
+    match error {
+        PairError::UnknownProvider {
+            provider_id,
+            available,
+        } => anyhow!(
+            "el servidor no tiene el proveedor «{provider_id}». Disponibles: {}",
+            if available.is_empty() {
+                "ninguno".to_string()
+            } else {
+                available.join(", ")
+            }
+        ),
+        PairError::NoModel { provider_id } => anyhow!(
+            "el proveedor «{provider_id}» del servidor no declara ningún modelo: pasa --model"
+        ),
+    }
+}
+
 fn agent_context_window(_spec: &LaunchSpec) -> usize {
-    // The builder resolves the model's real window later; this is only the
-    // fallback head that keeps compaction from being disabled.
+    // Only for a model nobody knows the window of (`ResolvedProvider::
+    // context_window` is `None`). Nothing resolves it later: this number is
+    // the window the agent works in, so it must not stand in for a known one.
     128_000
 }
 
@@ -3087,6 +3306,107 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // Tool-calling mode (15-11): the host must ask, like the TUI does
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn the_host_reads_the_tool_mode_the_way_the_tui_does() {
+        use blazer_common::llm::{DirectProviderCatalogEntry, ToolMode};
+        let mut entry = DirectProviderCatalogEntry {
+            id: "opencode-go".into(),
+            base_url: "http://localhost".into(),
+            ..Default::default()
+        };
+        entry.model_tool_call.insert("deepseek-v4.1-flash".into(), true);
+        let catalog = vec![entry];
+
+        // Nothing forced: the catalogue's flag makes it native.
+        assert_eq!(
+            host_tool_mode(None, Some("opencode-go"), "deepseek-v4.1-flash", &catalog),
+            ToolMode::Native
+        );
+        // `[connection] tool_mode = "text"` wins, as in the TUI.
+        let forced = ConnectionToml {
+            tool_mode: Some("text".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            host_tool_mode(Some(&forced), Some("opencode-go"), "deepseek-v4.1-flash", &catalog),
+            ToolMode::Text
+        );
+        // An endpoint the catalogue does not know follows its API format.
+        let responses = ConnectionToml {
+            api_format: Some("responses".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            host_tool_mode(Some(&responses), Some("custom"), "m", &catalog),
+            ToolMode::Native
+        );
+    }
+
+    #[test]
+    fn the_host_uses_the_models_real_window_not_a_flat_128k() {
+        // 15-11: a headless DeepSeek agent (1M window) died at 124k of a
+        // hard-coded 128k, because the host never asked the catalogue.
+        use blazer_common::llm::DirectProviderCatalogEntry;
+        let mut entry = DirectProviderCatalogEntry {
+            id: "opencode-go".into(),
+            base_url: "http://localhost".into(),
+            ..Default::default()
+        };
+        entry
+            .model_context_sizes
+            .insert("deepseek-v4.1-flash".into(), 1_000_000);
+        let catalog = vec![entry];
+
+        assert_eq!(
+            host_context_window(None, "opencode-go", "deepseek-v4.1-flash", &catalog),
+            Some(1_000_000)
+        );
+        // `[connection.model_context_sizes]` wins, as in the TUI.
+        let mut connection = ConnectionToml::default();
+        connection
+            .model_context_sizes
+            .insert("deepseek-v4.1-flash".into(), 300_000);
+        assert_eq!(
+            host_context_window(Some(&connection), "opencode-go", "deepseek-v4.1-flash", &catalog),
+            Some(300_000)
+        );
+        // Unknown everywhere: no window, and the caller keeps its fallback.
+        assert_eq!(host_context_window(None, "nadie", "m", &catalog), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_native_tool_mode_reaches_the_request_as_native_tools() {
+        // Before this, the host never called `AgentBuilder::tool_mode`, every
+        // headless agent ran the text protocol, and DeepSeek's own markup for
+        // a tool call ended the run as if it were the answer.
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![text("hecho")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider_in_tool_mode(
+                spec(dir.path(), "lee algo"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+                blazer_common::llm::ToolMode::Native,
+            )
+            .unwrap();
+        host.wait_stop(&[name], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent must stop");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let first = inputs.first().expect("one request");
+        assert!(
+            first.tools.as_ref().is_some_and(|tools| !tools.is_empty()),
+            "a native-mode agent must advertise its tools natively"
+        );
+    }
+
+    // ------------------------------------------------------------------
     // Phase 1
     // ------------------------------------------------------------------
 
@@ -3609,6 +3929,452 @@ mod tests {
         );
         let loaded = blazer_core::load_protocol_session(&dir.path().join("sessions"), session_id);
         assert!(loaded.is_ok(), "the session still loads: {loaded:?}");
+    }
+
+    // ------------------------------------------------------------------
+    // Server mode (encargo 42): the host talks to `blazer-server` the way the
+    // TUI does, against a fake relay that demands the account token.
+    // ------------------------------------------------------------------
+
+    use std::io::{Read, Write};
+
+    const SERVER_STATE_TEXT: &str = r#"{
+        "activeProviderId": "qwencloud",
+        "activeProviderLabel": "Qwen",
+        "activeModel": "qwen4-max-preview",
+        "activeToolMode": "text",
+        "providers": [
+            {
+                "id": "qwencloud",
+                "label": "Qwen",
+                "provider": "openai",
+                "baseUrl": "https://qwen.example",
+                "activeModel": "qwen4-max-preview",
+                "models": ["qwen4-max-preview"],
+                "contextSize": 262144,
+                "modelContextSizes": {"qwen4-max-preview": 262144},
+                "modelOutputTokens": {"qwen4-max-preview": 32768},
+                "visionSupported": false
+            },
+            {
+                "id": "deepseek",
+                "label": "DeepSeek",
+                "provider": "openai",
+                "baseUrl": "https://deepseek.example",
+                "activeModel": "deepseek-v4.1-flash",
+                "models": ["deepseek-v4.1-flash"],
+                "contextSize": 1000000,
+                "modelContextSizes": {"deepseek-v4.1-flash": 1000000},
+                "modelOutputTokens": {"deepseek-v4.1-flash": 8192},
+                "visionSupported": true
+            }
+        ]
+    }"#;
+
+    #[derive(Clone, Debug)]
+    struct RelayCall {
+        path: String,
+        authorization: Option<String>,
+        body: serde_json::Value,
+    }
+
+    /// A `blazer-server` stand-in: `/api/backend`, `/api/backend/model-metadata`
+    /// and the SSE relay, all behind the bearer the real one demands. Every
+    /// call is recorded so a test can say what actually went over the wire.
+    struct FakeRelay {
+        url: String,
+        calls: Arc<StdMutex<Vec<RelayCall>>>,
+    }
+
+    impl FakeRelay {
+        fn start(
+            token: &'static str,
+            state: impl Into<String>,
+            answer: fn(&serde_json::Value) -> String,
+        ) -> Self {
+            let state = state.into();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let calls: Arc<StdMutex<Vec<RelayCall>>> = Arc::new(StdMutex::new(Vec::new()));
+            let recorded = Arc::clone(&calls);
+            std::thread::spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    let Some(call) = read_relay_call(&mut stream) else {
+                        continue;
+                    };
+                    recorded.lock().unwrap().push(call.clone());
+                    let authorized = call.authorization.as_deref() == Some(token)
+                        || call.authorization.as_deref() == Some(&format!("Bearer {}", token));
+                    let (status, content_type, body) = if !authorized {
+                        ("401 Unauthorized", "application/json", "{}".to_string())
+                    } else if call.path.starts_with("/api/backend/model-metadata") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"providerId":"x","model":"y","toolMode":"native"}"#.to_string(),
+                        )
+                    } else if call.path == "/api/backend" {
+                        ("200 OK", "application/json", state.to_string())
+                    } else if call.path.starts_with("/v1/chat/completions") {
+                        let text = answer(&call.body);
+                        (
+                            "200 OK",
+                            "text/event-stream",
+                            format!(
+                                "data: {}\n\ndata: [DONE]\n\n",
+                                serde_json::json!({
+                                    "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]
+                                })
+                            ),
+                        )
+                    } else {
+                        ("404 Not Found", "application/json", "{}".to_string())
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            Self { url, calls }
+        }
+
+        fn chat_calls(&self) -> Vec<RelayCall> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.path.starts_with("/v1/chat/completions"))
+                .cloned()
+                .collect()
+        }
+
+        fn state_calls(&self) -> Vec<RelayCall> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.path == "/api/backend")
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn read_relay_call(stream: &mut std::net::TcpStream) -> Option<RelayCall> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                return None;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let mut lines = head.lines();
+        let request_line = lines.next().unwrap_or_default().to_string();
+        let path = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        let mut authorization = None;
+        let mut content_length = 0usize;
+        for line in lines {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            if name == "authorization" {
+                authorization = Some(value);
+            } else if name == "content-length" {
+                content_length = value.parse().unwrap_or(0);
+            }
+        }
+        let mut body = buffer[header_end..].to_vec();
+        while body.len() < content_length {
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+        let body = serde_json::from_slice::<serde_json::Value>(&body)
+            .unwrap_or(serde_json::Value::Null);
+        Some(RelayCall {
+            path,
+            authorization,
+            body,
+        })
+    }
+
+    /// A `client.toml` that puts the host in server mode against `relay`, with
+    /// a provider key in `api_key` — the credential the host used to send to a
+    /// relay that is behind the accounts layer.
+    fn write_server_connection(dir: &Path, relay: &FakeRelay) {
+        let toml = format!(
+            "[connection]\nmode = \"server\"\nserver_url = \"{}\"\napi_key = \"clave-de-proveedor\"\nmodel_name = \"qwen4-max-preview\"\n",
+            relay.url
+        );
+        std::fs::write(dir.join("blazer-client.toml"), toml).unwrap();
+    }
+
+    fn store_server_token(token: &str) {
+        blazer_common::auth::store_provider_api_key("tui", "blazer-server", token)
+            .expect("the auth store is writable");
+    }
+
+    fn server_spec(dir: &Path, prompt: &str) -> LaunchSpec {
+        LaunchSpec {
+            provider: None,
+            model: None,
+            ..spec(dir, prompt)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_host_sends_the_servers_own_token_to_the_relay() {
+        // The relay is behind `api_auth::require_token`, and the credential a
+        // server-mode run needs is the one `/login` minted — not the provider
+        // key sitting in `client.toml`. Sending that one is a 401 on the first
+        // request, which is how every `blazer run` in server mode failed.
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("token-de-la-tui", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+        store_server_token("token-de-la-tui");
+
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start(server_spec(dir.path(), "di algo"))
+            .expect("the server-mode agent starts");
+        host.wait_stop(&[name], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+
+        let calls = relay.chat_calls();
+        let first = calls.first().expect("the agent called the relay");
+        assert_eq!(
+            first.authorization.as_deref(),
+            Some("Bearer token-de-la-tui"),
+            "the relay must receive the logged-in token, not the provider key"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_mode_request_names_the_provider_and_model_it_is_addressed_to() {
+        // `blazer run --provider X --model Y` used to lose the provider: the
+        // host only ever sent the model, and the relay routes by the pair. A
+        // bare model two providers share then went to whichever was active.
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("t0k", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+        store_server_token("t0k");
+
+        let host = host_with(dir.path());
+        let mut spec = server_spec(dir.path(), "di algo");
+        spec.provider = Some("deepseek".into());
+        spec.model = Some("deepseek-v4.1-flash".into());
+        let (name, _, _) = host.start(spec).expect("the agent starts");
+        host.wait_stop(&[name.clone()], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+
+        let calls = relay.chat_calls();
+        let first = calls.first().expect("the agent called the relay");
+        assert_eq!(
+            first.body.get("provider_id").and_then(|v| v.as_str()),
+            Some("deepseek"),
+            "the request must name the provider the flag asked for"
+        );
+        assert_eq!(
+            first.body.get("model").and_then(|v| v.as_str()),
+            Some("deepseek-v4.1-flash")
+        );
+        let (summary, _) = host.show(&name, None).expect("the agent exists");
+        assert_eq!(summary.provider.as_deref(), Some("deepseek"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_provider_the_server_does_not_have_fails_before_anything_runs() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("t0k", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+        store_server_token("t0k");
+
+        let host = host_with(dir.path());
+        let mut spec = server_spec(dir.path(), "di algo");
+        spec.provider = Some("no-existe".into());
+        let error = host.start(spec).expect_err("the launch is refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("el servidor no tiene el proveedor «no-existe»"),
+            "the error names the provider in Spanish: {message}"
+        );
+        assert!(
+            message.contains("qwencloud") && message.contains("deepseek"),
+            "and the ones the server does have: {message}"
+        );
+        assert!(
+            relay.chat_calls().is_empty(),
+            "nothing was sent to the relay"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_server_mode_run_without_a_credential_says_what_to_do() {
+        // The old path sent `client.toml`'s key and let the relay answer 401
+        // mid-turn, which reads as a model failure, not as "log in".
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("t0k", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+
+        let host = host_with(dir.path());
+        let error = host
+            .start(server_spec(dir.path(), "di algo"))
+            .expect_err("the launch is refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no hay sesión iniciada con el servidor"),
+            "the error says what is missing: {message}"
+        );
+        assert!(
+            message.contains("abre la TUI"),
+            "and what to do about it: {message}"
+        );
+        assert!(
+            relay.calls.lock().unwrap().is_empty(),
+            "nothing reached the server"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_server_decides_the_tool_protocol_and_the_request_carries_it_natively() {
+        // In server mode the protocol belongs to the server (`/api/backend`
+        // says `activeToolMode`). The host used to leave it unset, so every
+        // server-mode agent ran the text protocol: a model trained on native
+        // calls answered with its own markup and the turn ended there.
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let native_state = SERVER_STATE_TEXT.replace(
+            "\"activeToolMode\": \"text\"",
+            "\"activeToolMode\": \"native\"",
+        );
+        let relay = FakeRelay::start("t0k", native_state, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+        store_server_token("t0k");
+
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start(server_spec(dir.path(), "di algo"))
+            .expect("the agent starts");
+        host.wait_stop(&[name], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+
+        let calls = relay.chat_calls();
+        let first = calls.first().expect("the agent called the relay");
+        assert!(
+            first
+                .body
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .is_some_and(|tools| !tools.is_empty()),
+            "a native-mode agent must advertise its tools natively"
+        );
+    }
+
+    /// The parent answers by asking for a child on the `rapido` profile
+    /// (another server provider); the child answers with text. A second parent
+    /// request already carrying the child's result closes the turn.
+    fn answer_by_server_provider(body: &serde_json::Value) -> String {
+        let provider = body
+            .get("provider_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if provider == "deepseek" {
+            return "resultado del hijo".into();
+        }
+        if serde_json::to_string(body)
+            .unwrap_or_default()
+            .contains("resultado del hijo")
+        {
+            return "listo".into();
+        }
+        "<tool_call>{\"name\": \"sub_agent\", \"arguments\": {\"profile\": \"rapido\", \"task\": \"tarea del hijo\", \"mode\": \"blocking\"}}</tool_call>".into()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_on_another_server_provider_reaches_it_through_the_relay() {
+        // Javiju's case: a parent on a model only the server has (Qwen4 Max
+        // Preview) handing work to DeepSeek children. The host gave its agent
+        // an empty provider catalog, so the child died with "provider
+        // 'deepseek' is not available to the parent runtime".
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("t0k", SERVER_STATE_TEXT, answer_by_server_provider);
+        write_server_connection(dir.path(), &relay);
+        store_server_token("t0k");
+        // The profile is how a parent names a provider other than its own.
+        std::fs::write(
+            dir.path().join("blazer-server.toml"),
+            "[agents.rapido]\nbase = \"execute\"\nprovider = \"deepseek\"\nmodel = \"deepseek-v4.1-flash\"\n",
+        )
+        .unwrap();
+
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start(server_spec(dir.path(), "delega en un hijo"))
+            .expect("the parent starts");
+        let stop = host
+            .wait_stop(&[name], Some(Duration::from_secs(40)))
+            .await
+            .expect("the parent finishes after the child reports");
+        match stop.body {
+            StopKind::Finished { report } => assert!(
+                report.response.contains("listo") || report.response.contains("resultado del hijo"),
+                "the parent saw the child's result: {}",
+                report.response
+            ),
+            other => panic!("expected finished, got {other:?}"),
+        }
+
+        let calls = relay.chat_calls();
+        let child = calls
+            .iter()
+            .find(|call| call.body.get("provider_id").and_then(|v| v.as_str()) == Some("deepseek"))
+            .unwrap_or_else(|| {
+                let sent: Vec<_> = calls
+                    .iter()
+                    .map(|call| call.body.get("provider_id").cloned())
+                    .collect();
+                panic!("the child's request reached the relay; providers sent: {sent:?}")
+            });
+        assert_eq!(
+            child.body.get("model").and_then(|v| v.as_str()),
+            Some("deepseek-v4.1-flash")
+        );
+        assert_eq!(
+            child.authorization.as_deref(),
+            Some("Bearer t0k"),
+            "the child goes through the same authenticated relay"
+        );
+        assert!(
+            child
+                .body
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .is_some_and(|tools| !tools.is_empty()),
+            "the child asked the server for its own tool protocol (native)"
+        );
     }
 
     // ------------------------------------------------------------------

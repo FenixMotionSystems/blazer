@@ -334,7 +334,7 @@ impl App {
 /// model, not only the ones in its list: PrimaLabs added by hand listed only
 /// MiMo, so picking `primalabs-ai/DeepSeek-V4-Flash-0731` afterwards fell to
 /// the 8k floor (2026-10-02) although DeepSeek publishes 1M for it.
-pub(super) fn model_context_from_catalog(
+pub(crate) fn model_context_from_catalog(
     catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
     provider_id: &str,
     model: &str,
@@ -424,15 +424,8 @@ impl App {
     /// `[connection] tool_mode`, against `self.connection_snapshot` — see
     /// `resolved_tool_mode_snapshot`.
     fn client_toml_tool_mode_snapshot(&self) -> Option<blazer_common::llm::ToolMode> {
-        use blazer_common::llm::ToolMode;
-        let raw = self.connection_snapshot.tool_mode.clone()?;
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "native" => Some(ToolMode::Native),
-            "text" => Some(ToolMode::Text),
-            "auto" => Some(ToolMode::Auto),
-            // An unreadable value is not a reason to pick something for them.
-            _ => None,
-        }
+        let raw = self.connection_snapshot.tool_mode.as_deref()?;
+        blazer_common::llm::parse_tool_mode_setting(raw)
     }
 
     /// Resolve the tool-calling mode for the direct-mode (provider, model).
@@ -467,28 +460,14 @@ impl App {
         provider_id: Option<&str>,
         model: &str,
     ) -> blazer_common::llm::ToolMode {
-        use blazer_common::llm::ToolMode;
-
-        if let Some(forced) = self.client_toml_tool_mode_snapshot() {
-            return forced;
-        }
-        let Some(pid) = provider_id else {
-            return ToolMode::Text;
-        };
         let cwd = std::env::current_dir().ok();
         let catalog = blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref());
-        let wanted = blazer_common::models_dev::normalize_provider_id(pid);
-        let Some(entry) = catalog.iter().find(|entry| entry.id == wanted) else {
-            return match self.resolved_api_format_snapshot().as_str() {
-                "responses" => ToolMode::Native,
-                _ => ToolMode::Text,
-            };
-        };
-        blazer_common::llm::resolve_tool_mode(
-            Some(entry),
-            Some(ToolMode::Auto),
-            blazer_common::llm::model_tool_call_flag(entry, model, &catalog),
+        blazer_common::llm::direct_connection_tool_mode(
+            self.client_toml_tool_mode_snapshot(),
+            provider_id,
+            &self.resolved_api_format_snapshot(),
             model,
+            &catalog,
         )
     }
 

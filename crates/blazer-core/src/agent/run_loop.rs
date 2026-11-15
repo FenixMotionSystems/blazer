@@ -8482,6 +8482,62 @@ pub(crate) mod native_loop_tests {
         drop(inputs);
     }
 
+    /// A child on another catalog provider used to run the text protocol even
+    /// when its parent was native. The catalogs a surface hands the agent (one
+    /// relay client per server provider) deliberately carry no per-model tool
+    /// mode, and `parent_agent_runtime` turned that silence into
+    /// `ToolMode::default()` — text — so a child of a native parent answered in
+    /// its own markup that nobody parses. An unpinned entry now inherits the
+    /// mode the parent resolved, in one place, for the TUI and the host alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_child_on_another_catalog_provider_keeps_the_parents_tool_protocol() {
+        use blazer_common::llm::{ProviderConfig, ProviderKind, ToolMode};
+
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let mut provider_catalog = std::collections::HashMap::new();
+        provider_catalog.insert(
+            "qwencloud".to_string(),
+            ProviderConfig {
+                provider: ProviderKind::OpenAiCompat,
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model_name: Some("qwen4-max-preview".into()),
+                tool_mode: None,
+                ..Default::default()
+            },
+        );
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(ScriptedProvider::new(Vec::new())))
+            .session_store_dir(sessions.path())
+            .session_id(uuid::Uuid::new_v4().to_string())
+            .workspace_dir(sessions.path())
+            .provider_id("deepseek".into())
+            .model_name("deepseek-v4.1-flash".into())
+            .tool_mode(ToolMode::Native)
+            .provider_catalog(provider_catalog)
+            .build(event_tx)
+            .unwrap();
+
+        let runtime = agent
+            .resolve_child_runtime(
+                None,
+                "execute",
+                Some(&crate::AgentRuntimeOverride {
+                    provider_id: Some("qwencloud".into()),
+                    model: Some("qwen4-max-preview".into()),
+                    ..Default::default()
+                }),
+            )
+            .expect("the child resolves");
+        assert_eq!(runtime.provider_id, "qwencloud");
+        assert_eq!(
+            runtime.tool_mode,
+            ToolMode::Native,
+            "a child of a native parent must not fall back to the text protocol"
+        );
+    }
+
     /// A persisted launch is an execution contract, not a hint. Changing the
     /// current profile after a member closed must not silently move its resume
     /// to another model/effort; that only happens with `re_resolve=true`.
