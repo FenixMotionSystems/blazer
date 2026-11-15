@@ -1194,6 +1194,28 @@ impl Host {
         out
     }
 
+    /// A live `watch` wrote this stop to its client. Remove the queued copy so
+    /// a restarted host does not deliver it a second time. Idempotent: a stop
+    /// already taken by `drain_stops` is simply not found.
+    pub fn ack_stop(&self, name: &str, seq: u64) {
+        let mut state = self.lock();
+        let Some(slot) = state.agents.get_mut(name) else {
+            return;
+        };
+        let crashed = slot
+            .stops
+            .iter()
+            .any(|event| event.seq == seq && matches!(&event.body, StopKind::Crashed { .. }));
+        let before = slot.stops.len();
+        slot.stops.retain(|event| event.seq != seq);
+        if slot.stops.len() != before {
+            if crashed {
+                slot.crash_pending = false;
+            }
+            self.persist_slot(slot);
+        }
+    }
+
     /// Wait for the next stop (used by tests and the MCP `agent_wait`).
     pub async fn wait_stop(&self, names: &[String], timeout: Option<Duration>) -> Option<StopEvent> {
         let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
@@ -2893,9 +2915,12 @@ async fn handle_connection(
                 match event {
                     HostEvent::Stop(event) if matches_names(&event.agent) && !seen.contains(&event.seq) => {
                         seen.insert(event.seq);
+                        let agent = event.agent.clone();
+                        let seq = event.seq;
                         if write_json(&mut writer, &Response::Event { event }).await.is_err() {
                             break;
                         }
+                        host.ack_stop(&agent, seq);
                     }
                     HostEvent::Trace(record) if events => {
                         if seen.insert(record.seq) {
