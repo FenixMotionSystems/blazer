@@ -4455,7 +4455,11 @@ impl Agent {
                         reasoning_effort: config.reasoning_effort.clone(),
                         ..Default::default()
                     },
-                    tool_mode: config.tool_mode.unwrap_or_default(),
+                    // An unpinned entry (the relay catalog per server
+                    // provider, the direct catalog's providers) inherits the
+                    // mode the parent resolved: silence must not mean "text",
+                    // or a child of a native parent answers in its own markup.
+                    tool_mode: config.tool_mode.unwrap_or(self.tool_mode),
                     context_window_tokens: context,
                     output_reserve_tokens: output,
                     models: BTreeMap::from([(default_model, model_defaults)]),
