@@ -1395,7 +1395,7 @@ where
                                             };
                                         if was_api_step {
                                             // Step closed, modal stays open
-                                        } else if app.cancel_revert_picker() {
+                                        } else if app.cancel_rewind_picker() {
                                             // Revert picker handled Esc (back out of confirm or close)
                                         } else if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
                                             let tool_id = m.tool_id.clone();
@@ -1669,7 +1669,7 @@ where
                                         if app.confirm_theme_picker() {
                                             continue;
                                         }
-                                        if app.confirm_revert_picker() {
+                                        if app.confirm_rewind_picker() {
                                             continue;
                                         }
                                         if matches!(app.modal.as_ref(), Some(AppModal::AgentDeleteConfirm { .. })) {
@@ -1867,17 +1867,14 @@ where
                                             }
                                             continue;
                                         }
-                                        // /revert confirmation step: 'y'/'Y' confirms, anything else
-                                        // (besides Esc handled above) is swallowed so it doesn't leak
+                                        // /rewind's second step is a list of two answers: arrows
+                                        // and Enter choose it, and a stray character must not leak
                                         // into the input field.
-                                        let in_revert_confirm = matches!(
+                                        let in_rewind_scope = matches!(
                                             app.modal.as_ref(),
-                                            Some(AppModal::RevertPicker(m)) if m.confirming.is_some()
+                                            Some(AppModal::RewindPicker(m)) if m.confirming.is_some()
                                         );
-                                        if in_revert_confirm {
-                                            if c == 'y' || c == 'Y' {
-                                                app.confirm_revert_picker();
-                                            }
+                                        if in_rewind_scope {
                                             continue;
                                         }
                                         if app.update_model_picker_filter(Some(c), false) {
@@ -1901,8 +1898,8 @@ where
                                         if app.update_help_filter(Some(c), false) {
                                             continue;
                                         }
-                                        // Swallow stray chars when revert picker (list) is open.
-                                        if matches!(app.modal.as_ref(), Some(AppModal::RevertPicker(_))) {
+                                        // Swallow stray chars when the rewind picker is open.
+                                        if matches!(app.modal.as_ref(), Some(AppModal::RewindPicker(_))) {
                                             continue;
                                         }
                                         // Agents delete confirmation: Y/y confirm, anything else
@@ -2345,7 +2342,7 @@ where
                                     ) {
                                         continue;
                                     }
-                                    if app.move_revert_picker_selection(
+                                    if app.move_rewind_picker_selection(
                                         if shift_tab {
                                             -1
                                         } else {
@@ -2612,7 +2609,7 @@ where
                                         continue;
                                     } else if app.move_theme_picker_selection(-1) {
                                         continue;
-                                    } else if app.move_revert_picker_selection(-1) {
+                                    } else if app.move_rewind_picker_selection(-1) {
                                         continue;
                                     } else if app.move_agents_list_selection(-1) {
                                         continue;
@@ -2716,7 +2713,7 @@ where
                                         continue;
                                     } else if app.move_theme_picker_selection(1) {
                                         continue;
-                                    } else if app.move_revert_picker_selection(1) {
+                                    } else if app.move_rewind_picker_selection(1) {
                                         continue;
                                     } else if app.move_agents_list_selection(1) {
                                         continue;

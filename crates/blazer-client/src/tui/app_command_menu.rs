@@ -209,7 +209,10 @@ mod family_menu_tests {
 
         let rows = app.filtered_commands();
         let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
-        assert_eq!(names, vec!["new", "sessions", "rename", "compact", "clear"]);
+        assert_eq!(
+            names,
+            vec!["new", "sessions", "rename", "compact", "clear", "rewind"]
+        );
         assert_eq!(app.command_menu_spelling("new"), "/session new");
 
         app.active_session_mut().unwrap().input = "/session co".to_string();

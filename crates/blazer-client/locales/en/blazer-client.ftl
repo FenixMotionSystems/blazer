@@ -148,10 +148,6 @@ reminder-failed = Could not send reminder (agent not active).
 tool-rejected = Do not use that tool. { $reason }
 tool-rejected-stop = Generation stopped by tool rejection. Redirecting order…
 no-active-session = No active session
-no-snapshots = No snapshots for this session
-snapshot-open-failed = Could not open snapshots: { $error }
-revert-failed = Revert failed: { $error }
-reverted-to = Reverted to snapshot from { $when }
 session-resume-failed = Could not resume session '{ $id }': { $error }
 session-load-failed = Could not load session '{ $id }'
 shell-exited = Shell '{ $id }' exited (code { $code }).
@@ -593,13 +589,22 @@ session-open-failed = Could not open session '{ $id }': { $error }
 # ==============================================================================
 # Revert picker modal
 # ==============================================================================
-revert-confirm-title = Confirm revert
-revert-confirm-summary = This will restore files and truncate history to message #{ $count }.
-revert-confirm-hint = Press Y/Enter to confirm, Esc to cancel.
-revert-modal-title = Revert to snapshot
-revert-no-snapshots = No snapshots for this session
-revert-snapshots-available = { $count } snapshots available (most recent first)
-revert-nav-hint = ↑↓ navigate · Enter select · Esc cancel
+rewind-modal-title = Go back to a message
+rewind-subtitle = The conversation, newest first: choose where you go back to
+rewind-nav-hint = ↑↓ navigate · Enter choose · Esc close
+rewind-role-user = you
+rewind-role-assistant = agent
+rewind-scope-title = What goes back?
+rewind-scope-summary = This message and the ones after it are removed ({ $count } in all).
+rewind-scope-conversation = Only the conversation
+rewind-scope-conversation-and-files = The conversation and the files
+rewind-scope-hint = ↑↓ choose · Enter apply · Esc back to the list
+rewind-cut = Conversation cut: { $count } message(s) removed.
+rewind-files-restored = Files restored to the point of "{ $file }".
+rewind-files-none = This session has not touched any file: nothing to restore.
+rewind-files-too-early = There is no file snapshot that far back: the files stay as they are.
+rewind-files-failed = The files could not be restored: { $error }
+rewind-nothing = There are no messages to go back to.
 
 # ==============================================================================
 # Sync modal (screens & labels)
@@ -863,7 +868,7 @@ cmddesc-sync = Sync sessions: list | pull <ids|all> | push <ids|all>
 cmddesc-workspace = List the runner's workspaces + status, or attach: /workspace [attach <id>]
 cmddesc-thinking = Toggle the thinking block
 cmddesc-attach = Attach an image from the clipboard or a path
-cmddesc-revert = Restore files to a previous snapshot and truncate messages
+cmddesc-rewind = Go back to a message: cut the conversation there and, if you want, the files
 cmddesc-ask = Ask an oracle profile a question without crafting the tool call yourself
 cmddesc-goal = Set a real objective the agent works toward until it's verifiably met
 cmddesc-extras = Switch Blazer's connectors (YouTube) on or off — /extras <id> on|off
@@ -982,7 +987,9 @@ help-cmd-session-detail =
     `/session rename <title>` (also `/rename`) fixes the title;
     `/session compact` (also `/compact`) summarizes the old part in this same
     session; `/session clear` (also `/clear`) clears the screen without touching
-    the context. A bare `/session` shows this list and sends nothing to the
+    the context; `/session rewind` (also `/rewind`, `/revert` and `/rv`) goes
+    back to a message: it cuts the conversation there and, if you want, puts the
+    files back too. A bare `/session` shows this list and sends nothing to the
     model.
 
 help-cmd-compact-title = /compact, /cmp
@@ -1056,9 +1063,9 @@ help-cmd-attach-title = /attach, /att
 help-cmd-attach-summary = Attach an image from clipboard or file path.
 help-cmd-attach-detail = Attaches an image to the next message. Without args pastes from clipboard; with a path loads from file.
 
-help-cmd-revert-title = /revert, /rv
-help-cmd-revert-summary = Restore files to a previous snapshot.
-help-cmd-revert-detail = Opens a picker showing available file snapshots. Select one to revert changed files to their previous state.
+help-cmd-rewind-title = /rewind, /revert, /rv
+help-cmd-rewind-summary = Go back to a message: cut the conversation there and, if you want, the files.
+help-cmd-rewind-detail = Opens this session's messages, newest first. Once one is chosen it asks what goes back: "only the conversation" removes that message and every one after it; "the conversation and the files" also puts the files back as they were at that moment (the newest snapshot taken before the message; the agent saves one before every edit). If the session touched no file, or there is no snapshot that far back, the conversation is cut anyway and the message says so. `/revert` and `/rv` do the same.
 
 help-cmd-ask-title = /ask, /a
 help-cmd-ask-summary = Query an oracle (sub-agent) without writing the tool call.

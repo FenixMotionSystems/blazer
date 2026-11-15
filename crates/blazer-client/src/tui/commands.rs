@@ -1368,8 +1368,8 @@ impl App {
                     self.push_system_message(message);
                 }
             }
-            SyncCommand::Revert => {
-                if let Err(error) = self.open_revert_picker() {
+            SyncCommand::Rewind => {
+                if let Err(error) = self.open_rewind_picker() {
                     self.push_system_message(error);
                 }
             }

@@ -91,7 +91,7 @@ pub enum SyncCommand {
     Thinking,
     Attach,
     Sessions,
-    Revert,
+    Rewind,
     Models,
     Generation,
     Agents,
@@ -379,14 +379,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         handler: CommandHandler::Sync(SyncCommand::Attach),
     },
     CommandSpec {
-        name: "revert",
+        // `/revert` and `/rv` are what it used to be called; they stay as
+        // aliases, so the old name keeps doing the same thing.
+        name: "rewind",
         short: "rv",
-        aliases: &[],
-        desc: "cmddesc-revert",
+        aliases: &["revert"],
+        desc: "cmddesc-rewind",
         when_busy: CommandWhenBusy::WaitTurn,
         needs_server: false,
         next_turn: false,
-        handler: CommandHandler::Sync(SyncCommand::Revert),
+        handler: CommandHandler::Sync(SyncCommand::Rewind),
     },
     CommandSpec {
         name: "ask",
@@ -1750,7 +1752,7 @@ mod command_wiring_tests {
                             | SyncCommand::Thinking
                             | SyncCommand::Attach
                             | SyncCommand::Sessions
-                            | SyncCommand::Revert
+                            | SyncCommand::Rewind
                             | SyncCommand::Models
                             | SyncCommand::Generation
                             | SyncCommand::Agents

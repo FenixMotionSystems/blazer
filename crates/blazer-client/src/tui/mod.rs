@@ -138,7 +138,7 @@ mod app_permissions;
 mod app_probe;
 mod app_provider_picker;
 mod app_recap;
-mod app_revert_picker;
+mod app_rewind_picker;
 mod app_scroll;
 mod app_server_backend;
 mod app_session_meta;

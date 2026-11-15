@@ -52,6 +52,7 @@ pub const FAMILIES: &[CommandFamily] = &[
             sub("rename", "rename"),
             sub("compact", "compact"),
             sub("clear", "clear"),
+            sub("rewind", "rewind"),
         ],
     },
     CommandFamily {

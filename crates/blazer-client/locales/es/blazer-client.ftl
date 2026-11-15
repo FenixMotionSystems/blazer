@@ -148,10 +148,6 @@ reminder-failed = No se pudo enviar el recordatorio (el agente no está activo).
 tool-rejected = No uses esa herramienta. { $reason }
 tool-rejected-stop = Generación detenida por rechazo de herramienta. Redirigiendo orden…
 no-active-session = Sin sesión activa
-no-snapshots = No hay snapshots para esta sesión
-snapshot-open-failed = No se pudo abrir snapshots: { $error }
-revert-failed = Revert falló: { $error }
-reverted-to = Reverted to snapshot from { $when }
 session-resume-failed = No se pudo reanudar la sesión '{ $id }': { $error }
 session-load-failed = No se pudo cargar la sesión '{ $id }'
 shell-exited = Shell '{ $id }' exited (code { $code }).
@@ -593,13 +589,22 @@ session-open-failed = No se pudo abrir la sesión '{ $id }': { $error }
 # ==============================================================================
 # Revert picker modal
 # ==============================================================================
-revert-confirm-title = Confirmar revert
-revert-confirm-summary = Esto restaurará archivos y truncará el historial al mensaje #{ $count }.
-revert-confirm-hint = Pulsa Y/Enter para confirmar, Esc para cancelar.
-revert-modal-title = Revert a snapshot
-revert-no-snapshots = No hay snapshots para esta sesión
-revert-snapshots-available = { $count } snapshots disponibles (más recientes primero)
-revert-nav-hint = ↑↓ navegar · Enter seleccionar · Esc cancelar
+rewind-modal-title = Volver a un mensaje
+rewind-subtitle = La conversación, del final hacia atrás: elige dónde vuelves
+rewind-nav-hint = ↑↓ navegar · Enter elegir · Esc cerrar
+rewind-role-user = tú
+rewind-role-assistant = agente
+rewind-scope-title = ¿Qué vuelve atrás?
+rewind-scope-summary = Se quitan este mensaje y los siguientes ({ $count } en total).
+rewind-scope-conversation = Solo la conversación
+rewind-scope-conversation-and-files = La conversación y los archivos
+rewind-scope-hint = ↑↓ elegir · Enter aplicar · Esc volver a la lista
+rewind-cut = Conversación cortada: { $count } mensaje(s) fuera.
+rewind-files-restored = Archivos restaurados al punto de «{ $file }».
+rewind-files-none = Esta sesión no ha tocado ningún archivo: no hay nada que restaurar.
+rewind-files-too-early = No hay instantánea de archivos tan atrás: los archivos se quedan como están.
+rewind-files-failed = No se pudieron restaurar los archivos: { $error }
+rewind-nothing = No hay mensajes a los que volver.
 
 # ==============================================================================
 # Sync modal (screens & labels)
@@ -863,7 +868,7 @@ cmddesc-sync = Sincronizar sesiones: list | pull <ids|all> | push <ids|all>
 cmddesc-workspace = Listar workspaces del runner + estado, o attach: /workspace [attach <id>]
 cmddesc-thinking = Toggle bloque de pensamiento
 cmddesc-attach = Adjuntar imagen del portapapeles o ruta
-cmddesc-revert = Restaurar archivos a un snapshot anterior y truncar mensajes
+cmddesc-rewind = Volver a un mensaje: corta ahí la conversación y, si quieres, los archivos
 cmddesc-ask = Preguntar a un perfil oráculo sin construir tú mismo la llamada a la herramienta
 cmddesc-goal = Fija un objetivo real hacia el que trabaja el agente hasta cumplirlo de forma verificable
 cmddesc-extras = Activa o desactiva los conectores de Blazer (YouTube) — /extras <id> on|off
@@ -977,7 +982,9 @@ help-cmd-session-detail =
     `/session sessions` (también `/sessions`) abre la lista de guardadas;
     `/session rename <título>` (también `/rename`) fija el título;
     `/session compact` (también `/compact`) resume lo viejo en esta misma sesión;
-    `/session clear` (también `/clear`) limpia la pantalla sin tocar el contexto.
+    `/session clear` (también `/clear`) limpia la pantalla sin tocar el contexto;
+    `/session rewind` (también `/rewind`, `/revert` y `/rv`) vuelve a un mensaje:
+    corta la conversación ahí y, si quieres, devuelve también los archivos.
     Una `/session` sola enseña esta lista y no manda nada al modelo.
 
 help-cmd-sessions-title = /sessions, /ls
@@ -1054,9 +1061,9 @@ help-cmd-attach-title = /attach, /att
 help-cmd-attach-summary = Adjuntar imagen del portapapeles o ruta de archivo.
 help-cmd-attach-detail = Adjunta una imagen al siguiente mensaje. Sin argumentos pega del portapapeles; con una ruta carga desde archivo.
 
-help-cmd-revert-title = /revert, /rv
-help-cmd-revert-summary = Restaurar archivos a un snapshot anterior.
-help-cmd-revert-detail = Abre un selector que muestra snapshots de archivos disponibles. Selecciona uno para restaurar los archivos modificados a su estado anterior.
+help-cmd-rewind-title = /rewind, /revert, /rv
+help-cmd-rewind-summary = Volver a un mensaje: cortar la conversación ahí y, si quieres, los archivos.
+help-cmd-rewind-detail = Abre la lista de mensajes de esta sesión, del más nuevo al más viejo. Al elegir uno, pregunta qué vuelve atrás: «solo la conversación» quita ese mensaje y todos los siguientes; «la conversación y los archivos» hace lo mismo y además devuelve los archivos al estado que tenían en ese momento (la última instantánea tomada antes del mensaje; las instantáneas las guarda el agente antes de cada edición). Si la sesión no tocó ningún archivo, o no hay instantánea tan atrás, la conversación se corta igual y el aviso lo dice. `/revert` y `/rv` hacen lo mismo.
 
 help-cmd-ask-title = /ask, /a
 help-cmd-ask-summary = Consultar a un oráculo (subagente) sin escribir la tool call.
