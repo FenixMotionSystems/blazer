@@ -1102,6 +1102,12 @@ fn place_of(raw: &str, ctx: &RiskContext, cwd: Option<&str>) -> Place {
     if path.is_empty() {
         return Place::Inside;
     }
+    // The same rule on the resolved path: after `cd /tmp`, `rm -rf gifcheck`
+    // is `/tmp/gifcheck`, a scratch folder, not a delete outside the project
+    // (seen 15-11, it stopped an agent in auto mode as CRITICAL).
+    if looks_temporary(&path) {
+        return Place::Inside;
+    }
     if is_protected_path(&path) {
         return Place::Protected;
     }
@@ -1644,6 +1650,25 @@ mod tests {
     fn level_in_workspace(cmd: &str) -> RiskLevel {
         let ws = std::path::Path::new("/home/ana/proyectos/app");
         classify_bash_command_in(cmd, Some(ws), Some(ws))
+    }
+
+    /// Seen 15-11: a Fenix Deck agent unpacking a crate into its own scratch
+    /// folder under /tmp was stopped as CRITICAL in auto mode.
+    #[test]
+    fn a_scratch_folder_under_tmp_is_not_critical() {
+        let pieces = [
+            "cd /tmp && rm -rf gifcheck",
+            "cd /tmp && rm -rf gifcheck && mkdir gifcheck && cd gifcheck",
+            "cd /tmp/gifcheck && tar xzf ~/.cargo/registry/cache/*/gif-0.14.2.crate 2>/dev/null; ls",
+            "grep -n \"pub fn new\" -A 6 gif-0.14.2/src/common.rs | head -60",
+        ];
+        for piece in pieces {
+            assert!(
+                level_in_workspace(piece) < RiskLevel::Critical,
+                "{piece} -> {:?}",
+                level_in_workspace(piece)
+            );
+        }
     }
 
     #[test]

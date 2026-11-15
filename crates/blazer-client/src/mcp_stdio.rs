@@ -18,7 +18,7 @@ const INSTRUCTIONS: &str = r#"Blazer runs coding agents headless on this machine
 
 HOW IT GOES
 1. agent_start with `prompt` and an absolute `cwd`. Pick the model with `profile` (a named profile from the person's Blazer config) or with `provider` + `model`; with neither, the person's active connection is used. Set `max_cost` (USD). It answers with the agent's real `name`: use that one, because a name already taken by a finished agent gets a suffix (`fix-2`).
-2. Wait with agent_wait (`names`, `timeout_ms`). Always pass a timeout (for example 600000, ten minutes) and call it again on {"timed_out": true}: a stop that happened while you were not waiting is returned on the next call, so looping loses nothing. To be woken up instead of polling, run `blazer agents watch --jsonl` in the background (one JSON line per stop).
+2. Be told when it stops. MCP only answers when asked, so nothing reaches you by itself. The reliable way, right after agent_start: run `blazer agents watch <name> --jsonl | head -1` as a BACKGROUND command of your own harness (Claude Code: Bash with run_in_background). It ends at the agent's first stop and prints it, and your harness wakes you when a background command ends. Arm it again after you answer each stop. `blazer agents watch` alone never ends and so never wakes you. If you would rather wait in the foreground, use agent_wait (`names`, `timeout_ms`): always pass a timeout (for example 600000, ten minutes) and call again on {"timed_out": true}; a stop that happened while you were not waiting is returned on the next call, so looping loses nothing. A permission or question left unanswered keeps the agent parked, doing nothing, until you reply.
 3. Act on the stop (below). 4. Review the result yourself: read the diff and run the tests. Its report says what it believes it did, not proof.
 
 WRITING THE PROMPT
@@ -425,6 +425,10 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(instructions.contains("agent_start"));
-        assert!(instructions.contains("blazer agents watch --jsonl"));
+        // The wake-up recipe must END at the stop: a caller's harness only
+        // wakes it when a background command finishes, and a bare `watch`
+        // never does (seen 15-11: a Fenix Deck session never heard its agent
+        // was waiting for a permission).
+        assert!(instructions.contains("blazer agents watch <name> --jsonl | head -1"));
     }
 }
