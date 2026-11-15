@@ -844,7 +844,7 @@ cmddesc-clear = Clear the chat
 cmddesc-new = Create a new session
 cmddesc-sessions = Open the saved-sessions picker
 cmddesc-rename = Give this session a title that auto-titling won't overwrite
-cmddesc-compact = Compact and jump to a new session
+cmddesc-compact = Compact this session: summarize the old part and carry on
 cmddesc-mcp = View and manage the server's MCPs
 cmddesc-mode = Change the session's permission mode
 cmddesc-model = Change the LLM model on the fly
@@ -971,8 +971,8 @@ help-cmd-sessions-summary = Open the saved sessions picker.
 help-cmd-sessions-detail = Opens a filterable list of all saved sessions. Select one to resume that conversation.
 
 help-cmd-compact-title = /compact, /cmp
-help-cmd-compact-summary = Compact history and jump to a new session.
-help-cmd-compact-detail = Summarizes older messages to free up context space, then starts a new session that continues from the compacted state.
+help-cmd-compact-summary = Compact this session's history without leaving it.
+help-cmd-compact-detail = Summarizes older messages to free up context space and leaves the summary as a marker in this same session, which carries on from there. Automatic compaction does the same when the window fills; /compact forces it when you want.
 
 help-cmd-mcp-title = /mcp
 help-cmd-mcp-summary = MCP hub with picker, registry, and server actions.
