@@ -21,14 +21,19 @@ pub enum TaskSlot {
     /// "Where you left off" cards. A background task: runs on the model the
     /// person picked here, or on a safe default, or not at all.
     Recap,
+    /// Not a task: the pair a NEW session inherits. In direct mode this is the
+    /// `[connection]` default; in server mode the row is prepared locally and
+    /// reported as not yet written to the server.
+    Default,
 }
 
 impl TaskSlot {
-    pub const ALL: [TaskSlot; 4] = [
+    pub const ALL: [TaskSlot; 5] = [
         TaskSlot::Title,
         TaskSlot::WebFilter,
         TaskSlot::Vision,
         TaskSlot::Recap,
+        TaskSlot::Default,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -37,6 +42,7 @@ impl TaskSlot {
             TaskSlot::WebFilter => "web_filter",
             TaskSlot::Vision => "vision",
             TaskSlot::Recap => "recap",
+            TaskSlot::Default => "default",
         }
     }
 
