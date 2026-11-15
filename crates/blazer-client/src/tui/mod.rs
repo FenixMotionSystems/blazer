@@ -181,8 +181,8 @@ use crate::tui::theme::Theme;
 use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
 use anyhow::Result;
 use blazer_common::llm::{
-    create_provider, fetch_openai_compat_models, resolve_direct_provider, server_relay_base_url,
-    server_relay_provider_config, valid_efforts_for_provider, ChatInput,
+    create_provider, resolve_direct_provider, server_relay_base_url,
+    valid_efforts_for_provider, ChatInput,
     ChatMessage as LlmChatMessage, ImageAttachment, ProviderConfig, ProviderKind, StreamEvent,
 };
 use blazer_common::ClientSurface;
@@ -1697,23 +1697,20 @@ impl App {
         };
 
         let config = if connection_mode == "server" {
-            match server_relay_provider_config(&llm.endpoint, llm.model.clone()) {
-                // The relay endpoint (`/v1/chat/completions`) is behind the
-                // accounts auth layer, so the relay provider must carry the
-                // logged-in token (JWT/API key). `server_relay_provider_config`
-                // is intentionally keyless transport; thread the token here or
-                // every server-mode turn 401s.
-                Ok(mut config) => {
-                    config.api_key = llm.api_key.clone();
-                    // The relay routes by the pair the session is on; a bare
-                    // model is ambiguous when two providers list it.
-                    if let Some(provider_id) = self.session_model_pair().1 {
-                        config.extra_body = Some(serde_json::json!({
-                            "provider_id": provider_id,
-                        }));
-                    }
-                    config
-                }
+            // The relay endpoint (`/v1/chat/completions`) is behind the
+            // accounts auth layer, so the relay provider must carry the
+            // logged-in token (JWT/API key), and it must name the provider the
+            // session is on: a bare model is ambiguous when two providers list
+            // it. `server_agent::relay_client` is the one place that does both,
+            // shared with the headless host.
+            let provider_id = self.session_model_pair().1;
+            match crate::server_agent::relay_client(
+                &llm.endpoint,
+                llm.api_key.as_deref(),
+                provider_id.as_deref(),
+                &llm.model,
+            ) {
+                Ok(config) => config,
                 Err(err) => {
                     self.status = AppStatus::Error(
                         i18n::t(&self.lang, "llm-not-configured-short", &[("error", &err)])

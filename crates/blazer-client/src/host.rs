@@ -345,7 +345,7 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             &model,
             &mut lookup,
         );
-        let config = server_agent::relay_client(&server_url, Some(&token), &provider_id, &model)
+        let config = server_agent::relay_client(&server_url, Some(&token), Some(&provider_id), &model)
             .map_err(|error| anyhow!("{error}"))?;
         let catalog = server_agent::child_catalog(&state, &server_url, Some(&token), &mut lookup);
         let context_window = server_agent::provider(&state, &provider_id)

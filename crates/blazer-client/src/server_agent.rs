@@ -110,9 +110,7 @@ pub(crate) fn fetch_state(
             .map_err(|error| FetchError::Transport(error.to_string()))?;
         if !res.status().is_success() {
             let status = res.status();
-            return Err(if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
+            return Err(if status == reqwest::StatusCode::UNAUTHORIZED {
                 FetchError::Unauthorized
             } else {
                 FetchError::Status(status.as_u16())
@@ -302,15 +300,17 @@ pub(crate) fn session_tool_mode(
 pub(crate) fn relay_client(
     server_url: &str,
     token: Option<&str>,
-    provider_id: &str,
+    provider_id: Option<&str>,
     model: &str,
 ) -> Result<ProviderConfig, String> {
     let mut config = llm::server_relay_provider_config(server_url, model)
         .map_err(|error| error.to_string())?;
     config.api_key = token.map(str::to_string);
-    config.extra_body = Some(serde_json::json!({
-        "provider_id": provider_id,
-    }));
+    if let Some(provider_id) = provider_id.map(str::trim).filter(|id| !id.is_empty()) {
+        config.extra_body = Some(serde_json::json!({
+            "provider_id": provider_id,
+        }));
+    }
     Ok(config)
 }
 
@@ -329,7 +329,7 @@ pub(crate) fn child_catalog(
         let Some(model) = model_for(provider) else {
             continue;
         };
-        let Ok(mut config) = relay_client(server_url, token, &provider.id, &model) else {
+        let Ok(mut config) = relay_client(server_url, token, Some(&provider.id), &model) else {
             continue;
         };
         config.vision_supported = provider.vision_supported;
@@ -420,7 +420,7 @@ mod tests {
 
     #[test]
     fn the_relay_client_names_the_provider_it_routes_to() {
-        let config = relay_client("http://127.0.0.1:1", Some("t0k"), "deepseek", "deepseek-v4.1-flash")
+        let config = relay_client("http://127.0.0.1:1", Some("t0k"), Some("deepseek"), "deepseek-v4.1-flash")
             .unwrap();
         assert_eq!(config.api_key.as_deref(), Some("t0k"));
         assert_eq!(

@@ -17,22 +17,14 @@ fn server_http_status_error(
 }
 
 impl App {
+    /// The credential `/login` minted for `blazer-server`, under the auth
+    /// store's own slot. Shared with the headless host: sending anything else
+    /// (a provider key) to the relay is a 401.
     pub(super) fn server_api_token() -> Option<String> {
-        std::env::var("BLAZER_API_TOKEN")
+        let namespace = Self::current_client_connection()
             .ok()
-            .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty())
-            .or_else(|| {
-                let namespace = Self::current_client_connection()
-                    .ok()
-                    .and_then(|connection| connection.auth_namespace)
-                    .unwrap_or_else(|| "tui".into());
-                let namespaces = blazer_common::auth_lookup_namespaces(Some(&namespace));
-                blazer_common::resolve_provider_api_key(
-                    &namespaces,
-                    blazer_common::BLAZER_SERVER_PROVIDER_ID,
-                )
-            })
+            .and_then(|connection| connection.auth_namespace);
+        crate::server_agent::token(namespace.as_deref())
     }
 
     /// `server_api_token`, but the auth namespace comes from
@@ -43,21 +35,7 @@ impl App {
     /// form `backend_complete`/`backend_title` use, since they run detached
     /// from `self` inside a `tokio::spawn`.
     pub(super) fn server_api_token_for(connection: &BlazerClientTomlConnection) -> Option<String> {
-        std::env::var("BLAZER_API_TOKEN")
-            .ok()
-            .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty())
-            .or_else(|| {
-                let namespace = connection
-                    .auth_namespace
-                    .clone()
-                    .unwrap_or_else(|| "tui".into());
-                let namespaces = blazer_common::auth_lookup_namespaces(Some(&namespace));
-                blazer_common::resolve_provider_api_key(
-                    &namespaces,
-                    blazer_common::BLAZER_SERVER_PROVIDER_ID,
-                )
-            })
+        crate::server_agent::token(connection.auth_namespace.as_deref())
     }
 
     /// `server_api_token_for`, against `self.connection_snapshot`.
@@ -66,17 +44,7 @@ impl App {
     }
 
     pub(super) fn server_http_client() -> reqwest::Client {
-        let mut headers = reqwest::header::HeaderMap::new();
-        if let Some(token) = Self::server_api_token() {
-            if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token))
-            {
-                headers.insert(reqwest::header::AUTHORIZATION, value);
-            }
-        }
-        reqwest::Client::builder()
-            .default_headers(headers)
-            .build()
-            .expect("valid blazer-server HTTP client configuration")
+        crate::server_agent::http_client(Self::server_api_token().as_deref())
     }
 
     pub(super) async fn sync_list_request(
@@ -488,6 +456,9 @@ impl App {
     /// pinned to another provider then reaches that provider through the
     /// server, with its model's context, output cap and tool mode. Tools still
     /// run in the TUI: this only changes who the model call is addressed to.
+    ///
+    /// The recipe itself is `server_agent::child_catalog`, shared with the
+    /// headless host so the two cannot disagree about what a child gets.
     pub(super) fn server_provider_catalog_snapshot(
         &mut self,
     ) -> std::collections::HashMap<String, ProviderConfig> {
@@ -496,55 +467,15 @@ impl App {
         };
         let server_url = self.resolved_server_url_snapshot();
         let token = self.server_api_token_snapshot();
-        let mut catalog = std::collections::HashMap::new();
-
-        for provider in &state.providers {
-            let model = provider
-                .active_model
-                .clone()
-                .or_else(|| provider.models.first().cloned())
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty());
-            let Some(model) = model else {
-                continue;
-            };
-            let Ok(mut config) = server_relay_provider_config(&server_url, model.clone()) else {
-                continue;
-            };
-            config.api_key = token.clone();
-            config.model_name = Some(model.clone());
-            config.vision_supported = provider.vision_supported;
-            config.max_tokens = provider.model_output_tokens.get(&model).copied();
-            config.context_window_tokens = provider
-                .model_context_sizes
-                .get(&model)
-                .copied()
-                .map(|value| value as usize)
-                .or_else(|| provider.context_size.map(|value| value as usize));
-
-            let active_pair = state.active_provider_id == provider.id
-                && state.active_model.as_deref().map(str::trim) == Some(model.as_str());
-            let tool_mode = if active_pair {
-                Self::server_tool_mode(Some(&state), &model)
-            } else if let Some(cached) =
-                self.cached_server_tool_mode(Some(&provider.id), &model)
-            {
-                cached
-            } else {
-                Self::fetch_server_model_tool_mode(&server_url, &provider.id, &model)
-                    .unwrap_or(blazer_common::llm::ToolMode::Text)
-            };
-            config.tool_mode = Some(tool_mode);
-            config.extra_body = Some(serde_json::json!({
-                "provider_id": provider.id,
-            }));
-            catalog.insert(provider.id.clone(), config);
-        }
-        catalog
+        let mut lookup = |provider_id: &str, model: &str| {
+            self.cached_server_tool_mode(Some(provider_id), model)
+                .or_else(|| Self::fetch_server_model_tool_mode(&server_url, provider_id, model).ok())
+        };
+        crate::server_agent::child_catalog(&state, &server_url, token.as_deref(), &mut lookup)
     }
 
     pub(super) fn server_http_base_url(server_url: &str) -> String {
-        blazer_common::normalize_http_base_url(server_url)
+        crate::server_agent::http_base(server_url)
     }
 
     /// How long `/server on` waits for an address to answer before calling it
@@ -574,34 +505,17 @@ impl App {
         server_url: &str,
         timeout: Option<std::time::Duration>,
     ) -> std::result::Result<ServerBackendStateView, String> {
+        use crate::server_agent::FetchError;
         let lang = i18n::resolve_lang();
-        let base = Self::server_http_base_url(server_url);
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async move {
-                let request = Self::server_http_client().get(format!("{}/api/backend", base));
-                let request = match timeout {
-                    Some(timeout) => request.timeout(timeout),
-                    None => request,
-                };
-                let res = request.send().await.map_err(|e| e.to_string())?;
-                if !res.status().is_success() {
-                    let status_code = res.status().as_u16();
-                    return Err(server_http_status_error(
-                        &lang,
-                        status_code,
-                        Self::server_api_token().is_some(),
-                    ));
-                }
-                let value = res
-                    .json::<serde_json::Value>()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-                    return Err(error.to_string());
-                }
-                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
-            })
-        })
+        let had_token = Self::server_api_token().is_some();
+        crate::server_agent::fetch_state(&Self::server_http_client(), server_url, timeout).map_err(
+            |error| match error {
+                FetchError::Unauthorized => server_http_status_error(&lang, 401, had_token),
+                FetchError::Status(status) => server_http_status_error(&lang, status, had_token),
+                FetchError::Api(message) => message,
+                FetchError::Transport(message) => message,
+            },
+        )
     }
 
     pub(super) fn select_server_backend(
@@ -862,48 +776,21 @@ impl App {
         provider_id: &str,
         model: &str,
     ) -> std::result::Result<blazer_common::llm::ToolMode, String> {
-        use blazer_common::llm::ToolMode;
-        let base = Self::server_http_base_url(server_url);
-        let provider_id = provider_id.trim();
-        let model = model.trim();
-        if provider_id.is_empty() || model.is_empty() {
-            return Err("providerId and model are required".to_string());
-        }
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async move {
-                let url = format!(
-                    "{}/api/backend/model-metadata?providerId={}&model={}",
-                    base,
-                    urlencoding::encode(provider_id),
-                    urlencoding::encode(model)
-                );
-                let res = Self::server_http_client()
-                    .get(url)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !res.status().is_success() {
-                    return Err(format!("model-metadata failed with {}", res.status()));
-                }
-                let value = res
-                    .json::<serde_json::Value>()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-                    return Err(error.to_string());
-                }
-                Ok(match value.get("toolMode").and_then(|v| v.as_str()) {
-                    Some("native") => ToolMode::Native,
-                    _ => ToolMode::Text,
-                })
-            })
-        })
+        crate::server_agent::fetch_model_tool_mode(
+            &Self::server_http_client(),
+            server_url,
+            provider_id,
+            model,
+        )
     }
 
     /// Tool-calling mode for this session's `(provider, model)` in server
     /// mode. If the pair IS the server's active one, its published
     /// `activeToolMode` is authoritative and costs no round trip; otherwise
     /// the metadata for that exact pair is asked for and cached briefly.
+    ///
+    /// The rule is `server_agent::session_tool_mode`, shared with the headless
+    /// host; what is TUI-only is the cache and the refresh above it.
     pub(super) fn server_session_tool_mode(
         &mut self,
         provider_id: Option<&str>,
@@ -912,57 +799,36 @@ impl App {
         use blazer_common::llm::ToolMode;
         self.refresh_server_backend_for_turn();
 
-        let provider_id = provider_id
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                self.server_backend_state
-                    .as_ref()
-                    .map(|state| state.active_provider_id.clone())
-            });
-        let Some(provider_id) = provider_id else {
-            return ToolMode::Text;
-        };
-
-        if let Some(state) = self.server_backend_state.as_ref() {
-            let same_pair = state.active_provider_id == provider_id
-                && state.active_model.as_deref().map(str::trim) == Some(model.trim());
-            if same_pair {
-                return Self::server_tool_mode(Some(state), model);
-            }
-        }
-
-        let key = (provider_id.clone(), model.trim().to_string());
-        if let Some((at, mode)) = self.server_model_tool_modes.borrow().get(&key) {
-            if at.elapsed() < Self::SERVER_STATE_MAX_AGE {
-                return *mode;
-            }
-        }
-
+        let state = self.server_backend_state.clone();
         let server_url = self.resolved_server_url_snapshot();
-        match Self::fetch_server_model_tool_mode(&server_url, &provider_id, model) {
-            Ok(mode) => {
-                self.server_model_tool_modes
-                    .borrow_mut()
-                    .insert(key, (std::time::Instant::now(), mode));
-                mode
+        let mut lookup = |provider_id: &str, model: &str| -> Option<ToolMode> {
+            if let Some(mode) = self.cached_server_tool_mode(Some(provider_id), model) {
+                return Some(mode);
             }
-            Err(error) => {
-                tracing::warn!(
-                    target: "blazer::tui",
-                    provider = %provider_id,
-                    model = %model,
-                    %error,
-                    "model-metadata tool mode unavailable; keeping the cached one"
-                );
-                self.server_model_tool_modes
-                    .borrow()
-                    .get(&key)
-                    .map(|(_, mode)| *mode)
-                    .unwrap_or(ToolMode::Text)
+            let key = (provider_id.to_string(), model.trim().to_string());
+            match Self::fetch_server_model_tool_mode(&server_url, provider_id, model) {
+                Ok(mode) => {
+                    self.server_model_tool_modes
+                        .borrow_mut()
+                        .insert(key, (std::time::Instant::now(), mode));
+                    Some(mode)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "blazer::tui",
+                        provider = %provider_id,
+                        model = %model,
+                        %error,
+                        "model-metadata tool mode unavailable; keeping the cached one"
+                    );
+                    self.server_model_tool_modes
+                        .borrow()
+                        .get(&key)
+                        .map(|(_, mode)| *mode)
+                }
             }
-        }
+        };
+        crate::server_agent::session_tool_mode(state.as_ref(), provider_id, model, &mut lookup)
     }
 
     /// The last tool mode fetched for this pair, if it is still within the
