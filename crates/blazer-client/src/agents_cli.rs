@@ -322,14 +322,14 @@ pub fn human_trace(record: &TraceRecord) -> String {
     match &record.tool {
         Some(tool) => format!(
             "[{:<18}] {:<12} {} · {}",
-            "",
+            record.agent,
             record.kind,
             tool,
             truncate(&record.text, 120)
         ),
         None => format!(
             "[{:<18}] {:<12} {}",
-            "",
+            record.agent,
             record.kind,
             truncate(&record.text, 160)
         ),

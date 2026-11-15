@@ -262,6 +262,11 @@ pub struct StopEvent {
 /// A line of the live trace (`agents show`, `watch --events`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TraceRecord {
+    /// Which agent wrote this line. One host runs several agents, so a
+    /// surface following one of them has to know whose line it is (encargo
+    /// 44, point 4).
+    #[serde(default)]
+    pub agent: String,
     pub seq: u64,
     pub ts: String,
     /// `text`, `tool_started`, `tool_finished`, `permission`, `question`,

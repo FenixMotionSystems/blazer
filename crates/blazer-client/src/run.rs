@@ -105,7 +105,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
                     return Ok(code);
                 }
             }
-            Response::Trace { record } if options.output == "jsonl" => {
+            Response::Trace { record } if options.output == "jsonl" && record.agent == name => {
                 println!("{}", serde_json::to_string(&record)?);
             }
             Response::Error { message } => {

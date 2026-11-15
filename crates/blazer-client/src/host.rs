@@ -2478,6 +2478,7 @@ impl Host {
         let seq = state.next_seq;
         state.next_seq += 1;
         let record = TraceRecord {
+            agent: name.to_string(),
             seq,
             ts: blazer_core::now_ts(),
             kind: kind.to_string(),
@@ -3210,7 +3211,7 @@ async fn handle_connection(
                         }
                         host.ack_stop(&agent, seq);
                     }
-                    HostEvent::Trace(record) if events => {
+                    HostEvent::Trace(record) if events && matches_names(&record.agent) => {
                         if seen.insert(record.seq) {
                             if write_json(&mut writer, &Response::Trace { record }).await.is_err() {
                                 break;
@@ -4961,6 +4962,142 @@ mod tests {
             kill(pid);
         }
         assert!(gone, "the command must die with the agent (pid {pid})");
+    }
+
+    /// Encargo 44, punto 4: the host carries every agent of the process on
+    /// one stream, and `blazer run` printed all of them — two runs showed the
+    /// same output. A watch names its agent, and every progress line says
+    /// whose it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_stream_only_carries_its_own_agents_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let host = host_with(dir.path());
+        let shutdown = CancellationToken::new();
+        let server_host = host.clone();
+        let server_paths = paths.clone();
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            serve(server_paths, server_host, server_shutdown, false).await
+        });
+        let mut ready = false;
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "the host must listen on the local socket");
+
+        // Named up front and watched before they start, the way `blazer run`
+        // does it: the stream is live from the first event, and both agents
+        // run at the same time.
+        let mut first_stream = stream_request(
+            &paths,
+            &Request::Watch {
+                names: vec!["primero".into()],
+                events: true,
+            },
+        )
+        .await
+        .unwrap();
+        let mut second_stream = stream_request(
+            &paths,
+            &Request::Watch {
+                names: vec!["segundo".into()],
+                events: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut first_spec = spec(dir.path(), "primero");
+        first_spec.name = Some("primero".into());
+        let (first, _, _) = host
+            .start_with_test_provider(
+                first_spec,
+                ScriptedProvider::new(vec![text("soy el primero")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        let mut second_spec = spec(dir.path(), "segundo");
+        second_spec.name = Some("segundo".into());
+        let (second, _, _) = host
+            .start_with_test_provider(
+                second_spec,
+                ScriptedProvider::new(vec![text("soy el segundo")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first, "primero");
+        assert_eq!(second, "segundo");
+
+        async fn own_lines(stream: &mut dyn AsyncStream, name: &str) -> Vec<TraceRecord> {
+            let mut records = Vec::new();
+            loop {
+                let next =
+                    tokio::time::timeout(Duration::from_secs(15), next_response(&mut *stream))
+                        .await
+                        .expect("the watch must answer")
+                        .unwrap();
+                match next {
+                    Some(Response::Trace { record }) => records.push(record),
+                    Some(Response::Event { event }) if event.agent == name => break,
+                    Some(other) => eprintln!("[{}] otra respuesta: {other:?}", name),
+                    None => panic!("watch closed before {name} stopped"),
+                }
+            }
+            records
+        }
+
+        let first_lines = own_lines(&mut first_stream, &first).await;
+        let second_lines = own_lines(&mut second_stream, &second).await;
+        assert!(!first_lines.is_empty(), "the first agent must leave lines");
+        assert!(!second_lines.is_empty(), "the second agent must leave lines");
+        for record in &first_lines {
+            assert_eq!(
+                record.agent, first,
+                "a line of the second agent reached the first run: {record:?}"
+            );
+        }
+        for record in &second_lines {
+            assert_eq!(
+                record.agent, second,
+                "a line of the first agent reached the second run: {record:?}"
+            );
+        }
+        let first_text: String = first_lines.iter().map(|r| r.text.clone()).collect();
+        let second_text: String = second_lines.iter().map(|r| r.text.clone()).collect();
+        assert!(first_text.contains("soy el primero"), "{first_text}");
+        assert!(second_text.contains("soy el segundo"), "{second_text}");
+        assert!(!first_text.contains("soy el segundo"), "{first_text}");
+        assert!(!second_text.contains("soy el primero"), "{second_text}");
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    /// Encargo 44, punto 4: every progress line in `--output jsonl` says which
+    /// agent wrote it, the way stop lines already did.
+    #[test]
+    fn a_trace_line_names_its_agent() {
+        let record = TraceRecord {
+            agent: "enc42".into(),
+            seq: 7,
+            ts: "2026-11-15T10:00:00Z".into(),
+            kind: "text".into(),
+            tool: None,
+            text: "hola".into(),
+        };
+        let line = serde_json::to_string(&record).unwrap();
+        assert!(
+            line.contains("\"agent\":\"enc42\""),
+            "the jsonl line must carry the agent: {line}"
+        );
     }
 
     /// Encargo 44, punto 3: a full context used to kill the agent — the stop
