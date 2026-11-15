@@ -750,6 +750,115 @@ impl App {
         }
     }
 
+    /// Turn a process-wide SuperShell event into a notice in the panel of the
+    /// session that OWNS the shell, and say whether that session's agent should
+    /// be woken for it.
+    ///
+    /// The registry broadcasts every shell of the process, sub-agents' shells
+    /// included, so the panel a notice lands in cannot be "whichever is
+    /// focused": only the owner can write to the shell, and telling anyone else
+    /// to answer it points them at a shell they do not have (reported live
+    /// 14-11, a sub-agent's `git add -p` announced in the coordinator's panel).
+    /// An event for a shell no session of this app owns is dropped.
+    ///
+    /// `owner` is the session the shell says it belongs to, passed in so this
+    /// never falls back to "whichever panel is focused": a notice for an
+    /// unknown owner is dropped rather than delivered to the wrong agent.
+    pub(super) fn note_supershell_event(
+        &mut self,
+        event: &blazer_core::tools::SuperShellEvent,
+        owner: Option<&str>,
+    ) -> bool {
+        use blazer_core::tools::{clean_notice_line, SuperShellEvent};
+
+        let Some(owner) = owner else {
+            return false;
+        };
+        // The registry reports the id the agent was built with (the canonical,
+        // persisted one); a panel is keyed by an id of its own, and the two
+        // differ. Resolving here is what makes the notice reach the right panel
+        // — a plain `contains_key` drops every one of them.
+        let Some(owner) = self.session_key_for_runtime_id(owner) else {
+            return false;
+        };
+
+        let (notice, wakes) = match event {
+            SuperShellEvent::StdinBlocking {
+                shell_id,
+                prompt_hint,
+                ..
+            } => (
+                i18n::t(
+                    &self.lang,
+                    "supershell-waiting",
+                    &[("id", shell_id), ("prompt", &clean_notice_line(prompt_hint))],
+                )
+                .to_string(),
+                true,
+            ),
+            SuperShellEvent::WatchPatternMatched {
+                shell_id,
+                pattern,
+                matched_line,
+                ..
+            } => (
+                i18n::t(
+                    &self.lang,
+                    "shell-watch-matched",
+                    &[
+                        ("id", shell_id),
+                        ("pattern", pattern),
+                        ("line", &clean_notice_line(matched_line)),
+                    ],
+                )
+                .to_string(),
+                true,
+            ),
+            SuperShellEvent::Exited {
+                shell_id,
+                exit_code,
+                ..
+            } => (
+                i18n::t(
+                    &self.lang,
+                    "shell-exited",
+                    &[("id", shell_id), ("code", &exit_code)],
+                )
+                .to_string(),
+                false,
+            ),
+            // Nothing to say about a spawn: the agent that asked for it has the
+            // shell id in the tool result.
+            SuperShellEvent::Spawned { .. } => return false,
+        };
+
+        self.push_system_message_to(&owner, notice);
+
+        // The note the agent needs travels on the session, not on the shell's
+        // channel: the TUI builds a fresh agent per turn, so a shell started
+        // during an earlier turn holds a sender whose receiver died with that
+        // agent. Only queued when that agent is not running — a running one
+        // gets the note down its live channel, and both would be a duplicate.
+        let owner_running = self
+            .sessions
+            .get(&owner)
+            .is_some_and(|session| session.is_agent_running);
+        if wakes && !owner_running {
+            if let (Some(note), Some(session)) = (event.agent_note(), self.sessions.get_mut(&owner)) {
+                session.pending_runtime_notes.push(note);
+            }
+        }
+
+        // A wake-up only means something on the panel whose agent is idle: a
+        // working agent gets the note on its runtime channel anyway, and
+        // `active_input_should_wait` is the per-session gate for that (a
+        // background swarm keeps the global status busy while this coordinator
+        // is idle).
+        wakes
+            && self.active_session_id.as_deref() == Some(owner.as_str())
+            && !self.active_input_should_wait()
+    }
+
     pub(super) fn push_user_message(&mut self, content: impl Into<String>) {
         if let Some(s) = self.active_session_mut() {
             s.messages.push(ChatMessage {
@@ -2085,5 +2194,252 @@ mod queued_message_origin_tests {
         app.process_next_queued_command().await;
 
         assert!(app.command_queue.is_empty(), "no origin, no wait");
+    }
+}
+
+#[cfg(test)]
+mod supershell_notice_tests {
+    use crate::tui::session_state::TuiSessionState;
+    use crate::tui::App;
+    use blazer_common::MessageRole;
+    use blazer_core::tools::SuperShellEvent;
+
+    fn child_session(id: &str, parent: &str) -> TuiSessionState {
+        let mut s = TuiSessionState::new(id.to_string());
+        s.is_subagent = true;
+        s.parent_session_id = Some(parent.to_string());
+        s
+    }
+
+    fn blocking(shell_id: &str, prompt_hint: &str) -> SuperShellEvent {
+        SuperShellEvent::StdinBlocking {
+            shell_id: shell_id.to_string(),
+            prompt_hint: prompt_hint.to_string(),
+            owner: None,
+        }
+    }
+
+    /// Give `key` the canonical, persisted id an agent is built with, which is
+    /// not the id its panel is keyed by.
+    fn set_canonical_id(state: &mut TuiSessionState, canonical: &str) {
+        let now = chrono::Utc::now().to_rfc3339();
+        state.session = Some(blazer_core::SessionIndexEntry {
+            id: canonical.to_string(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: None,
+            created_at: now.clone(),
+            last_updated: now,
+        });
+    }
+
+    /// A shell's owner is reported by the tool executor, which knows its session
+    /// by the canonical id the agent was built with. Panels are keyed by an id
+    /// of their own — they differ even for the first session of an app — so the
+    /// notice has to be resolved to its panel instead of looked up as one:
+    /// otherwise every notice is dropped and the feature never fires.
+    #[test]
+    fn a_notice_finds_its_panel_through_the_canonical_session_id() {
+        let mut app = App::default();
+        let key = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        let canonical = "6d1b7b0e-0000-4000-8000-000000000001";
+        {
+            let mut session = TuiSessionState::new(key.clone());
+            set_canonical_id(&mut session, canonical);
+            app.sessions.insert(key.clone(), session);
+        }
+
+        let wake = app.note_supershell_event(&blocking("shell-4", "Continue? [Y/n]"), Some(canonical));
+
+        assert!(wake, "the shell's owner is this panel's agent");
+        assert_eq!(
+            app.sessions[&key].messages.len(),
+            1,
+            "the notice lands in the panel whose agent owns the shell"
+        );
+        assert_eq!(
+            app.sessions[&key].pending_runtime_notes.len(),
+            1,
+            "and the wake-up leaves its note behind"
+        );
+    }
+
+    /// Reported live 14-11: a `git add -p` started by a sub-agent announced
+    /// "esperando entrada: Stage this hunk…" in the COORDINATOR's panel and told
+    /// it to answer with SuperShellWrite — a shell it does not own and cannot
+    /// write to. The notice belongs to the agent that owns the shell.
+    #[test]
+    fn a_child_shell_notice_reaches_the_child_and_not_the_parent() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        app.sessions
+            .insert("sub-a".into(), child_session("sub-a", &coordinator));
+
+        let wake = app.note_supershell_event(&blocking("shell-7", "Stage this hunk?"), Some("sub-a"));
+
+        assert!(
+            !wake,
+            "a child's shell must not start a turn on the coordinator"
+        );
+        assert!(
+            app.sessions[&coordinator].messages.is_empty(),
+            "the coordinator's panel must stay clean: {:?}",
+            app.sessions[&coordinator]
+                .messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>()
+        );
+        let child = &app.sessions["sub-a"].messages;
+        assert_eq!(child.len(), 1, "the child gets one notice");
+        assert!(child[0].content.contains("Stage this hunk?"));
+    }
+
+    /// Reported live 15-11: the same notice showed twice in the panel, once as
+    /// System and once as "You" — the wake-up was typed into the composer and
+    /// submitted as if Javiju had written it.
+    #[test]
+    fn a_notice_is_one_system_message_and_never_a_user_turn() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+
+        let wake =
+            app.note_supershell_event(&blocking("shell-1", "[sudo] password: "), Some(&coordinator));
+
+        assert!(wake, "the owner's own shell must still wake it");
+        let messages = &app.sessions[&coordinator].messages;
+        assert_eq!(messages.len(), 1, "the notice must appear exactly once");
+        assert!(
+            matches!(messages[0].role, MessageRole::System),
+            "a notice is the system's, not the person's: {:?}",
+            messages[0].role
+        );
+    }
+
+    /// Reported live 15-11: notices arrived with raw SGR codes and, when a
+    /// full-screen program was running, a whole screen of box drawing, because
+    /// such a program repaints without newlines and the log has no line to cut.
+    #[test]
+    fn a_screenful_of_escape_codes_reaches_the_panel_clean_and_short() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        let screen = format!("\x1b[1;34m{}\x1b[0m Enter passphrase:", "░▒▓█".repeat(2000));
+
+        app.note_supershell_event(&blocking("shell-2", &screen), Some(&coordinator));
+
+        let content = &app.sessions[&coordinator].messages[0].content;
+        assert!(
+            !content.contains('\x1b'),
+            "escape sequences must not reach the panel: {content:?}"
+        );
+        assert_eq!(content.lines().count(), 1, "one line: {content:?}");
+        assert!(
+            content.chars().count() < 400,
+            "the notice must be clamped, got {} chars",
+            content.chars().count()
+        );
+        assert!(
+            content.contains("Enter passphrase:"),
+            "the readable tail is what matters: {content:?}"
+        );
+    }
+
+    /// A wake-up is a turn on an agent that was built AFTER the shell started,
+    /// so the shell's injection channel is gone: without the note on the
+    /// session, the agent wakes with no idea which shell is waiting or how to
+    /// answer it.
+    #[test]
+    fn a_wake_up_leaves_the_agent_a_note_naming_its_shell() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+
+        let wake = app.note_supershell_event(
+            &blocking("shell-7", "Stage this hunk [y,n,q,a,d]?"),
+            Some(&coordinator),
+        );
+
+        assert!(wake);
+        let notes = app.sessions[&coordinator]
+            .pending_runtime_notes
+            .clone();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("shell-7"), "{:?}", notes[0]);
+        assert!(notes[0].contains("Stage this hunk"), "{:?}", notes[0]);
+        assert!(notes[0].contains("SuperShellWrite"), "{:?}", notes[0]);
+    }
+
+    /// A child's shell is not the coordinator's to answer, so nothing is
+    /// queued for the coordinator's next turn either.
+    #[test]
+    fn a_child_notice_leaves_the_coordinator_nothing_to_do() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        app.sessions
+            .insert("sub-a".into(), child_session("sub-a", &coordinator));
+
+        let wake =
+            app.note_supershell_event(&blocking("shell-7", "Stage this hunk?"), Some("sub-a"));
+
+        assert!(!wake);
+        assert!(
+            app.sessions[&coordinator].pending_runtime_notes.is_empty(),
+            "{:?}",
+            app.sessions[&coordinator].pending_runtime_notes
+        );
+    }
+
+    /// A watch-pattern match carries a matched line from the same log, so it
+    /// needs the same treatment, and it wakes its owner just the same.
+    #[test]
+    fn a_watch_pattern_notice_is_clean_and_wakes_its_owner() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+
+        let wake = app.note_supershell_event(
+            &SuperShellEvent::WatchPatternMatched {
+                shell_id: "shell-3".into(),
+                pattern: "ERROR".into(),
+                matched_line: "\x1b[31mERROR\x1b[0m compile failed".into(),
+                owner: None,
+            },
+            Some(&coordinator),
+        );
+
+        assert!(wake);
+        let messages = &app.sessions[&coordinator].messages;
+        assert_eq!(messages.len(), 1);
+        assert!(
+            matches!(messages[0].role, MessageRole::System),
+            "a notice is the system's, not the person's: {:?}",
+            messages[0].role
+        );
+        assert!(!messages[0].content.contains('\x1b'), "{:?}", messages[0].content);
+        assert!(messages[0].content.contains("compile failed"));
     }
 }

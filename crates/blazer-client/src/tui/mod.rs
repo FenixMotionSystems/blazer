@@ -288,6 +288,11 @@ pub(crate) enum SubmitKind {
     Typed,
     /// A swarm member woke up on its durable mailbox.
     InternalMailbox,
+    /// A tool of this session's agent asked for attention while it was idle: a
+    /// SuperShell waiting for input, a watch pattern matching. The note itself
+    /// is already on the agent's runtime channel, so the turn carries no user
+    /// message — typing it into the transcript made it read as "You".
+    RuntimeNote,
     /// `/compact`. Built exactly like a turn — same prompt, tools, mode — so
     /// the summary request shares the conversation's cached prefix. A
     /// separately configured agent sent a different system prompt and no
@@ -2016,16 +2021,25 @@ impl App {
                 let run_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
                 // Store host_tx in the session state
                 let compact_trigger = host_tx.clone();
-                if let Some(s) = self.active_session_mut() {
+                let runtime_notes = if let Some(s) = self.active_session_mut() {
                     s.agent_host_tx = Some(host_tx);
                     s.agent_run_active = Some(run_active.clone());
                     s.is_agent_running = true;
+                    std::mem::take(&mut s.pending_runtime_notes)
+                } else {
+                    Vec::new()
+                };
+                // Notes a tool left while no agent was alive to hear them (a
+                // SuperShell waiting for input) go in before the turn's first
+                // call, as the runtime's words and not as the person's.
+                for note in runtime_notes {
+                    let _ = agent.runtime_injection_sender().send(note);
                 }
                 let input = user_input.clone();
                 let images = pending_images.clone();
                 tokio::spawn(async move {
                     match kind {
-                        SubmitKind::InternalMailbox => {
+                        SubmitKind::InternalMailbox | SubmitKind::RuntimeNote => {
                             let _ = agent.run_internal_mailbox_turn().await;
                         }
                         SubmitKind::Compact => {

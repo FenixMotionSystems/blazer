@@ -76,7 +76,7 @@ pub mod ask_user;
 /// Tool implementations
 pub mod bash;
 pub mod supershell;
-pub use supershell::{global_shell_registry, SuperShellEvent};
+pub use supershell::{clean_notice_line, global_shell_registry, SuperShellEvent};
 pub mod bash_classifier;
 pub mod browser;
 pub mod computer_use;
@@ -724,6 +724,16 @@ impl ToolExecutor {
             .ledger_context
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some((session_id, subagent));
+    }
+
+    /// The session this executor works for. Shells it spawns are owned by it,
+    /// and only that session's agent may be told to write to them.
+    pub fn owner_session_id(&self) -> Option<String> {
+        self.ledger_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(session_id, _)| session_id.clone())
     }
 
     /// File a finished generation in the spending ledger, if one is running.
@@ -1958,13 +1968,18 @@ impl ToolExecutor {
                     .map(str::to_string);
                 let cwd = HostPathPolicy::from_manifest(effective.as_deref())
                     .and_then(|policy| policy.workspace_root);
-                supershell::spawn_supershell_in_dir(name, self.injection_tx.clone(), cwd.as_deref())
-                    .await
-                    .map(|handle| format!(
-                        "SuperShell spawned.\nshell_id: {}\nlog: {}\nUse SuperShellWrite to send commands.",
-                        handle.id,
-                        handle.log_path.display()
-                    ))
+                supershell::spawn_supershell_in_dir(
+                    name,
+                    self.injection_tx.clone(),
+                    cwd.as_deref(),
+                    self.owner_session_id(),
+                )
+                .await
+                .map(|handle| format!(
+                    "SuperShell spawned.\nshell_id: {}\nlog: {}\nUse SuperShellWrite to send commands.",
+                    handle.id,
+                    handle.log_path.display()
+                ))
             }
             ToolType::SuperShellWrite => {
                 let shell_id = args

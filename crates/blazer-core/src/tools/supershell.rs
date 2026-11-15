@@ -33,10 +33,17 @@ pub enum SuperShellEvent {
         shell_id: String,
         name: Option<String>,
         log_path: String,
+        #[serde(default)]
+        owner: Option<String>,
     },
     StdinBlocking {
         shell_id: String,
         prompt_hint: String,
+        /// Session id of the agent that spawned the shell. The registry
+        /// broadcasts every shell of the process, so this is what tells a
+        /// listener whose notice it is.
+        #[serde(default)]
+        owner: Option<String>,
     },
     /// Fired when a custom watch_pattern matches in the shell output.
     /// This is an active wake-up — the agent must respond immediately.
@@ -44,11 +51,63 @@ pub enum SuperShellEvent {
         shell_id: String,
         pattern: String,
         matched_line: String,
+        #[serde(default)]
+        owner: Option<String>,
     },
     Exited {
         shell_id: String,
         exit_code: i32,
+        /// Carried on the event, not read back from the registry: the shell is
+        /// removed from it before this fires.
+        #[serde(default)]
+        owner: Option<String>,
     },
+}
+
+impl SuperShellEvent {
+    /// Session id of the agent that owns the shell, if the producer knew it.
+    pub fn owner(&self) -> Option<&str> {
+        match self {
+            SuperShellEvent::Spawned { owner, .. }
+            | SuperShellEvent::StdinBlocking { owner, .. }
+            | SuperShellEvent::WatchPatternMatched { owner, .. }
+            | SuperShellEvent::Exited { owner, .. } => owner.as_deref(),
+        }
+    }
+
+    /// What this event has to tell the agent that owns the shell, or `None`
+    /// when there is nothing to act on.
+    ///
+    /// One text for both readers: the injection the watcher sends down the
+    /// running agent's channel, and the note the TUI queues for the wake-up it
+    /// starts when that agent is idle — where the channel is gone by then, so
+    /// the turn would otherwise begin with no idea what woke it.
+    pub fn agent_note(&self) -> Option<String> {
+        match self {
+            SuperShellEvent::StdinBlocking {
+                shell_id,
+                prompt_hint,
+                ..
+            } => Some(format!(
+                "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
+                shell_id,
+                clean_notice_line(prompt_hint)
+            )),
+            SuperShellEvent::WatchPatternMatched {
+                shell_id,
+                pattern,
+                matched_line,
+                ..
+            } => Some(format!(
+                "[SuperShell '{}' matched watch_pattern '{}'. Output: '{}'. \
+                This is an active wake-up — respond immediately with SuperShellWrite or ask the user.]",
+                shell_id,
+                pattern,
+                clean_notice_line(matched_line)
+            )),
+            SuperShellEvent::Spawned { .. } | SuperShellEvent::Exited { .. } => None,
+        }
+    }
 }
 
 // =============================================================================
@@ -62,6 +121,10 @@ pub struct SuperShellHandle {
     pub name: Option<String>,
     pub log_path: PathBuf,
     pub started_at: DateTime<Utc>,
+    /// Session id of the agent that spawned this shell. The registry broadcasts
+    /// every shell of the process to every client, so a notice needs this to
+    /// find the one agent that can write to it.
+    pub owner: Option<String>,
     /// Ordered list of commands sent to this shell
     pub exec_index: Arc<Mutex<Vec<ExecEntry>>>,
     /// Set when blocking detector fires; cleared when SuperShellWrite is called
@@ -114,6 +177,7 @@ impl SuperShellRegistry {
             shell_id: handle.id.clone(),
             name: handle.name.clone(),
             log_path: handle.log_path.to_string_lossy().to_string(),
+            owner: handle.owner.clone(),
         };
         self.shells
             .lock()
@@ -181,10 +245,11 @@ pub async fn spawn_supershell(
     name: Option<String>,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> anyhow::Result<SuperShellHandle> {
-    spawn_supershell_in_dir(name, injection_tx, None).await
+    spawn_supershell_in_dir(name, injection_tx, None, None).await
 }
 
 /// Spawn a new interactive bash shell behind a PTY in `cwd` when provided.
+/// `owner` is the session id of the agent that will write to it.
 /// Returns a `SuperShellHandle` registered in `global_shell_registry()`.
 ///
 /// On Unix spawns `bash --norc --noprofile`.
@@ -193,6 +258,7 @@ pub async fn spawn_supershell_in_dir(
     name: Option<String>,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     cwd: Option<&std::path::Path>,
+    owner: Option<String>,
 ) -> anyhow::Result<SuperShellHandle> {
     use blazer_common::sandbox::ShellKind;
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -257,6 +323,7 @@ pub async fn spawn_supershell_in_dir(
         name,
         log_path: log_path.clone(),
         started_at: Utc::now(),
+        owner,
         exec_index: Arc::clone(&exec_index),
         waiting_for_input: Arc::clone(&waiting_for_input),
         watch_patterns: Arc::new(Mutex::new(Vec::new())),
@@ -304,11 +371,12 @@ pub async fn spawn_supershell_in_dir(
         // the handle doesn't leak and the blocking watcher self-terminates on its next
         // tick (it breaks when `registry.get()` is `None`). Still being present in the
         // registry is the guard against emitting a duplicate `Exited` after a kill.
-        if global_shell_registry().get(&id_tee).is_some() {
+        if let Some(handle) = global_shell_registry().get(&id_tee) {
             global_shell_registry().remove(&id_tee);
             global_shell_registry().broadcast(SuperShellEvent::Exited {
                 shell_id: id_tee,
                 exit_code: 0,
+                owner: handle.owner,
             });
         }
     });
@@ -603,6 +671,35 @@ pub fn looks_like_prompt(line: &str) -> bool {
     false
 }
 
+/// Longest snippet of shell output a notice carries. A notice is a status, not
+/// a transcript.
+pub const NOTICE_MAX_CHARS: usize = 200;
+
+/// One clean, short line out of whatever a PTY log holds.
+///
+/// A full-screen program repaints with cursor moves and no newlines, so what
+/// looks like "the last line" of the log can be a whole screen: escape
+/// sequences, box drawing and all. The tail is kept, because that is where a
+/// repainting program leaves the prompt the notice is about.
+pub fn clean_notice_line(text: &str) -> String {
+    let collapsed = strip_ansi(text)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.chars().count() <= NOTICE_MAX_CHARS {
+        return collapsed;
+    }
+    // `…` plus NOTICE_MAX_CHARS - 1: the clamp holds for the whole string.
+    let tail: String = collapsed
+        .chars()
+        .skip(collapsed.chars().count() - (NOTICE_MAX_CHARS - 1))
+        .collect();
+    format!("…{tail}")
+}
+
 /// Check if any watch_pattern matches in a line (case-insensitive substring match).
 /// Returns the first matching pattern, if any.
 fn matches_watch_pattern(line: &str, patterns: &[String]) -> Option<String> {
@@ -656,6 +753,7 @@ pub(crate) fn start_blocking_watcher(
                 global_shell_registry().broadcast(SuperShellEvent::Exited {
                     shell_id: shell_id.clone(),
                     exit_code: status.exit_code() as i32,
+                    owner: handle.owner.clone(),
                 });
                 #[cfg(target_os = "windows")]
                 std::thread::spawn(move || drop(handle));
@@ -688,25 +786,17 @@ pub(crate) fn start_blocking_watcher(
                     for line in &new_lines {
                         let stripped = strip_ansi(line);
                         if let Some(matched_pattern) = matches_watch_pattern(&stripped, &patterns) {
-                            // Fire active wake-up for watch pattern match
-                            let msg = format!(
-                                "[SuperShell '{}' matched watch_pattern '{}'. Output: '{}'. \
-                                This is an active wake-up — respond immediately with SuperShellWrite or ask the user.]",
-                                shell_id,
-                                matched_pattern,
-                                stripped.trim()
-                            );
+                            let event = SuperShellEvent::WatchPatternMatched {
+                                shell_id: shell_id.clone(),
+                                pattern: matched_pattern,
+                                matched_line: clean_notice_line(&stripped),
+                                owner: handle.owner.clone(),
+                            };
+                            let note = event.agent_note();
+                            global_shell_registry().broadcast(event);
 
-                            global_shell_registry().broadcast(
-                                SuperShellEvent::WatchPatternMatched {
-                                    shell_id: shell_id.clone(),
-                                    pattern: matched_pattern,
-                                    matched_line: stripped.trim().to_string(),
-                                },
-                            );
-
-                            if let Some(ref tx) = injection_tx {
-                                let _ = tx.send(msg);
+                            if let (Some(tx), Some(note)) = (injection_tx.as_ref(), note) {
+                                let _ = tx.send(note);
                             }
                         }
                     }
@@ -742,23 +832,25 @@ pub(crate) fn start_blocking_watcher(
                 continue;
             }
 
+            let prompt_hint = clean_notice_line(&last_line);
+            if prompt_hint.is_empty() {
+                continue;
+            }
+
             // Fire blocking event
             waiting.store(true, Ordering::Release);
             unchanged_ticks = 0;
 
-            let msg = format!(
-                "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
-                shell_id,
-                last_line.trim()
-            );
-
-            global_shell_registry().broadcast(SuperShellEvent::StdinBlocking {
+            let event = SuperShellEvent::StdinBlocking {
                 shell_id: shell_id.clone(),
-                prompt_hint: last_line.trim().to_string(),
-            });
+                prompt_hint,
+                owner: handle.owner.clone(),
+            };
+            let note = event.agent_note();
+            global_shell_registry().broadcast(event);
 
-            if let Some(ref tx) = injection_tx {
-                let _ = tx.send(msg);
+            if let (Some(tx), Some(note)) = (injection_tx.as_ref(), note) {
+                let _ = tx.send(note);
             }
         }
     });
@@ -978,6 +1070,7 @@ pub async fn supershell_kill(shell_id: &str) -> anyhow::Result<String> {
     global_shell_registry().broadcast(SuperShellEvent::Exited {
         shell_id: shell_id.to_string(),
         exit_code: 0,
+        owner: handle.owner.clone(),
     });
 
     // Abort the tee task (belt-and-suspenders; it may already be exiting)
@@ -1019,6 +1112,44 @@ mod tests {
         global_shell_registry().remove(&handle.id);
     }
 
+    /// A shell that waits for input must reach the agent that writes to it
+    /// with the words that tell it how to answer. The panel notice and the
+    /// wake-up carry the same ones, so both read them from here.
+    #[test]
+    fn a_blocking_event_says_which_shell_and_how_to_answer() {
+        let event = SuperShellEvent::StdinBlocking {
+            shell_id: "shell-9".into(),
+            prompt_hint: "[sudo] password: ".into(),
+            owner: Some("sub-a".into()),
+        };
+
+        let note = event.agent_note().expect("a blocking shell has something to say");
+
+        assert!(note.contains("shell-9"), "{note:?}");
+        assert!(note.contains("[sudo] password:"), "{note:?}");
+        assert!(note.contains("SuperShellWrite"), "{note:?}");
+    }
+
+    /// A spawn and an exit are state the agent set off or can read from the
+    /// registry: neither is a reason to start a turn.
+    #[test]
+    fn events_with_nothing_to_say_have_no_note() {
+        let spawned = SuperShellEvent::Spawned {
+            shell_id: "shell-1".into(),
+            name: None,
+            log_path: "/tmp/log".into(),
+            owner: Some("sub-a".into()),
+        };
+        let exited = SuperShellEvent::Exited {
+            shell_id: "shell-1".into(),
+            exit_code: 0,
+            owner: Some("sub-a".into()),
+        };
+
+        assert!(spawned.agent_note().is_none());
+        assert!(exited.agent_note().is_none());
+    }
+
     #[test]
     fn registry_empty_state() {
         let reg = SuperShellRegistry::new();
@@ -1046,9 +1177,11 @@ mod tests {
         let ev = SuperShellEvent::StdinBlocking {
             shell_id: "abc".into(),
             prompt_hint: "[sudo] password: ".into(),
+            owner: Some("sub-a".into()),
         };
         let json = serde_json::to_string(&ev).unwrap();
         assert!(json.contains("stdin_blocking"), "json: {json}");
+        assert!(json.contains("\"owner\":\"sub-a\""), "json: {json}");
     }
 
     #[test]
@@ -1279,5 +1412,86 @@ mod tests {
                 "bash process {pid} survived kill (not SIGKILLed)"
             );
         }
+    }
+
+    // Reported live 15-11: a notice reached the panel with `[1;34m` in it and,
+    // while a full-screen program ran, a whole screen of box drawing. Such a
+    // program repaints with cursor moves and no newlines, so the log has no
+    // line boundary to cut on: the "last line" is the entire screen.
+    #[test]
+    fn a_full_screen_of_escape_codes_is_clamped_to_one_readable_line() {
+        let screen = format!("\x1b[1;34m{}\x1b[0m Enter passphrase:", "░▒▓█".repeat(2000));
+
+        let clean = clean_notice_line(&screen);
+
+        assert!(!clean.contains('\x1b'), "escapes survived: {clean:?}");
+        assert_eq!(clean.lines().count(), 1, "{clean:?}");
+        assert!(
+            clean.chars().count() <= NOTICE_MAX_CHARS,
+            "not clamped: {} chars",
+            clean.chars().count()
+        );
+        assert!(
+            clean.ends_with("Enter passphrase:"),
+            "the tail is what the person reads: {clean:?}"
+        );
+    }
+
+    #[test]
+    fn a_short_prompt_is_only_trimmed() {
+        assert_eq!(clean_notice_line("  [sudo] password: "), "[sudo] password:");
+        assert_eq!(clean_notice_line("Stage this hunk [y,n]?"), "Stage this hunk [y,n]?");
+    }
+
+    /// The broadcast is process-wide, but a notice is only actionable by the
+    /// agent that owns the shell: the event has to say whose it is. The exit is
+    /// the one that cannot ask the registry — the shell is removed first — so
+    /// it carries the owner on the event itself.
+    #[tokio::test]
+    async fn every_event_says_which_session_owns_the_shell() {
+        let mut events = global_shell_registry().subscribe();
+        let handle = spawn_supershell_in_dir(None, None, None, Some("sub-a".to_string()))
+            .await
+            .unwrap();
+        let shell_id = handle.id.clone();
+
+        // Kill BEFORE asserting anything. This channel is the whole process's,
+        // so the shells of the tests running beside this one are in it as well
+        // and reading "the first event" reads theirs. Worse, an assertion that
+        // fires with this shell still registered leaves the tee's blocking read
+        // waiting on a shell nobody will ever kill, so the runtime drop waits on
+        // it in turn: the suite HANGS instead of failing (it did, for over 20
+        // minutes). Collect, kill, then assert.
+        supershell_kill(&shell_id).await.unwrap();
+        drop(handle);
+
+        let mut spawned_owner = None;
+        let mut exit_owner = None;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                SuperShellEvent::Spawned {
+                    shell_id: id,
+                    owner,
+                    ..
+                } if id == shell_id => spawned_owner = Some(owner),
+                SuperShellEvent::Exited {
+                    shell_id: id,
+                    owner,
+                    ..
+                } if id == shell_id => exit_owner = Some(owner),
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            spawned_owner,
+            Some(Some("sub-a".to_string())),
+            "the spawn has to say whose shell it is"
+        );
+        assert_eq!(
+            exit_owner,
+            Some(Some("sub-a".to_string())),
+            "the exit notice still has an owner to go to"
+        );
     }
 }

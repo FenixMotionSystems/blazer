@@ -975,84 +975,18 @@ where
             app.pending_selection_copy = false;
         }
 
-        // Poll SuperShell events — auto-wake agent when a shell is blocking and we're idle
+        // Poll SuperShell events — auto-wake agent when its own shell is
+        // blocking and it is idle. The notice is routed to the session that
+        // owns the shell (a sub-agent's shell is not the coordinator's to
+        // answer) and the wake-up carries no user message: it already reads
+        // as "You" in the transcript otherwise (15-11).
         loop {
             match supershell_event_rx.try_recv() {
-                Ok(blazer_core::tools::SuperShellEvent::StdinBlocking {
-                    shell_id,
-                    prompt_hint,
-                }) => {
+                Ok(event) => {
                     needs_redraw = true;
-                    app.push_system_message(
-                        i18n::t(
-                            &app.lang,
-                            "supershell-waiting",
-                            &[("id", &shell_id), ("prompt", &prompt_hint)],
-                        )
-                        .to_string(),
-                    );
-                    if matches!(app.status, AppStatus::Ready) {
-                        // Set a non-empty trigger so handle_submit doesn't early-return.
-                        // The agent will also see the injection from tool_injection_rx.
-                        let trigger = format!(
-                            "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
-                            shell_id, prompt_hint
-                        );
-                        if let Some(s) = app.active_session_mut() {
-                            if s.input.trim().is_empty() {
-                                s.input = trigger;
-                            }
-                        }
-                        app.handle_submit().await;
+                    if app.note_supershell_event(&event, event.owner()) {
+                        app.handle_submit_kind(SubmitKind::RuntimeNote).await;
                     }
-                }
-                Ok(blazer_core::tools::SuperShellEvent::WatchPatternMatched {
-                    shell_id,
-                    pattern,
-                    matched_line,
-                }) => {
-                    needs_redraw = true;
-                    app.push_system_message(
-                        i18n::t(
-                            &app.lang,
-                            "shell-watch-matched",
-                            &[
-                                ("id", &shell_id),
-                                ("pattern", &pattern),
-                                ("line", &matched_line),
-                            ],
-                        )
-                        .to_string(),
-                    );
-                    if matches!(app.status, AppStatus::Ready) {
-                        // Active wake-up: nudge the agent so it reacts to the match.
-                        let trigger = format!(
-                            "[SuperShell '{}' matched watch pattern '{}'. Matched line: '{}'. React as needed (inspect output, respond, or continue).]",
-                            shell_id, pattern, matched_line
-                        );
-                        if let Some(s) = app.active_session_mut() {
-                            if s.input.trim().is_empty() {
-                                s.input = trigger;
-                            }
-                        }
-                        app.handle_submit().await;
-                    }
-                }
-                Ok(blazer_core::tools::SuperShellEvent::Exited {
-                    shell_id,
-                    exit_code,
-                }) => {
-                    app.push_system_message(
-                        i18n::t(
-                            &app.lang,
-                            "shell-exited",
-                            &[("id", &shell_id), ("code", &exit_code)],
-                        )
-                        .to_string(),
-                    );
-                }
-                Ok(blazer_core::tools::SuperShellEvent::Spawned { .. }) => {
-                    // No TUI action needed on shell spawn; handled by the agent internally.
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
@@ -1168,51 +1102,10 @@ where
                         }
                     }
                     res = supershell_event_rx.recv() => {
-                        if let Ok(evt) = res {
+                        if let Ok(event) = res {
                             needs_redraw = true;
-                            match evt {
-                                blazer_core::tools::SuperShellEvent::StdinBlocking { shell_id, prompt_hint } => {
-                                    app.push_system_message(
-                                        i18n::t(&app.lang, "supershell-waiting", &[("id", &shell_id), ("prompt", &prompt_hint)]).to_string(),
-                                    );
-                                    if matches!(app.status, AppStatus::Ready) {
-                                        let trigger = format!(
-                                            "[SuperShell '{}' is waiting for input. Prompt: '{}'. Use SuperShellWrite to respond or ask the user.]",
-                                            shell_id, prompt_hint
-                                        );
-                                        if let Some(s) = app.active_session_mut() {
-                                            if s.input.trim().is_empty() {
-                                                s.input = trigger;
-                                            }
-                                        }
-                                        app.handle_submit().await;
-                                    }
-                                }
-                                blazer_core::tools::SuperShellEvent::WatchPatternMatched { shell_id, pattern, matched_line } => {
-                                    app.push_system_message(i18n::t(&app.lang, "shell-watch-matched", &[
-                                        ("id", &shell_id),
-                                        ("pattern", &pattern),
-                                        ("line", &matched_line),
-                                    ]).to_string());
-                                    if matches!(app.status, AppStatus::Ready) {
-                                        let trigger = format!(
-                                            "[SuperShell '{}' matched watch pattern '{}'. Matched line: '{}'. React as needed (inspect output, respond, or continue).]",
-                                            shell_id, pattern, matched_line
-                                        );
-                                        if let Some(s) = app.active_session_mut() {
-                                            if s.input.trim().is_empty() {
-                                                s.input = trigger;
-                                            }
-                                        }
-                                        app.handle_submit().await;
-                                    }
-                                }
-                                blazer_core::tools::SuperShellEvent::Exited { shell_id, exit_code } => {
-                                    app.push_system_message(
-                                        i18n::t(&app.lang, "shell-exited", &[("id", &shell_id), ("code", &exit_code)]).to_string(),
-                                    );
-                                }
-                                blazer_core::tools::SuperShellEvent::Spawned { .. } => {}
+                            if app.note_supershell_event(&event, event.owner()) {
+                                app.handle_submit_kind(SubmitKind::RuntimeNote).await;
                             }
                         }
                     }
