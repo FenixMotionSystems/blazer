@@ -2057,10 +2057,6 @@ fn notice_line(message: &AgentMessage) -> Option<String> {
         AgentMessage::Compacted {
             messages_compacted, ..
         } => Some(format!("sesión compactada ({messages_compacted} mensajes)")),
-        AgentMessage::ThinkingChunk(text) => {
-            let text = text.trim();
-            (!text.is_empty()).then(|| format!("pensando: {}", short_text(text)))
-        }
         AgentMessage::ToolCallPending { name } => Some(format!("preparando {name}")),
         AgentMessage::UsageWindows(_) => None,
         _ => None,

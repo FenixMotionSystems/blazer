@@ -92,7 +92,15 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
                     println!("{}", serde_json::to_string(&event)?);
                 }
                 if let Some(code) =
-                    maybe_answer(&paths, &name, &event, options.wait_replies, interactive).await?
+                    maybe_answer(
+                        &paths,
+                        &name,
+                        &event,
+                        options.wait_replies,
+                        interactive,
+                        options.output == "text",
+                    )
+                    .await?
                 {
                     return Ok(code);
                 }
@@ -117,13 +125,17 @@ async fn maybe_answer(
     event: &StopEvent,
     wait_replies: bool,
     interactive: bool,
+    print_answer: bool,
 ) -> Result<Option<i32>> {
     match &event.body {
         StopKind::Finished { report } => {
-            // The final answer is the only thing on stdout in text mode.
-            print!("{}", report.response);
-            if !report.response.ends_with('\n') {
-                println!();
+            // The final answer only reaches stdout in text mode; a JSONL
+            // stream with a bare sentence appended is not JSONL any more.
+            if print_answer {
+                print!("{}", report.response);
+                if !report.response.ends_with('\n') {
+                    println!();
+                }
             }
             Ok(Some(0))
         }
