@@ -319,6 +319,7 @@ mod tests {
 
     #[test]
     fn model_and_provider_do_not_write_client_toml() {
+        let _home = crate::tui::test_env::HomeGuard::new();
         let mut app = direct_app_with_connection();
         let connection_before = app.connection_snapshot.clone();
 
@@ -376,6 +377,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_old_session_without_a_pair_uses_the_default_and_says_so() {
+        let _home = crate::tui::test_env::HomeGuard::new();
         let sessions_dir = tempfile::tempdir().unwrap();
         let id = "old-session";
         let mut store = SessionStore::new_in_dir(sessions_dir.path(), id).unwrap();
@@ -460,6 +462,7 @@ mod tests {
 
     #[test]
     fn a_pending_pair_is_written_on_the_first_turn() {
+        let _home = crate::tui::test_env::HomeGuard::new();
         let sessions_dir = tempfile::tempdir().unwrap();
         let id = "pending-session";
         let mut store = SessionStore::new_in_dir(sessions_dir.path(), id).unwrap();
@@ -498,6 +501,39 @@ mod tests {
             app.current_client_direct_provider_id_snapshot().as_deref(),
             Some("anthropic"),
             "the tool-mode lookup must follow the session, not the process"
+        );
+    }
+
+    #[test]
+    fn changing_a_sessions_model_or_provider_leaves_the_users_client_config_untouched() {
+        // Protect the REAL file: without a guard, the old `/model` path wrote
+        // `~/.blazer/client.toml` and a test changed Javiju's own model.
+        let home = crate::tui::test_env::HomeGuard::new();
+        let blazer = home.path().join(".blazer");
+        std::fs::create_dir_all(&blazer).unwrap();
+        let config_path = blazer.join("client.toml");
+        let original = "[connection]\nmode = \"direct\"\nprovider = \"custom\"\nmodel = \"modelo-real\"\n";
+        std::fs::write(&config_path, original).unwrap();
+        let before = std::fs::read_to_string(&config_path).unwrap();
+
+        let mut app = direct_app_with_connection();
+        app.ensure_session();
+        app.set_model_for_current_connection("modelo-de-sesion");
+        app.handle_command("/provider anthropic");
+
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            before,
+            "a session change must not rewrite the user's client.toml"
+        );
+
+        // And when there is no file at all, it must not be created.
+        std::fs::remove_file(&config_path).unwrap();
+        app.set_model_for_current_connection("otro-modelo");
+        app.handle_command("/provider openai");
+        assert!(
+            !config_path.exists(),
+            "a session change must not create a client.toml under HOME"
         );
     }
 

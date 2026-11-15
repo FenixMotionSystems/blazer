@@ -622,6 +622,7 @@ mod tests {
     fn the_direct_catalog_offers_only_the_providers_configured_here() {
         // Same answer as the agents form: the configured subset, not the
         // world catalogue. `302ai` is a models.dev row with no endpoint here.
+        let _home_lock = crate::tui::test_env::home_lock();
         let dir = std::env::temp_dir().join(format!(
             "blazer-task-models-configured-{}-{}",
             std::process::id(),

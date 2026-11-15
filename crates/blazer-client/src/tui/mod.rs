@@ -68,6 +68,63 @@ mod app_history;
 mod app_input;
 mod app_key_entry;
 mod app_llm_config;
+#[cfg(test)]
+pub(crate) mod test_env {
+    //! Process-global environment changes are serialized here. A test that
+    //! points `HOME`/`BLAZER_HOME` at a tempdir must take this lock, or two
+    //! parallel tests can send each other's writes to the real home.
+
+    use std::sync::{Mutex, MutexGuard};
+
+    static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn home_lock() -> MutexGuard<'static, ()> {
+        HOME_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `HOME` and `BLAZER_HOME` pointed at one tempdir for the test's lifetime.
+    pub(crate) struct HomeGuard {
+        _lock: MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+        previous_home: Option<std::ffi::OsString>,
+        previous_blazer: Option<std::ffi::OsString>,
+    }
+
+    impl HomeGuard {
+        pub(crate) fn new() -> Self {
+            let lock = home_lock();
+            let dir = tempfile::TempDir::new().expect("temp home");
+            let previous_home = std::env::var_os("HOME");
+            let previous_blazer = std::env::var_os("BLAZER_HOME");
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("BLAZER_HOME", dir.path().join(".blazer"));
+            Self {
+                _lock: lock,
+                dir,
+                previous_home,
+                previous_blazer,
+            }
+        }
+
+        pub(crate) fn path(&self) -> &std::path::Path {
+            self.dir.path()
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.previous_home.take() {
+                Some(home) => std::env::set_var("HOME", home),
+                None => std::env::remove_var("HOME"),
+            }
+            match self.previous_blazer.take() {
+                Some(home) => std::env::set_var("BLAZER_HOME", home),
+                None => std::env::remove_var("BLAZER_HOME"),
+            }
+        }
+    }
+}
+
 mod app_mcp_client;
 mod app_mcp_local;
 mod app_mcp_picker;
