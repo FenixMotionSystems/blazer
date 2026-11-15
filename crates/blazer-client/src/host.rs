@@ -1523,6 +1523,13 @@ impl Host {
             .agents
             .get(name)
             .ok_or_else(|| anyhow!("no hay un agente llamado «{name}»"))?;
+        // The turn and the command it is running stop on this message, the one
+        // Esc sends in the TUI. Cancelling only the host's own token left a
+        // `cargo test` running for minutes while the agent kept working
+        // (encargo 44, point 2).
+        if let Some(tx) = slot.host_tx.as_ref() {
+            let _ = tx.send(HostMessage::Cancel);
+        }
         slot.cancel.cancel();
         Ok(())
     }
@@ -4741,5 +4748,81 @@ mod tests {
             });
             rx
         }
+    }
+
+    /// Encargo 44, punto 2: `agents stop` cancelled the host's own token but
+    /// never told the agent, so a `cargo test` kept running for minutes and the
+    /// agent went on editing. The stop must reach the command in flight — the
+    /// same message Esc sends in the TUI — and leave the agent `stopped`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_kills_the_command_that_is_still_running() {
+        fn alive(pid: u32) -> bool {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+        fn kill(pid: u32) {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("sleep.pid");
+        let command = format!("echo $$ > {}; sleep 60", pid_file.display());
+        let call = format!(
+            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"{command}\", \"cwd\": \"{}\"}}}}</tool_call>",
+            dir.path().display()
+        );
+        let provider = ScriptedProvider::new(vec![text(&call), text("ya está")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "duerme"), provider, "fake", "fake-model")
+            .unwrap();
+
+        // Wait until the command really runs: the point is stopping work that
+        // is in flight, not cancelling a turn that has not reached the tool.
+        let mut pid = None;
+        for _ in 0..250 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(value) = text.trim().parse::<u32>() {
+                    pid = Some(value);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid = pid.expect("the command must have started");
+        assert!(alive(pid), "the command must be running before the stop");
+
+        host.stop(&name).unwrap();
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(10)))
+            .await
+            .expect("the agent must stop once it is told to");
+        assert!(
+            matches!(stop.body, StopKind::Stopped),
+            "expected stopped, got {:?}",
+            stop.body
+        );
+
+        let mut gone = false;
+        for _ in 0..100 {
+            if !alive(pid) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !gone {
+            // Leave no 60-second sleeper behind on a broken build.
+            kill(pid);
+        }
+        assert!(gone, "the command must die with the agent (pid {pid})");
     }
 }
