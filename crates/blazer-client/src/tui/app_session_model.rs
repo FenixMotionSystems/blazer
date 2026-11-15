@@ -343,7 +343,11 @@ mod tests {
         app.set_focused_session_pair(Some("custom".into()), Some("modelo-de-sesion".into()))
             .unwrap();
 
-        let llm = app.llm_from_env_snapshot().unwrap();
+        // Resolve the profile the turn will dial WITHOUT the process-wide
+        // CODEX_LLM_* overlay: another test setting those env vars in parallel
+        // must not turn this assertion into a lottery.
+        let connection = app.session_connection_snapshot();
+        let llm = App::llm_config_from_connection(&connection, None).unwrap();
         assert_eq!(llm.model, "modelo-de-sesion");
         assert_eq!(llm.endpoint, "http://localhost:1234/v1");
     }
