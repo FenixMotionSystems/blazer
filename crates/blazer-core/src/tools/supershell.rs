@@ -1099,8 +1099,9 @@ mod tests {
         let _ = supershell_kill(&handle.id).await;
 
         assert_eq!(executions, 1, "recorded as an execution");
+        let clean = strip_ansi(&out);
         assert!(
-            out.lines().any(|l| l.trim() == "NO_NEWLINE_MARKER_42"),
+            clean.lines().any(|l| l.trim() == "NO_NEWLINE_MARKER_42"),
             "the output is there without a second command: {out}"
         );
         assert_eq!(
