@@ -238,6 +238,23 @@ struct ResolvedProvider {
     /// the builder's fallback (server mode, until encargo 42 resolves it from
     /// the server like the TUI does).
     tool_mode: Option<llm::ToolMode>,
+    /// The model's real context window, when known. `None` keeps the host's
+    /// fallback (server mode, until encargo 42 asks the server for it).
+    context_window: Option<usize>,
+}
+
+/// The context window for a direct connection, decided like the TUI does:
+/// the user's `[connection.model_context_sizes]` first, then the catalogue
+/// (the provider's own table, then the lab that publishes the model).
+fn host_context_window(
+    connection: Option<&ConnectionToml>,
+    provider_id: &str,
+    model: &str,
+    catalog: &[llm::DirectProviderCatalogEntry],
+) -> Option<usize> {
+    connection
+        .and_then(|c| crate::tui::resolve_context_from_map(&c.model_context_sizes, model))
+        .or_else(|| crate::tui::model_context_from_catalog(catalog, provider_id, model))
 }
 
 /// The tool-calling mode for a direct connection, decided by the same rule
@@ -303,6 +320,7 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             model,
             catalog: HashMap::new(),
             tool_mode: None,
+            context_window: None,
         });
     }
 
@@ -371,12 +389,15 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             &model,
             &catalog_entries,
         );
+        let context_window =
+            host_context_window(connection.as_ref(), &provider_id, &model, &catalog_entries);
         return Ok(ResolvedProvider {
             provider: llm::create_provider(config),
             provider_id,
             model,
             catalog,
             tool_mode: Some(tool_mode),
+            context_window,
         });
     };
 
@@ -441,12 +462,15 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         &model,
         &catalog_entries,
     );
+    let context_window =
+        host_context_window(connection.as_ref(), &entry.id, &model, &catalog_entries);
     Ok(ResolvedProvider {
         provider: llm::create_provider(config),
         provider_id: entry.id.clone(),
         model,
         catalog,
         tool_mode: Some(tool_mode),
+        context_window,
     })
 }
 
@@ -468,6 +492,8 @@ struct ConnectionToml {
     api_format: Option<String>,
     reasoning_effort: Option<String>,
     tool_mode: Option<String>,
+    #[serde(default)]
+    model_context_sizes: std::collections::BTreeMap<String, u32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1076,6 +1102,7 @@ impl Host {
                 model: model.into(),
                 catalog: HashMap::new(),
                 tool_mode: None,
+                context_window: None,
             },
         )
     }
@@ -1098,6 +1125,7 @@ impl Host {
                 model: model.into(),
                 catalog: HashMap::new(),
                 tool_mode: Some(tool_mode),
+                context_window: None,
             },
         )
     }
@@ -1119,6 +1147,7 @@ impl Host {
                 model: model.into(),
                 catalog: HashMap::new(),
                 tool_mode: None,
+                context_window: None,
             });
         }
     }
@@ -1579,7 +1608,11 @@ impl Host {
 
         let mut builder = AgentBuilder::new()
             .main_provider(resolved.provider.clone())
-            .context_window_tokens(agent_context_window(&spec))
+            .context_window_tokens(
+                resolved
+                    .context_window
+                    .unwrap_or_else(|| agent_context_window(&spec)),
+            )
             .system_prompt(system_prompt)
             .tool_runtime_hint(format!(
                 "Current workspace root: {}. Work inside it unless the prompt says otherwise.",
@@ -2450,8 +2483,9 @@ fn stop_status(kind: &StopKind) -> &'static str {
 }
 
 fn agent_context_window(_spec: &LaunchSpec) -> usize {
-    // The builder resolves the model's real window later; this is only the
-    // fallback head that keeps compaction from being disabled.
+    // Only for a model nobody knows the window of (`ResolvedProvider::
+    // context_window` is `None`). Nothing resolves it later: this number is
+    // the window the agent works in, so it must not stand in for a known one.
     128_000
 }
 
@@ -3190,6 +3224,38 @@ mod tests {
             host_tool_mode(Some(&responses), Some("custom"), "m", &catalog),
             ToolMode::Native
         );
+    }
+
+    #[test]
+    fn the_host_uses_the_models_real_window_not_a_flat_128k() {
+        // 15-11: a headless DeepSeek agent (1M window) died at 124k of a
+        // hard-coded 128k, because the host never asked the catalogue.
+        use blazer_common::llm::DirectProviderCatalogEntry;
+        let mut entry = DirectProviderCatalogEntry {
+            id: "opencode-go".into(),
+            base_url: "http://localhost".into(),
+            ..Default::default()
+        };
+        entry
+            .model_context_sizes
+            .insert("deepseek-v4.1-flash".into(), 1_000_000);
+        let catalog = vec![entry];
+
+        assert_eq!(
+            host_context_window(None, "opencode-go", "deepseek-v4.1-flash", &catalog),
+            Some(1_000_000)
+        );
+        // `[connection.model_context_sizes]` wins, as in the TUI.
+        let mut connection = ConnectionToml::default();
+        connection
+            .model_context_sizes
+            .insert("deepseek-v4.1-flash".into(), 300_000);
+        assert_eq!(
+            host_context_window(Some(&connection), "opencode-go", "deepseek-v4.1-flash", &catalog),
+            Some(300_000)
+        );
+        // Unknown everywhere: no window, and the caller keeps its fallback.
+        assert_eq!(host_context_window(None, "nadie", "m", &catalog), None);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

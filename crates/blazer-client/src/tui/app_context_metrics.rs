@@ -334,7 +334,7 @@ impl App {
 /// model, not only the ones in its list: PrimaLabs added by hand listed only
 /// MiMo, so picking `primalabs-ai/DeepSeek-V4-Flash-0731` afterwards fell to
 /// the 8k floor (2026-10-02) although DeepSeek publishes 1M for it.
-pub(super) fn model_context_from_catalog(
+pub(crate) fn model_context_from_catalog(
     catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
     provider_id: &str,
     model: &str,

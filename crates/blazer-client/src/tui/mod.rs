@@ -58,6 +58,9 @@ pub(crate) fn image_picker() -> ratatui_image::picker::Picker {
 mod app_compaction;
 mod app_compaction_helpers;
 mod app_context_metrics;
+// The headless host (`crate::host`) sizes its agents' window with the TUI's
+// own rule, so the two cannot disagree about a model.
+pub(crate) use app_context_metrics::{model_context_from_catalog, resolve_context_from_map};
 mod app_cost_modal;
 mod app_extras;
 mod app_generation_approval;
