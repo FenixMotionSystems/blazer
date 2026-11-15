@@ -11,7 +11,10 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
     let paths = RuntimePaths::default_runtime();
     match command {
         AgentsCommand::Serve { daemon } => {
-            let host = std::sync::Arc::new(host::Host::new(host::DEFAULT_MAX_CONCURRENT));
+            let host = std::sync::Arc::new(
+                host::Host::new(host::DEFAULT_MAX_CONCURRENT)
+                    .with_state_dir(paths.dir.clone()),
+            );
             if !daemon {
                 eprintln!("anfitrión de agentes escuchando en {}", paths.dir.display());
             }

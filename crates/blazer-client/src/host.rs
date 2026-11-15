@@ -228,6 +228,7 @@ impl AgentHook for PolicyHook {
     }
 }
 
+#[derive(Clone)]
 struct ResolvedProvider {
     provider: Arc<dyn LlmProvider>,
     provider_id: String,
@@ -545,7 +546,10 @@ impl HostEvent {
 
 struct AgentSlot {
     spec: LaunchSpec,
-    resolved: ResolvedProvider,
+    /// Resolved at start; `None` for a recovered agent until it is resumed,
+    /// so listing a crashed agent never depends on the provider being
+    /// reachable right now.
+    resolved: Option<ResolvedProvider>,
     summary: AgentSummary,
     cancel: CancellationToken,
     host_tx: Option<mpsc::UnboundedSender<HostMessage>>,
@@ -563,6 +567,109 @@ struct AgentSlot {
     steps: usize,
     tool_stop_requested: bool,
     finished_turn: bool,
+    /// A crash stop has not reached a `watch`/`wait` yet. Persisted so the
+    /// stop survives the host process too.
+    crash_pending: bool,
+}
+
+/// One agent as the host remembers it across restarts. The transcript stays
+/// in the session store; this is only scheduling state.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedAgent {
+    version: u32,
+    name: String,
+    session_id: String,
+    cwd: String,
+    model: Option<String>,
+    provider: Option<String>,
+    mode: String,
+    profile: Option<String>,
+    origin: String,
+    started_at: String,
+    updated_at: String,
+    status: String,
+    max_cost: Option<f64>,
+    max_steps: Option<usize>,
+    #[serde(default)]
+    wait_replies: bool,
+    #[serde(default)]
+    last_prompt: String,
+    #[serde(default)]
+    crash_pending: bool,
+}
+
+fn records_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("agents")
+}
+
+fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
+    let dir = records_dir(state_dir);
+    std::fs::create_dir_all(&dir)?;
+    let record = PersistedAgent {
+        version: 1,
+        name: slot.summary.name.clone(),
+        session_id: slot.summary.session_id.clone(),
+        cwd: slot.summary.cwd.clone(),
+        model: slot.summary.model.clone(),
+        provider: slot.summary.provider.clone(),
+        mode: slot.summary.mode.clone(),
+        profile: slot.spec.profile.clone(),
+        origin: slot.summary.origin.clone(),
+        started_at: slot.summary.started_at.clone(),
+        updated_at: slot.summary.updated_at.clone(),
+        status: slot.summary.status.clone(),
+        max_cost: slot.spec.max_cost,
+        max_steps: slot.spec.max_steps,
+        wait_replies: slot.spec.wait_replies,
+        last_prompt: slot.spec.prompt.clone(),
+        crash_pending: slot.crash_pending,
+    };
+    // Atomic replace: a host killed mid-write must never leave half a record.
+    // The session id is a UUID and is the only part of the filename.
+    let final_path = dir.join(format!("{}.json", record.session_id));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        "{}.json.{}.{nanos}.tmp",
+        record.session_id,
+        std::process::id()
+    ));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&record)?)?;
+    std::fs::rename(&tmp, final_path)?;
+    Ok(())
+}
+
+fn read_records(state_dir: &Path) -> Vec<PersistedAgent> {
+    let dir = records_dir(state_dir);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .filter_map(|raw| serde_json::from_str::<PersistedAgent>(&raw).ok())
+        .collect()
+}
+
+impl PersistedAgent {
+    fn launch_spec(&self) -> LaunchSpec {
+        LaunchSpec {
+            prompt: self.last_prompt.clone(),
+            cwd: PathBuf::from(&self.cwd),
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+            mode: self.mode.clone(),
+            profile: self.profile.clone(),
+            name: Some(self.name.clone()),
+            max_cost: self.max_cost,
+            max_steps: self.max_steps,
+            origin: self.origin.clone(),
+            wait_replies: self.wait_replies,
+        }
+    }
 }
 
 pub struct HostState {
@@ -578,6 +685,10 @@ pub struct Host {
     state: Arc<Mutex<HostState>>,
     permits: Arc<Semaphore>,
     sessions_root: Option<PathBuf>,
+    /// Where the host persists one small record per agent. `None` in tests
+    /// that do not exercise restart; the product always sets it to the
+    /// runtime directory.
+    state_dir: Option<PathBuf>,
     /// Where durable child results live. The same root the TUI uses by default,
     /// so a parent hosted here and a TUI parent read the same mailbox shape.
     mailbox_root: Option<PathBuf>,
@@ -601,6 +712,7 @@ impl Host {
             })),
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
             sessions_root: None,
+            state_dir: None,
             mailbox_root: Some(blazer_core::session::blazer_dir().join("swarm-runtime")),
             stop_notify: Arc::new(tokio::sync::Notify::new()),
         }
@@ -610,6 +722,14 @@ impl Host {
     /// user's `~/.blazer/swarm-runtime`.
     pub fn with_mailbox_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.mailbox_root = Some(root.into());
+        self
+    }
+
+    /// Persist agent records in this directory and recover what a previous
+    /// host left behind. Called by `agents serve` with the runtime directory.
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(dir.into());
+        self.recover_records();
         self
     }
 
@@ -646,6 +766,138 @@ impl Host {
                 "queued" | "running" | "waiting_permission" | "waiting_question"
             )
         })
+    }
+
+    /// Read back the records a previous host left behind. A record still
+    /// marked `running` (or queued/waiting) belongs to a process that is no
+    /// longer here: it becomes `crashed`, and its stop is queued so a later
+    /// `watch`, `list` or `agent_wait` still hears about it.
+    fn recover_records(&mut self) {
+        let Some(state_dir) = self.state_dir.clone() else {
+            return;
+        };
+        let records = read_records(&state_dir);
+        if records.is_empty() {
+            return;
+        }
+        let mut announce = Vec::new();
+        {
+            let mut state = self.lock();
+            for record in records {
+                let live = matches!(
+                    record.status.as_str(),
+                    "running" | "queued" | "waiting_permission" | "waiting_question"
+                );
+                let status = if live {
+                    "crashed".to_string()
+                } else {
+                    record.status.clone()
+                };
+                let crash_pending = live || record.crash_pending;
+                if let Some(number) = record
+                    .name
+                    .strip_prefix("agente-")
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    state.next_name = state.next_name.max(number + 1);
+                }
+                let summary = AgentSummary {
+                    name: record.name.clone(),
+                    session_id: record.session_id.clone(),
+                    status: status.clone(),
+                    model: record.model.clone(),
+                    provider: record.provider.clone(),
+                    cwd: record.cwd.clone(),
+                    mode: record.mode.clone(),
+                    origin: record.origin.clone(),
+                    started_at: record.started_at.clone(),
+                    updated_at: record.updated_at.clone(),
+                    current: (status == "crashed")
+                        .then(|| "el anfitrión anterior murió sin cerrarlo".to_string()),
+                    cost_usd: None,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    context_tokens: 0,
+                    queued: false,
+                    pending: None,
+                    report: None,
+                    children: Vec::new(),
+                };
+                state.agents.insert(
+                    record.name.clone(),
+                    AgentSlot {
+                        spec: record.launch_spec(),
+                        resolved: None,
+                        summary,
+                        cancel: CancellationToken::new(),
+                        host_tx: None,
+                        pending: None,
+                        stops: VecDeque::new(),
+                        trace: Vec::new(),
+                        tool_args: HashMap::new(),
+                        write_paths: Vec::new(),
+                        touched_paths: Vec::new(),
+                        permissions: Vec::new(),
+                        questions: Vec::new(),
+                        response: String::new(),
+                        error: None,
+                        forced_stop: None,
+                        steps: 0,
+                        tool_stop_requested: false,
+                        finished_turn: true,
+                        crash_pending,
+                    },
+                );
+                if crash_pending {
+                    announce.push((record.name.clone(), live));
+                }
+            }
+        }
+        for (name, was_live) in announce {
+            let previous_status = {
+                let state = self.lock();
+                state
+                    .agents
+                    .get(&name)
+                    .map(|slot| slot.summary.status.clone())
+            };
+            self.emit_stop(
+                &name,
+                StopKind::Crashed {
+                    message: "el anfitrión murió sin cerrar este agente; se puede retomar con \
+                              `send`."
+                        .into(),
+                },
+            );
+            if !was_live {
+                // The pending stop had not been delivered, but the agent did
+                // finish before the host died: announce the old crash without
+                // pretending the agent is crashed now.
+                if let Some(status) = previous_status {
+                    let mut state = self.lock();
+                    if let Some(slot) = state.agents.get_mut(&name) {
+                        slot.summary.status = status;
+                        slot.summary.current = None;
+                        self.persist_slot(slot);
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist_slot(&self, slot: &AgentSlot) {
+        if let Some(state_dir) = self.state_dir.as_deref() {
+            if let Err(error) = persist_record(state_dir, slot) {
+                tracing::warn!("agent host could not persist its record: {error:#}");
+            }
+        }
+    }
+
+    fn persist(&self, name: &str) {
+        let state = self.lock();
+        if let Some(slot) = state.agents.get(name) {
+            self.persist_slot(slot);
+        }
     }
 
     /// Start an agent with a provider chosen from the host configuration.
@@ -723,7 +975,7 @@ impl Host {
             name.clone(),
             AgentSlot {
                 spec,
-                resolved,
+                resolved: Some(resolved),
                 summary,
                 cancel: cancel.clone(),
                 host_tx: None,
@@ -741,9 +993,11 @@ impl Host {
                 steps: 0,
                 tool_stop_requested: false,
                 finished_turn: false,
+                crash_pending: false,
             },
         );
         drop(state);
+        self.persist(&name);
 
         let host = Arc::clone(self);
         let spawned_name = name.clone();
@@ -771,6 +1025,26 @@ impl Host {
                 catalog: HashMap::new(),
             },
         )
+    }
+
+    /// Tests: give a recovered agent a provider double so `send` can resume
+    /// without reading the user's provider configuration.
+    pub fn attach_test_provider(
+        &self,
+        name: &str,
+        provider: Arc<dyn LlmProvider>,
+        provider_id: impl Into<String>,
+        model: impl Into<String>,
+    ) {
+        let mut state = self.lock();
+        if let Some(slot) = state.agents.get_mut(name) {
+            slot.resolved = Some(ResolvedProvider {
+                provider,
+                provider_id: provider_id.into(),
+                model: model.into(),
+                catalog: HashMap::new(),
+            });
+        }
     }
 
     pub fn list(&self) -> Vec<AgentSummary> {
@@ -879,13 +1153,26 @@ impl Host {
             (!names.is_empty()).then(|| names.iter().map(String::as_str).collect());
         let mut out = Vec::new();
         for slot in state.agents.values_mut() {
+            let mut kept = VecDeque::new();
+            let mut crash_cleared = false;
             while let Some(event) = slot.stops.pop_front() {
                 if filter
                     .as_ref()
                     .is_none_or(|filter| filter.contains(event.agent.as_str()))
                 {
+                    if matches!(&event.body, StopKind::Crashed { .. }) {
+                        slot.crash_pending = false;
+                        crash_cleared = true;
+                    }
                     out.push(event);
+                } else {
+                    // A watch narrowed to other names must not eat this stop.
+                    kept.push_back(event);
                 }
+            }
+            slot.stops = kept;
+            if crash_cleared {
+                self.persist_slot(slot);
             }
         }
         out.sort_by_key(|event| event.seq);
@@ -1035,6 +1322,7 @@ impl Host {
             let mut state = self.lock();
             state.live += 1;
         }
+        self.persist(name);
         let host = Arc::clone(self);
         let name = name.to_string();
         tokio::spawn(async move {
@@ -1083,10 +1371,33 @@ impl Host {
             };
             (
                 slot.spec.clone(),
-                slot.resolved.provider.clone(),
+                slot.resolved.clone(),
                 slot.cancel.clone(),
                 slot.summary.queued,
             )
+        };
+        let resolved = match resolved {
+            Some(resolved) => resolved,
+            None => match resolved_provider(&spec) {
+                Ok(resolved) => {
+                    let mut state = self.lock();
+                    if let Some(slot) = state.agents.get_mut(name) {
+                        slot.resolved = Some(resolved.clone());
+                    }
+                    resolved
+                }
+                Err(error) => {
+                    self.finish_slot(
+                        name,
+                        StopKind::Error {
+                            message: format!(
+                                "no se pudo resolver el proveedor para retomar: {error:#}"
+                            ),
+                        },
+                    );
+                    return;
+                }
+            },
         };
 
         // A queued agent holds no permit and no session yet: it waits here so
@@ -1107,6 +1418,8 @@ impl Host {
                 slot.summary.current = Some("arrancando".into());
                 slot.summary.updated_at = blazer_core::now_ts();
             }
+            drop(state);
+            self.persist(name);
         } else {
             // We took a live slot at start; acquiring the permit is a no-op
             // unless another path already filled the quota.
@@ -1168,7 +1481,7 @@ impl Host {
         );
 
         let mut builder = AgentBuilder::new()
-            .main_provider(resolved)
+            .main_provider(resolved.provider.clone())
             .context_window_tokens(agent_context_window(&spec))
             .system_prompt(system_prompt)
             .tool_runtime_hint(format!(
@@ -1337,7 +1650,8 @@ impl Host {
         self.lock()
             .agents
             .get(name)
-            .map(|slot| slot.resolved.catalog.clone())
+            .and_then(|slot| slot.resolved.as_ref())
+            .map(|resolved| resolved.catalog.clone())
             .unwrap_or_default()
     }
 
@@ -1347,6 +1661,7 @@ impl Host {
             slot.error = Some(message);
             slot.summary.status = "error".into();
             slot.summary.updated_at = blazer_core::now_ts();
+            self.persist_slot(slot);
         }
     }
 
@@ -1824,6 +2139,7 @@ impl Host {
             slot.summary.current = Some("siguiendo".into());
             slot.summary.status = "running".into();
             slot.summary.updated_at = blazer_core::now_ts();
+            self.persist_slot(slot);
         }
     }
 
@@ -1835,6 +2151,7 @@ impl Host {
             slot.summary.current = Some("siguiendo".into());
             slot.summary.status = "running".into();
             slot.summary.updated_at = blazer_core::now_ts();
+            self.persist_slot(slot);
         }
     }
 
@@ -1908,6 +2225,7 @@ impl Host {
         let mut state = self.lock();
         let seq = state.next_seq;
         state.next_seq += 1;
+        let crashed = matches!(body, StopKind::Crashed { .. });
         let event = StopEvent {
             seq,
             agent: name.to_string(),
@@ -1916,10 +2234,14 @@ impl Host {
         };
         if let Some(slot) = state.agents.get_mut(name) {
             slot.stops.push_back(event.clone());
+            if crashed {
+                slot.crash_pending = true;
+            }
             let status = stop_status(&event.body);
             slot.summary.status = status.into();
             slot.summary.updated_at = event.ts.clone();
             slot.summary.pending = None;
+            self.persist_slot(slot);
         }
         let _ = state.broadcast.send(HostEvent::Stop(event));
         drop(state);
@@ -2596,6 +2918,7 @@ async fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Mutex as StdMutex;
@@ -2950,6 +3273,223 @@ mod tests {
             .await,
             "the stop must be waiting even with no watcher"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Restart: the host's own records, not the session transcript, say what
+    // was running when the process died.
+    // ------------------------------------------------------------------
+    fn write_state_record(
+        state: &Path,
+        name: &str,
+        session_id: &str,
+        cwd: &Path,
+        status: &str,
+    ) {
+        let dir = state.join("agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = json!({
+            "version": 1,
+            "name": name,
+            "session_id": session_id,
+            "cwd": cwd.to_string_lossy(),
+            "model": "fake-model",
+            "provider": "fake",
+            "mode": "auto",
+            "profile": null,
+            "origin": "cli",
+            "started_at": "2026-11-15T00:00:00Z",
+            "updated_at": "2026-11-15T00:00:00Z",
+            "status": status,
+            "max_cost": null,
+            "max_steps": null,
+            "wait_replies": false,
+            "last_prompt": "hola",
+            "crash_pending": false
+        });
+        std::fs::write(
+            dir.join(format!("{session_id}.json")),
+            serde_json::to_string_pretty(&record).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn recovered_host(root: &Path, state: &Path) -> Arc<Host> {
+        Arc::new(
+            Host::new(3)
+                .with_sessions_root(root.join("sessions"))
+                .with_mailbox_root(root.join("swarm-runtime"))
+                .with_state_dir(state),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_finished_agent_is_not_resurrected_as_crashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_state_dir(&state),
+        );
+        let provider = ScriptedProvider::new(vec![text("listo")]);
+        let (name, session_id, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+        let _ = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("finished");
+
+        let restarted = recovered_host(dir.path(), &state);
+        let agent = restarted
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .expect("the record persists");
+        assert_eq!(agent.session_id, session_id);
+        assert_eq!(agent.status, "finished");
+        assert!(
+            restarted
+                .wait_stop(&[name], Some(Duration::from_millis(100)))
+                .await
+                .is_none(),
+            "a finished agent must not produce a crash stop on restart"
+        );
+    }
+
+    #[test]
+    fn a_running_record_left_on_disk_comes_back_as_crashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let session_id = "11111111-1111-4111-8111-111111111111";
+        write_state_record(&state, "agente-1", session_id, dir.path(), "running");
+
+        let host = recovered_host(dir.path(), &state);
+        let agent = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == "agente-1")
+            .expect("the record survives the process");
+        assert_eq!(agent.session_id, session_id);
+        assert_eq!(agent.status, "crashed");
+        assert_eq!(agent.cwd, dir.path().to_string_lossy());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_crash_of_a_dead_host_is_a_pending_stop_for_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let session_id = "22222222-2222-4222-8222-222222222222";
+        write_state_record(&state, "agente-1", session_id, dir.path(), "running");
+
+        let host = recovered_host(dir.path(), &state);
+        let stop = host
+            .wait_stop(&["agente-1".into()], Some(Duration::from_secs(2)))
+            .await
+            .expect("the crash is a pending stop");
+        match stop.body {
+            StopKind::Crashed { message } => {
+                assert!(message.contains("anfitrión"), "message: {message}");
+            }
+            other => panic!("expected crashed, got {other:?}"),
+        }
+    }
+
+    fn create_history(root: &Path, session_id: &str, truncated_tail: bool) {
+        let sessions = root.join("sessions");
+        let mut store = blazer_core::SessionStore::new_in_dir(&sessions, session_id).unwrap();
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "hola".into(),
+                ts: blazer_core::now_ts(),
+                kind: None,
+            })
+            .unwrap();
+        store
+            .append(&blazer_core::SessionEntry::Assistant {
+                content: "respuesta".into(),
+                thinking: None,
+                ts: blazer_core::now_ts(),
+                input_tokens: None,
+                output_tokens: None,
+                model: Some("fake-model".into()),
+                provider: Some("fake".into()),
+                kind: None,
+            })
+            .unwrap();
+        if truncated_tail {
+            use std::io::Write;
+            let path = sessions.join(session_id).join("conversation.jsonl");
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(b"{\"type\":\"user\",\"content\":\"cort")
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_to_a_crashed_agent_resumes_the_same_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let session_id = "33333333-3333-4333-8333-333333333333";
+        create_history(dir.path(), session_id, false);
+        write_state_record(&state, "agente-1", session_id, dir.path(), "running");
+
+        let host = recovered_host(dir.path(), &state);
+        let provider = ScriptedProvider::new(vec![text("retomado")]);
+        host.attach_test_provider("agente-1", provider.clone(), "fake", "fake-model");
+        // The recovered crash is its own pending stop; consume it before
+        // looking at the resumed turn's stop.
+        let _ = host.drain_stops(&["agente-1".into()]);
+        host.send("agente-1", "sigue").unwrap();
+
+        let stop = host
+            .wait_stop(&["agente-1".into()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the resumed turn finishes");
+        assert!(matches!(stop.body, StopKind::Finished { .. }));
+        let agent = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == "agente-1")
+            .expect("still listed");
+        assert_eq!(agent.session_id, session_id, "the same session is resumed");
+        let inputs = provider.inputs.lock().unwrap();
+        assert!(
+            inputs.iter().any(|input| input
+                .messages
+                .iter()
+                .any(|message| message.content.contains("hola"))),
+            "the old history reached the resumed turn"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_truncated_last_line_does_not_prevent_resuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let session_id = "44444444-4444-4444-8444-444444444444";
+        create_history(dir.path(), session_id, true);
+        write_state_record(&state, "agente-1", session_id, dir.path(), "running");
+
+        let host = recovered_host(dir.path(), &state);
+        let provider = ScriptedProvider::new(vec![text("tras la línea rota")]);
+        host.attach_test_provider("agente-1", provider.clone(), "fake", "fake-model");
+        let _ = host.drain_stops(&["agente-1".into()]);
+        host.send("agente-1", "continúa").unwrap();
+
+        let stop = host
+            .wait_stop(&["agente-1".into()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the turn runs despite the truncated line");
+        assert!(matches!(stop.body, StopKind::Finished { .. }));
+        assert!(
+            !provider.inputs.lock().unwrap().is_empty(),
+            "the model was called with the readable history"
+        );
+        let loaded = blazer_core::load_protocol_session(&dir.path().join("sessions"), session_id);
+        assert!(loaded.is_ok(), "the session still loads: {loaded:?}");
     }
 
     // ------------------------------------------------------------------
