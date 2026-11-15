@@ -1,0 +1,349 @@
+//! `/tools`: the switches, in one panel.
+//!
+//! `computer-use`, the browser, the connectors, the thinking block and the
+//! commit co-author used to be four loose orders and a setting buried in the
+//! environment. They are one row each here, and the subcommands that already
+//! existed keep working (`/tools thinking` is `/thinking`).
+
+use super::*;
+use std::path::Path;
+
+/// The panel itself: which row is highlighted. What each row says is read live
+/// from the app, so a switch can never show a stale state.
+#[derive(Clone)]
+pub struct ToolsModal {
+    pub selected: usize,
+}
+
+/// One switch, as the panel shows it.
+#[derive(Clone)]
+pub struct ToolsSwitch {
+    /// The family spelling and the row it toggles.
+    pub id: &'static str,
+    /// Fluent key of the label.
+    pub label_key: &'static str,
+    pub on: bool,
+}
+
+impl App {
+    /// The switches in panel order, with the state they have right now.
+    pub(super) fn tools_switches(&self) -> Vec<ToolsSwitch> {
+        let extras_on = blazer_common::connectors::ConnectorsConfig::home_path()
+            .map(|path| {
+                blazer_common::connectors::ConnectorsConfig::load_from(&path).is_enabled("youtube")
+            })
+            .unwrap_or(false);
+        vec![
+            ToolsSwitch {
+                id: "computer-use",
+                label_key: "tools-label-computer-use",
+                on: blazer_core::tools::computer_use::is_computer_use_enabled(),
+            },
+            ToolsSwitch {
+                id: "browser",
+                label_key: "tools-label-browser",
+                on: blazer_core::tools::browser::is_browser_enabled(),
+            },
+            ToolsSwitch {
+                id: "extras",
+                label_key: "tools-label-extras",
+                on: extras_on,
+            },
+            ToolsSwitch {
+                id: "thinking",
+                label_key: "tools-label-thinking",
+                on: self
+                    .active_session()
+                    .map(|session| session.show_thinking)
+                    .unwrap_or(false),
+            },
+            ToolsSwitch {
+                id: "coauthor",
+                label_key: "tools-label-coauthor",
+                on: self.active_session().map(|s| s.coauthor).unwrap_or(true),
+            },
+        ]
+    }
+
+    pub(super) fn open_tools_modal(&mut self) {
+        self.modal = Some(AppModal::Tools(ToolsModal { selected: 0 }));
+        self.modal_scroll = 0;
+    }
+
+    pub(super) fn move_tools_selection(&mut self, delta: isize) -> bool {
+        let last = self.tools_switches().len().saturating_sub(1);
+        let Some(AppModal::Tools(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let next = (modal.selected as isize + delta).clamp(0, last as isize);
+        modal.selected = next as usize;
+        true
+    }
+
+    pub(super) fn cancel_tools_modal(&mut self) -> bool {
+        if matches!(self.modal, Some(AppModal::Tools(_))) {
+            self.modal = None;
+            self.modal_rendered_area = None;
+            self.modal_scroll = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Enter: flip the highlighted switch. Returns what to say, empty when the
+    /// panel is not the open modal.
+    pub(super) fn toggle_tools_switch(&mut self) -> String {
+        let Some(AppModal::Tools(modal)) = self.modal.as_ref() else {
+            return String::new();
+        };
+        let switches = self.tools_switches();
+        let Some(switch) = switches.get(modal.selected) else {
+            return String::new();
+        };
+        let sessions_dir = Self::local_sessions_dir();
+        self.toggle_tool_switch_in(&sessions_dir, switch.id, !switch.on)
+    }
+
+    /// Flip (or set) one switch. `sessions_dir` is a parameter so a test can
+    /// point the co-author's stored answer at a temporary directory.
+    pub(super) fn toggle_tool_switch_in(
+        &mut self,
+        sessions_dir: &Path,
+        id: &str,
+        on: bool,
+    ) -> String {
+        match id {
+            "computer-use" => {
+                if on {
+                    blazer_core::tools::computer_use::enable_computer_use();
+                    crate::tr!(self, "cmd-computer-use-enabled").to_string()
+                } else {
+                    blazer_core::tools::computer_use::disable_computer_use();
+                    crate::tr!(self, "cmd-computer-use-disabled").to_string()
+                }
+            }
+            "browser" => {
+                if on {
+                    blazer_core::tools::browser::enable_browser();
+                    crate::tr!(self, "cmd-browser-enabled").to_string()
+                } else {
+                    blazer_core::tools::browser::disable_browser();
+                    crate::tr!(self, "cmd-browser-disabled").to_string()
+                }
+            }
+            "extras" => {
+                let action = if on { "on" } else { "off" };
+                self.extras_command(&format!("youtube {action}"))
+            }
+            "thinking" => {
+                let key = if let Some(session) = self.active_session_mut() {
+                    session.show_thinking = on;
+                    Some(if on {
+                        "cmd-thinking-on"
+                    } else {
+                        "cmd-thinking-off"
+                    })
+                } else {
+                    None
+                };
+                key.map(|key| crate::tui::i18n::t_simple(&self.lang, key).to_string())
+                    .unwrap_or_default()
+            }
+            "coauthor" => self.set_coauthor_in(sessions_dir, on),
+            _ => String::new(),
+        }
+    }
+
+    /// The co-author answer this session has on disk, or the default (on).
+    pub(super) fn stored_coauthor(sessions_dir: &Path, session_id: &str) -> bool {
+        blazer_core::load_session_coauthor_in_dir(sessions_dir, session_id).unwrap_or(true)
+    }
+
+    /// Set the commit co-author switch for the session in front, and save it
+    /// with it: the transcript is where a session keeps what it was left on.
+    pub(super) fn set_coauthor_in(&mut self, sessions_dir: &Path, on: bool) -> String {
+        let session_id = self.active_disk_session_id();
+        if let Some(session) = self.active_session_mut() {
+            session.coauthor = on;
+        }
+        if let Some(session_id) = session_id {
+            if let Ok(mut store) =
+                blazer_core::SessionStore::new_in_dir(sessions_dir, &session_id)
+            {
+                let _ = store.append_coauthor(on);
+            }
+        }
+        let key = if on {
+            "coauthor-on"
+        } else {
+            "coauthor-off"
+        };
+        crate::tui::i18n::t_simple(&self.lang, key).to_string()
+    }
+
+    /// What the agent builder gets: the session's own answer, so one process
+    /// running several agents honours each one.
+    pub(super) fn coauthor_setting(&self) -> Option<bool> {
+        self.active_session().map(|session| session.coauthor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blazer_common::MessageRole;
+
+    fn app_with_a_session(id: &str) -> App {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        if let Some(session) = app.active_session_mut() {
+            session.id = id.to_string();
+            session.session = Some(SessionIndexEntry {
+                id: id.to_string(),
+                title: Some("una sesión".to_string()),
+                preview: None,
+                project_dir: None,
+                agent_slug: None,
+                model: None,
+                provider_id: None,
+                parent_session_id: None,
+                origin: None,
+                created_at: String::new(),
+                last_updated: String::new(),
+            });
+        }
+        app
+    }
+
+    fn last_message(app: &App) -> String {
+        app.active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default()
+    }
+
+    /// On by default, and the answer travels to the agent builder.
+    #[test]
+    fn the_coauthor_switch_is_on_by_default() {
+        let app = App::default();
+        assert_eq!(
+            app.coauthor_setting(),
+            Some(true),
+            "a session that never said signs as Blazer"
+        );
+    }
+
+    /// Switched off, it stays off when the session is reopened: the transcript
+    /// is where the session keeps it.
+    #[test]
+    fn the_coauthor_switch_is_saved_with_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_session("con-coautor");
+
+        let message = app.set_coauthor_in(dir.path(), false);
+        assert!(!message.trim().is_empty());
+        assert_eq!(app.coauthor_setting(), Some(false));
+        assert!(!App::stored_coauthor(dir.path(), "con-coautor"));
+
+        app.set_coauthor_in(dir.path(), true);
+        assert!(App::stored_coauthor(dir.path(), "con-coautor"));
+        assert_eq!(app.coauthor_setting(), Some(true));
+    }
+
+    /// A session that never touched the switch keeps the default, even though
+    /// the transcript says nothing about it.
+    #[test]
+    fn a_session_that_never_said_keeps_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(App::stored_coauthor(dir.path(), "sin-opinion"));
+    }
+
+    /// `/tools` opens the panel, and Enter flips the highlighted switch.
+    #[test]
+    fn the_panel_lists_the_switches_and_flips_them() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let mut app = app_with_a_session("panel");
+        app.handle_command("/tools");
+        assert!(matches!(app.modal, Some(AppModal::Tools(_))));
+
+        let ids: Vec<&str> = app
+            .tools_switches()
+            .iter()
+            .map(|switch| switch.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["computer-use", "browser", "extras", "thinking", "coauthor"]
+        );
+
+        let before = app.active_session().unwrap().show_thinking;
+        app.move_tools_selection(3);
+        let message = app.toggle_tools_switch();
+        assert!(!message.trim().is_empty());
+        assert_eq!(app.active_session().unwrap().show_thinking, !before);
+
+        app.move_tools_selection(1);
+        assert!(app.active_session().unwrap().coauthor);
+        app.toggle_tools_switch();
+        assert!(!app.active_session().unwrap().coauthor, "turned off");
+        assert!(!App::stored_coauthor(&App::local_sessions_dir(), "panel"));
+        app.toggle_tools_switch();
+        assert!(app.active_session().unwrap().coauthor, "and on again");
+        assert!(App::stored_coauthor(&App::local_sessions_dir(), "panel"));
+
+        let _ = home;
+    }
+
+    /// The subcommands keep working, and `/tools` alone is never a message.
+    #[test]
+    fn the_family_spellings_reach_the_switches() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let mut app = app_with_a_session("familia");
+        app.handle_command("/tools thinking");
+        assert!(!app.active_session().unwrap().show_thinking);
+        app.handle_command("/tools coauthor off");
+        assert!(!app.active_session().unwrap().coauthor);
+        app.handle_command("/tools");
+        assert!(matches!(app.modal, Some(AppModal::Tools(_))));
+        let _ = home;
+    }
+
+    /// The panel is a screen, so Esc closes it and nothing else changes.
+    #[test]
+    fn esc_closes_the_panel() {
+        let mut app = App::default();
+        app.open_tools_modal();
+        assert!(app.cancel_tools_modal());
+        assert!(app.modal.is_none());
+        assert!(!app.cancel_tools_modal(), "nothing to cancel");
+    }
+
+    #[test]
+    fn a_message_is_not_created_by_the_panel() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let before = app
+            .active_session()
+            .map(|session| {
+                session
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(message.role, MessageRole::User))
+                    .count()
+            })
+            .unwrap_or(0);
+        app.handle_command("/tools");
+        let after = app
+            .active_session()
+            .map(|session| {
+                session
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(message.role, MessageRole::User))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(before, after, "the panel never reaches the model");
+        assert!(last_message(&app).trim().is_empty() || after == before);
+    }
+}

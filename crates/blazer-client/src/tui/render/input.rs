@@ -442,10 +442,18 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
 
     let selected = app.command_menu_selected.unwrap_or(0);
     let mut lines: Vec<Line> = Vec::new();
+    // Inside a family the shortcut is not what is being taught: the family
+    // spelling is.
+    let in_family = app.active_session().is_some_and(|s| {
+        crate::tui::command_families::family_being_typed(&s.input).is_some()
+    });
 
     for (visual_idx, &cmd_idx) in filtered.iter().enumerate() {
         let spec = &COMMANDS[cmd_idx];
         let (name, short, desc) = (spec.name, spec.short, spec.desc);
+        // Inside a family the menu teaches its spelling (`/session new`), not
+        // the row's own name.
+        let spelling = app.command_menu_spelling(name);
         let is_sel = visual_idx == selected;
 
         let (bullet, style_main, style_dim) = if is_sel {
@@ -465,10 +473,17 @@ pub fn render_command_menu(f: &mut Frame, input_area: Rect, app: &mut App, theme
         lines.push(Line::from(vec![
             Span::styled(format!(" {} ", bullet), style_main.clone()),
             Span::styled(
-                format!("/{}", name),
+                spelling,
                 style_main.clone().add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!(" /{} ", short), style_dim),
+            Span::styled(
+                if in_family {
+                    String::new()
+                } else {
+                    format!(" /{} ", short)
+                },
+                style_dim,
+            ),
             Span::styled(
                 crate::tui::i18n::t_simple(&app.lang, desc).to_string(),
                 style_main,

@@ -688,6 +688,7 @@ impl AgentBuilder {
         for entry in &entries[conversation_start..] {
             match entry {
                 SessionEntry::SkillLoaded { .. } => {}
+                SessionEntry::Coauthor { .. } => {}
                 SessionEntry::TurnStart { .. } => {
                     wire_turn_mark = Some(history.len());
                 }

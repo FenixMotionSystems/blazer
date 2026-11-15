@@ -210,6 +210,13 @@ pub enum SessionEntry {
         provider_id: Option<String>,
         ts: String,
     },
+    /// Whether commits made with the `git` tool in this session carry the
+    /// Blazer co-author line. Written by the TUI's `/tools` switch; a session
+    /// that never said anything keeps the runtime's default (on).
+    Coauthor {
+        enabled: bool,
+        ts: String,
+    },
     Compaction {
         summary: String,
         part: u32,
@@ -725,6 +732,14 @@ impl SessionStore {
         })
     }
 
+    /// Record the commit co-author switch for this session.
+    pub fn append_coauthor(&mut self, enabled: bool) -> anyhow::Result<()> {
+        self.append(&SessionEntry::Coauthor {
+            enabled,
+            ts: now_ts(),
+        })
+    }
+
     /// Record the pair the user left this session on. Written the moment the
     /// model/provider is picked, so reopening the session before its first
     /// turn already knows what it is.
@@ -946,6 +961,21 @@ pub fn load_session_model_pair_in_dir(base_dir: &Path, session_id: &str) -> Sess
     load_entries_from_path(&path)
         .map(|entries| session_model_pair_from_entries(&entries))
         .unwrap_or_default()
+}
+
+/// The commit co-author switch this session was left on. `None` when it never
+/// said — an old transcript, or one that never touched the switch — so the
+/// caller can tell "no opinion" from "off".
+pub fn load_session_coauthor_in_dir(base_dir: &Path, session_id: &str) -> Option<bool> {
+    if !is_safe_session_id(session_id) {
+        return None;
+    }
+    let path = session_file_path(base_dir, session_id);
+    let entries = load_entries_from_path(&path).ok()?;
+    entries.iter().rev().find_map(|entry| match entry {
+        SessionEntry::Coauthor { enabled, .. } => Some(*enabled),
+        _ => None,
+    })
 }
 
 /// Mirror the pair into the index. Separate from `update_session_index_in_dir`
@@ -2715,6 +2745,7 @@ fn protocol_session_from_entries(
             SessionEntry::SkillLoaded { .. }
             | SessionEntry::Migration { .. }
             | SessionEntry::TurnStart { .. }
+            | SessionEntry::Coauthor { .. }
             | SessionEntry::WireTurn { .. } => {}
             SessionEntry::SessionStart {
                 project_dir: session_project_dir,
@@ -4510,6 +4541,29 @@ mod session_model_pair_tests {
         let path = session_file_path(dir, id);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    }
+
+    /// The commit co-author switch belongs to the session: switched off, it
+    /// stays off when the session is reopened, and the last answer wins.
+    #[test]
+    fn the_coauthor_switch_is_read_back_from_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = "con-coautor";
+        assert_eq!(
+            load_session_coauthor_in_dir(dir.path(), session),
+            None,
+            "a session that never said keeps the runtime default"
+        );
+
+        let mut store = SessionStore::new_in_dir(dir.path(), session).unwrap();
+        store.append_coauthor(true).unwrap();
+        assert_eq!(load_session_coauthor_in_dir(dir.path(), session), Some(true));
+        store.append_coauthor(false).unwrap();
+        assert_eq!(
+            load_session_coauthor_in_dir(dir.path(), session),
+            Some(false),
+            "the last answer is the one that counts"
+        );
     }
 
     // A file written before sessions carried a model has no `model` or

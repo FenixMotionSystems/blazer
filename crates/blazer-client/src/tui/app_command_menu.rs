@@ -6,7 +6,17 @@ impl App {
             .active_session()
             .map_or(String::new(), |s| s.input.clone());
         let Some(prefix) = slash_menu_query(&input) else {
-            return vec![];
+            // `/session <prefix>`: what the family holds, so the spelling is
+            // learned while it is being typed.
+            let Some((family, sub_prefix)) =
+                crate::tui::command_families::family_being_typed(&input)
+            else {
+                return vec![];
+            };
+            return crate::tui::command_families::matching_subcommands(family, sub_prefix)
+                .into_iter()
+                .filter_map(|sub| COMMANDS.iter().position(|spec| spec.name == sub.row))
+                .collect();
         };
         COMMANDS
             .iter()
@@ -19,6 +29,23 @@ impl App {
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// How a chosen row is written in the composer: the family spelling while a
+    /// family is being typed (`/session new`), the row's own name otherwise.
+    pub(super) fn command_menu_spelling(&self, row_name: &str) -> String {
+        let input = self
+            .active_session()
+            .map_or(String::new(), |s| s.input.clone());
+        match crate::tui::command_families::family_being_typed(&input) {
+            Some((family, _)) => family
+                .subcommands
+                .iter()
+                .find(|sub| sub.row == row_name)
+                .map(|sub| format!("/{} {}", family.name, sub.sub))
+                .unwrap_or_else(|| format!("/{row_name}")),
+            None => format!("/{row_name}"),
+        }
     }
 
     /// Build the file index by walking the session's project dir.
@@ -166,6 +193,45 @@ pub(super) fn mention_absolute_path(root: &str, hit: &str) -> String {
         std::env::current_dir().unwrap_or_default().join(root_path)
     };
     base.join(hit_path).to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod family_menu_tests {
+    use super::*;
+
+    /// Typing the space after a family name turns the menu into that family's
+    /// subcommands, written the family's way — this is what teaches
+    /// `/session new` without a manual.
+    #[test]
+    fn the_menu_offers_the_family_subcommands_while_the_family_is_typed() {
+        let mut app = App::default();
+        app.active_session_mut().unwrap().input = "/session ".to_string();
+
+        let rows = app.filtered_commands();
+        let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
+        assert_eq!(
+            names,
+            vec!["new", "sessions", "rename", "compact", "clear", "rewind", "fork"]
+        );
+        assert_eq!(app.command_menu_spelling("new"), "/session new");
+
+        app.active_session_mut().unwrap().input = "/session co".to_string();
+        let rows = app.filtered_commands();
+        let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
+        assert_eq!(names, vec!["compact"]);
+    }
+
+    /// Outside a family nothing changes: `/ne` still completes to `/new`.
+    #[test]
+    fn the_menu_still_filters_rows_by_prefix() {
+        let mut app = App::default();
+        app.active_session_mut().unwrap().input = "/ne".to_string();
+
+        let rows = app.filtered_commands();
+        let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
+        assert!(names.contains(&"new"), "{names:?}");
+        assert_eq!(app.command_menu_spelling("new"), "/new");
+    }
 }
 
 #[cfg(test)]

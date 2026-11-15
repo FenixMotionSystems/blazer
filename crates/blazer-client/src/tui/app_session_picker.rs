@@ -470,6 +470,7 @@ impl App {
             });
             state.messages = messages;
             state.scroll_offset = usize::MAX;
+            state.coauthor = Self::stored_coauthor(sessions_dir, &entry.id);
             if let Ok(usage) = blazer_core::load_session_latest_token_usage(sessions_dir, &entry.id)
             {
                 state.last_input_tokens = usage.input.unwrap_or(0);

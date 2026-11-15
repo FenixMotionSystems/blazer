@@ -63,6 +63,7 @@ mod app_context_metrics;
 pub(crate) use app_context_metrics::{model_context_from_catalog, resolve_context_from_map};
 mod app_cost_modal;
 mod app_extras;
+mod app_fork;
 mod app_generation_approval;
 mod app_generation_tiers_modal;
 mod app_goal;
@@ -138,7 +139,7 @@ mod app_permissions;
 mod app_probe;
 mod app_provider_picker;
 mod app_recap;
-mod app_revert_picker;
+mod app_rewind_picker;
 mod app_scroll;
 mod app_server_backend;
 mod app_session_meta;
@@ -155,6 +156,7 @@ mod app_task_models_modal;
 mod app_theme;
 mod app_todo;
 mod app_toolmode;
+mod app_tools;
 mod app_tool_approval;
 mod app_undo_redo;
 mod app_usage;
@@ -162,6 +164,7 @@ mod paste;
 mod prompt_guard;
 pub mod chrome;
 mod clipboard;
+mod command_families;
 mod config_paths;
 mod image_utils;
 mod list_filter;
@@ -1581,13 +1584,15 @@ impl App {
         // A near-miss of a real command is answered here, without a model
         // round trip: `/mdoe auto` used to reach the model and title the
         // session. A path (`/etc/hosts`) has no suggestion and falls through.
-        if !internal_mailbox_turn && resolve_command_token(first_token).is_none() {
+        // Families count as commands: `/session` is an order, not a message.
+        let known_command = crate::tui::command_families::is_known_command(&user_input);
+        if !internal_mailbox_turn && !known_command {
             if let Some(message) = unknown_command_reply(&self.lang, first_token) {
                 self.push_system_message(message);
                 return;
             }
         }
-        if !internal_mailbox_turn && resolve_command_token(first_token).is_some() {
+        if !internal_mailbox_turn && known_command {
             self.execute_or_queue_command(user_input);
             return;
         }
@@ -1922,6 +1927,10 @@ impl App {
             })
             .native_vision_supported(native_vision_supported)
             .tool_mode(tool_mode)
+            // The commit co-author line: this session's own answer (encargo
+            // 44's per-agent setting), not the environment's, so two agents in
+            // one process can differ.
+            .coauthor(self.coauthor_setting())
             .session_store_dir(session_store_dir.clone())
             .workspace_root(workspace_root)
             .workspace_dir(workspace_dir.clone())

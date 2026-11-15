@@ -58,6 +58,11 @@ pub struct TuiSessionState {
     /// one chat, which is every frame of the swarm grid.
     pub last_max_scroll: usize,
     pub show_thinking: bool,
+    /// Whether commits made by this session's `git` tool carry the Blazer
+    /// co-author line. On unless the person turns it off in `/tools`; the
+    /// answer is saved with the session (`SessionEntry::Coauthor`), so a
+    /// reopened session is signed the way it was left.
+    pub coauthor: bool,
     pub pending_approvals: Vec<PendingApproval>,
     pub pending_user_question: Option<PendingUserQuestion>,
     pub streaming_response: Option<StreamingResponse>,
@@ -165,6 +170,7 @@ impl TuiSessionState {
             scroll_offset: usize::MAX,
             last_max_scroll: 0,
             show_thinking: true,
+            coauthor: true,
             pending_approvals: vec![],
             pending_user_question: None,
             streaming_response: None,

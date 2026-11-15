@@ -148,10 +148,6 @@ reminder-failed = Could not send reminder (agent not active).
 tool-rejected = Do not use that tool. { $reason }
 tool-rejected-stop = Generation stopped by tool rejection. Redirecting order…
 no-active-session = No active session
-no-snapshots = No snapshots for this session
-snapshot-open-failed = Could not open snapshots: { $error }
-revert-failed = Revert failed: { $error }
-reverted-to = Reverted to snapshot from { $when }
 session-resume-failed = Could not resume session '{ $id }': { $error }
 session-load-failed = Could not load session '{ $id }'
 shell-exited = Shell '{ $id }' exited (code { $code }).
@@ -593,13 +589,42 @@ session-open-failed = Could not open session '{ $id }': { $error }
 # ==============================================================================
 # Revert picker modal
 # ==============================================================================
-revert-confirm-title = Confirm revert
-revert-confirm-summary = This will restore files and truncate history to message #{ $count }.
-revert-confirm-hint = Press Y/Enter to confirm, Esc to cancel.
-revert-modal-title = Revert to snapshot
-revert-no-snapshots = No snapshots for this session
-revert-snapshots-available = { $count } snapshots available (most recent first)
-revert-nav-hint = ↑↓ navigate · Enter select · Esc cancel
+rewind-modal-title = Go back to a message
+rewind-subtitle = The conversation, newest first: choose where you go back to
+rewind-nav-hint = ↑↓ navigate · Enter choose · Esc close
+rewind-role-user = you
+rewind-role-assistant = agent
+rewind-scope-title = What goes back?
+rewind-scope-summary = Going back in the conversation removes this message and the ones after it ({ $count } in all).
+rewind-scope-conversation = Only the conversation
+rewind-scope-conversation-and-files = The conversation and the files
+rewind-scope-files-only = Only the files (the conversation stays as it is)
+rewind-scope-hint = ↑↓ choose · Enter apply · Esc back to the list
+rewind-cut = Conversation cut: { $count } message(s) removed.
+rewind-files-restored = Files restored to the point of "{ $file }".
+rewind-files-none = This session has not touched any file: nothing to restore.
+rewind-files-too-early = There is no file snapshot that far back: the files stay as they are.
+rewind-files-failed = The files could not be restored: { $error }
+rewind-nothing = There are no messages to go back to.
+fork-done = Session forked: { $title } ({ $id }). The original is as it was.
+fork-default-title = Copy of a session
+fork-failed = The session could not be forked: { $error }
+tools-title = Tool switches
+tools-subtitle = Enter turns the highlighted one on or off · Esc closes
+tools-nav-hint = ↑↓ move · Enter change · Esc close
+tools-state-on = on
+tools-state-off = off
+tools-line = { $mark } { $label } — { $state }
+tools-label-computer-use = Computer-use (mouse, keyboard, screenshots)
+tools-label-browser = Browser (Chromium)
+tools-label-extras = Connectors (YouTube)
+tools-label-thinking = Thinking block
+tools-label-coauthor = Sign commits as Blazer
+coauthor-on = This session's commits are signed as Blazer.
+coauthor-off = This session's commits are no longer signed as Blazer.
+coauthor-status-on = Commit signing as Blazer: on.
+coauthor-status-off = Commit signing as Blazer: off.
+coauthor-status-usage = Usage: /coauthor on | off.
 
 # ==============================================================================
 # Sync modal (screens & labels)
@@ -842,9 +867,11 @@ server-routes-unavailable = The server does not expose routes (old version) — 
 # ==============================================================================
 cmddesc-clear = Clear the chat
 cmddesc-new = Create a new session
+cmddesc-session = Session orders: new, saved, rename, compact, clear
+cmddesc-skills-family = Skills orders: the proposals and the switch
 cmddesc-sessions = Open the saved-sessions picker
 cmddesc-rename = Give this session a title that auto-titling won't overwrite
-cmddesc-compact = Compact and jump to a new session
+cmddesc-compact = Compact this session: summarize the old part and carry on
 cmddesc-mcp = View and manage the server's MCPs
 cmddesc-mode = Change the session's permission mode
 cmddesc-model = Change the LLM model on the fly
@@ -861,7 +888,10 @@ cmddesc-sync = Sync sessions: list | pull <ids|all> | push <ids|all>
 cmddesc-workspace = List the runner's workspaces + status, or attach: /workspace [attach <id>]
 cmddesc-thinking = Toggle the thinking block
 cmddesc-attach = Attach an image from the clipboard or a path
-cmddesc-revert = Restore files to a previous snapshot and truncate messages
+cmddesc-rewind = Go back to a message: cut the conversation there and, if you want, the files
+cmddesc-fork = Copy this session into a new one, leaving this one intact
+cmddesc-tools = Switches: computer-use, browser, connectors, thinking and the co-author
+cmddesc-coauthor = Sign commits as Blazer: /coauthor on|off (no argument: current state)
 cmddesc-ask = Ask an oracle profile a question without crafting the tool call yourself
 cmddesc-goal = Set a real objective the agent works toward until it's verifiably met
 cmddesc-extras = Switch Blazer's connectors (YouTube) on or off — /extras <id> on|off
@@ -970,9 +1000,25 @@ help-cmd-sessions-title = /sessions, /ls
 help-cmd-sessions-summary = Open the saved sessions picker.
 help-cmd-sessions-detail = Opens a filterable list of all saved sessions. Select one to resume that conversation.
 
+help-cmd-session-title = /session
+help-cmd-session-summary = The session orders in one: what to do with this conversation.
+help-cmd-session-detail =
+    `/session` gathers the orders that touch the conversation. They are written
+    with their own name underneath, and each one still works on its own as
+    before: `/session new` (also `/new`) starts a new conversation;
+    `/session sessions` (also `/sessions`) opens the saved list;
+    `/session rename <title>` (also `/rename`) fixes the title;
+    `/session compact` (also `/compact`) summarizes the old part in this same
+    session; `/session clear` (also `/clear`) clears the screen without touching
+    the context; `/session rewind` (also `/rewind`, `/revert` and `/rv`) goes
+    back to a message: it cuts the conversation there and, if you want, puts the
+    files back too; `/session fork [name]` (also `/fork`) copies the session
+    into a new one and leaves this one intact. A bare `/session` shows this list
+    and sends nothing to the model.
+
 help-cmd-compact-title = /compact, /cmp
-help-cmd-compact-summary = Compact history and jump to a new session.
-help-cmd-compact-detail = Summarizes older messages to free up context space, then starts a new session that continues from the compacted state.
+help-cmd-compact-summary = Compact this session's history without leaving it.
+help-cmd-compact-detail = Summarizes older messages to free up context space and leaves the summary as a marker in this same session, which carries on from there. Automatic compaction does the same when the window fills; /compact forces it when you want.
 
 help-cmd-mcp-title = /mcp
 help-cmd-mcp-summary = MCP hub with picker, registry, and server actions.
@@ -984,7 +1030,7 @@ help-cmd-mode-detail = Switches the agent's permission mode: chat, ask, edit, au
 
 help-cmd-model-title = /model, /lm
 help-cmd-model-summary = Change the LLM model on the fly.
-help-cmd-model-detail = Opens a filterable model picker to switch the active LLM model without restarting.
+help-cmd-model-detail = Opens a filterable model picker to switch the active LLM model without restarting.\n`/model` is also the family of everything that touches the model's window: `/model models`, `/model effort`, `/model context`, `/model maxoutput`, `/model toolmode` and `/model generation` do exactly the same as their standalone shortcuts (`/models`, `/effort`, `/context`, `/maxoutput`, `/toolmode`, `/gen`).
 
 help-cmd-effort-title = /effort, /e
 help-cmd-effort-summary = View/change thinking effort level.
@@ -1000,7 +1046,7 @@ help-cmd-search-detail = With no arguments it shows the chain in the order it ge
 
 help-cmd-provider-title = /provider, /p
 help-cmd-provider-summary = Open the provider selector.
-help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments. For one that is not listed (PrimaLabs, a local llama.cpp, any OpenAI-compatible endpoint), pick "Custom provider…" at the end of the picker and fill in id, base URL (e.g. https://api.primalabs.ai/v1), model and key. In direct mode it is saved to ~/.blazer/providers.json with the key kept apart in the credential store; in server mode it is added to the server.
+help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments. For one that is not listed (PrimaLabs, a local llama.cpp, any OpenAI-compatible endpoint), pick "Custom provider…" at the end of the picker and fill in id, base URL (e.g. https://api.primalabs.ai/v1), model and key. In direct mode it is saved to ~/.blazer/providers.json with the key kept apart in the credential store; in server mode it is added to the server.\n`/provider` is also the family: `/provider apiformat`, `/provider key`, `/provider search`, `/provider exa` and `/provider probe` do the same as their shortcuts.
 
 help-filter-hint = type to filter (regex)
 
@@ -1017,6 +1063,9 @@ help-cmd-server-detail =
     `/server direct` (or `off`, `disable`) returns to direct mode, where the
     TUI talks to the provider itself.
     The WebSocket URL and the config file live in `/status`.
+    `/server` is also the family of what needs the server: `/server login`,
+    `/server link`, `/server sync` and `/server workspace` do the same as their
+    shortcuts.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Log in to blazer-server (saves the JWT).
@@ -1038,9 +1087,29 @@ help-cmd-attach-title = /attach, /att
 help-cmd-attach-summary = Attach an image from clipboard or file path.
 help-cmd-attach-detail = Attaches an image to the next message. Without args pastes from clipboard; with a path loads from file.
 
-help-cmd-revert-title = /revert, /rv
-help-cmd-revert-summary = Restore files to a previous snapshot.
-help-cmd-revert-detail = Opens a picker showing available file snapshots. Select one to revert changed files to their previous state.
+help-cmd-rewind-title = /rewind, /revert, /rv
+help-cmd-rewind-summary = Go back to a message: cut the conversation there and, if you want, the files.
+help-cmd-rewind-detail = Opens this session's messages, newest first. Once one is chosen it asks what goes back: "only the conversation" removes that message and every one after it; "the conversation and the files" also puts the files back as they were at that moment (the newest snapshot taken before the message; the agent saves one before every edit); "only the files" puts the files back and keeps the whole conversation. If the session touched no file, or there is no snapshot that far back, the conversation is cut anyway and the message says so. `/revert` and `/rv` do the same.
+
+help-cmd-fork-title = /fork
+help-cmd-fork-summary = Copy this session into a new one, leaving this one intact.
+help-cmd-fork-detail = Creates a new session with a new id, copies the history, title and settings (model, provider, mode, thinking) of the one you are looking at into it, and opens it. The original stays as it is, in the session list. With `/fork <name>` the copy is born with that title, locked so auto-titling cannot overwrite it. It is not `/rewind`: the starting point is where things are now, not an earlier message.
+
+help-cmd-tools-title = /tools
+help-cmd-tools-summary = The tool switches, in one panel.
+help-cmd-tools-detail =
+    `/tools` gathers the switches that used to be loose orders:
+    `/tools computer-use` (also `/computer-use`) turns mouse, keyboard and
+    screenshots on or off; `/tools browser` (also `/browser`) the browser;
+    `/tools extras` (also `/extras`) the connectors (YouTube);
+    `/tools thinking` (also `/thinking`) the thinking block; and
+    `/tools coauthor` (also `/coauthor`) signing commits as Blazer. With no
+    argument it opens the panel, where Enter flips them; a bare `/tools` sends
+    nothing to the model.
+
+help-cmd-coauthor-title = /coauthor
+help-cmd-coauthor-summary = Sign commits as Blazer (on by default).
+help-cmd-coauthor-detail = Chooses whether commits made by the `git` tool in this session carry the `Co-Authored-By: Blazer` line. It is on by default; `/coauthor off` turns it off for this session only and `/coauthor on` turns it back on, and with no argument it says how it stands. The setting belongs to the session: it is saved with it and respected when it is reopened, and it leaves `BLAZER_COAUTHOR` alone, which stays the default for every other agent. It is in the `/tools` panel too.
 
 help-cmd-ask-title = /ask, /a
 help-cmd-ask-summary = Query an oracle (sub-agent) without writing the tool call.
@@ -1073,16 +1142,16 @@ help-cmd-rename-title = /rename, /rn
 help-cmd-rename-summary = Rename the current session (fixed, not overwritten).
 help-cmd-rename-detail = Sets a permanent title for the current session. The title is stored and not overwritten by auto-generated titles.
 
-help-cmd-skills-title = /sk
-help-cmd-skills-summary = Turn the agent's skills on or off (only /sk; no argument: current state).
-help-cmd-skills-detail = /sk on injects the skills index back into the system prompt. /sk off removes it entirely: the agent never sees the index, so it does not know skills exist and cannot invoke them — this is not a filter, it is total blindness. Stored in [ui] skills_enabled in blazer-client.toml and applied on the next turn, no restart. /skill and /skills list and manage the skill proposals; this switch is only /sk.
+help-cmd-sk-title = /sk
+help-cmd-sk-summary = Turn the agent's skills on or off (only /sk; no argument: current state).
+help-cmd-sk-detail = /sk on injects the skills index back into the system prompt. /sk off removes it entirely: the agent never sees the index, so it does not know skills exist and cannot invoke them — this is not a filter, it is total blindness. Stored in [ui] skills_enabled in blazer-client.toml and applied on the next turn, no restart. `/skills pending` lists this session's proposals (also `/skill`); this switch is `/sk`, or `/skills on` and `/skills off`.
 help-cmd-exa-title = /exa
 help-cmd-exa-summary = Manage Exa API key (set, clear, status).
 help-cmd-exa-detail = Subcommands: set <key> (saves key), clear (deletes key), status (shows masked key). Exa is used for web search and retrieval.
 
 help-cmd-status-title = /status, /st
 help-cmd-status-summary = Session detail: context, windows and cache.
-help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money.
+help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money.\n`/status` is also the family of state and spend: `/status usage`, `/status cost` and `/status recap` do the same as their shortcuts.
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Recap of where you left off.
 help-cmd-recap-detail = Drops a short card into the chat with the conversation's goal, what has been done, what is stuck and the next step. A cheap model writes it in a separate call, so it spends none of the agent's context and never shows up in what the main model reads. The model is the one you set in /models (the "Recap" slot); with none set, the cheapest paid one of your provider, or the active one on a short transcript. With OpenRouter or OpenCode, which mix free and uneven models, it does not choose for you: it tells you and waits until you set one. It appears by itself when you reopen a session after closing the TUI (with a "Generating recap…" notice while it arrives, reusing the last saved one if the conversation has not moved); with the TUI open it never fires on its own.
@@ -1571,7 +1640,17 @@ todo-cmd-usage = Usage: `/todo`, `/todo release [Lx]`, `/todo delete Lx`.
 queue-already-empty = The queue was already empty.
 
 cmddesc-skill = Skills proposed in this session: save or drop them
-help-cmd-skill-title = /skill, /skills
+help-cmd-skills-title = /skills
+help-cmd-skills-summary = The skills orders: the proposals and the switch.
+help-cmd-skills-detail =
+    `/skills` gathers the two things that used to be loose and confusingly
+    named: `/skills pending` (also `/skill`) shows the skills Blazer has
+    proposed in this session, to save or drop them; `/skills on` and
+    `/skills off` (also `/sk on` and `/sk off`) turn the agent's skills on or
+    off, and `/sk` with no argument says how they stand. A bare `/skills` shows
+    this list and sends nothing to the model.
+
+help-cmd-skill-title = /skill
 help-cmd-skill-summary = The skills Blazer proposes in this session.
 help-cmd-skill-detail = After a turn with real work, Blazer may propose saving what it learned as a skill. Nothing is saved until you accept: `/skill yes` saves the latest proposal as written, `/skill no` drops it and `/skill` lists them with their id (`/skill yes P2` for a given one). You can also tell the agent ("yes, save it"). If you go on without mentioning it, it is not saved, but it stays listed in this session.
 skill-proposal-notice = 💡 Skill proposal { $id }: **{ $name }** — { $description }. Saved only if you accept: `/skill yes` · `/skill no`, or tell the agent.
@@ -1614,6 +1693,9 @@ swarm-msg-mode-if-idle = message: wakes the recipient if idle
 swarm-msg-mode-interrupt = urgent notice: interrupts what the recipient is doing
 
 prompt-commands-intro = Commands the person can type in the TUI. You cannot run them: if their message looks like a command that does not exist or is misspelled, tell them which one they meant and what it does, and that they should type it to run it.
+cmd-family-unknown = I don't know "{ $word }" inside /{ $family }. This is what there is:
+cmd-family-list = Orders of /{ $family } (written /{ $family } <order>):
+cmd-family-line =   /{ $family } { $sub } — { $desc }
 prompt-commands-needs-server = server mode only
 prompt-commands-next-turn = takes effect from the next turn
 prompt-commands-modes = Session modes /mode accepts: { $modes }. Any other value is an error and changes nothing.

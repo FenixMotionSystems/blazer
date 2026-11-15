@@ -148,10 +148,6 @@ reminder-failed = No se pudo enviar el recordatorio (el agente no está activo).
 tool-rejected = No uses esa herramienta. { $reason }
 tool-rejected-stop = Generación detenida por rechazo de herramienta. Redirigiendo orden…
 no-active-session = Sin sesión activa
-no-snapshots = No hay snapshots para esta sesión
-snapshot-open-failed = No se pudo abrir snapshots: { $error }
-revert-failed = Revert falló: { $error }
-reverted-to = Reverted to snapshot from { $when }
 session-resume-failed = No se pudo reanudar la sesión '{ $id }': { $error }
 session-load-failed = No se pudo cargar la sesión '{ $id }'
 shell-exited = Shell '{ $id }' exited (code { $code }).
@@ -593,13 +589,42 @@ session-open-failed = No se pudo abrir la sesión '{ $id }': { $error }
 # ==============================================================================
 # Revert picker modal
 # ==============================================================================
-revert-confirm-title = Confirmar revert
-revert-confirm-summary = Esto restaurará archivos y truncará el historial al mensaje #{ $count }.
-revert-confirm-hint = Pulsa Y/Enter para confirmar, Esc para cancelar.
-revert-modal-title = Revert a snapshot
-revert-no-snapshots = No hay snapshots para esta sesión
-revert-snapshots-available = { $count } snapshots disponibles (más recientes primero)
-revert-nav-hint = ↑↓ navegar · Enter seleccionar · Esc cancelar
+rewind-modal-title = Volver a un mensaje
+rewind-subtitle = La conversación, del final hacia atrás: elige dónde vuelves
+rewind-nav-hint = ↑↓ navegar · Enter elegir · Esc cerrar
+rewind-role-user = tú
+rewind-role-assistant = agente
+rewind-scope-title = ¿Qué vuelve atrás?
+rewind-scope-summary = Volver a la conversación quita este mensaje y los siguientes ({ $count } en total).
+rewind-scope-conversation = Solo la conversación
+rewind-scope-conversation-and-files = La conversación y los archivos
+rewind-scope-files-only = Solo los archivos (la conversación sigue igual)
+rewind-scope-hint = ↑↓ elegir · Enter aplicar · Esc volver a la lista
+rewind-cut = Conversación cortada: { $count } mensaje(s) fuera.
+rewind-files-restored = Archivos restaurados al punto de «{ $file }».
+rewind-files-none = Esta sesión no ha tocado ningún archivo: no hay nada que restaurar.
+rewind-files-too-early = No hay instantánea de archivos tan atrás: los archivos se quedan como están.
+rewind-files-failed = No se pudieron restaurar los archivos: { $error }
+rewind-nothing = No hay mensajes a los que volver.
+fork-done = Sesión bifurcada: { $title } ({ $id }). La original sigue como estaba.
+fork-default-title = Copia de una sesión
+fork-failed = No se pudo bifurcar la sesión: { $error }
+tools-title = Interruptores de herramientas
+tools-subtitle = Enter enciende o apaga el resaltado · Esc cierra
+tools-nav-hint = ↑↓ moverse · Enter cambiar · Esc cerrar
+tools-state-on = encendido
+tools-state-off = apagado
+tools-line = { $mark } { $label } — { $state }
+tools-label-computer-use = Computer-use (ratón, teclado, capturas)
+tools-label-browser = Navegador (Chromium)
+tools-label-extras = Conectores (YouTube)
+tools-label-thinking = Bloque de pensamiento
+tools-label-coauthor = Firmar commits como Blazer
+coauthor-on = Los commits de esta sesión se firman como Blazer.
+coauthor-off = Los commits de esta sesión ya no se firman como Blazer.
+coauthor-status-on = Firma de commits como Blazer: encendida.
+coauthor-status-off = Firma de commits como Blazer: apagada.
+coauthor-status-usage = Uso: /coauthor on | off.
 
 # ==============================================================================
 # Sync modal (screens & labels)
@@ -842,9 +867,11 @@ server-routes-unavailable = El server no expone las rutas (versión antigua) —
 # ==============================================================================
 cmddesc-clear = Limpiar el chat
 cmddesc-new = Crear una sesión nueva
+cmddesc-session = Órdenes de sesión: nueva, guardadas, renombrar, compactar, limpiar
+cmddesc-skills-family = Órdenes de skills: las propuestas y el interruptor
 cmddesc-sessions = Abrir selector de sesiones guardadas
 cmddesc-rename = Poner un título a esta sesión que el titulado automático no pisa
-cmddesc-compact = Compactar y saltar a una nueva sesión
+cmddesc-compact = Compactar esta sesión: resume lo viejo y sigue aquí
 cmddesc-mcp = Ver y gestionar MCP del server
 cmddesc-mode = Cambiar el modo de permisos de la sesión
 cmddesc-model = Cambiar modelo LLM en caliente
@@ -861,7 +888,10 @@ cmddesc-sync = Sincronizar sesiones: list | pull <ids|all> | push <ids|all>
 cmddesc-workspace = Listar workspaces del runner + estado, o attach: /workspace [attach <id>]
 cmddesc-thinking = Toggle bloque de pensamiento
 cmddesc-attach = Adjuntar imagen del portapapeles o ruta
-cmddesc-revert = Restaurar archivos a un snapshot anterior y truncar mensajes
+cmddesc-rewind = Volver a un mensaje: corta ahí la conversación y, si quieres, los archivos
+cmddesc-fork = Copiar esta sesión en otra nueva, dejando esta intacta
+cmddesc-tools = Interruptores: computer-use, navegador, conectores, pensamiento y coautor
+cmddesc-coauthor = Firmar los commits como Blazer: /coauthor on|off (sin argumento: estado)
 cmddesc-ask = Preguntar a un perfil oráculo sin construir tú mismo la llamada a la herramienta
 cmddesc-goal = Fija un objetivo real hacia el que trabaja el agente hasta cumplirlo de forma verificable
 cmddesc-extras = Activa o desactiva los conectores de Blazer (YouTube) — /extras <id> on|off
@@ -966,13 +996,29 @@ help-cmd-new-title = /new, /n
 help-cmd-new-summary = Crear una sesión nueva (pide confirmación si hay mensajes).
 help-cmd-new-detail = Inicia una sesión fresca. Si la sesión actual tiene mensajes, se pedirá confirmación antes de perder trabajo no guardado.
 
+help-cmd-session-title = /session
+help-cmd-session-summary = Las órdenes de sesión, en una: qué hacer con esta conversación.
+help-cmd-session-detail =
+    `/session` junta las órdenes que tocan la conversación. Se escriben con su
+    nombre debajo, y cada una sigue funcionando sola como siempre:
+    `/session new` (también `/new`) empieza una conversación nueva;
+    `/session sessions` (también `/sessions`) abre la lista de guardadas;
+    `/session rename <título>` (también `/rename`) fija el título;
+    `/session compact` (también `/compact`) resume lo viejo en esta misma sesión;
+    `/session clear` (también `/clear`) limpia la pantalla sin tocar el contexto;
+    `/session rewind` (también `/rewind`, `/revert` y `/rv`) vuelve a un mensaje:
+    corta la conversación ahí y, si quieres, devuelve también los archivos;
+    `/session fork [nombre]` (también `/fork`) copia la sesión en otra nueva y
+    deja esta intacta.
+    Una `/session` sola enseña esta lista y no manda nada al modelo.
+
 help-cmd-sessions-title = /sessions, /ls
 help-cmd-sessions-summary = Abrir el selector de sesiones guardadas.
 help-cmd-sessions-detail = Abre una lista filtrable de todas las sesiones guardadas. Selecciona una para continuar esa conversación.
 
 help-cmd-compact-title = /compact, /cmp
-help-cmd-compact-summary = Compactar historial y saltar de sesión.
-help-cmd-compact-detail = Resume los mensajes más viejos para liberar espacio de contexto, luego inicia una nueva sesión que continúa desde el estado compactado.
+help-cmd-compact-summary = Compactar el historial de esta sesión, sin salir de ella.
+help-cmd-compact-detail = Resume los mensajes más viejos para liberar espacio de contexto y deja el resumen como marcador en esta misma sesión, que continúa desde ahí. La compactación automática hace lo mismo al llenarse la ventana; /compact la fuerza cuando quieras.
 
 help-cmd-mcp-title = /mcp
 help-cmd-mcp-summary = Hub MCP con picker, registry y acciones del server.
@@ -984,7 +1030,7 @@ help-cmd-mode-detail = Cambia el modo de permisos del agente: chat, ask, edit, a
 
 help-cmd-model-title = /model, /lm
 help-cmd-model-summary = Cambiar el modelo LLM en caliente.
-help-cmd-model-detail = Abre un selector filtrable de modelos para cambiar el modelo LLM activo sin reiniciar.
+help-cmd-model-detail = Abre un selector filtrable de modelos para cambiar el modelo LLM activo sin reiniciar.\n`/model` es además la familia de todo lo que toca a la ventana del modelo: `/model models`, `/model effort`, `/model context`, `/model maxoutput`, `/model toolmode` y `/model generation` hacen exactamente lo mismo que sus atajos sueltos (`/models`, `/effort`, `/context`, `/maxoutput`, `/toolmode`, `/gen`).
 
 help-cmd-effort-title = /effort, /e
 help-cmd-effort-summary = Ver/cambiar nivel de esfuerzo de razonamiento.
@@ -1000,7 +1046,7 @@ help-cmd-search-detail = Sin argumentos muestra la cadena en el orden en que se 
 
 help-cmd-provider-title = /provider, /p
 help-cmd-provider-summary = Abrir el selector de providers.
-help-cmd-provider-detail = Gestiona providers LLM. Subcomandos: models (listar), api-key (establecer/limpiar), disconnect, oracle. Sin argumentos abre el selector de providers. Para uno que no está en la lista (PrimaLabs, un llama.cpp local, cualquier endpoint compatible con OpenAI), elige «Proveedor personalizado…» al final del selector y rellena id, URL base (p. ej. https://api.primalabs.ai/v1), modelo y clave. En modo directo se guarda en ~/.blazer/providers.json y la clave aparte, en el almacén de credenciales; en modo server se añade al server.
+help-cmd-provider-detail = Gestiona providers LLM. Subcomandos: models (listar), api-key (establecer/limpiar), disconnect, oracle. Sin argumentos abre el selector de providers. Para uno que no está en la lista (PrimaLabs, un llama.cpp local, cualquier endpoint compatible con OpenAI), elige «Proveedor personalizado…» al final del selector y rellena id, URL base (p. ej. https://api.primalabs.ai/v1), modelo y clave. En modo directo se guarda en ~/.blazer/providers.json y la clave aparte, en el almacén de credenciales; en modo server se añade al server.\n`/provider` es además la familia: `/provider apiformat`, `/provider key`, `/provider search`, `/provider exa` y `/provider probe` hacen lo mismo que sus atajos.
 
 help-filter-hint = escribe para filtrar (regex)
 
@@ -1016,6 +1062,9 @@ help-cmd-server-detail =
     `/server direct` (o `off`, `disable`) vuelve a modo directo, donde la TUI
     habla con el proveedor ella misma.
     La URL del WebSocket y el archivo de configuración están en `/status`.
+    `/server` es además la familia de lo que necesita el server:
+    `/server login`, `/server link`, `/server sync` y `/server workspace` hacen
+    lo mismo que sus atajos.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Iniciar sesión en el blazer-server (guarda el JWT).
@@ -1037,9 +1086,29 @@ help-cmd-attach-title = /attach, /att
 help-cmd-attach-summary = Adjuntar imagen del portapapeles o ruta de archivo.
 help-cmd-attach-detail = Adjunta una imagen al siguiente mensaje. Sin argumentos pega del portapapeles; con una ruta carga desde archivo.
 
-help-cmd-revert-title = /revert, /rv
-help-cmd-revert-summary = Restaurar archivos a un snapshot anterior.
-help-cmd-revert-detail = Abre un selector que muestra snapshots de archivos disponibles. Selecciona uno para restaurar los archivos modificados a su estado anterior.
+help-cmd-rewind-title = /rewind, /revert, /rv
+help-cmd-rewind-summary = Volver a un mensaje: cortar la conversación ahí y, si quieres, los archivos.
+help-cmd-rewind-detail = Abre la lista de mensajes de esta sesión, del más nuevo al más viejo. Al elegir uno, pregunta qué vuelve atrás: «solo la conversación» quita ese mensaje y todos los siguientes; «la conversación y los archivos» hace lo mismo y además devuelve los archivos al estado que tenían en ese momento (la última instantánea tomada antes del mensaje; las instantáneas las guarda el agente antes de cada edición); «solo los archivos» devuelve los archivos y deja la conversación entera. Si la sesión no tocó ningún archivo, o no hay instantánea tan atrás, la conversación se corta igual y el aviso lo dice. `/revert` y `/rv` hacen lo mismo.
+
+help-cmd-fork-title = /fork
+help-cmd-fork-summary = Copiar esta sesión en otra nueva, dejando esta intacta.
+help-cmd-fork-detail = Crea una sesión nueva con un id nuevo y copia en ella el historial, el título y los ajustes (modelo, proveedor, modo, pensamiento) de la que tienes delante, y la abre. La original se queda como está, en la lista de sesiones. Con `/fork <nombre>` la copia nace con ese título, fijado para que el titulado automático no lo pise. No es `/rewind`: el punto de partida es el final de ahora, no un mensaje anterior.
+
+help-cmd-tools-title = /tools
+help-cmd-tools-summary = Los interruptores de herramientas, en un panel.
+help-cmd-tools-detail =
+    `/tools` junta los interruptores que estaban en órdenes sueltas:
+    `/tools computer-use` (también `/computer-use`) enciende o apaga ratón,
+    teclado y capturas; `/tools browser` (también `/browser`) el navegador;
+    `/tools extras` (también `/extras`) los conectores (YouTube);
+    `/tools thinking` (también `/thinking`) el bloque de pensamiento; y
+    `/tools coauthor` (también `/coauthor`) la firma de commits como Blazer.
+    Sin argumentos abre el panel, donde se cambian con Enter; una `/tools` sola
+    no manda nada al modelo.
+
+help-cmd-coauthor-title = /coauthor
+help-cmd-coauthor-summary = Firmar los commits como Blazer (encendido por defecto).
+help-cmd-coauthor-detail = Elige si los commits que hace la herramienta `git` en esta sesión llevan la línea `Co-Authored-By: Blazer`. Viene encendido; `/coauthor off` lo apaga solo para esta sesión y `/coauthor on` lo vuelve a encender, sin argumento dice cómo está. El ajuste es de la sesión: se guarda con ella y se respeta al reabrirla, y no toca `BLAZER_COAUTHOR`, que sigue siendo el valor por defecto del resto de agentes. También está en el panel de `/tools`.
 
 help-cmd-ask-title = /ask, /a
 help-cmd-ask-summary = Consultar a un oráculo (subagente) sin escribir la tool call.
@@ -1072,16 +1141,16 @@ help-cmd-rename-title = /rename, /rn
 help-cmd-rename-summary = Renombrar la sesión actual (fijo, no se sobreescribe).
 help-cmd-rename-detail = Establece un título permanente para la sesión actual. El título se almacena y no se sobreescribe con títulos auto-generados.
 
-help-cmd-skills-title = /sk
-help-cmd-skills-summary = Activar o desactivar las skills del agente (solo /sk; sin argumento: estado actual).
-help-cmd-skills-detail = /sk on vuelve a inyectar el índice de skills en el system prompt. /sk off lo quita entero: el agente no ve el índice, así que no sabe que existen skills ni puede invocarlas — no es un filtro, es ceguera total. El ajuste se guarda en [ui] skills_enabled de blazer-client.toml y se aplica en el turno siguiente, sin reiniciar. /skill y /skills listan y gestionan las propuestas de skill; este interruptor es solo /sk.
+help-cmd-sk-title = /sk
+help-cmd-sk-summary = Activar o desactivar las skills del agente (solo /sk; sin argumento: estado actual).
+help-cmd-sk-detail = /sk on vuelve a inyectar el índice de skills en el system prompt. /sk off lo quita entero: el agente no ve el índice, así que no sabe que existen skills ni puede invocarlas — no es un filtro, es ceguera total. El ajuste se guarda en [ui] skills_enabled de blazer-client.toml y se aplica en el turno siguiente, sin reiniciar. `/skills pending` lista las propuestas de esta sesión (también `/skill`); este interruptor es `/sk`, o `/skills on` y `/skills off`.
 help-cmd-exa-title = /exa
 help-cmd-exa-summary = Gestionar la API key de Exa (set, clear, status).
 help-cmd-exa-detail = Subcomandos: set <key> (guarda la key), clear (elimina la key), status (muestra la key enmascarada). Exa se usa para búsqueda y recuperación web.
 
 help-cmd-status-title = /status, /st
 help-cmd-status-summary = Detalle de la sesión: contexto, ventanas y caché.
-help-cmd-status-detail = Abre un modal con el retrato de la sesión actual: modelo y proveedor, carpeta e id, cuánto contexto se está usando (la cifra real de la API o una estimación) y su desglose por categorías, cuánto falta hasta la compactación, las ventanas de suscripción con lo que queda en cada una, y el estado de la caché de esta sesión. A diferencia de /usage, no habla de dinero.
+help-cmd-status-detail = Abre un modal con el retrato de la sesión actual: modelo y proveedor, carpeta e id, cuánto contexto se está usando (la cifra real de la API o una estimación) y su desglose por categorías, cuánto falta hasta la compactación, las ventanas de suscripción con lo que queda en cada una, y el estado de la caché de esta sesión. A diferencia de /usage, no habla de dinero.\n`/status` es además la familia del estado y el gasto: `/status usage`, `/status cost` y `/status recap` hacen lo mismo que sus atajos.
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Resumen de dónde lo dejaste.
 help-cmd-recap-detail = Pone en el chat una tarjeta corta con la meta de la conversación, lo que ya se ha avanzado, lo que está atascado y el siguiente paso. La escribe un modelo barato en una llamada aparte, así que no gasta contexto del agente ni aparece en lo que el modelo principal lee. El modelo es el que fijes en /models (hueco «Recap»); si no hay ninguno, el más barato de pago de tu proveedor, o el activo con un transcript corto. Con OpenRouter u OpenCode, que mezclan modelos gratuitos y de calidad desigual, no elige por ti: te avisa y espera a que fijes uno. Sale sola al reabrir una sesión tras cerrar la TUI (con un «Generando recap…» mientras llega, y reutilizando el último guardado si la conversación no ha avanzado); con la TUI abierta no salta nunca sola.
@@ -1570,7 +1639,17 @@ todo-cmd-usage = Uso: `/todo`, `/todo release [Lx]`, `/todo delete Lx`.
 queue-already-empty = La cola ya estaba vacía.
 
 cmddesc-skill = Skills propuestas en esta sesión: guardar o descartar
-help-cmd-skill-title = /skill, /skills
+help-cmd-skills-title = /skills
+help-cmd-skills-summary = Las órdenes de skills: las propuestas y el interruptor.
+help-cmd-skills-detail =
+    `/skills` junta las dos cosas que había sueltas y con nombres confundibles:
+    `/skills pending` (también `/skill`) enseña las skills que Blazer ha
+    propuesto en esta sesión, para guardarlas o descartarlas;
+    `/skills on` y `/skills off` (también `/sk on` y `/sk off`) encienden o
+    apagan las skills del agente, y `/sk` sin argumentos dice cómo están.
+    Una `/skills` sola enseña esta lista y no manda nada al modelo.
+
+help-cmd-skill-title = /skill
 help-cmd-skill-summary = Las skills que Blazer propone en esta sesión.
 help-cmd-skill-detail = Al acabar un turno con trabajo, Blazer puede proponer guardar lo aprendido como skill. No se guarda nada hasta que aceptas: `/skill si` guarda la última propuesta tal cual, `/skill no` la descarta y `/skill` las lista con su id (`/skill si P2` para una concreta). También puedes decírselo al agente («sí, guárdala»). Si sigues sin mencionarla, no se guarda, pero queda en la lista de esta sesión.
 skill-proposal-notice = 💡 Propuesta de skill { $id }: **{ $name }** — { $description }. Solo se guarda si aceptas: `/skill si` · `/skill no`, o díselo al agente.
@@ -1613,6 +1692,9 @@ swarm-msg-mode-if-idle = mensaje: despierta al destinatario si está parado
 swarm-msg-mode-interrupt = aviso urgente: interrumpe lo que hace el destinatario
 
 prompt-commands-intro = Órdenes que la persona puede escribir en la TUI. Tú no puedes ejecutarlas: si su mensaje parece una orden que no existe o está mal escrita, dile cuál quería decir y qué hace, y que la escriba para ejecutarla.
+cmd-family-unknown = No conozco «{ $word }» dentro de /{ $family }. Esto es lo que hay:
+cmd-family-list = Órdenes de /{ $family } (se escriben /{ $family } <orden>):
+cmd-family-line =   /{ $family } { $sub } — { $desc }
 prompt-commands-needs-server = solo en modo servidor
 prompt-commands-next-turn = vale desde el siguiente turno
 prompt-commands-modes = Modos de sesión que acepta /mode: { $modes }. Cualquier otro valor es un error y no cambia nada.

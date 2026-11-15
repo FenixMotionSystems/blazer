@@ -22,7 +22,8 @@ use crate::tui::modals::{
     render_chatgpt_modal, render_effort_picker_modal, render_help_modal,
     render_image_preview_modal, render_mcp_action_picker_modal, render_mcp_registry_picker_modal,
     render_model_picker_modal, render_provider_custom_modal, render_provider_picker_modal,
-    render_revert_picker_modal, render_session_picker_modal, render_sync_modal,
+    render_rewind_picker_modal, render_session_picker_modal, render_sync_modal,
+    render_tools_modal,
     render_task_models_modal, render_theme_picker_modal,
 };
 use crate::tui::tools_ui::render_tool_modal;
@@ -540,8 +541,11 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         Some(AppModal::SwarmSpawnApproval(_)) => {
             render_swarm_spawn_approval_modal(f, app, &theme);
         }
-        Some(AppModal::RevertPicker(_)) => {
-            render_revert_picker_modal(f, app, &theme);
+        Some(AppModal::RewindPicker(_)) => {
+            render_rewind_picker_modal(f, app, &theme);
+        }
+        Some(AppModal::Tools(_)) => {
+            render_tools_modal(f, app, &theme);
         }
         Some(AppModal::AgentsList(_)) => {
             render_agents_list_modal(f, app, &theme);

@@ -168,7 +168,8 @@ impl App {
                         && y < region.rect.y + region.rect.height
                     {
                         let cmd_name = COMMANDS[*cmd_idx].name;
-                        self.execute_or_queue_command(format!("/{}", cmd_name));
+                        let spelling = self.command_menu_spelling(cmd_name);
+                        self.execute_or_queue_command(spelling);
                         if let Some(s) = self.active_session_mut() {
                             s.input.clear();
                             s.input_cursor = 0;

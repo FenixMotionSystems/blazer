@@ -473,10 +473,41 @@ mod tests {
         ));
     }
 
+    /// `/help` teaches the families: each one has an entry, its title names the
+    /// family, and its detail writes out every subcommand the table holds — so
+    /// the help cannot drift from `FAMILIES` without this failing.
+    #[test]
+    fn every_family_teaches_its_subcommands_in_the_help() {
+        let entries = crate::tui::modals::help_entries();
+        for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
+            for family in crate::tui::command_families::FAMILIES {
+                let title_key = format!("help-cmd-{}-title", family.name);
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.title_key == title_key)
+                    .unwrap_or_else(|| panic!("no help entry for /{}", family.name));
+                let title = crate::tui::i18n::t_simple(&lang, entry.title_key).to_string();
+                assert!(
+                    title.contains(&format!("/{}", family.name)),
+                    "/{} help entry does not name it: {title}",
+                    family.name
+                );
+                let detail = crate::tui::i18n::t_simple(&lang, entry.detail_key).to_string();
+                for sub in family.subcommands {
+                    assert!(
+                        detail.contains(sub.sub),
+                        "/{} {} is missing from the {lang} help: {detail}",
+                        family.name,
+                        sub.sub
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn clicking_a_concept_row_opens_its_detail() {
         use ratatui::layout::Rect;
-
         let mut app = App::default();
         app.open_help_modal();
         let Some(crate::tui::modals::AppModal::Help(m)) = app.modal.as_mut() else {

@@ -391,6 +391,30 @@ mod tests {
         }
     }
 
+    /// `/compact` has compacted in place since July; the description kept
+    /// promising a jump to a new session, so people looking for a fresh
+    /// conversation used it and got their history summarized instead.
+    #[test]
+    fn the_compact_description_does_not_promise_a_new_session() {
+        for lang in [lang_es(), lang_en()] {
+            let desc = t_simple(&lang, "cmddesc-compact");
+            assert!(
+                !desc.contains("nueva sesión") && !desc.contains("new session"),
+                "cmddesc-compact still promises a new session: {desc}"
+            );
+            let summary = t_simple(&lang, "help-cmd-compact-summary");
+            assert!(
+                !summary.contains("nueva sesión") && !summary.contains("new session"),
+                "help-cmd-compact-summary still promises a new session: {summary}"
+            );
+            let detail = t_simple(&lang, "help-cmd-compact-detail");
+            assert!(
+                !detail.contains("nueva sesión") && !detail.contains("new session"),
+                "help-cmd-compact-detail still promises a new session: {detail}"
+            );
+        }
+    }
+
     /// A substituted value must reach the screen (and the clipboard) as typed,
     /// with no invisible isolation marks around it.
     #[test]

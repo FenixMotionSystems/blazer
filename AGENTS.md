@@ -47,6 +47,42 @@ These tools never touch the user's files or run commands on the user's machine. 
 - `crates/blazer-runner` — the sandbox the server runs commands in.
 - `web/` — the web frontend.
 
+## Slash commands
+
+The TUI's orders live in one table, `COMMANDS` in
+`crates/blazer-client/src/tui/utils.rs`, and each row reaches a real handler.
+
+**One order per family.** Do not add a new order if it fits as a subcommand of
+one that already exists. Each new order costs a line in the coordinator's
+prompt on every request.
+
+| Family | Holds |
+|---|---|
+| `/session` | `new`, `sessions`, `rename`, `compact`, `clear`, `rewind`, `fork` |
+| `/model` | `model`, `models`, `effort`, `context`, `maxoutput`, `toolmode`, `generation` |
+| `/provider` | `provider`, `apiformat`, `key`, `search`, `exa`, `probe` |
+| `/server` | `server`, `login`, `link`, `sync`, `workspace` |
+| `/status` | `status`, `usage`, `cost`, `recap` |
+| `/skills` | `pending` (the proposals), `on` / `off` (the switch, `/sk`) |
+| `/tools` | `computer-use`, `browser`, `extras`, `thinking`, `coauthor` |
+
+Loose orders, which overlap with nothing: `/mode`, `/attach`, `/ask`, `/goal`,
+`/agents`, `/permisos`, `/todo`, `/theme`, `/lang`, `/help`, `/matrix`, `/mcp`.
+`/rewind` and `/fork` are shortcuts of `/session`.
+
+What follows from the rule:
+
+- The daily spells keep working on their own (`/new`, `/model`, `/effort`,
+  `/thinking`…), so nobody loses what is already in their fingers. A family name
+  with a subcommand (`/model effort high`) resolves to the same row as the
+  shortcut (`/effort high`); the family table is `FAMILIES` in
+  `crates/blazer-client/src/tui/command_families.rs`.
+- A family with no subcommand never reaches the model: it opens its selector or
+  lists its subcommands.
+- The coordinator's prompt section lists the families and the loose orders, not
+  the shortcuts. `/help` and the slash autocomplete teach each family's
+  subcommands.
+
 ## Working rules
 
 - Write the failing test before the code, and watch it fail.
