@@ -3674,6 +3674,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_result_wakes_the_parent_and_the_parent_finishes() {
+        // The core writes each sub-agent's sidecar under `blazer_dir()`, not
+        // under the host's sessions root. Without this guard the test wrote
+        // `sessions/subagent/<id>/agent.json` into the real ~/.blazer, and it
+        // failed now and then when another test moved HOME at the same time.
+        let _home = crate::tui::test_env::HomeGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let provider = RoutingProvider::new();
         let host = host_with(dir.path());
