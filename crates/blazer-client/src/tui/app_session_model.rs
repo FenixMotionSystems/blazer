@@ -506,18 +506,20 @@ mod tests {
 
     #[test]
     fn changing_a_sessions_model_or_provider_leaves_the_users_client_config_untouched() {
-        // Protect the REAL file: without a guard, the old `/model` path wrote
-        // `~/.blazer/client.toml` and a test changed Javiju's own model.
-        let home = crate::tui::test_env::HomeGuard::new();
-        let blazer = home.path().join(".blazer");
-        std::fs::create_dir_all(&blazer).unwrap();
-        let config_path = blazer.join("client.toml");
+        // Protect the REAL file: the old `/model` path wrote
+        // `~/.blazer/client.toml` and a test changed Javiju's own model. The
+        // path is overridden per-thread so a parallel test cannot create the
+        // file in this tempdir either.
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(".blazer/client.toml");
+        std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         let original = "[connection]\nmode = \"direct\"\nprovider = \"custom\"\nmodel = \"modelo-real\"\n";
         std::fs::write(&config_path, original).unwrap();
         let before = std::fs::read_to_string(&config_path).unwrap();
+        let _config_path =
+            crate::tui::config_paths::test_override::override_client_config_path(config_path.clone());
 
         let mut app = direct_app_with_connection();
-        app.ensure_session();
         app.set_model_for_current_connection("modelo-de-sesion");
         app.handle_command("/provider anthropic");
 
