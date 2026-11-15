@@ -43,29 +43,73 @@ const TRACE_LIMIT: usize = 5_000;
 #[derive(Clone, Debug)]
 pub struct RuntimePaths {
     pub dir: PathBuf,
+    /// Where the socket itself lives, when it is not `<dir>/host.sock`. A Unix
+    /// socket path holds ~108 bytes, so the real host puts it on a short path
+    /// derived from its folder instead of nesting it under that folder.
+    socket: Option<PathBuf>,
 }
 
 impl RuntimePaths {
     pub fn default_runtime() -> Self {
         if let Some(dir) = std::env::var_os("BLAZER_AGENTS_DIR") {
-            return Self {
-                dir: PathBuf::from(dir),
-            };
+            return Self::default_runtime_in(PathBuf::from(dir));
         }
         let base = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        Self::default_runtime_in(base.join(".blazer").join("agents"))
+    }
+
+    /// The host's own paths for an agents directory, socket included.
+    pub fn default_runtime_in(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        // The same folder must always yield the same socket, or a client would
+        // start a second host instead of talking to the running one.
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        #[cfg(unix)]
+        let socket = Some(short_socket_path(&dir));
+        #[cfg(not(unix))]
+        let socket = None;
+        Self { dir, socket }
+    }
+
+    /// An explicit directory, socket and all (tests, embedded hosts).
+    pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
         Self {
-            dir: base.join(".blazer").join("agents"),
+            dir: dir.into(),
+            socket: None,
         }
     }
 
-    pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
-    }
-
-    #[cfg(unix)]
     pub fn socket_path(&self) -> PathBuf {
-        self.dir.join("host.sock")
+        self.socket
+            .clone()
+            .unwrap_or_else(|| self.dir.join("host.sock"))
     }
+}
+
+/// A socket path short enough for the kernel (~108 bytes), for a host folder
+/// that can be as deep as the person's projects are: `blazer-<hash>.sock`
+/// under the session's runtime dir, or under a per-user temp dir when there is
+/// none. The hash is of the folder, so every client of one host agrees.
+#[cfg(unix)]
+fn short_socket_path(dir: &Path) -> PathBuf {
+    // FNV-1a: tiny, and the same on every platform and compiler version.
+    let hash = dir
+        .to_string_lossy()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .map(|path| path.join("blazer"))
+        .unwrap_or_else(|| {
+            // No session runtime dir: /tmp, per user, so two people on one
+            // machine never share a socket. `getuid` is safe here (it cannot
+            // fail and touches no memory).
+            std::env::temp_dir().join(format!("blazer-{}", unsafe { libc::getuid() }))
+        });
+    base.join(format!("{hash:016x}.sock"))
 }
 
 /// A start order, already normalized. Kept separate from `Request::Start` so
@@ -2863,13 +2907,26 @@ impl Listener {
         #[cfg(unix)]
         {
             let path = paths.socket_path();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "no pude crear la carpeta del socket en {}",
+                        parent.display()
+                    )
+                })?;
+            }
             // A socket left by a host that died is not a live host. Removing
             // it is what lets the next `blazer run` start one.
             if path.exists() {
                 let _ = std::fs::remove_file(&path);
             }
-            let inner = tokio::net::UnixListener::bind(&path)
-                .with_context(|| format!("no se pudo escuchar en {}", path.display()))?;
+            let inner = tokio::net::UnixListener::bind(&path).with_context(|| {
+                format!(
+                    "no se pudo escuchar en {} ({} bytes; un socket Unix no pasa de ~108)",
+                    path.display(),
+                    path.as_os_str().len()
+                )
+            })?;
             Ok(Self { inner, path })
         }
         #[cfg(windows)]
@@ -2980,10 +3037,33 @@ pub async fn ensure_host(paths: &RuntimePaths) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err(anyhow!(
-        "no pude arrancar el anfitrión de agentes en {}",
-        paths.dir.display()
-    ))
+    Err(anyhow!(host_start_error(paths)))
+}
+
+/// What to say when nothing answered: the folder, the socket that should have
+/// appeared under it, and the daemon's own last words. «no pude arrancar el
+/// anfitrión» alone left the person with nothing to act on.
+fn host_start_error(paths: &RuntimePaths) -> String {
+    let mut message = format!(
+        "no pude arrancar el anfitrión de agentes en {} (socket {})",
+        paths.dir.display(),
+        paths.socket_path().display()
+    );
+    let log = paths.dir.join("host.log");
+    if let Ok(text) = std::fs::read_to_string(&log) {
+        let tail: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .rev()
+            .take(3)
+            .collect();
+        if !tail.is_empty() {
+            let tail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+            message.push_str(&format!(": {tail}"));
+        }
+    }
+    message
 }
 
 fn spawn_host(paths: &RuntimePaths) -> Result<()> {
@@ -2996,7 +3076,16 @@ fn spawn_host(paths: &RuntimePaths) -> Result<()> {
         .env("BLAZER_AGENTS_DIR", &paths.dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        // The daemon's own words go to a log the failure can quote: with the
+        // output discarded, a socket it could not bind explained nothing.
+        .stderr(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(paths.dir.join("host.log"))
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null()),
+        );
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -3188,8 +3277,11 @@ async fn handle_connection(
             // handler with no further events parked forever in `recv()`, the
             // client count never fell, and the host never closed itself.
             let (mut reader, mut writer) = tokio::io::split(stream);
-            write_json(&mut writer, &Response::Ok).await?;
+            // Subscribe before anything is read or answered: a line emitted
+            // between the replay snapshot and the subscription would otherwise
+            // be in neither and reach nobody.
             let mut rx = host.subscribe();
+            write_json(&mut writer, &Response::Ok).await?;
             let mut seen = HashSet::new();
             for event in host.drain_stops(&names) {
                 seen.insert(event.seq);
@@ -5038,6 +5130,15 @@ mod tests {
         )
         .await
         .unwrap();
+        // The `Ok` is the host's promise that the stream is live: read it
+        // before starting anything, or the first lines can be emitted while
+        // the watch is still being set up.
+        for stream in [&mut first_stream, &mut second_stream] {
+            match next_response(&mut **stream).await.unwrap() {
+                Some(Response::Ok) => {}
+                other => panic!("unexpected watch answer: {other:?}"),
+            }
+        }
 
         let mut first_spec = spec(dir.path(), "primero");
         first_spec.name = Some("primero".into());
@@ -5189,6 +5290,78 @@ mod tests {
         );
         blocking.release();
         let _ = host.stop(&live_name);
+    }
+
+    /// Encargo 44, punto 6: a Unix socket path holds ~108 bytes, and a host
+    /// folder nested deep enough made the bind fail with nothing but «no pude
+    /// arrancar el anfitrión». The socket now lives on a short path derived
+    /// from that folder, so a long one works like any other.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_folder_whose_path_is_long_still_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        // ~200 bytes before the socket name: the old layout could not bind.
+        let mut long = dir.path().to_path_buf();
+        for step in 0..8 {
+            long.push(format!("carpeta-larga-{step}-xxxxxxxxxxxxxxxxxxxx"));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        assert!(
+            long.join("host.sock").as_os_str().len() > 108,
+            "the test folder must be long enough to have failed before"
+        );
+
+        let paths = RuntimePaths::default_runtime_in(&long);
+        assert!(
+            paths.socket_path().as_os_str().len() < 108,
+            "the socket must live on a short path: {:?}",
+            paths.socket_path()
+        );
+        // Stable: a second client of the same folder must find the same socket.
+        assert_eq!(
+            paths.socket_path(),
+            RuntimePaths::default_runtime_in(&long).socket_path()
+        );
+
+        let host = host_with(dir.path());
+        let shutdown = CancellationToken::new();
+        let server_host = host.clone();
+        let server_paths = paths.clone();
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            serve(server_paths, server_host, server_shutdown, false).await
+        });
+        let mut ready = false;
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "a long host folder must still be reachable");
+        match request(&paths, &Request::List).await.unwrap() {
+            Response::Agents { .. } => {}
+            other => panic!("a long folder must answer like any other: {other:?}"),
+        }
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    /// The failure has to say what went wrong, not only that nothing started.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_that_will_not_start_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("host.log"), "bind: path too long\n").unwrap();
+        let paths = RuntimePaths::default_runtime_in(dir.path());
+        let message = host_start_error(&paths);
+        assert!(message.contains(&dir.path().display().to_string()));
+        assert!(message.contains(&paths.socket_path().display().to_string()));
+        assert!(
+            message.contains("path too long"),
+            "the daemon's own words must reach the person: {message}"
+        );
     }
 
     /// Encargo 44, punto 3: a full context used to kill the agent — the stop
