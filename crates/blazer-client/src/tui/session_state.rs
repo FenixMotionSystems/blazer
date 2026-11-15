@@ -121,6 +121,13 @@ pub struct TuiSessionState {
     /// A wakeable durable event arrived while this session was busy. The host
     /// rechecks the mailbox after the turn finishes instead of cancelling it.
     pub mailbox_wake_pending: bool,
+    /// Notes a tool left for this session's next turn, queued because the
+    /// agent that owned the tool has been torn down since (a SuperShell waiting
+    /// for input, a watch pattern matching). The TUI builds a new agent per
+    /// turn, so the channel such a tool holds is dead by the time it asks for
+    /// one: the words travel here instead, and go in on the runtime channel
+    /// before that turn's first call.
+    pub pending_runtime_notes: Vec<String>,
     /// Authoritative lifecycle projection for swarm UI labels.
     pub swarm_lifecycle: Option<blazer_core::AgentLifecycleStatus>,
     pub swarm_lifecycle_reason: Option<String>,
@@ -188,6 +195,7 @@ impl TuiSessionState {
             todos: Vec::new(),
             sub_agent_turn_active: false,
             mailbox_wake_pending: false,
+            pending_runtime_notes: Vec::new(),
             swarm_lifecycle: None,
             swarm_lifecycle_reason: None,
         }

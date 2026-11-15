@@ -108,6 +108,7 @@ impl App {
         let mut output_lines = vec![];
         let mut is_diff = false;
         let mut is_creation = false;
+        let mut output_markdown = false;
 
         if let Some(result) = &tool.result {
             match tool.tool_name.as_str() {
@@ -166,6 +167,14 @@ impl App {
                 "swarm_message" | "sub_agent_inject" => {
                     output_lines = super::swarm_message_card::modal_lines(&self.lang, tool);
                 }
+                // The report of an agent IS markdown: the subagent prompts ask
+                // for headings, lists and tables, and reading them as raw
+                // syntax makes the most important output of a swarm the least
+                // readable. Its own arm, not a guess from the text.
+                "sub_agent_result" | "swarm_member_result" => {
+                    output_markdown = true;
+                    output_lines = result.output.lines().map(|s| s.to_string()).collect();
+                }
                 _ => {
                     // Generic tools: JSON payloads render with real line
                     // breaks (humanize), plain text passes through untouched.
@@ -190,6 +199,7 @@ impl App {
             left_lines,
             right_lines,
             output_lines,
+            output_markdown,
             is_diff,
             is_creation,
         }));
