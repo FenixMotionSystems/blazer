@@ -422,6 +422,12 @@ pub fn resolve_agent_runtime(
         );
     }
 
+    // The child's prompt is its TYPE's, never the parent turn's. The parent
+    // turn's text is the coordinator's own: the app instructions its surface
+    // added and, in the TUI, the list of slash commands the person can type.
+    // Inheriting that into a child would spend ~1k tokens per request on
+    // orders it has no composer to run — so the builtin role below always
+    // replaces it, and a type without a role gets no parent text either.
     let mut system_prompt = parent.system_prompt.clone().unwrap_or_default();
     let mut system_prompt_source = if parent.system_prompt.is_some() {
         RuntimeValueSource::ParentTurn
@@ -1450,6 +1456,34 @@ provider = "local"
         assert_eq!(
             resolved.provenance.context_window_tokens,
             RuntimeValueSource::ProviderDefault
+        );
+    }
+
+    /// The TUI's agent carries a turn prompt of its own — the list of slash
+    /// commands the person can type is the biggest part of it — and it is the
+    /// parent turn every child is resolved against. A subagent has no composer,
+    /// so a list of orders it cannot run is pure cost on every child request:
+    /// the child speaks with its agent type's role prompt instead.
+    #[test]
+    fn a_child_runtime_gets_its_own_role_prompt_and_not_the_parents_turn_prompt() {
+        let mut parent = runtime_fixture();
+        parent.system_prompt = Some(
+            "TUI BASE\n\nCommands the person can type in the TUI:\n- /help — this list\n- /mode — switch mode"
+                .to_string(),
+        );
+
+        let resolved =
+            resolve_agent_runtime(&parent, &execute_definition(), None, None, None).unwrap();
+
+        assert!(
+            resolved.system_prompt.contains("EXECUTE agent"),
+            "the child speaks with the role of its own type: {:?}",
+            resolved.system_prompt
+        );
+        assert!(
+            !resolved.system_prompt.contains("Commands the person can type"),
+            "the coordinator's turn prompt must not ride along into a child: {:?}",
+            resolved.system_prompt
         );
     }
 }
