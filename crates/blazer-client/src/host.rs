@@ -1169,7 +1169,7 @@ impl Host {
         let mut out = Vec::new();
         for slot in state.agents.values_mut() {
             let mut kept = VecDeque::new();
-            let mut crash_cleared = false;
+            let mut changed = false;
             while let Some(event) = slot.stops.pop_front() {
                 if filter
                     .as_ref()
@@ -1177,8 +1177,8 @@ impl Host {
                 {
                     if matches!(&event.body, StopKind::Crashed { .. }) {
                         slot.crash_pending = false;
-                        crash_cleared = true;
                     }
+                    changed = true;
                     out.push(event);
                 } else {
                     // A watch narrowed to other names must not eat this stop.
@@ -1186,7 +1186,7 @@ impl Host {
                 }
             }
             slot.stops = kept;
-            if crash_cleared {
+            if changed {
                 self.persist_slot(slot);
             }
         }
@@ -3396,6 +3396,21 @@ mod tests {
             StopKind::Finished { report } => assert_eq!(report.response, "sobrevive"),
             other => panic!("expected finished, got {other:?}"),
         }
+        // Once delivered, the stop is gone from the record too: a later host
+        // must not announce it again.
+        let agent = restarted
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == "agente-1")
+            .expect("listed");
+        let raw = std::fs::read_to_string(
+            state
+                .join("agents")
+                .join(format!("{}.json", agent.session_id)),
+        )
+        .unwrap();
+        let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(record["pending_stops"], serde_json::json!([]));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
