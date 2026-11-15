@@ -1,12 +1,20 @@
 use anyhow::Result;
+use blazer_common::remote_sign::Coauthor;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use tracing::warn;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GithubCredentials {
     pub login: String,
+    /// GitHub's numeric id for the account. Kept because the person's noreply
+    /// address — what a remote commit needs to credit them — is
+    /// `<id>+<login>@users.noreply.github.com`. Accounts connected before it
+    /// was kept load with `None` and ask `/user` for it once.
+    #[serde(default)]
+    pub id: Option<u64>,
     pub avatar_url: Option<String>,
     pub access_token: String,
     pub scopes: String,
@@ -34,6 +42,7 @@ pub struct AccessTokenResponse {
 #[derive(Clone, Debug, Deserialize)]
 pub struct GithubUser {
     pub login: String,
+    pub id: u64,
     pub avatar_url: Option<String>,
 }
 
@@ -101,6 +110,38 @@ impl GithubState {
             .values()
             .find(|a| a.login.eq_ignore_ascii_case(owner))
             .or_else(|| self.accounts.values().min_by(|a, b| a.login.cmp(&b.login)))
+    }
+
+    /// The person to credit as co-author of a commit made in `repo_url`: the
+    /// account the repo was cloned with, named by its noreply address.
+    ///
+    /// An account stored before the id was kept asks GitHub for it once, here,
+    /// and the answer stays with the account — the hook that writes the trailer
+    /// is a file in the clone and calls nobody. If the account cannot be asked,
+    /// there is no co-author: Blazer signs alone rather than credit a stranger.
+    pub async fn coauthor_for_repo(&mut self, repo_url: &str) -> Option<Coauthor> {
+        let login = self.account_for_repo(repo_url)?.login.clone();
+        let id = match self.accounts.get(&login)?.id {
+            Some(id) => id,
+            None => {
+                let token = self.accounts.get(&login)?.access_token.clone();
+                let user = match fetch_user(&token).await {
+                    Ok(user) => user,
+                    Err(e) => {
+                        warn!("github: cannot ask /user for {login}'s id: {e}");
+                        return None;
+                    }
+                };
+                if let Some(account) = self.accounts.get_mut(&login) {
+                    account.id = Some(user.id);
+                }
+                if let Err(e) = self.save() {
+                    warn!("github: cannot keep {login}'s id with the account: {e}");
+                }
+                user.id
+            }
+        };
+        Some(Coauthor::new(login, id))
     }
 }
 
@@ -214,6 +255,7 @@ mod tests {
                 login.to_string(),
                 GithubCredentials {
                     login: login.to_string(),
+                    id: None,
                     avatar_url: None,
                     access_token: format!("token-of-{login}"),
                     scopes: "repo".into(),
@@ -222,6 +264,52 @@ mod tests {
             );
         }
         state
+    }
+
+    // The person who cloned is the co-author, named with GitHub's noreply
+    // address: `<id>+<login>@users.noreply.github.com`, which needs nobody's
+    // real address. The id came with the account, so this asks nobody anything.
+    #[tokio::test]
+    async fn the_person_who_cloned_is_the_coauthor_with_the_noreply_address() {
+        let mut state = state_with(&["FenixMotionSystems"]);
+        state.accounts.get_mut("FenixMotionSystems").unwrap().id = Some(98765);
+        let coauthor = state
+            .coauthor_for_repo("https://github.com/javiju555/repo.git")
+            .await
+            .expect("a connected account is the co-author");
+        assert_eq!(coauthor.login, "FenixMotionSystems");
+        assert_eq!(coauthor.email(), "98765+FenixMotionSystems@users.noreply.github.com");
+    }
+
+    // No connected account: Blazer signs the commit alone. An invented
+    // co-author would credit a stranger.
+    #[tokio::test]
+    async fn no_connected_account_means_no_coauthor() {
+        let mut state = state_with(&[]);
+        assert!(state
+            .coauthor_for_repo("https://github.com/a/b.git")
+            .await
+            .is_none());
+        // Not even for a repo of another host, where no GitHub token is used.
+        let mut state = state_with(&["FenixMotionSystems"]);
+        assert!(state
+            .coauthor_for_repo("https://gitlab.com/a/b.git")
+            .await
+            .is_none());
+    }
+
+    // Accounts stored before the id was kept (everyone connected so far) must
+    // still load: dropping them would sign their commits with no co-author at
+    // all, and re-connecting a device flow is a trip to GitHub.
+    #[test]
+    fn an_account_stored_before_ids_existed_still_loads() {
+        let creds: GithubCredentials = serde_json::from_str(
+            r#"{"login":"FenixMotionSystems","avatar_url":null,"access_token":"t","scopes":"repo",
+                "stored_at":"2026-11-01T00:00:00Z"}"#,
+        )
+        .expect("an old account file");
+        assert_eq!(creds.login, "FenixMotionSystems");
+        assert_eq!(creds.id, None);
     }
 
     #[test]

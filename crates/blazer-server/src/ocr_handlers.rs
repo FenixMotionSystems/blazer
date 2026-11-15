@@ -1194,17 +1194,26 @@ pub(crate) async fn handle_workspace_manage_tool(
             let branch = args.get("branch").and_then(|v| v.as_str());
             // The token stays on this side: the runner injects it into the one
             // git command and never writes it into the workspace.
-            let account = state
-                .github
-                .read()
-                .await
+            let mut github = state.github.write().await;
+            let account = github
                 .account_for_repo(repo_url)
                 .map(|a| (a.login.clone(), a.access_token.clone()));
+            // The commits made in the clone credit the person who cloned it,
+            // and the repo is prepared for that inside the jail — a commit
+            // here comes from workspace_exec, so it cannot be signed where the
+            // command is written.
+            let coauthor = github.coauthor_for_repo(repo_url).await;
+            drop(github);
             let login = account.as_ref().map(|(login, _)| login.as_str());
             let token = account.as_ref().map(|(_, token)| token.as_str());
             let is_github = repo_url.contains("://github.com/");
             match crate::runner::clone_repo_into_workspace(
-                base_url, &workspace, repo_url, token, branch,
+                base_url,
+                &workspace,
+                repo_url,
+                token,
+                branch,
+                coauthor.as_ref(),
             )
             .await
             {

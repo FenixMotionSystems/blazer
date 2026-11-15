@@ -13,8 +13,8 @@ use tracing::{info, warn};
 use blazer_core::protocol::HostMessage;
 
 use blazer_common::{
-    build_system_prompt_with_workspace, llm::create_provider, llm::ProviderConfig,
-    PromptExecutionMode, PromptWorkload,
+    build_system_prompt_with_workspace, llm::create_provider, llm::ProviderConfig, remote_sign,
+    remote_sign::Coauthor, PromptExecutionMode, PromptWorkload,
 };
 use blazer_core::{AgentBuilder, WorkspaceChangeHook};
 
@@ -197,6 +197,35 @@ fn agent_error_text(provider_label: &str, message: &str) -> String {
     format!("Agent error (provider: {provider_label}): {message}")
 }
 
+/// The one `/exec` that prepares a coder job's clone inside the jail: the
+/// commit signature, GitHub auth for `git push`, the agent's branch, and
+/// `GH_TOKEN` for `gh`.
+///
+/// The signature is the same preparation the web chat's clone gets (see
+/// `blazer_common::remote_sign`), because a coder job commits through `bash`
+/// and the git tool alike.
+fn in_jail_setup_command(
+    repo_dir: &str,
+    branch: &str,
+    extra_header: &str,
+    token: &str,
+    coauthor: Option<&Coauthor>,
+) -> String {
+    let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    format!(
+        "cd {repo} \
+         && {signing} \
+         && git config http.https://github.com/.extraHeader {hdr} \
+         && git checkout -b {branch} \
+         && printf 'export GH_TOKEN=%s\\n' {tok} >> \"$HOME/.bash_profile\"",
+        repo = sq(repo_dir),
+        signing = remote_sign::setup_script(repo_dir, coauthor),
+        hdr = sq(extra_header),
+        branch = sq(branch),
+        tok = sq(token),
+    )
+}
+
 pub async fn launch_coder_job(
     state: Arc<AppState>,
     session_id: String,
@@ -211,6 +240,16 @@ pub async fn launch_coder_job(
     let project_slug = crate::runner::project_scope_for_session(&state.config, &session_id);
     let agent_branch = format!("blazer-auto-{}", job_id.chars().take(8).collect::<String>());
     let (progress_tx, progress_rx) = broadcast::channel::<String>(512);
+
+    // Who the commits credit: the account that clones the repo, which is also
+    // the one whose token the job gets. No account, no co-author — Blazer then
+    // signs alone instead of crediting a stranger.
+    let coauthor = {
+        let mut github = state.github.write().await;
+        github
+            .coauthor_for_repo(&format!("https://github.com/{repo}.git"))
+            .await
+    };
 
     // Interactive control handles (Stop / clarify / answer-question). The job
     // keeps the senders; the receivers are moved into the agent loop.
@@ -271,6 +310,7 @@ pub async fn launch_coder_job(
             cancel,
             injection_rx,
             host_rx,
+            coauthor,
         )
         .await
         {
@@ -316,6 +356,7 @@ async fn run_coder_job_pipeline(
     cancel: CancellationToken,
     injection_rx: mpsc::UnboundedReceiver<String>,
     host_rx: mpsc::UnboundedReceiver<HostMessage>,
+    coauthor: Option<Coauthor>,
 ) -> Result<()> {
     info!("Starting Coder Job: {} -> {}", repo, agent_branch);
 
@@ -345,12 +386,15 @@ async fn run_coder_job_pipeline(
     .context("failed to create the runner workspace")?;
 
     // Clone the base branch (auth injected in-jail, transient — see clone.rs).
+    // The commit signature is prepared below, with the branch, so this clone
+    // takes no coauthor: the setup step is the one place that names it.
     crate::runner::clone_repo_into_workspace(
         &base_url,
         &ws_id,
         &clean_url,
         Some(&token),
         Some(&base_branch),
+        None,
     )
     .await
     .context("Failed to clone repository. Check branch name or permissions.")?;
@@ -358,7 +402,11 @@ async fn run_coder_job_pipeline(
     // The repo on the SHARED volume (same path in server + runner).
     let repo_dir = PathBuf::from(format!("/workspaces/{ws_id}/repo/{repo_name}"));
 
-    // 2. Set up auth + the agent's working branch INSIDE the jail (one /exec):
+    // 2. Set up the commit signature, auth and the agent's working branch
+    // INSIDE the jail (one /exec):
+    //   - the repo's identity and the co-author hook (Blazer is the author, the
+    //     person who launched the job the co-author — GitHub lists only authors
+    //     under Contributors),
     //   - git `extraHeader` (Basic) in the repo config so `git push` authenticates,
     //   - the agent branch (cut from the cloned base branch),
     //   - GH_TOKEN exported in the jail's login profile so the agent's `gh pr
@@ -371,17 +419,12 @@ async fn run_coder_job_pipeline(
     // sourced by every later command the agent runs. The token lives in the jail
     // (accepted with the gh-in-image choice) — the workspace is isolated/ephemeral.
     let (_hdr_key, hdr_val) = git_auth_config(&token);
-    let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-    let setup_cmd = format!(
-        "cd {repo} \
-         && git config user.email coder@blazer.local && git config user.name 'Blazer Coder' \
-         && git config http.https://github.com/.extraHeader {hdr} \
-         && git checkout -b {branch} \
-         && printf 'export GH_TOKEN=%s\\n' {tok} >> \"$HOME/.bash_profile\"",
-        repo = sq(&repo_dir.to_string_lossy()),
-        hdr = sq(&hdr_val),
-        branch = sq(&agent_branch),
-        tok = sq(&token),
+    let setup_cmd = in_jail_setup_command(
+        &repo_dir.to_string_lossy(),
+        &agent_branch,
+        &hdr_val,
+        &token,
+        coauthor.as_ref(),
     );
     // No cwd: the command cds to an absolute repo path of its own.
     crate::runner::exec_in_workspace(&base_url, &ws_id, "git_lab", &setup_cmd, None)
@@ -1073,5 +1116,65 @@ mod agent_error_text_tests {
         );
         assert!(text.contains("opencode-go"), "{text}");
         assert!(text.contains("Missing API key"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod setup_command_tests {
+    use super::in_jail_setup_command;
+    use blazer_common::remote_sign::Coauthor;
+
+    // A coder job's commits are Blazer's, with the person who launched the job
+    // as co-author. `coder@blazer.local` — an address no GitHub account answers
+    // to — is gone, and the signing travels with the branch setup so there is
+    // one place that names it.
+    #[test]
+    fn the_coder_setup_signs_as_blazer_with_the_person_as_coauthor() {
+        let person = Coauthor::new("FenixMotionSystems", 42);
+        let cmd = in_jail_setup_command(
+            "/workspaces/ws1/repo/app",
+            "blazer-auto-abc12345",
+            "Authorization: Basic aGRy",
+            "ghp_tok",
+            Some(&person),
+        );
+        assert!(cmd.contains("user.name 'Blazer'"), "{cmd}");
+        assert!(
+            cmd.contains("user.email 'blazer@fenixmotionsystems.com'"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("prepare-commit-msg"), "{cmd}");
+        assert!(
+            cmd.contains("Co-Authored-By: FenixMotionSystems <42+FenixMotionSystems@users.noreply.github.com>"),
+            "{cmd}"
+        );
+        assert!(!cmd.contains("coder@blazer.local"), "{cmd}");
+        assert!(!cmd.contains("Blazer Coder"), "{cmd}");
+        // Still sets up what it did before: branch, push credential, gh token.
+        assert!(
+            cmd.contains("git checkout -b 'blazer-auto-abc12345'"),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("git config http.https://github.com/.extraHeader"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("export GH_TOKEN=%s\\n' 'ghp_tok'"), "{cmd}");
+    }
+
+    // Without a connected account the job still runs: Blazer signs alone, and
+    // no hook is written, so no invented co-author ends up in the commits.
+    #[test]
+    fn without_a_known_person_the_coder_signs_alone() {
+        let cmd = in_jail_setup_command(
+            "/workspaces/ws1/repo/app",
+            "blazer-auto-abc12345",
+            "Authorization: Basic aGRy",
+            "ghp_tok",
+            None,
+        );
+        assert!(cmd.contains("user.name 'Blazer'"), "{cmd}");
+        assert!(!cmd.contains("prepare-commit-msg"), "{cmd}");
+        assert!(!cmd.contains("Co-Authored-By:"), "{cmd}");
     }
 }
