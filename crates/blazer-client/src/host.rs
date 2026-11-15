@@ -596,6 +596,10 @@ struct PersistedAgent {
     last_prompt: String,
     #[serde(default)]
     crash_pending: bool,
+    /// Stops not yet handed to a `watch`/`wait`. Persisted so a host that
+    /// closes between the stop and the next client does not lose it.
+    #[serde(default)]
+    pending_stops: Vec<StopEvent>,
 }
 
 fn records_dir(state_dir: &Path) -> PathBuf {
@@ -623,6 +627,7 @@ fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
         wait_replies: slot.spec.wait_replies,
         last_prompt: slot.spec.prompt.clone(),
         crash_pending: slot.crash_pending,
+        pending_stops: slot.stops.iter().cloned().collect(),
     };
     // Atomic replace: a host killed mid-write must never leave half a record.
     // The session id is a UUID and is the only part of the filename.
@@ -759,11 +764,16 @@ impl Host {
     /// recent agents stay in the map for `list`, so `is_empty` is not the
     /// right question for "may the host close?": it would keep the process
     /// alive forever after the first run.
+    ///
+    /// Written as "no slot is in a non-terminal state" rather than a positive
+    /// list of live statuses: a slot is inserted as `running` before any
+    /// client can leave, and an unexpected future status must keep the host
+    /// up, not close it with an agent mid-flight.
     pub fn is_idle(&self) -> bool {
         !self.lock().agents.values().any(|slot| {
-            matches!(
+            !matches!(
                 slot.summary.status.as_str(),
-                "queued" | "running" | "waiting_permission" | "waiting_question"
+                "finished" | "stopped" | "crashed" | "error" | "budget" | "context_full"
             )
         })
     }
@@ -794,6 +804,11 @@ impl Host {
                     record.status.clone()
                 };
                 let crash_pending = live || record.crash_pending;
+                let mut stops: VecDeque<StopEvent> = record.pending_stops.clone().into();
+                let has_crash_stop = stops
+                    .iter()
+                    .any(|event| matches!(&event.body, StopKind::Crashed { .. }));
+                let need_crash_announce = (live || record.crash_pending) && !has_crash_stop;
                 if let Some(number) = record
                     .name
                     .strip_prefix("agente-")
@@ -832,7 +847,7 @@ impl Host {
                         cancel: CancellationToken::new(),
                         host_tx: None,
                         pending: None,
-                        stops: VecDeque::new(),
+                        stops,
                         trace: Vec::new(),
                         tool_args: HashMap::new(),
                         write_paths: Vec::new(),
@@ -848,7 +863,7 @@ impl Host {
                         crash_pending,
                     },
                 );
-                if crash_pending {
+                if need_crash_announce {
                     announce.push((record.name.clone(), live));
                 }
             }
@@ -1314,9 +1329,8 @@ impl Host {
             slot.forced_stop = None;
             slot.finished_turn = false;
             slot.host_tx = None;
-            let mut spec = slot.spec.clone();
-            spec.prompt = message.to_string();
-            spec
+            slot.spec.prompt = message.to_string();
+            slot.spec.clone()
         };
         {
             let mut state = self.lock();
@@ -2706,6 +2720,27 @@ pub async fn serve(
     let listener = Listener::bind(&paths)?;
     let clients = Arc::new(AtomicUsize::new(0));
     let idle = Arc::new(tokio::sync::Notify::new());
+    // The connection tasks also notify when the last client leaves, but an
+    // agent can finish while no client is connected: without this watchdog
+    // the host would sit in `accept()` forever. It also closes the window
+    // between `Start` inserting a running slot and the next client arriving.
+    let watchdog = {
+        let host = Arc::clone(&host);
+        let clients = Arc::clone(&clients);
+        let idle = Arc::clone(&idle);
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                if exit_when_idle && host.is_idle() && clients.load(Ordering::SeqCst) == 0 {
+                    idle.notify_one();
+                }
+            }
+        })
+    };
     loop {
         let accepted = tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -2748,6 +2783,7 @@ pub async fn serve(
             }
         });
     }
+    watchdog.abort();
     Ok(())
 }
 
@@ -3324,6 +3360,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_finished_stop_survives_the_host_that_produced_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_state_dir(&state),
+        );
+        let provider = ScriptedProvider::new(vec![text("sobrevive")]);
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+        // Let it finish without draining the stop, as a client that closed
+        // before opening `watch` would.
+        for _ in 0..200 {
+            if host
+                .list()
+                .iter()
+                .any(|agent| agent.name == name && agent.status == "finished")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(host);
+
+        let restarted = recovered_host(dir.path(), &state);
+        let stop = restarted
+            .wait_stop(&[name], Some(Duration::from_secs(2)))
+            .await
+            .expect("the finished stop was not lost with the old host");
+        match stop.body {
+            StopKind::Finished { report } => assert_eq!(report.response, "sobrevive"),
+            other => panic!("expected finished, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_finished_agent_is_not_resurrected_as_crashed() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("runtime");
@@ -3350,13 +3425,17 @@ mod tests {
             .expect("the record persists");
         assert_eq!(agent.session_id, session_id);
         assert_eq!(agent.status, "finished");
-        assert!(
-            restarted
-                .wait_stop(&[name], Some(Duration::from_millis(100)))
-                .await
-                .is_none(),
-            "a finished agent must not produce a crash stop on restart"
-        );
+        // The finished stop is still pending if nobody drained it; what must
+        // never happen is that it comes back as `crashed`.
+        if let Some(stop) = restarted
+            .wait_stop(&[name], Some(Duration::from_millis(100)))
+            .await
+        {
+            assert!(
+                matches!(stop.body, StopKind::Finished { .. }),
+                "a finished agent came back as {stop:?}"
+            );
+        }
     }
 
     #[test]
@@ -3621,6 +3700,65 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_host_stays_up_while_an_agent_is_still_starting_and_closes_after_it_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let host = host_with(dir.path());
+        let provider = Arc::new(BlockingProvider::new());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "tarda en arrancar"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        // The runner is inside its first provider call: a live slot exists
+        // but no client does, which is the window that must not close the
+        // host.
+        for _ in 0..100 {
+            if provider.started() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(provider.started() > 0, "the agent reached the provider");
+        assert!(!host.is_idle(), "a running slot means the host has work");
+
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let host = host.clone();
+            let paths = paths.clone();
+            let shutdown = shutdown.clone();
+            async move { serve(paths, host, shutdown, true).await }
+        });
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // A client that connects and vanishes, like a `run` that never got
+        // to open its watch: the host must still be there when it looks.
+        drop(connect(&paths).await.expect("the host is listening"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !server.is_finished(),
+            "the host closed while the agent was still starting"
+        );
+
+        provider.release();
+        let stop = host
+            .wait_stop(&[name], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent finishes");
+        assert!(matches!(stop.body, StopKind::Finished { .. }));
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the host closes once nothing is live and no client remains");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_local_socket_round_trips_list_and_watch() {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
@@ -3739,13 +3877,19 @@ mod tests {
 
     struct BlockingProvider {
         release: Arc<tokio::sync::Notify>,
+        started: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl BlockingProvider {
         fn new() -> Self {
             Self {
                 release: Arc::new(tokio::sync::Notify::new()),
+                started: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
+        }
+
+        fn started(&self) -> usize {
+            self.started.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         fn release(&self) {
@@ -3772,8 +3916,10 @@ mod tests {
             _cancel: CancellationToken,
         ) -> mpsc::Receiver<StreamEvent> {
             let release = self.release.clone();
+            let started = self.started.clone();
             let (tx, rx) = mpsc::channel(4);
             tokio::spawn(async move {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 release.notified().await;
                 let _ = tx
                     .send(StreamEvent::Token {
