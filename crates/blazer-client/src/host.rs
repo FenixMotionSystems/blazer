@@ -3159,8 +3159,24 @@ fn systemd_user_available() -> bool {
     }
 }
 
+/// The binary to start the daemon with. After an update replaced the file a
+/// long-lived client (`blazer mcp`, kept open by an editor) was started from,
+/// Linux names its own executable `<path> (deleted)`, which cannot be run. The
+/// new binary at the same path is the right one to start: seen 15-11, every
+/// MCP call failed with «No such file or directory» after an install.
+fn launchable_exe(exe: PathBuf) -> PathBuf {
+    let text = exe.to_string_lossy();
+    if let Some(original) = text.strip_suffix(" (deleted)") {
+        let original = PathBuf::from(original);
+        if original.is_file() {
+            return original;
+        }
+    }
+    exe
+}
+
 fn spawn_host(paths: &RuntimePaths, systemd_user: bool) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = launchable_exe(std::env::current_exe()?);
     let (program, args) = host_launch_command(&exe, systemd_user);
     let mut command = tokio::process::Command::new(program);
     command
@@ -3501,6 +3517,19 @@ mod tests {
             .position(|arg| arg == "/opt/blazer/bin/blazer")
             .expect("the daemon runs inside the scope");
         assert_eq!(&args[at + 1..], ["agents", "serve", "--daemon"]);
+    }
+
+    #[test]
+    fn a_client_whose_binary_was_replaced_starts_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().join("blazer");
+        std::fs::write(&installed, b"new binary").unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", installed.display()));
+        assert_eq!(launchable_exe(deleted), installed);
+        // A path that is really gone stays as it was: the spawn error names it.
+        let gone = PathBuf::from(format!("{} (deleted)", dir.path().join("nada").display()));
+        assert_eq!(launchable_exe(gone.clone()), gone);
+        assert_eq!(launchable_exe(installed.clone()), installed);
     }
 
     #[test]
