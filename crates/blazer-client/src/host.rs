@@ -1167,6 +1167,29 @@ impl Host {
         )
     }
 
+    /// Tests: like `start_with_test_provider`, with the context window a real
+    /// catalogue entry would have given the agent.
+    pub fn start_with_test_provider_in_window(
+        self: &Arc<Self>,
+        spec: LaunchSpec,
+        provider: Arc<dyn LlmProvider>,
+        provider_id: impl Into<String>,
+        model: impl Into<String>,
+        context_window: usize,
+    ) -> Result<(String, String, bool)> {
+        self.start_with_provider(
+            spec,
+            ResolvedProvider {
+                provider,
+                provider_id: provider_id.into(),
+                model: model.into(),
+                catalog: HashMap::new(),
+                tool_mode: None,
+                context_window: Some(context_window),
+            },
+        )
+    }
+
     /// Tests: like `start_with_test_provider`, with the tool-calling mode a
     /// real resolution would have produced.
     pub fn start_with_test_provider_in_tool_mode(
@@ -1468,10 +1491,17 @@ impl Host {
             slot.host_tx.clone()
         };
         if let Some(tx) = host_tx {
-            tx.send(HostMessage::Steer {
-                text: message.to_string(),
-            })
-            .map_err(|_| anyhow!("«{name}» ya no escucha"))?;
+            // A receiver that is gone means the agent stopped between the
+            // check above and this send. That is a stopped agent, not a reason
+            // to refuse: the same `send` resumes it (encargo 44, point 3).
+            if tx
+                .send(HostMessage::Steer {
+                    text: message.to_string(),
+                })
+                .is_err()
+            {
+                return self.resume(name, message);
+            }
             return Ok(());
         }
         // It stopped: a fresh agent on the same session resumes the history.
@@ -2288,6 +2318,38 @@ impl Host {
                 self.trace(name, "text", None, short_text(&response));
             }
             AgentMessage::Error { message } => {
+                // A conversation the provider refuses for its size is not a
+                // broken agent: it is a turn that cannot go on until the
+                // history is smaller. Reported as `context_full` it is a stop
+                // `send` resumes; as `error` it was a dead end (encargo 44,
+                // point 3).
+                if blazer_common::provider_error::classify(None, &message)
+                    == blazer_common::provider_error::ProviderErrorKind::ContextOverflow
+                {
+                    let (context_tokens, max_context_tokens) = {
+                        let state = self.lock();
+                        state
+                            .agents
+                            .get(name)
+                            .map(|slot| {
+                                (
+                                    slot.summary.context_tokens,
+                                    slot.resolved
+                                        .as_ref()
+                                        .and_then(|resolved| resolved.context_window)
+                                        .unwrap_or_else(|| agent_context_window(&slot.spec)),
+                                )
+                            })
+                            .unwrap_or((0, 0))
+                    };
+                    self.set_forced(
+                        name,
+                        StopKind::ContextFull {
+                            context_tokens,
+                            max_context_tokens: max_context_tokens as u64,
+                        },
+                    );
+                }
                 self.note_error(name, message.clone());
                 self.trace(name, "error", None, short_text(&message));
             }
@@ -3272,6 +3334,81 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| text("fin"));
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                for event in events {
+                    let _ = tx.send(event).await;
+                }
+            });
+            rx
+        }
+    }
+
+    /// A provider that answers by what it is asked: the compaction's summary
+    /// request gets a summary, the first `rounds` conversation calls get a
+    /// tool call, and the rest get the answer. Scripted queues cannot express
+    /// that, because the compaction call lands wherever the ladder decides.
+    struct AnsweringProvider {
+        inputs: StdMutex<Vec<ChatInput>>,
+        rounds: std::sync::atomic::AtomicUsize,
+        max_rounds: usize,
+        filler: String,
+    }
+
+    impl AnsweringProvider {
+        fn new(max_rounds: usize) -> Arc<Self> {
+            // ~3.3k tokens per answer: enough that a few rounds cross a 20k
+            // window's Auto trigger, which is the point.
+            let filler = (0..2_300).map(|n| format!("l{n} ")).collect::<String>();
+            Arc::new(Self {
+                inputs: StdMutex::new(Vec::new()),
+                rounds: std::sync::atomic::AtomicUsize::new(0),
+                max_rounds,
+                filler,
+            })
+        }
+    }
+
+    impl LlmProvider for AnsweringProvider {
+        fn health(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.inputs.lock().unwrap().push(input.clone());
+            let events = if input
+                .messages
+                .iter()
+                .any(|message| message.content.contains("[Compaction request]"))
+            {
+                text("<COMPACTION><BRIEF>tres rondas de trabajo</BRIEF></COMPACTION>")
+            } else {
+                let round = self
+                    .rounds
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if round < self.max_rounds {
+                    // Different commands: the repeat guard would stop a run of
+                    // identical calls.
+                    text(&format!(
+                        "{}\n<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"echo r{round}\"}}}}</tool_call>",
+                        self.filler
+                    ))
+                } else {
+                    text("listo")
+                }
+            };
             let (tx, rx) = mpsc::channel(8);
             tokio::spawn(async move {
                 for event in events {
@@ -4824,5 +4961,126 @@ mod tests {
             kill(pid);
         }
         assert!(gone, "the command must die with the agent (pid {pid})");
+    }
+
+    /// Encargo 44, punto 3: a full context used to kill the agent — the stop
+    /// came out as `error` and `send` answered «ya no escucha». It is a stop
+    /// with a way forward: `context_full`, and `send` continues from there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_context_parks_as_context_full_and_send_resumes_it() {
+        fn overflow() -> Vec<StreamEvent> {
+            vec![StreamEvent::Error {
+                message: "HTTP 400: This model's maximum context length is 1000 tokens".into(),
+            }]
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // One refusal is enough here: with a single message there is nothing
+        // for the ladder to compact, so the turn cannot go on. The resumed
+        // turn is answered normally.
+        let provider = ScriptedProvider::new(vec![overflow(), text("retomado")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider_in_window(
+                spec(dir.path(), "trabaja"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+                // Comfortably above the system prompt, so the host judges the
+                // turn by the provider's refusal and not by its own estimate.
+                40_000,
+            )
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the turn must stop");
+        assert!(
+            matches!(stop.body, StopKind::ContextFull { .. }),
+            "a full context is a stop to resume, not an error: {:?}",
+            stop.body
+        );
+
+        host.send(&name, "sigue")
+            .expect("send must resume a context_full agent");
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the resumed turn must stop");
+        let calls = provider.inputs.lock().unwrap().len();
+        let last_asked_for = provider
+            .inputs
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(|input| input.messages.last().map(|m| m.content.clone()));
+        assert!(
+            matches!(stop.body, StopKind::Finished { .. }),
+            "the resumed turn must run: {:?} ({calls} calls, last one asked for: {last_asked_for:?})",
+            stop.body
+        );
+    }
+
+    /// The other half of point 3: a conversation that has outgrown the window
+    /// is compacted for real — the compaction runs, is persisted, and the
+    /// model goes on with the compacted view — instead of walking into the
+    /// wall.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conversation_that_outgrows_the_window_is_compacted() {
+        let dir = tempfile::tempdir().unwrap();
+        // Six ~3.3k-token rounds outgrow a 20k window, so the ladder has to
+        // act on the way.
+        let provider = AnsweringProvider::new(6);
+        let host = host_with(dir.path());
+        let (name, session_id, _) = host
+            .start_with_test_provider_in_window(
+                spec(dir.path(), "trabaja por rondas"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+                20_000,
+            )
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+        assert!(
+            !matches!(stop.body, StopKind::Error { .. }),
+            "compacting must carry the turn, not end it as an error: {:?}",
+            stop.body
+        );
+
+        // The last request the model got carries the compacted conversation,
+        // not the whole history it had outgrown.
+        let inputs = provider.inputs.lock().unwrap();
+        let compacted_view = inputs.last().is_some_and(|input| {
+            input.messages.iter().any(|message| {
+                message.content.contains("[Rolling context summary")
+                    || message.content.contains("[Compaction request]")
+            })
+        });
+        assert!(
+            compacted_view,
+            "the model must be handed the compacted conversation: {} calls, stop {:?}",
+            inputs.len(),
+            stop.body
+        );
+        drop(inputs);
+
+        // A persisted compaction is what a reload replays: without it the next
+        // turn would start again from the whole conversation.
+        let transcript = dir
+            .path()
+            .join("sessions")
+            .join(&session_id)
+            .join("conversation.jsonl");
+        let text = std::fs::read_to_string(&transcript)
+            .unwrap_or_else(|error| panic!("no transcript at {transcript:?}: {error}"));
+        assert!(
+            text.contains("\"type\":\"compaction\""),
+            "the compaction must be persisted in the session transcript"
+        );
     }
 }
