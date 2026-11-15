@@ -58,6 +58,9 @@ pub struct RunOptions {
     /// `text` (default) or `jsonl`.
     pub output: String,
     pub wait_replies: bool,
+    /// `blazer run --no-coauthor`: this agent's commits do not carry the Blazer
+    /// co-author line, whatever `BLAZER_COAUTHOR` says for the process.
+    pub no_coauthor: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +278,7 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
                 options.output = take_value(args, &mut index, "--output")?.into()
             }
             "--wait-replies" => options.wait_replies = true,
+            "--no-coauthor" => options.no_coauthor = true,
             other if other.starts_with('-') => {
                 return Err(ParseError {
                     message: format!("No conozco la opción «{other}» de `blazer run`."),
@@ -665,6 +669,10 @@ pub fn command_help(topic: &str) -> String {
                 ("--max-steps <n>", "Número máximo de pasos."),
                 ("--output text|jsonl", "Cómo informa de lo que hace."),
                 ("--wait-replies", "Espera a que le contestes los permisos."),
+                (
+                    "--no-coauthor",
+                    "Sus commits no llevan la firma de Blazer como coautor.",
+                ),
                 ("-h, --help", "Esta ayuda."),
             ],
         ),
@@ -865,6 +873,20 @@ mod tests {
     }
 
     #[test]
+    fn run_can_be_asked_not_to_sign_its_commits() {
+        match parse(&["run", "arregla", "--no-coauthor"]) {
+            Ok(Cli::Run(options)) => {
+                assert!(options.no_coauthor);
+                assert!(
+                    command_help("run").contains("--no-coauthor"),
+                    "the option must be in `blazer help run`"
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
     fn run_parses_the_prompt_and_the_flags_the_design_names() {
         assert_eq!(
             parse(&[
@@ -899,6 +921,7 @@ mod tests {
                 max_steps: Some("40".into()),
                 output: "jsonl".into(),
                 wait_replies: false,
+                no_coauthor: false,
             }))
         );
     }

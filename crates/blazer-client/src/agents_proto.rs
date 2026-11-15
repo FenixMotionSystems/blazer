@@ -9,6 +9,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The wire default for `Request::Start::coauthor`: an agent that says nothing
+/// about it keeps the environment's answer.
+pub(crate) fn coauthor_default() -> bool {
+    true
+}
+
 /// What a client asks the host to do.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -38,6 +44,10 @@ pub enum Request {
         /// questions. Plain CLI runs reject them with a reason.
         #[serde(default)]
         wait_replies: bool,
+        /// Whether the commits this agent makes carry the Blazer co-author
+        /// line. Default true: the environment (`BLAZER_COAUTHOR`) decides.
+        #[serde(default = "coauthor_default")]
+        coauthor: bool,
     },
     List,
     Show {
@@ -262,6 +272,11 @@ pub struct StopEvent {
 /// A line of the live trace (`agents show`, `watch --events`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TraceRecord {
+    /// Which agent wrote this line. One host runs several agents, so a
+    /// surface following one of them has to know whose line it is (encargo
+    /// 44, point 4).
+    #[serde(default)]
+    pub agent: String,
     pub seq: u64,
     pub ts: String,
     /// `text`, `tool_started`, `tool_finished`, `permission`, `question`,

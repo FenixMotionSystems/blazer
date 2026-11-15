@@ -210,6 +210,16 @@ pub struct ToolExecutor {
     /// workspace. Dies with the agent: the next turn rebuilds both from the
     /// server's binding, which the switch has already updated.
     switched_manifest: std::sync::Mutex<Option<String>>,
+    /// The folder this agent's tools belong to. The host (`blazer run`,
+    /// `blazer mcp`) keeps several agents in ONE process, each in its own
+    /// folder, and hands out no host manifest: without this, a relative path
+    /// and a command without `cwd` resolved against the folder the process was
+    /// started in, so one agent edited and compiled in another's worktree.
+    workspace_dir: std::sync::Mutex<Option<PathBuf>>,
+    /// Whether this agent's `git` commits carry the Blazer co-author line.
+    /// `None` (the TUI) leaves it to `BLAZER_COAUTHOR`; the host decides per
+    /// agent, because one process runs several (encargo 44, point 8).
+    coauthor: std::sync::Mutex<Option<bool>>,
     /// The tools this agent was actually given. Only used when there is no
     /// server manifest (TUI, embedded): `host_capabilities` and `tool_search`
     /// then describe THIS list instead of saying nothing / everything.
@@ -479,8 +489,8 @@ fn ensure_policy_path(
     }
 }
 
-fn resolve_local_workspace_path(raw: &str, policy: &HostPathPolicy) -> Option<PathBuf> {
-    let root = policy.workspace_root.as_ref()?;
+fn resolve_local_workspace_path(raw: &str, root: Option<&Path>) -> Option<PathBuf> {
+    let root = root?;
     let raw_path = PathBuf::from(raw);
     Some(if raw_path.is_absolute() {
         raw_path
@@ -490,16 +500,16 @@ fn resolve_local_workspace_path(raw: &str, policy: &HostPathPolicy) -> Option<Pa
 }
 
 /// Where `git` runs. Relative paths mean the same as in every other local
-/// tool: relative to the workspace root, not to whatever directory the TUI
-/// process happened to be started from. A path that is not a directory is
-/// refused here, with the path in the message, instead of surfacing git's
-/// bare `No such file or directory (os error 2)`.
-fn resolve_git_cwd(raw: &str, policy: Option<&HostPathPolicy>) -> anyhow::Result<PathBuf> {
+/// tool: relative to the agent's folder, not to whatever directory the process
+/// happened to be started from. A path that is not a directory is refused
+/// here, with the path in the message, instead of surfacing git's bare
+/// `No such file or directory (os error 2)`.
+fn resolve_git_cwd(raw: &str, root: Option<&Path>) -> anyhow::Result<PathBuf> {
     let raw_path = PathBuf::from(raw);
     let path = if raw_path.is_absolute() {
         raw_path
-    } else if let Some(root) = policy.and_then(|policy| policy.workspace_root.clone()) {
-        root.join(raw_path)
+    } else if let Some(root) = root {
+        root.join(&raw_path)
     } else {
         raw_path
     };
@@ -514,70 +524,98 @@ fn resolve_git_cwd(raw: &str, policy: Option<&HostPathPolicy>) -> anyhow::Result
     Ok(path)
 }
 
+/// Resolve the relative paths in a local runtime's arguments against `root`,
+/// the agent's folder. Absolute paths are left alone; so is every argument
+/// when the runtime knows no folder at all.
+fn resolve_local_args(
+    tool: &ToolType,
+    args: &serde_json::Value,
+    root: Option<&Path>,
+) -> serde_json::Value {
+    let mut sanitized = args.clone();
+    let resolve = |raw: &str| -> Option<serde_json::Value> {
+        resolve_local_workspace_path(raw, root)
+            .map(|path| serde_json::Value::String(path.display().to_string()))
+    };
+    // A missing path is the folder itself: list_dir, grep and glob all default
+    // to the working directory, which is the agent's, not the process's.
+    let resolve_or_root = || -> Option<serde_json::Value> {
+        root.map(|root| serde_json::Value::String(root.display().to_string()))
+    };
+    match tool {
+        ToolType::ReadFile | ToolType::WriteFile | ToolType::EditFile => {
+            if let Some(path) = sanitized.get("path").and_then(|value| value.as_str()) {
+                if let Some(resolved) = resolve(path) {
+                    sanitized["path"] = resolved;
+                }
+            }
+        }
+        ToolType::ListDir => {
+            let resolved = sanitized
+                .get("path")
+                .and_then(|value| value.as_str())
+                .and_then(resolve)
+                .or_else(resolve_or_root);
+            if let Some(resolved) = resolved {
+                sanitized["path"] = resolved;
+            }
+        }
+        ToolType::Grep | ToolType::Search | ToolType::Glob => {
+            let resolved = sanitized
+                .get("path")
+                .and_then(|value| value.as_str())
+                .and_then(resolve)
+                .or_else(resolve_or_root);
+            if let Some(resolved) = resolved {
+                sanitized["path"] = resolved;
+            }
+        }
+        ToolType::CopyFile => {
+            for key in ["from", "to"] {
+                if let Some(resolved) = sanitized
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .and_then(resolve)
+                {
+                    sanitized[key] = resolved;
+                }
+            }
+        }
+        ToolType::MoveFile => {
+            for key in ["from", "to", "src", "dst"] {
+                if let Some(resolved) = sanitized
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .and_then(resolve)
+                {
+                    sanitized[key] = resolved;
+                }
+            }
+        }
+        _ => {}
+    }
+    sanitized
+}
+
 fn sanitize_args_for_host_policy(
     tool: &ToolType,
     args: &serde_json::Value,
     manifest: Option<&str>,
+    agent_dir: Option<&Path>,
 ) -> anyhow::Result<serde_json::Value> {
-    let Some(policy) = HostPathPolicy::from_manifest(manifest) else {
-        return Ok(args.clone());
+    let policy = HostPathPolicy::from_manifest(manifest);
+    // A local runtime resolves relative paths against the agent's folder: its
+    // manifest's root when the runtime handed one (the TUI, a server
+    // workspace), else the folder the agent was built for. That fallback is
+    // what the host needs — several agents in one process, no manifest — so a
+    // relative path never lands in the process's own folder.
+    let local_root = policy
+        .as_ref()
+        .and_then(|policy| policy.workspace_root.clone())
+        .or_else(|| agent_dir.map(Path::to_path_buf));
+    let Some(policy) = policy.filter(|policy| policy.is_web_surface()) else {
+        return Ok(resolve_local_args(tool, args, local_root.as_deref()));
     };
-    if !policy.is_web_surface() {
-        let mut sanitized = args.clone();
-        match tool {
-            ToolType::ReadFile | ToolType::WriteFile | ToolType::EditFile => {
-                if let Some(path) = sanitized.get("path").and_then(|value| value.as_str()) {
-                    if let Some(resolved) = resolve_local_workspace_path(path, &policy) {
-                        sanitized["path"] =
-                            serde_json::Value::String(resolved.display().to_string());
-                    }
-                }
-            }
-            ToolType::ListDir => {
-                let path = sanitized
-                    .get("path")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or(".");
-                if let Some(resolved) = resolve_local_workspace_path(path, &policy) {
-                    sanitized["path"] = serde_json::Value::String(resolved.display().to_string());
-                }
-            }
-            ToolType::Grep | ToolType::Search | ToolType::Glob => {
-                if let Some(path) = sanitized
-                    .get("path")
-                    .and_then(|value| value.as_str())
-                    .or(Some("."))
-                {
-                    if let Some(resolved) = resolve_local_workspace_path(path, &policy) {
-                        sanitized["path"] =
-                            serde_json::Value::String(resolved.display().to_string());
-                    }
-                }
-            }
-            ToolType::CopyFile => {
-                for key in ["from", "to"] {
-                    if let Some(path) = sanitized.get(key).and_then(|value| value.as_str()) {
-                        if let Some(resolved) = resolve_local_workspace_path(path, &policy) {
-                            sanitized[key] =
-                                serde_json::Value::String(resolved.display().to_string());
-                        }
-                    }
-                }
-            }
-            ToolType::MoveFile => {
-                for key in ["from", "to", "src", "dst"] {
-                    if let Some(path) = sanitized.get(key).and_then(|value| value.as_str()) {
-                        if let Some(resolved) = resolve_local_workspace_path(path, &policy) {
-                            sanitized[key] =
-                                serde_json::Value::String(resolved.display().to_string());
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        return Ok(sanitized);
-    }
 
     let mut sanitized = args.clone();
     let read_roots = policy.read_roots();
@@ -797,6 +835,45 @@ impl ToolExecutor {
         self.offered_tools = Some(tools.to_vec());
     }
 
+    /// The folder this agent's tools run in (see the field's comment). Read on
+    /// every call, from the same snapshot as the manifest, so a folder change
+    /// is picked up by the next call instead of being frozen at build time.
+    pub fn set_workspace_dir(&mut self, dir: Option<PathBuf>) {
+        *self.workspace_dir.lock().unwrap() = dir;
+    }
+
+    /// Whether this agent's commits carry the Blazer co-author line. Unset
+    /// keeps the environment's answer (`BLAZER_COAUTHOR`), which is what the
+    /// TUI relies on.
+    pub fn set_coauthor(&mut self, sign: Option<bool>) {
+        *self.coauthor.lock().unwrap() = sign;
+    }
+
+    /// The co-author to hand the `git` tool: `None` is the built-in signature,
+    /// `"off"` signs nothing. An agent that answered for itself wins; an agent
+    /// that said nothing keeps whatever `BLAZER_COAUTHOR` says.
+    fn coauthor_setting(&self) -> Option<String> {
+        match *self.coauthor.lock().unwrap() {
+            Some(false) => Some("off".to_string()),
+            Some(true) => Some(
+                std::env::var("BLAZER_COAUTHOR")
+                    .ok()
+                    .filter(|value| !bash::coauthor_is_off(value))
+                    .unwrap_or_else(|| bash::DEFAULT_COAUTHOR.to_string()),
+            ),
+            None => std::env::var("BLAZER_COAUTHOR").ok(),
+        }
+    }
+
+    /// The folder a tool call belongs to: the root the manifest names (a TUI's
+    /// local manifest, a server workspace) or, when the runtime handed none,
+    /// the folder this agent was built for.
+    fn agent_workspace_dir(&self, effective: Option<&str>) -> Option<PathBuf> {
+        HostPathPolicy::from_manifest(effective)
+            .and_then(|policy| policy.workspace_root)
+            .or_else(|| self.workspace_dir.lock().unwrap().clone())
+    }
+
     /// The manifest `host_capabilities` and `tool_search` read: the server's
     /// when there is one, else one built from the offered tools, else none.
     fn capabilities_manifest(&self) -> Option<std::borrow::Cow<'_, str>> {
@@ -812,6 +889,8 @@ impl ToolExecutor {
         Self {
             host_capabilities_manifest: None,
             switched_manifest: std::sync::Mutex::new(None),
+            workspace_dir: std::sync::Mutex::new(None),
+            coauthor: std::sync::Mutex::new(None),
             offered_tools: None,
             ledger_context: std::sync::Mutex::new(None),
             image_analysis_runtime: None,
@@ -841,6 +920,8 @@ impl ToolExecutor {
         Self {
             host_capabilities_manifest,
             switched_manifest: std::sync::Mutex::new(None),
+            workspace_dir: std::sync::Mutex::new(None),
+            coauthor: std::sync::Mutex::new(None),
             offered_tools: None,
             ledger_context: std::sync::Mutex::new(None),
             image_analysis_runtime,
@@ -1225,6 +1306,8 @@ impl ToolExecutor {
         // One snapshot for the whole call: a workspace switch lands between
         // calls, never halfway through one.
         let effective = self.effective_manifest();
+        // The folder this call belongs to, taken from the same snapshot.
+        let workspace_dir = self.agent_workspace_dir(effective.as_deref());
         if let Some(available_tools) = available_tool_names_from_manifest(effective.as_deref()) {
             if !available_tools.contains(tool.name()) {
                 return Err(anyhow::anyhow!(
@@ -1233,7 +1316,12 @@ impl ToolExecutor {
                 ));
             }
         }
-        let args = sanitize_args_for_host_policy(&tool, &args, effective.as_deref())?;
+        let args = sanitize_args_for_host_policy(
+            &tool,
+            &args,
+            effective.as_deref(),
+            workspace_dir.as_deref(),
+        )?;
 
         let result = match tool {
             // File operations
@@ -1291,10 +1379,11 @@ impl ToolExecutor {
                             timeout_ms: None,
                         });
                     if bash_args.cwd.is_none() {
-                        bash_args.cwd = HostPathPolicy::from_manifest(
-                            effective.as_deref(),
-                        )
-                        .and_then(|policy| policy.workspace_root);
+                        // A command without `cwd` runs in the agent's folder:
+                        // the host keeps several agents in one process, each in
+                        // its own folder, and the process's own folder is none
+                        // of their business.
+                        bash_args.cwd = workspace_dir.clone();
                     }
                     bash::execute_bash_with_log_and_notify(
                         &bash_args,
@@ -1334,11 +1423,10 @@ impl ToolExecutor {
                         .await
                 } else {
                     let mut git_args = args.clone();
-                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
                     let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
-                        Some(raw) => Some(resolve_git_cwd(raw, policy.as_ref())?),
-                        // Same default as bash: the workspace root.
-                        None => policy.and_then(|policy| policy.workspace_root),
+                        Some(raw) => Some(resolve_git_cwd(raw, workspace_dir.as_deref())?),
+                        // Same default as bash: the folder of the agent.
+                        None => workspace_dir.clone(),
                     };
                     if let Some(cwd) = cwd {
                         if let Some(obj) = git_args.as_object_mut() {
@@ -1348,7 +1436,13 @@ impl ToolExecutor {
                             );
                         }
                     }
-                    bash::execute_git(&git_args, self.injection_tx.clone(), cancel.clone()).await
+                    bash::execute_git_with_coauthor(
+                        &git_args,
+                        self.injection_tx.clone(),
+                        cancel.clone(),
+                        self.coauthor_setting().as_deref(),
+                    )
+                    .await
                 }
             }
             ToolType::WorkspaceExec => {
@@ -1966,8 +2060,7 @@ impl ToolExecutor {
                     .get("name")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                let cwd = HostPathPolicy::from_manifest(effective.as_deref())
-                    .and_then(|policy| policy.workspace_root);
+                let cwd = workspace_dir.clone();
                 supershell::spawn_supershell_in_dir(
                     name,
                     self.injection_tx.clone(),
@@ -3316,5 +3409,110 @@ mod git_cwd_tests {
             error.contains("missing-repo") && error.to_lowercase().contains("directory"),
             "the error names the path and what is wrong: {error}"
         );
+    }
+}
+
+/// `blazer run` and `blazer mcp` keep several agents in ONE process, each in
+/// its own folder. Until encargo 44 every relative path and every command
+/// without `cwd` resolved against the folder the process was started in, so
+/// one agent edited and compiled inside another agent's worktree.
+#[cfg(test)]
+mod agent_folder_tests {
+    use super::*;
+
+    fn git_init(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .expect("git is available");
+        assert!(status.success(), "git init failed in {}", dir.display());
+    }
+
+    /// What the host builds for `blazer run`: no host manifest, just the
+    /// folder the agent was given.
+    fn host_agent(dir: &std::path::Path) -> ToolExecutor {
+        let mut executor = ToolExecutor::new_with_host_capabilities(None, None);
+        executor.set_workspace_dir(Some(dir.to_path_buf()));
+        executor
+    }
+
+    #[tokio::test]
+    async fn two_agents_in_one_process_each_work_in_their_own_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_root = std::fs::canonicalize(tmp.path()).unwrap();
+        let process_cwd = std::env::current_dir().unwrap();
+        let alpha = tmp_root.join("alpha");
+        let beta = tmp_root.join("beta");
+        for dir in [&alpha, &beta] {
+            git_init(dir);
+            assert_ne!(dir.as_path(), process_cwd.as_path());
+        }
+        let alpha_agent = host_agent(&alpha);
+        let beta_agent = host_agent(&beta);
+
+        for (agent, dir) in [(&alpha_agent, &alpha), (&beta_agent, &beta)] {
+            agent
+                .execute(
+                    ToolType::WriteFile,
+                    serde_json::json!({"path": "a.txt", "content": "uno\n"}),
+                )
+                .await
+                .expect("write_file with a relative path");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+                "uno\n",
+                "the relative path must land in the agent's folder {}, not in {}",
+                dir.display(),
+                process_cwd.display()
+            );
+
+            let read = agent
+                .execute(ToolType::ReadFile, serde_json::json!({"path": "a.txt"}))
+                .await
+                .expect("read_file with a relative path");
+            assert!(read.output.contains("uno"), "read: {}", read.output);
+
+            agent
+                .execute(
+                    ToolType::EditFile,
+                    serde_json::json!({
+                        "path": "a.txt",
+                        "old_string": "uno",
+                        "new_string": "dos"
+                    }),
+                )
+                .await
+                .expect("edit_file with a relative path");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+                "dos\n",
+                "the edit must land in the agent's folder"
+            );
+
+            let pwd = agent
+                .execute(ToolType::Bash, serde_json::json!({"command": "pwd"}))
+                .await
+                .expect("bash pwd without cwd");
+            assert!(
+                pwd.output.contains(&dir.display().to_string()),
+                "pwd ran outside the agent's folder: {}",
+                pwd.output
+            );
+
+            let toplevel = agent
+                .execute(
+                    ToolType::Git,
+                    serde_json::json!({"subcommand": "rev-parse", "args": ["--show-toplevel"]}),
+                )
+                .await
+                .expect("git without cwd");
+            assert!(
+                toplevel.output.contains(&dir.display().to_string()),
+                "git ran outside the agent's folder: {}",
+                toplevel.output
+            );
+        }
     }
 }

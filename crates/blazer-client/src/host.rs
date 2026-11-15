@@ -43,29 +43,73 @@ const TRACE_LIMIT: usize = 5_000;
 #[derive(Clone, Debug)]
 pub struct RuntimePaths {
     pub dir: PathBuf,
+    /// Where the socket itself lives, when it is not `<dir>/host.sock`. A Unix
+    /// socket path holds ~108 bytes, so the real host puts it on a short path
+    /// derived from its folder instead of nesting it under that folder.
+    socket: Option<PathBuf>,
 }
 
 impl RuntimePaths {
     pub fn default_runtime() -> Self {
         if let Some(dir) = std::env::var_os("BLAZER_AGENTS_DIR") {
-            return Self {
-                dir: PathBuf::from(dir),
-            };
+            return Self::default_runtime_in(PathBuf::from(dir));
         }
         let base = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        Self::default_runtime_in(base.join(".blazer").join("agents"))
+    }
+
+    /// The host's own paths for an agents directory, socket included.
+    pub fn default_runtime_in(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        // The same folder must always yield the same socket, or a client would
+        // start a second host instead of talking to the running one.
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        #[cfg(unix)]
+        let socket = Some(short_socket_path(&dir));
+        #[cfg(not(unix))]
+        let socket = None;
+        Self { dir, socket }
+    }
+
+    /// An explicit directory, socket and all (tests, embedded hosts).
+    pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
         Self {
-            dir: base.join(".blazer").join("agents"),
+            dir: dir.into(),
+            socket: None,
         }
     }
 
-    pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
-    }
-
-    #[cfg(unix)]
     pub fn socket_path(&self) -> PathBuf {
-        self.dir.join("host.sock")
+        self.socket
+            .clone()
+            .unwrap_or_else(|| self.dir.join("host.sock"))
     }
+}
+
+/// A socket path short enough for the kernel (~108 bytes), for a host folder
+/// that can be as deep as the person's projects are: `blazer-<hash>.sock`
+/// under the session's runtime dir, or under a per-user temp dir when there is
+/// none. The hash is of the folder, so every client of one host agrees.
+#[cfg(unix)]
+fn short_socket_path(dir: &Path) -> PathBuf {
+    // FNV-1a: tiny, and the same on every platform and compiler version.
+    let hash = dir
+        .to_string_lossy()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .map(|path| path.join("blazer"))
+        .unwrap_or_else(|| {
+            // No session runtime dir: /tmp, per user, so two people on one
+            // machine never share a socket. `getuid` is safe here (it cannot
+            // fail and touches no memory).
+            std::env::temp_dir().join(format!("blazer-{}", unsafe { libc::getuid() }))
+        });
+    base.join(format!("{hash:016x}.sock"))
 }
 
 /// A start order, already normalized. Kept separate from `Request::Start` so
@@ -83,6 +127,11 @@ pub struct LaunchSpec {
     pub max_steps: Option<usize>,
     pub origin: String,
     pub wait_replies: bool,
+    /// Whether this agent's commits carry the Blazer co-author line. Absent
+    /// (`true`) keeps the environment's answer (`BLAZER_COAUTHOR`), which is
+    /// what the TUI uses; `false` is `blazer run --no-coauthor` and the MCP's
+    /// `coauthor: false`.
+    pub coauthor: bool,
 }
 
 impl LaunchSpec {
@@ -99,6 +148,7 @@ impl LaunchSpec {
             max_steps,
             origin,
             wait_replies,
+            coauthor,
         } = req
         else {
             return Err(anyhow!("not a start request"));
@@ -125,6 +175,7 @@ impl LaunchSpec {
             max_steps: *max_steps,
             origin,
             wait_replies: *wait_replies,
+            coauthor: *coauthor,
         })
     }
 }
@@ -715,6 +766,10 @@ struct PersistedAgent {
     max_steps: Option<usize>,
     #[serde(default)]
     wait_replies: bool,
+    /// Persisted so a recovered agent keeps its own answer about signing
+    /// commits; a record from before this field signs like the default.
+    #[serde(default = "coauthor_default")]
+    coauthor: bool,
     #[serde(default)]
     last_prompt: String,
     #[serde(default)]
@@ -748,6 +803,7 @@ fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
         max_cost: slot.spec.max_cost,
         max_steps: slot.spec.max_steps,
         wait_replies: slot.spec.wait_replies,
+        coauthor: slot.spec.coauthor,
         last_prompt: slot.spec.prompt.clone(),
         crash_pending: slot.crash_pending,
         pending_stops: slot.stops.iter().cloned().collect(),
@@ -796,6 +852,7 @@ impl PersistedAgent {
             max_steps: self.max_steps,
             origin: self.origin.clone(),
             wait_replies: self.wait_replies,
+            coauthor: self.coauthor,
         }
     }
 }
@@ -917,10 +974,7 @@ impl Host {
         {
             let mut state = self.lock();
             for record in records {
-                let live = matches!(
-                    record.status.as_str(),
-                    "running" | "queued" | "waiting_permission" | "waiting_question"
-                );
+                let live = status_is_live(&record.status);
                 let status = if live {
                     "crashed".to_string()
                 } else {
@@ -1062,12 +1116,20 @@ impl Host {
             spec.provider = Some(resolved.provider_id.clone());
         }
         let mut state = self.lock();
-        let name = match spec.name.clone() {
-            Some(name) if !name.trim().is_empty() => {
-                if state.agents.contains_key(&name) {
+        let name = match spec.name.clone().filter(|name| !name.trim().is_empty()) {
+            Some(name) => {
+                if state
+                    .agents
+                    .get(&name)
+                    .is_some_and(|slot| status_is_live(&slot.summary.status))
+                {
                     return Err(anyhow!("ya hay un agente llamado «{name}»"));
                 }
-                name
+                // A finished agent's name is free again, but its record stays:
+                // the new agent takes `-2`, `-3`… instead of being turned away
+                // (encargo 44, point 5 — sub-agents have worked this way since
+                // 36). A live one still owns its name, above.
+                host_agent_name(&name, |candidate| state.agents.contains_key(candidate))
             }
             _ => loop {
                 let candidate = format!("agente-{}", state.next_name);
@@ -1163,6 +1225,29 @@ impl Host {
                 catalog: HashMap::new(),
                 tool_mode: None,
                 context_window: None,
+            },
+        )
+    }
+
+    /// Tests: like `start_with_test_provider`, with the context window a real
+    /// catalogue entry would have given the agent.
+    pub fn start_with_test_provider_in_window(
+        self: &Arc<Self>,
+        spec: LaunchSpec,
+        provider: Arc<dyn LlmProvider>,
+        provider_id: impl Into<String>,
+        model: impl Into<String>,
+        context_window: usize,
+    ) -> Result<(String, String, bool)> {
+        self.start_with_provider(
+            spec,
+            ResolvedProvider {
+                provider,
+                provider_id: provider_id.into(),
+                model: model.into(),
+                catalog: HashMap::new(),
+                tool_mode: None,
+                context_window: Some(context_window),
             },
         )
     }
@@ -1468,10 +1553,17 @@ impl Host {
             slot.host_tx.clone()
         };
         if let Some(tx) = host_tx {
-            tx.send(HostMessage::Steer {
-                text: message.to_string(),
-            })
-            .map_err(|_| anyhow!("«{name}» ya no escucha"))?;
+            // A receiver that is gone means the agent stopped between the
+            // check above and this send. That is a stopped agent, not a reason
+            // to refuse: the same `send` resumes it (encargo 44, point 3).
+            if tx
+                .send(HostMessage::Steer {
+                    text: message.to_string(),
+                })
+                .is_err()
+            {
+                return self.resume(name, message);
+            }
             return Ok(());
         }
         // It stopped: a fresh agent on the same session resumes the history.
@@ -1523,6 +1615,13 @@ impl Host {
             .agents
             .get(name)
             .ok_or_else(|| anyhow!("no hay un agente llamado «{name}»"))?;
+        // The turn and the command it is running stop on this message, the one
+        // Esc sends in the TUI. Cancelling only the host's own token left a
+        // `cargo test` running for minutes while the agent kept working
+        // (encargo 44, point 2).
+        if let Some(tx) = slot.host_tx.as_ref() {
+            let _ = tx.send(HostMessage::Cancel);
+        }
         slot.cancel.cancel();
         Ok(())
     }
@@ -1678,10 +1777,20 @@ impl Host {
                 "Current workspace root: {}. Work inside it unless the prompt says otherwise.",
                 spec.cwd.display()
             ))
-            .session_store_dir(sessions_dir)
+            .session_store_dir(sessions_dir.clone())
             .session_id(session_id.clone())
-            .workspace_root(spec.cwd.clone())
+            // The agent's own data root — what the TUI passes too: plans and
+            // the todo list live next to the session store under ~/.blazer,
+            // not in the person's project, which used to grow a `todos/` and a
+            // `plans/` directory per agent (encargo 44, point 7).
+            .workspace_root(
+                sessions_dir
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| sessions_dir.clone()),
+            )
             .workspace_dir(spec.cwd.clone())
+            .coauthor(Some(spec.coauthor))
             .host_message_receiver(host_rx)
             .skills_enabled(true)
             .with_hook(Arc::new(PolicyHook))
@@ -2281,6 +2390,38 @@ impl Host {
                 self.trace(name, "text", None, short_text(&response));
             }
             AgentMessage::Error { message } => {
+                // A conversation the provider refuses for its size is not a
+                // broken agent: it is a turn that cannot go on until the
+                // history is smaller. Reported as `context_full` it is a stop
+                // `send` resumes; as `error` it was a dead end (encargo 44,
+                // point 3).
+                if blazer_common::provider_error::classify(None, &message)
+                    == blazer_common::provider_error::ProviderErrorKind::ContextOverflow
+                {
+                    let (context_tokens, max_context_tokens) = {
+                        let state = self.lock();
+                        state
+                            .agents
+                            .get(name)
+                            .map(|slot| {
+                                (
+                                    slot.summary.context_tokens,
+                                    slot.resolved
+                                        .as_ref()
+                                        .and_then(|resolved| resolved.context_window)
+                                        .unwrap_or_else(|| agent_context_window(&slot.spec)),
+                                )
+                            })
+                            .unwrap_or((0, 0))
+                    };
+                    self.set_forced(
+                        name,
+                        StopKind::ContextFull {
+                            context_tokens,
+                            max_context_tokens: max_context_tokens as u64,
+                        },
+                    );
+                }
                 self.note_error(name, message.clone());
                 self.trace(name, "error", None, short_text(&message));
             }
@@ -2409,6 +2550,7 @@ impl Host {
         let seq = state.next_seq;
         state.next_seq += 1;
         let record = TraceRecord {
+            agent: name.to_string(),
             seq,
             ts: blazer_core::now_ts(),
             kind: kind.to_string(),
@@ -2536,6 +2678,28 @@ fn spec_provider_id(_spec: &LaunchSpec, name: &str, host: &Host) -> Option<Strin
 
 fn summary_of(slot: &AgentSlot) -> AgentSummary {
     slot.summary.clone()
+}
+
+/// Whether this status belongs to an agent that is still working. Everything
+/// else is a stop, and a stopped agent's name is free for new work.
+fn status_is_live(status: &str) -> bool {
+    matches!(
+        status,
+        "running" | "queued" | "waiting_permission" | "waiting_question"
+    )
+}
+
+/// The name the host gives an agent whose requested name is no longer free:
+/// the same `-2`, `-3`… a sub-agent gets, so two agents are never told apart
+/// by the same handle.
+fn host_agent_name(requested: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(requested) {
+        return requested.to_string();
+    }
+    (2..)
+        .map(|n| format!("{requested}-{n}"))
+        .find(|candidate| !taken(candidate))
+        .expect("an unbounded range always yields a free name")
 }
 
 fn stop_status(kind: &StopKind) -> &'static str {
@@ -2766,13 +2930,26 @@ impl Listener {
         #[cfg(unix)]
         {
             let path = paths.socket_path();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "no pude crear la carpeta del socket en {}",
+                        parent.display()
+                    )
+                })?;
+            }
             // A socket left by a host that died is not a live host. Removing
             // it is what lets the next `blazer run` start one.
             if path.exists() {
                 let _ = std::fs::remove_file(&path);
             }
-            let inner = tokio::net::UnixListener::bind(&path)
-                .with_context(|| format!("no se pudo escuchar en {}", path.display()))?;
+            let inner = tokio::net::UnixListener::bind(&path).with_context(|| {
+                format!(
+                    "no se pudo escuchar en {} ({} bytes; un socket Unix no pasa de ~108)",
+                    path.display(),
+                    path.as_os_str().len()
+                )
+            })?;
             Ok(Self { inner, path })
         }
         #[cfg(windows)]
@@ -2883,10 +3060,33 @@ pub async fn ensure_host(paths: &RuntimePaths) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err(anyhow!(
-        "no pude arrancar el anfitrión de agentes en {}",
-        paths.dir.display()
-    ))
+    Err(anyhow!(host_start_error(paths)))
+}
+
+/// What to say when nothing answered: the folder, the socket that should have
+/// appeared under it, and the daemon's own last words. «no pude arrancar el
+/// anfitrión» alone left the person with nothing to act on.
+fn host_start_error(paths: &RuntimePaths) -> String {
+    let mut message = format!(
+        "no pude arrancar el anfitrión de agentes en {} (socket {})",
+        paths.dir.display(),
+        paths.socket_path().display()
+    );
+    let log = paths.dir.join("host.log");
+    if let Ok(text) = std::fs::read_to_string(&log) {
+        let tail: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .rev()
+            .take(3)
+            .collect();
+        if !tail.is_empty() {
+            let tail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+            message.push_str(&format!(": {tail}"));
+        }
+    }
+    message
 }
 
 fn spawn_host(paths: &RuntimePaths) -> Result<()> {
@@ -2899,7 +3099,16 @@ fn spawn_host(paths: &RuntimePaths) -> Result<()> {
         .env("BLAZER_AGENTS_DIR", &paths.dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        // The daemon's own words go to a log the failure can quote: with the
+        // output discarded, a socket it could not bind explained nothing.
+        .stderr(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(paths.dir.join("host.log"))
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null()),
+        );
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -3091,8 +3300,11 @@ async fn handle_connection(
             // handler with no further events parked forever in `recv()`, the
             // client count never fell, and the host never closed itself.
             let (mut reader, mut writer) = tokio::io::split(stream);
-            write_json(&mut writer, &Response::Ok).await?;
+            // Subscribe before anything is read or answered: a line emitted
+            // between the replay snapshot and the subscription would otherwise
+            // be in neither and reach nobody.
             let mut rx = host.subscribe();
+            write_json(&mut writer, &Response::Ok).await?;
             let mut seen = HashSet::new();
             for event in host.drain_stops(&names) {
                 seen.insert(event.seq);
@@ -3141,7 +3353,7 @@ async fn handle_connection(
                         }
                         host.ack_stop(&agent, seq);
                     }
-                    HostEvent::Trace(record) if events => {
+                    HostEvent::Trace(record) if events && matches_names(&record.agent) => {
                         if seen.insert(record.seq) {
                             if write_json(&mut writer, &Response::Trace { record }).await.is_err() {
                                 break;
@@ -3275,6 +3487,81 @@ mod tests {
         }
     }
 
+    /// A provider that answers by what it is asked: the compaction's summary
+    /// request gets a summary, the first `rounds` conversation calls get a
+    /// tool call, and the rest get the answer. Scripted queues cannot express
+    /// that, because the compaction call lands wherever the ladder decides.
+    struct AnsweringProvider {
+        inputs: StdMutex<Vec<ChatInput>>,
+        rounds: std::sync::atomic::AtomicUsize,
+        max_rounds: usize,
+        filler: String,
+    }
+
+    impl AnsweringProvider {
+        fn new(max_rounds: usize) -> Arc<Self> {
+            // ~3.3k tokens per answer: enough that a few rounds cross a 20k
+            // window's Auto trigger, which is the point.
+            let filler = (0..2_300).map(|n| format!("l{n} ")).collect::<String>();
+            Arc::new(Self {
+                inputs: StdMutex::new(Vec::new()),
+                rounds: std::sync::atomic::AtomicUsize::new(0),
+                max_rounds,
+                filler,
+            })
+        }
+    }
+
+    impl LlmProvider for AnsweringProvider {
+        fn health(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.inputs.lock().unwrap().push(input.clone());
+            let events = if input
+                .messages
+                .iter()
+                .any(|message| message.content.contains("[Compaction request]"))
+            {
+                text("<COMPACTION><BRIEF>tres rondas de trabajo</BRIEF></COMPACTION>")
+            } else {
+                let round = self
+                    .rounds
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if round < self.max_rounds {
+                    // Different commands: the repeat guard would stop a run of
+                    // identical calls.
+                    text(&format!(
+                        "{}\n<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"echo r{round}\"}}}}</tool_call>",
+                        self.filler
+                    ))
+                } else {
+                    text("listo")
+                }
+            };
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                for event in events {
+                    let _ = tx.send(event).await;
+                }
+            });
+            rx
+        }
+    }
+
     fn spec(cwd: &Path, prompt: &str) -> LaunchSpec {
         LaunchSpec {
             prompt: prompt.into(),
@@ -3288,6 +3575,7 @@ mod tests {
             max_steps: None,
             origin: "cli".into(),
             wait_replies: false,
+            coauthor: true,
         }
     }
 
@@ -4741,5 +5029,617 @@ mod tests {
             });
             rx
         }
+    }
+
+    /// Encargo 44, punto 2: `agents stop` cancelled the host's own token but
+    /// never told the agent, so a `cargo test` kept running for minutes and the
+    /// agent went on editing. The stop must reach the command in flight — the
+    /// same message Esc sends in the TUI — and leave the agent `stopped`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_kills_the_command_that_is_still_running() {
+        fn alive(pid: u32) -> bool {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+        fn kill(pid: u32) {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("sleep.pid");
+        let command = format!("echo $$ > {}; sleep 60", pid_file.display());
+        let call = format!(
+            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"{command}\", \"cwd\": \"{}\"}}}}</tool_call>",
+            dir.path().display()
+        );
+        let provider = ScriptedProvider::new(vec![text(&call), text("ya está")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "duerme"), provider, "fake", "fake-model")
+            .unwrap();
+
+        // Wait until the command really runs: the point is stopping work that
+        // is in flight, not cancelling a turn that has not reached the tool.
+        let mut pid = None;
+        for _ in 0..250 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(value) = text.trim().parse::<u32>() {
+                    pid = Some(value);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid = pid.expect("the command must have started");
+        assert!(alive(pid), "the command must be running before the stop");
+
+        host.stop(&name).unwrap();
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(10)))
+            .await
+            .expect("the agent must stop once it is told to");
+        assert!(
+            matches!(stop.body, StopKind::Stopped),
+            "expected stopped, got {:?}",
+            stop.body
+        );
+
+        let mut gone = false;
+        for _ in 0..100 {
+            if !alive(pid) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !gone {
+            // Leave no 60-second sleeper behind on a broken build.
+            kill(pid);
+        }
+        assert!(gone, "the command must die with the agent (pid {pid})");
+    }
+
+    /// Encargo 44, punto 4: the host carries every agent of the process on
+    /// one stream, and `blazer run` printed all of them — two runs showed the
+    /// same output. A watch names its agent, and every progress line says
+    /// whose it is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_stream_only_carries_its_own_agents_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let host = host_with(dir.path());
+        let shutdown = CancellationToken::new();
+        let server_host = host.clone();
+        let server_paths = paths.clone();
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            serve(server_paths, server_host, server_shutdown, false).await
+        });
+        let mut ready = false;
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "the host must listen on the local socket");
+
+        // Named up front and watched before they start, the way `blazer run`
+        // does it: the stream is live from the first event, and both agents
+        // run at the same time.
+        let mut first_stream = stream_request(
+            &paths,
+            &Request::Watch {
+                names: vec!["primero".into()],
+                events: true,
+            },
+        )
+        .await
+        .unwrap();
+        let mut second_stream = stream_request(
+            &paths,
+            &Request::Watch {
+                names: vec!["segundo".into()],
+                events: true,
+            },
+        )
+        .await
+        .unwrap();
+        // The `Ok` is the host's promise that the stream is live: read it
+        // before starting anything, or the first lines can be emitted while
+        // the watch is still being set up.
+        for stream in [&mut first_stream, &mut second_stream] {
+            match next_response(&mut **stream).await.unwrap() {
+                Some(Response::Ok) => {}
+                other => panic!("unexpected watch answer: {other:?}"),
+            }
+        }
+
+        let mut first_spec = spec(dir.path(), "primero");
+        first_spec.name = Some("primero".into());
+        let (first, _, _) = host
+            .start_with_test_provider(
+                first_spec,
+                ScriptedProvider::new(vec![text("soy el primero")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        let mut second_spec = spec(dir.path(), "segundo");
+        second_spec.name = Some("segundo".into());
+        let (second, _, _) = host
+            .start_with_test_provider(
+                second_spec,
+                ScriptedProvider::new(vec![text("soy el segundo")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first, "primero");
+        assert_eq!(second, "segundo");
+
+        async fn own_lines(stream: &mut dyn AsyncStream, name: &str) -> Vec<TraceRecord> {
+            let mut records = Vec::new();
+            loop {
+                let next =
+                    tokio::time::timeout(Duration::from_secs(15), next_response(&mut *stream))
+                        .await
+                        .expect("the watch must answer")
+                        .unwrap();
+                match next {
+                    Some(Response::Trace { record }) => records.push(record),
+                    Some(Response::Event { event }) if event.agent == name => break,
+                    Some(other) => eprintln!("[{}] otra respuesta: {other:?}", name),
+                    None => panic!("watch closed before {name} stopped"),
+                }
+            }
+            records
+        }
+
+        let first_lines = own_lines(&mut first_stream, &first).await;
+        let second_lines = own_lines(&mut second_stream, &second).await;
+        assert!(!first_lines.is_empty(), "the first agent must leave lines");
+        assert!(!second_lines.is_empty(), "the second agent must leave lines");
+        for record in &first_lines {
+            assert_eq!(
+                record.agent, first,
+                "a line of the second agent reached the first run: {record:?}"
+            );
+        }
+        for record in &second_lines {
+            assert_eq!(
+                record.agent, second,
+                "a line of the first agent reached the second run: {record:?}"
+            );
+        }
+        let first_text: String = first_lines.iter().map(|r| r.text.clone()).collect();
+        let second_text: String = second_lines.iter().map(|r| r.text.clone()).collect();
+        assert!(first_text.contains("soy el primero"), "{first_text}");
+        assert!(second_text.contains("soy el segundo"), "{second_text}");
+        assert!(!first_text.contains("soy el segundo"), "{first_text}");
+        assert!(!second_text.contains("soy el primero"), "{second_text}");
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    /// Encargo 44, punto 4: every progress line in `--output jsonl` says which
+    /// agent wrote it, the way stop lines already did.
+    #[test]
+    fn a_trace_line_names_its_agent() {
+        let record = TraceRecord {
+            agent: "enc42".into(),
+            seq: 7,
+            ts: "2026-11-15T10:00:00Z".into(),
+            kind: "text".into(),
+            tool: None,
+            text: "hola".into(),
+        };
+        let line = serde_json::to_string(&record).unwrap();
+        assert!(
+            line.contains("\"agent\":\"enc42\""),
+            "the jsonl line must carry the agent: {line}"
+        );
+    }
+
+    /// Encargo 44, punto 5: the name of an agent that has finished is free
+    /// again — the next one takes `-2`, `-3`… like sub-agents have since 36 —
+    /// while a name a live agent still answers to keeps being an error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_finished_agents_name_is_reused_with_a_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "primero");
+        launch.name = Some("enc42".into());
+        let (first, _, _) = host
+            .start_with_test_provider(
+                launch.clone(),
+                ScriptedProvider::new(vec![text("uno")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert_eq!(first, "enc42");
+        let stop = host
+            .wait_stop(&[first.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the first agent must finish");
+        assert!(matches!(stop.body, StopKind::Finished { .. }));
+
+        let (second, _, _) = host
+            .start_with_test_provider(
+                launch.clone(),
+                ScriptedProvider::new(vec![text("dos")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        assert_eq!(second, "enc42-2", "the finished name is not a wall");
+        host.wait_stop(&[second.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the second agent must finish");
+
+        // A live agent still owns its name.
+        let blocking = Arc::new(BlockingProvider::new());
+        let mut live = spec(dir.path(), "trabaja");
+        live.name = Some("vivo".into());
+        let (live_name, _, _) = host
+            .start_with_test_provider(live, blocking.clone(), "fake", "fake-model")
+            .unwrap();
+        assert_eq!(live_name, "vivo");
+        let mut again = spec(dir.path(), "otra cosa");
+        again.name = Some("vivo".into());
+        let error = host
+            .start_with_test_provider(
+                again,
+                ScriptedProvider::new(vec![text("no")]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("ya hay un agente llamado «vivo»"),
+            "a live name must still be refused: {error}"
+        );
+        blocking.release();
+        let _ = host.stop(&live_name);
+    }
+
+    /// Encargo 44, punto 6: a Unix socket path holds ~108 bytes, and a host
+    /// folder nested deep enough made the bind fail with nothing but «no pude
+    /// arrancar el anfitrión». The socket now lives on a short path derived
+    /// from that folder, so a long one works like any other.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_folder_whose_path_is_long_still_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        // ~200 bytes before the socket name: the old layout could not bind.
+        let mut long = dir.path().to_path_buf();
+        for step in 0..8 {
+            long.push(format!("carpeta-larga-{step}-xxxxxxxxxxxxxxxxxxxx"));
+        }
+        std::fs::create_dir_all(&long).unwrap();
+        assert!(
+            long.join("host.sock").as_os_str().len() > 108,
+            "the test folder must be long enough to have failed before"
+        );
+
+        let paths = RuntimePaths::default_runtime_in(&long);
+        assert!(
+            paths.socket_path().as_os_str().len() < 108,
+            "the socket must live on a short path: {:?}",
+            paths.socket_path()
+        );
+        // Stable: a second client of the same folder must find the same socket.
+        assert_eq!(
+            paths.socket_path(),
+            RuntimePaths::default_runtime_in(&long).socket_path()
+        );
+
+        let host = host_with(dir.path());
+        let shutdown = CancellationToken::new();
+        let server_host = host.clone();
+        let server_paths = paths.clone();
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            serve(server_paths, server_host, server_shutdown, false).await
+        });
+        let mut ready = false;
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "a long host folder must still be reachable");
+        match request(&paths, &Request::List).await.unwrap() {
+            Response::Agents { .. } => {}
+            other => panic!("a long folder must answer like any other: {other:?}"),
+        }
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    /// The failure has to say what went wrong, not only that nothing started.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_that_will_not_start_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("host.log"), "bind: path too long\n").unwrap();
+        let paths = RuntimePaths::default_runtime_in(dir.path());
+        let message = host_start_error(&paths);
+        assert!(message.contains(&dir.path().display().to_string()));
+        assert!(message.contains(&paths.socket_path().display().to_string()));
+        assert!(
+            message.contains("path too long"),
+            "the daemon's own words must reach the person: {message}"
+        );
+    }
+
+    /// Encargo 44, punto 7: the agent's todo list belongs next to its session
+    /// data, under `~/.blazer`, the way the TUI keeps it — not in a `todos/`
+    /// directory left in the person's project.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_todo_list_does_not_land_in_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proyecto");
+        std::fs::create_dir_all(&project).unwrap();
+        let call = "<tool_call>{\"name\": \"todo_create\", \"arguments\": {\"list_name\": \"prueba\", \"items\": [{\"title\": \"primero\"}]}}</tool_call>";
+        let provider = ScriptedProvider::new(vec![text(call), text("apuntado")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec(&project, "apunta"), provider, "fake", "fake-model")
+            .unwrap();
+        host.wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent must finish");
+
+        assert!(
+            !project.join("todos").exists(),
+            "the project must not grow a todos/ directory: {:?}",
+            std::fs::read_dir(&project)
+                .map(|entries| entries.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        );
+        // The host's own data root: the parent of its sessions directory,
+        // which `host_with` puts at <dir>/sessions.
+        let lists = dir.path().join("todos");
+        assert!(
+            lists.is_dir() && std::fs::read_dir(&lists).unwrap().flatten().next().is_some(),
+            "the list must live under the host's data root: {lists:?}"
+        );
+    }
+
+    /// Encargo 44, punto 8: the co-author line is a per-agent answer, because
+    /// one process runs several agents and the environment cannot be turned
+    /// off for just one of them. The environment stays the default.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_agent_that_was_asked_signs_as_co_author() {
+        fn repo_at(dir: &Path) {
+            std::fs::create_dir_all(dir).unwrap();
+            let run = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .status()
+                    .expect("git is available");
+                assert!(status.success(), "git {args:?} failed in {}", dir.display());
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.name", "Prueba"]);
+            run(&["config", "user.email", "prueba@example.com"]);
+        }
+        fn last_message(dir: &Path) -> String {
+            let out = std::process::Command::new("git")
+                .args(["log", "-1", "--format=%B"])
+                .current_dir(dir)
+                .output()
+                .expect("git log");
+            String::from_utf8_lossy(&out.stdout).to_string()
+        }
+        fn commit_call(dir: &Path, message: &str) -> String {
+            format!(
+                "<tool_call>{{\"name\": \"git\", \"arguments\": {{\"subcommand\": \"commit\", \"args\": [\"--allow-empty\", \"-m\", \"{message}\"], \"cwd\": \"{}\"}}}}</tool_call>",
+                dir.display()
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let signed = dir.path().join("con-firma");
+        let unsigned = dir.path().join("sin-firma");
+        repo_at(&signed);
+        repo_at(&unsigned);
+        let host = host_with(dir.path());
+
+        let mut with = spec(&signed, "commitea");
+        with.coauthor = true;
+        let (first, _, _) = host
+            .start_with_test_provider(
+                with,
+                ScriptedProvider::new(vec![
+                    text(&commit_call(&signed, "uno")),
+                    text("hecho"),
+                ]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        let mut without = spec(&unsigned, "commitea");
+        without.coauthor = false;
+        let (second, _, _) = host
+            .start_with_test_provider(
+                without,
+                ScriptedProvider::new(vec![
+                    text(&commit_call(&unsigned, "dos")),
+                    text("hecho"),
+                ]),
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+        for name in [&first, &second] {
+            let stop = host
+                .wait_stop(&[name.clone()], Some(Duration::from_secs(20)))
+                .await
+                .expect("the agent must stop");
+            assert!(
+                matches!(stop.body, StopKind::Finished { .. }),
+                "the turn must finish: {:?}",
+                stop.body
+            );
+        }
+
+        assert!(
+            last_message(&signed).contains("uno"),
+            "the signed agent must have committed: {:?}",
+            last_message(&signed)
+        );
+        assert!(
+            last_message(&unsigned).contains("dos"),
+            "the unsigned agent must have committed: {:?}",
+            last_message(&unsigned)
+        );
+        assert!(
+            last_message(&signed).contains("Co-Authored-By: Blazer <blazer@fenixmotionsystems.com>"),
+            "the agent asked to sign must sign: {:?}",
+            last_message(&signed)
+        );
+        assert!(
+            !last_message(&unsigned).contains("Co-Authored-By: Blazer"),
+            "the agent asked not to sign must not: {:?}",
+            last_message(&unsigned)
+        );
+    }
+
+    /// Encargo 44, punto 3: a full context used to kill the agent — the stop
+    /// came out as `error` and `send` answered «ya no escucha». It is a stop
+    /// with a way forward: `context_full`, and `send` continues from there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_context_parks_as_context_full_and_send_resumes_it() {
+        fn overflow() -> Vec<StreamEvent> {
+            vec![StreamEvent::Error {
+                message: "HTTP 400: This model's maximum context length is 1000 tokens".into(),
+            }]
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // One refusal is enough here: with a single message there is nothing
+        // for the ladder to compact, so the turn cannot go on. The resumed
+        // turn is answered normally.
+        let provider = ScriptedProvider::new(vec![overflow(), text("retomado")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider_in_window(
+                spec(dir.path(), "trabaja"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+                // Comfortably above the system prompt, so the host judges the
+                // turn by the provider's refusal and not by its own estimate.
+                40_000,
+            )
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the turn must stop");
+        assert!(
+            matches!(stop.body, StopKind::ContextFull { .. }),
+            "a full context is a stop to resume, not an error: {:?}",
+            stop.body
+        );
+
+        host.send(&name, "sigue")
+            .expect("send must resume a context_full agent");
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the resumed turn must stop");
+        let calls = provider.inputs.lock().unwrap().len();
+        let last_asked_for = provider
+            .inputs
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(|input| input.messages.last().map(|m| m.content.clone()));
+        assert!(
+            matches!(stop.body, StopKind::Finished { .. }),
+            "the resumed turn must run: {:?} ({calls} calls, last one asked for: {last_asked_for:?})",
+            stop.body
+        );
+    }
+
+    /// The other half of point 3: a conversation that has outgrown the window
+    /// is compacted for real — the compaction runs, is persisted, and the
+    /// model goes on with the compacted view — instead of walking into the
+    /// wall.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conversation_that_outgrows_the_window_is_compacted() {
+        let dir = tempfile::tempdir().unwrap();
+        // Six ~3.3k-token rounds outgrow a 20k window, so the ladder has to
+        // act on the way.
+        let provider = AnsweringProvider::new(6);
+        let host = host_with(dir.path());
+        let (name, session_id, _) = host
+            .start_with_test_provider_in_window(
+                spec(dir.path(), "trabaja por rondas"),
+                provider.clone(),
+                "fake",
+                "fake-model",
+                20_000,
+            )
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+        assert!(
+            !matches!(stop.body, StopKind::Error { .. }),
+            "compacting must carry the turn, not end it as an error: {:?}",
+            stop.body
+        );
+
+        // The last request the model got carries the compacted conversation,
+        // not the whole history it had outgrown.
+        let inputs = provider.inputs.lock().unwrap();
+        let compacted_view = inputs.last().is_some_and(|input| {
+            input.messages.iter().any(|message| {
+                message.content.contains("[Rolling context summary")
+                    || message.content.contains("[Compaction request]")
+            })
+        });
+        assert!(
+            compacted_view,
+            "the model must be handed the compacted conversation: {} calls, stop {:?}",
+            inputs.len(),
+            stop.body
+        );
+        drop(inputs);
+
+        // A persisted compaction is what a reload replays: without it the next
+        // turn would start again from the whole conversation.
+        let transcript = dir
+            .path()
+            .join("sessions")
+            .join(&session_id)
+            .join("conversation.jsonl");
+        let text = std::fs::read_to_string(&transcript)
+            .unwrap_or_else(|error| panic!("no transcript at {transcript:?}: {error}"));
+        assert!(
+            text.contains("\"type\":\"compaction\""),
+            "the compaction must be persisted in the session transcript"
+        );
     }
 }

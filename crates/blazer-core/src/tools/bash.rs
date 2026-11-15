@@ -152,14 +152,7 @@ fn coauthor_trailer(subcommand: &str, args: &[String], setting: Option<&str>) ->
         return None;
     }
     let who = match setting.map(str::trim) {
-        Some(s)
-            if matches!(
-                s.to_ascii_lowercase().as_str(),
-                "off" | "0" | "false" | "no" | ""
-            ) =>
-        {
-            return None;
-        }
+        Some(s) if coauthor_is_off(s) => return None,
         Some(s) => s.to_string(),
         None => DEFAULT_COAUTHOR.to_string(),
     };
@@ -168,6 +161,15 @@ fn coauthor_trailer(subcommand: &str, args: &[String], setting: Option<&str>) ->
         .iter()
         .any(|a| a.to_ascii_lowercase().contains(&line.to_ascii_lowercase()));
     (!already).then_some(line)
+}
+
+/// Whether this setting means "do not sign": the values `BLAZER_COAUTHOR` uses
+/// to turn the line off.
+pub fn coauthor_is_off(setting: &str) -> bool {
+    matches!(
+        setting.trim().to_ascii_lowercase().as_str(),
+        "off" | "0" | "false" | "no" | ""
+    )
 }
 
 fn normalize_git_args(subcommand: &str, args: &mut Vec<String>) {
@@ -188,9 +190,25 @@ pub async fn execute_git(
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     cancel: Option<CancellationToken>,
 ) -> anyhow::Result<String> {
+    let coauthor = std::env::var("BLAZER_COAUTHOR").ok();
+    execute_git_with_coauthor(args, injection_tx, cancel, coauthor.as_deref()).await
+}
+
+/// Same as [`execute_git`], with the co-author already decided by the caller.
+///
+/// One process can run several agents (`blazer run`, the MCP host), so
+/// `BLAZER_COAUTHOR` cannot be the last word for all of them: the agent's own
+/// answer travels here (encargo 44, point 8). `None` means the built-in
+/// signature, `Some("off")` means sign nothing.
+pub async fn execute_git_with_coauthor(
+    args: &serde_json::Value,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cancel: Option<CancellationToken>,
+    coauthor: Option<&str>,
+) -> anyhow::Result<String> {
     let timeout_ms =
         blazer_common::tools::resolve_timeout_ms(args.get("timeout_ms").and_then(|v| v.as_u64()));
-    run_git_with_timeout(args, timeout_ms, injection_tx, cancel).await
+    run_git_with_timeout(args, timeout_ms, injection_tx, cancel, coauthor).await
 }
 
 /// Git core with an explicit budget, split out so tests can drive the timeout
@@ -200,6 +218,7 @@ async fn run_git_with_timeout(
     timeout_ms: u64,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     cancel: Option<CancellationToken>,
+    coauthor: Option<&str>,
 ) -> anyhow::Result<String> {
     let subcommand = args
         .get("subcommand")
@@ -243,11 +262,7 @@ async fn run_git_with_timeout(
     let mut cmd = Command::new("git");
     cmd.arg(subcommand);
     cmd.args(&args_vec);
-    if let Some(trailer) = coauthor_trailer(
-        subcommand,
-        &args_vec,
-        std::env::var("BLAZER_COAUTHOR").ok().as_deref(),
-    ) {
+    if let Some(trailer) = coauthor_trailer(subcommand, &args_vec, coauthor) {
         cmd.arg("--trailer").arg(trailer);
     }
 
@@ -484,6 +499,7 @@ mod git_timeout_tests {
             1000,
             None,
             None,
+            Some("off"),
         )
         .await
         .expect("no configured timeout must fall to background");
