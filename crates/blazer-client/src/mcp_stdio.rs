@@ -11,7 +11,40 @@ use tokio::io::AsyncWriteExt;
 use crate::agents_proto::{Request, Response};
 use crate::host::{self, RuntimePaths};
 
-const INSTRUCTIONS: &str = "Blazer agents run headless on this machine. Use agent_start to launch one in a repo with a model and a permission mode; the answer is its name. Use agent_list/agent_read to see what they are doing, agent_wait to block until one stops, agent_reply to answer a permission or question, agent_send to give more work, and agent_stop to stop one. A stop can be `finished` (with a report), `permission`, `question`, `context_full`, `budget`, `error`, `stopped` or `crashed`; none is lost. MCP only answers when asked, so for proactive work leave `blazer agents watch --jsonl` running in the background (one JSON line per stop) and let your process watcher wake you. Permission modes are ask, edit, auto, yolo and plan; auto is the default.";
+/// What a calling agent (Claude Code, Codex, another Blazer) reads before it
+/// uses these tools. Written for that reader: when to delegate, how to brief,
+/// and what every stop means, so it never has to guess from a tool name.
+const INSTRUCTIONS: &str = r#"Blazer runs coding agents headless on this machine. Each one works alone in one folder, with its own model, its own context window and its own budget, and stops with a report. Use one the way you would use a subagent of your own, when the work is bounded and long: implement a change with its tests, chase a bug through a module, refactor, write a document from the code. It costs you none of your own context or quota and can run for hours. Do not use one for a two-minute job, or for work that needs a decision only you or the person can make halfway through.
+
+HOW IT GOES
+1. agent_start with `prompt` and an absolute `cwd`. Pick the model with `profile` (a named profile from the person's Blazer config) or with `provider` + `model`; with neither, the person's active connection is used. Set `max_cost` (USD). It answers with the agent's real `name`: use that one, because a name already taken by a finished agent gets a suffix (`fix-2`).
+2. Wait with agent_wait (`names`, `timeout_ms`). Always pass a timeout (for example 600000, ten minutes) and call it again on {"timed_out": true}: a stop that happened while you were not waiting is returned on the next call, so looping loses nothing. To be woken up instead of polling, run `blazer agents watch --jsonl` in the background (one JSON line per stop).
+3. Act on the stop (below). 4. Review the result yourself: read the diff and run the tests. Its report says what it believes it did, not proof.
+
+WRITING THE PROMPT
+The agent knows nothing of your conversation. Brief it as a colleague who just walked in: the goal and why, the files and functions involved, what is out of bounds, which tests to write and run, how to commit, and what to put in the final answer (that answer is the `finished` report you get back). Long briefs are fine. Put them in a file and tell it to read the file first.
+
+STOPS (every stop is kept until delivered; none is lost)
+- finished: done; `report` is its final answer.
+- permission: a tool needs a yes. Answer with agent_reply (`id` from the stop, decision allow or deny, an optional reason). It waits until you do.
+- question: it asked something. agent_reply with decision answer and the text.
+- context_full: its window filled even after compacting. The session is kept: agent_send continues it.
+- budget: it reached max_cost or max_steps. The cap is for the agent's whole life, so to go on, start a new agent with a larger cap and point it at the work so far.
+- error: the provider or a tool failed. agent_read shows what happened. agent_send retries.
+- stopped: agent_stop stopped it. It cancels the running command too. agent_send resumes it.
+- crashed: the host process died mid-run. The session is kept: agent_send resumes it.
+
+WHILE IT WORKS
+agent_read (with `since`, the last sequence number you saw) shows its messages and tool calls. agent_send to a working agent is a steer it reads at its next step; to a stopped agent it is a new turn. agent_list shows every agent with its state, spend and context. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
+
+MODES (`mode`)
+auto (default): approves everything except what is always denied. edit: file edits pass, commands ask. ask: every tool asks. plan: reads and plans, changes nothing. yolo: no questions at all. Always denied, in every mode and whatever you answer: `git push`, image and video generation, and what the safety guardrails refuse. Pushing is the person's call.
+
+FOLDERS, GIT AND MACHINE
+- Relative paths and commands without `cwd` resolve in the agent's own folder. Two agents editing the same repo at the same time will step on each other: give each its own git worktree.
+- Commits it makes with its git tool carry `Co-Authored-By: Blazer <blazer@fenixmotionsystems.com>`. Pass `coauthor: false` for an agent whose commits must not carry it.
+- Agents share this machine's CPU and memory with you. Parallel builds (cargo, webpack, test suites) can exhaust it: keep builds few, or serialize them.
+- Every agent's session is saved; the person can open one in the interface with `blazer attach <name>`."#;
 
 pub async fn run_cli() -> Result<i32> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -263,19 +296,19 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "agent_start",
-            "description": "Start a headless Blazer agent in a folder. Returns its name and session id. Permissions and questions wait for you (agent_reply). Always denied: git push, image/video generation, and anything the guardrails refuse.",
+            "description": "Start a headless Blazer agent in a folder. Returns its real name (a name taken by a finished agent gets a suffix), its session id and whether it is queued. It runs on its own until it stops; wait for that with agent_wait. Permissions and questions wait for you (agent_reply). Always denied: git push, image/video generation, and anything the guardrails refuse.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "prompt": {"type": "string", "description": "What the agent must do."},
-                    "cwd": {"type": "string", "description": "Folder it works in."},
-                    "model": {"type": "string"},
-                    "provider": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["ask", "edit", "auto", "yolo", "plan"], "description": "Permission mode; default auto."},
-                    "profile": {"type": "string"},
-                    "name": {"type": "string"},
-                    "max_cost": {"type": "number"},
-                    "max_steps": {"type": "integer"},
+                    "prompt": {"type": "string", "description": "The full brief. The agent knows nothing of your conversation: goal, files, limits, tests to run, and what to put in its final answer (that answer is the report you get back)."},
+                    "cwd": {"type": "string", "description": "Absolute path of the folder it works in. Relative paths and commands resolve here. Give parallel agents on one repo separate git worktrees."},
+                    "model": {"type": "string", "description": "Model id, usually with `provider`. Omit when using `profile`."},
+                    "provider": {"type": "string", "description": "Provider id the model belongs to."},
+                    "mode": {"type": "string", "enum": ["ask", "edit", "auto", "yolo", "plan"], "description": "Permission mode; default auto (approves all but the always-denied). plan changes nothing."},
+                    "profile": {"type": "string", "description": "A named agent profile from the person's Blazer config ([agents.<name>]): its base agent, provider and model. The simplest way to pick a model."},
+                    "name": {"type": "string", "description": "Short name to follow it by. Optional."},
+                    "max_cost": {"type": "number", "description": "Spending cap in USD for the agent's whole life; it stops with `budget` when reached."},
+                    "max_steps": {"type": "integer", "description": "Cap on model steps; it stops with `budget` when reached."},
                     "coauthor": {"type": "boolean", "description": "Whether the commits this agent makes carry `Co-Authored-By: Blazer <blazer@fenixmotionsystems.com>`. Default true; false is for agents whose commits must not be signed."}
                 },
                 "required": ["prompt", "cwd"]
@@ -300,18 +333,18 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_wait",
-            "description": "Block until one agent stops and return the stop event (finished with its report, permission, question, context_full, budget, error, stopped or crashed). A stop that happened before this call is returned too.",
+            "description": "Block until one agent stops and return the stop event (finished with its report, permission, question, context_full, budget, error, stopped or crashed; the instructions say what to do with each). A stop that happened before this call is returned too, so calling it again after a timeout loses nothing. Returns {\"timed_out\": true} when the timeout passes first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "names": {"type": "array", "items": {"type": "string"}},
-                    "timeout_ms": {"type": "integer"}
+                    "names": {"type": "array", "items": {"type": "string"}, "description": "Agents to wait for; empty or absent means any."},
+                    "timeout_ms": {"type": "integer", "description": "Always pass one (for example 600000) and loop: without it the call blocks until a stop, however long that takes."}
                 }
             }
         }),
         json!({
             "name": "agent_reply",
-            "description": "Answer a pending permission or question. decision is allow, deny or answer; deny may carry a reason and answer carries the text.",
+            "description": "Answer a pending permission or question. `id` comes from the permission or question stop. decision is allow, deny or answer; deny may carry a reason (the agent reads it), answer carries the text.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -326,7 +359,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_send",
-            "description": "Write to an agent: a steer if it is working, or a new turn if it stopped.",
+            "description": "Write to an agent: a steer it reads at its next step if it is working, or a new turn if it stopped (this is how context_full, error, stopped and crashed agents continue).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -338,7 +371,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_stop",
-            "description": "Stop an agent. Its session stays and can be resumed with agent_send.",
+            "description": "Stop an agent now, including the command it is running. Its session stays and can be resumed with agent_send.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"name": {"type": "string"}},

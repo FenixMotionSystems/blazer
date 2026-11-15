@@ -1790,7 +1790,11 @@ impl Host {
                     .unwrap_or_else(|| sessions_dir.clone()),
             )
             .workspace_dir(spec.cwd.clone())
-            .coauthor(Some(spec.coauthor))
+            // `true` is "no opinion": `BLAZER_COAUTHOR` (or the built-in
+            // signature when it is unset) decides, so a host started with
+            // `BLAZER_COAUTHOR=off` still signs nothing. Only an explicit
+            // `false` (`--no-coauthor`, `coauthor: false`) overrides it.
+            .coauthor((!spec.coauthor).then_some(false))
             .host_message_receiver(host_rx)
             .skills_enabled(true)
             .with_hook(Arc::new(PolicyHook))
