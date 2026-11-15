@@ -1,5 +1,6 @@
 use crate::exec;
 use anyhow::{bail, Result};
+use blazer_common::remote_sign::{setup_script, Coauthor};
 use blazer_common::sandbox::WorkspaceManifest;
 
 /// Build the `Authorization: Basic …` header value that authenticates a GitHub
@@ -26,11 +27,17 @@ fn basic_auth_header(token: &str) -> String {
 /// (not env — `exec::run` takes no env — and not persisted to any gitconfig).
 /// The command runs while the agent waits on it, so the token in argv is
 /// short-lived and nothing concurrent observes it.
+///
+/// `coauthor` is the person to credit, and the repo is prepared for it
+/// afterwards (see `blazer_common::remote_sign`): commits in a remote session
+/// come from `workspace_exec`, `bash` and the git tool alike, so the signature
+/// cannot be added where the command is written.
 pub fn clone(
     manifest: &WorkspaceManifest,
     repo_url: &str,
     token: Option<&str>,
     branch: Option<&str>,
+    coauthor: Option<&Coauthor>,
 ) -> Result<CloneOutcome> {
     if !(repo_url.starts_with("https://")
         || repo_url.starts_with("http://")
@@ -44,12 +51,16 @@ pub fn clone(
         .unwrap_or_else(|| manifest.workspace_root.join("repo"));
     // Clone into repo/<name>; cwd is repo/ (inside the jail).
     let name = safe_clone_name(repo_url);
-    let cmd = git_command(repo_url, name, token, branch);
+    let cmd = git_command(repo_url, name, token, branch, coauthor);
     let out = exec::run(manifest, "git_lab", &cmd, &repo)?;
     if out.exit_code != Some(0) {
         let stderr = out.stderr.trim();
         // 3 is the script's own refusal: the name is taken by another repo.
         if out.exit_code == Some(3) {
+            bail!("{stderr}");
+        }
+        // 4: the checkout is there, but it could not be prepared to sign.
+        if out.exit_code == Some(4) {
             bail!("{stderr}");
         }
         bail!("git clone failed: {stderr}");
@@ -94,7 +105,13 @@ pub struct CloneOutcome {
 /// fetch of the branch asked for and a checkout of it). The decision is made in
 /// the shell, against the checkout's own remote — not against the presence of a
 /// `.git`, which a half-finished clone leaves behind.
-fn git_command(repo_url: &str, name: &str, token: Option<&str>, branch: Option<&str>) -> String {
+fn git_command(
+    repo_url: &str,
+    name: &str,
+    token: Option<&str>,
+    branch: Option<&str>,
+    coauthor: Option<&Coauthor>,
+) -> String {
     let git = match token.map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => format!(
             "git -c {}",
@@ -131,11 +148,22 @@ fn git_command(repo_url: &str, name: &str, token: Option<&str>, branch: Option<&
         "elif [ -e {name_q} ]; then\n  echo \"repo/{name} is there but is not a complete clone of this repo (its origin: $(git -C {name_q} config --get remote.origin.url 2>/dev/null || echo none)). Nothing was pulled. If it can go, remove it with workspace_exec and clone again.\" >&2\n  exit 3\nelse\n"
     ));
     script.push_str(&format!(
-        "  {git} clone --depth 1{b} {url} {name_q}\nfi",
+        "  {git} clone --depth 1{b} {url} {name_q}\nfi\n",
         b = branch
             .map(|b| format!(" -b {}", shell_quote(b)))
             .unwrap_or_default(),
         url = shell_quote(repo_url),
+    ));
+    // The final status is the clone's: a fetch or pull that failed used to be
+    // the script's last command, and the signing step below would have hidden
+    // its failure behind its own success.
+    script.push_str("st=$?\n[ $st -eq 0 ] || exit $st\n");
+    // Both paths (a fresh clone and a pull) leave the repo signing: a workspace
+    // cloned before this existed heals on the next ask. A failure here is its
+    // own exit code, so the answer does not claim the clone failed.
+    script.push_str(&format!(
+        "{} || {{ echo 'the repo is there, but its commit signature could not be prepared' >&2; exit 4; }}",
+        setup_script(name, coauthor)
     ));
     script
 }
@@ -173,7 +201,7 @@ mod tests {
 
     #[test]
     fn a_new_repo_is_cloned_with_the_credential_and_the_branch() {
-        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("dev"));
+        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("dev"), None);
         assert!(cmd.contains("extraHeader=Authorization: Basic "));
         assert!(cmd.contains("git -c 'http.https://github.com/.extraHeader"));
         assert!(cmd.contains("clone --depth 1 -b 'dev' 'https://github.com/a/b' 'b'"));
@@ -189,7 +217,7 @@ mod tests {
     // answer to the model is what happened and not what a look suggested.
     #[test]
     fn asking_again_pulls_and_reports_it() {
-        let cmd = git_command("https://github.com/a/b", "b", None, None);
+        let cmd = git_command("https://github.com/a/b", "b", None, None, None);
         assert!(cmd.contains("remote.origin.url"), "identity, not a .git");
         assert!(cmd.contains("-C 'b' pull --ff-only"));
         assert!(cmd.contains(&format!("&& echo '{UPDATED_MARKER}'")));
@@ -200,7 +228,7 @@ mod tests {
     // hand failed in the jail (no credential there, shallow clone).
     #[test]
     fn a_repo_already_cloned_switches_to_the_branch_asked_for() {
-        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("feat/x"));
+        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("feat/x"), None);
         let fetch_line = cmd
             .lines()
             .find(|line| line.contains("fetch --depth 1"))
@@ -229,7 +257,7 @@ mod tests {
     #[test]
     fn no_token_means_no_credential_header() {
         for token in [None, Some(""), Some("  ")] {
-            let cmd = git_command("https://github.com/a/b", "b", token, None);
+            let cmd = git_command("https://github.com/a/b", "b", token, None, None);
             assert!(!cmd.contains("extraHeader"));
             assert!(cmd.contains("clone --depth 1 'https://github.com/a/b' 'b'"));
         }
@@ -438,7 +466,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (url, repo) = checkout_of_a_real_repo(root.path());
 
-        let out = run_in(&repo, &git_command(&url, "app", None, Some("no-existe")));
+        let out = run_in(&repo, &git_command(&url, "app", None, Some("no-existe"), None));
 
         assert!(!out.status.success(), "git failed, so the script must");
         assert!(!String::from_utf8_lossy(&out.stdout).contains(UPDATED_MARKER));
@@ -451,7 +479,7 @@ mod tests {
         let (url, repo) = checkout_of_a_real_repo(root.path());
         std::fs::remove_dir_all(&url).unwrap();
 
-        let out = run_in(&repo, &git_command(&url, "app", None, None));
+        let out = run_in(&repo, &git_command(&url, "app", None, None, None));
 
         assert!(!out.status.success(), "git failed, so the script must");
         assert!(!String::from_utf8_lossy(&out.stdout).contains(UPDATED_MARKER));
@@ -463,7 +491,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (url, repo) = checkout_of_a_real_repo(root.path());
 
-        let out = run_in(&repo, &git_command(&url, "app", None, None));
+        let out = run_in(&repo, &git_command(&url, "app", None, None, None));
 
         assert!(
             out.status.success(),
@@ -485,7 +513,7 @@ mod tests {
         git_ok(&half, &["init", "-q"]);
         git_ok(&half, &["remote", "add", "origin", &url]);
 
-        let out = run_in(&repo, &git_command(&url, "half", None, None));
+        let out = run_in(&repo, &git_command(&url, "half", None, None, None));
 
         assert_eq!(out.status.code(), Some(3));
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -526,7 +554,7 @@ mod tests {
 
         let out = Command::new("sh")
             .arg("-c")
-            .arg(git_command("https://github.com/o2/app", "app", None, None))
+            .arg(git_command("https://github.com/o2/app", "app", None, None, None))
             .current_dir(&repo)
             .output()
             .unwrap();
@@ -538,5 +566,153 @@ mod tests {
             "{stderr}"
         );
         assert!(!stderr.contains(UPDATED_MARKER));
+    }
+
+    // ---- The commit signature of a remote clone (encargo 45) ----------------
+
+    /// A bare repo with one commit, and the empty `repo/` a clone runs in.
+    #[cfg(unix)]
+    fn origin_and_empty_repo(root: &std::path::Path) -> (String, std::path::PathBuf) {
+        let bare = root.join("origin.git");
+        git_ok(root, &["init", "-q", "-b", "main", "--bare", bare.to_str().unwrap()]);
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        git_ok(&seed, &["init", "-q", "-b", "main"]);
+        std::fs::write(seed.join("f.txt"), "uno").unwrap();
+        git_ok(&seed, &["add", "."]);
+        git_ok(
+            &seed,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "uno",
+            ],
+        );
+        git_ok(
+            &seed,
+            &["push", "-q", bare.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        (bare.to_str().unwrap().to_string(), repo)
+    }
+
+    #[cfg(unix)]
+    fn git_stdout(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("HOME", dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// Commit in the clone the way `workspace_exec` or `bash` would — a plain
+    /// `git commit`, no Blazer tool anywhere — and return (author, trailers).
+    #[cfg(unix)]
+    fn commit_plainly(clone: &std::path::Path) -> (String, Vec<String>) {
+        git_stdout(
+            clone,
+            &["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "x"],
+        );
+        let author = git_stdout(clone, &["log", "-1", "--format=%an <%ae>"]);
+        let message = git_stdout(clone, &["log", "-1", "--format=%B"]);
+        let trailers = message
+            .lines()
+            .filter(|line| line.to_ascii_lowercase().starts_with("co-authored-by:"))
+            .map(|line| line.trim().to_string())
+            .collect();
+        (author.trim().to_string(), trailers)
+    }
+
+    /// Chat web with a cloned repo: the commits go through `workspace_exec`, so
+    /// the clone itself has to leave the repo signing as Blazer with the person
+    /// who cloned it as co-author.
+    #[cfg(unix)]
+    #[test]
+    fn a_cloned_repo_signs_its_commits_as_blazer_with_the_person_as_coauthor() {
+        use blazer_common::remote_sign::Coauthor;
+        let root = tempfile::tempdir().unwrap();
+        let (url, repo) = origin_and_empty_repo(root.path());
+        let person = Coauthor::new("FenixMotionSystems", 4242);
+
+        let out = run_in(&repo, &git_command(&url, "app", None, None, Some(&person)));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let (author, trailers) = commit_plainly(&repo.join("app"));
+        assert_eq!(author, "Blazer <blazer@fenixmotionsystems.com>");
+        assert_eq!(
+            trailers,
+            vec![
+                "Co-Authored-By: FenixMotionSystems <4242+FenixMotionSystems@users.noreply.github.com>".to_string()
+            ]
+        );
+    }
+
+    /// Asking for a repo that is already there pulls it — and prepares the
+    /// signature again, so a workspace cloned before this existed heals.
+    #[cfg(unix)]
+    #[test]
+    fn asking_again_prepares_the_signature_too() {
+        use blazer_common::remote_sign::Coauthor;
+        let root = tempfile::tempdir().unwrap();
+        let (url, repo) = origin_and_empty_repo(root.path());
+        let person = Coauthor::new("FenixMotionSystems", 4242);
+        let script = git_command(&url, "app", None, None, Some(&person));
+
+        let first = run_in(&repo, &script);
+        assert!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        std::fs::remove_file(repo.join("app/.git/hooks/prepare-commit-msg")).unwrap();
+
+        let again = run_in(&repo, &script);
+        assert!(
+            again.status.success(),
+            "{}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        assert!(String::from_utf8_lossy(&again.stdout).contains(UPDATED_MARKER));
+        let (author, trailers) = commit_plainly(&repo.join("app"));
+        assert_eq!(author, "Blazer <blazer@fenixmotionsystems.com>");
+        assert_eq!(trailers.len(), 1);
+    }
+
+    /// No connected account: the clone still leaves a usable identity — Blazer
+    /// — so `git commit` in the jail does not die on "tell me who you are",
+    /// and no co-author is invented.
+    #[cfg(unix)]
+    #[test]
+    fn without_a_known_person_the_clone_still_names_blazer_as_author() {
+        let root = tempfile::tempdir().unwrap();
+        let (url, repo) = origin_and_empty_repo(root.path());
+
+        let out = run_in(&repo, &git_command(&url, "app", None, None, None));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let (author, trailers) = commit_plainly(&repo.join("app"));
+        assert_eq!(author, "Blazer <blazer@fenixmotionsystems.com>");
+        assert!(trailers.is_empty(), "{trailers:?}");
     }
 }

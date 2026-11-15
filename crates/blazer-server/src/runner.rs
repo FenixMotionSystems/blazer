@@ -17,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use blazer_common::remote_sign::Coauthor;
 use blazer_common::ClientSurface;
 use serde_json::{json, Value};
 
@@ -625,6 +626,7 @@ fn clone_request_parts(
     repo_url: &str,
     token: Option<&str>,
     branch: Option<&str>,
+    coauthor: Option<&Coauthor>,
 ) -> (String, Value) {
     let url = format!("{base_url}/clone");
     let mut body = json!({
@@ -635,21 +637,26 @@ fn clone_request_parts(
     if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
         body["branch"] = Value::String(b.to_string());
     }
+    if let Some(coauthor) = coauthor {
+        body["coauthor"] = serde_json::to_value(coauthor).unwrap_or(Value::Null);
+    }
     (url, body)
 }
 
 /// Clone `repo_url` (optionally a specific `branch`) into an existing runner
 /// workspace via `POST /clone`. When repo/<name> is already a checkout the
-/// runner pulls it instead. Returns the runner's answer:
-/// `{"cloned": <name>, "updated": <pulled rather than cloned>}`.
+/// runner pulls it instead. `coauthor` is the person the commits made in the
+/// clone credit — the runner prepares the repo for it. Returns the runner's
+/// answer: `{"cloned": <name>, "updated": <pulled rather than cloned>}`.
 pub async fn clone_repo_into_workspace(
     base_url: &str,
     ws_id: &str,
     repo_url: &str,
     token: Option<&str>,
     branch: Option<&str>,
+    coauthor: Option<&Coauthor>,
 ) -> Result<Value> {
-    let (url, body) = clone_request_parts(base_url, ws_id, repo_url, token, branch);
+    let (url, body) = clone_request_parts(base_url, ws_id, repo_url, token, branch, coauthor);
     let client = reqwest::Client::new();
     let mut req = client
         .post(&url)
@@ -1171,6 +1178,7 @@ mod tests {
             "https://github.com/o/r.git",
             Some("ghp_x"),
             Some("feature/extras"),
+            None,
         );
         assert_eq!(url, "http://runner:5100/clone");
         assert_eq!(body["workspace_id"], "ws1");
@@ -1178,11 +1186,25 @@ mod tests {
         assert_eq!(body["token"], "ghp_x");
         assert_eq!(body["branch"], "feature/extras");
         // No branch → key omitted.
-        let (_, b2) = super::clone_request_parts("u", "w", "r", Some("t"), None);
+        let (_, b2) = super::clone_request_parts("u", "w", "r", Some("t"), None, None);
         assert!(b2.get("branch").is_none());
         // No account → no token at all, not an empty one.
-        let (_, b3) = super::clone_request_parts("u", "w", "r", None, None);
+        let (_, b3) = super::clone_request_parts("u", "w", "r", None, None, None);
         assert!(b3["token"].is_null());
+    }
+
+    // The runner prepares the clone to sign, so the person to credit travels
+    // with the clone — they are the account that cloned it.
+    #[test]
+    fn the_clone_request_carries_the_person_to_credit() {
+        let person = blazer_common::remote_sign::Coauthor::new("FenixMotionSystems", 42);
+        let (_, body) =
+            super::clone_request_parts("u", "w", "r", None, None, Some(&person));
+        assert_eq!(body["coauthor"]["login"], "FenixMotionSystems");
+        assert_eq!(body["coauthor"]["id"], 42);
+        // Nobody known → no co-author, never an invented one.
+        let (_, nobody) = super::clone_request_parts("u", "w", "r", None, None, None);
+        assert!(nobody["coauthor"].is_null());
     }
 
     #[test]

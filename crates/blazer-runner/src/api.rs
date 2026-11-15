@@ -8,6 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use blazer_common::remote_sign::Coauthor;
 use blazer_common::sandbox::{path_is_within, WorkspaceManifest};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -172,6 +173,12 @@ pub struct CloneReq {
     /// Optional branch to clone (shallow `-b <branch>`). None = default branch.
     #[serde(default)]
     pub branch: Option<String>,
+    /// The person to credit as co-author of the commits made in the clone.
+    /// The repo is prepared for them (git config + a `prepare-commit-msg`
+    /// hook), so it holds whichever tool writes the commit — see
+    /// `blazer_common::remote_sign`.
+    #[serde(default)]
+    pub coauthor: Option<Coauthor>,
 }
 
 pub async fn clone_repo(
@@ -190,6 +197,7 @@ pub async fn clone_repo(
             &req.repo_url,
             req.token.as_deref(),
             req.branch.as_deref(),
+            req.coauthor.as_ref(),
         )
     })
     .await

@@ -345,12 +345,15 @@ async fn run_coder_job_pipeline(
     .context("failed to create the runner workspace")?;
 
     // Clone the base branch (auth injected in-jail, transient — see clone.rs).
+    // The commit signature is prepared below, with the branch, so this clone
+    // takes no coauthor: the setup step is the one place that names it.
     crate::runner::clone_repo_into_workspace(
         &base_url,
         &ws_id,
         &clean_url,
         Some(&token),
         Some(&base_branch),
+        None,
     )
     .await
     .context("Failed to clone repository. Check branch name or permissions.")?;
