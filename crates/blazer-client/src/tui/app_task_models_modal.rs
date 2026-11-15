@@ -5,16 +5,18 @@ use super::modals::{
     ProviderPickerModal, ProviderPickerSource, TaskModelsModal,
 };
 use super::models::TaskModelPref;
+use super::models::{BlazerClientToml, BlazerClientTomlConnection};
 use super::task_models::{task_model_options, TaskSlot};
 use super::App;
 
 /// The stored form of what the modal currently shows, for the modal's mode
 /// only. Rows that inherit (provider index 0) or carry no model are absent —
-/// an untouched row must not be stamped into the file.
+/// an untouched row must not be stamped into the file. The "Por defecto" row
+/// is not a task: it changes `[connection]`, not `[workloads]`.
 fn workloads_from_modal(modal: &TaskModelsModal) -> super::models::BlazerClientTomlWorkloads {
     let mut out = super::models::BlazerClientTomlWorkloads::default();
     for (i, slot) in modal.rows.iter().enumerate() {
-        if modal.provider_index[i] == 0 {
+        if *slot == TaskSlot::Default || modal.provider_index[i] == 0 {
             continue;
         }
         let Some(model) = modal.selected_model_for(i) else {
@@ -32,6 +34,41 @@ fn workloads_from_modal(modal: &TaskModelsModal) -> super::models::BlazerClientT
         entries.insert(slot.as_str().to_string(), pref);
     }
     out
+}
+
+/// Apply the "Por defecto" row to `[connection]`. In direct mode this is the
+/// model/provider a new session inherits. In server mode it is only prepared
+/// locally (`server_provider`/`server_model`) — nothing is written to the
+/// server yet, and the row says so.
+fn apply_default_row(modal: &TaskModelsModal, config: &mut BlazerClientToml) {
+    let Some(row) = modal
+        .rows
+        .iter()
+        .position(|slot| *slot == TaskSlot::Default)
+    else {
+        return;
+    };
+    let (Some(provider), Some(model)) = (
+        modal.provider_for(row),
+        modal.selected_model_for(row),
+    ) else {
+        return;
+    };
+    let connection = config
+        .connection
+        .get_or_insert_with(|| BlazerClientTomlConnection {
+            mode: Some(if modal.is_server { "server" } else { "direct" }.into()),
+            auth_namespace: Some("tui".into()),
+            ..BlazerClientTomlConnection::default()
+        });
+    if modal.is_server {
+        connection.server_provider = Some(provider);
+        connection.server_model = Some(model);
+    } else {
+        connection.provider = Some(provider);
+        connection.model = Some(model);
+        connection.model_name = None;
+    }
 }
 
 impl App {
@@ -105,6 +142,19 @@ impl App {
                         }
                     }
                 }
+            }
+        }
+        // The "Por defecto" row starts on the pair new sessions inherit now:
+        // `[connection]` in direct mode, the server's current pair in server
+        // mode (prepared locally, not written to the server).
+        if let Some(row) = modal
+            .rows
+            .iter()
+            .position(|slot| *slot == TaskSlot::Default)
+        {
+            let (model, provider) = self.default_session_pair();
+            if provider.is_some() || model.is_some() {
+                modal.set_row(row, provider.as_deref(), model.as_deref());
             }
         }
         self.modal = Some(AppModal::TaskModels(modal));
@@ -324,7 +374,12 @@ impl App {
             all.direct = rows.direct;
         }
         config.workloads = Some(all);
+        apply_default_row(modal, &mut config);
         Self::save_client_toml(&path, &config)?;
+        if let Some(connection) = config.connection.clone() {
+            self.connection_snapshot = connection;
+            self.reset_session_model_caches();
+        }
         Ok(path.display().to_string())
     }
 
@@ -348,7 +403,80 @@ mod tests {
             (vec!["(heredado)".to_string(), "local".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string(), "local".to_string()], vec![]),
         ]
+    }
+
+    #[test]
+    fn the_default_row_is_not_written_as_a_workload() {
+        let mut modal = TaskModelsModal::new(
+            false,
+            "configuración local de esta TUI".into(),
+            fixture_options(),
+        );
+        let row = modal
+            .rows
+            .iter()
+            .position(|slot| *slot == TaskSlot::Default)
+            .unwrap();
+        modal.set_row(row, Some("local"), Some("modelo-defecto"));
+
+        let workloads = workloads_from_modal(&modal);
+        assert!(
+            !workloads.direct.contains_key("default"),
+            "the default row belongs to [connection], not [workloads]"
+        );
+    }
+
+    #[test]
+    fn the_direct_default_row_writes_the_connection() {
+        let mut modal = TaskModelsModal::new(
+            false,
+            "configuración local de esta TUI".into(),
+            fixture_options(),
+        );
+        let row = modal
+            .rows
+            .iter()
+            .position(|slot| *slot == TaskSlot::Default)
+            .unwrap();
+        modal.set_row(row, Some("local"), Some("modelo-defecto"));
+
+        let mut config = BlazerClientToml::default();
+        apply_default_row(&modal, &mut config);
+
+        let connection = config.connection.expect("connection written");
+        assert_eq!(connection.mode.as_deref(), Some("direct"));
+        assert_eq!(connection.provider.as_deref(), Some("local"));
+        assert_eq!(connection.model.as_deref(), Some("modelo-defecto"));
+    }
+
+    #[test]
+    fn the_server_default_row_is_prepared_without_writing_to_the_server() {
+        let mut modal = TaskModelsModal::new(
+            true,
+            "pidiendo a Aura".into(),
+            fixture_options(),
+        );
+        let row = modal
+            .rows
+            .iter()
+            .position(|slot| *slot == TaskSlot::Default)
+            .unwrap();
+        modal.set_row(row, Some("local"), Some("modelo-defecto"));
+
+        let mut config = BlazerClientToml::default();
+        apply_default_row(&modal, &mut config);
+
+        let connection = config.connection.expect("connection prepared");
+        assert_eq!(connection.mode.as_deref(), Some("server"));
+        assert_eq!(connection.server_provider.as_deref(), Some("local"));
+        assert_eq!(connection.server_model.as_deref(), Some("modelo-defecto"));
+        assert!(
+            connection.provider.is_none(),
+            "the server default must not overwrite the direct connection"
+        );
     }
 
     #[test]

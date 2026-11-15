@@ -587,6 +587,7 @@ pub fn task_slot_label(slot: crate::tui::task_models::TaskSlot) -> &'static str 
         crate::tui::task_models::TaskSlot::WebFilter => "Filtro web",
         crate::tui::task_models::TaskSlot::Vision => "Visión",
         crate::tui::task_models::TaskSlot::Recap => "Recap",
+        crate::tui::task_models::TaskSlot::Default => "Por defecto",
     }
 }
 
@@ -4378,7 +4379,16 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(64, 40, f.area());
+    let rows_len = match app.modal.as_ref() {
+        Some(AppModal::TaskModels(m)) => m.rows.len(),
+        _ => return,
+    };
+    // Row count grew with the "Por defecto" row; ask for the height the
+    // content needs instead of a fixed 40% that clipped smaller terminals.
+    let needed_height = 3 * rows_len as u16 + 8;
+    let height_pct = ((needed_height as u32 * 100) / f.area().height.max(1) as u32)
+        .clamp(40, 100) as u16;
+    let area = centered_rect(64, height_pct, f.area());
     app.modal_rendered_area = Some(area);
 
     let modal = match app.modal.as_mut() {
@@ -4407,19 +4417,22 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         horizontal: 2,
     });
 
+    let mut constraints = vec![
+        Constraint::Length(1), // Header (mode-dependent)
+        Constraint::Length(1), // Gap
+    ];
+    for _ in &modal.rows {
+        constraints.push(Constraint::Length(3));
+    }
+    constraints.push(Constraint::Length(1)); // Gap
+    constraints.push(Constraint::Length(1)); // Footnote (mode-dependent)
+    constraints.push(Constraint::Length(2)); // Error
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1), // Header (mode-dependent)
-            Constraint::Length(1), // Gap
-            Constraint::Length(3), // Título
-            Constraint::Length(3), // Filtro web
-            Constraint::Length(3), // Visión
-            Constraint::Length(1), // Gap
-            Constraint::Length(1), // Footnote (mode-dependent)
-            Constraint::Length(2), // Error
-        ])
+        .constraints(constraints)
         .split(inner);
+    let footnote_chunk = 2 + modal.rows.len() + 1;
+    let error_chunk = footnote_chunk + 1;
 
     f.render_widget(
         Paragraph::new(modal.header.as_str()).style(Style::default().fg(theme.fg_dim)),
@@ -4447,6 +4460,11 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .cloned()
             .unwrap_or_else(|| "(heredado)".to_string());
         let model = modal.model_cell(i);
+        let model = if *slot == crate::tui::task_models::TaskSlot::Default && modal.is_server {
+            format!("{model} · preparado, aún sin escribir en el servidor")
+        } else {
+            model
+        };
         let text = format!(
             "{}{:<12} {:<16} {}",
             marker,
@@ -4466,13 +4484,13 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     };
     f.render_widget(
         Paragraph::new(footnote).style(Style::default().fg(theme.fg_dim)),
-        chunks[6],
+        chunks[footnote_chunk],
     );
 
     if let Some(err) = modal.error.clone() {
         f.render_widget(
             Paragraph::new(err).style(Style::default().fg(theme.error)),
-            chunks[7],
+            chunks[error_chunk],
         );
     }
 }

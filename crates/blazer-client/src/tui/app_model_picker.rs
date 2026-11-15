@@ -218,26 +218,38 @@ impl App {
                 }
             }
             _ => match self.active_provider_config_snapshot() {
-                Ok(provider_config) => match tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current()
-                        .block_on(fetch_openai_compat_models_with_context(&provider_config))
-                }) {
-                    Ok((models, contexts)) => {
-                        self.record_declared_contexts(&contexts);
-                        self.open_model_picker_modal(
-                            i18n::t_simple(&self.lang, "model-picker-direct-title").to_string(),
-                            provider_config.base_url.clone(),
-                            models,
-                            provider_config.model_name.clone(),
+                Ok(provider_config) => {
+                    // `block_in_place` panics without a runtime; that is a
+                    // test calling the picker, not production, and a panic is
+                    // a worse answer than the same error the fetch would give.
+                    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                        return i18n::t(
+                            &self.lang,
+                            "model-picker-fetch-models-error",
+                            &[("error", &"no async runtime")],
                         )
+                        .to_string();
+                    };
+                    match tokio::task::block_in_place(|| {
+                        runtime.block_on(fetch_openai_compat_models_with_context(&provider_config))
+                    }) {
+                        Ok((models, contexts)) => {
+                            self.record_declared_contexts(&contexts);
+                            self.open_model_picker_modal(
+                                i18n::t_simple(&self.lang, "model-picker-direct-title").to_string(),
+                                provider_config.base_url.clone(),
+                                models,
+                                provider_config.model_name.clone(),
+                            )
+                        }
+                        Err(error) => i18n::t(
+                            &self.lang,
+                            "model-picker-fetch-models-error",
+                            &[("error", &error)],
+                        )
+                        .to_string(),
                     }
-                    Err(error) => i18n::t(
-                        &self.lang,
-                        "model-picker-fetch-models-error",
-                        &[("error", &error)],
-                    )
-                    .to_string(),
-                },
+                }
                 Err(error) => i18n::t(
                     &self.lang,
                     "model-picker-configure-provider-first",

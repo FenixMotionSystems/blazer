@@ -140,7 +140,7 @@ impl App {
         &self,
         llm: &ResolvedLlmConfig,
     ) -> ProviderConfig {
-        Self::resolved_direct_provider_config_for(&self.connection_snapshot, llm)
+        Self::resolved_direct_provider_config_for(&self.session_connection_snapshot(), llm)
     }
 
     /// Point the config at the ChatGPT subscription when that is the active
@@ -558,7 +558,7 @@ impl App {
     /// on them are rare enough that freezing them too is not worth the extra
     /// surface for this fix.
     pub(super) fn llm_from_env_snapshot(&self) -> std::result::Result<ResolvedLlmConfig, String> {
-        Self::llm_from_env_for(&self.connection_snapshot)
+        Self::llm_from_env_for(&self.session_connection_snapshot())
     }
 
     /// `llm_from_env_snapshot`, pure over an explicit `[connection]` snapshot
@@ -583,9 +583,13 @@ impl App {
         let endpoint = server_relay_base_url(&self.resolved_server_url_snapshot())
             .map_err(|err| err.to_string())?;
         let model = self
-            .server_backend_state
-            .as_ref()
-            .and_then(|state| state.active_model.clone())
+            .session_model_pair()
+            .0
+            .or_else(|| {
+                self.server_backend_state
+                    .as_ref()
+                    .and_then(|state| state.active_model.clone())
+            })
             .or_else(|| self.preferred_server_model_snapshot())
             .ok_or_else(|| i18n::t_simple(&self.lang, "no-active-server-model").to_string())?;
 
@@ -677,9 +681,9 @@ impl App {
         &self,
     ) -> (Option<String>, std::collections::BTreeMap<String, u32>) {
         let model = self
-            .connection_snapshot
-            .model_name
-            .clone()
+            .session_model_pair()
+            .0
+            .or_else(|| self.connection_snapshot.model_name.clone())
             .or_else(|| self.connection_snapshot.model.clone())
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
@@ -707,6 +711,9 @@ impl App {
 
     /// `current_client_direct_provider_id_for`, against `self.connection_snapshot`.
     pub(super) fn current_client_direct_provider_id_snapshot(&self) -> Option<String> {
+        if let Some(provider) = self.session_model_pair().1 {
+            return Some(provider).filter(|provider| provider != "custom");
+        }
         Self::current_client_direct_provider_id_for(&self.connection_snapshot)
     }
 

@@ -762,6 +762,7 @@ mod tests {
     /// `"cloud"`.
     #[test]
     fn the_create_form_offers_only_the_providers_configured_here() {
+        let _home_lock = crate::tui::test_env::home_lock();
         let dir = std::env::temp_dir().join(format!(
             "blazer-agent-form-providers-{}-{}",
             std::process::id(),

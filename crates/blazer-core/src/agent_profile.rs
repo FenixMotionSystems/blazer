@@ -320,7 +320,19 @@ pub fn resolve_agent_runtime(
     }
 
     let provider = parent.providers.get(&provider_id).ok_or_else(|| {
-        format!("provider '{provider_id}' is not available to the parent runtime")
+        let available = parent
+            .providers
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if available.is_empty() {
+            format!("el proveedor '{provider_id}' no está disponible en este runtime")
+        } else {
+            format!(
+                "el proveedor '{provider_id}' no está disponible en este runtime; disponibles: {available}"
+            )
+        }
     })?;
     let parent_provider_id =
         non_empty(parent.provider_id.as_deref()).unwrap_or(default_provider_id);
@@ -1226,6 +1238,54 @@ provider = "local"
                 RuntimeValueSource::NamedProfile
             );
         }
+    }
+
+    #[test]
+    fn a_profile_on_another_provider_resolves_and_an_unknown_one_fails_in_spanish() {
+        let mut parent = runtime_fixture();
+        parent.providers.insert(
+            "deepseek".into(),
+            ProviderRuntimeDefaults {
+                provider_id: "deepseek".into(),
+                default_model: "deepseek-v4".into(),
+                tool_mode: blazer_common::llm::ToolMode::Text,
+                context_window_tokens: 131_072,
+                output_reserve_tokens: 8_192,
+                ..Default::default()
+            },
+        );
+        let profile = UserAgentProfile {
+            base: "execute".into(),
+            provider: Some("deepseek".into()),
+            model: Some("deepseek-v4".into()),
+            ..Default::default()
+        };
+        let resolved = resolve_agent_runtime(
+            &parent,
+            &execute_definition(),
+            None,
+            Some(("deepseek", &profile)),
+            None,
+        )
+        .expect("a profile on another runtime provider must resolve");
+        assert_eq!(resolved.provider_id, "deepseek");
+        assert_eq!(resolved.model, "deepseek-v4");
+
+        let missing = UserAgentProfile {
+            base: "execute".into(),
+            provider: Some("gone".into()),
+            ..Default::default()
+        };
+        let error = resolve_agent_runtime(
+            &parent,
+            &execute_definition(),
+            None,
+            Some(("gone", &missing)),
+            None,
+        )
+        .expect_err("a provider this runtime lacks must fail before launch");
+        assert!(error.contains("no está disponible"), "{error}");
+        assert!(error.contains("deepseek"), "{error}");
     }
 
     #[test]

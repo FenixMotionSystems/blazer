@@ -200,6 +200,14 @@ pub enum SessionEntry {
         ephemeral: Option<bool>,
         #[serde(default)]
         title_locked: Option<bool>,
+        /// The model this session was left on. Last entry that names one wins;
+        /// a later title/mode line carries neither and does not erase it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// The provider the session's `model` belongs to. A bare model id is
+        /// ambiguous when two providers advertise it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_id: Option<String>,
         ts: String,
     },
     Compaction {
@@ -711,6 +719,48 @@ impl SessionStore {
             mode,
             ephemeral: None,
             title_locked: None,
+            model: None,
+            provider_id: None,
+            ts: now_ts(),
+        })
+    }
+
+    /// Record the pair the user left this session on. Written the moment the
+    /// model/provider is picked, so reopening the session before its first
+    /// turn already knows what it is.
+    pub fn append_model_pair(&mut self, provider_id: &str, model: &str) -> anyhow::Result<()> {
+        let provider_id = non_empty_owned(Some(provider_id));
+        let model = non_empty_owned(Some(model));
+        if provider_id.is_none() && model.is_none() {
+            return Ok(());
+        }
+
+        let session_id = self
+            .path
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|value| value.to_str())
+            .unwrap_or("");
+        let base_dir = self
+            .path
+            .parent()
+            .and_then(|dir| dir.parent())
+            .unwrap_or_else(|| Path::new("."));
+        let _ = update_session_index_pair_in_dir(
+            base_dir,
+            session_id,
+            provider_id.as_deref(),
+            model.as_deref(),
+        );
+
+        self.append(&SessionEntry::SessionMeta {
+            title: None,
+            preview: None,
+            mode: None,
+            ephemeral: None,
+            title_locked: None,
+            model,
+            provider_id,
             ts: now_ts(),
         })
     }
@@ -722,6 +772,8 @@ impl SessionStore {
             mode: None,
             ephemeral: Some(ephemeral),
             title_locked: None,
+            model: None,
+            provider_id: None,
             ts: now_ts(),
         })
     }
@@ -756,6 +808,8 @@ impl SessionStore {
             mode: None,
             ephemeral: None,
             title_locked: Some(true),
+            model: None,
+            provider_id: None,
             ts: now_ts(),
         })
     }
@@ -822,8 +876,119 @@ pub struct SessionIndexEntry {
     pub agent_slug: Option<String>,
     #[serde(default)]
     pub parent_session_id: Option<String>,
+    /// Model and provider the session was last left on, mirrored from the
+    /// JSONL so the picker can show the pair without opening the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
     pub created_at: String,
     pub last_updated: String,
+}
+
+/// Model/provider pair a session was left on. Both halves are optional: an
+/// old session has neither, and a caller may know only one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionModelPair {
+    pub model: Option<String>,
+    pub provider_id: Option<String>,
+}
+
+impl SessionModelPair {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.provider_id.is_none()
+    }
+}
+
+fn non_empty_owned(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Replay an append-only transcript into the session's current pair. Each
+/// field takes its last non-empty value: a title or mode line written after
+/// the pair carries neither and must not erase it.
+pub fn session_model_pair_from_entries(entries: &[SessionEntry]) -> SessionModelPair {
+    let mut pair = SessionModelPair::default();
+    for entry in entries {
+        if let SessionEntry::SessionMeta {
+            model,
+            provider_id,
+            ..
+        } = entry
+        {
+            if let Some(value) = non_empty_owned(model.as_deref()) {
+                pair.model = Some(value);
+            }
+            if let Some(value) = non_empty_owned(provider_id.as_deref()) {
+                pair.provider_id = Some(value);
+            }
+        }
+    }
+    pair
+}
+
+/// Read the pair a session was left on. A missing or unsafe session yields the
+/// empty pair, the same way an old transcript does.
+pub fn load_session_model_pair_in_dir(base_dir: &Path, session_id: &str) -> SessionModelPair {
+    if !is_safe_session_id(session_id) {
+        return SessionModelPair::default();
+    }
+    let path = session_file_path(base_dir, session_id);
+    load_entries_from_path(&path)
+        .map(|entries| session_model_pair_from_entries(&entries))
+        .unwrap_or_default()
+}
+
+/// Mirror the pair into the index. Separate from `update_session_index_in_dir`
+/// so a pair write never has to restate title/preview (and cannot clobber a
+/// value another writer just set).
+pub fn update_session_index_pair_in_dir(
+    base_dir: impl AsRef<Path>,
+    session_id: &str,
+    provider_id: Option<&str>,
+    model: Option<&str>,
+) -> anyhow::Result<()> {
+    let provider_id = non_empty_owned(provider_id);
+    let model = non_empty_owned(model);
+    if provider_id.is_none() && model.is_none() {
+        return Ok(());
+    }
+
+    let base_dir = base_dir.as_ref();
+    let index_path = base_dir.join("index.json");
+
+    with_index_lock(base_dir, || {
+        let mut entries = read_index_for_write(&index_path)?;
+        let ts = now_ts();
+
+        if let Some(existing) = entries.iter_mut().find(|entry| entry.id == session_id) {
+            existing.last_updated = ts;
+            if provider_id.is_some() {
+                existing.provider_id = provider_id.clone();
+            }
+            if model.is_some() {
+                existing.model = model.clone();
+            }
+        } else {
+            entries.push(SessionIndexEntry {
+                id: session_id.to_string(),
+                title: None,
+                preview: None,
+                project_dir: None,
+                agent_slug: None,
+                parent_session_id: None,
+                model,
+                provider_id,
+                created_at: ts.clone(),
+                last_updated: ts,
+            });
+        }
+
+        write_index_atomic(&index_path, &entries)
+    })
 }
 
 /// Append or update the local session index.
@@ -991,6 +1156,8 @@ pub fn update_session_index_in_dir(
                 project_dir: project_dir.map(|s| s.to_string()),
                 agent_slug: agent_slug.map(|s| s.to_string()),
                 parent_session_id: None,
+                model: None,
+                provider_id: None,
                 created_at: ts.clone(),
                 last_updated: ts,
             });
@@ -2519,6 +2686,8 @@ fn protocol_session_from_entries(
                 mode: meta_mode,
                 ephemeral: meta_ephemeral,
                 title_locked: _,
+                model: _,
+                provider_id: _,
                 ts,
             } => {
                 if let Some(value) = meta_ephemeral {
@@ -3346,6 +3515,8 @@ mod index_title_reconcile_tests {
             mode: None,
             ephemeral: None,
             title_locked: None,
+            model: None,
+            provider_id: None,
             ts: "2026-07-01T00:00:00Z".into(),
         })
         .unwrap();
@@ -3359,6 +3530,8 @@ mod index_title_reconcile_tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: None,
             created_at: "2026-07-01T00:00:00Z".into(),
             last_updated: "2026-07-01T00:00:00Z".into(),
@@ -3380,6 +3553,8 @@ mod index_title_reconcile_tests {
             mode: None,
             ephemeral: None,
             title_locked: None,
+            model: None,
+            provider_id: None,
             ts: "2026-07-01T00:00:00Z".into(),
         })
         .unwrap();
@@ -3866,6 +4041,8 @@ mod parent_session_id_tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: None,
             created_at: "t1".into(),
             last_updated: "t1".into(),
@@ -3876,6 +4053,8 @@ mod parent_session_id_tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: Some("a".into()),
             created_at: "t2".into(),
             last_updated: "t2".into(),
@@ -3886,6 +4065,8 @@ mod parent_session_id_tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: Some("b".into()),
             created_at: "t3".into(),
             last_updated: "t3".into(),
@@ -3913,6 +4094,8 @@ mod parent_session_id_tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: Some("b".into()),
             created_at: "t1".into(),
             last_updated: "t1".into(),
@@ -3923,6 +4106,8 @@ mod parent_session_id_tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: Some("a".into()),
             created_at: "t2".into(),
             last_updated: "t2".into(),
@@ -3949,6 +4134,8 @@ mod parent_session_id_tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: Some("nonexistent".into()),
             created_at: "t1".into(),
             last_updated: "t1".into(),
@@ -4259,5 +4446,100 @@ mod delete_session_tests {
             victim.exists(),
             "nothing outside the sessions dir may be removed"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_model_pair_tests {
+    use super::*;
+
+    fn write_raw_entries(dir: &Path, id: &str, lines: &[&str]) {
+        let path = session_file_path(dir, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    }
+
+    // A file written before sessions carried a model has no `model` or
+    // `provider_id`; it must load with `None`, not fail to deserialize.
+    #[test]
+    fn a_session_without_a_model_loads_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw_entries(
+            dir.path(),
+            "old-session",
+            &[r#"{"type":"session_meta","title":"Vieja","ts":"2026-07-01T00:00:00Z"}"#],
+        );
+
+        let pair = load_session_model_pair_in_dir(dir.path(), "old-session");
+        assert_eq!(pair.model, None);
+        assert_eq!(pair.provider_id, None);
+    }
+
+    #[test]
+    fn a_session_keeps_the_last_model_and_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw_entries(
+            dir.path(),
+            "subject",
+            &[
+                r#"{"type":"session_meta","model":"first-model","provider_id":"first-provider","ts":"2026-07-01T00:00:00Z"}"#,
+                r#"{"type":"session_meta","model":"last-model","provider_id":"last-provider","ts":"2026-07-01T00:01:00Z"}"#,
+            ],
+        );
+
+        let pair = load_session_model_pair_in_dir(dir.path(), "subject");
+        assert_eq!(pair.model.as_deref(), Some("last-model"));
+        assert_eq!(pair.provider_id.as_deref(), Some("last-provider"));
+    }
+
+    // Title/mode lines are written long after the pair. They carry neither
+    // field, and must not wipe what the pair entry recorded.
+    #[test]
+    fn changing_the_model_does_not_touch_title_preview_or_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let mut store = SessionStore::new_in_dir(base, "subject").unwrap();
+
+        store.append_model_pair("openai", "first-model").unwrap();
+        store
+            .append_metadata(Some("Título"), Some("un preview"), Some("plan"))
+            .unwrap();
+        store.append_model_pair("anthropic", "second-model").unwrap();
+
+        let pair = load_session_model_pair_in_dir(base, "subject");
+        assert_eq!(pair.model.as_deref(), Some("second-model"));
+        assert_eq!(pair.provider_id.as_deref(), Some("anthropic"));
+
+        let (session, _) = load_protocol_session(base, "subject").unwrap().unwrap();
+        assert_eq!(session.name, "Título");
+        assert_eq!(session.preview.as_deref(), Some("un preview"));
+        assert_eq!(session.mode, "plan");
+    }
+
+    #[test]
+    fn the_index_carries_the_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        update_session_index_pair_in_dir(base, "subject", Some("openai"), Some("gpt-x")).unwrap();
+
+        let entries = load_session_index_in_dir(base).unwrap();
+        let entry = entries.iter().find(|e| e.id == "subject").unwrap();
+        assert_eq!(entry.model.as_deref(), Some("gpt-x"));
+        assert_eq!(entry.provider_id.as_deref(), Some("openai"));
+    }
+
+    #[test]
+    fn the_index_keeps_the_last_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        update_session_index_pair_in_dir(base, "subject", Some("openai"), Some("first")).unwrap();
+        update_session_index_pair_in_dir(base, "subject", Some("anthropic"), Some("last")).unwrap();
+
+        let entries = load_session_index_in_dir(base).unwrap();
+        let entry = entries.iter().find(|e| e.id == "subject").unwrap();
+        assert_eq!(entry.model.as_deref(), Some("last"));
+        assert_eq!(entry.provider_id.as_deref(), Some("anthropic"));
     }
 }

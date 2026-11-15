@@ -98,13 +98,15 @@ impl App {
 
     pub(super) fn resolve_model_provider_label(&self) -> String {
         match self.resolved_connection_mode_snapshot().as_str() {
-            "server" => {
-                if let Some(state) = &self.server_backend_state {
-                    state.active_model.clone().unwrap_or_else(|| "—".into())
-                } else {
-                    "sincronizando...".into()
-                }
-            }
+            "server" => self
+                .session_model_pair()
+                .0
+                .or_else(|| {
+                    self.server_backend_state
+                        .as_ref()
+                        .and_then(|state| state.active_model.clone())
+                })
+                .unwrap_or_else(|| "—".into()),
             "offline" => "offline".into(),
             _ => self
                 .llm_from_env_snapshot()
@@ -454,17 +456,28 @@ impl App {
     /// tool-calling mode of the turn about to be sent; a sibling TUI process
     /// switching provider must not change it mid-process.
     pub(super) fn resolved_tool_mode_snapshot(&self, model: &str) -> blazer_common::llm::ToolMode {
+        let provider_id = self.current_client_direct_provider_id_snapshot();
+        self.resolved_tool_mode_snapshot_for(provider_id.as_deref(), model)
+    }
+
+    /// `resolved_tool_mode_snapshot`, for an explicit provider — the session's
+    /// provider, which is not necessarily the process's.
+    pub(super) fn resolved_tool_mode_snapshot_for(
+        &self,
+        provider_id: Option<&str>,
+        model: &str,
+    ) -> blazer_common::llm::ToolMode {
         use blazer_common::llm::ToolMode;
 
         if let Some(forced) = self.client_toml_tool_mode_snapshot() {
             return forced;
         }
-        let Some(pid) = self.current_client_direct_provider_id_snapshot() else {
+        let Some(pid) = provider_id else {
             return ToolMode::Text;
         };
         let cwd = std::env::current_dir().ok();
         let catalog = blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref());
-        let wanted = blazer_common::models_dev::normalize_provider_id(&pid);
+        let wanted = blazer_common::models_dev::normalize_provider_id(pid);
         let Some(entry) = catalog.iter().find(|entry| entry.id == wanted) else {
             return match self.resolved_api_format_snapshot().as_str() {
                 "responses" => ToolMode::Native,
@@ -525,7 +538,7 @@ impl App {
 
     /// `resolved_max_output_tokens_for`, against `self.connection_snapshot`.
     pub(super) fn resolved_max_output_tokens_snapshot(&self, model: &str) -> Option<u32> {
-        Self::resolved_max_output_tokens_for(&self.connection_snapshot, model)
+        Self::resolved_max_output_tokens_for(&self.session_connection_snapshot(), model)
     }
 
     /// (value, declared) for the `/maxoutput` status line. `None` means no

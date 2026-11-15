@@ -487,6 +487,8 @@ mod tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: None,
             created_at: now.clone(),
             last_updated: now,

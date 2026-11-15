@@ -1,4 +1,41 @@
+#[cfg(test)]
+pub(crate) mod test_override {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        static PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PATH.with(|path| *path.borrow_mut() = None);
+        }
+    }
+
+    /// Thread-local on purpose: a process-global path would make every parallel
+    /// test's config write land in this test's temp file.
+    pub(crate) fn override_client_config_path(path: PathBuf) -> Guard {
+        PATH.with(|slot| *slot.borrow_mut() = Some(path));
+        Guard
+    }
+
+    pub(super) fn current() -> Option<PathBuf> {
+        PATH.with(|path| path.borrow().clone())
+    }
+}
+
 pub fn find_client_config_path() -> Option<std::path::PathBuf> {
+    // Tests must never decide where the user's real config lives by pointing
+    // the whole process HOME at a tempdir: another parallel test writing a
+    // config would land in that tempdir and race the assertion. The override
+    // is only the path, under its own lock.
+    #[cfg(test)]
+    if let Some(path) = test_override::current() {
+        return Some(path);
+    }
     let cwd = std::env::current_dir().ok()?;
     let mut dir: &std::path::Path = &cwd;
     loop {

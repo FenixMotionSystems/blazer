@@ -68,6 +68,63 @@ mod app_history;
 mod app_input;
 mod app_key_entry;
 mod app_llm_config;
+#[cfg(test)]
+pub(crate) mod test_env {
+    //! Process-global environment changes are serialized here. A test that
+    //! points `HOME`/`BLAZER_HOME` at a tempdir must take this lock, or two
+    //! parallel tests can send each other's writes to the real home.
+
+    use std::sync::{Mutex, MutexGuard};
+
+    static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn home_lock() -> MutexGuard<'static, ()> {
+        HOME_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `HOME` and `BLAZER_HOME` pointed at one tempdir for the test's lifetime.
+    pub(crate) struct HomeGuard {
+        _lock: MutexGuard<'static, ()>,
+        dir: tempfile::TempDir,
+        previous_home: Option<std::ffi::OsString>,
+        previous_blazer: Option<std::ffi::OsString>,
+    }
+
+    impl HomeGuard {
+        pub(crate) fn new() -> Self {
+            let lock = home_lock();
+            let dir = tempfile::TempDir::new().expect("temp home");
+            let previous_home = std::env::var_os("HOME");
+            let previous_blazer = std::env::var_os("BLAZER_HOME");
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("BLAZER_HOME", dir.path().join(".blazer"));
+            Self {
+                _lock: lock,
+                dir,
+                previous_home,
+                previous_blazer,
+            }
+        }
+
+        pub(crate) fn path(&self) -> &std::path::Path {
+            self.dir.path()
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.previous_home.take() {
+                Some(home) => std::env::set_var("HOME", home),
+                None => std::env::remove_var("HOME"),
+            }
+            match self.previous_blazer.take() {
+                Some(home) => std::env::set_var("BLAZER_HOME", home),
+                None => std::env::remove_var("BLAZER_HOME"),
+            }
+        }
+    }
+}
+
 mod app_mcp_client;
 mod app_mcp_local;
 mod app_mcp_picker;
@@ -82,6 +139,7 @@ mod app_revert_picker;
 mod app_scroll;
 mod app_server_backend;
 mod app_session_meta;
+mod app_session_model;
 mod app_session_owner;
 mod app_session_picker;
 mod app_session_spend;
@@ -459,6 +517,11 @@ pub struct App {
     /// re-reads the configuration from disk, and the top bar asked for it
     /// twice per frame.
     cached_model_label: std::cell::RefCell<Option<(std::time::Instant, String)>>,
+    /// Server-mode effective tool mode per `(provider_id, model)`, fetched
+    /// from `/api/backend/model-metadata`. A session that is not on the
+    /// server's active model cannot use `activeToolMode`.
+    server_model_tool_modes:
+        std::cell::RefCell<std::collections::HashMap<(String, String), (Instant, blazer_common::llm::ToolMode)>>,
 
     // Shared command queue for deferred user messages and slash commands.
     command_queue: CommandQueue,
@@ -745,6 +808,7 @@ impl Default for App {
             exit_prompt_until: None,
             prompt_guard: Default::default(),
             cached_model_label: std::cell::RefCell::new(None),
+            server_model_tool_modes: std::cell::RefCell::new(std::collections::HashMap::new()),
             command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,
             last_input_tokens: 0,
@@ -923,9 +987,35 @@ impl App {
     pub(crate) fn new_session(&mut self) {
         let id = uuid::Uuid::new_v4().to_string();
         let mut state = session_state::TuiSessionState::new(id.clone());
-        state.mode = self
-            .active_session()
-            .map_or("chat".into(), |s| s.mode.clone());
+        let default_pair = self.default_session_pair();
+        let (focused_mode, focused_pair, focused_pending) = match self.active_session() {
+            Some(session) => (
+                session.mode.clone(),
+                (
+                    session.model.clone(),
+                    session.provider_id.clone(),
+                ),
+                session.model_pair_pending,
+            ),
+            None => ("chat".to_string(), (None, None), true),
+        };
+        // A new conversation continues with the pair of the conversation it
+        // was born from; only a session with none of its own falls to the
+        // installation default.
+        let has_pair = focused_pair.0.is_some() || focused_pair.1.is_some();
+        let (model, provider_id) = if has_pair {
+            focused_pair
+        } else {
+            default_pair
+        };
+        state.mode = focused_mode;
+        state.model = model;
+        state.provider_id = provider_id;
+        state.model_pair_pending = if has_pair {
+            focused_pending
+        } else {
+            true
+        };
         self.sessions.insert(id.clone(), state);
         self.active_session_id = Some(id);
         // Reset global token counters so the header reflects the fresh session
@@ -933,6 +1023,7 @@ impl App {
         self.last_input_tokens = 0;
         self.last_output_tokens = 0;
         self.last_response_tokens_used = 0;
+        self.reset_session_model_caches();
         self.update_context_caches();
         self.status = AppStatus::Ready;
     }
@@ -967,6 +1058,7 @@ impl App {
         self.last_input_tokens = 0;
         self.last_output_tokens = 0;
         self.last_response_tokens_used = 0;
+        self.reset_session_model_caches();
         self.update_context_caches();
     }
 
@@ -1519,6 +1611,9 @@ impl App {
         if !self.active_session_may_start_turn(false) {
             return;
         }
+        // An old session that took the installation default, or a pair picked
+        // before the file existed, is recorded now — its first turn.
+        self.flush_pending_session_pair();
 
         self.turn_model_label = Some(self.resolve_model_provider_label());
         self.status = AppStatus::Generating;
@@ -1557,6 +1652,13 @@ impl App {
                 // every server-mode turn 401s.
                 Ok(mut config) => {
                     config.api_key = llm.api_key.clone();
+                    // The relay routes by the pair the session is on; a bare
+                    // model is ambiguous when two providers list it.
+                    if let Some(provider_id) = self.session_model_pair().1 {
+                        config.extra_body = Some(serde_json::json!({
+                            "provider_id": provider_id,
+                        }));
+                    }
                     config
                 }
                 Err(err) => {
@@ -1755,7 +1857,11 @@ impl App {
                     .filter(|id| !id.trim().is_empty())
             })
             .provider_catalog(if connection_mode == "server" {
-                Default::default()
+                // The server's providers, each as a relay client that names
+                // its own provider_id. A child pinned to another provider can
+                // then be launched through the server instead of dying with
+                // "provider 'X' is not available to the parent runtime".
+                self.server_provider_catalog_snapshot()
             } else {
                 self.direct_provider_catalog_snapshot()
             })
@@ -1921,6 +2027,9 @@ impl App {
         // TUI most recently wrote to `client.toml`.
         match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
+                if let Some(model) = self.session_model_pair().0 {
+                    return Some(model);
+                }
                 if let Some(state) = &self.server_backend_state {
                     state
                         .providers
@@ -1933,10 +2042,14 @@ impl App {
                 }
             }
             _ => self
-                .connection_snapshot
-                .model_name
-                .clone()
-                .or_else(|| self.connection_snapshot.model.clone())
+                .session_model_pair()
+                .0
+                .or_else(|| {
+                    self.connection_snapshot
+                        .model_name
+                        .clone()
+                        .or_else(|| self.connection_snapshot.model.clone())
+                })
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty()),
         }

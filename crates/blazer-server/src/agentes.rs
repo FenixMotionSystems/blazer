@@ -1489,6 +1489,8 @@ mod tests {
             preview: None,
             project_dir: project_dir.map(str::to_string),
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: None,
             created_at: last_updated.to_string(),
             last_updated: last_updated.to_string(),

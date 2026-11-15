@@ -180,6 +180,8 @@ mod mention_index_tests {
             preview: None,
             project_dir: Some(project_dir.to_string()),
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: None,
             created_at: String::new(),
             last_updated: String::new(),

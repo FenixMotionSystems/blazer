@@ -21,6 +21,14 @@ pub struct TuiSessionState {
     pub read_only: bool,
     /// Who holds the lock when `read_only`, when that could be read.
     pub read_only_owner: Option<blazer_core::SessionOwnerInfo>,
+    /// Model and provider this session was left on. `None` only for a session
+    /// that predates the pair; the loader fills those from the installation
+    /// default and marks them pending.
+    pub model: Option<String>,
+    pub provider_id: Option<String>,
+    /// The pair has not reached the transcript yet (new session, or an old one
+    /// that took the default). The first turn writes it.
+    pub model_pair_pending: bool,
     pub mode: String,
     pub messages: Vec<ChatMessage>,
     pub input: String,
@@ -126,6 +134,9 @@ impl TuiSessionState {
             owner_lock: None,
             read_only: false,
             read_only_owner: None,
+            model: None,
+            provider_id: None,
+            model_pair_pending: false,
             mode: "chat".into(),
             messages: vec![],
             input: String::new(),

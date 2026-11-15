@@ -56,11 +56,22 @@ impl App {
         };
         let (mode, why) = if self.resolved_connection_mode_snapshot() == "server" {
             let state = self.server_backend_state.as_ref();
-            let mode = Self::server_tool_mode(state, &model);
+            let provider_id = self
+                .session_model_pair()
+                .1
+                .or_else(|| state.map(|state| state.active_provider_id.clone()));
             let same_model = state
                 .and_then(|state| state.active_model.as_deref())
                 .map(str::trim)
-                == Some(model.trim());
+                == Some(model.trim())
+                && provider_id.as_deref()
+                    == state.map(|state| state.active_provider_id.as_str());
+            let cached = self.cached_server_tool_mode(provider_id.as_deref(), &model);
+            let mode = if same_model {
+                Self::server_tool_mode(state, &model)
+            } else {
+                cached.unwrap_or(ToolMode::Text)
+            };
             let why = if same_model {
                 i18n::t(
                     lang,
@@ -71,6 +82,13 @@ impl App {
                             .and_then(|state| state.active_tool_mode.as_deref())
                             .unwrap_or("—"),
                     )],
+                )
+                .to_string()
+            } else if cached.is_some() {
+                i18n::t(
+                    lang,
+                    "toolmode-why-server-metadata",
+                    &[("provider", &provider_id.as_deref().unwrap_or("—"))],
                 )
                 .to_string()
             } else {

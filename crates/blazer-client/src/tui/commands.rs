@@ -17,19 +17,22 @@ pub(super) fn next_turn_note(lang: &unic_langid::LanguageIdentifier, busy: bool)
 pub(super) fn provider_model_identity(app: &App) -> (String, Option<String>, Option<String>) {
     let mode = app.resolved_connection_mode_snapshot();
     if mode == "server" {
-        match app.server_backend_state.as_ref() {
-            Some(state) => (
+        let (model, provider) = app.session_model_pair();
+        if let Some(state) = app.server_backend_state.as_ref() {
+            (
                 mode,
-                Some(state.active_provider_id.clone()),
-                state.active_model.clone(),
-            ),
-            None => (mode, None, None),
+                provider.or_else(|| Some(state.active_provider_id.clone())),
+                model.or_else(|| state.active_model.clone()),
+            )
+        } else {
+            (mode, provider, model)
         }
     } else {
+        let (model, provider) = app.session_model_pair();
         (
             mode,
-            app.connection_snapshot.provider.clone(),
-            app.connection_snapshot.model.clone(),
+            provider.or_else(|| app.connection_snapshot.provider.clone()),
+            model.or_else(|| app.connection_snapshot.model.clone()),
         )
     }
 }
@@ -393,6 +396,25 @@ impl App {
                 self.push_system_message(msg);
             }
             SyncCommand::Provider => {
+                // In direct mode the provider is a property of the session,
+                // not of the installation: `/provider <id>` must not rewrite
+                // `client.toml`. Subcommands (`models`, `api-key`, ...) keep
+                // their process-level meaning and fall through.
+                if self.resolved_connection_mode_snapshot() != "server" {
+                    if let [_, provider] = parts.as_slice() {
+                        const RESERVED: &[&str] = &[
+                            "models", "routes", "oracle", "endpoint", "base-url", "api-key",
+                            "api-key-env", "remote", "local", "add", "remove", "list", "clear",
+                            "none", "disable",
+                        ];
+                        let provider = provider.trim();
+                        if !provider.is_empty() && !RESERVED.contains(&provider) {
+                            let msg = self.set_direct_session_provider(provider);
+                            self.push_system_message(msg);
+                            return;
+                        }
+                    }
+                }
                 // Snapshot-backed: which arm even runs (server vs direct)
                 // must match THIS process's own connection.
                 let identity_before = provider_model_identity(self);
@@ -788,25 +810,48 @@ impl App {
                         }
                     }
                     ("server", Some(provider_id)) if !provider_id.trim().is_empty() => {
-                        let server_url = self.resolved_server_url_snapshot();
-                        match Self::select_server_backend(&server_url, provider_id.trim(), None) {
-                            Ok(updated) => {
-                                self.update_server_backend_cache(updated.clone());
-                                let _ = self.remember_server_backend_selection(
-                                    &updated.active_provider_id,
-                                    updated.active_model.as_deref(),
-                                );
+                        // Changing the provider changes THIS session, not the
+                        // server's active one. Pick the provider's own current
+                        // model when the session is moving to a different one.
+                        let provider = provider_id.trim().to_string();
+                        let model = if self.session_model_pair().1.as_deref() == Some(&provider) {
+                            self.session_model_pair().0
+                        } else {
+                            let from_state = |state: &ServerBackendStateView| {
+                                state
+                                    .providers
+                                    .iter()
+                                    .find(|entry| entry.id == provider)
+                                    .and_then(|entry| {
+                                        entry
+                                            .active_model
+                                            .clone()
+                                            .or_else(|| entry.models.first().cloned())
+                                    })
+                            };
+                            self.server_backend_state
+                                .as_ref()
+                                .and_then(from_state)
+                                .or_else(|| {
+                                    self.refresh_server_backend_state()
+                                        .ok()
+                                        .as_ref()
+                                        .and_then(from_state)
+                                })
+                        };
+                        match self.set_focused_session_pair(Some(provider.clone()), model) {
+                            Ok(()) => {
+                                self.persist_focused_session_pair();
+                                let (model, _) = self.session_model_pair();
                                 crate::tr!(
                                     self,
-                                    "provider-active-server",
-                                    provider = Self::server_provider_display_name(&updated),
-                                    model = updated.active_model.unwrap_or_else(|| "—".into())
+                                    "provider-active-session",
+                                    provider = provider,
+                                    model = model.unwrap_or_else(|| "—".into())
                                 )
                                 .to_string()
                             }
-                            Err(error) => {
-                                crate::tr!(self, "provider-change-server-failed", error = error).to_string()
-                            }
+                            Err(error) => error,
                         }
                     }
                     (_, None) => self.open_provider_picker(),
@@ -1863,6 +1908,8 @@ mod rename_tests {
             preview: None,
             project_dir: None,
             agent_slug: None,
+            model: None,
+            provider_id: None,
             parent_session_id: None,
             created_at: "2026-11-11T00:00:00Z".into(),
             last_updated: "2026-11-11T00:00:00Z".into(),
