@@ -1198,8 +1198,7 @@ mod tests {
     #[test]
     fn the_clone_request_carries_the_person_to_credit() {
         let person = blazer_common::remote_sign::Coauthor::new("FenixMotionSystems", 42);
-        let (_, body) =
-            super::clone_request_parts("u", "w", "r", None, None, Some(&person));
+        let (_, body) = super::clone_request_parts("u", "w", "r", None, None, Some(&person));
         assert_eq!(body["coauthor"]["login"], "FenixMotionSystems");
         assert_eq!(body["coauthor"]["id"], 42);
         // Nobody known → no co-author, never an invented one.

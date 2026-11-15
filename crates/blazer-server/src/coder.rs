@@ -13,8 +13,8 @@ use tracing::{info, warn};
 use blazer_core::protocol::HostMessage;
 
 use blazer_common::{
-    build_system_prompt_with_workspace, llm::create_provider, llm::ProviderConfig,
-    remote_sign, remote_sign::Coauthor, PromptExecutionMode, PromptWorkload,
+    build_system_prompt_with_workspace, llm::create_provider, llm::ProviderConfig, remote_sign,
+    remote_sign::Coauthor, PromptExecutionMode, PromptWorkload,
 };
 use blazer_core::{AgentBuilder, WorkspaceChangeHook};
 
@@ -1151,7 +1151,10 @@ mod setup_command_tests {
         assert!(!cmd.contains("coder@blazer.local"), "{cmd}");
         assert!(!cmd.contains("Blazer Coder"), "{cmd}");
         // Still sets up what it did before: branch, push credential, gh token.
-        assert!(cmd.contains("git checkout -b 'blazer-auto-abc12345'"), "{cmd}");
+        assert!(
+            cmd.contains("git checkout -b 'blazer-auto-abc12345'"),
+            "{cmd}"
+        );
         assert!(
             cmd.contains("git config http.https://github.com/.extraHeader"),
             "{cmd}"

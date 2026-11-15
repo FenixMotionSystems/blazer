@@ -278,10 +278,7 @@ mod tests {
             .await
             .expect("a connected account is the co-author");
         assert_eq!(coauthor.login, "FenixMotionSystems");
-        assert_eq!(
-            coauthor.email(),
-            "98765+FenixMotionSystems@users.noreply.github.com"
-        );
+        assert_eq!(coauthor.email(), "98765+FenixMotionSystems@users.noreply.github.com");
     }
 
     // No connected account: Blazer signs the commit alone. An invented

@@ -201,7 +201,13 @@ mod tests {
 
     #[test]
     fn a_new_repo_is_cloned_with_the_credential_and_the_branch() {
-        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("dev"), None);
+        let cmd = git_command(
+            "https://github.com/a/b",
+            "b",
+            Some("tok"),
+            Some("dev"),
+            None,
+        );
         assert!(cmd.contains("extraHeader=Authorization: Basic "));
         assert!(cmd.contains("git -c 'http.https://github.com/.extraHeader"));
         assert!(cmd.contains("clone --depth 1 -b 'dev' 'https://github.com/a/b' 'b'"));
@@ -228,7 +234,13 @@ mod tests {
     // hand failed in the jail (no credential there, shallow clone).
     #[test]
     fn a_repo_already_cloned_switches_to_the_branch_asked_for() {
-        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("feat/x"), None);
+        let cmd = git_command(
+            "https://github.com/a/b",
+            "b",
+            Some("tok"),
+            Some("feat/x"),
+            None,
+        );
         let fetch_line = cmd
             .lines()
             .find(|line| line.contains("fetch --depth 1"))
@@ -466,7 +478,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (url, repo) = checkout_of_a_real_repo(root.path());
 
-        let out = run_in(&repo, &git_command(&url, "app", None, Some("no-existe"), None));
+        let out = run_in(
+            &repo,
+            &git_command(&url, "app", None, Some("no-existe"), None),
+        );
 
         assert!(!out.status.success(), "git failed, so the script must");
         assert!(!String::from_utf8_lossy(&out.stdout).contains(UPDATED_MARKER));
@@ -554,7 +569,13 @@ mod tests {
 
         let out = Command::new("sh")
             .arg("-c")
-            .arg(git_command("https://github.com/o2/app", "app", None, None, None))
+            .arg(git_command(
+                "https://github.com/o2/app",
+                "app",
+                None,
+                None,
+                None,
+            ))
             .current_dir(&repo)
             .output()
             .unwrap();
@@ -574,7 +595,10 @@ mod tests {
     #[cfg(unix)]
     fn origin_and_empty_repo(root: &std::path::Path) -> (String, std::path::PathBuf) {
         let bare = root.join("origin.git");
-        git_ok(root, &["init", "-q", "-b", "main", "--bare", bare.to_str().unwrap()]);
+        git_ok(
+            root,
+            &["init", "-q", "-b", "main", "--bare", bare.to_str().unwrap()],
+        );
         let seed = root.join("seed");
         std::fs::create_dir_all(&seed).unwrap();
         git_ok(&seed, &["init", "-q", "-b", "main"]);
@@ -624,7 +648,14 @@ mod tests {
     fn commit_plainly(clone: &std::path::Path) -> (String, Vec<String>) {
         git_stdout(
             clone,
-            &["-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "x"],
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "x",
+            ],
         );
         let author = git_stdout(clone, &["log", "-1", "--format=%an <%ae>"]);
         let message = git_stdout(clone, &["log", "-1", "--format=%B"]);
@@ -658,9 +689,7 @@ mod tests {
         assert_eq!(author, "Blazer <blazer@fenixmotionsystems.com>");
         assert_eq!(
             trailers,
-            vec![
-                "Co-Authored-By: FenixMotionSystems <4242+FenixMotionSystems@users.noreply.github.com>".to_string()
-            ]
+            vec!["Co-Authored-By: FenixMotionSystems <4242+FenixMotionSystems@users.noreply.github.com>".to_string()]
         );
     }
 

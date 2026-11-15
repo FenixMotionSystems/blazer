@@ -203,7 +203,10 @@ mod tests {
         );
         assert_eq!(
             trailer_lines(&message),
-            vec!["Co-Authored-By: FenixMotionSystems <1234567+FenixMotionSystems@users.noreply.github.com>".to_string()],
+            vec![
+                "Co-Authored-By: FenixMotionSystems <1234567+FenixMotionSystems@users.noreply.github.com>"
+                    .to_string()
+            ],
             "and exactly one co-author line, the person's"
         );
     }
@@ -258,7 +261,10 @@ mod tests {
         );
         assert_eq!(
             trailer_lines(&message),
-            vec!["Co-Authored-By: FenixMotionSystems <1234567+FenixMotionSystems@users.noreply.github.com>".to_string()],
+            vec![
+                "Co-Authored-By: FenixMotionSystems <1234567+FenixMotionSystems@users.noreply.github.com>"
+                    .to_string()
+            ],
             "{message}"
         );
     }
