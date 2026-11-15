@@ -2942,10 +2942,12 @@ async fn handle_client_message(
             let _ = coder_store.append_metadata(None, None, Some("coder"));
 
             let github = state.github.read().await;
+            // The account that owns the repo clones it, and it is the one the
+            // commits credit as co-author: the token and the co-author must be
+            // the same person, so this picks the account the same way the
+            // web chat's clone does.
             let token = github
-                .accounts
-                .values()
-                .next()
+                .account_for_repo(&format!("https://github.com/{repo}.git"))
                 .map(|c| c.access_token.clone());
             drop(github);
 
