@@ -483,6 +483,66 @@ impl App {
         Self::active_provider_config_for(&self.session_connection_snapshot())
     }
 
+    /// In server mode the parent's provider catalog is the SERVER's providers,
+    /// each as a client of the relay that names its own `provider_id`. A child
+    /// pinned to another provider then reaches that provider through the
+    /// server, with its model's context, output cap and tool mode. Tools still
+    /// run in the TUI: this only changes who the model call is addressed to.
+    pub(super) fn server_provider_catalog_snapshot(
+        &mut self,
+    ) -> std::collections::HashMap<String, ProviderConfig> {
+        let Some(state) = self.server_backend_state.clone() else {
+            return std::collections::HashMap::new();
+        };
+        let server_url = self.resolved_server_url_snapshot();
+        let token = self.server_api_token_snapshot();
+        let mut catalog = std::collections::HashMap::new();
+
+        for provider in &state.providers {
+            let model = provider
+                .active_model
+                .clone()
+                .or_else(|| provider.models.first().cloned())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let Some(model) = model else {
+                continue;
+            };
+            let Ok(mut config) = server_relay_provider_config(&server_url, model.clone()) else {
+                continue;
+            };
+            config.api_key = token.clone();
+            config.model_name = Some(model.clone());
+            config.vision_supported = provider.vision_supported;
+            config.max_tokens = provider.model_output_tokens.get(&model).copied();
+            config.context_window_tokens = provider
+                .model_context_sizes
+                .get(&model)
+                .copied()
+                .map(|value| value as usize)
+                .or_else(|| provider.context_size.map(|value| value as usize));
+
+            let active_pair = state.active_provider_id == provider.id
+                && state.active_model.as_deref().map(str::trim) == Some(model.as_str());
+            let tool_mode = if active_pair {
+                Self::server_tool_mode(Some(&state), &model)
+            } else if let Some(cached) =
+                self.cached_server_tool_mode(Some(&provider.id), &model)
+            {
+                cached
+            } else {
+                Self::fetch_server_model_tool_mode(&server_url, &provider.id, &model)
+                    .unwrap_or(blazer_common::llm::ToolMode::Text)
+            };
+            config.tool_mode = Some(tool_mode);
+            config.extra_body = Some(serde_json::json!({
+                "provider_id": provider.id,
+            }));
+            catalog.insert(provider.id.clone(), config);
+        }
+        catalog
+    }
+
     pub(super) fn server_http_base_url(server_url: &str) -> String {
         blazer_common::normalize_http_base_url(server_url)
     }
@@ -787,11 +847,137 @@ impl App {
         model: &str,
     ) -> blazer_common::llm::ToolMode {
         if connection_mode == "server" {
-            self.refresh_server_backend_for_turn();
-            Self::server_tool_mode(self.server_backend_state.as_ref(), model)
+            let provider_id = self.session_model_pair().1;
+            self.server_session_tool_mode(provider_id.as_deref(), model)
         } else {
             self.resolved_tool_mode_snapshot(model)
         }
+    }
+
+    /// Fetch the server's effective tool mode for one `(provider, model)`.
+    /// Used when the session is on a model that is not the server's active
+    /// one: `activeToolMode` describes only the active model.
+    pub(super) fn fetch_server_model_tool_mode(
+        server_url: &str,
+        provider_id: &str,
+        model: &str,
+    ) -> std::result::Result<blazer_common::llm::ToolMode, String> {
+        use blazer_common::llm::ToolMode;
+        let base = Self::server_http_base_url(server_url);
+        let provider_id = provider_id.trim();
+        let model = model.trim();
+        if provider_id.is_empty() || model.is_empty() {
+            return Err("providerId and model are required".to_string());
+        }
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let url = format!(
+                    "{}/api/backend/model-metadata?providerId={}&model={}",
+                    base,
+                    urlencoding::encode(provider_id),
+                    urlencoding::encode(model)
+                );
+                let res = Self::server_http_client()
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !res.status().is_success() {
+                    return Err(format!("model-metadata failed with {}", res.status()));
+                }
+                let value = res
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+                    return Err(error.to_string());
+                }
+                Ok(match value.get("toolMode").and_then(|v| v.as_str()) {
+                    Some("native") => ToolMode::Native,
+                    _ => ToolMode::Text,
+                })
+            })
+        })
+    }
+
+    /// Tool-calling mode for this session's `(provider, model)` in server
+    /// mode. If the pair IS the server's active one, its published
+    /// `activeToolMode` is authoritative and costs no round trip; otherwise
+    /// the metadata for that exact pair is asked for and cached briefly.
+    pub(super) fn server_session_tool_mode(
+        &mut self,
+        provider_id: Option<&str>,
+        model: &str,
+    ) -> blazer_common::llm::ToolMode {
+        use blazer_common::llm::ToolMode;
+        self.refresh_server_backend_for_turn();
+
+        let provider_id = provider_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.server_backend_state
+                    .as_ref()
+                    .map(|state| state.active_provider_id.clone())
+            });
+        let Some(provider_id) = provider_id else {
+            return ToolMode::Text;
+        };
+
+        if let Some(state) = self.server_backend_state.as_ref() {
+            let same_pair = state.active_provider_id == provider_id
+                && state.active_model.as_deref().map(str::trim) == Some(model.trim());
+            if same_pair {
+                return Self::server_tool_mode(Some(state), model);
+            }
+        }
+
+        let key = (provider_id.clone(), model.trim().to_string());
+        if let Some((at, mode)) = self.server_model_tool_modes.borrow().get(&key) {
+            if at.elapsed() < Self::SERVER_STATE_MAX_AGE {
+                return *mode;
+            }
+        }
+
+        let server_url = self.resolved_server_url_snapshot();
+        match Self::fetch_server_model_tool_mode(&server_url, &provider_id, model) {
+            Ok(mode) => {
+                self.server_model_tool_modes
+                    .borrow_mut()
+                    .insert(key, (std::time::Instant::now(), mode));
+                mode
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "blazer::tui",
+                    provider = %provider_id,
+                    model = %model,
+                    %error,
+                    "model-metadata tool mode unavailable; keeping the cached one"
+                );
+                self.server_model_tool_modes
+                    .borrow()
+                    .get(&key)
+                    .map(|(_, mode)| *mode)
+                    .unwrap_or(ToolMode::Text)
+            }
+        }
+    }
+
+    /// The last tool mode fetched for this pair, if it is still within the
+    /// cache window. Display-only accessor; the turn path is what fetches.
+    pub(super) fn cached_server_tool_mode(
+        &self,
+        provider_id: Option<&str>,
+        model: &str,
+    ) -> Option<blazer_common::llm::ToolMode> {
+        let provider_id = provider_id.map(str::trim).filter(|value| !value.is_empty())?;
+        self.server_model_tool_modes
+            .borrow()
+            .get(&(provider_id.to_string(), model.trim().to_string()))
+            .filter(|(at, _)| at.elapsed() < Self::SERVER_STATE_MAX_AGE)
+            .map(|(_, mode)| *mode)
     }
 
     pub(super) fn refresh_server_backend_state(
@@ -1307,6 +1493,100 @@ mod server_tool_mode_tests {
         assert_eq!(
             app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
             ToolMode::Native
+        );
+    }
+
+    #[test]
+    fn a_server_profile_on_another_provider_gets_a_relay_client_with_its_provider_id() {
+        let mut app = server_mode_app("http://127.0.0.1:1");
+        app.update_server_backend_cache(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "qwen",
+                "activeProviderLabel": "Qwen",
+                "activeModel": "qwen4-max-preview",
+                "activeToolMode": "native",
+                "providers": [
+                    {
+                        "id": "qwen",
+                        "label": "Qwen",
+                        "provider": "openai",
+                        "baseUrl": "https://qwen.example",
+                        "activeModel": "qwen4-max-preview",
+                        "models": ["qwen4-max-preview"],
+                        "contextSize": 262144,
+                        "modelContextSizes": {"qwen4-max-preview": 262144},
+                        "modelOutputTokens": {"qwen4-max-preview": 32768},
+                        "visionSupported": false
+                    },
+                    {
+                        "id": "deepseek",
+                        "label": "DeepSeek",
+                        "provider": "openai",
+                        "baseUrl": "https://deepseek.example",
+                        "activeModel": "deepseek-v4",
+                        "models": ["deepseek-v4"],
+                        "contextSize": 131072,
+                        "modelContextSizes": {"deepseek-v4": 131072},
+                        "modelOutputTokens": {"deepseek-v4": 8192},
+                        "visionSupported": true
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+        app.server_model_tool_modes.borrow_mut().insert(
+            ("deepseek".to_string(), "deepseek-v4".to_string()),
+            (std::time::Instant::now(), ToolMode::Native),
+        );
+
+        let catalog = app.server_provider_catalog_snapshot();
+        let deepseek = catalog
+            .get("deepseek")
+            .expect("the server's other provider is in the child catalog");
+        assert_eq!(
+            deepseek.extra_body.as_ref().unwrap()["provider_id"],
+            "deepseek",
+            "the child's requests must name the server provider"
+        );
+        assert_eq!(deepseek.model_name.as_deref(), Some("deepseek-v4"));
+        assert_eq!(deepseek.max_tokens, Some(8192));
+        assert_eq!(deepseek.context_window_tokens, Some(131_072));
+        assert_eq!(deepseek.tool_mode, Some(ToolMode::Native));
+        assert!(
+            catalog.contains_key("qwen"),
+            "the parent's own provider stays available too"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_on_a_non_active_model_gets_its_own_tool_mode() {
+        const METADATA_NATIVE: &str = r#"{
+            "providerId": "other",
+            "model": "session-model",
+            "toolMode": "native",
+            "toolModeOrigin": "model"
+        }"#;
+        const METADATA_TEXT: &str = r#"{
+            "providerId": "other",
+            "model": "session-model",
+            "toolMode": "text",
+            "toolModeOrigin": "model"
+        }"#;
+        let url = pretend_server(vec![METADATA_NATIVE, METADATA_TEXT]);
+        let mut app = server_mode_app(&url);
+        app.update_server_backend_cache(serde_json::from_str::<ServerBackendStateView>(NATIVE_STATE).unwrap());
+        app.active_session_mut().unwrap().provider_id = Some("other".into());
+        app.active_session_mut().unwrap().model = Some("session-model".into());
+
+        assert_eq!(
+            app.tool_mode_for_turn("server", "session-model"),
+            ToolMode::Native,
+            "the session's own (provider, model) decides its tool mode"
+        );
+        assert_eq!(
+            app.tool_mode_for_turn("server", "session-model"),
+            ToolMode::Native,
+            "the second turn uses the cached pair, not the newer server answer"
         );
     }
 

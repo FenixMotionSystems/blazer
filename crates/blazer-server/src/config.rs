@@ -767,20 +767,29 @@ impl LlmConfig {
     /// `blazer_common::llm::resolve_tool_mode`, but reading this config's own
     /// (catalog-enriched) maps with suffix-insensitive lookup.
     pub fn tool_mode_for_active_model(&self) -> blazer_common::llm::ToolMode {
-        use blazer_common::llm::ToolMode;
-        let provider_default = self.tool_mode.as_deref().and_then(parse_tool_mode);
         let model = self
             .model_name
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let (model_override, catalog_flag) = match model {
-            Some(model) => (
+            .unwrap_or_default();
+        self.tool_mode_for_model(model)
+    }
+
+    /// The same resolution as [`Self::tool_mode_for_active_model`], for any
+    /// model this provider serves. A session may run a model that is not the
+    /// server's active one, and it still needs its own effective mode.
+    pub fn tool_mode_for_model(&self, model: &str) -> blazer_common::llm::ToolMode {
+        use blazer_common::llm::ToolMode;
+        let model = model.trim();
+        let provider_default = self.tool_mode.as_deref().and_then(parse_tool_mode);
+        let (model_override, catalog_flag) = if model.is_empty() {
+            (None, None)
+        } else {
+            (
                 Self::lookup_model_value(&self.model_tool_modes, model)
                     .and_then(|value| parse_tool_mode(&value)),
                 Self::lookup_model_value(&self.model_tool_call, model),
-            ),
-            None => (None, None),
+            )
         };
         match model_override.or(provider_default) {
             Some(ToolMode::Native) => ToolMode::Native,
@@ -790,6 +799,32 @@ impl LlmConfig {
             // way back to the prose protocol.
             _ if catalog_flag == Some(true) => ToolMode::Native,
             _ => ToolMode::Text,
+        }
+    }
+
+    /// Which precedence rung decided [`Self::tool_mode_for_model`]:
+    /// `model`, `provider`, `catalog` or `default` (text).
+    pub fn tool_mode_origin_for_model(&self, model: &str) -> &'static str {
+        let model = model.trim();
+        let has_model_override = !model.is_empty()
+            && Self::lookup_model_value(&self.model_tool_modes, model)
+                .and_then(|value| parse_tool_mode(&value))
+                .is_some();
+        if has_model_override {
+            return "model";
+        }
+        if self.tool_mode.as_deref().and_then(parse_tool_mode).is_some() {
+            return "provider";
+        }
+        let catalog_flag = if model.is_empty() {
+            None
+        } else {
+            Self::lookup_model_value(&self.model_tool_call, model)
+        };
+        if catalog_flag == Some(true) {
+            "catalog"
+        } else {
+            "default"
         }
     }
 
@@ -918,6 +953,7 @@ impl LlmConfig {
                     stream_limits: blazer_common::stream_guard::StreamLimits::CLOUD
                         .with_overrides(self.first_byte_timeout_secs, self.silence_timeout_secs),
                     max_request_image_bytes: self.max_request_image_bytes,
+                    context_window_tokens: Some(self.context_size_for_active_model() as usize),
                 };
             }
         }
@@ -942,6 +978,7 @@ impl LlmConfig {
             extra_body,
             stream_limits: self.stream_limits(),
             max_request_image_bytes: self.max_request_image_bytes,
+            context_window_tokens: Some(self.context_size_for_active_model() as usize),
         }
     }
 

@@ -478,6 +478,26 @@ mod tests {
     }
 
     #[test]
+    fn the_direct_tool_mode_uses_the_sessions_provider() {
+        let mut app = direct_app_with_connection();
+        app.active_session_mut().unwrap().provider_id = Some("openai".into());
+        app.active_session_mut().unwrap().model = Some("gpt-x".into());
+        assert_eq!(
+            app.current_client_direct_provider_id_snapshot().as_deref(),
+            Some("openai")
+        );
+
+        app.new_session();
+        app.active_session_mut().unwrap().provider_id = Some("anthropic".into());
+        app.active_session_mut().unwrap().model = Some("claude-x".into());
+        assert_eq!(
+            app.current_client_direct_provider_id_snapshot().as_deref(),
+            Some("anthropic"),
+            "the tool-mode lookup must follow the session, not the process"
+        );
+    }
+
+    #[test]
     fn a_read_only_session_refuses_a_model_change() {
         let mut app = direct_app_with_connection();
         app.active_session_mut().unwrap().model = Some("modelo-fijo".into());

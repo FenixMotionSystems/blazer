@@ -649,6 +649,11 @@ pub struct ProviderConfig {
     /// loop may lower this in memory after a 413; this is the configured
     /// value from `providers.json`.
     pub max_request_image_bytes: Option<u64>,
+    /// Context window for `model_name` when the surface knows it from a source
+    /// other than the local catalog — a server's per-model metadata, for a
+    /// child agent running on a provider this host cannot describe itself.
+    /// `None` lets the local catalog resolve it as before.
+    pub context_window_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -2120,6 +2125,7 @@ impl Default for ProviderConfig {
             extra_body: None,
             stream_limits: crate::stream_guard::StreamLimits::default(),
             max_request_image_bytes: None,
+            context_window_tokens: None,
         }
     }
 }

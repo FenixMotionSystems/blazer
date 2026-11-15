@@ -1643,6 +1643,7 @@ toolmode-why-catalog-yes = el catálogo dice que el modelo anuncia tool calling
 toolmode-why-catalog-no = el catálogo no dice que el modelo anuncie tool calling
 toolmode-why-api-format = proveedor sin catálogo; decide el formato de API { $format }
 toolmode-why-server = el servidor lo resuelve para el modelo activo ({ $mode })
+toolmode-why-server-metadata = el servidor lo resuelve para { $provider } y este modelo
 toolmode-why-server-other = el servidor solo describe su modelo activo; para este, texto
 provider-models-fetching = Consultando los modelos de { $provider } en segundo plano…
 provider-server-no-active = No se pudo resolver el provider activo del servidor.

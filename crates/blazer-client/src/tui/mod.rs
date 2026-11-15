@@ -460,6 +460,11 @@ pub struct App {
     /// re-reads the configuration from disk, and the top bar asked for it
     /// twice per frame.
     cached_model_label: std::cell::RefCell<Option<(std::time::Instant, String)>>,
+    /// Server-mode effective tool mode per `(provider_id, model)`, fetched
+    /// from `/api/backend/model-metadata`. A session that is not on the
+    /// server's active model cannot use `activeToolMode`.
+    server_model_tool_modes:
+        std::cell::RefCell<std::collections::HashMap<(String, String), (Instant, blazer_common::llm::ToolMode)>>,
 
     // Shared command queue for deferred user messages and slash commands.
     command_queue: CommandQueue,
@@ -746,6 +751,7 @@ impl Default for App {
             exit_prompt_until: None,
             prompt_guard: Default::default(),
             cached_model_label: std::cell::RefCell::new(None),
+            server_model_tool_modes: std::cell::RefCell::new(std::collections::HashMap::new()),
             command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,
             last_input_tokens: 0,
@@ -1794,7 +1800,11 @@ impl App {
                     .filter(|id| !id.trim().is_empty())
             })
             .provider_catalog(if connection_mode == "server" {
-                Default::default()
+                // The server's providers, each as a relay client that names
+                // its own provider_id. A child pinned to another provider can
+                // then be launched through the server instead of dying with
+                // "provider 'X' is not available to the parent runtime".
+                self.server_provider_catalog_snapshot()
             } else {
                 self.direct_provider_catalog_snapshot()
             })

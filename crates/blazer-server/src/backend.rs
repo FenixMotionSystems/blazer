@@ -593,6 +593,12 @@ pub struct SetModelMetadataRequest {
 pub struct ModelMetadataResponse {
     pub provider_id: String,
     pub model: String,
+    /// Effective tool-calling mode for this (provider, model), and which
+    /// precedence rung decided it: `model`, `provider`, `catalog` or
+    /// `default`. A session on a non-active model needs this without asking
+    /// for the active model.
+    pub tool_mode: String,
+    pub tool_mode_origin: String,
     #[serde(flatten)]
     pub metadata: blazer_common::llm::ResolvedModelMetadata,
 }
@@ -2742,6 +2748,12 @@ impl BackendManager {
         Ok(ModelMetadataResponse {
             provider_id: provider_id.to_string(),
             model: model.to_string(),
+            tool_mode: crate::config::tool_mode_str(runtime.config.tool_mode_for_model(model))
+                .to_string(),
+            tool_mode_origin: runtime
+                .config
+                .tool_mode_origin_for_model(model)
+                .to_string(),
             metadata: runtime.config.resolved_model_metadata(provider_id, model),
         })
     }
@@ -4425,6 +4437,121 @@ pub(crate) mod tests {
             cleared.metadata.context_size.source.kind,
             ModelMetadataSourceKind::Inherited
         );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn model_metadata_reports_native_text_and_auto_with_origin() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-metadata-toolmode.json");
+        let auth_path = unique_temp_path("auth-metadata-toolmode.json");
+        let routes_path = unique_temp_path("routes-metadata-toolmode.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("default".into());
+        config
+            .providers
+            .insert("default".into(), local_provider("Default", "plain-model"));
+
+        let mut explicit = local_provider("Explicit", "native-model");
+        explicit.models = vec!["native-model".into(), "text-model".into()];
+        explicit
+            .model_tool_modes
+            .insert("native-model".into(), "native".into());
+        explicit
+            .model_tool_modes
+            .insert("text-model".into(), "text".into());
+        config.providers.insert("explicit".into(), explicit);
+
+        let mut provider_default = local_provider("ProviderDefault", "m");
+        provider_default.tool_mode = Some("native".into());
+        config
+            .providers
+            .insert("provider-default".into(), provider_default);
+
+        let mut catalog = local_provider("Catalog", "catalog-model");
+        catalog
+            .model_tool_call
+            .insert("catalog-model".into(), true);
+        config.providers.insert("catalog".into(), catalog);
+
+        let manager = BackendManager::new(&config).unwrap();
+
+        let native = manager
+            .model_metadata("explicit", "native-model")
+            .await
+            .unwrap();
+        assert_eq!(native.tool_mode, "native");
+        assert_eq!(native.tool_mode_origin, "model");
+
+        let text = manager
+            .model_metadata("explicit", "text-model")
+            .await
+            .unwrap();
+        assert_eq!(text.tool_mode, "text");
+        assert_eq!(text.tool_mode_origin, "model");
+
+        let provider = manager
+            .model_metadata("provider-default", "m")
+            .await
+            .unwrap();
+        assert_eq!(provider.tool_mode, "native");
+        assert_eq!(provider.tool_mode_origin, "provider");
+
+        let catalog = manager
+            .model_metadata("catalog", "catalog-model")
+            .await
+            .unwrap();
+        assert_eq!(catalog.tool_mode, "native");
+        assert_eq!(catalog.tool_mode_origin, "catalog");
+
+        let default = manager
+            .model_metadata("default", "plain-model")
+            .await
+            .unwrap();
+        assert_eq!(default.tool_mode, "text");
+        assert_eq!(default.tool_mode_origin, "default");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn model_metadata_does_not_need_an_active_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-metadata-inactive.json");
+        let auth_path = unique_temp_path("auth-metadata-inactive.json");
+        let routes_path = unique_temp_path("routes-metadata-inactive.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("active".into());
+        config
+            .providers
+            .insert("active".into(), local_provider("Active", "active-model"));
+        let mut other = local_provider("Other", "session-model");
+        other
+            .model_tool_modes
+            .insert("session-model".into(), "native".into());
+        config.providers.insert("other".into(), other);
+
+        let manager = BackendManager::new(&config).unwrap();
+        let metadata = manager
+            .model_metadata("other", "session-model")
+            .await
+            .unwrap();
+        assert_eq!(metadata.provider_id, "other");
+        assert_eq!(metadata.model, "session-model");
+        assert_eq!(metadata.tool_mode, "native");
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
