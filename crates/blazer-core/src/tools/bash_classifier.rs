@@ -1641,6 +1641,66 @@ mod tests {
         assert_eq!(level("ls; rm -rf /"), RiskLevel::Forbidden);
     }
 
+    fn level_in_workspace(cmd: &str) -> RiskLevel {
+        let ws = std::path::Path::new("/home/ana/proyectos/app");
+        classify_bash_command_in(cmd, Some(ws), Some(ws))
+    }
+
+    #[test]
+    fn redirections_count_as_writes_and_respect_where() {
+        // `>` and `>>` are writes to the target file. Outside the workspace
+        // they are High, inside they are Low, and a protected target is
+        // Forbidden. Temporaries count as inside.
+        assert_eq!(
+            level_in_workspace("echo hi > /home/ana/notes.txt"),
+            RiskLevel::High
+        );
+        assert_eq!(
+            level_in_workspace("echo hi >> /home/ana/notes.txt"),
+            RiskLevel::High
+        );
+        assert_eq!(level_in_workspace("echo hi > src/x.txt"), RiskLevel::Low);
+        assert_eq!(level_in_workspace("echo hi >> src/x.txt"), RiskLevel::Low);
+        assert_eq!(
+            level_in_workspace("echo hi > /etc/passwd"),
+            RiskLevel::Forbidden
+        );
+        assert_eq!(
+            level_in_workspace("echo hi > C:\\Windows\\x"),
+            RiskLevel::Forbidden
+        );
+        assert_eq!(
+            level_in_workspace("echo hi > /tmp/scratch.txt"),
+            RiskLevel::Low
+        );
+        assert_eq!(
+            level_in_workspace("echo hi >> /tmp/scratch.txt"),
+            RiskLevel::Low
+        );
+    }
+
+    #[test]
+    fn pwd_with_a_working_directory_resolves_inside_it() {
+        let ws = std::path::Path::new("/home/ana/proyectos/app");
+        assert_eq!(
+            classify_bash_command_in("echo hi > $PWD/x.txt", Some(ws), Some(ws)),
+            RiskLevel::Low
+        );
+    }
+
+    #[test]
+    fn pwd_is_not_expanded_to_an_empty_string_without_a_working_directory() {
+        // Before 2adbd11d, `$PWD` became "" with no cwd: `$PWD/x.txt` turned
+        // into the absolute `/x.txt` (outside => High) and `$PWD/..` into
+        // `/..` (protected => Forbidden). Without a cwd it must stay relative
+        // and be treated as inside, never as an absolute/protected path.
+        assert_eq!(
+            classify_bash_command("echo hi > $PWD/x.txt"),
+            RiskLevel::Low
+        );
+        assert_eq!(classify_bash_command("rm -rf $PWD/.."), RiskLevel::Medium);
+    }
+
     #[test]
     fn yolo_auto_approves_even_critical_commands() {
         for cmd in [
