@@ -2844,6 +2844,7 @@ async fn handle_client_message(
                                 if let Ok(user) = github::fetch_user(&token).await {
                                     let creds = github::GithubCredentials {
                                         login: user.login.clone(),
+                                        id: Some(user.id),
                                         avatar_url: user.avatar_url,
                                         access_token: token,
                                         scopes: token_res.scope.unwrap_or_default(),
@@ -4616,6 +4617,7 @@ async fn connect_github_handler(State(state): State<Arc<AppState>>) -> impl Into
                             if let Ok(user) = github::fetch_user(&token).await {
                                 let creds = github::GithubCredentials {
                                     login: user.login.clone(),
+                                    id: Some(user.id),
                                     avatar_url: user.avatar_url,
                                     access_token: token,
                                     scopes: token_res.scope.unwrap_or_default(),
