@@ -1165,6 +1165,12 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-fork-title",
+            summary_key: "help-cmd-fork-summary",
+            detail_key: "help-cmd-fork-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-ask-title",
             summary_key: "help-cmd-ask-summary",
             detail_key: "help-cmd-ask-detail",

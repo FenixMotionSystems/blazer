@@ -63,6 +63,7 @@ mod app_context_metrics;
 pub(crate) use app_context_metrics::{model_context_from_catalog, resolve_context_from_map};
 mod app_cost_modal;
 mod app_extras;
+mod app_fork;
 mod app_generation_approval;
 mod app_generation_tiers_modal;
 mod app_goal;

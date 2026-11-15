@@ -605,6 +605,9 @@ rewind-files-none = Esta sesión no ha tocado ningún archivo: no hay nada que r
 rewind-files-too-early = No hay instantánea de archivos tan atrás: los archivos se quedan como están.
 rewind-files-failed = No se pudieron restaurar los archivos: { $error }
 rewind-nothing = No hay mensajes a los que volver.
+fork-done = Sesión bifurcada: { $title } ({ $id }). La original sigue como estaba.
+fork-default-title = Copia de una sesión
+fork-failed = No se pudo bifurcar la sesión: { $error }
 
 # ==============================================================================
 # Sync modal (screens & labels)
@@ -869,6 +872,7 @@ cmddesc-workspace = Listar workspaces del runner + estado, o attach: /workspace 
 cmddesc-thinking = Toggle bloque de pensamiento
 cmddesc-attach = Adjuntar imagen del portapapeles o ruta
 cmddesc-rewind = Volver a un mensaje: corta ahí la conversación y, si quieres, los archivos
+cmddesc-fork = Copiar esta sesión en otra nueva, dejando esta intacta
 cmddesc-ask = Preguntar a un perfil oráculo sin construir tú mismo la llamada a la herramienta
 cmddesc-goal = Fija un objetivo real hacia el que trabaja el agente hasta cumplirlo de forma verificable
 cmddesc-extras = Activa o desactiva los conectores de Blazer (YouTube) — /extras <id> on|off
@@ -984,7 +988,9 @@ help-cmd-session-detail =
     `/session compact` (también `/compact`) resume lo viejo en esta misma sesión;
     `/session clear` (también `/clear`) limpia la pantalla sin tocar el contexto;
     `/session rewind` (también `/rewind`, `/revert` y `/rv`) vuelve a un mensaje:
-    corta la conversación ahí y, si quieres, devuelve también los archivos.
+    corta la conversación ahí y, si quieres, devuelve también los archivos;
+    `/session fork [nombre]` (también `/fork`) copia la sesión en otra nueva y
+    deja esta intacta.
     Una `/session` sola enseña esta lista y no manda nada al modelo.
 
 help-cmd-sessions-title = /sessions, /ls
@@ -1064,6 +1070,10 @@ help-cmd-attach-detail = Adjunta una imagen al siguiente mensaje. Sin argumentos
 help-cmd-rewind-title = /rewind, /revert, /rv
 help-cmd-rewind-summary = Volver a un mensaje: cortar la conversación ahí y, si quieres, los archivos.
 help-cmd-rewind-detail = Abre la lista de mensajes de esta sesión, del más nuevo al más viejo. Al elegir uno, pregunta qué vuelve atrás: «solo la conversación» quita ese mensaje y todos los siguientes; «la conversación y los archivos» hace lo mismo y además devuelve los archivos al estado que tenían en ese momento (la última instantánea tomada antes del mensaje; las instantáneas las guarda el agente antes de cada edición). Si la sesión no tocó ningún archivo, o no hay instantánea tan atrás, la conversación se corta igual y el aviso lo dice. `/revert` y `/rv` hacen lo mismo.
+
+help-cmd-fork-title = /fork
+help-cmd-fork-summary = Copiar esta sesión en otra nueva, dejando esta intacta.
+help-cmd-fork-detail = Crea una sesión nueva con un id nuevo y copia en ella el historial, el título y los ajustes (modelo, proveedor, modo, pensamiento) de la que tienes delante, y la abre. La original se queda como está, en la lista de sesiones. Con `/fork <nombre>` la copia nace con ese título, fijado para que el titulado automático no lo pise. No es `/rewind`: el punto de partida es el final de ahora, no un mensaje anterior.
 
 help-cmd-ask-title = /ask, /a
 help-cmd-ask-summary = Consultar a un oráculo (subagente) sin escribir la tool call.

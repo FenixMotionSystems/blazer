@@ -1395,6 +1395,10 @@ impl App {
                 }
                 _ => self.open_agents_list(),
             },
+            SyncCommand::Fork => {
+                let message = self.fork_session_command(&parts[1..]);
+                self.push_system_message(message);
+            }
             SyncCommand::Ask => match parse_ask_command(cmd) {
                 Ok((profile, question)) => {
                     let message = build_ask_message(&profile, &question);

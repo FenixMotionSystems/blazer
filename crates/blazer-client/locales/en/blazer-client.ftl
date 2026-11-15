@@ -605,6 +605,9 @@ rewind-files-none = This session has not touched any file: nothing to restore.
 rewind-files-too-early = There is no file snapshot that far back: the files stay as they are.
 rewind-files-failed = The files could not be restored: { $error }
 rewind-nothing = There are no messages to go back to.
+fork-done = Session forked: { $title } ({ $id }). The original is as it was.
+fork-default-title = Copy of a session
+fork-failed = The session could not be forked: { $error }
 
 # ==============================================================================
 # Sync modal (screens & labels)
@@ -869,6 +872,7 @@ cmddesc-workspace = List the runner's workspaces + status, or attach: /workspace
 cmddesc-thinking = Toggle the thinking block
 cmddesc-attach = Attach an image from the clipboard or a path
 cmddesc-rewind = Go back to a message: cut the conversation there and, if you want, the files
+cmddesc-fork = Copy this session into a new one, leaving this one intact
 cmddesc-ask = Ask an oracle profile a question without crafting the tool call yourself
 cmddesc-goal = Set a real objective the agent works toward until it's verifiably met
 cmddesc-extras = Switch Blazer's connectors (YouTube) on or off — /extras <id> on|off
@@ -989,8 +993,9 @@ help-cmd-session-detail =
     session; `/session clear` (also `/clear`) clears the screen without touching
     the context; `/session rewind` (also `/rewind`, `/revert` and `/rv`) goes
     back to a message: it cuts the conversation there and, if you want, puts the
-    files back too. A bare `/session` shows this list and sends nothing to the
-    model.
+    files back too; `/session fork [name]` (also `/fork`) copies the session
+    into a new one and leaves this one intact. A bare `/session` shows this list
+    and sends nothing to the model.
 
 help-cmd-compact-title = /compact, /cmp
 help-cmd-compact-summary = Compact this session's history without leaving it.
@@ -1066,6 +1071,10 @@ help-cmd-attach-detail = Attaches an image to the next message. Without args pas
 help-cmd-rewind-title = /rewind, /revert, /rv
 help-cmd-rewind-summary = Go back to a message: cut the conversation there and, if you want, the files.
 help-cmd-rewind-detail = Opens this session's messages, newest first. Once one is chosen it asks what goes back: "only the conversation" removes that message and every one after it; "the conversation and the files" also puts the files back as they were at that moment (the newest snapshot taken before the message; the agent saves one before every edit). If the session touched no file, or there is no snapshot that far back, the conversation is cut anyway and the message says so. `/revert` and `/rv` do the same.
+
+help-cmd-fork-title = /fork
+help-cmd-fork-summary = Copy this session into a new one, leaving this one intact.
+help-cmd-fork-detail = Creates a new session with a new id, copies the history, title and settings (model, provider, mode, thinking) of the one you are looking at into it, and opens it. The original stays as it is, in the session list. With `/fork <name>` the copy is born with that title, locked so auto-titling cannot overwrite it. It is not `/rewind`: the starting point is where things are now, not an earlier message.
 
 help-cmd-ask-title = /ask, /a
 help-cmd-ask-summary = Query an oracle (sub-agent) without writing the tool call.

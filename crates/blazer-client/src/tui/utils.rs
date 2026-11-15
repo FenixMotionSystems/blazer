@@ -92,6 +92,7 @@ pub enum SyncCommand {
     Attach,
     Sessions,
     Rewind,
+    Fork,
     Models,
     Generation,
     Agents,
@@ -389,6 +390,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Rewind),
+    },
+    CommandSpec {
+        name: "fork",
+        short: "fork",
+        aliases: &[],
+        desc: "cmddesc-fork",
+        when_busy: CommandWhenBusy::WaitTurn,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Fork),
     },
     CommandSpec {
         name: "ask",
@@ -1753,6 +1764,7 @@ mod command_wiring_tests {
                             | SyncCommand::Attach
                             | SyncCommand::Sessions
                             | SyncCommand::Rewind
+                            | SyncCommand::Fork
                             | SyncCommand::Models
                             | SyncCommand::Generation
                             | SyncCommand::Agents

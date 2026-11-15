@@ -211,7 +211,7 @@ mod family_menu_tests {
         let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
         assert_eq!(
             names,
-            vec!["new", "sessions", "rename", "compact", "clear", "rewind"]
+            vec!["new", "sessions", "rename", "compact", "clear", "rewind", "fork"]
         );
         assert_eq!(app.command_menu_spelling("new"), "/session new");
 
