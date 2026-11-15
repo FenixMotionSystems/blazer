@@ -57,7 +57,7 @@ pub fn session_entries_to_context_pairs(entries: &[SessionEntry]) -> Vec<(String
         .iter()
         .flat_map(|entry| match entry {
             // Not conversation: it costs no context and must not be counted.
-            SessionEntry::SkillLoaded { .. } => vec![],
+            SessionEntry::SkillLoaded { .. } | SessionEntry::Coauthor { .. } => vec![],
             // The wire copy of a turn whose messages are already counted above.
             SessionEntry::TurnStart { .. } | SessionEntry::WireTurn { .. } => vec![],
             SessionEntry::User { content, .. } => vec![("user".to_string(), content.clone())],

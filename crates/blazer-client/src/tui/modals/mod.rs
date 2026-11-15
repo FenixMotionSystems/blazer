@@ -32,6 +32,7 @@ pub enum AppModal {
     ImagePreview(String),
     SwarmSpawnApproval(SwarmSpawnApprovalModal),
     RewindPicker(crate::tui::app_rewind_picker::RewindPickerModal),
+    Tools(crate::tui::app_tools::ToolsModal),
     AgentsList(AgentsListModal),
     AgentNew(AgentNewModal),
     AgentDeleteConfirm {
@@ -968,6 +969,85 @@ fn summarize_rewind_entry(entry: &crate::tui::app_rewind_picker::RewindEntry) ->
     }
 }
 
+/// Render `/tools`: one row per switch, with its state read live so a flipped
+/// switch never shows the old value.
+pub fn render_tools_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(70, 60, f.area());
+    app.modal_rendered_area = Some(area);
+
+    let selected = match app.modal.as_ref() {
+        Some(AppModal::Tools(modal)) => modal.selected,
+        _ => return,
+    };
+    let switches = app.tools_switches();
+
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(format!(" {} ", tr!(app, "tools-title")))
+        .border_style(Style::default().fg(theme.primary));
+    f.render_widget(block, area);
+
+    let inner = area.inner(ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 1,
+    });
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    f.render_widget(
+        Paragraph::new(tr!(app, "tools-subtitle").to_string())
+            .style(Style::default().fg(theme.fg_dim)),
+        chunks[0],
+    );
+
+    let items: Vec<ListItem> = switches
+        .iter()
+        .enumerate()
+        .map(|(index, switch)| {
+            let state_key = if switch.on {
+                "tools-state-on"
+            } else {
+                "tools-state-off"
+            };
+            let line = i18n::t(
+                &app.lang,
+                "tools-line",
+                &[
+                    ("mark", &if switch.on { "●" } else { "○" }),
+                    (
+                        "label",
+                        &i18n::t_simple(&app.lang, switch.label_key).to_string(),
+                    ),
+                    ("state", &i18n::t_simple(&app.lang, state_key).to_string()),
+                ],
+            );
+            ListItem::new(Line::from(Span::raw(line.to_string()))).style(if index == selected {
+                Style::default().bg(theme.primary).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            })
+        })
+        .collect();
+
+    let mut state = ListState::default().with_selected(Some(selected));
+    f.render_stateful_widget(List::new(items), chunks[1], &mut state);
+
+    f.render_widget(
+        Paragraph::new(tr!(app, "tools-nav-hint").to_string())
+            .style(Style::default().fg(theme.fg_dim)),
+        chunks[2],
+    );
+}
+
 /// Where a picker sends what was chosen. The provider and model lists are
 /// shared between the session's active model (`/provider`, `/model`) and a
 /// `/models` row, which is why the choice cannot be applied by the picker
@@ -1168,6 +1248,18 @@ pub fn help_entries() -> Vec<HelpEntry> {
             title_key: "help-cmd-fork-title",
             summary_key: "help-cmd-fork-summary",
             detail_key: "help-cmd-fork-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
+            title_key: "help-cmd-tools-title",
+            summary_key: "help-cmd-tools-summary",
+            detail_key: "help-cmd-tools-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
+            title_key: "help-cmd-coauthor-title",
+            summary_key: "help-cmd-coauthor-summary",
+            detail_key: "help-cmd-coauthor-detail",
         },
         HelpEntry {
             category: HelpCategory::Comando,

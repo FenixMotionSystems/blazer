@@ -71,6 +71,8 @@ pub enum SyncCommand {
     Clear,
     New,
     FamilyHelp,
+    Tools,
+    Coauthor,
     Mode,
     Model,
     Effort,
@@ -358,6 +360,26 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: true,
         next_turn: false,
         handler: CommandHandler::Async(AsyncCommand::Workspace),
+    },
+    CommandSpec {
+        name: "tools",
+        short: "tools",
+        aliases: &[],
+        desc: "cmddesc-tools",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Tools),
+    },
+    CommandSpec {
+        name: "coauthor",
+        short: "coauthor",
+        aliases: &[],
+        desc: "cmddesc-coauthor",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Coauthor),
     },
     CommandSpec {
         name: "thinking",
@@ -1743,6 +1765,8 @@ mod command_wiring_tests {
                         SyncCommand::Clear
                             | SyncCommand::New
                             | SyncCommand::FamilyHelp
+                            | SyncCommand::Tools
+                            | SyncCommand::Coauthor
                             | SyncCommand::Mode
                             | SyncCommand::Model
                             | SyncCommand::Effort

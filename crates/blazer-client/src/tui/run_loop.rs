@@ -1397,6 +1397,7 @@ where
                                             // Step closed, modal stays open
                                         } else if app.cancel_rewind_picker() {
                                             // Revert picker handled Esc (back out of confirm or close)
+                                        } else if app.cancel_tools_modal() {
                                         } else if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
                                             let tool_id = m.tool_id.clone();
                                             let session_id = m.session_id.clone();
@@ -1670,6 +1671,13 @@ where
                                             continue;
                                         }
                                         if app.confirm_rewind_picker() {
+                                            continue;
+                                        }
+                                        if matches!(app.modal.as_ref(), Some(AppModal::Tools(_))) {
+                                            let message = app.toggle_tools_switch();
+                                            if !message.trim().is_empty() {
+                                                app.push_system_message(message);
+                                            }
                                             continue;
                                         }
                                         if matches!(app.modal.as_ref(), Some(AppModal::AgentDeleteConfirm { .. })) {
@@ -2351,6 +2359,9 @@ where
                                     ) {
                                         continue;
                                     }
+                                    if app.move_tools_selection(if shift_tab { -1 } else { 1 }) {
+                                        continue;
+                                    }
                                     if app.move_mcp_picker_selection(
                                         if shift_tab {
                                             -1
@@ -2611,6 +2622,8 @@ where
                                         continue;
                                     } else if app.move_rewind_picker_selection(-1) {
                                         continue;
+                                    } else if app.move_tools_selection(-1) {
+                                        continue;
                                     } else if app.move_agents_list_selection(-1) {
                                         continue;
                                     } else if app.move_help_selection(-1) {
@@ -2714,6 +2727,8 @@ where
                                     } else if app.move_theme_picker_selection(1) {
                                         continue;
                                     } else if app.move_rewind_picker_selection(1) {
+                                        continue;
+                                    } else if app.move_tools_selection(1) {
                                         continue;
                                     } else if app.move_agents_list_selection(1) {
                                         continue;

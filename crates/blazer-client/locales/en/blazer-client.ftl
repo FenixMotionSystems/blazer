@@ -608,6 +608,22 @@ rewind-nothing = There are no messages to go back to.
 fork-done = Session forked: { $title } ({ $id }). The original is as it was.
 fork-default-title = Copy of a session
 fork-failed = The session could not be forked: { $error }
+tools-title = Tool switches
+tools-subtitle = Enter turns the highlighted one on or off · Esc closes
+tools-nav-hint = ↑↓ move · Enter change · Esc close
+tools-state-on = on
+tools-state-off = off
+tools-line = { $mark } { $label } — { $state }
+tools-label-computer-use = Computer-use (mouse, keyboard, screenshots)
+tools-label-browser = Browser (Chromium)
+tools-label-extras = Connectors (YouTube)
+tools-label-thinking = Thinking block
+tools-label-coauthor = Sign commits as Blazer
+coauthor-on = This session's commits are signed as Blazer.
+coauthor-off = This session's commits are no longer signed as Blazer.
+coauthor-status-on = Commit signing as Blazer: on.
+coauthor-status-off = Commit signing as Blazer: off.
+coauthor-status-usage = Usage: /coauthor on | off.
 
 # ==============================================================================
 # Sync modal (screens & labels)
@@ -873,6 +889,8 @@ cmddesc-thinking = Toggle the thinking block
 cmddesc-attach = Attach an image from the clipboard or a path
 cmddesc-rewind = Go back to a message: cut the conversation there and, if you want, the files
 cmddesc-fork = Copy this session into a new one, leaving this one intact
+cmddesc-tools = Switches: computer-use, browser, connectors, thinking and the co-author
+cmddesc-coauthor = Sign commits as Blazer: /coauthor on|off (no argument: current state)
 cmddesc-ask = Ask an oracle profile a question without crafting the tool call yourself
 cmddesc-goal = Set a real objective the agent works toward until it's verifiably met
 cmddesc-extras = Switch Blazer's connectors (YouTube) on or off — /extras <id> on|off
@@ -1075,6 +1093,22 @@ help-cmd-rewind-detail = Opens this session's messages, newest first. Once one i
 help-cmd-fork-title = /fork
 help-cmd-fork-summary = Copy this session into a new one, leaving this one intact.
 help-cmd-fork-detail = Creates a new session with a new id, copies the history, title and settings (model, provider, mode, thinking) of the one you are looking at into it, and opens it. The original stays as it is, in the session list. With `/fork <name>` the copy is born with that title, locked so auto-titling cannot overwrite it. It is not `/rewind`: the starting point is where things are now, not an earlier message.
+
+help-cmd-tools-title = /tools
+help-cmd-tools-summary = The tool switches, in one panel.
+help-cmd-tools-detail =
+    `/tools` gathers the switches that used to be loose orders:
+    `/tools computer-use` (also `/computer-use`) turns mouse, keyboard and
+    screenshots on or off; `/tools browser` (also `/browser`) the browser;
+    `/tools extras` (also `/extras`) the connectors (YouTube);
+    `/tools thinking` (also `/thinking`) the thinking block; and
+    `/tools coauthor` (also `/coauthor`) signing commits as Blazer. With no
+    argument it opens the panel, where Enter flips them; a bare `/tools` sends
+    nothing to the model.
+
+help-cmd-coauthor-title = /coauthor
+help-cmd-coauthor-summary = Sign commits as Blazer (on by default).
+help-cmd-coauthor-detail = Chooses whether commits made by the `git` tool in this session carry the `Co-Authored-By: Blazer` line. It is on by default; `/coauthor off` turns it off for this session only and `/coauthor on` turns it back on, and with no argument it says how it stands. The setting belongs to the session: it is saved with it and respected when it is reopened, and it leaves `BLAZER_COAUTHOR` alone, which stays the default for every other agent. It is in the `/tools` panel too.
 
 help-cmd-ask-title = /ask, /a
 help-cmd-ask-summary = Query an oracle (sub-agent) without writing the tool call.

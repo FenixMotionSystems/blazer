@@ -125,6 +125,17 @@ pub const FAMILIES: &[CommandFamily] = &[
             },
         ],
     },
+    CommandFamily {
+        name: "tools",
+        free_form_args: false,
+        subcommands: &[
+            sub("computer-use", "computer-use"),
+            sub("browser", "browser"),
+            sub("extras", "extras"),
+            sub("thinking", "thinking"),
+            sub("coauthor", "coauthor"),
+        ],
+    },
 ];
 
 /// Where a typed line lands.

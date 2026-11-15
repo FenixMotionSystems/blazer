@@ -1339,6 +1339,36 @@ impl App {
                 }
                 None => self.open_cost_modal(super::app_cost_modal::CostView::Models),
             },
+            SyncCommand::Tools => {
+                self.open_tools_modal();
+            }
+            SyncCommand::Coauthor => {
+                // `/coauthor` (also `/tools coauthor`) says the state and takes
+                // `on`/`off`; the panel is `/tools`.
+                let current = self.active_session().map(|s| s.coauthor).unwrap_or(true);
+                let wanted = match parts.get(1).map(|word| word.to_lowercase()) {
+                    Some(word) if matches!(word.as_str(), "on" | "si" | "sí" | "true") => Some(true),
+                    Some(word) if matches!(word.as_str(), "off" | "no" | "false") => Some(false),
+                    Some(_) => None,
+                    None => Some(!current),
+                };
+                match wanted {
+                    Some(on) => {
+                        let sessions_dir = Self::local_sessions_dir();
+                        let message = self.set_coauthor_in(&sessions_dir, on);
+                        self.push_system_message(message);
+                    }
+                    None => {
+                        let key = if current {
+                            "coauthor-status-on"
+                        } else {
+                            "coauthor-status-off"
+                        };
+                        let message = crate::tui::i18n::t_simple(&self.lang, key).to_string();
+                        self.push_system_message(message);
+                    }
+                }
+            }
             SyncCommand::Thinking => {
                 let key = if let Some(s) = self.active_session_mut() {
                     s.show_thinking = !s.show_thinking;

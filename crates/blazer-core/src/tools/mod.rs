@@ -3430,6 +3430,79 @@ mod agent_folder_tests {
         assert!(status.success(), "git init failed in {}", dir.display());
     }
 
+    /// The switch the person flips in `/tools`: off means the commit the `git`
+    /// tool makes carries no Blazer co-author line, on means it does. The
+    /// identity is set in the repo itself so no HOME is needed.
+    #[tokio::test]
+    async fn the_coauthor_switch_decides_whether_a_commit_signs_as_blazer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        git_init(&repo);
+        for (key, value) in [("user.name", "Prueba"), ("user.email", "prueba@example.com")] {
+            let status = std::process::Command::new("git")
+                .args(["-C", &repo.display().to_string(), "config", key, value])
+                .status()
+                .unwrap();
+            assert!(status.success(), "git config {key} failed");
+        }
+        std::fs::write(repo.join("nota.txt"), "x").unwrap();
+
+        let commit_message = || {
+            let out = std::process::Command::new("git")
+                .args(["-C", &repo.display().to_string(), "log", "-1", "--format=%B"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        let manifest = serde_json::json!({ "workspace": { "root": repo.display().to_string() } })
+            .to_string();
+        let mut executor = ToolExecutor::new_with_host_capabilities(Some(manifest), None);
+        executor
+            .execute(
+                ToolType::Git,
+                serde_json::json!({"subcommand": "add", "args": ["nota.txt"]}),
+            )
+            .await
+            .unwrap();
+        executor.set_coauthor(Some(false));
+        executor
+            .execute(
+                ToolType::Git,
+                serde_json::json!({"subcommand": "commit", "args": ["-m", "sin firma"]}),
+            )
+            .await
+            .unwrap();
+        let message = commit_message();
+        assert!(message.contains("sin firma"), "{message}");
+        assert!(
+            !message.contains("Blazer <"),
+            "with the switch off nothing signs as Blazer: {message}"
+        );
+
+        std::fs::write(repo.join("nota.txt"), "y").unwrap();
+        executor
+            .execute(
+                ToolType::Git,
+                serde_json::json!({"subcommand": "add", "args": ["nota.txt"]}),
+            )
+            .await
+            .unwrap();
+        executor.set_coauthor(Some(true));
+        executor
+            .execute(
+                ToolType::Git,
+                serde_json::json!({"subcommand": "commit", "args": ["-m", "con firma"]}),
+            )
+            .await
+            .unwrap();
+        let message = commit_message();
+        assert!(
+            message.contains("Co-Authored-By: "),
+            "with the switch on the commit carries the trailer: {message}"
+        );
+    }
+
     /// What the host builds for `blazer run`: no host manifest, just the
     /// folder the agent was given.
     fn host_agent(dir: &std::path::Path) -> ToolExecutor {

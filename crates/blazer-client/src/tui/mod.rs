@@ -156,6 +156,7 @@ mod app_task_models_modal;
 mod app_theme;
 mod app_todo;
 mod app_toolmode;
+mod app_tools;
 mod app_tool_approval;
 mod app_undo_redo;
 mod app_usage;
@@ -1926,6 +1927,10 @@ impl App {
             })
             .native_vision_supported(native_vision_supported)
             .tool_mode(tool_mode)
+            // The commit co-author line: this session's own answer (encargo
+            // 44's per-agent setting), not the environment's, so two agents in
+            // one process can differ.
+            .coauthor(self.coauthor_setting())
             .session_store_dir(session_store_dir.clone())
             .workspace_root(workspace_root)
             .workspace_dir(workspace_dir.clone())

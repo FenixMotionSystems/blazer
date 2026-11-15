@@ -608,6 +608,22 @@ rewind-nothing = No hay mensajes a los que volver.
 fork-done = Sesión bifurcada: { $title } ({ $id }). La original sigue como estaba.
 fork-default-title = Copia de una sesión
 fork-failed = No se pudo bifurcar la sesión: { $error }
+tools-title = Interruptores de herramientas
+tools-subtitle = Enter enciende o apaga el resaltado · Esc cierra
+tools-nav-hint = ↑↓ moverse · Enter cambiar · Esc cerrar
+tools-state-on = encendido
+tools-state-off = apagado
+tools-line = { $mark } { $label } — { $state }
+tools-label-computer-use = Computer-use (ratón, teclado, capturas)
+tools-label-browser = Navegador (Chromium)
+tools-label-extras = Conectores (YouTube)
+tools-label-thinking = Bloque de pensamiento
+tools-label-coauthor = Firmar commits como Blazer
+coauthor-on = Los commits de esta sesión se firman como Blazer.
+coauthor-off = Los commits de esta sesión ya no se firman como Blazer.
+coauthor-status-on = Firma de commits como Blazer: encendida.
+coauthor-status-off = Firma de commits como Blazer: apagada.
+coauthor-status-usage = Uso: /coauthor on | off.
 
 # ==============================================================================
 # Sync modal (screens & labels)
@@ -873,6 +889,8 @@ cmddesc-thinking = Toggle bloque de pensamiento
 cmddesc-attach = Adjuntar imagen del portapapeles o ruta
 cmddesc-rewind = Volver a un mensaje: corta ahí la conversación y, si quieres, los archivos
 cmddesc-fork = Copiar esta sesión en otra nueva, dejando esta intacta
+cmddesc-tools = Interruptores: computer-use, navegador, conectores, pensamiento y coautor
+cmddesc-coauthor = Firmar los commits como Blazer: /coauthor on|off (sin argumento: estado)
 cmddesc-ask = Preguntar a un perfil oráculo sin construir tú mismo la llamada a la herramienta
 cmddesc-goal = Fija un objetivo real hacia el que trabaja el agente hasta cumplirlo de forma verificable
 cmddesc-extras = Activa o desactiva los conectores de Blazer (YouTube) — /extras <id> on|off
@@ -1074,6 +1092,22 @@ help-cmd-rewind-detail = Abre la lista de mensajes de esta sesión, del más nue
 help-cmd-fork-title = /fork
 help-cmd-fork-summary = Copiar esta sesión en otra nueva, dejando esta intacta.
 help-cmd-fork-detail = Crea una sesión nueva con un id nuevo y copia en ella el historial, el título y los ajustes (modelo, proveedor, modo, pensamiento) de la que tienes delante, y la abre. La original se queda como está, en la lista de sesiones. Con `/fork <nombre>` la copia nace con ese título, fijado para que el titulado automático no lo pise. No es `/rewind`: el punto de partida es el final de ahora, no un mensaje anterior.
+
+help-cmd-tools-title = /tools
+help-cmd-tools-summary = Los interruptores de herramientas, en un panel.
+help-cmd-tools-detail =
+    `/tools` junta los interruptores que estaban en órdenes sueltas:
+    `/tools computer-use` (también `/computer-use`) enciende o apaga ratón,
+    teclado y capturas; `/tools browser` (también `/browser`) el navegador;
+    `/tools extras` (también `/extras`) los conectores (YouTube);
+    `/tools thinking` (también `/thinking`) el bloque de pensamiento; y
+    `/tools coauthor` (también `/coauthor`) la firma de commits como Blazer.
+    Sin argumentos abre el panel, donde se cambian con Enter; una `/tools` sola
+    no manda nada al modelo.
+
+help-cmd-coauthor-title = /coauthor
+help-cmd-coauthor-summary = Firmar los commits como Blazer (encendido por defecto).
+help-cmd-coauthor-detail = Elige si los commits que hace la herramienta `git` en esta sesión llevan la línea `Co-Authored-By: Blazer`. Viene encendido; `/coauthor off` lo apaga solo para esta sesión y `/coauthor on` lo vuelve a encender, sin argumento dice cómo está. El ajuste es de la sesión: se guarda con ella y se respeta al reabrirla, y no toca `BLAZER_COAUTHOR`, que sigue siendo el valor por defecto del resto de agentes. También está en el panel de `/tools`.
 
 help-cmd-ask-title = /ask, /a
 help-cmd-ask-summary = Consultar a un oráculo (subagente) sin escribir la tool call.
