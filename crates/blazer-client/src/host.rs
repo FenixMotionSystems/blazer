@@ -1764,9 +1764,18 @@ impl Host {
                 "Current workspace root: {}. Work inside it unless the prompt says otherwise.",
                 spec.cwd.display()
             ))
-            .session_store_dir(sessions_dir)
+            .session_store_dir(sessions_dir.clone())
             .session_id(session_id.clone())
-            .workspace_root(spec.cwd.clone())
+            // The agent's own data root — what the TUI passes too: plans and
+            // the todo list live next to the session store under ~/.blazer,
+            // not in the person's project, which used to grow a `todos/` and a
+            // `plans/` directory per agent (encargo 44, point 7).
+            .workspace_root(
+                sessions_dir
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| sessions_dir.clone()),
+            )
             .workspace_dir(spec.cwd.clone())
             .host_message_receiver(host_rx)
             .skills_enabled(true)
@@ -5361,6 +5370,39 @@ mod tests {
         assert!(
             message.contains("path too long"),
             "the daemon's own words must reach the person: {message}"
+        );
+    }
+
+    /// Encargo 44, punto 7: the agent's todo list belongs next to its session
+    /// data, under `~/.blazer`, the way the TUI keeps it — not in a `todos/`
+    /// directory left in the person's project.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_todo_list_does_not_land_in_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proyecto");
+        std::fs::create_dir_all(&project).unwrap();
+        let call = "<tool_call>{\"name\": \"todo_create\", \"arguments\": {\"list_name\": \"prueba\", \"items\": [{\"title\": \"primero\"}]}}</tool_call>";
+        let provider = ScriptedProvider::new(vec![text(call), text("apuntado")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec(&project, "apunta"), provider, "fake", "fake-model")
+            .unwrap();
+        host.wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent must finish");
+
+        assert!(
+            !project.join("todos").exists(),
+            "the project must not grow a todos/ directory: {:?}",
+            std::fs::read_dir(&project)
+                .map(|entries| entries.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        );
+        // The host's own data root: the parent of its sessions directory,
+        // which `host_with` puts at <dir>/sessions.
+        let lists = dir.path().join("todos");
+        assert!(
+            lists.is_dir() && std::fs::read_dir(&lists).unwrap().flatten().next().is_some(),
+            "the list must live under the host's data root: {lists:?}"
         );
     }
 
