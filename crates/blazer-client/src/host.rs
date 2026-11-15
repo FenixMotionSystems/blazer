@@ -3056,15 +3056,31 @@ pub async fn ensure_host(paths: &RuntimePaths) -> Result<()> {
     if connect(paths).await.is_ok() {
         return Ok(());
     }
-    spawn_host(paths)?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let systemd_user = systemd_user_available();
+    spawn_host(paths, systemd_user)?;
+    if wait_for_host(paths, Duration::from_secs(if systemd_user { 4 } else { 8 })).await {
+        return Ok(());
+    }
+    // A user manager that would not start the scope must not leave the person
+    // without a host: start it the plain way, as before.
+    if systemd_user {
+        spawn_host(paths, false)?;
+        if wait_for_host(paths, Duration::from_secs(8)).await {
+            return Ok(());
+        }
+    }
+    Err(anyhow!(host_start_error(paths)))
+}
+
+async fn wait_for_host(paths: &RuntimePaths, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
     while tokio::time::Instant::now() < deadline {
         if connect(paths).await.is_ok() {
-            return Ok(());
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err(anyhow!(host_start_error(paths)))
+    false
 }
 
 /// What to say when nothing answered: the folder, the socket that should have
@@ -3093,13 +3109,62 @@ fn host_start_error(paths: &RuntimePaths) -> String {
     message
 }
 
-fn spawn_host(paths: &RuntimePaths) -> Result<()> {
+/// The program and arguments that start the host daemon.
+///
+/// With a systemd user manager, the daemon starts in a scope of its own
+/// (`systemd-run --user --scope`). `setsid` alone is not enough: the daemon
+/// stays in the cgroup of whatever launched the first agent, and when that
+/// cgroup is stopped — restarting the editor the calling agent lives in, which
+/// is a systemd scope — systemd kills every process in it, the host and its
+/// agents included (seen 15-11: restarting VS Code crashed a running agent).
+fn host_launch_command(exe: &Path, systemd_user: bool) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
+    let daemon: Vec<std::ffi::OsString> = ["agents", "serve", "--daemon"]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    if systemd_user {
+        let mut args: Vec<std::ffi::OsString> = [
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--description=Blazer agents host",
+        ]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        args.push(exe.as_os_str().to_owned());
+        args.extend(daemon);
+        ("systemd-run".into(), args)
+    } else {
+        (exe.as_os_str().to_owned(), daemon)
+    }
+}
+
+/// True when a systemd user manager answers here and `systemd-run` exists.
+fn systemd_user_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let manager = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|dir| Path::new(&dir).join("systemd").join("private").exists())
+            .unwrap_or(false);
+        let tool = std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|dir| dir.join("systemd-run").is_file())
+        });
+        manager && tool
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn spawn_host(paths: &RuntimePaths, systemd_user: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let mut command = tokio::process::Command::new(exe);
+    let (program, args) = host_launch_command(&exe, systemd_user);
+    let mut command = tokio::process::Command::new(program);
     command
-        .arg("agents")
-        .arg("serve")
-        .arg("--daemon")
+        .args(args)
         .env("BLAZER_AGENTS_DIR", &paths.dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -3420,6 +3485,31 @@ mod tests {
     use std::sync::Mutex as StdMutex;
 
     use blazer_common::llm::{ChatInput, LlmHealth, StreamEvent};
+
+    #[test]
+    fn with_a_user_manager_the_host_starts_in_a_scope_of_its_own() {
+        let exe = Path::new("/opt/blazer/bin/blazer");
+        let (program, args) = host_launch_command(exe, true);
+        assert_eq!(program, "systemd-run");
+        let args: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&args[..3], ["--user", "--scope", "--collect"]);
+        let at = args
+            .iter()
+            .position(|arg| arg == "/opt/blazer/bin/blazer")
+            .expect("the daemon runs inside the scope");
+        assert_eq!(&args[at + 1..], ["agents", "serve", "--daemon"]);
+    }
+
+    #[test]
+    fn without_a_user_manager_the_host_starts_directly() {
+        let exe = Path::new("/opt/blazer/bin/blazer");
+        let (program, args) = host_launch_command(exe, false);
+        assert_eq!(program, "/opt/blazer/bin/blazer");
+        assert_eq!(args, ["agents", "serve", "--daemon"]);
+    }
 
     // ------------------------------------------------------------------
     // A fake provider whose answers are scripted as text-protocol tool calls.
