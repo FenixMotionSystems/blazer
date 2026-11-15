@@ -1144,6 +1144,7 @@ impl AgentBuilder {
                 );
                 te.injection_tx = Some(tool_tx);
                 te.set_offered_tools(&offered_tools);
+                te.set_workspace_dir(workspace_dir.clone());
                 te.set_ledger_context(sid.clone(), is_subagent);
                 te.set_search_keys(search_keys);
                 te.set_notice_tx(event_tx.clone());
