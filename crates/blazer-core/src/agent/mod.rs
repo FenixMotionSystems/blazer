@@ -1696,19 +1696,43 @@ impl Agent {
         )
     }
 
-    fn blocked_tool_reason(&self, tool_type: &ToolType, tool_name: &str) -> Option<String> {
+    fn blocked_tool_reason(
+        &self,
+        tool_type: &ToolType,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<String> {
         match self.permission_mode {
-            PermissionMode::Plan if !self.allows_tool_without_host_approval(tool_type) => Some(
-                // Said as what to do instead. The old "blocked in plan mode,
-                // stay read-only" was repeated to the person word for word: a
-                // research report opened with "I can't write files (read-only
-                // mode), so here is the report".
-                format!(
-                    "'{}' is not available for this task: here you look and report, without changing anything. \
-                     Put what you would have written straight into your reply.",
-                    tool_name
-                ),
-            ),
+            PermissionMode::Plan => {
+                // Plan lets through only the shell commands that look, which is
+                // the `Safe` row of the risk table. Everything else is refused
+                // instead of prompting: read-only is this mode's guarantee.
+                let levels_pass = matches!(tool_type, ToolType::Bash)
+                    && crate::tools::decision_for(
+                        crate::tools::classify_bash_command_in(
+                            args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+                            self.workspace_dir.as_deref(),
+                            args.get("cwd")
+                                .and_then(|v| v.as_str())
+                                .map(std::path::Path::new),
+                        ),
+                        &self.permission_mode,
+                    ) == crate::tools::Decision::Pass;
+                if self.allows_tool_without_host_approval(tool_type) || levels_pass {
+                    return None;
+                }
+                Some(
+                    // Said as what to do instead. The old "blocked in plan mode,
+                    // stay read-only" was repeated to the person word for word: a
+                    // research report opened with "I can't write files (read-only
+                    // mode), so here is the report".
+                    format!(
+                        "'{}' is not available for this task: here you look and report, without changing anything. \
+                         Put what you would have written straight into your reply.",
+                        tool_name
+                    ),
+                )
+            }
             _ => None,
         }
     }
@@ -9946,6 +9970,58 @@ mod approval_gating_tests {
             &PermissionMode::Default,
             false,
             true,
+        ));
+    }
+
+    #[test]
+    fn writing_outside_the_workspace_asks_in_edit_and_passes_in_auto() {
+        use crate::tools::guardrails::{writes_outside_workspace, GuardContext};
+        let c = GuardContext {
+            home: Some(std::path::PathBuf::from("/home/ana")),
+            workspace_root: Some(std::path::PathBuf::from("/home/ana/proyectos/app")),
+            repo_root: None,
+        };
+        let level = |path: &str| {
+            if writes_outside_workspace(
+                &ToolType::WriteFile,
+                &serde_json::json!({ "path": path }),
+                &c,
+            ) {
+                crate::tools::RiskLevel::High
+            } else {
+                crate::tools::RiskLevel::Low
+            }
+        };
+        // Outside: edit asks, auto passes, ask asks.
+        assert_eq!(
+            crate::tools::decision_for(level("/home/ana/notes.txt"), &PermissionMode::AcceptEdits),
+            crate::tools::Decision::Ask
+        );
+        assert_eq!(
+            crate::tools::decision_for(
+                level("/home/ana/notes.txt"),
+                &PermissionMode::BypassPermissions
+            ),
+            crate::tools::Decision::Pass
+        );
+        assert_eq!(
+            crate::tools::decision_for(level("/home/ana/notes.txt"), &PermissionMode::Ask),
+            crate::tools::Decision::Ask
+        );
+        // Inside stays a normal edit; a temp file counts as inside.
+        assert_eq!(
+            crate::tools::decision_for(level("src/main.rs"), &PermissionMode::AcceptEdits),
+            crate::tools::Decision::Pass
+        );
+        assert_eq!(
+            crate::tools::decision_for(level("/tmp/scratch.txt"), &PermissionMode::AcceptEdits),
+            crate::tools::Decision::Pass
+        );
+        // Reading outside is not a write, so this rule never fires for it.
+        assert!(!writes_outside_workspace(
+            &ToolType::ReadFile,
+            &serde_json::json!({ "path": "/home/ana/notes.txt" }),
+            &c
         ));
     }
 }

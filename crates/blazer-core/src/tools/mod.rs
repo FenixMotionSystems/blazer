@@ -109,7 +109,10 @@ use blazer_extras::{contacts, figma, github, mail, storage, youtube};
 
 pub use ask_user::*;
 pub use bash::*;
-pub use bash_classifier::{classify_bash_command, is_auto_approvable, risk_warning, RiskLevel};
+pub use bash_classifier::{
+    classify_bash_command, classify_bash_command_in, decision_for, is_auto_approvable,
+    risk_warning, Decision, RiskContext, RiskLevel,
+};
 pub use file::*;
 pub use image::*;
 pub use parser::*;
@@ -2366,7 +2369,7 @@ mod bash_classifier_integration_tests {
     fn critical_bash_command_is_classified_correctly() {
         assert_eq!(
             bash_classifier::classify_bash_command("rm -rf /"),
-            bash_classifier::RiskLevel::Critical
+            bash_classifier::RiskLevel::Forbidden
         );
         assert!(!bash_classifier::is_auto_approvable(
             "rm -rf /",

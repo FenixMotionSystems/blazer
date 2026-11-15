@@ -2520,10 +2520,9 @@ impl Agent {
                         )),
                         _ => None,
                     };
-                    if let Some(reason) = guarded
-                        .or(rule_denied)
-                        .or_else(|| self.blocked_tool_reason(&tool_type, &call.name))
-                    {
+                    if let Some(reason) = guarded.or(rule_denied).or_else(|| {
+                        self.blocked_tool_reason(&tool_type, &call.name, &call.arguments)
+                    }) {
                         let _ = self
                             .event_tx
                             .send(AgentMessage::ToolCompleted {
@@ -2616,34 +2615,59 @@ impl Agent {
                         );
                     }
 
-                    // Risk-graded approval for command-running tools. is_auto_approvable
-                    // encodes the per-mode policy (Critical never auto-approves in ANY mode).
-                    let (risk_based, risk_warning) = match tool_type {
-                        ToolType::Bash => {
-                            let cmd = tool_request_args
-                                .get("command")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let level = crate::tools::classify_bash_command(cmd);
-                            (
-                                Some(!crate::tools::is_auto_approvable(
-                                    cmd,
-                                    &self.permission_mode,
-                                )),
-                                crate::tools::risk_warning(level),
-                            )
-                        }
-                        _ => (None, None),
-                    };
-                    let critical_bash = tool_type == ToolType::Bash
-                        && crate::tools::classify_bash_command(
+                    // Risk-graded approval for command-running tools, and for
+                    // file writes that leave the working folder (P3). The
+                    // classifier decides by what each piece does and where;
+                    // `decision_for` is the mode × level matrix.
+                    let cwd_arg = tool_request_args
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(std::path::PathBuf::from);
+                    let bash_level = (tool_type == ToolType::Bash).then(|| {
+                        crate::tools::classify_bash_command_in(
                             tool_request_args
                                 .get("command")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or(""),
-                        ) == crate::tools::RiskLevel::Critical;
-                    let by_mode =
-                        risk_based.unwrap_or_else(|| self.tool_requires_approval(&tool_type));
+                            self.workspace_dir.as_deref(),
+                            cwd_arg.as_deref(),
+                        )
+                    });
+                    let level = match &bash_level {
+                        Some(level) => Some(level.clone()),
+                        None if matches!(
+                            tool_type,
+                            ToolType::WriteFile
+                                | ToolType::EditFile
+                                | ToolType::MoveFile
+                                | ToolType::CopyFile
+                        ) =>
+                        {
+                            Some(
+                                if crate::tools::guardrails::writes_outside_workspace(
+                                    &tool_type,
+                                    &tool_request_args,
+                                    &guard_ctx,
+                                ) {
+                                    crate::tools::RiskLevel::High
+                                } else {
+                                    crate::tools::RiskLevel::Low
+                                },
+                            )
+                        }
+                        None => None,
+                    };
+                    let risk_decision = level.as_ref().map(|level| {
+                        crate::tools::decision_for(level.clone(), &self.permission_mode)
+                    });
+                    let risk_warning = match &level {
+                        Some(level) => crate::tools::risk_warning(level.clone()),
+                        None => None,
+                    };
+                    let critical_bash = bash_level == Some(crate::tools::RiskLevel::Critical);
+                    let by_mode = risk_decision
+                        .map(|decision| decision != crate::tools::Decision::Pass)
+                        .unwrap_or_else(|| self.tool_requires_approval(&tool_type));
                     let requires_approval = super::approval_with_rules(
                         by_mode,
                         &rule_verdict,
@@ -2668,7 +2692,8 @@ impl Agent {
                     // tools through unseen. Anything that genuinely needs a
                     // human is refused and sent back to the parent instead.
                     let needs_human = super::always_requires_approval(&tool_type)
-                        || risk_based == Some(true)
+                        || risk_decision
+                            .is_some_and(|decision| decision != crate::tools::Decision::Pass)
                             && !matches!(
                                 rule_verdict,
                                 blazer_common::permission_rules::RuleVerdict::Allow(_)

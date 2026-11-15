@@ -32,7 +32,10 @@ impl GuardContext {
     /// Build from the agent's workspace directory, the process HOME, and the
     /// nearest enclosing git repository.
     pub fn for_workspace(workspace_root: Option<&Path>) -> Self {
+        // Windows has no HOME: the user's profile lives in USERPROFILE. Without
+        // this fallback `~/.ssh` and `C:\Users\tú` were unprotected there.
         let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .filter(|h| !h.is_empty())
             .map(PathBuf::from);
         let workspace_root = workspace_root.map(Path::to_path_buf);
@@ -150,10 +153,21 @@ const SYSTEM_SUBTREES: &[&str] = &[
     "/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/sys", "/proc",
 ];
 
+/// Windows system places an agent may never write to. Kept as written so the
+/// same list protects both systems: on Windows these are real paths, and on
+/// Linux they are simply never reached.
+const WINDOWS_SUBTREES: &[&str] = &[
+    r"C:\Windows",
+    r"C:\Program Files",
+    r"C:\Program Files (x86)",
+    r"C:\ProgramData",
+];
+
 /// Writing here is never legitimate for an agent. `/dev` is handled apart
 /// because redirecting to `/dev/null` is everyday shell.
 fn protected_subtrees(ctx: &GuardContext) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = SYSTEM_SUBTREES.iter().map(PathBuf::from).collect();
+    out.extend(WINDOWS_SUBTREES.iter().map(PathBuf::from));
     if let Some(home) = &ctx.home {
         out.push(home.join(".ssh"));
         out.push(home.join(".gnupg"));
@@ -163,14 +177,22 @@ fn protected_subtrees(ctx: &GuardContext) -> Vec<PathBuf> {
 
 fn protected_roots(ctx: &GuardContext) -> Vec<PathBuf> {
     let mut out = vec![PathBuf::from("/"), PathBuf::from("/home")];
+    if cfg!(windows) {
+        // `C:\`, `C:\Users` and the profile root may not be deleted whole.
+        for drive in 'C'..='Z' {
+            out.push(PathBuf::from(format!("{drive}:\\")));
+        }
+        out.push(PathBuf::from(r"C:\Users"));
+    }
     out.extend(ctx.home.clone());
     out.extend(ctx.workspace_root.clone());
     out.extend(ctx.repo_root.clone());
     out
 }
 
-/// Expand `~`, `$HOME`, `${HOME}`, make relative paths absolute against `cwd`,
-/// and normalise `.`/`..` lexically.
+/// Expand `~`, `$HOME`, `${HOME}`, `%USERPROFILE%`, `$env:USERPROFILE`, the
+/// Windows temp variables, make relative paths absolute against `cwd`, and
+/// normalise `.`/`..` lexically.
 fn resolve(raw: &str, ctx: &GuardContext, cwd: Option<&Path>) -> PathBuf {
     let home = ctx.home.as_deref();
     let expanded: PathBuf = if raw == "~" {
@@ -179,14 +201,42 @@ fn resolve(raw: &str, ctx: &GuardContext, cwd: Option<&Path>) -> PathBuf {
     } else if let Some(rest) = raw.strip_prefix("~/") {
         home.map(|h| h.join(rest))
             .unwrap_or_else(|| PathBuf::from(raw))
-    } else if let Some(rest) = raw
-        .strip_prefix("$HOME")
-        .or_else(|| raw.strip_prefix("${HOME}"))
+    } else if let Some(rest) = strip_ci_prefix(raw, "$HOME")
+        .or_else(|| strip_ci_prefix(raw, "${HOME}"))
+        .or_else(|| strip_ci_prefix(raw, "$env:USERPROFILE"))
+        .or_else(|| strip_ci_prefix(raw, "${USERPROFILE}"))
+        .or_else(|| strip_ci_prefix(raw, "$USERPROFILE"))
+        .or_else(|| {
+            // `%USERPROFILE%\x` has the variable wrapped, not as a prefix.
+            let lower = raw.to_ascii_lowercase();
+            lower
+                .starts_with("%userprofile%")
+                .then(|| &raw["%USERPROFILE%".len()..])
+        })
     {
         match home {
-            Some(h) => h.join(rest.trim_start_matches('/')),
+            Some(h) => h.join(rest.trim_start_matches(['/', '\\'])),
             None => PathBuf::from(raw),
         }
+    } else if let Some(rest) = strip_ci_prefix(raw, "$env:TEMP")
+        .or_else(|| strip_ci_prefix(raw, "$env:TMP"))
+        .or_else(|| strip_ci_prefix(raw, "%TEMP%"))
+        .or_else(|| strip_ci_prefix(raw, "%TMP%"))
+        .or_else(|| strip_ci_prefix(raw, "$TMPDIR"))
+        .or_else(|| strip_ci_prefix(raw, "${TMPDIR}"))
+    {
+        temp_dir()
+            .map(|t| t.join(rest.trim_start_matches(['/', '\\'])))
+            .unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = strip_ci_prefix(raw, "$env:WINDIR")
+        .or_else(|| strip_ci_prefix(raw, "%WINDIR%"))
+        .or_else(|| strip_ci_prefix(raw, "%SYSTEMROOT%"))
+    {
+        PathBuf::from(r"C:\Windows").join(rest.trim_start_matches(['/', '\\']))
+    } else if let Some(rest) =
+        strip_ci_prefix(raw, "$env:PROGRAMFILES").or_else(|| strip_ci_prefix(raw, "%PROGRAMFILES%"))
+    {
+        PathBuf::from(r"C:\Program Files").join(rest.trim_start_matches(['/', '\\']))
     } else {
         PathBuf::from(raw)
     };
@@ -216,6 +266,82 @@ fn normalize(path: &Path) -> PathBuf {
         PathBuf::from("/")
     } else {
         out
+    }
+}
+
+/// Case-insensitive `strip_prefix`, for `%USERPROFILE%` and `$env:...`.
+fn strip_ci_prefix<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = raw.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &raw[prefix.len()..])
+}
+
+fn temp_dir() -> Option<PathBuf> {
+    std::env::var_os("TMPDIR")
+        .or_else(|| std::env::var_os("TEMP"))
+        .or_else(|| std::env::var_os("TMP"))
+        .filter(|t| !t.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from("/tmp")))
+}
+
+/// Where the table says a temporary directory counts as inside: cleaning up a
+/// scratch file the agent itself created is not "leaving the project".
+fn is_temporary_path(raw: &str, path: &Path) -> bool {
+    let text = raw.replace('\\', "/").to_ascii_lowercase();
+    if text.starts_with("/tmp")
+        || text.starts_with("/var/tmp")
+        || text.starts_with("/dev/shm")
+        || text.starts_with("/private/tmp")
+        || text.contains("%temp%")
+        || text.contains("%tmp%")
+        || text.contains("$env:temp")
+        || text.contains("$tmpdir")
+    {
+        return true;
+    }
+    let temps = [
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+        PathBuf::from("/dev/shm"),
+    ];
+    if temps.iter().any(|t| path.starts_with(t)) {
+        return true;
+    }
+    temp_dir().is_some_and(|t| path.starts_with(&t))
+}
+
+/// Does this call write outside the workspace? P3: writing outside asks in
+/// `ask` and `edit`; reading outside does not. Temporaries count as inside.
+/// Protected places are refused earlier by `hard_block_reason`.
+pub fn writes_outside_workspace(
+    tool: &ToolType,
+    args: &serde_json::Value,
+    ctx: &GuardContext,
+) -> bool {
+    let Some(workspace) = ctx.workspace_root.as_deref() else {
+        return false;
+    };
+    let str_arg = |key: &str| args.get(key).and_then(|v| v.as_str());
+    let cwd = str_arg("cwd")
+        .map(|c| resolve(c, ctx, None))
+        .or_else(|| ctx.workspace_root.clone());
+    let outside = |raw: &str| -> bool {
+        let path = resolve(raw, ctx, cwd.as_deref());
+        if is_temporary_path(raw, &path) {
+            return false;
+        }
+        !(path == workspace || path.starts_with(workspace))
+    };
+    match tool {
+        ToolType::WriteFile | ToolType::EditFile => str_arg("path").is_some_and(outside),
+        // Moving deletes the source as well, so a source outside also leaves
+        // the project. Copying *from* outside only reads it.
+        ToolType::MoveFile => {
+            str_arg("from").is_some_and(outside) || str_arg("to").is_some_and(outside)
+        }
+        ToolType::CopyFile => str_arg("to").is_some_and(outside),
+        _ => false,
     }
 }
 
@@ -532,6 +658,12 @@ fn is_harmless_device(path: &str) -> bool {
 fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Option<String> {
     if crate::tools::bash_classifier::is_fork_bomb_pub(command) {
         return Some("Blocked by Blazer's guardrails: this is a fork bomb.".to_string());
+    }
+    // The classifier's `Forbidden` row, in one place for both systems:
+    // `rm -rf /`, `Remove-Item -Recurse $env:USERPROFILE`, `rd /s /q C:\`,
+    // `Format-Volume`, `bcdedit`, `reg delete HKLM`…
+    if let Some(reason) = crate::tools::bash_classifier::forbidden_command_reason(command) {
+        return Some(reason);
     }
     // Any word of the command that points at the credential store.
     let mentions_blazer_dir = command.contains(".blazer");
@@ -1115,5 +1247,72 @@ mod tests {
             &ctx()
         )
         .is_some());
+    }
+
+    #[test]
+    fn windows_destructive_commands_are_blocked_on_linux_too() {
+        // Text classification: the same bytes must be refused on either OS.
+        for cmd in [
+            "Remove-Item -Recurse -Force $env:USERPROFILE",
+            "rd /s /q C:\\",
+            "del /s /q C:\\Users",
+            "Format-Volume -DriveLetter D",
+            "Clear-Disk -Number 1",
+            "bcdedit /set testsigning on",
+            "reg delete HKLM\\Software\\X /f",
+            "vssadmin delete shadows /all /quiet",
+        ] {
+            blocked(cmd);
+        }
+        allowed("Get-ChildItem C:\\");
+        allowed("Get-Content README.md");
+        allowed("Remove-Item .\\dist");
+    }
+
+    #[test]
+    fn writes_outside_the_workspace_are_high_risk() {
+        let c = ctx();
+        let outside = |tool: ToolType, args: serde_json::Value| {
+            crate::tools::guardrails::writes_outside_workspace(&tool, &args, &c)
+        };
+        assert!(outside(
+            ToolType::WriteFile,
+            json!({ "path": "/home/ana/notes.txt" })
+        ));
+        assert!(outside(
+            ToolType::EditFile,
+            json!({ "path": "../other/app.rs" })
+        ));
+        assert!(outside(
+            ToolType::MoveFile,
+            json!({ "from": "a.txt", "to": "/home/ana/notes.txt" })
+        ));
+        assert!(outside(
+            ToolType::CopyFile,
+            json!({ "from": "a.txt", "to": "/home/ana/notes.txt" })
+        ));
+        assert!(!outside(
+            ToolType::WriteFile,
+            json!({ "path": "src/main.rs" })
+        ));
+        assert!(!outside(
+            ToolType::EditFile,
+            json!({ "path": "/home/ana/proyectos/app/src/main.rs" })
+        ));
+        // Temporary files count as inside: an agent may clean up after itself.
+        assert!(!outside(
+            ToolType::WriteFile,
+            json!({ "path": "/tmp/scratch.txt" })
+        ));
+        // Reading outside is not a write: no prompt from this rule.
+        assert!(!outside(
+            ToolType::ReadFile,
+            json!({ "path": "/home/ana/notes.txt" })
+        ));
+        // Copying *from* outside reads, it does not write outside.
+        assert!(!outside(
+            ToolType::CopyFile,
+            json!({ "from": "/home/ana/notes.txt", "to": "copy.txt" })
+        ));
     }
 }
