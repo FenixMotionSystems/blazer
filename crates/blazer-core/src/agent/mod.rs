@@ -4405,13 +4405,15 @@ impl Agent {
         let mut providers = BTreeMap::new();
         for (provider_id, config) in &self.provider_catalog {
             let default_model = config.model_name.clone().unwrap_or_default();
-            let context = if provider_id == &current_provider_id && default_model == current_model {
-                self.compaction_config.max_context_tokens
-            } else {
-                blazer_common::models_dev::context_window_for_model(&default_model)
-                    .map(|value| value as usize)
-                    .unwrap_or(self.compaction_config.max_context_tokens)
-            };
+            let context = config.context_window_tokens.filter(|value| *value > 0).unwrap_or_else(|| {
+                if provider_id == &current_provider_id && default_model == current_model {
+                    self.compaction_config.max_context_tokens
+                } else {
+                    blazer_common::models_dev::context_window_for_model(&default_model)
+                        .map(|value| value as usize)
+                        .unwrap_or(self.compaction_config.max_context_tokens)
+                }
+            });
             let output = config
                 .max_tokens
                 .map(|value| value as usize)
