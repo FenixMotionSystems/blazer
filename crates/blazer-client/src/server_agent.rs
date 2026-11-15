@@ -238,10 +238,7 @@ pub(crate) fn pair(
 /// The context window the server declares for `(provider, model)`: its
 /// per-model table, then the provider's own. `None` means nobody declared one
 /// and the caller keeps its fallback.
-pub(crate) fn context_window(
-    provider: &ServerBackendProviderView,
-    model: &str,
-) -> Option<usize> {
+pub(crate) fn context_window(provider: &ServerBackendProviderView, model: &str) -> Option<usize> {
     provider
         .model_context_sizes
         .get(model.trim())
@@ -303,8 +300,8 @@ pub(crate) fn relay_client(
     provider_id: Option<&str>,
     model: &str,
 ) -> Result<ProviderConfig, String> {
-    let mut config = llm::server_relay_provider_config(server_url, model)
-        .map_err(|error| error.to_string())?;
+    let mut config =
+        llm::server_relay_provider_config(server_url, model).map_err(|error| error.to_string())?;
     config.api_key = token.map(str::to_string);
     if let Some(provider_id) = provider_id.map(str::trim).filter(|id| !id.is_empty()) {
         config.extra_body = Some(serde_json::json!({
@@ -399,10 +396,7 @@ mod tests {
         // What `blazer run --provider/--model` sends: both, untouched.
         assert_eq!(
             pair(&state, Some("deepseek"), Some("deepseek-v4.1-flash")).unwrap(),
-            (
-                "deepseek".to_string(),
-                "deepseek-v4.1-flash".to_string()
-            )
+            ("deepseek".to_string(), "deepseek-v4.1-flash".to_string())
         );
     }
 
@@ -420,8 +414,13 @@ mod tests {
 
     #[test]
     fn the_relay_client_names_the_provider_it_routes_to() {
-        let config = relay_client("http://127.0.0.1:1", Some("t0k"), Some("deepseek"), "deepseek-v4.1-flash")
-            .unwrap();
+        let config = relay_client(
+            "http://127.0.0.1:1",
+            Some("t0k"),
+            Some("deepseek"),
+            "deepseek-v4.1-flash",
+        )
+        .unwrap();
         assert_eq!(config.api_key.as_deref(), Some("t0k"));
         assert_eq!(
             config.extra_body.as_ref().unwrap()["provider_id"],
@@ -440,7 +439,9 @@ mod tests {
         };
         let catalog = child_catalog(&state, "http://127.0.0.1:1", Some("t0k"), &mut lookup);
 
-        let deepseek = catalog.get("deepseek").expect("the other provider is there");
+        let deepseek = catalog
+            .get("deepseek")
+            .expect("the other provider is there");
         assert_eq!(
             deepseek.extra_body.as_ref().unwrap()["provider_id"],
             "deepseek"
@@ -450,9 +451,13 @@ mod tests {
         assert_eq!(deepseek.context_window_tokens, Some(1_000_000));
         // Not the active pair, so it had to be asked.
         assert_eq!(deepseek.tool_mode, Some(ToolMode::Native));
-        assert!(asked.iter().any(|(p, m)| p == "deepseek" && m == "deepseek-v4.1-flash"));
+        assert!(asked
+            .iter()
+            .any(|(p, m)| p == "deepseek" && m == "deepseek-v4.1-flash"));
         // The active pair costs no round trip: the state already says.
-        let qwen = catalog.get("qwencloud").expect("the active provider is there");
+        let qwen = catalog
+            .get("qwencloud")
+            .expect("the active provider is there");
         assert_eq!(qwen.tool_mode, Some(ToolMode::Native));
         assert!(!asked.iter().any(|(p, _)| p == "qwencloud"));
     }
@@ -462,11 +467,21 @@ mod tests {
         let state = two_providers();
         let mut lookup = |_: &str, _: &str| None;
         assert_eq!(
-            session_tool_mode(Some(&state), Some("deepseek"), "deepseek-v4.1-flash", &mut lookup),
+            session_tool_mode(
+                Some(&state),
+                Some("deepseek"),
+                "deepseek-v4.1-flash",
+                &mut lookup
+            ),
             ToolMode::Text
         );
         assert_eq!(
-            session_tool_mode(Some(&state), Some("qwencloud"), "qwen4-max-preview", &mut lookup),
+            session_tool_mode(
+                Some(&state),
+                Some("qwencloud"),
+                "qwen4-max-preview",
+                &mut lookup
+            ),
             ToolMode::Native,
             "the server's own answer for its active pair is authoritative"
         );
