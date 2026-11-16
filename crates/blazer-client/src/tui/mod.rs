@@ -25,6 +25,7 @@ mod app_client_config;
 mod app_command_menu;
 mod commands;
 pub(crate) mod rehome;
+mod desktop_notice;
 mod input_trace;
 mod run_loop;
 mod session_handler;
@@ -433,6 +434,9 @@ pub struct App {
     /// Whether the terminal window/pane currently has OS focus.
     /// Set via crossterm FocusGained/FocusLost events.
     terminal_focused: bool,
+    /// System notices waiting for the run loop to show them between frames
+    /// (only queued while the window is not in front: `desktop_notice`).
+    pending_desktop_notices: Vec<desktop_notice::DesktopNotice>,
     startup_complete: bool,
     startup_frame: usize,
 
@@ -793,6 +797,7 @@ impl Default for App {
             brand_badge_clicks: vec![],
             brand_badge_rect: None,
             terminal_focused: true,
+            pending_desktop_notices: Vec::new(),
             startup_complete: false,
             startup_frame: 0,
             project_label: compute_project_label(),

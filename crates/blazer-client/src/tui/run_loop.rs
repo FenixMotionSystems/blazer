@@ -731,6 +731,9 @@ where
             for (session_id, msg) in tagged {
                 app.handle_session_agent_message(&session_id, msg);
             }
+            // Here, between frames, and never inside a draw: in kitty a
+            // notice is an escape sequence written to this same terminal.
+            app.deliver_desktop_notices();
         }
 
         // Process approval option clicked via mouse
