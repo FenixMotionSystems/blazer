@@ -4,9 +4,10 @@
 //! like `blazer run` and `blazer agents`. Nothing about agents lives here, so
 //! the MCP and the CLI cannot drift apart.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
 
 use crate::agents_proto::{Request, Response, TraceRecord};
 use crate::host::{self, RuntimePaths};
@@ -18,7 +19,7 @@ const INSTRUCTIONS: &str = r#"Blazer runs coding agents headless on this machine
 
 HOW IT GOES
 1. agent_start with `prompt` and an absolute `cwd`. Pick the model with `profile` (a named profile from the person's Blazer config) or with `provider` + `model`; with neither, the person's active connection is used. Set `max_cost` (USD). It answers with the agent's real `name`: use that one, because a name already taken by a finished agent gets a suffix (`fix-2`).
-2. Be told when it stops. MCP only answers when asked, so nothing reaches you by itself. The reliable way, right after agent_start: run `blazer agents watch <name> --once --jsonl` as a BACKGROUND command of your own harness (Claude Code: Bash with run_in_background). It prints the agent's next stop and exits, and your harness wakes you when a background command ends. Arm it again after you answer each stop. Never pipe a watch into `head`: the pipe only ends when the watch dies, so it never wakes you. If you would rather wait in the foreground, use agent_wait (`names`, `timeout_ms`): always pass a timeout (for example 600000, ten minutes) and call again on {"timed_out": true}. Use one of the two per agent, not both: each stop reaches whichever asks first, once. Stops come one at a time, oldest first, and none is lost; a permission you already answered does not come back. A permission or question left unanswered keeps the agent parked, doing nothing, until you reply.
+2. Be told when it stops: right after agent_start, call agent_wait with `names: [<name>]` and without `timeout_ms`. It returns when the agent stops, however long that takes. Claude Code moves a tool call that runs past two minutes to the background: you go on working, and its result reaches you as a task notification when the agent stops. Nothing to poll and nothing to remember. While it waits it reports, once a minute, what the agent is doing (shown in /tasks). After you act on a stop, call agent_wait again the same way for the next one. On {"timed_out": true} (only when your harness could not take progress reports, after 25 minutes) just call it again. A harness that never backgrounds a tool call can instead run `blazer agents watch <name> --once --jsonl` as a background shell command, which prints the next stop and exits; never pipe a watch into `head`, the pipe only ends when the watch dies. Use one way per agent, not both: each stop reaches whichever asks first, once. Stops come one at a time, oldest first, and none is lost; a permission you already answered does not come back. A permission or question left unanswered keeps the agent parked, doing nothing, until you reply.
 3. Act on the stop (below). 4. Review the result yourself: read the diff and run the tests. Its report says what it believes it did, not proof.
 
 WRITING THE PROMPT
@@ -47,11 +48,55 @@ FOLDERS, GIT AND MACHINE
 - Every agent's session is saved; the person can open one in the interface with `blazer attach <name>`."#;
 
 pub async fn run_cli() -> Result<i32> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    let mut lines = stdin.lines();
-    let mut stdout = tokio::io::stdout();
     let paths = RuntimePaths::default_runtime();
+    serve(
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        move |message, outbox| {
+            let paths = paths.clone();
+            async move { handle_message_with(&paths, message, outbox).await }
+        },
+    )
+    .await?;
+    Ok(0)
+}
+
+/// Where a call sends what it has to say before its answer: progress
+/// notifications, written to stdout by the same writer as the answers.
+pub type Outbox = tokio::sync::mpsc::UnboundedSender<Value>;
+
+/// Read JSON-RPC lines and answer each request in a task of its own.
+///
+/// One at a time, an `agent_wait` that lasts hours held up every other call:
+/// Claude Code moves a long call to the background and goes on calling the
+/// server (16-11). A `notifications/cancelled` drops the call it names, which
+/// then answers nothing, as MCP asks. When the input closes, the calls still
+/// running are dropped: nobody is left to read their answers.
+pub async fn serve<R, W, H, F>(input: R, output: W, handler: H) -> Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    H: Fn(Value, Outbox) -> F + Send + Sync + 'static,
+    F: std::future::Future<Output = Option<Value>> + Send + 'static,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (outbox, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let writer = tokio::spawn(async move {
+        let mut output = output;
+        while let Some(value) = outgoing.recv().await {
+            let Ok(mut line) = serde_json::to_vec(&value) else {
+                continue;
+            };
+            line.push(b'\n');
+            if output.write_all(&line).await.is_err() || output.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let running: std::sync::Arc<std::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>> =
+        Default::default();
+    let handler = std::sync::Arc::new(handler);
+    let mut lines = input.lines();
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -59,35 +104,115 @@ pub async fn run_cli() -> Result<i32> {
         let message: Value = match serde_json::from_str(&line) {
             Ok(message) => message,
             Err(error) => {
-                write_json_line(
-                    &mut stdout,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": Value::Null,
-                        "error": {"code": -32700, "message": format!("JSON inválido: {error}")}
-                    }),
-                )
-                .await?;
+                let _ = outbox.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {"code": -32700, "message": format!("JSON inválido: {error}")}
+                }));
                 continue;
             }
         };
-        if let Some(response) = handle_message(&paths, message).await {
-            write_json_line(&mut stdout, &response).await?;
+        if message.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
+            let id = message
+                .pointer("/params/requestId")
+                .map(Value::to_string)
+                .unwrap_or_default();
+            if let Some(task) = running.lock().unwrap().remove(&id) {
+                task.abort();
+            }
+            continue;
+        }
+        let key = message.get("id").map(Value::to_string);
+        let call = handler(message, outbox.clone());
+        let replies = outbox.clone();
+        let done = std::sync::Arc::clone(&running);
+        let finished_key = key.clone();
+        let task = tokio::spawn(async move {
+            if let Some(response) = call.await {
+                let _ = replies.send(response);
+            }
+            if let Some(key) = finished_key {
+                done.lock().unwrap().remove(&key);
+            }
+        });
+        if let Some(key) = key {
+            running.lock().unwrap().insert(key, task.abort_handle());
         }
     }
-    Ok(0)
-}
-
-async fn write_json_line(stdout: &mut tokio::io::Stdout, value: &Value) -> Result<()> {
-    let mut line = serde_json::to_vec(value)?;
-    line.push(b'\n');
-    stdout.write_all(&line).await?;
-    stdout.flush().await?;
+    for (_, task) in running.lock().unwrap().drain() {
+        task.abort();
+    }
+    drop(outbox);
+    let _ = writer.await;
     Ok(())
 }
 
-/// One JSON-RPC message in, zero or one response out.
+/// Every how long a waiting call tells the caller it is still waiting.
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long `agent_wait` without a timeout may wait when the caller gave no
+/// progress token: Claude Code aborts a stdio call silent for 30 minutes, and
+/// without a token there is no way to tell it the call is alive.
+const UNHEARD_WAIT_MS: u64 = 25 * 60 * 1000;
+
+/// The timeout `agent_wait` passes to the host. `None` waits for the stop.
+fn wait_limit(timeout_ms: Option<u64>, can_send_progress: bool) -> Option<u64> {
+    match timeout_ms {
+        Some(timeout) => Some(timeout),
+        None if can_send_progress => None,
+        None => Some(UNHEARD_WAIT_MS),
+    }
+}
+
+/// Run `work`, and while it runs send a `notifications/progress` every
+/// `every` with what `describe` says. Nothing is sent without a token.
+async fn with_progress<W, D, DF>(
+    work: W,
+    token: Option<Value>,
+    every: std::time::Duration,
+    outbox: Outbox,
+    describe: D,
+) -> W::Output
+where
+    W: std::future::Future,
+    D: Fn() -> DF,
+    DF: std::future::Future<Output = String>,
+{
+    let Some(token) = token else {
+        return work.await;
+    };
+    tokio::pin!(work);
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    let mut count: u64 = 0;
+    loop {
+        tokio::select! {
+            output = &mut work => return output,
+            _ = ticks.tick() => {
+                count += 1;
+                let message = describe().await;
+                let _ = outbox.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {
+                        "progressToken": token,
+                        "progress": count,
+                        "message": message,
+                    }
+                }));
+            }
+        }
+    }
+}
+
+/// One JSON-RPC message in, zero or one response out (tests).
 pub async fn handle_message(paths: &RuntimePaths, message: Value) -> Option<Value> {
+    let (outbox, _) = tokio::sync::mpsc::unbounded_channel();
+    handle_message_with(paths, message, outbox).await
+}
+
+/// One JSON-RPC message in, zero or one response out; what the call says
+/// meanwhile goes through `outbox`.
+pub async fn handle_message_with(paths: &RuntimePaths, message: Value, outbox: Outbox) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     if id.is_none() {
@@ -107,7 +232,7 @@ pub async fn handle_message(paths: &RuntimePaths, message: Value) -> Option<Valu
         "tools/list" => Ok(json!({"tools": tool_definitions()})),
         "tools/call" => {
             let params = message.get("params").cloned().unwrap_or(Value::Null);
-            match call_tool(paths, &params).await {
+            match call_tool(paths, &params, outbox).await {
                 Ok(text) => Ok(json!({
                     "content": [{"type": "text", "text": text}],
                     "isError": false,
@@ -131,7 +256,9 @@ pub async fn handle_message(paths: &RuntimePaths, message: Value) -> Option<Valu
     })
 }
 
-async fn call_tool(paths: &RuntimePaths, params: &Value) -> Result<String> {
+async fn call_tool(paths: &RuntimePaths, params: &Value, outbox: Outbox) -> Result<String> {
+    // MCP puts the token for progress notifications in the call's `_meta`.
+    let progress_token = params.pointer("/_meta/progressToken").cloned();
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -218,7 +345,7 @@ async fn call_tool(paths: &RuntimePaths, params: &Value) -> Result<String> {
             }
         }
         "agent_wait" => {
-            let names = args
+            let names: Vec<String> = args
                 .get("names")
                 .and_then(Value::as_array)
                 .map(|names| {
@@ -233,8 +360,28 @@ async fn call_tool(paths: &RuntimePaths, params: &Value) -> Result<String> {
             // queued until it is confirmed below. Watching and taking
             // everything lost the stops behind the first, and a stop written
             // just as the caller's timeout fired was lost too (15-11).
-            let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
-            match host::request(paths, &Request::NextStop { names, timeout_ms }).await? {
+            //
+            // Without `timeout_ms` it waits for the stop itself. Claude Code
+            // moves the call to the background after two minutes and tells
+            // its session when it returns: that return is how the agent's
+            // stop reaches whoever launched it, unasked (16-11). A progress
+            // message a minute keeps the call alive past Claude Code's idle
+            // cut and says, in `/tasks`, what the agent is doing.
+            let timeout_ms = wait_limit(
+                args.get("timeout_ms").and_then(Value::as_u64),
+                progress_token.is_some(),
+            );
+            let waited: Vec<String> = names.clone();
+            let request = Request::NextStop { names, timeout_ms };
+            let response = with_progress(
+                host::request(paths, &request),
+                progress_token,
+                PROGRESS_EVERY,
+                outbox,
+                || waiting_for(paths, &waited),
+            )
+            .await?;
+            match response {
                 Response::Event { event } => {
                     let text = serde_json::to_string(&event)?;
                     host::request(
@@ -247,7 +394,11 @@ async fn call_tool(paths: &RuntimePaths, params: &Value) -> Result<String> {
                     .await?;
                     Ok(text)
                 }
-                Response::TimedOut => Ok(json!({"timed_out": true}).to_string()),
+                Response::TimedOut => Ok(json!({
+                    "timed_out": true,
+                    "still": waiting_for(paths, &waited).await,
+                })
+                .to_string()),
                 Response::Error { message } => Err(anyhow::anyhow!(message)),
                 other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
             }
@@ -340,12 +491,12 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_wait",
-            "description": "Block until one agent stops and return the stop event (finished with its report, permission, question, context_full, budget, error, stopped or crashed; the instructions say what to do with each). Stops come one per call, oldest first, and each one once: a stop that happened before this call is returned too, and a second stop queued behind it waits for the next call, so looping loses nothing. A permission you already answered with agent_reply does not come back. Returns {\"timed_out\": true} when the timeout passes first.",
+            "description": "Wait until an agent stops and return the stop event (finished with its report, permission, question, context_full, budget, error, stopped or crashed; the instructions say what to do with each). Call it right after agent_start without timeout_ms: past two minutes Claude Code moves it to the background, you keep working, and the stop reaches you as the call's result. Stops come one per call, oldest first, and each one once: a stop that happened before this call is returned too, and one queued behind it waits for the next call. A permission you already answered with agent_reply does not come back. Returns {\"timed_out\": true, \"still\": …} when a timeout passes first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "names": {"type": "array", "items": {"type": "string"}, "description": "Agents to wait for; empty or absent means any."},
-                    "timeout_ms": {"type": "integer", "description": "Always pass one (for example 600000) and loop: without it the call blocks until a stop, however long that takes."}
+                    "timeout_ms": {"type": "integer", "description": "Leave it out to wait for the stop itself (the normal use). Pass one only to check briefly and come back."}
                 }
             }
         }),
@@ -389,6 +540,33 @@ fn tool_definitions() -> Vec<Value> {
 }
 
 /// The MCP face is CLI-shaped too: `blazer mcp` is the only entry point.
+
+/// One line on the agents a wait is for: each one's state and what it is
+/// doing. Shown as progress in `/tasks` and with a timed-out wait.
+async fn waiting_for(paths: &RuntimePaths, names: &[String]) -> String {
+    let Ok(Response::Agents { agents, .. }) = host::request(paths, &Request::List).await else {
+        return "esperando a que pare un agente".into();
+    };
+    let lines: Vec<String> = agents
+        .iter()
+        .filter(|agent| names.is_empty() || names.contains(&agent.name))
+        .filter(|agent| {
+            matches!(
+                agent.status.as_str(),
+                "queued" | "running" | "waiting_permission" | "waiting_question"
+            )
+        })
+        .map(|agent| match &agent.current {
+            Some(current) => format!("{}: {} ({})", agent.name, agent.status, current),
+            None => format!("{}: {}", agent.name, agent.status),
+        })
+        .collect();
+    if lines.is_empty() {
+        "esperando a que pare un agente".into()
+    } else {
+        lines.join(" · ")
+    }
+}
 
 /// Lines `agent_read` answers when the caller does not say.
 const READ_PAGE: usize = 40;
@@ -450,6 +628,120 @@ fn now_utc() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    /// A handler with one slow method, to see what the server does around it.
+    async fn slow_or_fast(message: Value, _outbox: Outbox) -> Option<Value> {
+        let id = message.get("id").cloned()?;
+        if message["method"] == "slow" {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+        Some(json!({"jsonrpc": "2.0", "id": id, "result": message["method"]}))
+    }
+
+    async fn next_line(lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>) -> Value {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("an answer in time")
+            .unwrap()
+            .expect("a line");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// `agent_wait` blocks until an agent stops, which can be hours. Claude
+    /// Code moves such a call to the background and keeps calling the server,
+    /// so a waiting call must not hold up the rest (16-11).
+    #[tokio::test]
+    async fn a_slow_call_does_not_hold_up_the_next_one() {
+        let (mut client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve(tokio::io::BufReader::new(server_in), server_out, slow_or_fast));
+        let mut lines = tokio::io::BufReader::new(client_out).lines();
+        client_in.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slow\"}\n").await.unwrap();
+        client_in.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"fast\"}\n").await.unwrap();
+
+        assert_eq!(next_line(&mut lines).await["id"], 2, "the fast call answers first");
+        assert_eq!(next_line(&mut lines).await["id"], 1);
+        drop(client_in);
+        let _ = server.await;
+    }
+
+    /// Stopping the background task cancels the call: no answer comes back.
+    #[tokio::test]
+    async fn a_cancelled_call_gets_no_answer() {
+        let (mut client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, client_out) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve(tokio::io::BufReader::new(server_in), server_out, slow_or_fast));
+        let mut lines = tokio::io::BufReader::new(client_out).lines();
+        client_in.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slow\"}\n").await.unwrap();
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n")
+            .await
+            .unwrap();
+        client_in.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"fast\"}\n").await.unwrap();
+
+        assert_eq!(next_line(&mut lines).await["id"], 2);
+        let late = tokio::time::timeout(std::time::Duration::from_millis(700), lines.next_line()).await;
+        assert!(
+            !matches!(late, Ok(Ok(Some(_)))),
+            "the cancelled call must not answer: {late:?}"
+        );
+        drop(client_in);
+        let _ = server.await;
+    }
+
+    /// Claude Code aborts a stdio call that says nothing for 30 minutes; a
+    /// progress notification resets that clock and shows in `/tasks`.
+    #[tokio::test]
+    async fn while_waiting_the_caller_hears_progress() {
+        let (outbox, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let token = json!("tok-1");
+        let result = with_progress(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(230)).await;
+                7
+            },
+            Some(token.clone()),
+            std::time::Duration::from_millis(50),
+            outbox,
+            || async { "esperando a fix: corriendo los tests".to_string() },
+        )
+        .await;
+        assert_eq!(result, 7);
+        let mut seen = Vec::new();
+        while let Ok(message) = sent.try_recv() {
+            seen.push(message);
+        }
+        assert!(seen.len() >= 2, "progress every tick: {seen:?}");
+        assert_eq!(seen[0]["method"], "notifications/progress");
+        assert_eq!(seen[0]["params"]["progressToken"], token);
+        assert!(seen[0]["params"]["message"].as_str().unwrap().contains("fix"));
+        assert!(seen[1]["params"]["progress"].as_f64() > seen[0]["params"]["progress"].as_f64());
+
+        // No token: nothing is sent.
+        let (outbox, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        with_progress(
+            tokio::time::sleep(std::time::Duration::from_millis(120)),
+            None,
+            std::time::Duration::from_millis(30),
+            outbox,
+            || async { String::new() },
+        )
+        .await;
+        assert!(sent.try_recv().is_err());
+    }
+
+    /// Without a timeout the wait lasts until the agent stops, as long as the
+    /// server can keep the caller's clock alive. Without a progress token it
+    /// cannot, so it answers before Claude Code's 30-minute idle cut.
+    #[test]
+    fn a_wait_without_timeout_is_bounded_only_when_progress_cannot_be_sent() {
+        assert_eq!(wait_limit(None, true), None);
+        assert_eq!(wait_limit(None, false), Some(UNHEARD_WAIT_MS));
+        assert!(UNHEARD_WAIT_MS < 30 * 60 * 1000);
+        assert_eq!(wait_limit(Some(5_000), true), Some(5_000));
+        assert_eq!(wait_limit(Some(5_000), false), Some(5_000));
+    }
 
     fn record(seq: u64) -> TraceRecord {
         TraceRecord {
@@ -521,10 +813,14 @@ mod tests {
             .as_str()
             .unwrap_or_default();
         assert!(instructions.contains("agent_start"));
-        // The wake-up recipe must END at the stop: a caller's harness only
-        // wakes it when a background command finishes, and a bare `watch`
-        // never does (seen 15-11: a Fenix Deck session never heard its agent
-        // was waiting for a permission).
+        // Being told is the MCP's own job (16-11): an agent_wait without a
+        // timeout that the caller's harness moves to the background, so the
+        // stop arrives as its result.
+        assert!(instructions.contains("agent_wait"));
+        assert!(instructions.contains("without `timeout_ms`"));
+        assert!(instructions.contains("background"));
+        // A shell recipe stays as the fallback for harnesses that never
+        // background a tool call; it must END at the stop.
         assert!(instructions.contains("blazer agents watch <name> --once --jsonl"));
         assert!(!instructions.contains("| head"), "a piped watch never wakes anyone");
     }

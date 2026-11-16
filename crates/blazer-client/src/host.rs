@@ -3805,16 +3805,24 @@ async fn handle_connection(
             write_json(&mut *stream, &response).await?;
         }
         Request::NextStop { names, timeout_ms } => {
+            // Without a timeout this waits for hours. A caller that went away
+            // (its task stopped, its session closed) must not keep the host
+            // up as a client until some agent stops.
+            let (mut reader, mut writer) = tokio::io::split(stream);
             let wait = host.next_stop(&names, timeout_ms.map(Duration::from_millis));
             let event = tokio::select! {
                 _ = shutdown.cancelled() => None,
+                _ = async {
+                    let mut byte = [0u8; 1];
+                    let _ = reader.read(&mut byte).await;
+                } => return Ok(()),
                 event = wait => event,
             };
             let response = match event {
                 Some(event) => Response::Event { event },
                 None => Response::TimedOut,
             };
-            write_json(&mut *stream, &response).await?
+            write_json(&mut writer, &response).await?
         }
         Request::AckStop { name, seq } => {
             host.ack_stop(&name, seq);
