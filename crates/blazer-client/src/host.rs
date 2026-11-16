@@ -37,6 +37,10 @@ use crate::server_agent;
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 3;
 const TRACE_LIMIT: usize = 5_000;
+/// How many trace lines a record keeps for `show` after a restart. The file is
+/// rewritten on every state change, so it holds the tail, not the whole run:
+/// the transcript in the session store is the complete record.
+const PERSISTED_TRACE_LINES: usize = 200;
 
 /// Where the host socket and its clients meet. Tests point this at a tempdir;
 /// the product uses `~/.blazer/agents`.
@@ -812,6 +816,23 @@ struct PersistedAgent {
     /// closes between the stop and the next client does not lose it.
     #[serde(default)]
     pending_stops: Vec<StopEvent>,
+    /// The last thing the agent reported and what it spent. The transcript in
+    /// the session store says what was said, not what it cost, so without this
+    /// a restart left `list` with a report of `null` and every counter at 0.
+    #[serde(default)]
+    report: Option<RunReport>,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    context_tokens: u64,
+    /// The tail of the agent's own trace, so `show` still has its lines after
+    /// a restart. Bounded: this file is rewritten on every change.
+    #[serde(default)]
+    trace: Vec<TraceRecord>,
 }
 
 fn records_dir(state_dir: &Path) -> PathBuf {
@@ -841,6 +862,12 @@ fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
         last_prompt: slot.spec.prompt.clone(),
         crash_pending: slot.crash_pending,
         pending_stops: slot.stops.iter().cloned().collect(),
+        report: slot.summary.report.clone(),
+        cost_usd: slot.summary.cost_usd,
+        input_tokens: slot.summary.input_tokens,
+        output_tokens: slot.summary.output_tokens,
+        context_tokens: slot.summary.context_tokens,
+        trace: slot.trace[slot.trace.len().saturating_sub(PERSISTED_TRACE_LINES)..].to_vec(),
     };
     // Atomic replace: a host killed mid-write must never leave half a record.
     // The session id is a UUID and is the only part of the filename.
@@ -1035,15 +1062,24 @@ impl Host {
                     updated_at: record.updated_at.clone(),
                     current: (status == "crashed")
                         .then(|| "el anfitrión anterior murió sin cerrarlo".to_string()),
-                    cost_usd: None,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    context_tokens: 0,
+                    cost_usd: record.cost_usd,
+                    input_tokens: record.input_tokens,
+                    output_tokens: record.output_tokens,
+                    context_tokens: record.context_tokens,
                     queued: false,
                     pending: None,
-                    report: None,
+                    report: record.report.clone(),
                     children: Vec::new(),
                 };
+                // Line numbers have to keep moving forward past the ones the
+                // record brought back, or `show {since}` would skip them.
+                for seq in stops
+                    .iter()
+                    .map(|event| event.seq)
+                    .chain(record.trace.iter().map(|line| line.seq))
+                {
+                    state.next_seq = state.next_seq.max(seq + 1);
+                }
                 state.agents.insert(
                     record.name.clone(),
                     AgentSlot {
@@ -1054,7 +1090,7 @@ impl Host {
                         host_tx: None,
                         pending: None,
                         stops,
-                        trace: Vec::new(),
+                        trace: record.trace.clone(),
                         tool_args: HashMap::new(),
                         write_paths: Vec::new(),
                         touched_paths: Vec::new(),
@@ -4199,6 +4235,43 @@ mod tests {
     // Phase 1
     // ------------------------------------------------------------------
 
+    /// 16-11 (Deck, point 3): `Start` only knew `cli` and `mcp`, so the Deck
+    /// (or FenixPad, or anything else with a name of its own) could not say
+    /// where an agent came from.
+    #[test]
+    fn any_short_name_is_a_valid_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |origin: &str| Request::Start {
+            prompt: "hola".into(),
+            cwd: dir.path().to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            mode: None,
+            profile: None,
+            name: None,
+            max_cost: None,
+            max_steps: None,
+            origin: origin.into(),
+            wait_replies: false,
+            coauthor: true,
+        };
+        for origin in ["cli", "mcp", "deck", "fenixpad", "a", "deck-2"] {
+            let spec = LaunchSpec::from_request(&start(origin)).unwrap();
+            assert_eq!(spec.origin, origin);
+        }
+        // Surrounding spaces are not a reason to refuse one.
+        assert_eq!(
+            LaunchSpec::from_request(&start(" deck ")).unwrap().origin,
+            "deck"
+        );
+        for origin in ["", "Deck", "fenix pad", "deck_2", "ñ", &"x".repeat(33)] {
+            let error = LaunchSpec::from_request(&start(origin))
+                .expect_err(&format!("«{origin}» is not a short name"))
+                .to_string();
+            assert!(error.contains("origen"), "unclear error for «{origin}»: {error}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fake_agent_finishes_and_the_session_carries_its_origin() {
         let dir = tempfile::tempdir().unwrap();
@@ -4232,6 +4305,43 @@ mod tests {
             .find(|entry| entry.id == session_id)
             .expect("the session must be indexed");
         assert_eq!(entry.origin.as_deref(), Some("cli"));
+    }
+
+    /// 16-11 (Deck, point 2): the report glued every loose text of the turn
+    /// together with nothing in between — «Voy a leerlo.Hecho» — and the final
+    /// answer came last, buried. It is the turn's last message, and only that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_report_is_the_turns_last_message_not_every_text_of_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = format!(
+            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"echo hola\", \"cwd\": \"{}\"}}}}</tool_call>",
+            dir.path().display()
+        );
+        let provider = ScriptedProvider::new(vec![
+            text(&format!("Voy a leer el fichero.\n{call}")),
+            text("Hecho: el fichero dice hola."),
+        ]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "lee el fichero"),
+                provider,
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent must stop");
+        match stop.body {
+            StopKind::Finished { report } => assert_eq!(
+                report.response, "Hecho: el fichero dice hola.",
+                "the report is the final answer, not the turn's loose texts"
+            ),
+            other => panic!("expected finished, got {other:?}"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4585,6 +4695,67 @@ mod tests {
                 "a finished agent came back as {stop:?}"
             );
         }
+    }
+
+    /// 16-11 (Deck, point 1): after a restart the host remembered the agent's
+    /// name and status, but nothing of what it had done — `list` showed no
+    /// report, no cost and zero tokens, and `show` had no lines at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_host_keeps_the_report_the_cost_and_the_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_state_dir(&state),
+        );
+        let provider = ScriptedProvider::new(vec![priced_answer("informe sobrevive", 1_000, None)]);
+        let (name, session_id, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "x"),
+                provider,
+                "opencode-go",
+                "deepseek-v4.1-flash",
+            )
+            .unwrap();
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent finishes");
+        assert!(matches!(stop.body, StopKind::Finished { .. }));
+        let before = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .expect("listed");
+        let report = before.report.clone().expect("the report is in memory");
+        let cost = before.cost_usd.expect("the model is priced");
+        let (_, lines) = host.show(&name, None).expect("the lines are in memory");
+        assert!(!lines.is_empty(), "the run left no lines");
+        drop(host);
+
+        let restarted = recovered_host(dir.path(), &state);
+        let after = restarted
+            .list()
+            .into_iter()
+            .find(|agent| agent.session_id == session_id)
+            .expect("the record survives");
+        assert_eq!(
+            after.report.as_ref().map(|report| report.response.clone()),
+            Some(report.response.clone())
+        );
+        assert_eq!(after.cost_usd, Some(cost));
+        assert_eq!(after.input_tokens, before.input_tokens);
+        assert_eq!(after.output_tokens, before.output_tokens);
+        assert_eq!(after.context_tokens, before.context_tokens);
+        let (_, recovered) = restarted
+            .show(&name, None)
+            .expect("show after a restart must still have the lines");
+        let texts = |traces: &[TraceRecord]| -> Vec<String> {
+            traces.iter().map(|line| line.text.clone()).collect()
+        };
+        assert_eq!(texts(&recovered), texts(&lines));
     }
 
     #[test]
