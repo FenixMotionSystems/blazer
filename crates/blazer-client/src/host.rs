@@ -754,7 +754,10 @@ struct AgentSlot {
     touched_paths: Vec<String>,
     permissions: Vec<PermissionNote>,
     questions: Vec<QuestionNote>,
+    /// The text of the model call in progress; `ResponseComplete` takes it.
     response: String,
+    /// The text of the last message of the turn: what the report carries.
+    final_response: String,
     error: Option<String>,
     forced_stop: Option<StopKind>,
     steps: usize,
@@ -1097,6 +1100,7 @@ impl Host {
                         permissions: Vec::new(),
                         questions: Vec::new(),
                         response: String::new(),
+                        final_response: String::new(),
                         error: None,
                         forced_stop: None,
                         steps: 0,
@@ -1257,6 +1261,7 @@ impl Host {
                 permissions: Vec::new(),
                 questions: Vec::new(),
                 response: String::new(),
+                final_response: String::new(),
                 error: None,
                 forced_stop: None,
                 steps: 0,
@@ -1713,6 +1718,7 @@ impl Host {
             slot.summary.updated_at = blazer_core::now_ts();
             slot.summary.queued = false;
             slot.response.clear();
+            slot.final_response.clear();
             slot.error = None;
             slot.forced_stop = None;
             // A resumed agent may work again; whether a cap still holds is
@@ -2443,6 +2449,7 @@ impl Host {
                         slot.summary.updated_at = blazer_core::now_ts();
                     }
                 }
+                self.end_message(name);
                 self.enforce_caps(name);
                 let text = if result.success {
                     short_text(&result.output)
@@ -2452,6 +2459,7 @@ impl Host {
                 self.trace(name, "tool_finished", None, text);
             }
             AgentMessage::ToolNotRun { tool_name, reason, .. } => {
+                self.end_message(name);
                 self.trace(
                     name,
                     "tool_not_run",
@@ -2548,15 +2556,7 @@ impl Host {
                     );
                 }
                 let _ = (last_input_tokens, last_output_tokens);
-                let response = {
-                    let state = self.lock();
-                    state
-                        .agents
-                        .get(name)
-                        .map(|slot| slot.response.clone())
-                        .unwrap_or_default()
-                };
-                self.trace(name, "text", None, short_text(&response));
+                self.end_message(name);
             }
             AgentMessage::Error { message } => {
                 // A conversation the provider refuses for its size is not a
@@ -2807,6 +2807,26 @@ impl Host {
                 slot.forced_stop = Some(stop);
             }
         }
+    }
+
+    /// Close the message the model has been streaming: its text becomes the
+    /// turn's last, and it goes to the trace as one line. A turn writes one
+    /// message per round of tool calls, and only the last one is the answer —
+    /// gluing them produced «Voy a leerlo.Hecho» (Deck, point 2).
+    fn end_message(&self, name: &str) {
+        let message = self
+            .lock()
+            .agents
+            .get_mut(name)
+            .map(|slot| std::mem::take(&mut slot.response))
+            .unwrap_or_default();
+        if message.trim().is_empty() {
+            return;
+        }
+        if let Some(slot) = self.lock().agents.get_mut(name) {
+            slot.final_response = message.clone();
+        }
+        self.trace(name, "text", None, short_text(&message));
     }
 
     fn trace(&self, name: &str, kind: &str, tool: Option<String>, text: String) {
@@ -3157,7 +3177,7 @@ fn build_report(slot: &AgentSlot, spec: &LaunchSpec) -> RunReport {
         }
     }
     RunReport {
-        response: slot.response.trim().to_string(),
+        response: slot.final_response.trim().to_string(),
         changed_files,
         diff_stat: diff,
         outside_paths: slot.touched_paths.clone(),
