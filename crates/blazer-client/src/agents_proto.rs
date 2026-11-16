@@ -156,6 +156,13 @@ pub struct AgentSummary {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub context_tokens: u64,
+    /// The model's window for this agent, when it is known: the ring that
+    /// shows how full the context is needs a percentage, not a count.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    /// The profile the agent runs, when it was launched with one.
+    #[serde(default)]
+    pub profile: Option<String>,
     pub queued: bool,
     /// The permission or question it is waiting on, if any.
     pub pending: Option<PendingInfo>,

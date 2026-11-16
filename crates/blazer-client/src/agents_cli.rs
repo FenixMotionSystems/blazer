@@ -468,6 +468,8 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             context_tokens: 0,
+            context_window: None,
+            profile: None,
             queued: false,
             pending: None,
             report: None,

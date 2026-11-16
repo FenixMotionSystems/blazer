@@ -840,6 +840,10 @@ struct PersistedAgent {
     output_tokens: u64,
     #[serde(default)]
     context_tokens: u64,
+    /// The window this agent works in, for the ring that shows how full its
+    /// context is. `None` when nobody could resolve it.
+    #[serde(default)]
+    context_window: Option<u64>,
     /// The tail of the agent's own trace, so `show` still has its lines after
     /// a restart. Bounded: this file is rewritten on every change.
     #[serde(default)]
@@ -878,6 +882,7 @@ fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
         input_tokens: slot.summary.input_tokens,
         output_tokens: slot.summary.output_tokens,
         context_tokens: slot.summary.context_tokens,
+        context_window: slot.summary.context_window,
         trace: slot.trace[slot.trace.len().saturating_sub(PERSISTED_TRACE_LINES)..].to_vec(),
     };
     // Atomic replace: a host killed mid-write must never leave half a record.
@@ -1077,6 +1082,8 @@ impl Host {
                     input_tokens: record.input_tokens,
                     output_tokens: record.output_tokens,
                     context_tokens: record.context_tokens,
+                    context_window: record.context_window,
+                    profile: record.profile.clone(),
                     queued: false,
                     pending: None,
                     report: record.report.clone(),
@@ -1247,6 +1254,11 @@ impl Host {
             input_tokens: 0,
             output_tokens: 0,
             context_tokens: 0,
+            context_window: resolved
+                .context_window
+                .map(|window| window as u64)
+                .or_else(|| Some(agent_context_window(&spec) as u64)),
+            profile: spec.profile.clone(),
             queued,
             pending: None,
             report: None,
@@ -3961,6 +3973,8 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             context_tokens: 0,
+            context_window: None,
+            profile: None,
             queued: false,
             pending: None,
             report: None,
@@ -4784,6 +4798,53 @@ mod tests {
             traces.iter().map(|line| line.text.clone()).collect()
         };
         assert_eq!(texts(&recovered), texts(&lines));
+    }
+
+    /// 16-11 (Deck, point 4): the ring on a key is a percentage of the window
+    /// the agent works in, and a key says which profile it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_summary_carries_the_window_and_the_profile_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_state_dir(&state),
+        );
+        let provider = ScriptedProvider::new(vec![text("listo")]);
+        let mut launch = spec(dir.path(), "x");
+        launch.profile = Some("rapido".into());
+        let (name, session_id, _) = host
+            .start_with_test_provider_in_window(
+                launch,
+                provider,
+                "fake",
+                "fake-model",
+                1_000_000,
+            )
+            .unwrap();
+        let before = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .expect("listed");
+        assert_eq!(before.context_window, Some(1_000_000));
+        assert_eq!(before.profile.as_deref(), Some("rapido"));
+        let _ = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent finishes");
+        drop(host);
+
+        let restarted = recovered_host(dir.path(), &state);
+        let after = restarted
+            .list()
+            .into_iter()
+            .find(|agent| agent.session_id == session_id)
+            .expect("the record survives");
+        assert_eq!(after.context_window, Some(1_000_000));
+        assert_eq!(after.profile.as_deref(), Some("rapido"));
     }
 
     #[test]
