@@ -307,6 +307,23 @@ impl App {
                     _ => requires_approval,
                 };
 
+                if needs_approval {
+                    // The agent is parked until someone answers: say so to a
+                    // person who is not looking (rule of 15-11).
+                    let what = ["command", "path", "file_path", "url"]
+                        .iter()
+                        .find_map(|key| args.get(*key).and_then(|value| value.as_str()))
+                        .map(|target| {
+                            format!(": {}", super::desktop_notice::summary_line(target, 100))
+                        })
+                        .unwrap_or_default();
+                    self.queue_desktop_notice(
+                        session_id,
+                        format!("Espera tu permiso para {tool_name}{what}"),
+                        true,
+                    );
+                }
+
                 let should_roll = self
                     .sessions
                     .get(session_id)
@@ -884,6 +901,14 @@ impl App {
                 options,
                 allow_freeform,
             } => {
+                self.queue_desktop_notice(
+                    session_id,
+                    format!(
+                        "Te pregunta: {}",
+                        super::desktop_notice::summary_line(&question, 160)
+                    ),
+                    true,
+                );
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     let max_pred = if allow_freeform { 7 } else { 8 };
                     let options: Vec<String> = options.into_iter().take(max_pred).collect();
@@ -925,6 +950,39 @@ impl App {
                 compaction_trigger_tokens,
                 ..
             } => {
+                // The person's own conversation finished a turn while they
+                // were away. A swarm member's turn end is the coordinator's
+                // news, not theirs; a manual compaction (no call, no time)
+                // is not a turn at all.
+                let is_member = self
+                    .sessions
+                    .get(session_id)
+                    .is_some_and(|session| session.is_subagent);
+                if !is_member && (tokens_used > 0 || duration_ms > 0) {
+                    let answer = self.sessions.get(session_id).and_then(|session| {
+                        session
+                            .streaming_response
+                            .as_ref()
+                            .map(|stream| stream.content.clone())
+                            .filter(|content| !content.trim().is_empty())
+                            .or_else(|| {
+                                session
+                                    .messages
+                                    .iter()
+                                    .rev()
+                                    .find(|message| matches!(message.role, MessageRole::Assistant))
+                                    .map(|message| message.content.clone())
+                            })
+                    });
+                    let body = match answer
+                        .map(|answer| super::desktop_notice::summary_line(&answer, 160))
+                        .filter(|line| !line.is_empty())
+                    {
+                        Some(line) => format!("Ha terminado: {line}"),
+                        None => "Ha terminado su turno".to_string(),
+                    };
+                    self.queue_desktop_notice(session_id, body, false);
+                }
                 // Same source as the core's own decision — never recomputed
                 // locally (compaction redesign point 3, 2026-09-28).
                 if is_active {
@@ -1083,6 +1141,20 @@ impl App {
                 }
             }
             AgentMessage::Error { message } => {
+                if !self
+                    .sessions
+                    .get(session_id)
+                    .is_some_and(|session| session.is_subagent)
+                {
+                    self.queue_desktop_notice(
+                        session_id,
+                        format!(
+                            "Se ha parado con un error: {}",
+                            super::desktop_notice::summary_line(&message, 160)
+                        ),
+                        true,
+                    );
+                }
                 let missing_credentials_provider = if Self::resolved_connection_mode() != "server" {
                     let status = http_status_from_provider_error(&message).unwrap_or(200);
                     blazer_common::looks_like_missing_credentials(status, &message)
