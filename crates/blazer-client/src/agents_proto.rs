@@ -382,4 +382,58 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
     }
+
+    /// The fields the Deck needed are additive on both sides: an old client
+    /// reads an answer from this host, and this host reads an old request.
+    #[test]
+    fn the_new_fields_do_not_break_either_side_of_the_protocol() {
+        let list: Response =
+            serde_json::from_str(r#"{"type":"agents","agents":[],"max_concurrent":3}"#).unwrap();
+        match list {
+            Response::Agents {
+                spend_today_usd,
+                spend_today_unpriced,
+                ..
+            } => {
+                assert_eq!(spend_today_usd, None);
+                assert_eq!(spend_today_unpriced, 0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // A watch built before `states` existed asks for none.
+        let watch: Request = serde_json::from_str(r#"{"type":"watch","ack":true}"#).unwrap();
+        match watch {
+            Request::Watch { states, ack, .. } => {
+                assert!(ack);
+                assert!(!states);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // An agent summary from this host, read by a client that ignores what
+        // it does not know: the extra fields are simply not there for it.
+        let summary = serde_json::json!({
+            "name": "agente-1",
+            "session_id": "s",
+            "status": "finished",
+            "model": null,
+            "provider": null,
+            "cwd": "/tmp",
+            "mode": "auto",
+            "origin": "deck",
+            "started_at": "t",
+            "updated_at": "t",
+            "current": null,
+            "cost_usd": null,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens": 0,
+            "queued": false,
+            "pending": null,
+            "report": null,
+        });
+        let parsed: AgentSummary = serde_json::from_value(summary).unwrap();
+        assert_eq!(parsed.origin, "deck");
+        assert_eq!(parsed.context_window, None);
+        assert_eq!(parsed.profile, None);
+    }
 }

@@ -3803,21 +3803,26 @@ pub async fn serve(
             }
         })
     };
+    // The host may leave only after the watchdog has looked once: a host that
+    // has just been started for the next client must not close before that
+    // client can connect.
+    let mut idle_seen = false;
     loop {
         // The decision to leave is taken here, outside the `select`, so the
         // socket can be closed before the host goes: a client that arrives at
         // that point is refused at once — and starts a new host — instead of
         // having its request reset by a host that is already exiting.
-        if shutdown.is_cancelled()
-            || (exit_when_idle && host.is_idle() && clients.load(Ordering::SeqCst) == 0)
-        {
+        if idle_seen && host.is_idle() && clients.load(Ordering::SeqCst) == 0 {
             break;
         }
         let accepted = tokio::select! {
             _ = shutdown.cancelled() => break,
             // Something may have changed (`is_idle`, a client count): look
             // again from the top rather than accept one more connection.
-            _ = idle.notified(), if exit_when_idle => continue,
+            _ = idle.notified(), if exit_when_idle => {
+                idle_seen = true;
+                continue;
+            }
             accepted = listener.accept() => accepted,
         };
         let stream = match accepted {
@@ -3870,8 +3875,11 @@ async fn handle_connection(
     let request: Request = serde_json::from_str(&line)?;
     match request.clone() {
         Request::Start { .. } => {
-            let spec = LaunchSpec::from_request(&request)?;
-            match host.start(spec) {
+            // A start the host refuses — a bad origin, a folder that is not
+            // there — is answered, not dropped: a closed connection left the
+            // reason nowhere the person could read it.
+            let started = LaunchSpec::from_request(&request).and_then(|spec| host.start(spec));
+            match started {
                 Ok((name, session_id, queued)) => {
                     write_json(
                         &mut *stream,
@@ -5952,6 +5960,44 @@ mod tests {
             }
         });
         seen
+    }
+
+    /// 16-11 (Deck, point 3): a refused origin has to reach whoever asked,
+    /// not vanish with the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_with_an_impossible_origin_answers_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let host = host_with(dir.path());
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let (paths, host, shutdown) = (paths.clone(), host.clone(), shutdown.clone());
+            async move { serve(paths, host, shutdown, false).await }
+        });
+        let mut ready = false;
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready);
+
+        let mut start = start_request(dir.path());
+        if let Request::Start { origin, .. } = &mut start {
+            *origin = "Deck".into();
+        }
+        match request(&paths, &start).await.unwrap() {
+            Response::Error { message } => {
+                assert!(message.contains("origen"), "the reason names it: {message}");
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+        assert!(host.list().is_empty(), "nothing was started");
+
+        shutdown.cancel();
+        let _ = server.await;
     }
 
     fn start_request(cwd: &Path) -> Request {
