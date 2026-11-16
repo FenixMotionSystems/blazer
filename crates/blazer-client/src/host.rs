@@ -3494,11 +3494,47 @@ pub async fn send_line(stream: &mut dyn AsyncStream, request: &Request) -> Resul
     write_json(stream, request).await
 }
 
+/// The host closed the connection before answering. Its own type so the
+/// caller can tell "the host left" — worth another try on a new one — from
+/// "the host said no", which a retry would only repeat.
+#[derive(Debug)]
+struct HostWentAway;
+
+impl std::fmt::Display for HostWentAway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "el anfitrión cerró la conexión")
+    }
+}
+
+impl std::error::Error for HostWentAway {}
+
 async fn read_response(stream: &mut dyn AsyncStream) -> Result<Response> {
     let line = read_request_line(stream)
         .await?
-        .ok_or_else(|| anyhow!("el anfitrión cerró la conexión"))?;
+        .ok_or_else(|| anyhow!(HostWentAway))?;
     Ok(serde_json::from_str(&line)?)
+}
+
+/// Whether this error means the host went away before answering: the process
+/// ended (a clean end of stream or a reset), or its socket is not there.
+fn host_went_away(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.chain().any(|cause| {
+        cause.is::<HostWentAway>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionRefused
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::UnexpectedEof
+                            | ErrorKind::NotFound
+                    )
+                })
+    })
 }
 
 /// Connect to the host, starting one if there is none.
@@ -3664,7 +3700,32 @@ fn spawn_host(paths: &RuntimePaths, systemd_user: bool) -> Result<()> {
 }
 
 /// Send one request and read one response. The host starts on first use.
+/// Send one request and read its answer.
+///
+/// A host that is closing (it goes when nothing is left to serve) can cut a
+/// connection right after taking a request, which reached the person as
+/// «Connection reset by peer». When that happens the request is sent once more
+/// — `ensure_host` starts a new host for it — but only if saying it twice
+/// changes nothing. `Start`, `Send` and `Reply` are not in that group: the
+/// first may already have an agent running, and the others would say a thing
+/// or answer a request twice.
 pub async fn request(paths: &RuntimePaths, req: &Request) -> Result<Response> {
+    let repeatable = !matches!(
+        req,
+        Request::Start { .. } | Request::Send { .. } | Request::Reply { .. }
+    );
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match send_request(paths, req).await {
+            Ok(response) => return Ok(response),
+            Err(error) if attempts == 1 && repeatable && host_went_away(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn send_request(paths: &RuntimePaths, req: &Request) -> Result<Response> {
     ensure_host(paths).await?;
     let mut stream = connect(paths).await?;
     write_json(&mut *stream, req).await?;
@@ -3672,8 +3733,24 @@ pub async fn request(paths: &RuntimePaths, req: &Request) -> Result<Response> {
 }
 
 /// Connect for a streaming request (`watch`). Returns the open stream after
-/// writing it.
+/// writing it. Opening it is retried once on the same terms as `request`: a
+/// watch that never said anything took nothing.
 pub async fn stream_request(
+    paths: &RuntimePaths,
+    req: &Request,
+) -> Result<Box<dyn AsyncStream>> {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match open_stream(paths, req).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) if attempts == 1 && host_went_away(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn open_stream(
     paths: &RuntimePaths,
     req: &Request,
 ) -> Result<Box<dyn AsyncStream>> {
@@ -3727,14 +3804,20 @@ pub async fn serve(
         })
     };
     loop {
+        // The decision to leave is taken here, outside the `select`, so the
+        // socket can be closed before the host goes: a client that arrives at
+        // that point is refused at once — and starts a new host — instead of
+        // having its request reset by a host that is already exiting.
+        if shutdown.is_cancelled()
+            || (exit_when_idle && host.is_idle() && clients.load(Ordering::SeqCst) == 0)
+        {
+            break;
+        }
         let accepted = tokio::select! {
             _ = shutdown.cancelled() => break,
-            _ = idle.notified(), if exit_when_idle => {
-                if host.is_idle() && clients.load(Ordering::SeqCst) == 0 {
-                    break;
-                }
-                continue;
-            }
+            // Something may have changed (`is_idle`, a client count): look
+            // again from the top rather than accept one more connection.
+            _ = idle.notified(), if exit_when_idle => continue,
             accepted = listener.accept() => accepted,
         };
         let stream = match accepted {
@@ -3768,6 +3851,9 @@ pub async fn serve(
             }
         });
     }
+    // Nobody may connect to a host that is leaving: the socket goes first, and
+    // only then does this process end.
+    drop(listener);
     watchdog.abort();
     Ok(())
 }
@@ -5825,6 +5911,106 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("the host closes once nothing is live and no client remains");
+    }
+
+    /// A socket that plays host: one request per connection, and the first
+    /// `drops` connections are closed without an answer — a host that went
+    /// away mid-request. The rest are answered with `Ok`. Returns the request
+    /// lines it read.
+    #[cfg(unix)]
+    fn fake_host(paths: &RuntimePaths, drops: usize) -> Arc<StdMutex<Vec<String>>> {
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let listener = tokio::net::UnixListener::bind(paths.socket_path()).unwrap();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut dropped = 0;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut line = Vec::new();
+                let mut one = [0u8; 1];
+                loop {
+                    match stream.read(&mut one).await {
+                        Ok(read) if read == 0 => break,
+                        Ok(_) if one[0] == b'\n' => break,
+                        Ok(_) => line.push(one[0]),
+                        Err(_) => break,
+                    }
+                }
+                if line.is_empty() {
+                    continue;
+                }
+                recorder
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&line).to_string());
+                if dropped < drops {
+                    dropped += 1;
+                    // Gone without an answer.
+                    continue;
+                }
+                let _ = stream.write_all(b"{\"type\":\"ok\"}\n").await;
+            }
+        });
+        seen
+    }
+
+    fn start_request(cwd: &Path) -> Request {
+        Request::Start {
+            prompt: "hola".into(),
+            cwd: cwd.to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            mode: None,
+            profile: None,
+            name: None,
+            max_cost: None,
+            max_steps: None,
+            origin: "cli".into(),
+            wait_replies: false,
+            coauthor: true,
+        }
+    }
+
+    /// 16-11 (Deck, point 7): a request that reached a host which was already
+    /// leaving came back as «Connection reset by peer». It is sent once more,
+    /// and a new host serves it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_whose_host_went_away_is_sent_once_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let seen = fake_host(&paths, 1);
+        let response = request(&paths, &Request::Ping)
+            .await
+            .expect("a request any host can answer is worth another try");
+        assert!(matches!(response, Response::Ok));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "one attempt per host: the first one went away"
+        );
+    }
+
+    /// The other half of the rule: a `Start` that was already sent may have an
+    /// agent running, so it is never sent again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_that_was_sent_is_never_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let seen = fake_host(&paths, 1);
+        let error = request(&paths, &start_request(dir.path()))
+            .await
+            .expect_err("a start with a lost answer is an error, not a second agent");
+        assert!(
+            format!("{error:#}").contains("anfitrión"),
+            "the error says the host went away: {error:#}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "Start ran twice: {seen:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
