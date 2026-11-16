@@ -68,6 +68,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                     names: names.clone(),
                     events,
                     ack: true,
+                    states: false,
                 },
             )
             .await?;

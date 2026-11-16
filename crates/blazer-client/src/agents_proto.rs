@@ -68,6 +68,12 @@ pub enum Request {
         /// each stop counted as delivered once it is written to the socket.
         #[serde(default)]
         ack: bool,
+        /// Also send a `state` line for every agent whose status, step or
+        /// pending request changes, and one per agent when the watch opens:
+        /// a screen that shows the agents reads them from here instead of
+        /// asking for `list` every second. It takes no stop out of the queue.
+        #[serde(default)]
+        states: bool,
     },
     /// Answer with the oldest stop still queued for these agents (all when
     /// `names` is empty), waiting up to `timeout_ms` for one. The stop stays
@@ -138,6 +144,10 @@ pub enum Response {
     },
     /// One stop event, in `watch` streams and as the answer to `agent_wait`.
     Event { event: StopEvent },
+    /// One agent as it is now (`watch` with `states`). The summary `List`
+    /// shows, children aside: these lines are frequent and a directory scan
+    /// per line is not worth it.
+    State { agent: AgentSummary },
     /// `NextStop` waited its whole timeout and no stop came.
     TimedOut,
     /// One live trace line (`watch --events`).
