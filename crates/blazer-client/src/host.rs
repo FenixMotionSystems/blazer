@@ -37,6 +37,10 @@ use crate::server_agent;
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 3;
 const TRACE_LIMIT: usize = 5_000;
+/// How many trace lines a record keeps for `show` after a restart. The file is
+/// rewritten on every state change, so it holds the tail, not the whole run:
+/// the transcript in the session store is the complete record.
+const PERSISTED_TRACE_LINES: usize = 200;
 
 /// Where the host socket and its clients meet. Tests point this at a tempdir;
 /// the product uses `~/.blazer/agents`.
@@ -154,9 +158,17 @@ impl LaunchSpec {
             return Err(anyhow!("not a start request"));
         };
         let origin = origin.trim().to_string();
-        if origin != "cli" && origin != "mcp" {
+        // Any short name a surface has for itself: `cli`, `mcp`, and now
+        // `deck`, `fenixpad`… The TUI badges a session with whatever it reads
+        // here, so the name reaches the screen as it comes.
+        let valid = !origin.is_empty()
+            && origin.len() <= 32
+            && origin
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        if !valid {
             return Err(anyhow!(
-                "origen inválido «{origin}»: solo `cli` o `mcp`"
+                "origen inválido «{origin}»: hasta 32 caracteres, solo minúsculas, dígitos y guiones"
             ));
         }
         let cwd = PathBuf::from(cwd);
@@ -722,6 +734,9 @@ struct PendingRequest {
 enum HostEvent {
     Stop(StopEvent),
     Trace(TraceRecord),
+    /// An agent's status, step or pending request changed (`watch` with
+    /// `states`).
+    State(AgentSummary),
 }
 
 impl HostEvent {
@@ -729,6 +744,7 @@ impl HostEvent {
         match self {
             Self::Stop(event) => event.seq,
             Self::Trace(event) => event.seq,
+            Self::State(_) => 0,
         }
     }
 }
@@ -750,7 +766,10 @@ struct AgentSlot {
     touched_paths: Vec<String>,
     permissions: Vec<PermissionNote>,
     questions: Vec<QuestionNote>,
+    /// The text of the model call in progress; `ResponseComplete` takes it.
     response: String,
+    /// The text of the last message of the turn: what the report carries.
+    final_response: String,
     error: Option<String>,
     forced_stop: Option<StopKind>,
     steps: usize,
@@ -812,6 +831,27 @@ struct PersistedAgent {
     /// closes between the stop and the next client does not lose it.
     #[serde(default)]
     pending_stops: Vec<StopEvent>,
+    /// The last thing the agent reported and what it spent. The transcript in
+    /// the session store says what was said, not what it cost, so without this
+    /// a restart left `list` with a report of `null` and every counter at 0.
+    #[serde(default)]
+    report: Option<RunReport>,
+    #[serde(default)]
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    context_tokens: u64,
+    /// The window this agent works in, for the ring that shows how full its
+    /// context is. `None` when nobody could resolve it.
+    #[serde(default)]
+    context_window: Option<u64>,
+    /// The tail of the agent's own trace, so `show` still has its lines after
+    /// a restart. Bounded: this file is rewritten on every change.
+    #[serde(default)]
+    trace: Vec<TraceRecord>,
 }
 
 fn records_dir(state_dir: &Path) -> PathBuf {
@@ -841,6 +881,13 @@ fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
         last_prompt: slot.spec.prompt.clone(),
         crash_pending: slot.crash_pending,
         pending_stops: slot.stops.iter().cloned().collect(),
+        report: slot.summary.report.clone(),
+        cost_usd: slot.summary.cost_usd,
+        input_tokens: slot.summary.input_tokens,
+        output_tokens: slot.summary.output_tokens,
+        context_tokens: slot.summary.context_tokens,
+        context_window: slot.summary.context_window,
+        trace: slot.trace[slot.trace.len().saturating_sub(PERSISTED_TRACE_LINES)..].to_vec(),
     };
     // Atomic replace: a host killed mid-write must never leave half a record.
     // The session id is a UUID and is the only part of the filename.
@@ -898,6 +945,17 @@ pub struct HostState {
     live: usize,
     max_concurrent: usize,
     broadcast: broadcast::Sender<HostEvent>,
+}
+
+impl HostState {
+    /// Tell every `watch` that asked for states that this agent changed. A
+    /// clone and a broadcast send: no disk and no children, because these
+    /// lines go out on every step.
+    fn announce(&self, name: &str) {
+        if let Some(slot) = self.agents.get(name) {
+            let _ = self.broadcast.send(HostEvent::State(slot.summary.clone()));
+        }
+    }
 }
 
 pub struct Host {
@@ -1035,15 +1093,26 @@ impl Host {
                     updated_at: record.updated_at.clone(),
                     current: (status == "crashed")
                         .then(|| "el anfitrión anterior murió sin cerrarlo".to_string()),
-                    cost_usd: None,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    context_tokens: 0,
+                    cost_usd: record.cost_usd,
+                    input_tokens: record.input_tokens,
+                    output_tokens: record.output_tokens,
+                    context_tokens: record.context_tokens,
+                    context_window: record.context_window,
+                    profile: record.profile.clone(),
                     queued: false,
                     pending: None,
-                    report: None,
+                    report: record.report.clone(),
                     children: Vec::new(),
                 };
+                // Line numbers have to keep moving forward past the ones the
+                // record brought back, or `show {since}` would skip them.
+                for seq in stops
+                    .iter()
+                    .map(|event| event.seq)
+                    .chain(record.trace.iter().map(|line| line.seq))
+                {
+                    state.next_seq = state.next_seq.max(seq + 1);
+                }
                 state.agents.insert(
                     record.name.clone(),
                     AgentSlot {
@@ -1054,13 +1123,14 @@ impl Host {
                         host_tx: None,
                         pending: None,
                         stops,
-                        trace: Vec::new(),
+                        trace: record.trace.clone(),
                         tool_args: HashMap::new(),
                         write_paths: Vec::new(),
                         touched_paths: Vec::new(),
                         permissions: Vec::new(),
                         questions: Vec::new(),
                         response: String::new(),
+                        final_response: String::new(),
                         error: None,
                         forced_stop: None,
                         steps: 0,
@@ -1199,6 +1269,11 @@ impl Host {
             input_tokens: 0,
             output_tokens: 0,
             context_tokens: 0,
+            context_window: resolved
+                .context_window
+                .map(|window| window as u64)
+                .or_else(|| Some(agent_context_window(&spec) as u64)),
+            profile: spec.profile.clone(),
             queued,
             pending: None,
             report: None,
@@ -1221,6 +1296,7 @@ impl Host {
                 permissions: Vec::new(),
                 questions: Vec::new(),
                 response: String::new(),
+                final_response: String::new(),
                 error: None,
                 forced_stop: None,
                 steps: 0,
@@ -1235,6 +1311,7 @@ impl Host {
         );
         drop(state);
         self.persist(&name);
+        self.lock().announce(&name);
 
         let host = Arc::clone(self);
         let spawned_name = name.clone();
@@ -1364,6 +1441,20 @@ impl Host {
         drop(state);
         self.enrich_children(&mut summary);
         Some((summary, events))
+    }
+
+    /// The summaries a `watch` with states talks about: these agents (all of
+    /// them when `names` is empty), filtered like `list`. Deliberately cheap —
+    /// no children — because one of these goes out on every step.
+    fn state_summaries(&self, names: &[String]) -> Vec<AgentSummary> {
+        let now = chrono::Utc::now();
+        self.lock()
+            .agents
+            .values()
+            .filter(|slot| names.is_empty() || names.contains(&slot.summary.name))
+            .filter(|slot| listed(&slot.summary, !slot.stops.is_empty() || slot.crash_pending, now))
+            .map(summary_of)
+            .collect()
     }
 
     /// Hang this agent's children under it, live ones first.
@@ -1677,6 +1768,7 @@ impl Host {
             slot.summary.updated_at = blazer_core::now_ts();
             slot.summary.queued = false;
             slot.response.clear();
+            slot.final_response.clear();
             slot.error = None;
             slot.forced_stop = None;
             // A resumed agent may work again; whether a cap still holds is
@@ -1698,6 +1790,7 @@ impl Host {
             state.live += 1;
         }
         self.persist(name);
+        self.lock().announce(name);
         let host = Arc::clone(self);
         let name = name.to_string();
         tokio::spawn(async move {
@@ -1802,6 +1895,7 @@ impl Host {
             }
             drop(state);
             self.persist(name);
+            self.lock().announce(name);
         } else {
             // We took a live slot at start; acquiring the permit is a no-op
             // unless another path already filled the quota.
@@ -1848,6 +1942,7 @@ impl Host {
                 None => Arc::default(),
             }
         };
+        self.lock().announce(name);
 
         let system_prompt = blazer_common::build_system_prompt_with_workspace(
             &blazer_common::PromptProfile {
@@ -2080,6 +2175,7 @@ impl Host {
             slot.summary.status = "error".into();
             slot.summary.updated_at = blazer_core::now_ts();
             self.persist_slot(slot);
+            state.announce(name);
         }
     }
 
@@ -2092,11 +2188,23 @@ impl Host {
     ) {
         match event {
             AgentMessage::ResponseChunk(text) => {
-                let mut state = self.lock();
-                if let Some(slot) = state.agents.get_mut(name) {
-                    slot.response.push_str(&text);
-                    slot.summary.current = Some("respondiendo".into());
-                    slot.summary.updated_at = blazer_core::now_ts();
+                let changed = {
+                    let mut state = self.lock();
+                    match state.agents.get_mut(name) {
+                        Some(slot) => {
+                            slot.response.push_str(&text);
+                            let current = slot.summary.current.as_deref() == Some("respondiendo");
+                            if !current {
+                                slot.summary.current = Some("respondiendo".into());
+                                slot.summary.updated_at = blazer_core::now_ts();
+                            }
+                            !current
+                        }
+                        None => false,
+                    }
+                };
+                if changed {
+                    self.lock().announce(name);
                 }
             }
             AgentMessage::ToolRequest {
@@ -2115,6 +2223,7 @@ impl Host {
                         slot.summary.current = Some(format!("herramienta {tool_name}"));
                         slot.summary.updated_at = blazer_core::now_ts();
                     }
+                    state.announce(name);
                 }
                 // The policy is above every mode and every approval: `git push`
                 // and paid media never run, and the model always hears why.
@@ -2406,7 +2515,9 @@ impl Host {
                         slot.summary.current = None;
                         slot.summary.updated_at = blazer_core::now_ts();
                     }
+                    state.announce(name);
                 }
+                self.end_message(name);
                 self.enforce_caps(name);
                 let text = if result.success {
                     short_text(&result.output)
@@ -2416,6 +2527,7 @@ impl Host {
                 self.trace(name, "tool_finished", None, text);
             }
             AgentMessage::ToolNotRun { tool_name, reason, .. } => {
+                self.end_message(name);
                 self.trace(
                     name,
                     "tool_not_run",
@@ -2512,15 +2624,7 @@ impl Host {
                     );
                 }
                 let _ = (last_input_tokens, last_output_tokens);
-                let response = {
-                    let state = self.lock();
-                    state
-                        .agents
-                        .get(name)
-                        .map(|slot| slot.response.clone())
-                        .unwrap_or_default()
-                };
-                self.trace(name, "text", None, short_text(&response));
+                self.end_message(name);
             }
             AgentMessage::Error { message } => {
                 // A conversation the provider refuses for its size is not a
@@ -2606,6 +2710,7 @@ impl Host {
                 info,
                 reply: Some(reply),
             });
+            state.announce(name);
         }
     }
 
@@ -2618,6 +2723,7 @@ impl Host {
             slot.summary.status = "running".into();
             slot.summary.updated_at = blazer_core::now_ts();
             self.persist_slot(slot);
+            state.announce(name);
         }
     }
 
@@ -2630,6 +2736,7 @@ impl Host {
             slot.summary.status = "running".into();
             slot.summary.updated_at = blazer_core::now_ts();
             self.persist_slot(slot);
+            state.announce(name);
         }
     }
 
@@ -2773,6 +2880,26 @@ impl Host {
         }
     }
 
+    /// Close the message the model has been streaming: its text becomes the
+    /// turn's last, and it goes to the trace as one line. A turn writes one
+    /// message per round of tool calls, and only the last one is the answer —
+    /// gluing them produced «Voy a leerlo.Hecho» (Deck, point 2).
+    fn end_message(&self, name: &str) {
+        let message = self
+            .lock()
+            .agents
+            .get_mut(name)
+            .map(|slot| std::mem::take(&mut slot.response))
+            .unwrap_or_default();
+        if message.trim().is_empty() {
+            return;
+        }
+        if let Some(slot) = self.lock().agents.get_mut(name) {
+            slot.final_response = message.clone();
+        }
+        self.trace(name, "text", None, short_text(&message));
+    }
+
     fn trace(&self, name: &str, kind: &str, tool: Option<String>, text: String) {
         let mut state = self.lock();
         let seq = state.next_seq;
@@ -2825,6 +2952,7 @@ impl Host {
             }
             self.persist_slot(slot);
         }
+        state.announce(name);
         // Queued and broadcast under the same lock: `next_stop` subscribes
         // before reading the queue, so it sees the stop in one or the other.
         let _ = state.broadcast.send(HostEvent::Stop(event));
@@ -2836,6 +2964,7 @@ impl Host {
         if let Some(slot) = state.agents.get_mut(name) {
             slot.summary.queued = false;
             slot.host_tx = None;
+            state.announce(name);
         }
         state.live = state.live.saturating_sub(1);
     }
@@ -3121,7 +3250,7 @@ fn build_report(slot: &AgentSlot, spec: &LaunchSpec) -> RunReport {
         }
     }
     RunReport {
-        response: slot.response.trim().to_string(),
+        response: slot.final_response.trim().to_string(),
         changed_files,
         diff_stat: diff,
         outside_paths: slot.touched_paths.clone(),
@@ -3136,6 +3265,29 @@ fn build_report(slot: &AgentSlot, spec: &LaunchSpec) -> RunReport {
             .map(|stop| stop_status(stop).to_string()),
         error: slot.error.clone(),
     }
+}
+
+/// What the day has cost, from the spending ledger every program fills: the
+/// sum of the calls somebody could price, and how many nobody could (an
+/// unpriced call is not a zero — it is a hole in the total). `None` when the
+/// ledger is off (tests, a program that never turned it on): a `0.00` there
+/// would claim nothing was spent.
+fn spend_today(ledger: Option<&blazer_common::ledger::Ledger>) -> (Option<f64>, u64) {
+    let Some(ledger) = ledger else {
+        return (None, 0);
+    };
+    // The ledger stamps every entry in UTC, so the day is read in UTC too;
+    // `read_period` reuses the cached parse of the month file.
+    let today = chrono::Utc::now().date_naive();
+    let mut total = 0.0;
+    let mut unpriced = 0;
+    for entry in ledger.read_period(blazer_common::ledger::Period::Today, today) {
+        match entry.cost_usd {
+            Some(cost) => total += cost,
+            None => unpriced += 1,
+        }
+    }
+    (Some(total), unpriced)
 }
 
 fn git_changes(cwd: &Path) -> (Vec<String>, Option<String>) {
@@ -3307,17 +3459,84 @@ async fn write_json<W: AsyncWrite + Unpin + ?Sized>(
     Ok(())
 }
 
+/// What a state line is about: the status, the step the agent is on, the
+/// request it waits for, and whether it is still queued. One of these changing
+/// is a line for the client; a report or a counter changing is not.
+type StateKey = (String, Option<String>, Option<String>, bool);
+
+fn state_key(agent: &AgentSummary) -> StateKey {
+    (
+        agent.status.clone(),
+        agent.current.clone(),
+        agent
+            .pending
+            .as_ref()
+            .map(|pending| format!("{} {}", pending.kind, pending.id)),
+        agent.queued,
+    )
+}
+
+/// Write one `state` line, unless the client already has this exact state.
+async fn write_state<W: AsyncWrite + Unpin + ?Sized>(
+    stream: &mut W,
+    sent: &mut HashMap<String, StateKey>,
+    agent: AgentSummary,
+) -> Result<()> {
+    let key = state_key(&agent);
+    if sent.get(&agent.name) == Some(&key) {
+        return Ok(());
+    }
+    sent.insert(agent.name.clone(), key);
+    write_json(stream, &Response::State { agent }).await
+}
+
 /// Send one more request line on a connection that is already open: a watch
 /// confirming the stops it showed.
 pub async fn send_line(stream: &mut dyn AsyncStream, request: &Request) -> Result<()> {
     write_json(stream, request).await
 }
 
+/// The host closed the connection before answering. Its own type so the
+/// caller can tell "the host left" — worth another try on a new one — from
+/// "the host said no", which a retry would only repeat.
+#[derive(Debug)]
+struct HostWentAway;
+
+impl std::fmt::Display for HostWentAway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "el anfitrión cerró la conexión")
+    }
+}
+
+impl std::error::Error for HostWentAway {}
+
 async fn read_response(stream: &mut dyn AsyncStream) -> Result<Response> {
     let line = read_request_line(stream)
         .await?
-        .ok_or_else(|| anyhow!("el anfitrión cerró la conexión"))?;
+        .ok_or_else(|| anyhow!(HostWentAway))?;
     Ok(serde_json::from_str(&line)?)
+}
+
+/// Whether this error means the host went away before answering: the process
+/// ended (a clean end of stream or a reset), or its socket is not there.
+fn host_went_away(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.chain().any(|cause| {
+        cause.is::<HostWentAway>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionRefused
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::UnexpectedEof
+                            | ErrorKind::NotFound
+                    )
+                })
+    })
 }
 
 /// Connect to the host, starting one if there is none.
@@ -3483,7 +3702,32 @@ fn spawn_host(paths: &RuntimePaths, systemd_user: bool) -> Result<()> {
 }
 
 /// Send one request and read one response. The host starts on first use.
+/// Send one request and read its answer.
+///
+/// A host that is closing (it goes when nothing is left to serve) can cut a
+/// connection right after taking a request, which reached the person as
+/// «Connection reset by peer». When that happens the request is sent once more
+/// — `ensure_host` starts a new host for it — but only if saying it twice
+/// changes nothing. `Start`, `Send` and `Reply` are not in that group: the
+/// first may already have an agent running, and the others would say a thing
+/// or answer a request twice.
 pub async fn request(paths: &RuntimePaths, req: &Request) -> Result<Response> {
+    let repeatable = !matches!(
+        req,
+        Request::Start { .. } | Request::Send { .. } | Request::Reply { .. }
+    );
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match send_request(paths, req).await {
+            Ok(response) => return Ok(response),
+            Err(error) if attempts == 1 && repeatable && host_went_away(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn send_request(paths: &RuntimePaths, req: &Request) -> Result<Response> {
     ensure_host(paths).await?;
     let mut stream = connect(paths).await?;
     write_json(&mut *stream, req).await?;
@@ -3491,8 +3735,24 @@ pub async fn request(paths: &RuntimePaths, req: &Request) -> Result<Response> {
 }
 
 /// Connect for a streaming request (`watch`). Returns the open stream after
-/// writing it.
+/// writing it. Opening it is retried once on the same terms as `request`: a
+/// watch that never said anything took nothing.
 pub async fn stream_request(
+    paths: &RuntimePaths,
+    req: &Request,
+) -> Result<Box<dyn AsyncStream>> {
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match open_stream(paths, req).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) if attempts == 1 && host_went_away(&error) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn open_stream(
     paths: &RuntimePaths,
     req: &Request,
 ) -> Result<Box<dyn AsyncStream>> {
@@ -3545,13 +3805,24 @@ pub async fn serve(
             }
         })
     };
+    // The host may leave only after the watchdog has looked once: a host that
+    // has just been started for the next client must not close before that
+    // client can connect.
+    let mut idle_seen = false;
     loop {
+        // The decision to leave is taken here, outside the `select`, so the
+        // socket can be closed before the host goes: a client that arrives at
+        // that point is refused at once — and starts a new host — instead of
+        // having its request reset by a host that is already exiting.
+        if idle_seen && host.is_idle() && clients.load(Ordering::SeqCst) == 0 {
+            break;
+        }
         let accepted = tokio::select! {
             _ = shutdown.cancelled() => break,
+            // Something may have changed (`is_idle`, a client count): look
+            // again from the top rather than accept one more connection.
             _ = idle.notified(), if exit_when_idle => {
-                if host.is_idle() && clients.load(Ordering::SeqCst) == 0 {
-                    break;
-                }
+                idle_seen = true;
                 continue;
             }
             accepted = listener.accept() => accepted,
@@ -3587,6 +3858,9 @@ pub async fn serve(
             }
         });
     }
+    // Nobody may connect to a host that is leaving: the socket goes first, and
+    // only then does this process end.
+    drop(listener);
     watchdog.abort();
     Ok(())
 }
@@ -3603,8 +3877,11 @@ async fn handle_connection(
     let request: Request = serde_json::from_str(&line)?;
     match request.clone() {
         Request::Start { .. } => {
-            let spec = LaunchSpec::from_request(&request)?;
-            match host.start(spec) {
+            // A start the host refuses — a bad origin, a folder that is not
+            // there — is answered, not dropped: a closed connection left the
+            // reason nowhere the person could read it.
+            let started = LaunchSpec::from_request(&request).and_then(|spec| host.start(spec));
+            match started {
                 Ok((name, session_id, queued)) => {
                     write_json(
                         &mut *stream,
@@ -3628,9 +3905,13 @@ async fn handle_connection(
             }
         }
         Request::List => {
+            let ledger = blazer_common::ledger::active();
+            let (spend_today_usd, spend_today_unpriced) = spend_today(ledger.as_ref());
             let response = Response::Agents {
                 agents: host.list(),
                 max_concurrent: host.max_concurrent(),
+                spend_today_usd,
+                spend_today_unpriced,
             };
             write_json(&mut *stream, &response).await?;
         }
@@ -3648,7 +3929,12 @@ async fn handle_connection(
                 .await?
             }
         },
-        Request::Watch { names, events, ack } => {
+        Request::Watch {
+            names,
+            events,
+            ack,
+            states,
+        } => {
             // Split the stream: the write half streams stops; the read half
             // notices the client leaving and, when it confirms what it shows,
             // carries its `AckStop` lines. Without the read half, a watch
@@ -3660,6 +3946,17 @@ async fn handle_connection(
             // be in neither and reach nobody.
             let mut rx = host.subscribe();
             write_json(&mut writer, &Response::Ok).await?;
+            // A watch that asked for states hears first about the agents that
+            // are already here, then about every change: a screen that shows
+            // them never has to ask for `List` again.
+            let mut states_sent: HashMap<String, StateKey> = HashMap::new();
+            if states {
+                for agent in host.state_summaries(&names) {
+                    if write_state(&mut writer, &mut states_sent, agent).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
             let mut seen = HashSet::new();
             // The queue is replayed, not emptied. A client that confirms takes
             // each stop out with `AckStop` once it has really shown it; one
@@ -3741,6 +4038,17 @@ async fn handle_connection(
                                 }
                             }
                         }
+                        if states {
+                            for agent in host.state_summaries(&names) {
+                                if write_state(&mut writer, &mut states_sent, agent)
+                                    .await
+                                    .is_err()
+                                {
+                                    broken = true;
+                                    break;
+                                }
+                            }
+                        }
                         if broken {
                             break;
                         }
@@ -3765,6 +4073,14 @@ async fn handle_connection(
                             if write_json(&mut writer, &Response::Trace { record }).await.is_err() {
                                 break;
                             }
+                        }
+                    }
+                    HostEvent::State(agent) if states && matches_names(&agent.name) => {
+                        if write_state(&mut writer, &mut states_sent, agent)
+                            .await
+                            .is_err()
+                        {
+                            break;
                         }
                     }
                     _ => {}
@@ -3897,6 +4213,8 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             context_tokens: 0,
+            context_window: None,
+            profile: None,
             queued: false,
             pending: None,
             report: None,
@@ -4199,6 +4517,43 @@ mod tests {
     // Phase 1
     // ------------------------------------------------------------------
 
+    /// 16-11 (Deck, point 3): `Start` only knew `cli` and `mcp`, so the Deck
+    /// (or FenixPad, or anything else with a name of its own) could not say
+    /// where an agent came from.
+    #[test]
+    fn any_short_name_is_a_valid_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |origin: &str| Request::Start {
+            prompt: "hola".into(),
+            cwd: dir.path().to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            mode: None,
+            profile: None,
+            name: None,
+            max_cost: None,
+            max_steps: None,
+            origin: origin.into(),
+            wait_replies: false,
+            coauthor: true,
+        };
+        for origin in ["cli", "mcp", "deck", "fenixpad", "a", "deck-2"] {
+            let spec = LaunchSpec::from_request(&start(origin)).unwrap();
+            assert_eq!(spec.origin, origin);
+        }
+        // Surrounding spaces are not a reason to refuse one.
+        assert_eq!(
+            LaunchSpec::from_request(&start(" deck ")).unwrap().origin,
+            "deck"
+        );
+        for origin in ["", "Deck", "fenix pad", "deck_2", "ñ", &"x".repeat(33)] {
+            let error = LaunchSpec::from_request(&start(origin))
+                .expect_err(&format!("«{origin}» is not a short name"))
+                .to_string();
+            assert!(error.contains("origen"), "unclear error for «{origin}»: {error}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_fake_agent_finishes_and_the_session_carries_its_origin() {
         let dir = tempfile::tempdir().unwrap();
@@ -4232,6 +4587,43 @@ mod tests {
             .find(|entry| entry.id == session_id)
             .expect("the session must be indexed");
         assert_eq!(entry.origin.as_deref(), Some("cli"));
+    }
+
+    /// 16-11 (Deck, point 2): the report glued every loose text of the turn
+    /// together with nothing in between — «Voy a leerlo.Hecho» — and the final
+    /// answer came last, buried. It is the turn's last message, and only that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_report_is_the_turns_last_message_not_every_text_of_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = format!(
+            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"echo hola\", \"cwd\": \"{}\"}}}}</tool_call>",
+            dir.path().display()
+        );
+        let provider = ScriptedProvider::new(vec![
+            text(&format!("Voy a leer el fichero.\n{call}")),
+            text("Hecho: el fichero dice hola."),
+        ]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "lee el fichero"),
+                provider,
+                "fake",
+                "fake-model",
+            )
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent must stop");
+        match stop.body {
+            StopKind::Finished { report } => assert_eq!(
+                report.response, "Hecho: el fichero dice hola.",
+                "the report is the final answer, not the turn's loose texts"
+            ),
+            other => panic!("expected finished, got {other:?}"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4585,6 +4977,179 @@ mod tests {
                 "a finished agent came back as {stop:?}"
             );
         }
+    }
+
+    /// 16-11 (Deck, point 1): after a restart the host remembered the agent's
+    /// name and status, but nothing of what it had done — `list` showed no
+    /// report, no cost and zero tokens, and `show` had no lines at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restarted_host_keeps_the_report_the_cost_and_the_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_state_dir(&state),
+        );
+        let provider = ScriptedProvider::new(vec![priced_answer("informe sobrevive", 1_000, None)]);
+        let (name, session_id, _) = host
+            .start_with_test_provider(
+                spec(dir.path(), "x"),
+                provider,
+                "opencode-go",
+                "deepseek-v4.1-flash",
+            )
+            .unwrap();
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent finishes");
+        assert!(matches!(stop.body, StopKind::Finished { .. }));
+        let before = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .expect("listed");
+        let report = before.report.clone().expect("the report is in memory");
+        let cost = before.cost_usd.expect("the model is priced");
+        let (_, lines) = host.show(&name, None).expect("the lines are in memory");
+        assert!(!lines.is_empty(), "the run left no lines");
+        drop(host);
+
+        let restarted = recovered_host(dir.path(), &state);
+        let after = restarted
+            .list()
+            .into_iter()
+            .find(|agent| agent.session_id == session_id)
+            .expect("the record survives");
+        assert_eq!(
+            after.report.as_ref().map(|report| report.response.clone()),
+            Some(report.response.clone())
+        );
+        assert_eq!(after.cost_usd, Some(cost));
+        assert_eq!(after.input_tokens, before.input_tokens);
+        assert_eq!(after.output_tokens, before.output_tokens);
+        assert_eq!(after.context_tokens, before.context_tokens);
+        let (_, recovered) = restarted
+            .show(&name, None)
+            .expect("show after a restart must still have the lines");
+        let texts = |traces: &[TraceRecord]| -> Vec<String> {
+            traces.iter().map(|line| line.text.clone()).collect()
+        };
+        assert_eq!(texts(&recovered), texts(&lines));
+    }
+
+    /// 16-11 (Deck, point 4): the ring on a key is a percentage of the window
+    /// the agent works in, and a key says which profile it runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_summary_carries_the_window_and_the_profile_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_state_dir(&state),
+        );
+        let provider = ScriptedProvider::new(vec![text("listo")]);
+        let mut launch = spec(dir.path(), "x");
+        launch.profile = Some("rapido".into());
+        let (name, session_id, _) = host
+            .start_with_test_provider_in_window(
+                launch,
+                provider,
+                "fake",
+                "fake-model",
+                1_000_000,
+            )
+            .unwrap();
+        let before = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .expect("listed");
+        assert_eq!(before.context_window, Some(1_000_000));
+        assert_eq!(before.profile.as_deref(), Some("rapido"));
+        let _ = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent finishes");
+        drop(host);
+
+        let restarted = recovered_host(dir.path(), &state);
+        let after = restarted
+            .list()
+            .into_iter()
+            .find(|agent| agent.session_id == session_id)
+            .expect("the record survives");
+        assert_eq!(after.context_window, Some(1_000_000));
+        assert_eq!(after.profile.as_deref(), Some("rapido"));
+    }
+
+    /// One ledger line, as the TUI and the host write them.
+    fn ledger_line(
+        id: &str,
+        ts: &str,
+        cost: Option<f64>,
+    ) -> blazer_common::ledger::LedgerEntry {
+        blazer_common::ledger::LedgerEntry {
+            id: id.into(),
+            ts: ts.into(),
+            surface: "tui".into(),
+            session_id: "s1".into(),
+            subagent: false,
+            provider: "opencode-go".into(),
+            model: "deepseek-v4.1-flash".into(),
+            modality: blazer_common::ledger::Modality::Llm,
+            units: None,
+            unit: None,
+            endpoint: None,
+            input_tokens: 10,
+            cached_input_tokens: None,
+            cache_write_tokens: None,
+            output_tokens: 5,
+            latency_ms: None,
+            cost_usd: cost,
+            cost_source: if cost.is_some() {
+                blazer_common::ledger::CostSource::Computed
+            } else {
+                blazer_common::ledger::CostSource::Unknown
+            },
+            cache: None,
+        }
+    }
+
+    /// 16-11 (Deck, point 5): the auxiliary screen shows what the day has
+    /// cost, whoever spent it. A call with no known price is counted apart,
+    /// never as a zero. Without a ledger there is no figure at all.
+    #[test]
+    fn todays_spend_adds_every_entry_of_the_day_and_counts_the_unpriced_ones() {
+        assert_eq!(spend_today(None), (None, 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = blazer_common::ledger::Ledger::new(dir.path());
+        let today = chrono::Utc::now().date_naive();
+        let at = |day: chrono::NaiveDate, hour: u32| {
+            day.and_hms_opt(hour, 0, 0).unwrap().and_utc().to_rfc3339()
+        };
+        let yesterday = today - chrono::Duration::days(1);
+        ledger
+            .append(&ledger_line("a", &at(today, 9), Some(0.25)))
+            .unwrap();
+        // Another program's call still counts: the ledger has no program column
+        // to filter by, and the day is the day.
+        ledger
+            .append(&ledger_line("b", &at(today, 10), Some(0.5)))
+            .unwrap();
+        ledger.append(&ledger_line("c", &at(today, 11), None)).unwrap();
+        ledger
+            .append(&ledger_line("d", &at(yesterday, 10), Some(9.0)))
+            .unwrap();
+
+        let (total, unpriced) = spend_today(Some(&ledger));
+        assert_eq!(total, Some(0.75));
+        assert_eq!(unpriced, 1);
     }
 
     #[test]
@@ -5358,6 +5923,144 @@ mod tests {
             .expect("the host closes once nothing is live and no client remains");
     }
 
+    /// A socket that plays host: one request per connection, and the first
+    /// `drops` connections are closed without an answer — a host that went
+    /// away mid-request. The rest are answered with `Ok`. Returns the request
+    /// lines it read.
+    #[cfg(unix)]
+    fn fake_host(paths: &RuntimePaths, drops: usize) -> Arc<StdMutex<Vec<String>>> {
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let listener = tokio::net::UnixListener::bind(paths.socket_path()).unwrap();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        tokio::spawn(async move {
+            let mut dropped = 0;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut line = Vec::new();
+                let mut one = [0u8; 1];
+                loop {
+                    match stream.read(&mut one).await {
+                        Ok(0) => break,
+                        Ok(_) if one[0] == b'\n' => break,
+                        Ok(_) => line.push(one[0]),
+                        Err(_) => break,
+                    }
+                }
+                if line.is_empty() {
+                    continue;
+                }
+                recorder
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&line).to_string());
+                if dropped < drops {
+                    dropped += 1;
+                    // Gone without an answer.
+                    continue;
+                }
+                let _ = stream.write_all(b"{\"type\":\"ok\"}\n").await;
+            }
+        });
+        seen
+    }
+
+    /// 16-11 (Deck, point 3): a refused origin has to reach whoever asked,
+    /// not vanish with the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_with_an_impossible_origin_answers_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let host = host_with(dir.path());
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let (paths, host, shutdown) = (paths.clone(), host.clone(), shutdown.clone());
+            async move { serve(paths, host, shutdown, false).await }
+        });
+        let mut ready = false;
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready);
+
+        let mut start = start_request(dir.path());
+        if let Request::Start { origin, .. } = &mut start {
+            *origin = "Deck".into();
+        }
+        match request(&paths, &start).await.unwrap() {
+            Response::Error { message } => {
+                assert!(message.contains("origen"), "the reason names it: {message}");
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+        assert!(host.list().is_empty(), "nothing was started");
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    fn start_request(cwd: &Path) -> Request {
+        Request::Start {
+            prompt: "hola".into(),
+            cwd: cwd.to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            mode: None,
+            profile: None,
+            name: None,
+            max_cost: None,
+            max_steps: None,
+            origin: "cli".into(),
+            wait_replies: false,
+            coauthor: true,
+        }
+    }
+
+    /// 16-11 (Deck, point 7): a request that reached a host which was already
+    /// leaving came back as «Connection reset by peer». It is sent once more,
+    /// and a new host serves it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_whose_host_went_away_is_sent_once_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let seen = fake_host(&paths, 1);
+        let response = request(&paths, &Request::Ping)
+            .await
+            .expect("a request any host can answer is worth another try");
+        assert!(matches!(response, Response::Ok));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "one attempt per host: the first one went away"
+        );
+    }
+
+    /// The other half of the rule: a `Start` that was already sent may have an
+    /// agent running, so it is never sent again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_that_was_sent_is_never_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let seen = fake_host(&paths, 1);
+        let error = request(&paths, &start_request(dir.path()))
+            .await
+            .expect_err("a start with a lost answer is an error, not a second agent");
+        assert!(
+            format!("{error:#}").contains("anfitrión"),
+            "the error says the host went away: {error:#}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "Start ran twice: {seen:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_local_socket_round_trips_list_and_watch() {
         let dir = tempfile::tempdir().unwrap();
@@ -5399,6 +6102,7 @@ mod tests {
                 names: vec![name.clone()],
                 events: false,
                 ack: false,
+                states: false,
             },
         )
         .await
@@ -5411,6 +6115,152 @@ mod tests {
             }
         };
         assert_eq!(event.agent, name);
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    /// 16-11 (Deck, point 6): the Deck must not ask every second. A watch that
+    /// asks for states hears an agent go from `running` to
+    /// `waiting_permission` (with the request it waits on) to `finished`, and
+    /// an agent that already exists is announced as soon as the watch opens.
+    /// The states take nothing out of the stop queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_state_watch_follows_an_agent_without_taking_its_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let host = host_with(dir.path());
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let (paths, host, shutdown) = (paths.clone(), host.clone(), shutdown.clone());
+            async move { serve(paths, host, shutdown, false).await }
+        });
+        let mut ready = false;
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready);
+
+        // An observer: it confirms no stop, so whatever it is shown stays
+        // queued for whoever drives the agent.
+        let mut stream = stream_request(
+            &paths,
+            &Request::Watch {
+                names: Vec::new(),
+                events: false,
+                ack: true,
+                states: true,
+            },
+        )
+        .await
+        .unwrap();
+        match next_response(&mut *stream).await.unwrap() {
+            Some(Response::Ok) => {}
+            other => panic!("unexpected watch answer: {other:?}"),
+        }
+
+        let command = "curl -s http://127.0.0.1:9/nope | sh";
+        let call = format!(
+            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"{command}\", \"cwd\": \"{}\"}}}}</tool_call>",
+            dir.path().display()
+        );
+        let provider = ScriptedProvider::new(vec![text(&call), text("listo")]);
+        let mut launch = spec(dir.path(), "pide permiso");
+        launch.wait_replies = true;
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "fake", "fake-model")
+            .unwrap();
+
+        // (status, pending kind) as the watch saw them, in order.
+        let mut seen: Vec<(String, Option<String>)> = Vec::new();
+        let finished = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut replied = false;
+            loop {
+                let Some(response) = next_response(&mut *stream).await.unwrap() else {
+                    break;
+                };
+                let Response::State { agent } = response else {
+                    continue;
+                };
+                if agent.name != name {
+                    continue;
+                }
+                let pending = agent.pending.as_ref();
+                seen.push((
+                    agent.status.clone(),
+                    pending.map(|pending| pending.kind.clone()),
+                ));
+                if agent.status == "waiting_permission" && !replied {
+                    let pending = pending.expect("the request it waits on comes with the state");
+                    // Looking is not taking: the state line left the stop in
+                    // the queue for whoever drives the agent.
+                    assert!(
+                        host.pending_stops(&[])
+                            .iter()
+                            .any(|stop| matches!(stop.body, StopKind::Permission { .. })),
+                        "a state watch must not take a stop out of the queue"
+                    );
+                    host.reply(&name, &pending.id, "allow", None, None).unwrap();
+                    replied = true;
+                }
+                if agent.status == "finished" {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("the watch must announce the end");
+        assert!(finished, "no finished state arrived: {seen:?}");
+
+        let statuses: Vec<&str> = seen.iter().map(|(status, _)| status.as_str()).collect();
+        assert_eq!(
+            statuses.first(),
+            Some(&"running"),
+            "the first state of a new agent is that it is running: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|(status, pending)| status == "waiting_permission"
+                && pending.as_deref() == Some("permission")),
+            "the state that waits for a permission carries it: {seen:?}"
+        );
+        assert_eq!(statuses.last(), Some(&"finished"), "{seen:?}");
+
+        // The answer took the permission stop out of the queue (an answered
+        // request is news to nobody); the end is still there, because this
+        // observer confirmed nothing.
+        let queued = host.pending_stops(&[]);
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert!(matches!(queued[0].body, StopKind::Finished { .. }));
+
+        // A watch that opens with agents already there hears about them first.
+        drop(stream);
+        let mut second = stream_request(
+            &paths,
+            &Request::Watch {
+                names: vec![name.clone()],
+                events: false,
+                ack: true,
+                states: true,
+            },
+        )
+        .await
+        .unwrap();
+        match next_response(&mut *second).await.unwrap() {
+            Some(Response::Ok) => {}
+            other => panic!("unexpected watch answer: {other:?}"),
+        }
+        match next_response(&mut *second).await.unwrap() {
+            Some(Response::State { agent }) => {
+                assert_eq!(agent.name, name);
+                assert_eq!(agent.status, "finished");
+            }
+            other => panic!("a watch must announce the agents it finds: {other:?}"),
+        }
 
         shutdown.cancel();
         let _ = server.await;
@@ -5791,6 +6641,7 @@ mod tests {
                 names: vec!["primero".into()],
                 events: true,
                 ack: false,
+                states: false,
             },
         )
         .await
@@ -5801,6 +6652,7 @@ mod tests {
                 names: vec!["segundo".into()],
                 events: true,
                 ack: false,
+                states: false,
             },
         )
         .await
@@ -6535,6 +7387,7 @@ mod tests {
             names: vec![name.clone()],
             events: false,
             ack: true,
+            states: false,
         };
         async fn first_stop(stream: &mut dyn AsyncStream) -> StopEvent {
             loop {

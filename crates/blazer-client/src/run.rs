@@ -83,6 +83,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
         names: vec![name.clone()],
         events: options.output == "jsonl",
         ack: false,
+        states: false,
     };
     let mut stream = host::stream_request(&paths, &watch).await?;
     let interactive = std::io::stdin().is_terminal();

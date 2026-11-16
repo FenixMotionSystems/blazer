@@ -5581,6 +5581,12 @@ mod origin_badge_tests {
     fn headless_sessions_wear_their_origin_and_tui_sessions_wear_nothing() {
         assert_eq!(session_origin_badge(Some("mcp")).as_deref(), Some("[mcp]"));
         assert_eq!(session_origin_badge(Some("cli")).as_deref(), Some("[cli]"));
+        // An origin this function has never heard of wears its own name: the
+        // host accepts any short one (`deck`, `fenixpad`…).
+        assert_eq!(
+            session_origin_badge(Some("deck")).as_deref(),
+            Some("[deck]")
+        );
         assert_eq!(session_origin_badge(None), None);
     }
 }

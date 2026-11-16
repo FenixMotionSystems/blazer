@@ -33,6 +33,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                 Response::Agents {
                     agents,
                     max_concurrent,
+                    ..
                 } => {
                     print_list(&agents, max_concurrent);
                     Ok(0)
@@ -67,6 +68,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                     names: names.clone(),
                     events,
                     ack: true,
+                    states: false,
                 },
             )
             .await?;
@@ -468,6 +470,8 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             context_tokens: 0,
+            context_window: None,
+            profile: None,
             queued: false,
             pending: None,
             report: None,
