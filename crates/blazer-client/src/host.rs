@@ -5940,7 +5940,7 @@ mod tests {
                 let mut one = [0u8; 1];
                 loop {
                     match stream.read(&mut one).await {
-                        Ok(read) if read == 0 => break,
+                        Ok(0) => break,
                         Ok(_) if one[0] == b'\n' => break,
                         Ok(_) => line.push(one[0]),
                         Err(_) => break,
