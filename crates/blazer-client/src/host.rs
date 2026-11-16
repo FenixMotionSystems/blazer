@@ -158,9 +158,17 @@ impl LaunchSpec {
             return Err(anyhow!("not a start request"));
         };
         let origin = origin.trim().to_string();
-        if origin != "cli" && origin != "mcp" {
+        // Any short name a surface has for itself: `cli`, `mcp`, and now
+        // `deck`, `fenixpad`… The TUI badges a session with whatever it reads
+        // here, so the name reaches the screen as it comes.
+        let valid = !origin.is_empty()
+            && origin.len() <= 32
+            && origin
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        if !valid {
             return Err(anyhow!(
-                "origen inválido «{origin}»: solo `cli` o `mcp`"
+                "origen inválido «{origin}»: hasta 32 caracteres, solo minúsculas, dígitos y guiones"
             ));
         }
         let cwd = PathBuf::from(cwd);
