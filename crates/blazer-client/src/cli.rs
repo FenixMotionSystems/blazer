@@ -76,6 +76,8 @@ pub enum AgentsCommand {
         names: Vec<String>,
         jsonl: bool,
         events: bool,
+        /// Exit after the first stop.
+        once: bool,
     },
     Send {
         name: String,
@@ -329,10 +331,12 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
             let mut names = Vec::new();
             let mut jsonl = false;
             let mut events = false;
+            let mut once = false;
             for arg in &args[1..] {
                 match *arg {
                     "--jsonl" => jsonl = true,
                     "--events" => events = true,
+                    "--once" => once = true,
                     other if other.starts_with('-') => {
                         return Err(ParseError {
                             message: format!("No conozco la opción «{other}» de `agents watch`."),
@@ -345,6 +349,7 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
                 names,
                 jsonl,
                 events,
+                once,
             }))
         }
         "send" => {
@@ -616,7 +621,7 @@ pub fn help_text() -> String {
             "run \"<prompt>\"",
             "--cwd, --model, --mode, --profile, --name, --max-cost, --output text|jsonl",
         ),
-        ("agents list|show|watch", "watch admite --jsonl y --events."),
+        ("agents list|show|watch", "watch admite --jsonl, --events y --once."),
         ("agents send|stop", "Escribe a un agente o páralo."),
         ("reply <nombre> <id>", "--allow | --deny [motivo] | --answer \"…\""),
     ] {
@@ -727,6 +732,7 @@ pub fn command_help(topic: &str) -> String {
                 ),
                 ("--jsonl", "Una línea JSON por evento, para leerlo con un programa."),
                 ("--events", "Cuenta también cada paso, no solo los cambios de estado."),
+                ("--once", "Termina en la primera parada. Para esperar en segundo plano."),
                 ("-h, --help", "Esta ayuda."),
             ],
         ),
@@ -934,6 +940,22 @@ mod tests {
                 names: vec!["a".into(), "b".into()],
                 jsonl: true,
                 events: true,
+                once: false,
+            }))
+        );
+    }
+
+    /// `watch | head -1` never woke anyone: the pipe ends only when the watch
+    /// dies. `--once` ends the watch itself at the first stop.
+    #[test]
+    fn agents_watch_once_ends_at_the_first_stop() {
+        assert_eq!(
+            parse(&["agents", "watch", "a", "--once", "--jsonl"]),
+            Ok(Cli::Agents(AgentsCommand::Watch {
+                names: vec!["a".into()],
+                jsonl: true,
+                events: false,
+                once: true,
             }))
         );
     }
@@ -1128,7 +1150,7 @@ mod tests {
             ("agents serve", &["--daemon"]),
             ("agents list", &[]),
             ("agents show", &["<nombre>"]),
-            ("agents watch", &["--jsonl", "--events"]),
+            ("agents watch", &["--jsonl", "--events", "--once"]),
             ("agents send", &["<nombre>", "<mensaje>"]),
             ("agents stop", &["<nombre>"]),
             ("reply", &["--allow", "--deny", "--answer"]),

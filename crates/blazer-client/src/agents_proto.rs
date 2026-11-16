@@ -62,6 +62,28 @@ pub enum Request {
         names: Vec<String>,
         #[serde(default)]
         events: bool,
+        /// The client confirms each stop it really showed with an `AckStop`
+        /// line on this same connection, and only those leave the queue. A
+        /// client that leaves this false (one built before it existed) has
+        /// each stop counted as delivered once it is written to the socket.
+        #[serde(default)]
+        ack: bool,
+    },
+    /// Answer with the oldest stop still queued for these agents (all when
+    /// `names` is empty), waiting up to `timeout_ms` for one. The stop stays
+    /// queued until the client sends `AckStop`: a client that dies between
+    /// the two gets it again on its next call instead of losing it.
+    NextStop {
+        #[serde(default)]
+        names: Vec<String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+    /// The client showed this stop to whoever drives the agent; take it out
+    /// of the queue.
+    AckStop {
+        name: String,
+        seq: u64,
     },
     Reply {
         name: String,
@@ -107,6 +129,8 @@ pub enum Response {
     },
     /// One stop event, in `watch` streams and as the answer to `agent_wait`.
     Event { event: StopEvent },
+    /// `NextStop` waited its whole timeout and no stop came.
+    TimedOut,
     /// One live trace line (`watch --events`).
     Trace { record: TraceRecord },
     Error { message: String },

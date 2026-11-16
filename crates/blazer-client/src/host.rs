@@ -758,6 +758,12 @@ struct AgentSlot {
     /// far (`LlmCallUsage`). The turn's own total replaces it when the turn
     /// ends, so nothing is counted twice.
     live_usage: LiveUsage,
+    /// Model calls made after a cap was reached in this turn. Zero means the
+    /// cap was crossed on the turn's last call: if that call ended the turn
+    /// on its own, the work was done and the stop is `finished`.
+    calls_after_cap: usize,
+    /// How the last model call of the turn ended (`stop`, `tool_calls`…).
+    last_finish_reason: Option<String>,
     /// Shared with this agent's `PolicyHook`: once set, no tool runs.
     capped: Arc<std::sync::atomic::AtomicBool>,
     tool_stop_requested: bool,
@@ -905,10 +911,6 @@ pub struct Host {
     /// Where durable child results live. The same root the TUI uses by default,
     /// so a parent hosted here and a TUI parent read the same mailbox shape.
     mailbox_root: Option<PathBuf>,
-    /// Wakes `wait_stop` when a stop is queued. A queue + notification rather
-    /// than the broadcast channel: a stop is delivered to exactly one waiting
-    /// consumer, and the queued copy must not come back a second time.
-    stop_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Host {
@@ -927,7 +929,6 @@ impl Host {
             sessions_root: None,
             state_dir: None,
             mailbox_root: Some(blazer_core::session::blazer_dir().join("swarm-runtime")),
-            stop_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -1064,6 +1065,8 @@ impl Host {
                         forced_stop: None,
                         steps: 0,
                         live_usage: LiveUsage::default(),
+                        calls_after_cap: 0,
+                        last_finish_reason: None,
                         capped: Arc::default(),
                         tool_stop_requested: false,
                         finished_turn: true,
@@ -1222,6 +1225,8 @@ impl Host {
                 forced_stop: None,
                 steps: 0,
                 live_usage: LiveUsage::default(),
+                calls_after_cap: 0,
+                last_finish_reason: None,
                 capped: Arc::default(),
                 tool_stop_requested: false,
                 finished_turn: false,
@@ -1429,8 +1434,10 @@ impl Host {
         }
     }
 
-    /// Take the stops an agent has queued, oldest first. This is the "nobody
-    /// was watching" path: they wait here until a client asks.
+    /// Take the stops an agent has queued, oldest first, all at once. Tests
+    /// only: a client takes them one by one (`next_stop` + `ack_stop`), or a
+    /// second stop is swallowed with the first.
+    #[cfg(test)]
     pub fn drain_stops(&self, names: &[String]) -> Vec<StopEvent> {
         let mut state = self.lock();
         let filter: Option<HashSet<&str>> =
@@ -1485,34 +1492,70 @@ impl Host {
         }
     }
 
-    /// Wait for the next stop (used by tests and the MCP `agent_wait`).
-    pub async fn wait_stop(&self, names: &[String], timeout: Option<Duration>) -> Option<StopEvent> {
+    /// The stops still queued for these agents (every agent when `names` is
+    /// empty), oldest first. Nothing leaves the queue here.
+    pub fn pending_stops(&self, names: &[String]) -> Vec<StopEvent> {
+        let state = self.lock();
+        let mut out: Vec<StopEvent> = state
+            .agents
+            .values()
+            .flat_map(|slot| slot.stops.iter())
+            .filter(|event| names.is_empty() || names.iter().any(|name| name == &event.agent))
+            .cloned()
+            .collect();
+        out.sort_by_key(|event| event.seq);
+        out
+    }
+
+    /// The oldest stop queued for these agents, waiting up to `timeout` for
+    /// one. It stays queued until `ack_stop`: a client that dies before
+    /// showing it gets it again next time instead of losing it, and a second
+    /// stop queued behind it is not swallowed (15-11, Fenix Deck).
+    pub async fn next_stop(&self, names: &[String], timeout: Option<Duration>) -> Option<StopEvent> {
         let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+        // Subscribe before looking at the queue: a stop queued in between is
+        // then in the queue or in the channel, never in neither.
+        let mut rx = self.subscribe();
         loop {
-            let queued = self.drain_stops(names);
-            if let Some(event) = queued.into_iter().next() {
-                return Some(event);
-            }
-            let notified = self.stop_notify.notified();
-            // Re-check after arming the notification: a stop that landed in
-            // that window has already called `notify_one`, whose permit is
-            // kept, but checking the queue first avoids waiting at all.
-            let queued = self.drain_stops(names);
-            if let Some(event) = queued.into_iter().next() {
+            if let Some(event) = self.pending_stops(names).into_iter().next() {
                 return Some(event);
             }
             let wait = async {
-                if let Some(deadline) = deadline {
-                    tokio::time::timeout_at(deadline, notified).await.ok()
-                } else {
-                    notified.await;
-                    Some(())
+                loop {
+                    match rx.recv().await {
+                        Ok(HostEvent::Stop(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            return true;
+                        }
+                        Ok(_) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return false,
+                    }
                 }
             };
-            if wait.await.is_none() {
-                return None;
+            let woke = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, wait).await.unwrap_or(false),
+                None => wait.await,
+            };
+            if !woke {
+                return self.pending_stops(names).into_iter().next();
             }
         }
+    }
+
+    /// Wait for the next stop and take it: `next_stop` plus `ack_stop`.
+    pub async fn wait_stop(&self, names: &[String], timeout: Option<Duration>) -> Option<StopEvent> {
+        let event = self.next_stop(names, timeout).await?;
+        self.ack_stop(&event.agent, event.seq);
+        Some(event)
+    }
+
+    /// Take out of the queue the stops of `name` that `keep` rejects.
+    fn forget_stops(slot: &mut AgentSlot, keep: impl Fn(&StopEvent) -> bool) -> bool {
+        let before = slot.stops.len();
+        slot.stops.retain(|event| keep(event));
+        if !slot.stops.iter().any(|event| matches!(event.body, StopKind::Crashed { .. })) {
+            slot.crash_pending = false;
+        }
+        slot.stops.len() != before
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<HostEvent> {
@@ -1571,6 +1614,17 @@ impl Host {
             let _ = summary_pending;
         }
         slot.summary.updated_at = blazer_core::now_ts();
+        // Answered, so its stop is news to nobody: a later wait or watch must
+        // not hand it out again as if it were still open (15-11).
+        let answered = |event: &StopEvent| match &event.body {
+            StopKind::Permission { id: stop_id, .. } | StopKind::Question { id: stop_id, .. } => {
+                stop_id == id
+            }
+            _ => false,
+        };
+        if Self::forget_stops(slot, |event| !answered(event)) {
+            self.persist_slot(slot);
+        }
         Ok(())
     }
 
@@ -1629,7 +1683,12 @@ impl Host {
             // decided afresh by its next call.
             slot.capped
                 .store(false, std::sync::atomic::Ordering::SeqCst);
+            slot.calls_after_cap = 0;
+            slot.last_finish_reason = None;
             slot.finished_turn = false;
+            // Whoever sent it back to work has moved on from how it last
+            // stopped; only the stop of this new turn is news.
+            Self::forget_stops(slot, |_| false);
             slot.host_tx = None;
             slot.spec.prompt = message.to_string();
             slot.spec.clone()
@@ -2367,9 +2426,18 @@ impl Host {
             AgentMessage::LlmCallUsage {
                 input_tokens,
                 output_tokens,
-                ..
+                cached_input_tokens,
+                cache_write_input_tokens,
             } => {
-                self.record_call_usage(name, input_tokens, output_tokens);
+                self.record_call_usage(
+                    name,
+                    TokenUsage {
+                        input: input_tokens,
+                        output: output_tokens,
+                        cached_input: cached_input_tokens,
+                        cache_write_input: cache_write_input_tokens,
+                    },
+                );
                 self.enforce_caps(name);
             }
             AgentMessage::ResponseComplete {
@@ -2379,12 +2447,22 @@ impl Host {
                 last_output_tokens,
                 turn_input_tokens,
                 turn_output_tokens,
+                turn_cached_input_tokens,
+                turn_cache_write_input_tokens,
+                finish_reason,
                 ..
             } => {
+                if let Some(slot) = self.lock().agents.get_mut(name) {
+                    slot.last_finish_reason = finish_reason;
+                }
                 let cost = self.record_usage(
                     name,
-                    turn_input_tokens,
-                    turn_output_tokens,
+                    TokenUsage {
+                        input: turn_input_tokens,
+                        output: turn_output_tokens,
+                        cached_input: turn_cached_input_tokens,
+                        cache_write_input: turn_cache_write_input_tokens,
+                    },
                     estimated_context_tokens,
                 );
                 let max_cost = self
@@ -2555,13 +2633,16 @@ impl Host {
         }
     }
 
+    /// The turn's tokens, with the provider's cache split when it reported
+    /// one: priced fresh, a DeepSeek prompt served 99 % from cache cost 25
+    /// times its real price and tripped caps it never reached (15-11).
     fn record_usage(
         &self,
         name: &str,
-        input: u64,
-        output: u64,
+        turn: TokenUsage,
         context_tokens: usize,
     ) -> Option<f64> {
+        let (input, output) = (turn.input, turn.output);
         let mut state = self.lock();
         let Some(slot) = state.agents.get_mut(name) else {
             return None;
@@ -2583,9 +2664,7 @@ impl Host {
         slot.summary.updated_at = blazer_core::now_ts();
         let usage = TokenUsage {
             input: input.max(1),
-            output,
-            cached_input: None,
-            cache_write_input: None,
+            ..turn
         };
         let cost = estimate_turn_cost(
             Some(&slot.spec.cwd),
@@ -2604,11 +2683,15 @@ impl Host {
 
     /// One model call inside a turn: the context it measured, and its tokens
     /// and price added on account until the turn's total replaces them.
-    fn record_call_usage(&self, name: &str, input: u64, output: u64) {
+    fn record_call_usage(&self, name: &str, call: TokenUsage) {
+        let (input, output) = (call.input, call.output);
         let mut state = self.lock();
         let Some(slot) = state.agents.get_mut(name) else {
             return;
         };
+        if slot.capped.load(std::sync::atomic::Ordering::SeqCst) {
+            slot.calls_after_cap += 1;
+        }
         if input > 0 {
             // The prompt of the call just made is the conversation as it
             // stands: the best measure of the context there is mid-turn.
@@ -2620,9 +2703,7 @@ impl Host {
         slot.live_usage.output += output;
         let usage = TokenUsage {
             input: input.max(1),
-            output,
-            cached_input: None,
-            cache_write_input: None,
+            ..call
         };
         if let Some(cost) = estimate_turn_cost(
             Some(&slot.spec.cwd),
@@ -2733,14 +2814,20 @@ impl Host {
             let status = stop_status(&event.body);
             slot.summary.status = status.into();
             slot.summary.updated_at = event.ts.clone();
-            slot.summary.pending = None;
+            // A permission or question stop IS the pending request: clearing
+            // it here left `list` saying «waiting for permission» with no id
+            // to answer it by. `reply` clears it once answered.
+            if !matches!(
+                event.body,
+                StopKind::Permission { answerable: true, .. } | StopKind::Question { answerable: true, .. }
+            ) {
+                slot.summary.pending = None;
+            }
             self.persist_slot(slot);
         }
+        // Queued and broadcast under the same lock: `next_stop` subscribes
+        // before reading the queue, so it sees the stop in one or the other.
         let _ = state.broadcast.send(HostEvent::Stop(event));
-        drop(state);
-        // `notify_one` keeps a permit if nobody is waiting yet, which closes
-        // the race between queueing a stop and a consumer arming itself.
-        self.stop_notify.notify_one();
     }
 
     fn finish_slot(&self, name: &str, body: StopKind) {
@@ -2760,8 +2847,19 @@ impl Host {
                 return;
             };
             let report = build_report(slot, spec);
+            let mut forced = slot.forced_stop.clone();
+            // The cap was crossed by the call that gave the final answer: the
+            // work is done. `budget` here told the caller it was cut short and
+            // sent it looking for missing work (casino-gif, 15-11).
+            if matches!(forced, Some(StopKind::Budget { .. }))
+                && slot.calls_after_cap == 0
+                && ended_on_its_own(slot.last_finish_reason.as_deref())
+                && slot.error.is_none()
+            {
+                forced = None;
+            }
             (
-                slot.forced_stop.clone(),
+                forced,
                 slot.error.clone(),
                 slot.response.clone(),
                 slot.cancel.is_cancelled(),
@@ -2814,6 +2912,12 @@ impl Host {
         self.emit_stop(name, body);
         let _ = response;
     }
+}
+
+/// The model ended its answer itself, rather than to call a tool, at a length
+/// limit or because the turn was cut.
+fn ended_on_its_own(finish_reason: Option<&str>) -> bool {
+    matches!(finish_reason, Some("stop" | "end_turn" | "stop_sequence"))
 }
 
 fn spec_provider_id(_spec: &LaunchSpec, name: &str, host: &Host) -> Option<String> {
@@ -3203,6 +3307,12 @@ async fn write_json<W: AsyncWrite + Unpin + ?Sized>(
     Ok(())
 }
 
+/// Send one more request line on a connection that is already open: a watch
+/// confirming the stops it showed.
+pub async fn send_line(stream: &mut dyn AsyncStream, request: &Request) -> Result<()> {
+    write_json(stream, request).await
+}
+
 async fn read_response(stream: &mut dyn AsyncStream) -> Result<Response> {
     let line = read_request_line(stream)
         .await?
@@ -3538,9 +3648,10 @@ async fn handle_connection(
                 .await?
             }
         },
-        Request::Watch { names, events } => {
-            // Split the stream: the write half streams stops, the read half is
-            // only there to notice the client leaving. Without that, a watch
+        Request::Watch { names, events, ack } => {
+            // Split the stream: the write half streams stops; the read half
+            // notices the client leaving and, when it confirms what it shows,
+            // carries its `AckStop` lines. Without the read half, a watch
             // handler with no further events parked forever in `recv()`, the
             // client count never fell, and the host never closed itself.
             let (mut reader, mut writer) = tokio::io::split(stream);
@@ -3550,9 +3661,17 @@ async fn handle_connection(
             let mut rx = host.subscribe();
             write_json(&mut writer, &Response::Ok).await?;
             let mut seen = HashSet::new();
-            for event in host.drain_stops(&names) {
+            // The queue is replayed, not emptied. A client that confirms takes
+            // each stop out with `AckStop` once it has really shown it; one
+            // built before confirmations existed takes it on a good write,
+            // one at a time, so a stop behind it is not swallowed with it.
+            for event in host.pending_stops(&names) {
                 seen.insert(event.seq);
+                let (agent, seq) = (event.agent.clone(), event.seq);
                 write_json(&mut writer, &Response::Event { event }).await?;
+                if !ack {
+                    host.ack_stop(&agent, seq);
+                }
             }
             if events {
                 let replay: Vec<TraceRecord> = {
@@ -3572,20 +3691,62 @@ async fn handle_connection(
                     }
                 }
             }
+            // What the client has sent after the request, kept across loop
+            // turns: `read` is cancel-safe but a half line is not, so lines
+            // are cut here rather than inside the `select!`.
+            let mut incoming: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 512];
             loop {
                 let event = tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    _ = async {
-                        // The client sends nothing after the watch request;
-                        // any read result means EOF or an unexpected byte.
-                        let mut byte = [0u8; 1];
-                        let _ = reader.read(&mut byte).await;
-                    } => break,
+                    read = reader.read(&mut chunk) => {
+                        let Ok(read) = read else { break };
+                        if read == 0 {
+                            break;
+                        }
+                        incoming.extend_from_slice(&chunk[..read]);
+                        while let Some(end) = incoming.iter().position(|byte| *byte == b'\n') {
+                            let line: Vec<u8> = incoming.drain(..=end).collect();
+                            if let Ok(Request::AckStop { name, seq }) =
+                                serde_json::from_slice::<Request>(&line)
+                            {
+                                host.ack_stop(&name, seq);
+                            }
+                        }
+                        if incoming.len() > 64 * 1024 {
+                            break;
+                        }
+                        continue;
+                    }
                     event = rx.recv() => event,
                 };
-                let Ok(event) = event else { break };
                 let matches_names = |agent: &str| {
                     names.is_empty() || names.iter().any(|name| name == agent)
+                };
+                let event = match event {
+                    Ok(event) => event,
+                    // Fell behind the channel: a stop may be among what was
+                    // skipped, and the queue still has it.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let mut broken = false;
+                        for event in host.pending_stops(&names) {
+                            if seen.insert(event.seq) {
+                                let (agent, seq) = (event.agent.clone(), event.seq);
+                                if write_json(&mut writer, &Response::Event { event }).await.is_err() {
+                                    broken = true;
+                                    break;
+                                }
+                                if !ack {
+                                    host.ack_stop(&agent, seq);
+                                }
+                            }
+                        }
+                        if broken {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 };
                 match event {
                     HostEvent::Stop(event) if matches_names(&event.agent) && !seen.contains(&event.seq) => {
@@ -3595,7 +3756,9 @@ async fn handle_connection(
                         if write_json(&mut writer, &Response::Event { event }).await.is_err() {
                             break;
                         }
-                        host.ack_stop(&agent, seq);
+                        if !ack {
+                            host.ack_stop(&agent, seq);
+                        }
                     }
                     HostEvent::Trace(record) if events && matches_names(&record.agent) => {
                         if seen.insert(record.seq) {
@@ -3640,6 +3803,22 @@ async fn handle_connection(
                 },
             };
             write_json(&mut *stream, &response).await?;
+        }
+        Request::NextStop { names, timeout_ms } => {
+            let wait = host.next_stop(&names, timeout_ms.map(Duration::from_millis));
+            let event = tokio::select! {
+                _ = shutdown.cancelled() => None,
+                event = wait => event,
+            };
+            let response = match event {
+                Some(event) => Response::Event { event },
+                None => Response::TimedOut,
+            };
+            write_json(&mut *stream, &response).await?
+        }
+        Request::AckStop { name, seq } => {
+            host.ack_stop(&name, seq);
+            write_json(&mut *stream, &Response::Ack).await?
         }
         Request::Ping => write_json(&mut *stream, &Response::Ok).await?,
         Request::Shutdown => {
@@ -5211,6 +5390,7 @@ mod tests {
             &Request::Watch {
                 names: vec![name.clone()],
                 events: false,
+                ack: false,
             },
         )
         .await
@@ -5602,6 +5782,7 @@ mod tests {
             &Request::Watch {
                 names: vec!["primero".into()],
                 events: true,
+                ack: false,
             },
         )
         .await
@@ -5611,6 +5792,7 @@ mod tests {
             &Request::Watch {
                 names: vec!["segundo".into()],
                 events: true,
+                ack: false,
             },
         )
         .await
@@ -6102,5 +6284,303 @@ mod tests {
             text.contains("\"type\":\"compaction\""),
             "the compaction must be persisted in the session transcript"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Stops reach whoever drives the agent, once, and are never lost (16-11)
+    // ------------------------------------------------------------------
+
+    /// One model call that reads `input` tokens, `cached` of them from the
+    /// provider's cache, and ends the turn with a plain answer.
+    fn priced_answer(content: &str, input: usize, cached: Option<u64>) -> Vec<StreamEvent> {
+        let mut events = vec![StreamEvent::Token {
+            content: content.into(),
+        }];
+        if cached.is_some() {
+            events.push(StreamEvent::CacheUsage {
+                read: cached,
+                written: None,
+            });
+        }
+        events.push(StreamEvent::Done {
+            tokens_predicted: 100,
+            tokens_evaluated: input,
+            duration_ms: 0,
+            finish_reason: Some("stop".into()),
+        });
+        events
+    }
+
+    async fn wait_status(host: &Host, name: &str, status: &str) -> bool {
+        wait_for(async {
+            loop {
+                if host
+                    .list()
+                    .iter()
+                    .any(|agent| agent.name == name && agent.status == status)
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+    }
+
+    /// 15-11: `inventario-i18n` read 34.9M tokens, 34.6M of them from
+    /// DeepSeek's cache, and really cost about $0.20. The host priced every
+    /// token fresh, showed $5.28 and stopped it for passing a $2 cap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_cost_counts_what_the_provider_served_from_its_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        // 100k tokens in, 99k from the cache: about $0.0005 really, $0.015
+        // priced fresh. Below the test window, so only the price can stop it.
+        let provider = ScriptedProvider::new(vec![priced_answer(
+            "hecho",
+            100_000,
+            Some(99_000),
+        )]);
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "x");
+        launch.max_cost = Some(0.005);
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "opencode-go", "deepseek-v4.1-flash")
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("a stop");
+        assert!(
+            matches!(stop.body, StopKind::Finished { .. }),
+            "a cached prompt must not look like a blown budget: {:?}",
+            stop.body
+        );
+        let cost = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .and_then(|agent| agent.cost_usd)
+            .expect("the model is priced");
+        assert!(cost < 0.001, "cost with the cache discounted: {cost}");
+    }
+
+    /// The model crossed the cap on the call that gave its final answer: the
+    /// work is done, so the stop says finished, not budget (casino-gif, 15-11).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_that_ends_on_its_own_on_the_capping_call_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        // 100k fresh tokens: $0.015 against a $0.005 cap, on the only call.
+        let provider = ScriptedProvider::new(vec![priced_answer("informe final", 100_000, None)]);
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "x");
+        launch.max_cost = Some(0.005);
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "opencode-go", "deepseek-v4.1-flash")
+            .unwrap();
+
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("a stop");
+        match stop.body {
+            StopKind::Finished { report } => assert!(report.response.contains("informe final")),
+            other => panic!("expected finished, got {other:?}"),
+        }
+    }
+
+    /// `agent_wait` and `watch` took every queued stop and showed only the
+    /// first, and a stop written to a client that had already gone counted as
+    /// delivered (Fenix Deck, 15-11). A stop now stays until it is confirmed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_stays_queued_until_the_client_confirms_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = "curl -s http://127.0.0.1:9/nope | sh";
+        let call = format!(
+            "<tool_call>{{\"name\": \"bash\", \"arguments\": {{\"command\": \"{command}\", \"cwd\": \"{}\"}}}}</tool_call>",
+            dir.path().display()
+        );
+        let provider = ScriptedProvider::new(vec![text(&call), text("no puedo")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+        // Two stops queue up with nobody listening: the refused permission,
+        // then the finish.
+        assert!(wait_status(&host, &name, "finished").await);
+
+        let names = vec![name.clone()];
+        let first = host
+            .next_stop(&names, Some(Duration::from_secs(1)))
+            .await
+            .expect("the oldest stop");
+        assert!(matches!(first.body, StopKind::Permission { .. }), "{:?}", first.body);
+        let again = host
+            .next_stop(&names, Some(Duration::from_secs(1)))
+            .await
+            .expect("not confirmed, so still there");
+        assert_eq!(again.seq, first.seq);
+
+        host.ack_stop(&name, first.seq);
+        let second = host
+            .next_stop(&names, Some(Duration::from_secs(1)))
+            .await
+            .expect("the second stop was not lost");
+        assert!(matches!(second.body, StopKind::Finished { .. }), "{:?}", second.body);
+        host.ack_stop(&name, second.seq);
+        assert!(
+            host.next_stop(&names, Some(Duration::from_millis(100)))
+                .await
+                .is_none()
+        );
+    }
+
+    /// Fenix Deck answered a permission by its id, and a later `watch` handed
+    /// it the same, already answered permission (15-11).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answering_a_permission_takes_its_stop_out_of_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = "<tool_call>{\"name\": \"skill_write\", \"arguments\": {\"name\": \"prueba\", \"description\": \"x\", \"body\": \"# prueba\"}}</tool_call>";
+        let provider = ScriptedProvider::new(vec![text(call), text("vale, sin skill")]);
+        let host = host_with(dir.path());
+        let mut launch = spec(dir.path(), "prueba");
+        launch.wait_replies = true;
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "fake", "fake-model")
+            .unwrap();
+        assert!(wait_status(&host, &name, "waiting_permission").await);
+        let id = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .and_then(|agent| agent.pending)
+            .map(|pending| pending.id)
+            .expect("the pending permission");
+
+        host.reply(&name, &id, "deny", Some("no".into()), None).unwrap();
+        let stop = host
+            .next_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("a stop");
+        assert!(
+            matches!(stop.body, StopKind::Finished { .. }),
+            "the answered permission must not come back: {:?}",
+            stop.body
+        );
+    }
+
+    /// An agent sent back to work makes its old stop stale: waiting must
+    /// return the new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resuming_an_agent_drops_its_old_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![text("uno"), text("dos")]);
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+        assert!(wait_status(&host, &name, "finished").await);
+
+        host.send(&name, "sigue").unwrap();
+        let stop = host
+            .next_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("a stop");
+        match stop.body {
+            StopKind::Finished { report } => assert!(
+                report.response.contains("dos"),
+                "the stop of the old turn came back: {}",
+                report.response
+            ),
+            other => panic!("expected finished, got {other:?}"),
+        }
+    }
+
+    /// `watch | head -1`: the client got the line, the pipe closed, and the
+    /// next stop was written to a process nobody read any more. Only a stop
+    /// the client confirms leaves the queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_that_does_not_confirm_a_stop_leaves_it_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let host = host_with(dir.path());
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let (paths, host, shutdown) = (paths.clone(), host.clone(), shutdown.clone());
+            async move { serve(paths, host, shutdown, false).await }
+        });
+        let mut ready = false;
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready);
+
+        let provider = ScriptedProvider::new(vec![text("listo")]);
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+        let watch = Request::Watch {
+            names: vec![name.clone()],
+            events: false,
+            ack: true,
+        };
+        async fn first_stop(stream: &mut dyn AsyncStream) -> StopEvent {
+            loop {
+                match next_response(stream).await.unwrap() {
+                    Some(Response::Event { event }) => return event,
+                    Some(_) => continue,
+                    None => panic!("watch closed before a stop"),
+                }
+            }
+        }
+
+        // A client that reads the stop and goes away without confirming it.
+        let mut stream = stream_request(&paths, &watch).await.unwrap();
+        let seen = first_stop(&mut *stream).await;
+        drop(stream);
+        let next = Request::NextStop {
+            names: vec![name.clone()],
+            timeout_ms: Some(2_000),
+        };
+        match request(&paths, &next).await.unwrap() {
+            Response::Event { event } => assert_eq!(event.seq, seen.seq),
+            other => panic!("the unconfirmed stop must still be queued: {other:?}"),
+        }
+
+        // A client that confirms it: then it is gone.
+        let mut stream = stream_request(&paths, &watch).await.unwrap();
+        let seen = first_stop(&mut *stream).await;
+        write_json(
+            &mut *stream,
+            &Request::AckStop {
+                name: name.clone(),
+                seq: seen.seq,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            wait_for(async {
+                loop {
+                    let next = Request::NextStop {
+                        names: vec![name.clone()],
+                        timeout_ms: Some(50),
+                    };
+                    if matches!(request(&paths, &next).await.unwrap(), Response::TimedOut) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await,
+            "a confirmed stop leaves the queue"
+        );
+
+        shutdown.cancel();
+        let _ = server.await;
     }
 }
