@@ -353,11 +353,14 @@ impl RepeatGuard {
         // itself and the command stays out, which is what catches a re-run with
         // only a cosmetic change (2026-10-08, and 2026-11-11 for the empty
         // answers of five different searches).
+        // The whole call, not only bash's `command`: the `git` tool carries its
+        // command in `args`, and four silent `git add`s of different files read
+        // as one result four times and stopped a turn mid-commit (16-11).
+        // Narration (`description`…) stays out, so rewording it does not make
+        // a repeat new.
         let short = output_without_footer(name, body).chars().count() < SHORT_OUTPUT_CHARS;
         if short {
-            if let Some(command) = arguments.get("command").and_then(|v| v.as_str()) {
-                command.hash(&mut hasher);
-            }
+            super::doom_loop::effectful_arguments(arguments).hash(&mut hasher);
         }
         // What the file holds now is part of the answer. An image read returns a
         // placeholder that says nothing about the picture, and a file that bash
@@ -805,6 +808,34 @@ mod tests {
             !guard.output_loop(),
             "five different silent commands are five questions"
         );
+    }
+
+    /// 16-11, `arreglo-i18n` in Fenix Deck: `git add` of different files, each
+    /// followed by its commit, prints nothing. The `git` tool carries its
+    /// command in `args`, not `command`, so four silent adds read as one result
+    /// four times and the turn stopped before its last commit.
+    #[test]
+    fn different_silent_git_calls_are_not_one_answer() {
+        let mut guard = RepeatGuard::default();
+        for i in 0..5 {
+            let call = json!({"args": ["add", format!("src/f{i}.rs")], "cwd": ".", "subcommand": "add"});
+            guard.observe_output("git", &call, "");
+        }
+        assert!(
+            !guard.output_loop(),
+            "five adds of five files are five different calls"
+        );
+    }
+
+    /// Narration still does not make a silent call new.
+    #[test]
+    fn a_silent_call_with_only_its_description_changed_is_still_a_loop() {
+        let mut guard = RepeatGuard::default();
+        for i in 0..5 {
+            let call = json!({"command": "git status --short", "description": format!("vuelta {i}")});
+            guard.observe_output("bash", &call, "");
+        }
+        assert!(guard.output_loop());
     }
 
     /// The other half of it: one command run again and again is still a loop,
