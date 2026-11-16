@@ -3214,6 +3214,29 @@ fn build_report(slot: &AgentSlot, spec: &LaunchSpec) -> RunReport {
     }
 }
 
+/// What the day has cost, from the spending ledger every program fills: the
+/// sum of the calls somebody could price, and how many nobody could (an
+/// unpriced call is not a zero — it is a hole in the total). `None` when the
+/// ledger is off (tests, a program that never turned it on): a `0.00` there
+/// would claim nothing was spent.
+fn spend_today(ledger: Option<&blazer_common::ledger::Ledger>) -> (Option<f64>, u64) {
+    let Some(ledger) = ledger else {
+        return (None, 0);
+    };
+    // The ledger stamps every entry in UTC, so the day is read in UTC too;
+    // `read_period` reuses the cached parse of the month file.
+    let today = chrono::Utc::now().date_naive();
+    let mut total = 0.0;
+    let mut unpriced = 0;
+    for entry in ledger.read_period(blazer_common::ledger::Period::Today, today) {
+        match entry.cost_usd {
+            Some(cost) => total += cost,
+            None => unpriced += 1,
+        }
+    }
+    (Some(total), unpriced)
+}
+
 fn git_changes(cwd: &Path) -> (Vec<String>, Option<String>) {
     let status = std::process::Command::new("git")
         .arg("-C")
@@ -3704,9 +3727,13 @@ async fn handle_connection(
             }
         }
         Request::List => {
+            let ledger = blazer_common::ledger::active();
+            let (spend_today_usd, spend_today_unpriced) = spend_today(ledger.as_ref());
             let response = Response::Agents {
                 agents: host.list(),
                 max_concurrent: host.max_concurrent(),
+                spend_today_usd,
+                spend_today_unpriced,
             };
             write_json(&mut *stream, &response).await?;
         }
@@ -4845,6 +4872,71 @@ mod tests {
             .expect("the record survives");
         assert_eq!(after.context_window, Some(1_000_000));
         assert_eq!(after.profile.as_deref(), Some("rapido"));
+    }
+
+    /// One ledger line, as the TUI and the host write them.
+    fn ledger_line(
+        id: &str,
+        ts: &str,
+        cost: Option<f64>,
+    ) -> blazer_common::ledger::LedgerEntry {
+        blazer_common::ledger::LedgerEntry {
+            id: id.into(),
+            ts: ts.into(),
+            surface: "tui".into(),
+            session_id: "s1".into(),
+            subagent: false,
+            provider: "opencode-go".into(),
+            model: "deepseek-v4.1-flash".into(),
+            modality: blazer_common::ledger::Modality::Llm,
+            units: None,
+            unit: None,
+            endpoint: None,
+            input_tokens: 10,
+            cached_input_tokens: None,
+            cache_write_tokens: None,
+            output_tokens: 5,
+            latency_ms: None,
+            cost_usd: cost,
+            cost_source: if cost.is_some() {
+                blazer_common::ledger::CostSource::Computed
+            } else {
+                blazer_common::ledger::CostSource::Unknown
+            },
+            cache: None,
+        }
+    }
+
+    /// 16-11 (Deck, point 5): the auxiliary screen shows what the day has
+    /// cost, whoever spent it. A call with no known price is counted apart,
+    /// never as a zero. Without a ledger there is no figure at all.
+    #[test]
+    fn todays_spend_adds_every_entry_of_the_day_and_counts_the_unpriced_ones() {
+        assert_eq!(spend_today(None), (None, 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = blazer_common::ledger::Ledger::new(dir.path());
+        let today = chrono::Utc::now().date_naive();
+        let at = |day: chrono::NaiveDate, hour: u32| {
+            day.and_hms_opt(hour, 0, 0).unwrap().and_utc().to_rfc3339()
+        };
+        let yesterday = today - chrono::Duration::days(1);
+        ledger
+            .append(&ledger_line("a", &at(today, 9), Some(0.25)))
+            .unwrap();
+        // Another program's call still counts: the ledger has no program column
+        // to filter by, and the day is the day.
+        ledger
+            .append(&ledger_line("b", &at(today, 10), Some(0.5)))
+            .unwrap();
+        ledger.append(&ledger_line("c", &at(today, 11), None)).unwrap();
+        ledger
+            .append(&ledger_line("d", &at(yesterday, 10), Some(9.0)))
+            .unwrap();
+
+        let (total, unpriced) = spend_today(Some(&ledger));
+        assert_eq!(total, Some(0.75));
+        assert_eq!(unpriced, 1);
     }
 
     #[test]

@@ -311,6 +311,7 @@ async fn call_tool(paths: &RuntimePaths, params: &Value, outbox: Outbox) -> Resu
             Response::Agents {
                 agents,
                 max_concurrent,
+                ..
             } => Ok(json!({
                 "now": now_utc(),
                 "agents": agents,

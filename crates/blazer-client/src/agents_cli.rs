@@ -33,6 +33,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                 Response::Agents {
                     agents,
                     max_concurrent,
+                    ..
                 } => {
                     print_list(&agents, max_concurrent);
                     Ok(0)

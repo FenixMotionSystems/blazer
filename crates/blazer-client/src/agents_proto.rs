@@ -122,6 +122,15 @@ pub enum Response {
         agents: Vec<AgentSummary>,
         #[serde(default)]
         max_concurrent: usize,
+        /// What the day has cost in total, from the spending ledger — every
+        /// program's calls, not only this host's. `None` when the ledger is
+        /// not active.
+        #[serde(default)]
+        spend_today_usd: Option<f64>,
+        /// Calls of the day nobody could price. They are not in the total, so
+        /// a nonzero count means the real figure is higher.
+        #[serde(default)]
+        spend_today_unpriced: u64,
     },
     Agent {
         agent: AgentSummary,
