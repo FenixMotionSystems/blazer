@@ -2964,6 +2964,7 @@ impl Host {
         if let Some(slot) = state.agents.get_mut(name) {
             slot.summary.queued = false;
             slot.host_tx = None;
+            state.announce(name);
         }
         state.live = state.live.saturating_sub(1);
     }
@@ -3458,10 +3459,10 @@ async fn write_json<W: AsyncWrite + Unpin + ?Sized>(
     Ok(())
 }
 
-/// What a state line is about: the status, the step the agent is on, and the
-/// request it waits for. One of these changing is a line for the client; a
-/// report or a counter changing is not.
-type StateKey = (String, Option<String>, Option<String>);
+/// What a state line is about: the status, the step the agent is on, the
+/// request it waits for, and whether it is still queued. One of these changing
+/// is a line for the client; a report or a counter changing is not.
+type StateKey = (String, Option<String>, Option<String>, bool);
 
 fn state_key(agent: &AgentSummary) -> StateKey {
     (
@@ -3471,6 +3472,7 @@ fn state_key(agent: &AgentSummary) -> StateKey {
             .pending
             .as_ref()
             .map(|pending| format!("{} {}", pending.kind, pending.id)),
+        agent.queued,
     )
 }
 
