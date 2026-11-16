@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
-use crate::agents_proto::{Request, Response};
+use crate::agents_proto::{Request, Response, TraceRecord};
 use crate::host::{self, RuntimePaths};
 
 /// What a calling agent (Claude Code, Codex, another Blazer) reads before it
@@ -18,7 +18,7 @@ const INSTRUCTIONS: &str = r#"Blazer runs coding agents headless on this machine
 
 HOW IT GOES
 1. agent_start with `prompt` and an absolute `cwd`. Pick the model with `profile` (a named profile from the person's Blazer config) or with `provider` + `model`; with neither, the person's active connection is used. Set `max_cost` (USD). It answers with the agent's real `name`: use that one, because a name already taken by a finished agent gets a suffix (`fix-2`).
-2. Be told when it stops. MCP only answers when asked, so nothing reaches you by itself. The reliable way, right after agent_start: run `blazer agents watch <name> --jsonl | head -1` as a BACKGROUND command of your own harness (Claude Code: Bash with run_in_background). It ends at the agent's first stop and prints it, and your harness wakes you when a background command ends. Arm it again after you answer each stop. `blazer agents watch` alone never ends and so never wakes you. If you would rather wait in the foreground, use agent_wait (`names`, `timeout_ms`): always pass a timeout (for example 600000, ten minutes) and call again on {"timed_out": true}; a stop that happened while you were not waiting is returned on the next call, so looping loses nothing. A permission or question left unanswered keeps the agent parked, doing nothing, until you reply.
+2. Be told when it stops. MCP only answers when asked, so nothing reaches you by itself. The reliable way, right after agent_start: run `blazer agents watch <name> --once --jsonl` as a BACKGROUND command of your own harness (Claude Code: Bash with run_in_background). It prints the agent's next stop and exits, and your harness wakes you when a background command ends. Arm it again after you answer each stop. Never pipe a watch into `head`: the pipe only ends when the watch dies, so it never wakes you. If you would rather wait in the foreground, use agent_wait (`names`, `timeout_ms`): always pass a timeout (for example 600000, ten minutes) and call again on {"timed_out": true}. Use one of the two per agent, not both: each stop reaches whichever asks first, once. Stops come one at a time, oldest first, and none is lost; a permission you already answered does not come back. A permission or question left unanswered keeps the agent parked, doing nothing, until you reply.
 3. Act on the stop (below). 4. Review the result yourself: read the diff and run the tests. Its report says what it believes it did, not proof.
 
 WRITING THE PROMPT
@@ -35,7 +35,7 @@ STOPS (every stop is kept until delivered; none is lost)
 - crashed: the host process died mid-run. The session is kept: agent_send resumes it.
 
 WHILE IT WORKS
-agent_read (with `since`, the last sequence number you saw) shows its messages and tool calls. agent_send to a working agent is a steer it reads at its next step; to a stopped agent it is a new turn. agent_list shows every agent with its state, spend and context. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
+agent_read shows its messages and tool calls a page at a time: its latest lines, or with `since` the lines after the last one you saw. Every `ts` is UTC; `now` in agent_list and agent_read is the same clock, so compare against it, not against your local time. agent_send to a working agent is a steer it reads at its next step; to a stopped agent it is a new turn. agent_list shows every agent with its state, spend and context. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
 
 MODES (`mode`)
 auto (default): approves everything except what is always denied. edit: file edits pass, commands ask. ask: every tool asks. plan: reads and plans, changes nothing. yolo: no questions at all. Always denied, in every mode and whatever you answer: `git push`, image and video generation, and what the safety guardrails refuse. Pushing is the person's call.
@@ -185,6 +185,7 @@ async fn call_tool(paths: &RuntimePaths, params: &Value) -> Result<String> {
                 agents,
                 max_concurrent,
             } => Ok(json!({
+                "now": now_utc(),
                 "agents": agents,
                 "max_concurrent": max_concurrent,
             })
@@ -195,12 +196,23 @@ async fn call_tool(paths: &RuntimePaths, params: &Value) -> Result<String> {
         "agent_read" => {
             let name = required(&args, "name")?;
             let since = args.get("since").and_then(Value::as_u64);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(READ_PAGE, |limit| (limit as usize).clamp(1, READ_PAGE_MAX));
             match host::request(paths, &Request::Show { name, since }).await? {
-                Response::Agent { agent, events } => Ok(json!({
-                    "agent": agent,
-                    "events": events,
-                })
-                .to_string()),
+                Response::Agent { agent, events } => {
+                    let page = read_page(events, since, limit);
+                    Ok(json!({
+                        "now": now_utc(),
+                        "agent": agent,
+                        "events": page.events,
+                        "earlier": page.earlier,
+                        "later": page.later,
+                        "next_since": page.next_since,
+                    })
+                    .to_string())
+                }
                 Response::Error { message } => Err(anyhow::anyhow!(message)),
                 other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
             }
@@ -217,33 +229,27 @@ async fn call_tool(paths: &RuntimePaths, params: &Value) -> Result<String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            let timeout = args
-                .get("timeout_ms")
-                .and_then(Value::as_u64)
-                .map(std::time::Duration::from_millis);
-            let mut stream = host::stream_request(
-                paths,
-                &Request::Watch {
-                    names,
-                    events: false,
-                },
-            )
-            .await?;
-            let wait = async {
-                while let Ok(Some(response)) = host::next_response(&mut *stream).await {
-                    if let Response::Event { event } = response {
-                        return Some(event);
-                    }
+            // The host waits and answers with the oldest stop, which stays
+            // queued until it is confirmed below. Watching and taking
+            // everything lost the stops behind the first, and a stop written
+            // just as the caller's timeout fired was lost too (15-11).
+            let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+            match host::request(paths, &Request::NextStop { names, timeout_ms }).await? {
+                Response::Event { event } => {
+                    let text = serde_json::to_string(&event)?;
+                    host::request(
+                        paths,
+                        &Request::AckStop {
+                            name: event.agent.clone(),
+                            seq: event.seq,
+                        },
+                    )
+                    .await?;
+                    Ok(text)
                 }
-                None
-            };
-            let event = match timeout {
-                Some(timeout) => tokio::time::timeout(timeout, wait).await.ok().flatten(),
-                None => wait.await,
-            };
-            match event {
-                Some(event) => Ok(serde_json::to_string(&event)?),
-                None => Ok(json!({"timed_out": true}).to_string()),
+                Response::TimedOut => Ok(json!({"timed_out": true}).to_string()),
+                Response::Error { message } => Err(anyhow::anyhow!(message)),
+                other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
             }
         }
         "agent_reply" => {
@@ -321,19 +327,20 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_read",
-            "description": "Read what an agent has done since a sequence number (or from the start): messages, tool calls with short results, and what it is doing right now.",
+            "description": "Read an agent's messages and tool calls (short results), what it is doing right now, and `now` (UTC, the clock every `ts` uses). One page at a time: without `since`, its latest lines (`earlier` says how many come before); with `since`, the lines after that sequence number (`later` says how many remain; go on with `since: next_since`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "since": {"type": "integer"}
+                    "since": {"type": "integer", "description": "Sequence number of the last line you already read."},
+                    "limit": {"type": "integer", "description": "Lines per page: 40 by default, at most 400."}
                 },
                 "required": ["name"]
             }
         }),
         json!({
             "name": "agent_wait",
-            "description": "Block until one agent stops and return the stop event (finished with its report, permission, question, context_full, budget, error, stopped or crashed; the instructions say what to do with each). A stop that happened before this call is returned too, so calling it again after a timeout loses nothing. Returns {\"timed_out\": true} when the timeout passes first.",
+            "description": "Block until one agent stops and return the stop event (finished with its report, permission, question, context_full, budget, error, stopped or crashed; the instructions say what to do with each). Stops come one per call, oldest first, and each one once: a stop that happened before this call is returned too, and a second stop queued behind it waits for the next call, so looping loses nothing. A permission you already answered with agent_reply does not come back. Returns {\"timed_out\": true} when the timeout passes first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -383,9 +390,98 @@ fn tool_definitions() -> Vec<Value> {
 
 /// The MCP face is CLI-shaped too: `blazer mcp` is the only entry point.
 
+/// Lines `agent_read` answers when the caller does not say.
+const READ_PAGE: usize = 40;
+const READ_PAGE_MAX: usize = 400;
+
+/// One page of an agent's trace.
+struct ReadPage {
+    events: Vec<TraceRecord>,
+    /// Lines before this page that it leaves out.
+    earlier: usize,
+    /// Lines after this page: read them with `since = next_since`.
+    later: usize,
+    next_since: Option<u64>,
+}
+
+/// `events` are the lines after `since` (all of them when it is `None`).
+/// Without `since` the caller wants to know where the agent is, so the page is
+/// the latest lines; with it, the caller is reading forward from there.
+fn read_page(mut events: Vec<TraceRecord>, since: Option<u64>, limit: usize) -> ReadPage {
+    let total = events.len();
+    if total <= limit {
+        let next_since = events.last().map(|record| record.seq);
+        return ReadPage {
+            events,
+            earlier: 0,
+            later: 0,
+            next_since,
+        };
+    }
+    if since.is_none() {
+        let earlier = total - limit;
+        let events = events.split_off(earlier);
+        let next_since = events.last().map(|record| record.seq);
+        ReadPage {
+            events,
+            earlier,
+            later: 0,
+            next_since,
+        }
+    } else {
+        events.truncate(limit);
+        let next_since = events.last().map(|record| record.seq);
+        ReadPage {
+            events,
+            earlier: 0,
+            later: total - limit,
+            next_since,
+        }
+    }
+}
+
+/// The host's timestamps are UTC. Saying what time it is now, in the same
+/// clock, lets the caller tell a quiet agent from a stuck one: a session read
+/// 21:19 UTC as local time and took a finished agent for one hung an hour.
+fn now_utc() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(seq: u64) -> TraceRecord {
+        TraceRecord {
+            agent: "a".into(),
+            seq,
+            ts: "2026-11-16T00:00:00Z".into(),
+            kind: "text".into(),
+            tool: None,
+            text: format!("línea {seq}"),
+        }
+    }
+
+    /// `agent_read` with `since=0` answered 150 KB on one line and the tool
+    /// spilled it to a file (Fenix Deck, 15-11). Without `since` it shows the
+    /// latest page; with `since` it pages forward from there.
+    #[test]
+    fn agent_read_answers_one_page_at_a_time() {
+        let all: Vec<TraceRecord> = (1..=100).map(record).collect();
+
+        let latest = read_page(all.clone(), None, 10);
+        let seqs: Vec<u64> = latest.events.iter().map(|record| record.seq).collect();
+        assert_eq!(seqs, (91..=100).collect::<Vec<_>>());
+        assert_eq!(latest.earlier, 90);
+        assert_eq!(latest.later, 0);
+
+        let after: Vec<TraceRecord> = all.into_iter().filter(|record| record.seq > 20).collect();
+        let forward = read_page(after, Some(20), 10);
+        let seqs: Vec<u64> = forward.events.iter().map(|record| record.seq).collect();
+        assert_eq!(seqs, (21..=30).collect::<Vec<_>>());
+        assert_eq!(forward.later, 70);
+        assert_eq!(forward.next_since, Some(30));
+    }
 
     #[test]
     fn the_mcp_exposes_the_seven_tools_the_design_names() {
@@ -429,6 +525,7 @@ mod tests {
         // wakes it when a background command finishes, and a bare `watch`
         // never does (seen 15-11: a Fenix Deck session never heard its agent
         // was waiting for a permission).
-        assert!(instructions.contains("blazer agents watch <name> --jsonl | head -1"));
+        assert!(instructions.contains("blazer agents watch <name> --once --jsonl"));
+        assert!(!instructions.contains("| head"), "a piped watch never wakes anyone");
     }
 }

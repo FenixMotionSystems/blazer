@@ -59,29 +59,51 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
             names,
             jsonl,
             events,
+            once,
         } => {
             let mut stream = host::stream_request(
                 &paths,
                 &Request::Watch {
                     names: names.clone(),
                     events,
+                    ack: true,
                 },
             )
             .await?;
             while let Some(response) = host::next_response(&mut *stream).await? {
                 match response {
                     Response::Event { event } => {
-                        if jsonl {
-                            println!("{}", serde_json::to_string(&event)?);
+                        let line = if jsonl {
+                            serde_json::to_string(&event)?
                         } else {
-                            println!("{}", human_stop(&event));
+                            human_stop(&event)
+                        };
+                        // Nobody reads us any more (`| head` closed the pipe):
+                        // leave quietly, and leave the stop queued for whoever
+                        // asks next instead of counting it as seen.
+                        if !print_line(&line) {
+                            return Ok(0);
+                        }
+                        host::send_line(
+                            &mut *stream,
+                            &Request::AckStop {
+                                name: event.agent.clone(),
+                                seq: event.seq,
+                            },
+                        )
+                        .await?;
+                        if once {
+                            return Ok(0);
                         }
                     }
                     Response::Trace { record } => {
-                        if jsonl {
-                            println!("{}", serde_json::to_string(&record)?);
+                        let line = if jsonl {
+                            serde_json::to_string(&record)?
                         } else {
-                            println!("{}", human_trace(&record));
+                            human_trace(&record)
+                        };
+                        if !print_line(&line) {
+                            return Ok(0);
                         }
                     }
                     Response::Error { message } => eprintln!("{message}"),
@@ -110,6 +132,14 @@ pub async fn reply_cli(options: ReplyOptions) -> Result<i32> {
         },
     )
     .await
+}
+
+/// Write one line to stdout and flush it. False when nobody reads stdout any
+/// more: `println!` panicked there with «Broken pipe» (15-11).
+fn print_line(line: &str) -> bool {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{line}").is_ok() && out.flush().is_ok()
 }
 
 async fn one_ack(paths: &RuntimePaths, request: Request) -> Result<i32> {
