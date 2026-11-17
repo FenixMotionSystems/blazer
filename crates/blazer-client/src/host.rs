@@ -858,7 +858,7 @@ pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
         .or_else(dirs::home_dir)
         .unwrap_or_else(std::env::temp_dir);
     let connection = read_connection(&root);
-    let mut mode = connection
+    let mode = connection
         .as_ref()
         .and_then(|c| c.mode.as_deref())
         .map(|mode| mode.trim().to_lowercase())
@@ -891,8 +891,32 @@ pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(blazer_common::models_dev::normalize_provider_id);
-    let direct: Vec<Value> = blazer_common::llm::load_configured_provider_catalog(Some(&root))
+    // Configured means a providers file declares it, a key is in the
+    // environment, or — what `/key` writes — a key is in the auth store under
+    // the namespaces the host itself looks in. Without the last one the
+    // provider the TUI runs on was missing from the list (17-11).
+    let namespaces = blazer_common::auth_lookup_namespaces(Some(
+        connection
+            .as_ref()
+            .and_then(|c| c.auth_namespace.as_deref())
+            .unwrap_or("tui"),
+    ));
+    let auth_store = blazer_common::AuthStore::load().ok();
+    let configured: std::collections::HashSet<String> =
+        blazer_common::llm::load_configured_provider_catalog(Some(&root))
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+    let direct: Vec<Value> = blazer_common::llm::load_direct_provider_catalog(Some(&root))
         .iter()
+        .filter(|entry| {
+            configured.contains(&entry.id)
+                || auth_store.as_ref().is_some_and(|store| {
+                    namespaces
+                        .iter()
+                        .any(|namespace| store.get_api_key(namespace, &entry.id).is_some())
+                })
+        })
         .filter(|entry| match wanted {
             Some(wanted) => blazer_common::models_dev::normalize_provider_id(&entry.id) == wanted,
             None => true,
@@ -933,14 +957,38 @@ pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
                 let client = server_agent::http_client(Some(&token));
                 match server_agent::fetch_state(&client, url, Some(server_agent::STATE_TIMEOUT)) {
                     Ok(state) => {
+                        // The server sends every provider models.dev knows
+                        // (~350 on aura). Only the ones it can run are worth
+                        // choosing from: configured, or its active one — the
+                        // rule the TUI's own picker uses.
                         let providers: Vec<Value> = state
                             .providers
                             .iter()
+                            .filter(|provider| {
+                                provider.chat_selectable
+                                    && (provider.configured
+                                        || provider.id == state.active_provider_id)
+                            })
+                            .filter(|provider| match wanted {
+                                Some(wanted) => {
+                                    blazer_common::models_dev::normalize_provider_id(&provider.id)
+                                        == wanted
+                                }
+                                None => true,
+                            })
                             .map(|provider| {
+                                let limit = if wanted.is_some() {
+                                    provider.models.len()
+                                } else {
+                                    MODELS_PER_PROVIDER
+                                };
+                                let models: Vec<&String> =
+                                    provider.models.iter().take(limit).collect();
                                 json!({
                                     "id": provider.id,
                                     "active_model": server_agent::model_for(provider),
-                                    "models": provider.models,
+                                    "models": models,
+                                    "more": provider.models.len().saturating_sub(models.len()),
                                 })
                             })
                             .collect();
@@ -958,9 +1006,9 @@ pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
         server = Some(block);
     }
     // In server mode the server is the one that decides which pair it runs on;
-    // the file only knows where the server is.
-    if let Some(state) = &server_state {
-        mode = "server".into();
+    // the file only knows where the server is. In direct mode a reachable
+    // server changes nothing: it used to turn the answer into «server».
+    if let Some(state) = server_state.as_ref().filter(|_| mode == "server") {
         if !state.active_provider_id.trim().is_empty() {
             active_provider = Some(state.active_provider_id.clone());
         }
@@ -5160,6 +5208,78 @@ mod tests {
         assert_eq!(direct[0]["more"], 0);
     }
 
+    /// Seen with the real aura (17-11): the server lists every provider
+    /// models.dev knows (~350), and the report claimed the connection was
+    /// «server» for a TUI set to direct. Only what the server can actually
+    /// run is listed — configured, or its active one, the TUI's own rule — and
+    /// the active connection is the file's.
+    #[test]
+    fn the_models_report_keeps_the_files_connection_and_the_servers_usable_providers() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state = SERVER_STATE_TEXT.replace(
+            "        ]\n    }",
+            r#"        ,{
+                "id": "sin-clave",
+                "label": "Sin clave",
+                "provider": "openai",
+                "baseUrl": "https://sin-clave.example",
+                "models": ["m"],
+                "configured": false
+            }
+        ]
+    }"#,
+        );
+        assert!(state.contains("sin-clave"), "the fixture grew a provider");
+        let relay = FakeRelay::start("t0k", state, |_| "hecho".into());
+        write_models_fixture(
+            dir.path(),
+            &["m1".to_string()],
+            &format!(
+                "[connection]\nmode = \"direct\"\nserver_url = \"{}\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\n",
+                relay.url
+            ),
+        );
+        store_server_token("t0k");
+
+        let report = models_report(Some(dir.path()), None);
+
+        assert_eq!(report["active"]["connection"], "direct");
+        assert_eq!(report["active"]["provider"], "prueba");
+        assert_eq!(report["active"]["model"], "m1");
+        let ids: Vec<&str> = report["server"]["providers"]
+            .as_array()
+            .expect("the server's providers")
+            .iter()
+            .filter_map(|provider| provider["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["qwencloud", "deepseek"]);
+    }
+
+    /// A key saved with `/key` lives in the auth store, not in a providers
+    /// file: the host runs on it, so the report has to list that provider.
+    #[test]
+    fn a_provider_with_a_stored_key_is_listed() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        write_models_fixture(
+            dir.path(),
+            &["m1".to_string()],
+            "[connection]\nmode = \"direct\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\n",
+        );
+        blazer_common::auth::store_provider_api_key("tui", "opencode-go", "clave-guardada")
+            .expect("the auth store is writable");
+
+        let report = models_report(Some(dir.path()), None);
+
+        let direct = report["direct"].as_array().expect("a list of providers");
+        assert!(
+            direct.iter().any(|entry| entry["id"] == "opencode-go"),
+            "the provider with a stored key is there: {report}"
+        );
+        assert!(!report.to_string().contains("clave-guardada"));
+    }
+
     /// A server that does not answer is a line in the answer, not a failure:
     /// the direct providers are still worth listing.
     #[test]
@@ -6054,7 +6174,8 @@ mod tests {
                 "contextSize": 1000000,
                 "modelContextSizes": {"deepseek-v4.1-flash": 1000000},
                 "modelOutputTokens": {"deepseek-v4.1-flash": 8192},
-                "visionSupported": true
+                "visionSupported": true,
+                "configured": true
             }
         ]
     }"#;
