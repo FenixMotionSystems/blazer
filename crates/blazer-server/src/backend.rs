@@ -442,6 +442,14 @@ pub struct BackendProviderView {
     #[serde(default)]
     pub model_output_tokens: BTreeMap<String, u32>,
     pub model_reasoning_efforts: BTreeMap<String, String>,
+    /// The reasoning-effort ladder each model actually takes, keyed by model id
+    /// — an override when the provider has one, else models.dev, and absent when
+    /// nobody describes the model. The TUI's `/effort` and its profile form read
+    /// this in server mode: the models a server alone carries are missing from
+    /// the client's own copy of the catalogue, and they used to fall back to the
+    /// generic levels.
+    #[serde(default)]
+    pub model_effort_values: BTreeMap<String, Vec<String>>,
     pub vision_supported: bool,
     /// True when ANY of the provider's models supports vision (not just the active
     /// one). Surfaces filter the vision-route provider picker on this.
@@ -1472,6 +1480,7 @@ impl BackendManager {
                 model_context_sizes: runtime.config.model_context_sizes.clone(),
                 model_output_tokens: runtime.config.model_output_tokens.clone(),
                 model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
+                model_effort_values: runtime.config.model_effort_values(),
                 vision_supported: runtime.config.vision_supported_for_active_model(),
                 vision_capable: runtime.config.any_model_supports_vision(),
                 model_metadata_source: runtime.config.model_metadata_source.clone(),
@@ -5467,6 +5476,7 @@ pub(crate) mod tests {
             model_context_sizes: std::collections::BTreeMap::new(),
             model_output_tokens: std::collections::BTreeMap::new(),
             model_reasoning_efforts: std::collections::BTreeMap::new(),
+            model_effort_values: std::collections::BTreeMap::new(),
             vision_supported: false,
             vision_capable: false,
             model_metadata_source: std::collections::BTreeMap::new(),
@@ -5692,6 +5702,58 @@ pub(crate) mod tests {
             .set_model_reasoning_effort("ghost", "alpha-model", Some("high".into()))
             .await
             .is_err());
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The TUI's `/effort` and its profile form need the ladder each model takes
+    /// in server mode too. They only had their own copy of models.dev, which
+    /// knows nothing of the models a server alone carries, so those fell back to
+    /// the generic levels. `/api/backend` now says it, from the same config the
+    /// chosen effort comes from.
+    #[tokio::test]
+    async fn the_backend_view_carries_the_effort_ladder_of_every_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-effort-values.json");
+        let auth_path = unique_temp_path("auth-effort-values.json");
+        let routes_path = unique_temp_path("routes-effort-values.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        let mut alpha = local_provider("Alpha", "alpha-model");
+        alpha.models = vec!["alpha-model".into(), "beta-model".into()];
+        alpha.model_overrides.insert(
+            "beta-model".into(),
+            blazer_common::llm::ModelOverride {
+                effort_values: Some(vec!["low".into(), "max".into()]),
+                ..Default::default()
+            },
+        );
+        config.providers.insert("alpha".into(), alpha);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        let alpha = view.providers.iter().find(|p| p.id == "alpha").unwrap();
+        assert_eq!(
+            alpha.model_effort_values.get("beta-model"),
+            Some(&vec!["low".to_string(), "max".to_string()]),
+            "the ladder of the model that declares one"
+        );
+        assert!(
+            !alpha.model_effort_values.contains_key("alpha-model"),
+            "a model nobody describes stays out of the map: {:?}",
+            alpha.model_effort_values
+        );
+
+        let json = serde_json::to_value(alpha).unwrap();
+        assert!(
+            json.get("modelEffortValues").is_some(),
+            "the wire name the TUI reads: {json}"
+        );
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);

@@ -739,6 +739,25 @@ impl LlmConfig {
         out
     }
 
+    /// The reasoning-effort ladder each model carries in this provider's config,
+    /// keyed by model id — the counterpart of `model_reasoning_efforts`, which
+    /// holds the chosen value. The providers store folds a catalogue ladder into
+    /// `model_overrides[model].effort_values` on the way in, so this is a plain
+    /// read of the config: no catalogue scan, which the snapshot cannot afford
+    /// (it answers every `/api/backend`).
+    pub fn model_effort_values(&self) -> BTreeMap<String, Vec<String>> {
+        let mut out = BTreeMap::new();
+        for (model, over) in &self.model_overrides {
+            let Some(values) = over.effort_values.as_ref() else {
+                continue;
+            };
+            if !values.is_empty() {
+                out.insert(model.clone(), values.clone());
+            }
+        }
+        out
+    }
+
     pub fn any_model_supports_vision(&self) -> bool {
         if self.vision_supported_for_active_model() {
             return true;
