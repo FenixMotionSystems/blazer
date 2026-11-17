@@ -4157,6 +4157,9 @@ pub async fn next_response(stream: &mut dyn AsyncStream) -> Result<Option<Respon
 // Server
 // =============================================================================
 
+/// How long an idle host waits with no client before it closes.
+const IDLE_GRACE: Duration = Duration::from_secs(2);
+
 pub async fn serve(
     paths: RuntimePaths,
     host: Arc<Host>,
@@ -4165,6 +4168,21 @@ pub async fn serve(
 ) -> Result<()> {
     let listener = Listener::bind(&paths)?;
     let clients = Arc::new(AtomicUsize::new(0));
+    // When the last client left (or the host started). An idle host leaves
+    // only after `IDLE_GRACE` without anyone: `ensure_host` connects once and
+    // drops it before sending the real request, and a host that closed in
+    // that gap left the request with no socket (17-11, Windows).
+    let last_client = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+    let quiet_long_enough = {
+        let last_client = Arc::clone(&last_client);
+        move || {
+            last_client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .elapsed()
+                >= IDLE_GRACE
+        }
+    };
     let idle = Arc::new(tokio::sync::Notify::new());
     // The connection tasks also notify when the last client leaves, but an
     // agent can finish while no client is connected: without this watchdog
@@ -4196,7 +4214,11 @@ pub async fn serve(
         // socket can be closed before the host goes: a client that arrives at
         // that point is refused at once — and starts a new host — instead of
         // having its request reset by a host that is already exiting.
-        if idle_seen && host.is_idle() && clients.load(Ordering::SeqCst) == 0 {
+        if idle_seen
+            && host.is_idle()
+            && clients.load(Ordering::SeqCst) == 0
+            && quiet_long_enough()
+        {
             break;
         }
         let accepted = tokio::select! {
@@ -4223,6 +4245,7 @@ pub async fn serve(
         let host = Arc::clone(&host);
         let clients = Arc::clone(&clients);
         let idle = Arc::clone(&idle);
+        let last_client = Arc::clone(&last_client);
         let connection_shutdown = shutdown.clone();
         tokio::spawn(async move {
             if let Err(error) =
@@ -4230,6 +4253,9 @@ pub async fn serve(
             {
                 tracing::debug!("agent host connection ended: {error:#}");
             }
+            *last_client
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = tokio::time::Instant::now();
             clients.fetch_sub(1, Ordering::SeqCst);
             if exit_when_idle && host.is_idle() && clients.load(Ordering::SeqCst) == 0 {
                 // Nothing left to serve: signal the accept loop and let the
@@ -6776,6 +6802,45 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("the host closes once nothing is live and no client remains");
+    }
+
+    /// 17-11, seen on Windows: `ensure_host` connects once to see whether a
+    /// host is there and drops that connection at once; the real request
+    /// connects right after. An idle host saw its last client leave and closed
+    /// in between, so the request found no pipe. A host with nothing to do
+    /// waits a moment without clients before it goes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_host_does_not_close_between_a_probe_and_the_real_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("agentes"));
+        let host = Arc::new(Host::new(3).with_state_dir(dir.path().join("estado")));
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let host = host.clone();
+            let paths = paths.clone();
+            let shutdown = shutdown.clone();
+            async move { serve(paths, host, shutdown, true).await }
+        });
+        for _ in 0..100 {
+            if paths.socket_path().exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        drop(connect(&paths).await.expect("the probe connects"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            connect(&paths).await.is_ok(),
+            "the request right after the probe finds the host"
+        );
+
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("an idle host still closes once nobody comes back")
+            .unwrap()
+            .unwrap();
     }
 
     /// A socket that plays host: one request per connection, and the first
