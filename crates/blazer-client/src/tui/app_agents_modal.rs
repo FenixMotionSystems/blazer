@@ -1145,6 +1145,44 @@ mod tests {
         assert_eq!(m.selected_effort(), None, "and it wraps back to «(inherit)»");
     }
 
+    /// Changing the model changes the ladder: the effort pick starts over on
+    /// «(heredar)» rather than keeping a value the new model may not take.
+    #[test]
+    fn the_effort_options_follow_the_chosen_model() {
+        let mut m = AgentNewModal::new(
+            vec!["plan".into()],
+            vec!["opencode-go".into()],
+            vec![(
+                "opencode-go".into(),
+                vec!["uno".into(), "dos".into()],
+            )],
+        )
+        .with_effort_ladders(vec![(
+            "opencode-go".into(),
+            vec![
+                ("uno".into(), vec!["low".to_string()]),
+                ("dos".into(), vec!["high".to_string(), "max".to_string()]),
+            ],
+        )]);
+        m.provider_index = 1;
+        m.model_index = 1; // "uno"
+        m.focused_field = AgentFormField::ReasoningEffort;
+        m.cycle_dropdown(1);
+        assert_eq!(m.selected_effort().as_deref(), Some("low"));
+
+        m.focused_field = AgentFormField::Model;
+        m.cycle_dropdown(1); // "dos"
+        assert_eq!(
+            m.current_effort_options(),
+            vec![
+                "(inherit)".to_string(),
+                "high".to_string(),
+                "max".to_string()
+            ]
+        );
+        assert_eq!(m.selected_effort(), None, "back to «(heredar)»");
+    }
+
     /// A model the catalogue says nothing about still gets a selector instead
     /// of a box to type a word nobody can guess.
     #[test]
