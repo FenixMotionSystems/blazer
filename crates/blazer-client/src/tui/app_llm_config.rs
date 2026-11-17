@@ -826,6 +826,25 @@ impl App {
             })
             .unwrap_or_default()
     }
+
+    /// The generation settings of the connection's own file (`primary`), plus
+    /// every `[agents.*]` profile in `profiles_file` — where `/agents` saves
+    /// them. On a name in both, the saved profile wins: it is the one the
+    /// person edits. Reading `primary` alone left a profile created in this
+    /// very TUI unknown to its own agent (17-11).
+    pub(crate) fn generation_config_with_profiles(
+        primary: Option<&std::path::Path>,
+        profiles_file: &std::path::Path,
+    ) -> blazer_core::UserAgentGenerationConfig {
+        let mut generation = primary
+            .map(Self::generation_config_from_toml)
+            .unwrap_or_default();
+        if primary != Some(profiles_file) {
+            let saved = Self::generation_config_from_toml(profiles_file);
+            generation.profiles.extend(saved.profiles);
+        }
+        generation
+    }
 }
 
 /// The wire format a config's `api_format` names.
@@ -844,6 +863,38 @@ pub(super) fn provider_kind_for_api_format(format: &str) -> ProviderKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 17-11: the coordinator answered «unknown profile 'barato'». `/agents`
+    /// saves profiles in `~/.blazer/config.toml`, but a direct-mode TUI built
+    /// its agent from `~/.blazer/client.toml` alone, so the profile Javiju
+    /// had just saved was invisible to the TUI that saved it.
+    #[test]
+    fn the_profiles_saved_by_the_agents_form_reach_the_agent() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let blazer = home.path().join(".blazer");
+        std::fs::create_dir_all(&blazer).unwrap();
+        let client = blazer.join("client.toml");
+        std::fs::write(
+            &client,
+            "[connection]\nmode = \"direct\"\n\n[agents.viejo]\nbase = \"explore\"\n\n[agents.repetido]\nbase = \"explore\"\n",
+        )
+        .unwrap();
+        let saved = blazer.join("config.toml");
+        std::fs::write(
+            &saved,
+            "[agents.barato]\nbase = \"execute\"\nprovider = \"opencode-go\"\nmodel = \"deepseek-v4.1-flash\"\n\n[agents.repetido]\nbase = \"execute\"\n",
+        )
+        .unwrap();
+
+        let generation = App::generation_config_with_profiles(Some(&client), &saved);
+
+        assert!(generation.profiles.contains_key("barato"), "{:?}", generation.profiles.keys());
+        assert!(generation.profiles.contains_key("viejo"), "the connection file's own still count");
+        assert_eq!(
+            generation.profiles["repetido"].base, "execute",
+            "on a name in both, the one /agents saved wins"
+        );
+    }
 
     fn llm() -> ResolvedLlmConfig {
         ResolvedLlmConfig {

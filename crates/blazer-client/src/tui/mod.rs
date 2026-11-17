@@ -1959,10 +1959,10 @@ impl App {
                     find_client_config_path()
                         .or_else(|| dirs::home_dir().map(|h| h.join(".blazer").join("config.toml")))
                 };
-                config_path
-                    .as_deref()
-                    .map(|p| App::generation_config_from_toml(p))
-                    .unwrap_or_default()
+                App::generation_config_with_profiles(
+                    config_path.as_deref(),
+                    &crate::tui::agents_config_io::config_path(),
+                )
             })
             .server_tool_base_url(server_tool_base_url.clone())
             .server_auth_token(server_auth_token)
