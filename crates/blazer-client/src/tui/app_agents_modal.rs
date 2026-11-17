@@ -5,6 +5,7 @@ use super::agents_config_io::{
     load_profiles_from_path, profile_identifier, profile_name_problem, remove_profile_from_path,
     update_profile_in_path, AgentsConfigError, NameProblem, NewProfile, ProfileEntry,
 };
+use super::list_filter::{edit_filter, FilterEdit};
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
 use crate::tui::i18n;
@@ -247,6 +248,36 @@ impl App {
                 modal.move_down();
             }
         }
+        true
+    }
+
+    /// Narrow the list with what is being typed, the way every other picker
+    /// works. The single-letter actions (`n`, `d`, `e`) keep their meaning only
+    /// while nothing has been typed: once a filter is running every letter
+    /// belongs to it — otherwise typing a profile called «desktop» would delete
+    /// one. Backspace empties the filter and hands the keys back.
+    pub(super) fn update_agents_list_filter(
+        &mut self,
+        push: Option<char>,
+        backspace: bool,
+    ) -> bool {
+        let Some(super::modals::AppModal::AgentsList(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let Some(edit) = FilterEdit::from_keys(push, backspace) else {
+            return false;
+        };
+        if modal.filter.is_empty() {
+            if let FilterEdit::Push(key) = edit {
+                if matches!(key, 'n' | 'N' | 'd' | 'D' | 'e' | 'E') {
+                    return false;
+                }
+            }
+        }
+        if !edit_filter(&mut modal.filter, edit) {
+            return false;
+        }
+        modal.settle();
         true
     }
 
@@ -1657,6 +1688,118 @@ mod tests {
             )],
             "the ladder the server resolved, not the local catalogue's silence"
         );
+    }
+
+    fn agents_list_app(names: Vec<&str>) -> super::App {
+        let mut app = super::App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let profiles = names
+            .iter()
+            .map(|name| super::super::agents_config_io::ProfileEntry {
+                name: name.to_string(),
+                display_name: None,
+                base: "plan".into(),
+                provider: Some("opencode-go".into()),
+                model: Some("mimo-v3".into()),
+                description: None,
+            })
+            .collect();
+        app.modal = Some(super::super::modals::AppModal::AgentsList(
+            AgentsListModal::new(profiles),
+        ));
+        app
+    }
+
+    /// Typing narrows the list, the way every other picker in the TUI does:
+    /// the same keys, the same "all the words, in any field" rule.
+    #[test]
+    fn typing_in_the_list_narrows_it_and_the_cursor_lands_on_a_match() {
+        let mut app = agents_list_app(vec!["oraculo", "revisor", "plan-b"]);
+        assert!(app.update_agents_list_filter(Some('r'), false));
+        assert!(app.update_agents_list_filter(Some('e'), false));
+
+        let Some(super::AppModal::AgentsList(modal)) = app.modal.as_ref() else {
+            panic!("the list is still open");
+        };
+        assert_eq!(modal.visible(), vec![1], "only «revisor» survives «re»");
+        assert_eq!(modal.selected, 1, "and the cursor sits on it");
+        assert_eq!(modal.selected_name().as_deref(), Some("revisor"));
+    }
+
+    /// `n`, `d` and `e` keep their meaning while nothing has been typed, and
+    /// stop being actions once a filter is running — otherwise typing a name
+    /// with a «d» in it would delete a profile.
+    #[test]
+    fn the_list_actions_keep_their_keys_until_a_filter_starts() {
+        let mut app = agents_list_app(vec!["oraculo", "revisor"]);
+        assert!(
+            !app.update_agents_list_filter(Some('d'), false),
+            "a bare «d» is still the delete key"
+        );
+        assert!(app.agents_list_action('d'));
+        assert!(
+            matches!(app.modal, Some(super::AppModal::AgentDeleteConfirm { .. })),
+            "the confirmation is open"
+        );
+
+        let mut app = agents_list_app(vec!["oraculo", "revisor"]);
+        assert!(app.update_agents_list_filter(Some('r'), false));
+        assert!(
+            app.update_agents_list_filter(Some('d'), false),
+            "with a filter running, «d» types into it"
+        );
+        let Some(super::AppModal::AgentsList(modal)) = app.modal.as_ref() else {
+            panic!("nothing was deleted: the letter went into the filter");
+        };
+        assert_eq!(modal.filter, "rd");
+    }
+
+    /// Backspace takes the filter back down; once it is empty the
+    /// single-letter keys are actions again.
+    #[test]
+    fn emptying_the_filter_gives_the_action_keys_back() {
+        let mut app = agents_list_app(vec!["oraculo"]);
+        app.update_agents_list_filter(Some('o'), false);
+        assert!(app.update_agents_list_filter(None, true));
+
+        let Some(super::AppModal::AgentsList(modal)) = app.modal.as_ref() else {
+            panic!("the list is still open");
+        };
+        assert!(modal.filter.is_empty());
+        assert!(
+            !app.update_agents_list_filter(Some('n'), false),
+            "«n» is the new-profile key again"
+        );
+    }
+
+    /// The rows the filter leaves out are not drawn, and what was typed shows
+    /// in the box.
+    #[test]
+    fn the_list_draws_only_what_the_filter_lets_through() {
+        let mut app = agents_list_app(vec!["oraculo", "revisor"]);
+        app.update_agents_list_filter(Some('r'), false);
+        app.update_agents_list_filter(Some('e'), false);
+
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 30)).unwrap();
+        terminal
+            .draw(|f| crate::tui::modals::render_agents_list_modal(f, &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(screen.contains("revisor"), "the match is there:\n{screen}");
+        assert!(
+            !screen.contains("oraculo"),
+            "the filtered-out row is gone:\n{screen}"
+        );
+        assert!(screen.contains("Filtrar"), "and the box says what it is:\n{screen}");
     }
 
     #[test]

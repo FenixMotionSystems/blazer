@@ -215,7 +215,12 @@ impl AgentFormField {
 #[derive(Clone, Debug)]
 pub struct AgentsListModal {
     pub profiles: Vec<ProfileEntry>,
+    /// Index into `profiles`, always one of the rows the filter leaves visible.
     pub selected: usize,
+    /// What has been typed to narrow the list: every space-separated word has
+    /// to appear somewhere in the row (name, base, provider or model), the same
+    /// rule the other pickers follow.
+    pub filter: String,
     /// Optional message shown in the footer (e.g. "Profile 'x' created at ...").
     pub status: Option<String>,
 }
@@ -225,23 +230,77 @@ impl AgentsListModal {
         Self {
             profiles,
             selected: 0,
+            filter: String::new(),
             status: None,
         }
     }
 
+    /// The rows the filter lets through, in order.
+    pub fn visible(&self) -> Vec<usize> {
+        let fragments: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, profile)| {
+                let haystack = format!(
+                    "{} {} {} {} {}",
+                    profile.display(),
+                    profile.name,
+                    profile.base,
+                    profile.provider.as_deref().unwrap_or_default(),
+                    profile.model.as_deref().unwrap_or_default(),
+                )
+                .to_lowercase();
+                fragments.iter().all(|fragment| haystack.contains(fragment))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Put the cursor back on a row the filter leaves visible: the first one
+    /// when what it pointed at is gone.
+    pub fn settle(&mut self) {
+        let visible = self.visible();
+        if !visible.contains(&self.selected) {
+            self.selected = visible.first().copied().unwrap_or(0);
+        }
+    }
+
     pub fn move_up(&mut self) {
-        if self.selected > 0 {
-            self.selected -= 1;
+        let visible = self.visible();
+        if let Some(previous) = visible
+            .iter()
+            .position(|index| *index == self.selected)
+            .and_then(|position| position.checked_sub(1))
+            .and_then(|position| visible.get(position))
+        {
+            self.selected = *previous;
+        } else if let Some(first) = visible.first() {
+            self.selected = *first;
         }
     }
 
     pub fn move_down(&mut self) {
-        if self.selected + 1 < self.profiles.len() {
-            self.selected += 1;
+        let visible = self.visible();
+        if let Some(next) = visible
+            .iter()
+            .position(|index| *index == self.selected)
+            .and_then(|position| visible.get(position + 1))
+        {
+            self.selected = *next;
         }
     }
 
+    /// The profile under the cursor, or nothing when the filter hid every row:
+    /// an action must never land on a profile nobody can see.
     pub fn selected_name(&self) -> Option<String> {
+        if !self.visible().contains(&self.selected) {
+            return None;
+        }
         self.profiles.get(self.selected).map(|p| p.name.clone())
     }
 }
@@ -4261,6 +4320,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
+            Constraint::Length(3),
             Constraint::Min(0),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -4282,12 +4342,33 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         chunks[0],
     );
 
-    let items: Vec<ListItem> = modal
-        .profiles
+    // The same filter box every picker has, so typing works here too.
+    f.render_widget(
+        Paragraph::new(modal.filter.clone())
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} ", t("agent-form-list-filter")))
+                    .border_style(Style::default().fg(theme.primary)),
+            )
+            .style(Style::default().fg(theme.fg)),
+        chunks[1],
+    );
+
+    let visible = modal.visible();
+    if visible.is_empty() && !modal.filter.trim().is_empty() {
+        f.render_widget(
+            Paragraph::new(t("agent-form-list-no-match"))
+                .style(Style::default().fg(theme.fg_dim)),
+            chunks[2],
+        );
+    }
+
+    let items: Vec<ListItem> = visible
         .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let is_selected = i == modal.selected;
+        .map(|index| {
+            let p = &modal.profiles[*index];
+            let is_selected = *index == modal.selected;
             let row_style = if is_selected {
                 Style::default().bg(theme.primary).fg(theme.bg)
             } else {
@@ -4313,18 +4394,21 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         })
         .collect();
 
-    let mut state = ListState::default().with_selected(Some(modal.selected));
-    f.render_stateful_widget(List::new(items), chunks[1], &mut state);
+    let highlight = visible
+        .iter()
+        .position(|index| *index == modal.selected);
+    let mut state = ListState::default().with_selected(highlight);
+    f.render_stateful_widget(List::new(items), chunks[2], &mut state);
 
     let status_text = modal.status.clone().unwrap_or_default();
     f.render_widget(
         Paragraph::new(status_text).style(Style::default().fg(theme.accent)),
-        chunks[2],
+        chunks[3],
     );
 
     f.render_widget(
         Paragraph::new(t("agent-form-list-footer")).style(Style::default().fg(theme.fg_dim)),
-        chunks[3],
+        chunks[4],
     );
 }
 
