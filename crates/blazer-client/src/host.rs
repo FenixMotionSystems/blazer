@@ -3633,6 +3633,14 @@ pub struct Listener {
     path: PathBuf,
     #[cfg(windows)]
     name: String,
+    /// The pipe instance waiting for the next client. There is always one:
+    /// it is created in `bind` and replaced in `accept` *before* the connected
+    /// one is handed over. Creating it inside `accept` left the pipe with no
+    /// listening instance while a client was being served — and with none at
+    /// all whenever the serve loop dropped a pending `accept` — so a client
+    /// arriving then got ERROR_PIPE_BUSY (231) or "not found" (17-11, Windows).
+    #[cfg(windows)]
+    next: tokio::sync::Mutex<tokio::net::windows::named_pipe::NamedPipeServer>,
 }
 
 impl Listener {
@@ -3665,13 +3673,23 @@ impl Listener {
         }
         #[cfg(windows)]
         {
+            use tokio::net::windows::named_pipe::ServerOptions;
             let _ = paths;
+            let name = windows_pipe_name();
+            let first = ServerOptions::new()
+                .first_pipe_instance(false)
+                .create(&name)
+                .with_context(|| format!("no se pudo crear la tubería {name}"))?;
             Ok(Self {
-                name: windows_pipe_name(),
+                name,
+                next: tokio::sync::Mutex::new(first),
             })
         }
     }
 
+    /// Cancel-safe: the serve loop drops this future every time it looks at
+    /// whether to leave. On Windows the waiting instance stays in `next`
+    /// across that, so the pipe never stops existing while the host is up.
     pub async fn accept(&self) -> Result<Box<dyn AsyncStream>> {
         #[cfg(unix)]
         {
@@ -3681,11 +3699,15 @@ impl Listener {
         #[cfg(windows)]
         {
             use tokio::net::windows::named_pipe::ServerOptions;
-            let server = ServerOptions::new()
+            let mut next = self.next.lock().await;
+            next.connect().await?;
+            // The replacement listens before the connected instance leaves, so
+            // a client arriving while this one is served finds a free instance.
+            let fresh = ServerOptions::new()
                 .first_pipe_instance(false)
                 .create(&self.name)?;
-            server.connect().await?;
-            Ok(Box::new(server))
+            let connected = std::mem::replace(&mut *next, fresh);
+            Ok(Box::new(connected))
         }
     }
 }
@@ -3713,9 +3735,29 @@ pub async fn connect(paths: &RuntimePaths) -> Result<Box<dyn AsyncStream>> {
     {
         use tokio::net::windows::named_pipe::ClientOptions;
         let _ = paths;
-        let stream = ClientOptions::new().open(windows_pipe_name())?;
-        Ok(Box::new(stream))
+        // Every instance can be busy for a moment (another client connected
+        // just now); Windows says so with ERROR_PIPE_BUSY and the documented
+        // answer is to try again shortly. Anything else is the real error.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match ClientOptions::new().open(windows_pipe_name()) {
+                Ok(stream) => return Ok(Box::new(stream)),
+                Err(error)
+                    if pipe_busy(&error) && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
+}
+
+/// ERROR_PIPE_BUSY: the pipe exists but none of its instances is free.
+#[cfg(any(windows, test))]
+fn pipe_busy(error: &std::io::Error) -> bool {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    error.raw_os_error() == Some(ERROR_PIPE_BUSY)
 }
 
 async fn read_request_line(stream: &mut dyn AsyncStream) -> Result<Option<String>> {
@@ -4449,6 +4491,15 @@ async fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 17-11, Windows: a client that finds every pipe instance busy waits and
+    /// tries again; only ERROR_PIPE_BUSY means that, not any other failure.
+    #[test]
+    fn only_error_pipe_busy_counts_as_a_busy_pipe() {
+        assert!(pipe_busy(&std::io::Error::from_raw_os_error(231)));
+        assert!(!pipe_busy(&std::io::Error::from_raw_os_error(2)));
+        assert!(!pipe_busy(&std::io::Error::other("otro")));
+    }
     use serde_json::json;
     use std::future::Future;
     use std::pin::Pin;
