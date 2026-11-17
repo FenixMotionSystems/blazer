@@ -1253,7 +1253,7 @@ impl App {
             }
             SyncCommand::Apiformat => {
                 let msg = match parts.get(1).copied() {
-                    Some(fmt) if matches!(fmt.to_lowercase().as_str(), "openai" | "anthropic") => {
+                    Some(fmt) if matches!(fmt.to_lowercase().as_str(), "openai" | "anthropic" | "responses") => {
                         let fmt_lower = fmt.to_lowercase();
                         match self.update_client_connection(|connection| {
                             connection.api_format = Some(fmt_lower.clone());
@@ -1274,8 +1274,10 @@ impl App {
                         crate::tr!(self, "apiformat-unknown", format = other).to_string()
                     }
                     None => {
-                        let current = self.resolved_api_format_snapshot();
-                        crate::tr!(self, "apiformat-current", format = current).to_string()
+                        // The values are a closed list: show them instead of
+                        // pretending a status line is an answer.
+                        self.open_api_format_picker();
+                        String::new()
                     }
                 };
                 self.push_system_message(msg);
@@ -1324,13 +1326,23 @@ impl App {
             }
             SyncCommand::Permissions => {
                 let args = parts[1..].join(" ");
-                let m = self.permissions_command(&args);
-                self.push_system_message(m);
+                if args.trim().is_empty() {
+                    // The rules in place; picking one changes its list.
+                    self.open_permission_picker();
+                } else {
+                    let m = self.permissions_command(&args);
+                    self.push_system_message(m);
+                }
             }
             SyncCommand::Extras => {
                 let args = parts[1..].join(" ");
-                let m = self.extras_command(&args);
-                self.push_system_message(m);
+                if args.trim().is_empty() {
+                    // Which connector, with its state — and the on/off after it.
+                    self.open_extras_picker();
+                } else {
+                    let m = self.extras_command(&args);
+                    self.push_system_message(m);
+                }
             }
             SyncCommand::Cost => match parts.get(1).copied() {
                 // The export stays a one-line answer; everything else is the

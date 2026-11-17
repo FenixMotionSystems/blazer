@@ -47,13 +47,11 @@ fn mode_str(mode: ToolMode) -> &'static str {
 }
 
 impl App {
-    /// One line: which mode this model will use and where the answer came
-    /// from. `None` model means there is nothing to describe.
-    pub(super) fn toolmode_status(&self) -> String {
+    /// The mode this model will use and where the answer came from, without the
+    /// sentence around it. `None` when there is no model to talk about.
+    fn toolmode_resolution(&self) -> Option<(String, ToolMode, String)> {
         let lang = &self.lang;
-        let Some(model) = self.active_model_name() else {
-            return i18n::t_simple(lang, "toolmode-no-model").to_string();
-        };
+        let model = self.active_model_name()?;
         let (mode, why) = if self.resolved_connection_mode_snapshot() == "server" {
             let state = self.server_backend_state.as_ref();
             let provider_id = self
@@ -98,6 +96,16 @@ impl App {
         } else {
             self.direct_toolmode_reason(&model)
         };
+        Some((model, mode, why))
+    }
+
+    /// One line: which mode this model will use and where the answer came
+    /// from. `None` model means there is nothing to describe.
+    pub(super) fn toolmode_status(&self) -> String {
+        let lang = &self.lang;
+        let Some((model, mode, why)) = self.toolmode_resolution() else {
+            return i18n::t_simple(lang, "toolmode-no-model").to_string();
+        };
         let mode = i18n::t_simple(lang, mode_key(mode)).to_string();
         i18n::t(
             lang,
@@ -105,6 +113,12 @@ impl App {
             &[("model", &model), ("mode", &mode), ("why", &why)],
         )
         .to_string()
+    }
+
+    /// The mode in force, without the sentence around it — what the `/toolmode`
+    /// selector marks as the current one.
+    pub(super) fn current_tool_mode(&self) -> Option<ToolMode> {
+        self.toolmode_resolution().map(|(_, mode, _)| mode)
     }
 
     fn direct_toolmode_reason(&self, model: &str) -> (ToolMode, String) {
@@ -188,8 +202,11 @@ impl App {
             }
         };
         let ToolModeCommand::Set(mode) = command else {
+            // The line says where the mode comes from; the selector offers the
+            // three it could be, with the one in force marked.
             let message = self.toolmode_status();
             self.push_system_message(message);
+            self.open_toolmode_picker();
             return;
         };
 

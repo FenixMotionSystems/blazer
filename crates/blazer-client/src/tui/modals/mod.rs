@@ -2177,6 +2177,45 @@ pub struct EffortPickerModal {
     pub filtered_indices: Vec<usize>,
     pub filter: String,
     pub selected: usize,
+    /// What the choice means. The same modal — frame, filter and keys — serves
+    /// `/effort` and the orders whose argument is a closed list; this says which
+    /// one asked, and so what to do with the answer.
+    pub kind: EffortPickerKind,
+}
+
+/// What a borrowed `/effort` selector is choosing between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffortPickerKind {
+    /// `/effort`: the reasoning ladder of the active model.
+    Effort,
+    /// `/toolmode`: how the model is asked for tool calls.
+    ToolMode,
+    /// `/apiformat`: the wire format the connection speaks.
+    ApiFormat,
+    /// `/extras`: which connector. Its options follow `CONNECTORS` in order.
+    ExtrasConnector,
+    /// `/extras <id>`: that connector's on/off value.
+    ExtrasToggle { id: String },
+    /// `/permisos`: which rule. `entries` runs parallel to `options`.
+    PermissionRule { entries: Vec<PermissionRuleEntry> },
+    /// `/permisos <regla>`: which list that rule belongs to.
+    PermissionKind { level: PermissionLevel, rule: String },
+}
+
+/// The two files permission rules live in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionLevel {
+    User,
+    Project,
+}
+
+/// One rule the `/permisos` selector can move, with where it lives and which
+/// list it is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionRuleEntry {
+    pub level: PermissionLevel,
+    pub rule: String,
+    pub kind: blazer_common::permission_rules::RuleKind,
 }
 
 #[derive(Clone)]
@@ -3093,6 +3132,7 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(50, 45, f.area());
     app.modal_rendered_area = Some(area);
+    let lang = app.lang.clone();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::EffortPicker(m)) => m,
@@ -3101,17 +3141,21 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(
-        modal.title.clone(),
-        &[
-            ("escribe", "filtrar"),
-            ("↑↓", "mover"),
-            ("Enter", "elegir"),
-            ("Esc", "cerrar"),
-        ],
-        area.width,
-        theme,
-    );
+    // The legend in the language of the TUI: this modal now serves `/toolmode`,
+    // `/apiformat`, `/extras` and `/permisos` too, so a Spanish-only legend
+    // would be the whole interface of those orders.
+    let t = |key: &str| i18n::t_simple(&lang, key).to_string();
+    let legend = [
+        (t("picker-hint-type"), t("picker-hint-filter")),
+        ("↑↓".to_string(), t("picker-hint-move")),
+        ("Enter".to_string(), t("picker-hint-choose")),
+        ("Esc".to_string(), t("picker-hint-close")),
+    ];
+    let hints: Vec<Hint> = legend
+        .iter()
+        .map(|(key, label)| (key.as_str(), label.as_str()))
+        .collect();
+    let block = hints::picker_block(modal.title.clone(), &hints, area.width, theme);
 
     f.render_widget(block, area);
 

@@ -555,6 +555,7 @@ impl App {
             options,
             filter: String::new(),
             selected: 0,
+            kind: EffortPickerKind::Effort,
         }));
         self.modal_scroll = 0;
         "Selector de effort abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.".into()
@@ -624,7 +625,17 @@ impl App {
         true
     }
 
+    /// Enter in the borrowed selector. `/effort` keeps its own handler; the
+    /// orders that borrow the widget dispatch from `confirm_choice_picker`.
     pub(super) fn confirm_effort_picker(&mut self) -> bool {
+        match self.modal.as_ref() {
+            Some(AppModal::EffortPicker(_)) => self.confirm_choice_picker(),
+            _ => false,
+        }
+    }
+
+    /// `/effort`'s own answer: set the reasoning effort of the active model.
+    pub(super) fn confirm_effort_choice(&mut self) -> bool {
         let Some(AppModal::EffortPicker(modal)) = self.modal.as_ref() else {
             return false;
         };

@@ -18,6 +18,7 @@ pub mod i18n;
 mod agents_config_io;
 mod animation;
 mod app_agents_modal;
+mod app_choices;
 mod app_chatgpt_direct;
 mod app_chatgpt_modal;
 mod app_click;
