@@ -129,27 +129,17 @@ impl App {
                 } else {
                     &workloads.direct
                 };
-                for (i, slot) in modal.rows.iter().enumerate() {
+                let rows = modal.rows.clone();
+                for (i, slot) in rows.iter().enumerate() {
                     let Some(pref) = entries.get(slot.as_str()) else {
                         continue;
                     };
-                    if let Some(provider) = pref.provider.as_deref() {
-                        if let Some(pos) =
-                            modal.provider_options[i].iter().position(|p| p == provider)
-                        {
-                            modal.provider_index[i] = pos;
-                        }
-                    }
-                    if let Some(model) = pref.model.as_deref() {
-                        let options = modal.current_model_options_for(i);
-                        if let Some(pos) = options.iter().position(|m| m == model) {
-                            modal.model_index[i] = pos;
-                        } else {
-                            // Not in the cached list (renamed upstream, or the
-                            // provider was never refreshed) — free text keeps
-                            // the stored value visible and re-saveable.
-                            modal.model_text[i] = model.to_string();
-                        }
+                    // One path for the prefill and for what the pickers leave
+                    // behind: a saved model the provider no longer lists stays
+                    // as one more option instead of being shown as «(heredado)»
+                    // and dropped on the next save.
+                    if pref.provider.is_some() || pref.model.is_some() {
+                        modal.set_row(i, pref.provider.as_deref(), pref.model.as_deref());
                     }
                 }
             }
@@ -452,6 +442,60 @@ mod tests {
             "the provider behind the stored key is offered: {:?}",
             modal.provider_options
         );
+    }
+
+    /// A saved model the provider's list no longer has (renamed upstream, or a
+    /// list that was never refreshed) used to be held as free text while the
+    /// cell drew the dropdown — so the row read «(heredado)» and the next save
+    /// threw the model away. It is one more option of the row's selector now,
+    /// the same way the agent form keeps a saved model.
+    #[test]
+    fn a_saved_model_the_provider_no_longer_lists_stays_in_the_row() {
+        let options = vec![
+            (
+                vec!["(heredado)".to_string(), "local".to_string()],
+                vec![(
+                    "local".to_string(),
+                    vec!["modelo-nuevo".to_string()],
+                )],
+            ),
+            (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
+        ];
+        let mut modal = TaskModelsModal::new(
+            false,
+            "configuración local de esta TUI".into(),
+            options,
+        );
+
+        modal.set_row(0, Some("local"), Some("modelo-viejo"));
+        assert!(
+            modal.model_is_dropdown_mode_for(0),
+            "the provider does have a list, so the row stays a selector"
+        );
+        assert_eq!(
+            modal.current_model_options_for(0),
+            vec![
+                "(heredado)".to_string(),
+                "modelo-nuevo".to_string(),
+                "modelo-viejo".to_string()
+            ],
+            "the saved model is one more option"
+        );
+        assert_eq!(modal.model_cell(0), "modelo-viejo", "and the row shows it");
+        assert_eq!(
+            modal.selected_model_for(0).as_deref(),
+            Some("modelo-viejo")
+        );
+
+        // A provider with no list at all keeps taking a hand-typed id: the
+        // extra option is not what makes a row a selector.
+        modal.set_row(1, Some("suelto"), Some("inventado"));
+        assert!(!modal.model_is_dropdown_mode_for(1));
+        assert_eq!(modal.model_text[1], "inventado");
+        assert_eq!(modal.selected_model_for(1).as_deref(), Some("inventado"));
     }
 
     #[test]

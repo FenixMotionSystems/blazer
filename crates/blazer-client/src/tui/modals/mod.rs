@@ -787,6 +787,11 @@ pub struct TaskModelsModal {
     /// Per-row free-typed model name, used when the selected provider has no
     /// known model list — same fallback as `AgentNewModal`.
     pub model_text: Vec<String>,
+    /// Per-row saved model the provider's list does not contain, kept as one
+    /// more option of the row's selector for the same reason as
+    /// `AgentNewModal::model_extra`: otherwise the row read «(heredado)» and
+    /// the next save dropped the model.
+    pub model_extra: Vec<Option<String>>,
     pub provider_options: Vec<Vec<String>>,
     pub models_by_provider: Vec<Vec<(String, Vec<String>)>>,
     pub is_server: bool,
@@ -818,6 +823,7 @@ impl TaskModelsModal {
             provider_index: vec![0; n],
             model_index: vec![0; n],
             model_text: vec![String::new(); n],
+            model_extra: vec![None; n],
             provider_options,
             models_by_provider,
             is_server,
@@ -853,6 +859,9 @@ impl TaskModelsModal {
         // an unrelated model (same reasoning as `AgentNewModal::cycle_dropdown`).
         self.model_index[self.selected] = 0;
         self.model_text[self.selected].clear();
+        if let Some(extra) = self.model_extra.get_mut(self.selected) {
+            *extra = None;
+        }
     }
 
     /// Backspace on a row: back to `(heredado)` — nothing is destroyed, the
@@ -861,6 +870,9 @@ impl TaskModelsModal {
         self.provider_index[self.selected] = 0;
         self.model_index[self.selected] = 0;
         self.model_text[self.selected].clear();
+        if let Some(extra) = self.model_extra.get_mut(self.selected) {
+            *extra = None;
+        }
     }
 
     /// Type into the model cell, only when the selected provider has no cached
@@ -896,7 +908,13 @@ impl TaskModelsModal {
 
     pub fn current_model_options_for(&self, row: usize) -> Vec<String> {
         let provider = self.provider_for(row);
-        self.model_options_for_provider(row, provider.as_deref())
+        let mut out = self.model_options_for_provider(row, provider.as_deref());
+        if let Some(extra) = self.model_extra.get(row).and_then(Option::as_deref) {
+            if !out.iter().any(|option| option == extra) {
+                out.push(extra.to_string());
+            }
+        }
+        out
     }
 
     /// The model list a row would offer for `provider` (`None` = inherited),
@@ -914,8 +932,9 @@ impl TaskModelsModal {
     }
 
     /// Put a provider and a model into a row, the way a borrow of the pickers
-    /// leaves it. `model` that is not in the provider's cached list becomes
-    /// free text, as a hand-typed id always was.
+    /// leaves it. `model` that is not in the provider's cached list becomes one
+    /// more option of the selector when the provider has a list, and free text
+    /// when it does not — the same two cases as `AgentNewModal::set_model`.
     pub fn set_row(&mut self, row: usize, provider: Option<&str>, model: Option<&str>) {
         let Some(providers) = self.provider_options.get(row) else {
             return;
@@ -925,10 +944,17 @@ impl TaskModelsModal {
             .unwrap_or(0);
         self.model_index[row] = 0;
         self.model_text[row].clear();
+        if let Some(extra) = self.model_extra.get_mut(row) {
+            *extra = None;
+        }
         if let Some(model) = model {
             let offered = self.model_options_for_provider(row, provider);
             match offered.iter().position(|id| id == model) {
                 Some(position) => self.model_index[row] = position,
+                None if offered.len() > 1 => {
+                    self.model_extra[row] = Some(model.to_string());
+                    self.model_index[row] = self.current_model_options_for(row).len() - 1;
+                }
                 None => self.model_text[row] = model.to_string(),
             }
         }
