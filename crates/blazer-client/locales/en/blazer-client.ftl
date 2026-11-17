@@ -1769,6 +1769,7 @@ provider-local-saved = Local provider { $provider } saved in { $path }
 provider-local-failed = Could not save the local provider: { $error }
 provider-local-usage = Use /provider local <provider>
 provider-active-direct = Active provider: { $provider }  —  saved in { $path }
+provider-unknown-direct = There is no provider «{ $provider }»: nothing changed. Type /provider to pick from the list.
 provider-save-failed = Could not save the provider: { $error }
 search-direct-mode = In direct mode search tiers are not configured from the TUI yet: the key and the tier come from environment variables. In server mode /search manages them.
 search-tier-failed = Could not change the tier: { $error }

@@ -1168,6 +1168,15 @@ impl App {
                         // request would carry OpenCode's model to OpenAI's
                         // backend on a Kimi environment variable.
                         let is_chatgpt = provider_trimmed == "chatgpt";
+                        // A name nobody knows is a typo or a subcommand that
+                        // does not exist in direct mode (`/provider add`).
+                        // Saving it left the TUI on a provider called «add»,
+                        // with no window for its model (17-11). `custom` is the
+                        // old flexible endpoint and stays allowed.
+                        if catalog.is_none() && !is_chatgpt && provider_trimmed != "custom" {
+                            crate::tr!(self, "provider-unknown-direct", provider = provider_trimmed)
+                                .to_string()
+                        } else {
                         match self.update_client_connection(|connection| {
                             let previous_provider = connection.provider.clone();
                             connection.mode = Some("direct".into());
@@ -1220,6 +1229,7 @@ impl App {
                                 .to_string()
                             }
                             Err(error) => crate::tr!(self, "provider-save-failed", error = error).to_string(),
+                        }
                         }
                     }
                 };
@@ -2269,6 +2279,31 @@ mod localized_command_texts {
         assert!(spanish.contains("modo directo"), "{spanish}");
         assert!(english.contains("direct mode"), "{english}");
         assert_ne!(spanish, english);
+    }
+
+    /// 17-11: `/provider add` in direct mode fell into the catch-all and saved
+    /// «add» as the active provider. Nothing knew that provider, so the TUI
+    /// lost the model's window and showed DeepSeek at 8.2k. A name the catalog
+    /// does not have changes nothing and says so.
+    #[test]
+    fn an_unknown_provider_in_direct_mode_is_refused_and_nothing_is_saved() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.lang = lang_es();
+
+        app.handle_command("/provider add");
+
+        let message = last_message(&app);
+        assert!(message.contains("No existe el proveedor «add»"), "{message}");
+        let saved = std::fs::read_to_string(home.path().join(".blazer").join("client.toml"))
+            .unwrap_or_default();
+        assert!(!saved.contains("\"add\""), "nothing is written: {saved}");
+
+        app.lang = lang_en();
+        app.handle_command("/provider no-existe x");
+        let message = last_message(&app);
+        assert!(message.contains("There is no provider «no-existe»"), "{message}");
     }
 
     #[test]

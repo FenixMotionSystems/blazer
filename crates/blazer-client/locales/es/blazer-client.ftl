@@ -1768,6 +1768,7 @@ provider-local-saved = Provider local { $provider } guardado en { $path }
 provider-local-failed = No se pudo guardar provider local: { $error }
 provider-local-usage = Usa /provider local <provider>
 provider-active-direct = Provider activo: { $provider }  —  guardado en { $path }
+provider-unknown-direct = No existe el proveedor «{ $provider }»: no he cambiado nada. Escribe /provider para elegir de la lista.
 provider-save-failed = No se pudo guardar el provider: { $error }
 search-direct-mode = En modo directo los niveles de búsqueda aún no se configuran desde la TUI: la clave y el nivel salen de las variables de entorno. En modo servidor, /search los gestiona.
 search-tier-failed = No se pudo cambiar el nivel: { $error }
