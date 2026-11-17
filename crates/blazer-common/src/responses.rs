@@ -207,7 +207,10 @@ impl OpenAiResponsesClient {
     pub fn new(config: ProviderConfig) -> Self {
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .user_agent(crate::llm::LLM_USER_AGENT)
+                .build()
+                .unwrap_or_default(),
         }
     }
 

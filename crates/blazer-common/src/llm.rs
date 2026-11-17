@@ -2608,7 +2608,7 @@ async fn fetch_models_inner(
     config: &ProviderConfig,
 ) -> Result<(Vec<String>, std::collections::BTreeMap<String, u32>)> {
     let url = openai_compat_models_url(&config.base_url)?;
-    let http = Client::new();
+    let http = build_llm_http_client();
     let mut request = http.get(&url);
 
     if let Some(api_key) = config
@@ -2887,9 +2887,15 @@ pub struct OpenAiCompatClient {
 fn build_llm_http_client() -> Client {
     Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
+        .user_agent(LLM_USER_AGENT)
         .build()
         .unwrap_or_else(|_| Client::new())
 }
+
+/// How Blazer names itself to model providers. OpenCode Go asks every client
+/// for its own user agent instead of the HTTP library's, and other providers
+/// use it to tell traffic apart too.
+pub const LLM_USER_AGENT: &str = concat!("blazer/", env!("CARGO_PKG_VERSION"));
 
 impl OpenAiCompatClient {
     pub fn new(config: ProviderConfig) -> Self {
@@ -8398,6 +8404,10 @@ mod native_tool_tests {
             !head.contains("x-opencode-session"),
             "the session header must never reach a non-OpenCode endpoint: {head}"
         );
+        // Providers ask clients to name themselves (OpenCode Go monitors
+        // traffic by user agent), so every request says it comes from Blazer.
+        let expected_agent = format!("user-agent: {}", LLM_USER_AGENT.to_ascii_lowercase());
+        assert!(head.contains(&expected_agent), "head: {head}");
     }
 }
 
