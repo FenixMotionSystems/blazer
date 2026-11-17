@@ -252,6 +252,11 @@ pub struct AgentNewModal {
     pub name: String,
     pub base_index: usize,
     pub base_options: Vec<String>,
+    /// A saved base the builtins this binary carries no longer include (renamed
+    /// or dropped since the profile was written). It stays as one more option,
+    /// like `model_extra`, so saving does not silently replace it with the
+    /// first of the list.
+    pub base_extra: Option<String>,
     pub provider_index: usize,
     /// First entry is `"(inherit)"` representing None.
     pub provider_options: Vec<String>,
@@ -317,6 +322,7 @@ impl AgentNewModal {
             name: String::new(),
             base_index: 0,
             base_options,
+            base_extra: None,
             provider_index: 0,
             provider_options: providers,
             runtime_provider_options,
@@ -435,9 +441,7 @@ impl AgentNewModal {
         m.editing = Some(existing.name.clone());
         m.focused_field = AgentFormField::Base;
 
-        if let Some(pos) = m.base_options.iter().position(|b| b == &existing.base) {
-            m.base_index = pos;
-        }
+        m.set_base(&existing.base);
         if let Some(provider) = existing.provider.as_deref() {
             match m.provider_options.iter().position(|p| p == provider) {
                 Some(pos) => m.provider_index = pos,
@@ -481,10 +485,11 @@ impl AgentNewModal {
     pub fn cycle_dropdown(&mut self, delta: isize) -> bool {
         match self.focused_field {
             AgentFormField::Base => {
-                if self.base_options.is_empty() {
+                let options = self.current_base_options();
+                if options.is_empty() {
                     return true;
                 }
-                let n = self.base_options.len() as isize;
+                let n = options.len() as isize;
                 let new = (self.base_index as isize + delta).rem_euclid(n) as usize;
                 self.base_index = new;
                 true
@@ -592,8 +597,45 @@ impl AgentNewModal {
         }
     }
 
-    pub fn selected_base(&self) -> Option<&str> {
-        self.base_options.get(self.base_index).map(String::as_str)
+    pub fn selected_base(&self) -> Option<String> {
+        let options = self.current_base_options();
+        options
+            .get(self.base_index)
+            .or_else(|| options.first())
+            .cloned()
+    }
+
+    /// The builtins this binary carries, plus the base the profile already had
+    /// when that one is not among them.
+    pub fn current_base_options(&self) -> Vec<String> {
+        let mut out = self.base_options.clone();
+        if let Some(extra) = self.base_extra.as_deref() {
+            if !out.iter().any(|option| option == extra) {
+                out.push(extra.to_string());
+            }
+        }
+        out
+    }
+
+    /// Point the Base field at `base`: a listed option, or the saved value as
+    /// one more option when this binary does not have it.
+    fn set_base(&mut self, base: &str) {
+        self.base_index = 0;
+        self.base_extra = None;
+        let base = base.trim();
+        if base.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .base_options
+            .iter()
+            .position(|option| option == base)
+        {
+            self.base_index = pos;
+        } else {
+            self.base_extra = Some(base.to_string());
+            self.base_index = self.current_base_options().len() - 1;
+        }
     }
 
     /// Returns None when `(inherit)` is selected.

@@ -333,10 +333,7 @@ impl App {
             None => profile_identifier(&display_name),
         };
         let display_name = (display_name != name).then_some(display_name);
-        let base = modal
-            .selected_base()
-            .map(str::to_string)
-            .unwrap_or_default();
+        let base = modal.selected_base().unwrap_or_default();
         let provider = modal.selected_provider().map(str::to_string);
         let model = modal.selected_model();
         let description = if modal.description.trim().is_empty() {
@@ -393,7 +390,9 @@ impl App {
                 Some(i18n::t_simple(&self.lang, "agent-error-base-required").to_string());
             return true;
         }
-        if !builtin_agent_names().iter().any(|n| n == &base) {
+        if !builtin_agent_names().iter().any(|n| n == &base)
+            && modal.base_extra.as_deref() != Some(base.as_str())
+        {
             modal.error = Some(
                 i18n::t(
                     &self.lang,
@@ -1070,6 +1069,60 @@ mod tests {
         let options = super::agent_form_options_for(true, &server, None, &[]);
         assert_eq!(options.provider_options, vec!["minimax".to_string()]);
         assert_eq!(options.models_by_provider, server);
+    }
+
+    /// A profile may name a base this binary no longer has. The Base selector
+    /// used to show the first option, and the first Tab+Enter wrote it over the
+    /// saved value. Like a saved model, the saved base becomes one more option.
+    #[test]
+    fn a_saved_base_that_this_binary_does_not_know_stays_selected() {
+        let existing = NewProfile {
+            name: "oraculo".into(),
+            base: "oracle-2025".into(),
+            ..Default::default()
+        };
+        let m = AgentNewModal::new_for_edit(
+            vec!["plan".into(), "review".into()],
+            vec![],
+            vec![],
+            &existing,
+        );
+        assert_eq!(
+            m.current_base_options(),
+            vec![
+                "plan".to_string(),
+                "review".to_string(),
+                "oracle-2025".to_string()
+            ],
+            "the base the profile already has is one more option"
+        );
+        assert_eq!(m.selected_base().as_deref(), Some("oracle-2025"));
+    }
+
+    /// And saving the form back keeps it: the person came to change something
+    /// else, not the base.
+    #[test]
+    fn saving_the_form_keeps_a_base_this_binary_does_not_know() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let path = super::config_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[agents.oraculo]\nbase = \"oracle-2025\"\n").unwrap();
+
+        let mut app = super::App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let existing = NewProfile {
+            name: "oraculo".into(),
+            base: "oracle-2025".into(),
+            ..Default::default()
+        };
+        let mut modal = AgentNewModal::new_for_edit(vec!["plan".into()], vec![], vec![], &existing);
+        modal.description = "otra cosa".into();
+        app.modal = Some(super::super::modals::AppModal::AgentNew(modal));
+
+        assert!(app.agent_new_save(), "the form saves");
+        let saved = super::super::agents_config_io::load_profile_full(&path, "oraculo").unwrap();
+        assert_eq!(saved.description.as_deref(), Some("otra cosa"), "the edit landed");
+        assert_eq!(saved.base, "oracle-2025", "the saved base survives");
     }
 
     /// A profile may name a model the cached catalogue no longer lists (renamed
