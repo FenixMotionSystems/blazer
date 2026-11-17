@@ -3130,7 +3130,10 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(50, 45, f.area());
+    // 70%, like the other pickers: at half of an 80-column terminal the legend
+    // lost "Enter elegir · Esc cerrar", and for the orders that borrow this
+    // modal the legend is the only place their keys are written down.
+    let area = centered_rect(70, 45, f.area());
     app.modal_rendered_area = Some(area);
     let lang = app.lang.clone();
 

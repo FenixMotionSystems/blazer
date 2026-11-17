@@ -566,6 +566,35 @@ mod tests {
         );
     }
 
+    /// The selector's legend speaks the TUI's language: four orders' whole
+    /// interface is this modal now, so a Spanish-only legend would be the whole
+    /// interface too.
+    #[test]
+    fn the_selector_legend_speaks_the_tui_language() {
+        let mut app = app();
+        app.lang = crate::tui::i18n::lang_en();
+        app.handle_command("/apiformat");
+
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
+        terminal
+            .draw(|f| crate::tui::modals::render_effort_picker_modal(f, &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(screen.contains("API format"), "{screen}");
+        assert!(screen.contains("to filter"), "the legend is translated:\n{screen}");
+        assert!(screen.contains("choose"), "{screen}");
+        assert!(!screen.contains("filtrar"), "{screen}");
+    }
+
     fn last_message(app: &App) -> String {
         app.active_session()
             .and_then(|session| session.messages.last())
