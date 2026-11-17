@@ -36,7 +36,7 @@ STOPS (every stop is kept until delivered; none is lost)
 - crashed: the host process died mid-run. The session is kept: agent_send resumes it.
 
 WHILE IT WORKS
-agent_read shows its messages and tool calls a page at a time: its latest lines, or with `since` the lines after the last one you saw. Every `ts` is UTC; `now` in agent_list and agent_read is the same clock, so compare against it, not against your local time. agent_send to a working agent is a steer it reads at its next step; to a stopped agent it is a new turn. agent_list shows every agent with its state, spend and context. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
+agent_read shows its messages and tool calls a page at a time: its latest lines, or with `since` the lines after the last one you saw. Every `ts` is UTC; `now` in agent_list and agent_read is the same clock, so compare against it, not against your local time. agent_send to a working agent is a steer it reads at its next step; to a stopped agent it is a new turn. agent_list shows every agent as one short line — state, provider and model, spend, context used, what it is doing now, and the first line of where it ended — never its report: the report arrives whole with the stop from agent_wait, and agent_read has the agent with it. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
 
 MODES (`mode`)
 auto (default): approves everything except what is always denied. edit: file edits pass, commands ask. ask: every tool asks. plan: reads and plans, changes nothing. yolo: no questions at all. Always denied, in every mode and whatever you answer: `git push`, image and video generation, and what the safety guardrails refuse. Pushing is the person's call.
@@ -514,7 +514,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_list",
-            "description": "List every live and recent headless agent: state, model, folder, spend, context and what it is doing now (or the queue).",
+            "description": "List every live and recent headless agent, one short line each: name, state, provider and model, spend, context used (with the model's window), what it is doing now, when it started and last moved, and the first line of where it ended. The whole report is not here: it comes with the stop from agent_wait, or in agent_read. Also says what the day has cost (spend_today_usd, null when the ledger could not be read, and spend_today_unpriced for the calls nobody could price) and `now` (UTC, the clock every ts uses).",
             "inputSchema": {"type": "object", "properties": {}}
         }),
         json!({
@@ -664,20 +664,61 @@ fn read_page(mut events: Vec<TraceRecord>, since: Option<u64>, limit: usize) -> 
 /// not the same as a day that cost nothing. `spend_today_unpriced` counts the
 /// calls nobody could price — they are not in the total, so a nonzero count
 /// means the real figure is higher.
+///
+/// Each agent is one short line, never its report: five agents carrying their
+/// whole reports answered 122 KB, more than a tool call can hold (18-11). The
+/// report itself comes with the stop from `agent_wait`, or from `agent_read`.
 fn agent_list_answer(
     agents: Vec<crate::agents_proto::AgentSummary>,
     max_concurrent: usize,
     spend_today_usd: Option<f64>,
     spend_today_unpriced: u64,
 ) -> String {
+    let listed: Vec<Value> = agents.iter().map(list_line).collect();
     json!({
         "now": now_utc(),
-        "agents": agents,
+        "agents": listed,
         "max_concurrent": max_concurrent,
         "spend_today_usd": spend_today_usd,
         "spend_today_unpriced": spend_today_unpriced,
     })
     .to_string()
+}
+
+/// One agent as `agent_list` shows it: where it stands, not what it said.
+fn list_line(agent: &crate::agents_proto::AgentSummary) -> Value {
+    json!({
+        "name": agent.name,
+        "status": agent.status,
+        "provider": agent.provider,
+        "model": agent.model,
+        "cost_usd": agent.cost_usd,
+        "context_tokens": agent.context_tokens,
+        "context_window": agent.context_window,
+        "current": agent.current,
+        "started_at": agent.started_at,
+        "updated_at": agent.updated_at,
+        "ending": agent
+            .report
+            .as_ref()
+            .and_then(|report| ending_line(&report.response)),
+    })
+}
+
+/// How much of a report's first line the list shows.
+const ENDING_MAX: usize = 200;
+
+/// The first line of a report, cut at [`ENDING_MAX`] characters: enough to
+/// know how it ended without carrying the report. `None` when there is
+/// nothing worth showing.
+fn ending_line(response: &str) -> Option<String> {
+    let first = response.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if first.chars().count() <= ENDING_MAX {
+        return Some(first.to_string());
+    }
+    let mut cut: String = first.chars().take(ENDING_MAX - 1).collect();
+    cut.push('…');
+    Some(cut)
 }
 
 /// The host's timestamps are UTC. Saying what time it is now, in the same
@@ -852,6 +893,124 @@ mod tests {
             tool: None,
             text: format!("línea {seq}"),
         }
+    }
+
+    /// A finished agent as `list` sees it, carrying the report that used to
+    /// travel whole: five such agents answered 122 KB, more than a tool call
+    /// can carry (18-11).
+    fn finished_agent(name: &str, report: &str) -> crate::agents_proto::AgentSummary {
+        crate::agents_proto::AgentSummary {
+            name: name.into(),
+            session_id: format!("sesión-{name}"),
+            status: "finished".into(),
+            model: Some("deepseek-v4.1-flash".into()),
+            provider: Some("opencode-go".into()),
+            cwd: "/home/user/proyectos/blazer".into(),
+            mode: "auto".into(),
+            origin: "mcp".into(),
+            started_at: "2026-11-18T09:00:00Z".into(),
+            updated_at: "2026-11-18T09:41:12Z".into(),
+            current: None,
+            cost_usd: Some(0.7345),
+            input_tokens: 128_400,
+            output_tokens: 9_120,
+            context_tokens: 74_210,
+            context_window: Some(200_000),
+            profile: None,
+            connection: Some("direct".into()),
+            queued: false,
+            pending: None,
+            report: Some(crate::agents_proto::RunReport {
+                response: report.into(),
+                changed_files: (0..60)
+                    .map(|n| format!("crates/blazer-client/src/fichero-{n}.rs"))
+                    .collect(),
+                diff_stat: Some("60 files changed, 2100 insertions(+), 300 deletions(-)".into()),
+                ..Default::default()
+            }),
+            children: Vec::new(),
+        }
+    }
+
+    /// The list says where every agent stands, not what it did: the report
+    /// belongs to `agent_read` and `agent_wait`.
+    #[test]
+    fn agent_list_stays_small_even_when_every_agent_left_a_long_report() {
+        let long = format!(
+            "Resumen corto: hecho.\n{}",
+            "Cuerpo del informe que no debe viajar en la lista.\n".repeat(800)
+        );
+        let agents: Vec<_> = ["fix-auth", "tests-loops", "mcp-listo", "deck", "docs"]
+            .iter()
+            .map(|name| finished_agent(name, &long))
+            .collect();
+        let text = agent_list_answer(agents, 3, Some(2.5), 0);
+        assert!(
+            text.len() < 1_500 * 5,
+            "five agents answered {} characters: the list is carrying the reports",
+            text.len()
+        );
+        assert!(!text.contains("Cuerpo del informe"), "the report body stayed in the list");
+        assert!(!text.contains("changed_files"), "the report stayed in the list");
+
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        let listed = &answer["agents"][0];
+        assert_eq!(listed["name"], "fix-auth");
+        assert_eq!(listed["status"], "finished");
+        assert_eq!(listed["provider"], "opencode-go");
+        assert_eq!(listed["model"], "deepseek-v4.1-flash");
+        assert_eq!(listed["cost_usd"], 0.7345);
+        assert_eq!(listed["context_tokens"], 74_210);
+        assert_eq!(listed["context_window"], 200_000);
+        assert_eq!(listed["started_at"], "2026-11-18T09:00:00Z");
+        assert_eq!(listed["updated_at"], "2026-11-18T09:41:12Z");
+        assert_eq!(listed["ending"], "Resumen corto: hecho.");
+        assert_eq!(answer["spend_today_usd"], 2.5);
+        assert_eq!(answer["spend_today_unpriced"], 0);
+        assert!(answer["now"].is_string());
+    }
+
+    /// The short line of the end: the report's first line, cut so one runaway
+    /// paragraph cannot grow the list again.
+    #[test]
+    fn the_ending_line_is_the_reports_first_line_and_never_long() {
+        assert_eq!(ending_line("\n\n  Hecho: 3 ficheros.\nMás detalle."), Some("Hecho: 3 ficheros.".into()));
+        let long = "a".repeat(400);
+        let cut = ending_line(&long).expect("a line");
+        assert!(cut.chars().count() <= ENDING_MAX, "{cut}");
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(ending_line("   \n\n").is_none());
+        assert!(ending_line("").is_none());
+    }
+
+    /// A working agent says what it is doing, and a stopped one without a
+    /// report says nothing rather than an empty line.
+    #[test]
+    fn a_working_agent_says_what_it_is_doing_now() {
+        let mut agent = finished_agent("corriendo", "");
+        agent.status = "running".into();
+        agent.current = Some("corriendo los tests del MCP".into());
+        agent.report = None;
+        let answer: Value =
+            serde_json::from_str(&agent_list_answer(vec![agent], 1, Some(0.0), 0)).unwrap();
+        assert_eq!(answer["agents"][0]["current"], "corriendo los tests del MCP");
+        assert!(answer["agents"][0]["ending"].is_null(), "{answer}");
+    }
+
+    /// The report left the list, not the protocol: `agent_read` answers the
+    /// agent itself and `agent_wait` the stop, and both still carry it.
+    #[test]
+    fn the_report_still_comes_out_of_agent_read_and_agent_wait() {
+        let agent = finished_agent("informe", "Hecho: 3 ficheros.\nDetalle largo");
+        let read = serde_json::to_value(&agent).unwrap();
+        assert_eq!(
+            read["report"]["response"],
+            "Hecho: 3 ficheros.\nDetalle largo"
+        );
+        assert_eq!(read["report"]["changed_files"].as_array().unwrap().len(), 60);
+
+        let listed = list_line(&agent);
+        assert!(listed.get("report").is_none(), "{listed}");
     }
 
     /// `agent_read` with `since=0` answered 150 KB on one line and the tool
