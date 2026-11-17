@@ -117,8 +117,40 @@ impl App {
                 .as_deref()
                 .or(Some("tui")),
         );
+        // Server mode: the ladder goes with the model, from the same view the
+        // providers came from. The local catalogue is only consulted for a
+        // profile naming a provider this machine configures.
+        let server_efforts: Vec<(String, Vec<(String, Vec<String>)>)> = if is_server {
+            self.server_backend_state
+                .as_ref()
+                .map(|state| {
+                    state
+                        .providers
+                        .iter()
+                        .map(|provider| {
+                            (
+                                provider.id.clone(),
+                                provider
+                                    .model_effort_values
+                                    .iter()
+                                    .map(|(model, values)| (model.clone(), values.clone()))
+                                    .collect(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let cwd = std::env::current_dir().ok();
-        agent_form_options_for(is_server, &server_providers, cwd.as_deref(), &namespaces)
+        agent_form_options_for(
+            is_server,
+            &server_providers,
+            &server_efforts,
+            cwd.as_deref(),
+            &namespaces,
+        )
     }
 
     /// The provider the current session runs on — what «(inherit)» inherits.
@@ -557,6 +589,7 @@ struct AgentFormOptions {
 fn agent_form_options_for(
     is_server: bool,
     server_providers: &[(String, Vec<String>)],
+    server_efforts: &[(String, Vec<(String, Vec<String>)>)],
     anchor: Option<&Path>,
     auth_namespaces: &[String],
 ) -> AgentFormOptions {
@@ -582,7 +615,11 @@ fn agent_form_options_for(
         )
     };
     AgentFormOptions {
-        effort_ladders: effort_ladders_for(&models_by_provider, anchor),
+        effort_ladders: if is_server {
+            server_efforts.to_vec()
+        } else {
+            effort_ladders_for(&models_by_provider, anchor)
+        },
         base_options,
         provider_options,
         models_by_provider,
@@ -957,7 +994,7 @@ mod tests {
         std::env::set_var("HOME", &dir);
         let _guard = HomeGuard(previous_home);
 
-        let options = super::agent_form_options_for(false, &[], Some(&dir), &[]);
+        let options = super::agent_form_options_for(false, &[], &[], Some(&dir), &[]);
         let (providers, models) = (options.provider_options, options.models_by_provider);
         assert_eq!(
             providers,
@@ -1004,7 +1041,7 @@ mod tests {
             .expect("the auth store is writable");
 
         let namespaces = blazer_common::auth_lookup_namespaces(Some("tui"));
-        let options = super::agent_form_options_for(false, &[], Some(&anchor), &namespaces);
+        let options = super::agent_form_options_for(false, &[], &[], Some(&anchor), &namespaces);
 
         assert!(
             options.provider_options.iter().any(|id| id == &candidate.id),
@@ -1083,7 +1120,7 @@ mod tests {
             "minimax".to_string(),
             vec!["m2".to_string()],
         )];
-        let options = super::agent_form_options_for(true, &server, None, &[]);
+        let options = super::agent_form_options_for(true, &server, &[], None, &[]);
         assert_eq!(options.provider_options, vec!["minimax".to_string()]);
         assert_eq!(options.models_by_provider, server);
     }
@@ -1578,6 +1615,47 @@ mod tests {
             round_tripped.reasoning_effort.as_deref(),
             Some("max"),
             "the effort a profile was created with comes back when it is reopened"
+        );
+    }
+
+    /// In server mode the effort levels come from the server too. The form read
+    /// the local catalogue, which knows nothing of the models only the server
+    /// carries, so those settled for the generic list.
+    #[test]
+    fn the_profile_form_offers_the_effort_ladders_the_server_reports() {
+        let mut app = super::App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "primalabs",
+                "activeProviderLabel": "PrimaLabs",
+                "activeModel": "mimo-v3",
+                "providers": [{
+                    "id": "primalabs",
+                    "label": "PrimaLabs",
+                    "provider": "primalabs",
+                    "baseUrl": "http://local",
+                    "activeModel": "mimo-v3",
+                    "models": ["mimo-v3"],
+                    "modelEffortValues": {"mimo-v3": ["low", "max"]}
+                }]
+            }))
+            .unwrap(),
+        );
+
+        let options = app.agent_form_options();
+
+        assert_eq!(
+            options.effort_ladders,
+            vec![(
+                "primalabs".to_string(),
+                vec![(
+                    "mimo-v3".to_string(),
+                    vec!["low".to_string(), "max".to_string()]
+                )]
+            )],
+            "the ladder the server resolved, not the local catalogue's silence"
         );
     }
 
