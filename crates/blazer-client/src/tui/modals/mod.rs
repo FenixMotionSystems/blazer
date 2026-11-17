@@ -398,8 +398,10 @@ impl AgentNewModal {
     pub fn set_effort(&mut self, effort: Option<String>) {
         self.effort_index = 0;
         self.effort_extra = None;
-        let Some(effort) = effort.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
-        else {
+        let effort = effort
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let Some(effort) = effort else {
             return;
         };
         if let Some(pos) = self
