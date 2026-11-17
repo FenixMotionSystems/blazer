@@ -1297,12 +1297,16 @@ impl App {
         }
 
         let filtered = self.filtered_commands();
+        // An empty menu selects nothing. It used to keep row 0, and Enter then
+        // "ran" that missing row and cleared the box: `/server on` and
+        // `/provider opencode-go` did nothing at all (17-11). With nothing
+        // selected, Enter sends the line as written.
+        if filtered.is_empty() {
+            self.command_menu_selected = None;
+            return;
+        }
         let selected = self.command_menu_selected.unwrap_or(0);
-        self.command_menu_selected = Some(if filtered.is_empty() {
-            0
-        } else {
-            selected.min(filtered.len() - 1)
-        });
+        self.command_menu_selected = Some(selected.min(filtered.len() - 1));
     }
 
     pub(super) fn execute_or_queue_command(&mut self, cmd: String) {

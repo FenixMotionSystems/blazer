@@ -221,6 +221,28 @@ mod family_menu_tests {
         assert_eq!(names, vec!["compact"]);
     }
 
+    /// 17-11, Javiju: «/server on no hace nada», nor `/provider opencode-go`.
+    /// The family menu opened on `on`, matched no subcommand and still kept
+    /// row 0 selected, so Enter ran that missing row — nothing — and cleared
+    /// the box. A menu with nothing in it selects nothing, and Enter sends the
+    /// line as written.
+    #[test]
+    fn a_menu_with_no_match_selects_nothing_so_enter_sends_the_line() {
+        let mut app = App::default();
+        for line in ["/server on", "/provider opencode-go", "/nadaqueexista"] {
+            app.active_session_mut().unwrap().input = line.to_string();
+            app.refresh_command_menu();
+            assert_eq!(
+                app.command_menu_selected, None,
+                "nothing matches «{line}», so nothing is selected"
+            );
+        }
+
+        app.active_session_mut().unwrap().input = "/server ".to_string();
+        app.refresh_command_menu();
+        assert_eq!(app.command_menu_selected, Some(0), "the subcommands are offered");
+    }
+
     /// Outside a family nothing changes: `/ne` still completes to `/new`.
     #[test]
     fn the_menu_still_filters_rows_by_prefix() {
