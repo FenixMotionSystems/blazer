@@ -300,6 +300,62 @@ fn make_executable(_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The leftovers a previous update left beside the running binary.
+///
+/// Windows refuses to overwrite a running image, so the updater renames the old
+/// binary to `blazer.old.exe` and copies the new one into its place; that file
+/// stays locked until its process ends. `exe_name` is the running executable's
+/// own name, so `blazer.exe` matches `blazer.old.exe`, `blazer.old-2.exe` and
+/// friends — and nothing else in the folder.
+#[cfg(any(windows, test))]
+fn old_executable_paths(dir: &Path, exe_name: &str) -> Vec<PathBuf> {
+    let stem = exe_name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(exe_name);
+    let prefix = format!("{stem}.old");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().map(|kind| kind.is_file()).unwrap_or(false))
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.len() > prefix.len()
+                && name.starts_with(&prefix)
+                && name
+                    .rsplit_once('.')
+                    .map(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
+                    .unwrap_or(false)
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found
+}
+
+/// Delete what a previous update left behind, without saying anything.
+///
+/// Called at startup on Windows only. A file another process still holds is
+/// simply left for the next run.
+#[cfg(windows)]
+pub fn sweep_old_executables() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Some(name) = exe.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    for leftover in old_executable_paths(dir, name) {
+        let _ = std::fs::remove_file(leftover);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +410,39 @@ mod tests {
         std::env::set_var("BLAZER_UPDATE_REPO", "alguien/otro");
         assert_eq!(repo(), "alguien/otro");
         std::env::remove_var("BLAZER_UPDATE_REPO");
+    }
+
+    /// Windows will not let an update overwrite a running image, so the old
+    /// binary is renamed aside (`blazer.old.exe`) and the new one copied into
+    /// its place; the leftover stays locked until its process ends. Every order
+    /// sweeps them at startup, so the sweep has to name exactly the leftovers
+    /// and nothing else that lives beside the executable.
+    #[test]
+    fn only_the_old_binaries_beside_the_running_one_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "blazer.exe",
+            "blazer.old.exe",
+            "blazer.old-2.exe",
+            "blazer.old1.EXE",
+            "blazer.older.txt",
+            "otro.old.exe",
+            "blazer.old",
+        ] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+
+        let found: Vec<String> = old_executable_paths(dir.path(), "blazer.exe")
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            found,
+            ["blazer.old-2.exe", "blazer.old.exe", "blazer.old1.EXE"]
+        );
+        // The running binary is never one of them.
+        assert!(old_executable_paths(dir.path(), "blazer.old.exe")
+            .iter()
+            .all(|path| path.file_name().unwrap() != "blazer.old.exe"));
     }
 }
