@@ -809,7 +809,12 @@ pub(crate) fn blazer_tmp_log_path() -> anyhow::Result<PathBuf> {
     let home =
         dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
     let id = uuid::Uuid::new_v4();
-    Ok(home.join(".blazer").join("tmp").join(format!("{id}.log")))
+    let dir = home.join(".blazer").join("tmp");
+    // A fresh install has no `~/.blazer/tmp` yet, and every caller opens the
+    // log with `create(true)`, which does not make folders: the first `git`
+    // an agent ran failed with "No such file or directory" (17-11).
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("{id}.log")))
 }
 
 async fn spawn_background_task(

@@ -901,22 +901,9 @@ pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
             .and_then(|c| c.auth_namespace.as_deref())
             .unwrap_or("tui"),
     ));
-    let auth_store = blazer_common::AuthStore::load().ok();
-    let configured: std::collections::HashSet<String> =
-        blazer_common::llm::load_configured_provider_catalog(Some(&root))
-            .into_iter()
-            .map(|entry| entry.id)
-            .collect();
-    let direct: Vec<Value> = blazer_common::llm::load_direct_provider_catalog(Some(&root))
+    // The same rule the agents form and `/models` use.
+    let direct: Vec<Value> = blazer_common::llm::load_keyed_provider_catalog(Some(&root), &namespaces)
         .iter()
-        .filter(|entry| {
-            configured.contains(&entry.id)
-                || auth_store.as_ref().is_some_and(|store| {
-                    namespaces
-                        .iter()
-                        .any(|namespace| store.get_api_key(namespace, &entry.id).is_some())
-                })
-        })
         .filter(|entry| match wanted {
             Some(wanted) => blazer_common::models_dev::normalize_provider_id(&entry.id) == wanted,
             None => true,
@@ -7879,6 +7866,11 @@ mod tests {
             )
         }
 
+        // A fresh HOME, like a fresh install: the git tool writes its log under
+        // `~/.blazer/tmp` and used to fail when that folder did not exist yet.
+        // It went unnoticed because the real home has it, and showed up only
+        // when another test had pointed HOME at an empty temp folder.
+        let _home = crate::tui::test_env::HomeGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let signed = dir.path().join("con-firma");
         let unsigned = dir.path().join("sin-firma");
@@ -7926,8 +7918,9 @@ mod tests {
 
         assert!(
             last_message(&signed).contains("uno"),
-            "the signed agent must have committed: {:?}",
-            last_message(&signed)
+            "the signed agent must have committed: {:?}\nits trace: {:#?}",
+            last_message(&signed),
+            host.show(&first, None).map(|(_, lines)| lines)
         );
         assert!(
             last_message(&unsigned).contains("dos"),
