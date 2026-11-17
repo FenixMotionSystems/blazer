@@ -486,13 +486,7 @@ impl App {
     ) -> Vec<EffortPickerOption> {
         // The catalogue is a fact; the table below is a heuristic. Facts first.
         if let Some(values) = Self::catalog_effort_values(provider_id, model) {
-            return options
-                .into_iter()
-                .filter(|opt| match opt.value.as_deref() {
-                    None => true,
-                    Some(value) => values.iter().any(|allowed| allowed == value),
-                })
-                .collect();
+            return Self::filter_effort_options_to_values(options, &values);
         }
         let (valid, _provider_name) = valid_efforts_for_provider(provider_id, model);
         options
@@ -504,13 +498,55 @@ impl App {
             .collect()
     }
 
+    /// Keep «Default» plus only the values `values` lists.
+    fn filter_effort_options_to_values(
+        options: Vec<EffortPickerOption>,
+        values: &[String],
+    ) -> Vec<EffortPickerOption> {
+        options
+            .into_iter()
+            .filter(|opt| match opt.value.as_deref() {
+                None => true,
+                Some(value) => values.iter().any(|allowed| allowed == value),
+            })
+            .collect()
+    }
+
+    /// Which reasoning-effort values the model takes, as far as this process can
+    /// tell. In server mode the server answers first: it is the only side that
+    /// knows the models it alone carries, and asking the local catalogue made
+    /// those settle for the generic levels. A server that says nothing (an older
+    /// build, or a model nobody describes) leaves the catalogue in charge.
+    pub(super) fn effort_values_for(&self, provider_id: &str, model: &str) -> Option<Vec<String>> {
+        if self.resolved_connection_mode_snapshot() == "server" {
+            if let Some(values) = self.server_backend_state.as_ref().and_then(|state| {
+                state
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == provider_id)
+                    .and_then(|provider| provider.effort_values_for_model(model))
+            }) {
+                return Some(values);
+            }
+        }
+        Self::catalog_effort_values(provider_id, model)
+    }
+
     pub(super) fn open_effort_picker(&mut self) -> String {
         let (provider_id, model) = self.active_provider_and_model();
-        let options = Self::filter_effort_options_for_provider(
-            Self::all_effort_picker_options(),
-            &provider_id,
-            &model,
-        );
+        let options = match self.effort_values_for(&provider_id, &model) {
+            Some(values) => Self::filter_effort_options_to_values(
+                Self::all_effort_picker_options(),
+                &values,
+            ),
+            // Nobody described this model: the hand-written table is the last
+            // resort, exactly as before.
+            None => Self::filter_effort_options_for_provider(
+                Self::all_effort_picker_options(),
+                &provider_id,
+                &model,
+            ),
+        };
 
         self.modal = Some(AppModal::EffortPicker(EffortPickerModal {
             title: "Select effort".into(),
@@ -519,6 +555,7 @@ impl App {
             options,
             filter: String::new(),
             selected: 0,
+            kind: EffortPickerKind::Effort,
         }));
         self.modal_scroll = 0;
         "Selector de effort abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.".into()
@@ -588,7 +625,17 @@ impl App {
         true
     }
 
+    /// Enter in the borrowed selector. `/effort` keeps its own handler; the
+    /// orders that borrow the widget dispatch from `confirm_choice_picker`.
     pub(super) fn confirm_effort_picker(&mut self) -> bool {
+        match self.modal.as_ref() {
+            Some(AppModal::EffortPicker(_)) => self.confirm_choice_picker(),
+            _ => false,
+        }
+    }
+
+    /// `/effort`'s own answer: set the reasoning effort of the active model.
+    pub(super) fn confirm_effort_choice(&mut self) -> bool {
         let Some(AppModal::EffortPicker(modal)) = self.modal.as_ref() else {
             return false;
         };
@@ -749,6 +796,84 @@ mod effort_picker_filter_tests {
                 Some("xhigh".into()),
                 Some("max".into()),
             ]
+        );
+    }
+
+    // In server mode the ladder is the server's: it is the only side that knows
+    // the models it alone carries, and asking the local catalogue turned them
+    // into the generic levels.
+    #[test]
+    fn the_picker_asks_the_server_which_values_the_model_takes() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "primalabs",
+                "activeProviderLabel": "PrimaLabs",
+                "activeModel": "mimo-v3",
+                "providers": [{
+                    "id": "primalabs",
+                    "label": "PrimaLabs",
+                    "provider": "primalabs",
+                    "baseUrl": "http://local",
+                    "activeModel": "mimo-v3",
+                    "models": ["mimo-v3"],
+                    "modelEffortValues": {"mimo-v3": ["low", "max"]}
+                }]
+            }))
+            .unwrap(),
+        );
+
+        app.open_effort_picker();
+
+        let Some(AppModal::EffortPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker opens in server mode");
+        };
+        let values: Vec<Option<&str>> = modal.options.iter().map(|o| o.value.as_deref()).collect();
+        assert_eq!(
+            values,
+            vec![None, Some("low"), Some("max")],
+            "only what the server says the model takes, plus «Default»"
+        );
+    }
+
+    // The same server, heard about a model it says nothing about: the local
+    // catalogue keeps deciding, exactly as before this field existed.
+    #[test]
+    fn a_model_the_server_says_nothing_about_keeps_the_local_catalogue() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "opencode-go",
+                "activeProviderLabel": "OpenCode Go",
+                "activeModel": "deepseek-v4-flash",
+                "providers": [{
+                    "id": "opencode-go",
+                    "label": "OpenCode Go",
+                    "provider": "opencode",
+                    "baseUrl": "http://local",
+                    "activeModel": "deepseek-v4-flash",
+                    "models": ["deepseek-v4-flash"]
+                }]
+            }))
+            .unwrap(),
+        );
+
+        app.open_effort_picker();
+
+        let Some(AppModal::EffortPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker opens in server mode");
+        };
+        let values: Vec<Option<&str>> = modal.options.iter().map(|o| o.value.as_deref()).collect();
+        assert_eq!(
+            values,
+            vec![None, Some("none"), Some("high"), Some("max")],
+            "deepseek-v4-flash's own ladder, from the catalogue this machine has"
         );
     }
 }

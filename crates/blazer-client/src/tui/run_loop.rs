@@ -1926,7 +1926,11 @@ where
                                             }
                                             continue;
                                         }
-                                        // Agents list: route action keys.
+                                        // Agents list: typing filters it; the action
+                                        // keys keep their meaning until a filter runs.
+                                        if app.update_agents_list_filter(Some(c), false) {
+                                            continue;
+                                        }
                                         if matches!(app.modal.as_ref(), Some(AppModal::AgentsList(_))) {
                                             app.agents_list_action(c);
                                             continue;
@@ -2123,6 +2127,9 @@ where
                                         continue;
                                     }
                                     if app.update_theme_picker_filter(None, true) {
+                                        continue;
+                                    }
+                                    if app.update_agents_list_filter(None, true) {
                                         continue;
                                     }
                                     if app.update_help_filter(None, true) {

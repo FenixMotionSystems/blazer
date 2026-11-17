@@ -258,6 +258,61 @@ mod tests {
         );
     }
 
+    // The four orders whose argument is a closed list borrow `/effort`'s
+    // selector, and every word in it is new: the frame, the value in force and
+    // each option's meaning. Missing one of these in either language shows the
+    // person `{missing: …}` in the middle of a modal.
+    #[test]
+    fn closed_list_picker_keys_resolve_in_both_languages() {
+        let simple = [
+            "picker-hint-type",
+            "picker-hint-filter",
+            "picker-hint-move",
+            "picker-hint-choose",
+            "picker-hint-close",
+            "choice-current",
+            "choice-none-match-filter",
+            "toolmode-picker-title",
+            "toolmode-picker-subtitle",
+            "toolmode-native-hint",
+            "toolmode-text-hint",
+            "toolmode-auto-hint",
+            "apiformat-picker-title",
+            "apiformat-openai-hint",
+            "apiformat-anthropic-hint",
+            "apiformat-responses-hint",
+            "extras-picker-title",
+            "extras-picker-subtitle",
+            "extras-toggle-subtitle",
+            "extras-on-hint",
+            "extras-off-hint",
+            "perm-picker-title",
+            "perm-picker-subtitle",
+            "perm-kind-subtitle",
+            "perm-deny-hint",
+            "perm-ask-hint",
+            "perm-allow-hint",
+            "agent-form-list-filter",
+            "agent-form-list-no-match",
+        ];
+        for lang in [lang_es(), lang_en()] {
+            for key in simple {
+                let msg = t_simple(&lang, key);
+                assert!(
+                    !msg.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {msg}"
+                );
+            }
+            let msg = t(&lang, "perm-kind-title", &[("rule", &"bash(cargo *)")]);
+            assert!(
+                !msg.starts_with("{missing"),
+                "perm-kind-title missing for {lang:?}: {msg}"
+            );
+        }
+        assert_eq!(t_simple(&lang_es(), "choice-current"), "en uso");
+        assert_eq!(t_simple(&lang_en(), "choice-current"), "in use");
+    }
+
     // Regression: app_server_backend.rs calls `t(&lang, "server-http-status",
     // &[("status", ...)])` at 5 call sites, but the key never made it into
     // either .ftl file — every HTTP-error path showed the literal fallback

@@ -5,6 +5,7 @@ use super::agents_config_io::{
     load_profiles_from_path, profile_identifier, profile_name_problem, remove_profile_from_path,
     update_profile_in_path, AgentsConfigError, NameProblem, NewProfile, ProfileEntry,
 };
+use super::list_filter::{edit_filter, FilterEdit};
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
 use crate::tui::i18n;
@@ -117,8 +118,40 @@ impl App {
                 .as_deref()
                 .or(Some("tui")),
         );
+        // Server mode: the ladder goes with the model, from the same view the
+        // providers came from. The local catalogue is only consulted for a
+        // profile naming a provider this machine configures.
+        let server_efforts: Vec<(String, Vec<(String, Vec<String>)>)> = if is_server {
+            self.server_backend_state
+                .as_ref()
+                .map(|state| {
+                    state
+                        .providers
+                        .iter()
+                        .map(|provider| {
+                            (
+                                provider.id.clone(),
+                                provider
+                                    .model_effort_values
+                                    .iter()
+                                    .map(|(model, values)| (model.clone(), values.clone()))
+                                    .collect(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let cwd = std::env::current_dir().ok();
-        agent_form_options_for(is_server, &server_providers, cwd.as_deref(), &namespaces)
+        agent_form_options_for(
+            is_server,
+            &server_providers,
+            &server_efforts,
+            cwd.as_deref(),
+            &namespaces,
+        )
     }
 
     /// The provider the current session runs on — what «(inherit)» inherits.
@@ -215,6 +248,36 @@ impl App {
                 modal.move_down();
             }
         }
+        true
+    }
+
+    /// Narrow the list with what is being typed, the way every other picker
+    /// works. The single-letter actions (`n`, `d`, `e`) keep their meaning only
+    /// while nothing has been typed: once a filter is running every letter
+    /// belongs to it — otherwise typing a profile called «desktop» would delete
+    /// one. Backspace empties the filter and hands the keys back.
+    pub(super) fn update_agents_list_filter(
+        &mut self,
+        push: Option<char>,
+        backspace: bool,
+    ) -> bool {
+        let Some(super::modals::AppModal::AgentsList(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let Some(edit) = FilterEdit::from_keys(push, backspace) else {
+            return false;
+        };
+        if modal.filter.is_empty() {
+            if let FilterEdit::Push(key) = edit {
+                if matches!(key, 'n' | 'N' | 'd' | 'D' | 'e' | 'E') {
+                    return false;
+                }
+            }
+        }
+        if !edit_filter(&mut modal.filter, edit) {
+            return false;
+        }
+        modal.settle();
         true
     }
 
@@ -333,10 +396,7 @@ impl App {
             None => profile_identifier(&display_name),
         };
         let display_name = (display_name != name).then_some(display_name);
-        let base = modal
-            .selected_base()
-            .map(str::to_string)
-            .unwrap_or_default();
+        let base = modal.selected_base().unwrap_or_default();
         let provider = modal.selected_provider().map(str::to_string);
         let model = modal.selected_model();
         let description = if modal.description.trim().is_empty() {
@@ -393,7 +453,9 @@ impl App {
                 Some(i18n::t_simple(&self.lang, "agent-error-base-required").to_string());
             return true;
         }
-        if !builtin_agent_names().iter().any(|n| n == &base) {
+        if !builtin_agent_names().iter().any(|n| n == &base)
+            && modal.base_extra.as_deref() != Some(base.as_str())
+        {
             modal.error = Some(
                 i18n::t(
                     &self.lang,
@@ -558,6 +620,7 @@ struct AgentFormOptions {
 fn agent_form_options_for(
     is_server: bool,
     server_providers: &[(String, Vec<String>)],
+    server_efforts: &[(String, Vec<(String, Vec<String>)>)],
     anchor: Option<&Path>,
     auth_namespaces: &[String],
 ) -> AgentFormOptions {
@@ -583,7 +646,11 @@ fn agent_form_options_for(
         )
     };
     AgentFormOptions {
-        effort_ladders: effort_ladders_for(&models_by_provider, anchor),
+        effort_ladders: if is_server {
+            server_efforts.to_vec()
+        } else {
+            effort_ladders_for(&models_by_provider, anchor)
+        },
         base_options,
         provider_options,
         models_by_provider,
@@ -749,6 +816,23 @@ mod tests {
             "and well short of the share it used to take: {}",
             area.height
         );
+    }
+
+    /// The keys footer ran past the box: 70 characters in a box that is 70% of
+    /// the terminal, so at 90 columns the Spanish one lost its tail. It has to
+    /// read whole in an 80-column terminal, in both languages.
+    #[test]
+    fn the_keys_footer_fits_in_eighty_columns() {
+        for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
+            let footer = crate::tui::i18n::t_simple(&lang, "agent-form-footer").to_string();
+            let mut app = agent_form_app(super::super::modals::AgentFormField::Name);
+            app.lang = lang.clone();
+            let screen = draw_agent_new_sized(&mut app, 80, 40);
+            assert!(
+                screen.contains(&footer),
+                "{lang}: the footer is cut at 80 columns:\n{screen}"
+            );
+        }
     }
 
     /// «Prompt de sistema» gave no clue about what belongs in it. The field's
@@ -941,7 +1025,7 @@ mod tests {
         std::env::set_var("HOME", &dir);
         let _guard = HomeGuard(previous_home);
 
-        let options = super::agent_form_options_for(false, &[], Some(&dir), &[]);
+        let options = super::agent_form_options_for(false, &[], &[], Some(&dir), &[]);
         let (providers, models) = (options.provider_options, options.models_by_provider);
         assert_eq!(
             providers,
@@ -988,7 +1072,7 @@ mod tests {
             .expect("the auth store is writable");
 
         let namespaces = blazer_common::auth_lookup_namespaces(Some("tui"));
-        let options = super::agent_form_options_for(false, &[], Some(&anchor), &namespaces);
+        let options = super::agent_form_options_for(false, &[], &[], Some(&anchor), &namespaces);
 
         assert!(
             options.provider_options.iter().any(|id| id == &candidate.id),
@@ -1067,9 +1151,63 @@ mod tests {
             "minimax".to_string(),
             vec!["m2".to_string()],
         )];
-        let options = super::agent_form_options_for(true, &server, None, &[]);
+        let options = super::agent_form_options_for(true, &server, &[], None, &[]);
         assert_eq!(options.provider_options, vec!["minimax".to_string()]);
         assert_eq!(options.models_by_provider, server);
+    }
+
+    /// A profile may name a base this binary no longer has. The Base selector
+    /// used to show the first option, and the first Tab+Enter wrote it over the
+    /// saved value. Like a saved model, the saved base becomes one more option.
+    #[test]
+    fn a_saved_base_that_this_binary_does_not_know_stays_selected() {
+        let existing = NewProfile {
+            name: "oraculo".into(),
+            base: "oracle-2025".into(),
+            ..Default::default()
+        };
+        let m = AgentNewModal::new_for_edit(
+            vec!["plan".into(), "review".into()],
+            vec![],
+            vec![],
+            &existing,
+        );
+        assert_eq!(
+            m.current_base_options(),
+            vec![
+                "plan".to_string(),
+                "review".to_string(),
+                "oracle-2025".to_string()
+            ],
+            "the base the profile already has is one more option"
+        );
+        assert_eq!(m.selected_base().as_deref(), Some("oracle-2025"));
+    }
+
+    /// And saving the form back keeps it: the person came to change something
+    /// else, not the base.
+    #[test]
+    fn saving_the_form_keeps_a_base_this_binary_does_not_know() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let path = super::config_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[agents.oraculo]\nbase = \"oracle-2025\"\n").unwrap();
+
+        let mut app = super::App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let existing = NewProfile {
+            name: "oraculo".into(),
+            base: "oracle-2025".into(),
+            ..Default::default()
+        };
+        let mut modal = AgentNewModal::new_for_edit(vec!["plan".into()], vec![], vec![], &existing);
+        modal.description = "otra cosa".into();
+        app.modal = Some(super::super::modals::AppModal::AgentNew(modal));
+
+        assert!(app.agent_new_save(), "the form saves");
+        let saved = super::super::agents_config_io::load_profile_full(&path, "oraculo").unwrap();
+        assert_eq!(saved.description.as_deref(), Some("otra cosa"), "the edit landed");
+        assert_eq!(saved.base, "oracle-2025", "the saved base survives");
     }
 
     /// A profile may name a model the cached catalogue no longer lists (renamed
@@ -1509,6 +1647,159 @@ mod tests {
             Some("max"),
             "the effort a profile was created with comes back when it is reopened"
         );
+    }
+
+    /// In server mode the effort levels come from the server too. The form read
+    /// the local catalogue, which knows nothing of the models only the server
+    /// carries, so those settled for the generic list.
+    #[test]
+    fn the_profile_form_offers_the_effort_ladders_the_server_reports() {
+        let mut app = super::App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "primalabs",
+                "activeProviderLabel": "PrimaLabs",
+                "activeModel": "mimo-v3",
+                "providers": [{
+                    "id": "primalabs",
+                    "label": "PrimaLabs",
+                    "provider": "primalabs",
+                    "baseUrl": "http://local",
+                    "activeModel": "mimo-v3",
+                    "models": ["mimo-v3"],
+                    "modelEffortValues": {"mimo-v3": ["low", "max"]}
+                }]
+            }))
+            .unwrap(),
+        );
+
+        let options = app.agent_form_options();
+
+        assert_eq!(
+            options.effort_ladders,
+            vec![(
+                "primalabs".to_string(),
+                vec![(
+                    "mimo-v3".to_string(),
+                    vec!["low".to_string(), "max".to_string()]
+                )]
+            )],
+            "the ladder the server resolved, not the local catalogue's silence"
+        );
+    }
+
+    fn agents_list_app(names: Vec<&str>) -> super::App {
+        let mut app = super::App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let profiles = names
+            .iter()
+            .map(|name| super::super::agents_config_io::ProfileEntry {
+                name: name.to_string(),
+                display_name: None,
+                base: "plan".into(),
+                provider: Some("opencode-go".into()),
+                model: Some("mimo-v3".into()),
+                description: None,
+            })
+            .collect();
+        app.modal = Some(super::super::modals::AppModal::AgentsList(
+            AgentsListModal::new(profiles),
+        ));
+        app
+    }
+
+    /// Typing narrows the list, the way every other picker in the TUI does:
+    /// the same keys, the same "all the words, in any field" rule.
+    #[test]
+    fn typing_in_the_list_narrows_it_and_the_cursor_lands_on_a_match() {
+        let mut app = agents_list_app(vec!["oraculo", "revisor", "plan-b"]);
+        assert!(app.update_agents_list_filter(Some('r'), false));
+        assert!(app.update_agents_list_filter(Some('e'), false));
+
+        let Some(super::AppModal::AgentsList(modal)) = app.modal.as_ref() else {
+            panic!("the list is still open");
+        };
+        assert_eq!(modal.visible(), vec![1], "only «revisor» survives «re»");
+        assert_eq!(modal.selected, 1, "and the cursor sits on it");
+        assert_eq!(modal.selected_name().as_deref(), Some("revisor"));
+    }
+
+    /// `n`, `d` and `e` keep their meaning while nothing has been typed, and
+    /// stop being actions once a filter is running — otherwise typing a name
+    /// with a «d» in it would delete a profile.
+    #[test]
+    fn the_list_actions_keep_their_keys_until_a_filter_starts() {
+        let mut app = agents_list_app(vec!["oraculo", "revisor"]);
+        assert!(
+            !app.update_agents_list_filter(Some('d'), false),
+            "a bare «d» is still the delete key"
+        );
+        assert!(app.agents_list_action('d'));
+        assert!(
+            matches!(app.modal, Some(super::AppModal::AgentDeleteConfirm { .. })),
+            "the confirmation is open"
+        );
+
+        let mut app = agents_list_app(vec!["oraculo", "revisor"]);
+        assert!(app.update_agents_list_filter(Some('r'), false));
+        assert!(
+            app.update_agents_list_filter(Some('d'), false),
+            "with a filter running, «d» types into it"
+        );
+        let Some(super::AppModal::AgentsList(modal)) = app.modal.as_ref() else {
+            panic!("nothing was deleted: the letter went into the filter");
+        };
+        assert_eq!(modal.filter, "rd");
+    }
+
+    /// Backspace takes the filter back down; once it is empty the
+    /// single-letter keys are actions again.
+    #[test]
+    fn emptying_the_filter_gives_the_action_keys_back() {
+        let mut app = agents_list_app(vec!["oraculo"]);
+        app.update_agents_list_filter(Some('o'), false);
+        assert!(app.update_agents_list_filter(None, true));
+
+        let Some(super::AppModal::AgentsList(modal)) = app.modal.as_ref() else {
+            panic!("the list is still open");
+        };
+        assert!(modal.filter.is_empty());
+        assert!(
+            !app.update_agents_list_filter(Some('n'), false),
+            "«n» is the new-profile key again"
+        );
+    }
+
+    /// The rows the filter leaves out are not drawn, and what was typed shows
+    /// in the box.
+    #[test]
+    fn the_list_draws_only_what_the_filter_lets_through() {
+        let mut app = agents_list_app(vec!["oraculo", "revisor"]);
+        app.update_agents_list_filter(Some('r'), false);
+        app.update_agents_list_filter(Some('e'), false);
+
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 30)).unwrap();
+        terminal
+            .draw(|f| crate::tui::modals::render_agents_list_modal(f, &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(screen.contains("revisor"), "the match is there:\n{screen}");
+        assert!(
+            !screen.contains("oraculo"),
+            "the filtered-out row is gone:\n{screen}"
+        );
+        assert!(screen.contains("Filtrar"), "and the box says what it is:\n{screen}");
     }
 
     #[test]

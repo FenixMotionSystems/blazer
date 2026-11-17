@@ -542,7 +542,16 @@ pub fn update_profile_in_path(
         )));
     }
     validate_profile_name_allow_existing(&profile.name, &existing_names, original_name)?;
-    validate_base(&profile.base)?;
+    // The base this profile already has is always allowed: a base the binary
+    // dropped since must not be rewritten on an unrelated edit. A base the
+    // profile never had still has to be a builtin.
+    let previous_base = profiles_from_doc(&doc)
+        .into_iter()
+        .find(|entry| entry.name == original_name)
+        .map(|entry| entry.base);
+    if previous_base.as_deref() != Some(profile.base.as_str()) {
+        validate_base(&profile.base)?;
+    }
 
     let agents = doc["agents"]
         .as_table_mut()
@@ -914,6 +923,40 @@ top_p = 0.8
             AgentsConfigError::NotFound(_) => {}
             other => panic!("expected NotFound, got {:?}", other),
         }
+    }
+
+    /// A profile may name a base this binary no longer knows (a base that was
+    /// renamed or dropped). Editing that profile must not rewrite the value
+    /// behind the person's back, and refusing the save would lose the edit
+    /// instead — so the base already on the profile is kept. Introducing one
+    /// nobody knows is still refused.
+    #[test]
+    fn an_edit_keeps_a_base_this_binary_no_longer_knows() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        std::fs::write(&path, "[agents.oraculo]\nbase = \"oracle-2025\"\n").unwrap();
+
+        let edit = NewProfile {
+            name: "oraculo".into(),
+            base: "oracle-2025".into(),
+            description: Some("otra cosa".into()),
+            ..Default::default()
+        };
+        update_profile_in_path(&path, "oraculo", &edit).unwrap();
+        let saved = load_profile_full(&path, "oraculo").unwrap();
+        assert_eq!(saved.base, "oracle-2025");
+        assert_eq!(saved.description.as_deref(), Some("otra cosa"));
+
+        let inventado = NewProfile {
+            name: "oraculo".into(),
+            base: "inventado".into(),
+            ..Default::default()
+        };
+        assert!(
+            update_profile_in_path(&path, "oraculo", &inventado).is_err(),
+            "a base this profile never had is not something an edit may introduce"
+        );
+        assert_eq!(load_profile_full(&path, "oraculo").unwrap().base, "oracle-2025");
     }
 
     #[test]

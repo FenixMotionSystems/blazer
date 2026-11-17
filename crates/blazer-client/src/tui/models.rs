@@ -249,6 +249,14 @@ pub struct ServerBackendProviderView {
     /// `model_context_sizes` rather than being one flat provider-wide value.
     #[serde(default)]
     pub model_reasoning_efforts: BTreeMap<String, String>,
+    /// Per-model reasoning-effort ladders, keyed by model id (server's
+    /// `BackendProviderView.model_effort_values`, JSON key
+    /// `modelEffortValues`). The server resolves them against its own config and
+    /// catalogue, which is the only place the models it alone carries are
+    /// described. Empty from a server older than the field, and the local
+    /// catalogue keeps deciding then.
+    #[serde(default)]
+    pub model_effort_values: BTreeMap<String, Vec<String>>,
     /// True when the provider's ACTIVE model supports vision.
     #[serde(default)]
     pub vision_supported: bool,
@@ -314,6 +322,18 @@ impl ServerBackendProviderView {
     pub fn reasoning_effort_for_active_model(&self) -> Option<String> {
         let model = self.active_model.as_deref()?;
         self.reasoning_effort_for_model(model)
+    }
+
+    /// The reasoning-effort values `model` takes, as the server resolved them.
+    /// `None` when the server said nothing about it — an older build without the
+    /// field, or a model nobody describes — so the caller falls back to its own
+    /// catalogue.
+    pub fn effort_values_for_model(&self, model: &str) -> Option<Vec<String>> {
+        let model = model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        lookup_model_value(&self.model_effort_values, model).filter(|values| !values.is_empty())
     }
 }
 
@@ -641,6 +661,57 @@ pub enum ClickAction {
 
 #[cfg(test)]
 mod tests {
+    // In server mode the TUI asked its own copy of models.dev which rungs a
+    // model takes. A model only the server has is not in that copy, so `/effort`
+    // and the profile form fell back to the generic levels. `/api/backend` now
+    // carries the ladder the server resolved, per model.
+    #[test]
+    fn the_servers_effort_ladders_are_read_per_model() {
+        let state: super::ServerBackendStateView = serde_json::from_value(serde_json::json!({
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local",
+            "activeModel": "mimo-v3",
+            "providers": [{
+                "id": "local",
+                "label": "Local",
+                "provider": "openai",
+                "baseUrl": "http://local",
+                "activeModel": "mimo-v3",
+                "models": ["mimo-v3"],
+                "modelEffortValues": {"mimo-v3": ["low", "max"]}
+            }]
+        }))
+        .unwrap();
+        let provider = &state.providers[0];
+        assert_eq!(
+            provider.effort_values_for_model("mimo-v3"),
+            Some(vec!["low".to_string(), "max".to_string()])
+        );
+        assert_eq!(
+            provider.effort_values_for_model("otro"),
+            None,
+            "a model the server says nothing about leaves the local catalogue in charge"
+        );
+
+        // A server older than the field sends no key at all: everything stays
+        // as it was.
+        let old: super::ServerBackendStateView = serde_json::from_value(serde_json::json!({
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local",
+            "activeModel": "mimo-v3",
+            "providers": [{
+                "id": "local",
+                "label": "Local",
+                "provider": "openai",
+                "baseUrl": "http://local",
+                "activeModel": "mimo-v3",
+                "models": ["mimo-v3"]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(old.providers[0].effort_values_for_model("mimo-v3"), None);
+    }
+
     // A2 parity: the server's BackendStateView sends the full workload routing
     // (title route, per-workload configured models, embeddings) — the TUI's
     // Deserialize used to silently DISCARD all of it, so none of these could

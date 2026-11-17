@@ -339,13 +339,14 @@ async fn call_tool(paths: &RuntimePaths, params: &Value, outbox: Outbox) -> Resu
             Response::Agents {
                 agents,
                 max_concurrent,
-                ..
-            } => Ok(json!({
-                "now": now_utc(),
-                "agents": agents,
-                "max_concurrent": max_concurrent,
-            })
-            .to_string()),
+                spend_today_usd,
+                spend_today_unpriced,
+            } => Ok(agent_list_answer(
+                agents,
+                max_concurrent,
+                spend_today_usd,
+                spend_today_unpriced,
+            )),
             Response::Error { message } => Err(anyhow::anyhow!(message)),
             other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
         },
@@ -658,6 +659,27 @@ fn read_page(mut events: Vec<TraceRecord>, since: Option<u64>, limit: usize) -> 
     }
 }
 
+/// The `agent_list` answer. What the day costs travels with every call: a
+/// caller that reads `null` there knows the ledger could not be read, which is
+/// not the same as a day that cost nothing. `spend_today_unpriced` counts the
+/// calls nobody could price — they are not in the total, so a nonzero count
+/// means the real figure is higher.
+fn agent_list_answer(
+    agents: Vec<crate::agents_proto::AgentSummary>,
+    max_concurrent: usize,
+    spend_today_usd: Option<f64>,
+    spend_today_unpriced: u64,
+) -> String {
+    json!({
+        "now": now_utc(),
+        "agents": agents,
+        "max_concurrent": max_concurrent,
+        "spend_today_usd": spend_today_usd,
+        "spend_today_unpriced": spend_today_unpriced,
+    })
+    .to_string()
+}
+
 /// The host's timestamps are UTC. Saying what time it is now, in the same
 /// clock, lets the caller tell a quiet agent from a stuck one: a session read
 /// 21:19 UTC as local time and took a finished agent for one hung an hour.
@@ -795,6 +817,30 @@ mod tests {
         assert_eq!(answer["agent_stopped"], false);
         assert!(answer["next"].as_str().unwrap().contains("agent_wait"));
         assert_eq!(answer["still"], "a: ejecutando");
+    }
+
+    /// `Response::Agents` has carried what the day costs since the ledger
+    /// landed, and the MCP face threw it away. It comes out always, empty list
+    /// included: `0` when the day cost nothing, `null` only when the ledger
+    /// could not be read (an unpriced call is a hole in the total, so its
+    /// count travels next to it).
+    #[test]
+    fn agent_list_says_what_the_day_has_cost_even_with_nothing_to_list() {
+        let empty: Value =
+            serde_json::from_str(&agent_list_answer(Vec::new(), 3, Some(0.0), 0)).unwrap();
+        assert_eq!(empty["agents"], json!([]));
+        assert_eq!(empty["max_concurrent"], json!(3));
+        assert_eq!(empty["spend_today_usd"], json!(0.0));
+        assert_eq!(empty["spend_today_unpriced"], json!(0));
+
+        let spent: Value =
+            serde_json::from_str(&agent_list_answer(Vec::new(), 1, Some(1.25), 2)).unwrap();
+        assert_eq!(spent["spend_today_usd"], json!(1.25));
+        assert_eq!(spent["spend_today_unpriced"], json!(2));
+
+        let unreadable: Value =
+            serde_json::from_str(&agent_list_answer(Vec::new(), 0, None, 0)).unwrap();
+        assert!(unreadable["spend_today_usd"].is_null(), "{unreadable}");
     }
 
     fn record(seq: u64) -> TraceRecord {

@@ -215,7 +215,12 @@ impl AgentFormField {
 #[derive(Clone, Debug)]
 pub struct AgentsListModal {
     pub profiles: Vec<ProfileEntry>,
+    /// Index into `profiles`, always one of the rows the filter leaves visible.
     pub selected: usize,
+    /// What has been typed to narrow the list: every space-separated word has
+    /// to appear somewhere in the row (name, base, provider or model), the same
+    /// rule the other pickers follow.
+    pub filter: String,
     /// Optional message shown in the footer (e.g. "Profile 'x' created at ...").
     pub status: Option<String>,
 }
@@ -225,23 +230,77 @@ impl AgentsListModal {
         Self {
             profiles,
             selected: 0,
+            filter: String::new(),
             status: None,
         }
     }
 
+    /// The rows the filter lets through, in order.
+    pub fn visible(&self) -> Vec<usize> {
+        let fragments: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, profile)| {
+                let haystack = format!(
+                    "{} {} {} {} {}",
+                    profile.display(),
+                    profile.name,
+                    profile.base,
+                    profile.provider.as_deref().unwrap_or_default(),
+                    profile.model.as_deref().unwrap_or_default(),
+                )
+                .to_lowercase();
+                fragments.iter().all(|fragment| haystack.contains(fragment))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Put the cursor back on a row the filter leaves visible: the first one
+    /// when what it pointed at is gone.
+    pub fn settle(&mut self) {
+        let visible = self.visible();
+        if !visible.contains(&self.selected) {
+            self.selected = visible.first().copied().unwrap_or(0);
+        }
+    }
+
     pub fn move_up(&mut self) {
-        if self.selected > 0 {
-            self.selected -= 1;
+        let visible = self.visible();
+        if let Some(previous) = visible
+            .iter()
+            .position(|index| *index == self.selected)
+            .and_then(|position| position.checked_sub(1))
+            .and_then(|position| visible.get(position))
+        {
+            self.selected = *previous;
+        } else if let Some(first) = visible.first() {
+            self.selected = *first;
         }
     }
 
     pub fn move_down(&mut self) {
-        if self.selected + 1 < self.profiles.len() {
-            self.selected += 1;
+        let visible = self.visible();
+        if let Some(next) = visible
+            .iter()
+            .position(|index| *index == self.selected)
+            .and_then(|position| visible.get(position + 1))
+        {
+            self.selected = *next;
         }
     }
 
+    /// The profile under the cursor, or nothing when the filter hid every row:
+    /// an action must never land on a profile nobody can see.
     pub fn selected_name(&self) -> Option<String> {
+        if !self.visible().contains(&self.selected) {
+            return None;
+        }
         self.profiles.get(self.selected).map(|p| p.name.clone())
     }
 }
@@ -252,6 +311,11 @@ pub struct AgentNewModal {
     pub name: String,
     pub base_index: usize,
     pub base_options: Vec<String>,
+    /// A saved base the builtins this binary carries no longer include (renamed
+    /// or dropped since the profile was written). It stays as one more option,
+    /// like `model_extra`, so saving does not silently replace it with the
+    /// first of the list.
+    pub base_extra: Option<String>,
     pub provider_index: usize,
     /// First entry is `"(inherit)"` representing None.
     pub provider_options: Vec<String>,
@@ -317,6 +381,7 @@ impl AgentNewModal {
             name: String::new(),
             base_index: 0,
             base_options,
+            base_extra: None,
             provider_index: 0,
             provider_options: providers,
             runtime_provider_options,
@@ -435,9 +500,7 @@ impl AgentNewModal {
         m.editing = Some(existing.name.clone());
         m.focused_field = AgentFormField::Base;
 
-        if let Some(pos) = m.base_options.iter().position(|b| b == &existing.base) {
-            m.base_index = pos;
-        }
+        m.set_base(&existing.base);
         if let Some(provider) = existing.provider.as_deref() {
             match m.provider_options.iter().position(|p| p == provider) {
                 Some(pos) => m.provider_index = pos,
@@ -481,10 +544,11 @@ impl AgentNewModal {
     pub fn cycle_dropdown(&mut self, delta: isize) -> bool {
         match self.focused_field {
             AgentFormField::Base => {
-                if self.base_options.is_empty() {
+                let options = self.current_base_options();
+                if options.is_empty() {
                     return true;
                 }
-                let n = self.base_options.len() as isize;
+                let n = options.len() as isize;
                 let new = (self.base_index as isize + delta).rem_euclid(n) as usize;
                 self.base_index = new;
                 true
@@ -592,8 +656,45 @@ impl AgentNewModal {
         }
     }
 
-    pub fn selected_base(&self) -> Option<&str> {
-        self.base_options.get(self.base_index).map(String::as_str)
+    pub fn selected_base(&self) -> Option<String> {
+        let options = self.current_base_options();
+        options
+            .get(self.base_index)
+            .or_else(|| options.first())
+            .cloned()
+    }
+
+    /// The builtins this binary carries, plus the base the profile already had
+    /// when that one is not among them.
+    pub fn current_base_options(&self) -> Vec<String> {
+        let mut out = self.base_options.clone();
+        if let Some(extra) = self.base_extra.as_deref() {
+            if !out.iter().any(|option| option == extra) {
+                out.push(extra.to_string());
+            }
+        }
+        out
+    }
+
+    /// Point the Base field at `base`: a listed option, or the saved value as
+    /// one more option when this binary does not have it.
+    fn set_base(&mut self, base: &str) {
+        self.base_index = 0;
+        self.base_extra = None;
+        let base = base.trim();
+        if base.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .base_options
+            .iter()
+            .position(|option| option == base)
+        {
+            self.base_index = pos;
+        } else {
+            self.base_extra = Some(base.to_string());
+            self.base_index = self.current_base_options().len() - 1;
+        }
     }
 
     /// Returns None when `(inherit)` is selected.
@@ -745,6 +846,11 @@ pub struct TaskModelsModal {
     /// Per-row free-typed model name, used when the selected provider has no
     /// known model list — same fallback as `AgentNewModal`.
     pub model_text: Vec<String>,
+    /// Per-row saved model the provider's list does not contain, kept as one
+    /// more option of the row's selector for the same reason as
+    /// `AgentNewModal::model_extra`: otherwise the row read «(heredado)» and
+    /// the next save dropped the model.
+    pub model_extra: Vec<Option<String>>,
     pub provider_options: Vec<Vec<String>>,
     pub models_by_provider: Vec<Vec<(String, Vec<String>)>>,
     pub is_server: bool,
@@ -776,6 +882,7 @@ impl TaskModelsModal {
             provider_index: vec![0; n],
             model_index: vec![0; n],
             model_text: vec![String::new(); n],
+            model_extra: vec![None; n],
             provider_options,
             models_by_provider,
             is_server,
@@ -811,6 +918,9 @@ impl TaskModelsModal {
         // an unrelated model (same reasoning as `AgentNewModal::cycle_dropdown`).
         self.model_index[self.selected] = 0;
         self.model_text[self.selected].clear();
+        if let Some(extra) = self.model_extra.get_mut(self.selected) {
+            *extra = None;
+        }
     }
 
     /// Backspace on a row: back to `(heredado)` — nothing is destroyed, the
@@ -819,6 +929,9 @@ impl TaskModelsModal {
         self.provider_index[self.selected] = 0;
         self.model_index[self.selected] = 0;
         self.model_text[self.selected].clear();
+        if let Some(extra) = self.model_extra.get_mut(self.selected) {
+            *extra = None;
+        }
     }
 
     /// Type into the model cell, only when the selected provider has no cached
@@ -854,7 +967,13 @@ impl TaskModelsModal {
 
     pub fn current_model_options_for(&self, row: usize) -> Vec<String> {
         let provider = self.provider_for(row);
-        self.model_options_for_provider(row, provider.as_deref())
+        let mut out = self.model_options_for_provider(row, provider.as_deref());
+        if let Some(extra) = self.model_extra.get(row).and_then(Option::as_deref) {
+            if !out.iter().any(|option| option == extra) {
+                out.push(extra.to_string());
+            }
+        }
+        out
     }
 
     /// The model list a row would offer for `provider` (`None` = inherited),
@@ -872,8 +991,9 @@ impl TaskModelsModal {
     }
 
     /// Put a provider and a model into a row, the way a borrow of the pickers
-    /// leaves it. `model` that is not in the provider's cached list becomes
-    /// free text, as a hand-typed id always was.
+    /// leaves it. `model` that is not in the provider's cached list becomes one
+    /// more option of the selector when the provider has a list, and free text
+    /// when it does not — the same two cases as `AgentNewModal::set_model`.
     pub fn set_row(&mut self, row: usize, provider: Option<&str>, model: Option<&str>) {
         let Some(providers) = self.provider_options.get(row) else {
             return;
@@ -883,10 +1003,17 @@ impl TaskModelsModal {
             .unwrap_or(0);
         self.model_index[row] = 0;
         self.model_text[row].clear();
+        if let Some(extra) = self.model_extra.get_mut(row) {
+            *extra = None;
+        }
         if let Some(model) = model {
             let offered = self.model_options_for_provider(row, provider);
             match offered.iter().position(|id| id == model) {
                 Some(position) => self.model_index[row] = position,
+                None if offered.len() > 1 => {
+                    self.model_extra[row] = Some(model.to_string());
+                    self.model_index[row] = self.current_model_options_for(row).len() - 1;
+                }
                 None => self.model_text[row] = model.to_string(),
             }
         }
@@ -2050,6 +2177,45 @@ pub struct EffortPickerModal {
     pub filtered_indices: Vec<usize>,
     pub filter: String,
     pub selected: usize,
+    /// What the choice means. The same modal — frame, filter and keys — serves
+    /// `/effort` and the orders whose argument is a closed list; this says which
+    /// one asked, and so what to do with the answer.
+    pub kind: EffortPickerKind,
+}
+
+/// What a borrowed `/effort` selector is choosing between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffortPickerKind {
+    /// `/effort`: the reasoning ladder of the active model.
+    Effort,
+    /// `/toolmode`: how the model is asked for tool calls.
+    ToolMode,
+    /// `/apiformat`: the wire format the connection speaks.
+    ApiFormat,
+    /// `/extras`: which connector. Its options follow `CONNECTORS` in order.
+    ExtrasConnector,
+    /// `/extras <id>`: that connector's on/off value.
+    ExtrasToggle { id: String },
+    /// `/permisos`: which rule. `entries` runs parallel to `options`.
+    PermissionRule { entries: Vec<PermissionRuleEntry> },
+    /// `/permisos <regla>`: which list that rule belongs to.
+    PermissionKind { level: PermissionLevel, rule: String },
+}
+
+/// The two files permission rules live in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionLevel {
+    User,
+    Project,
+}
+
+/// One rule the `/permisos` selector can move, with where it lives and which
+/// list it is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionRuleEntry {
+    pub level: PermissionLevel,
+    pub rule: String,
+    pub kind: blazer_common::permission_rules::RuleKind,
 }
 
 #[derive(Clone)]
@@ -2964,8 +3130,12 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(50, 45, f.area());
+    // 70%, like the other pickers: at half of an 80-column terminal the legend
+    // lost "Enter elegir · Esc cerrar", and for the orders that borrow this
+    // modal the legend is the only place their keys are written down.
+    let area = centered_rect(70, 45, f.area());
     app.modal_rendered_area = Some(area);
+    let lang = app.lang.clone();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::EffortPicker(m)) => m,
@@ -2974,17 +3144,21 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(
-        modal.title.clone(),
-        &[
-            ("escribe", "filtrar"),
-            ("↑↓", "mover"),
-            ("Enter", "elegir"),
-            ("Esc", "cerrar"),
-        ],
-        area.width,
-        theme,
-    );
+    // The legend in the language of the TUI: this modal now serves `/toolmode`,
+    // `/apiformat`, `/extras` and `/permisos` too, so a Spanish-only legend
+    // would be the whole interface of those orders.
+    let t = |key: &str| i18n::t_simple(&lang, key).to_string();
+    let legend = [
+        (t("picker-hint-type"), t("picker-hint-filter")),
+        ("↑↓".to_string(), t("picker-hint-move")),
+        ("Enter".to_string(), t("picker-hint-choose")),
+        ("Esc".to_string(), t("picker-hint-close")),
+    ];
+    let hints: Vec<Hint> = legend
+        .iter()
+        .map(|(key, label)| (key.as_str(), label.as_str()))
+        .collect();
+    let block = hints::picker_block(modal.title.clone(), &hints, area.width, theme);
 
     f.render_widget(block, area);
 
@@ -4193,6 +4367,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
+            Constraint::Length(3),
             Constraint::Min(0),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -4214,12 +4389,33 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         chunks[0],
     );
 
-    let items: Vec<ListItem> = modal
-        .profiles
+    // The same filter box every picker has, so typing works here too.
+    f.render_widget(
+        Paragraph::new(modal.filter.clone())
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} ", t("agent-form-list-filter")))
+                    .border_style(Style::default().fg(theme.primary)),
+            )
+            .style(Style::default().fg(theme.fg)),
+        chunks[1],
+    );
+
+    let visible = modal.visible();
+    if visible.is_empty() && !modal.filter.trim().is_empty() {
+        f.render_widget(
+            Paragraph::new(t("agent-form-list-no-match"))
+                .style(Style::default().fg(theme.fg_dim)),
+            chunks[2],
+        );
+    }
+
+    let items: Vec<ListItem> = visible
         .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let is_selected = i == modal.selected;
+        .map(|index| {
+            let p = &modal.profiles[*index];
+            let is_selected = *index == modal.selected;
             let row_style = if is_selected {
                 Style::default().bg(theme.primary).fg(theme.bg)
             } else {
@@ -4245,18 +4441,21 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         })
         .collect();
 
-    let mut state = ListState::default().with_selected(Some(modal.selected));
-    f.render_stateful_widget(List::new(items), chunks[1], &mut state);
+    let highlight = visible
+        .iter()
+        .position(|index| *index == modal.selected);
+    let mut state = ListState::default().with_selected(highlight);
+    f.render_stateful_widget(List::new(items), chunks[2], &mut state);
 
     let status_text = modal.status.clone().unwrap_or_default();
     f.render_widget(
         Paragraph::new(status_text).style(Style::default().fg(theme.accent)),
-        chunks[2],
+        chunks[3],
     );
 
     f.render_widget(
         Paragraph::new(t("agent-form-list-footer")).style(Style::default().fg(theme.fg_dim)),
-        chunks[3],
+        chunks[4],
     );
 }
 

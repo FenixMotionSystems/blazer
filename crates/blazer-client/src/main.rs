@@ -88,6 +88,13 @@ mod tests {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // The one disk touch allowed above the block below: Windows cannot
+    // overwrite a running binary, so an update renames the old one aside and
+    // the leftover stays locked until its process ends. Silently, and never
+    // failing, so it cannot get in the way of `--version` either.
+    #[cfg(windows)]
+    update::sweep_old_executables();
+
     // What this process is gets decided BEFORE anything touches the terminal
     // or the disk. `blazer --version` used to rotate the log, sweep the temp
     // directory, refresh the model catalog and enter the alternate screen on
