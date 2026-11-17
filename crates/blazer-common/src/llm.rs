@@ -1758,6 +1758,41 @@ pub fn load_configured_provider_catalog(
         .collect()
 }
 
+/// [`load_configured_provider_catalog`] plus the providers whose credential
+/// lives in the auth store — what `/key` writes. Such a key is in no catalog
+/// entry, so the filter above cannot see it: the provider the TUI runs on was
+/// missing from the agents form and from `/models` while every other part of
+/// the client happily dialed it.
+///
+/// `namespaces` are the ones to look in (`auth_lookup_namespaces`), because
+/// only the caller knows which scope its connection reads.
+pub fn load_keyed_provider_catalog(
+    anchor: Option<&Path>,
+    namespaces: &[String],
+) -> Vec<DirectProviderCatalogEntry> {
+    let mut entries = load_configured_provider_catalog(anchor);
+    if namespaces.is_empty() {
+        return entries;
+    }
+    let Ok(store) = crate::auth::AuthStore::load() else {
+        return entries;
+    };
+    let already: std::collections::HashSet<String> =
+        entries.iter().map(|entry| entry.id.clone()).collect();
+    for entry in load_direct_provider_catalog(anchor) {
+        if already.contains(entry.id.as_str()) {
+            continue;
+        }
+        if namespaces
+            .iter()
+            .any(|namespace| store.get_api_key(namespace, &entry.id).is_some())
+        {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
 fn build_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
     let mut merged = std::collections::BTreeMap::new();
 
@@ -4293,9 +4328,24 @@ pub fn catalog_effort_ladder(provider_id: &str, model: &str) -> Option<Vec<Strin
         return None;
     }
     let cwd = std::env::current_dir().ok();
-    let mut values = load_direct_provider_catalog(cwd.as_deref())
+    let entry = load_direct_provider_catalog(cwd.as_deref())
         .into_iter()
-        .find(|entry| entry.id == crate::models_dev::normalize_provider_id(provider_id))?
+        .find(|entry| entry.id == crate::models_dev::normalize_provider_id(provider_id))?;
+    effort_ladder_of(&entry, model)
+}
+
+/// [`catalog_effort_ladder`] for a catalogue entry the caller already has, so
+/// a screen that gathered its providers once does not reload the catalogue per
+/// model. Same rule, same values.
+pub fn effort_ladder_of(
+    entry: &DirectProviderCatalogEntry,
+    model: &str,
+) -> Option<Vec<String>> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let mut values = entry
         .model_effort_values
         .get(model)
         .cloned()

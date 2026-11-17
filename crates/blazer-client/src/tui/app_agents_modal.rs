@@ -8,7 +8,7 @@ use super::agents_config_io::{
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
 use crate::tui::i18n;
-use blazer_common::llm::load_configured_provider_catalog;
+use blazer_common::llm::load_keyed_provider_catalog;
 use std::path::Path;
 use unic_langid::LanguageIdentifier;
 
@@ -84,20 +84,21 @@ impl App {
         self.modal_scroll = 0;
     }
 
-    /// Gather base/provider/model options shared by the create and edit forms.
-    /// Only the providers a spawned sub_agent/swarm member can actually resolve
-    /// are offered — NOT the full models.dev catalog (V2). Server mode: the
-    /// server's configured providers; direct mode: user-configured catalog
-    /// entries (exclude models.dev).
+    /// Gather the options shared by the create and edit forms: only the
+    /// providers a spawned sub_agent/swarm member can actually resolve, never
+    /// the full models.dev catalog. Server mode: the server's configured
+    /// providers; direct mode: the providers this machine has configured,
+    /// including the ones whose key was saved with `/key`.
     ///
-    /// V3 adds a per-provider model list, read from the SAME cached catalogs
-    /// the `/model` picker uses (`ServerBackendProviderView.models` /
-    /// `DirectProviderCatalogEntry.models` — see `app_model_picker.rs`)
-    /// rather than issuing a new fetch. When a provider has no cached models
-    /// (e.g. a direct-mode catalog entry that was never refreshed against its
-    /// API), the Model field falls back to free text in the modal — it never
-    /// blocks profile creation.
-    fn agent_form_options(&self) -> (Vec<String>, Vec<String>, Vec<(String, Vec<String>)>) {
+    /// The per-provider model list comes from the SAME cached catalogs the
+    /// `/model` picker uses (`ServerBackendProviderView.models` /
+    /// `DirectProviderCatalogEntry.models` — see `app_model_picker.rs`) rather
+    /// than issuing a new fetch. When a provider has no cached models (e.g. a
+    /// direct-mode catalog entry that was never refreshed against its API), the
+    /// Model field falls back to free text in the modal — it never blocks
+    /// profile creation. The effort ladders travel with them, so the Effort
+    /// field offers what the chosen model takes.
+    fn agent_form_options(&self) -> AgentFormOptions {
         let is_server = self.resolved_connection_mode_snapshot() == "server";
         let server_providers: Vec<(String, Vec<String>)> = self
             .server_backend_state
@@ -110,8 +111,14 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        let namespaces = blazer_common::auth_lookup_namespaces(
+            self.connection_snapshot
+                .auth_namespace
+                .as_deref()
+                .or(Some("tui")),
+        );
         let cwd = std::env::current_dir().ok();
-        agent_form_options_for(is_server, &server_providers, cwd.as_deref())
+        agent_form_options_for(is_server, &server_providers, cwd.as_deref(), &namespaces)
     }
 
     /// The provider the current session runs on — what «(inherit)» inherits.
@@ -130,11 +137,16 @@ impl App {
     /// Open the create-profile modal. Looks up builtin agent names and
     /// the direct-provider catalog so dropdowns are populated.
     pub(super) fn open_agent_new_from_list(&mut self) {
-        let (base_options, provider_options, models_by_provider) = self.agent_form_options();
+        let options = self.agent_form_options();
         let inherited = self.inherited_provider_id();
         self.modal = Some(AppModal::AgentNew(
-            AgentNewModal::new(base_options, provider_options, models_by_provider)
-                .with_inherited_provider(inherited),
+            AgentNewModal::new(
+                options.base_options,
+                options.provider_options,
+                options.models_by_provider,
+            )
+            .with_effort_ladders(options.effort_ladders)
+            .with_inherited_provider(inherited),
         ));
     }
 
@@ -162,15 +174,16 @@ impl App {
                 return;
             }
         };
-        let (base_options, provider_options, models_by_provider) = self.agent_form_options();
+        let options = self.agent_form_options();
         let inherited = self.inherited_provider_id();
         self.modal = Some(AppModal::AgentNew(
             AgentNewModal::new_for_edit(
-                base_options,
-                provider_options,
-                models_by_provider,
+                options.base_options,
+                options.provider_options,
+                options.models_by_provider,
                 &existing,
             )
+            .with_effort_ladders(options.effort_ladders)
             .with_inherited_provider(inherited),
         ));
     }
@@ -404,10 +417,7 @@ impl App {
             }
         }
 
-        let reasoning_effort = {
-            let text = modal.reasoning_effort.trim();
-            (!text.is_empty()).then(|| text.to_string())
-        };
+        let reasoning_effort = modal.selected_effort();
         let new = NewProfile {
             name: name.clone(),
             display_name: display_name.clone(),
@@ -528,17 +538,29 @@ fn localized_name_error(lang: &LanguageIdentifier, problem: NameProblem, name: &
     i18n::t(lang, key, &[("name", &name)]).to_string()
 }
 
+/// What the create/edit form is filled from: the bases this build has, the
+/// providers the runtime will accept, their models, and the effort levels each
+/// model declares.
+struct AgentFormOptions {
+    base_options: Vec<String>,
+    provider_options: Vec<String>,
+    models_by_provider: Vec<(String, Vec<String>)>,
+    effort_ladders: Vec<(String, Vec<(String, Vec<String>)>)>,
+}
+
 /// Gather the create/edit form's options for one runtime.
 ///
 /// Server mode: the providers the server itself has configured — the runtime
 /// that will launch the profile. Direct mode: the providers this machine has
-/// actually configured (see `load_configured_provider_catalog`), never the
-/// whole models.dev catalogue.
+/// actually configured — a providers file, a key in the entry, or a key saved
+/// with `/key` (see `load_keyed_provider_catalog`) — never the whole models.dev
+/// catalogue.
 fn agent_form_options_for(
     is_server: bool,
     server_providers: &[(String, Vec<String>)],
     anchor: Option<&Path>,
-) -> (Vec<String>, Vec<String>, Vec<(String, Vec<String>)>) {
+    auth_namespaces: &[String],
+) -> AgentFormOptions {
     let mut base_options = builtin_agent_names();
     base_options.sort();
 
@@ -551,7 +573,7 @@ fn agent_form_options_for(
             server_providers.to_vec(),
         )
     } else {
-        let configured = load_configured_provider_catalog(anchor);
+        let configured = load_keyed_provider_catalog(anchor, auth_namespaces);
         (
             configured.iter().map(|entry| entry.id.clone()).collect(),
             configured
@@ -560,7 +582,39 @@ fn agent_form_options_for(
                 .collect(),
         )
     };
-    (base_options, provider_options, models_by_provider)
+    AgentFormOptions {
+        effort_ladders: effort_ladders_for(&models_by_provider, anchor),
+        base_options,
+        provider_options,
+        models_by_provider,
+    }
+}
+
+/// The effort levels each offered model declares in the catalogue, read in one
+/// pass over the shared catalogue so the form can answer per model without
+/// reloading it. A model with no entry here gets the generic levels instead.
+fn effort_ladders_for(
+    models_by_provider: &[(String, Vec<String>)],
+    anchor: Option<&Path>,
+) -> Vec<(String, Vec<(String, Vec<String>)>)> {
+    let catalog = blazer_common::llm::load_direct_provider_catalog_shared(anchor);
+    models_by_provider
+        .iter()
+        .map(|(provider, models)| {
+            let entry = catalog
+                .iter()
+                .find(|entry| &entry.id == provider);
+            let ladders = models
+                .iter()
+                .filter_map(|model| {
+                    let values =
+                        blazer_common::llm::effort_ladder_of(entry?, model)?;
+                    Some((model.clone(), values))
+                })
+                .collect();
+            (provider.clone(), ladders)
+        })
+        .collect()
 }
 
 /// Why `provider` cannot be used by this runtime, naming the ones it does
@@ -646,10 +700,10 @@ mod tests {
         );
     }
 
-    fn draw_agent_new(app: &mut super::App) -> String {
+    fn draw_agent_new_sized(app: &mut super::App, width: u16, height: u16) -> String {
         let theme = crate::tui::theme::Theme::default();
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 40)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|f| crate::tui::modals::render_agent_new_modal(f, app, &theme))
             .unwrap();
@@ -660,6 +714,97 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    fn draw_agent_new(app: &mut super::App) -> String {
+        draw_agent_new_sized(app, 90, 40)
+    }
+
+    fn agent_form_app(field: super::super::modals::AgentFormField) -> super::App {
+        let mut app = super::App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let mut modal = AgentNewModal::new(
+            vec!["plan".into()],
+            vec!["opencode-go".into()],
+            vec![("opencode-go".into(), vec!["deepseek-v4.1-flash".into()])],
+        );
+        modal.focused_field = field;
+        app.modal = Some(super::super::modals::AppModal::AgentNew(modal));
+        app
+    }
+
+    /// The box used to take 80% of the screen whatever the form held, which in
+    /// a tall terminal drew a full-height frame with a hole under the last
+    /// field. It is now as tall as its eight fields, the help line and the
+    /// footer — plus the two borders.
+    #[test]
+    fn the_box_is_as_tall_as_the_form() {
+        let mut app = agent_form_app(super::super::modals::AgentFormField::Name);
+        draw_agent_new_sized(&mut app, 90, 60);
+        let area = app.modal_rendered_area.expect("the modal records its box");
+        // 7 fields of 3 rows + the system prompt's 5 + help 2 + footer 1.
+        assert_eq!(area.height, 26 + 3 + 2, "content plus its two borders");
+        assert!(
+            area.height < 60 * 80 / 100,
+            "and well short of the share it used to take: {}",
+            area.height
+        );
+    }
+
+    /// «Prompt de sistema» gave no clue about what belongs in it. The field's
+    /// own line says it, in the language of the TUI, while it has the focus.
+    #[test]
+    fn the_system_prompt_says_what_belongs_in_it() {
+        let mut app = agent_form_app(super::super::modals::AgentFormField::SystemPrompt);
+        let screen = draw_agent_new_sized(&mut app, 100, 60);
+        assert!(
+            screen.contains("Instrucciones extra que este perfil añade al agente"),
+            "the help line is there:\n{screen}"
+        );
+
+        app.lang = crate::tui::i18n::lang_en();
+        let screen = draw_agent_new_sized(&mut app, 100, 60);
+        assert!(
+            screen.contains("Extra instructions this profile adds to the agent"),
+            "and it speaks English too:\n{screen}"
+        );
+    }
+
+    /// A short terminal keeps the whole form reachable: the field with the
+    /// focus is never the one that falls off the screen, and the help line
+    /// says which way the rest is.
+    #[test]
+    fn a_short_terminal_scrolls_the_form_under_the_focus() {
+        let mut app = agent_form_app(super::super::modals::AgentFormField::MaxIterations);
+        let screen = draw_agent_new_sized(&mut app, 100, 20);
+        assert!(
+            screen.contains("Máximo de iteraciones"),
+            "the focused field is on screen:\n{screen}"
+        );
+        assert!(
+            !screen.contains("Nombre (obligatorio)"),
+            "the fields above scrolled away, not cut in half:\n{screen}"
+        );
+        assert!(
+            screen.contains("↑"),
+            "and the help line points at what is above:\n{screen}"
+        );
+        assert!(
+            screen.contains("[Tab] siguiente"),
+            "the keys stay put at the bottom:\n{screen}"
+        );
+    }
+
+    /// Nothing disappears for want of width either: a narrower terminal
+    /// re-wraps the help instead of cutting its example off.
+    #[test]
+    fn the_help_line_wraps_instead_of_being_cut() {
+        let mut app = agent_form_app(super::super::modals::AgentFormField::SystemPrompt);
+        let screen = draw_agent_new_sized(&mut app, 70, 40);
+        assert!(
+            screen.contains("contesta siempre corto"),
+            "the whole example fits, wrapped:\n{screen}"
+        );
     }
 
     /// The form was entirely in English in a Spanish TUI: title, every field
@@ -796,7 +941,8 @@ mod tests {
         std::env::set_var("HOME", &dir);
         let _guard = HomeGuard(previous_home);
 
-        let (_, providers, models) = super::agent_form_options_for(false, &[], Some(&dir));
+        let options = super::agent_form_options_for(false, &[], Some(&dir), &[]);
+        let (providers, models) = (options.provider_options, options.models_by_provider);
         assert_eq!(
             providers,
             vec!["opencode-go".to_string()],
@@ -817,6 +963,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A key saved with `/key` lives in the auth store, not in a providers
+    /// file. The form asked `load_configured_provider_catalog` alone, which
+    /// only counts a providers file or a key in the entry itself, so a
+    /// provider configured that way had no catalogue entry in the form: its
+    /// Model field fell back to free text (the «sin lista de modelos» of
+    /// 17-11) and saving would then refuse the provider as unknown.
+    #[test]
+    fn a_provider_whose_key_lives_in_the_key_store_offers_its_models() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let anchor = home.path().to_path_buf();
+        let configured: Vec<String> =
+            blazer_common::llm::load_configured_provider_catalog(Some(&anchor))
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect();
+        let candidate = blazer_common::llm::load_direct_provider_catalog(Some(&anchor))
+            .into_iter()
+            .find(|entry| {
+                !configured.contains(&entry.id) && !entry.models.is_empty()
+            })
+            .expect("the catalogue knows a provider this machine has not configured");
+        blazer_common::auth::store_provider_api_key("tui", &candidate.id, "clave-guardada")
+            .expect("the auth store is writable");
+
+        let namespaces = blazer_common::auth_lookup_namespaces(Some("tui"));
+        let options = super::agent_form_options_for(false, &[], Some(&anchor), &namespaces);
+
+        assert!(
+            options.provider_options.iter().any(|id| id == &candidate.id),
+            "a provider with a stored key is configured: {:?}",
+            options.provider_options
+        );
+        assert_eq!(
+            options
+                .models_by_provider
+                .iter()
+                .find(|(id, _)| id == &candidate.id)
+                .map(|(_, list)| list.clone()),
+            Some(candidate.models.clone()),
+            "and it brings the models the catalogue lists for it"
+        );
+
+        // The symptom Javiju saw: the field announced there was no list. With
+        // the provider known, it is a selector again.
+        let mut app = super::App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.modal = Some(super::super::modals::AppModal::AgentNew(
+            AgentNewModal::new(
+                options.base_options,
+                options.provider_options,
+                options.models_by_provider,
+            )
+            .with_effort_ladders(options.effort_ladders)
+            .with_inherited_provider(Some(candidate.id.clone())),
+        ));
+        let screen = draw_agent_new_sized(&mut app, 120, 60);
+        assert!(
+            screen.contains("Modelo (opcional) — ←/→ para cambiar"),
+            "the model field offers a list:\n{screen}"
+        );
+        assert!(
+            !screen.contains("sin lista de modelos"),
+            "and stops saying it knows none:\n{screen}"
+        );
+    }
+
+    /// The ladders the form offers are the catalogue's own, read through the
+    /// same helper `/effort` uses — not a table written in the form.
+    #[test]
+    fn the_form_reads_the_real_effort_ladders_of_the_catalogue() {
+        let catalog = blazer_common::llm::load_direct_provider_catalog(None);
+        let (provider, model) = catalog
+            .iter()
+            .find_map(|entry| {
+                entry
+                    .model_effort_values
+                    .iter()
+                    .find(|(_, values)| !values.is_empty())
+                    .map(|(model, _)| (entry.id.clone(), model.clone()))
+            })
+            .expect("the baked catalogue declares effort levels for some model");
+
+        let ladders =
+            super::effort_ladders_for(&[(provider.clone(), vec![model.clone()])], None);
+        let values = ladders
+            .iter()
+            .find(|(id, _)| id == &provider)
+            .and_then(|(_, models)| models.iter().find(|(id, _)| id == &model))
+            .map(|(_, values)| values.clone());
+
+        assert!(
+            values.is_some_and(|values| !values.is_empty()),
+            "{provider}/{model} declares levels and the form must see them: {ladders:?}"
+        );
+    }
+
     /// Server mode answers from the server's own providers — the runtime that
     /// will actually launch the profile.
     #[test]
@@ -825,9 +1067,238 @@ mod tests {
             "minimax".to_string(),
             vec!["m2".to_string()],
         )];
-        let (_, providers, models) = super::agent_form_options_for(true, &server, None);
-        assert_eq!(providers, vec!["minimax".to_string()]);
-        assert_eq!(models, server);
+        let options = super::agent_form_options_for(true, &server, None, &[]);
+        assert_eq!(options.provider_options, vec!["minimax".to_string()]);
+        assert_eq!(options.models_by_provider, server);
+    }
+
+    /// A profile may name a model the cached catalogue no longer lists (renamed
+    /// upstream, or a list that was never refreshed). It has to stay the value
+    /// of the selector and survive the save — before, the dropdown silently
+    /// showed «(heredar)» and saving threw the model away.
+    #[test]
+    fn a_saved_model_that_is_not_in_the_list_stays_selected() {
+        let existing = NewProfile {
+            name: "barato".into(),
+            base: "plan".into(),
+            provider: Some("opencode-go".into()),
+            model: Some("deepseek-viejo".into()),
+            ..Default::default()
+        };
+        let mut m = AgentNewModal::new_for_edit(
+            vec!["plan".into()],
+            vec!["opencode-go".into()],
+            vec![(
+                "opencode-go".into(),
+                vec!["deepseek-v4.1-flash".into()],
+            )],
+            &existing,
+        );
+        assert!(m.model_is_dropdown_mode(), "the provider does have a list");
+        assert_eq!(
+            m.current_model_options(),
+            vec![
+                "(inherit)".to_string(),
+                "deepseek-v4.1-flash".to_string(),
+                "deepseek-viejo".to_string()
+            ],
+            "the model the profile already has is one more option"
+        );
+        assert_eq!(m.selected_model().as_deref(), Some("deepseek-viejo"));
+    }
+
+    /// The effort values are the ones the chosen model declares in the
+    /// catalogue, the same ladder `/effort` filters its picker with.
+    #[test]
+    fn the_effort_selector_offers_what_the_model_declares() {
+        let mut m = AgentNewModal::new(
+            vec!["plan".into()],
+            vec!["opencode-go".into()],
+            vec![("opencode-go".into(), vec!["deepseek-v4.1-flash".into()])],
+        )
+        .with_effort_ladders(vec![(
+            "opencode-go".into(),
+            vec![(
+                "deepseek-v4.1-flash".into(),
+                vec!["low".to_string(), "max".to_string()],
+            )],
+        )]);
+        m.provider_index = 1;
+        m.model_index = 1;
+
+        assert_eq!(
+            m.current_effort_options(),
+            vec![
+                "(inherit)".to_string(),
+                "low".to_string(),
+                "max".to_string()
+            ]
+        );
+
+        m.focused_field = AgentFormField::ReasoningEffort;
+        assert_eq!(m.selected_effort(), None, "the first option saves nothing");
+        m.cycle_dropdown(1);
+        assert_eq!(m.selected_effort().as_deref(), Some("low"));
+        m.cycle_dropdown(1);
+        assert_eq!(m.selected_effort().as_deref(), Some("max"));
+        m.cycle_dropdown(1);
+        assert_eq!(m.selected_effort(), None, "and it wraps back to «(inherit)»");
+    }
+
+    /// Changing the model changes the ladder: the effort pick starts over on
+    /// «(heredar)» rather than keeping a value the new model may not take.
+    #[test]
+    fn the_effort_options_follow_the_chosen_model() {
+        let mut m = AgentNewModal::new(
+            vec!["plan".into()],
+            vec!["opencode-go".into()],
+            vec![(
+                "opencode-go".into(),
+                vec!["uno".into(), "dos".into()],
+            )],
+        )
+        .with_effort_ladders(vec![(
+            "opencode-go".into(),
+            vec![
+                ("uno".into(), vec!["low".to_string()]),
+                ("dos".into(), vec!["high".to_string(), "max".to_string()]),
+            ],
+        )]);
+        m.provider_index = 1;
+        m.model_index = 1; // "uno"
+        m.focused_field = AgentFormField::ReasoningEffort;
+        m.cycle_dropdown(1);
+        assert_eq!(m.selected_effort().as_deref(), Some("low"));
+
+        m.focused_field = AgentFormField::Model;
+        m.cycle_dropdown(1); // "dos"
+        assert_eq!(
+            m.current_effort_options(),
+            vec![
+                "(inherit)".to_string(),
+                "high".to_string(),
+                "max".to_string()
+            ]
+        );
+        assert_eq!(m.selected_effort(), None, "back to «(heredar)»");
+    }
+
+    /// A model the catalogue says nothing about still gets a selector instead
+    /// of a box to type a word nobody can guess.
+    #[test]
+    fn a_model_without_declared_values_offers_the_generic_levels() {
+        let mut m =
+            AgentNewModal::new(vec!["plan".into()], vec!["mystery".into()], vec![]);
+        m.provider_index = 1;
+        assert_eq!(
+            m.current_effort_options(),
+            vec![
+                "(inherit)".to_string(),
+                "none".to_string(),
+                "minimal".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string()
+            ]
+        );
+    }
+
+    /// Same rule as the model: a value the profile already has is never lost,
+    /// even when the model's ladder does not list it.
+    #[test]
+    fn a_saved_effort_the_model_does_not_list_is_kept() {
+        let existing = NewProfile {
+            name: "barato".into(),
+            base: "plan".into(),
+            provider: Some("opencode-go".into()),
+            model: Some("deepseek-v4.1-flash".into()),
+            reasoning_effort: Some("max".into()),
+            ..Default::default()
+        };
+        let m = AgentNewModal::new_for_edit(
+            vec!["plan".into()],
+            vec!["opencode-go".into()],
+            vec![("opencode-go".into(), vec!["deepseek-v4.1-flash".into()])],
+            &existing,
+        )
+        .with_effort_ladders(vec![(
+            "opencode-go".into(),
+            vec![(
+                "deepseek-v4.1-flash".into(),
+                vec!["low".to_string(), "high".to_string()],
+            )],
+        )]);
+        assert_eq!(
+            m.current_effort_options(),
+            vec![
+                "(inherit)".to_string(),
+                "low".to_string(),
+                "high".to_string(),
+                "max".to_string()
+            ]
+        );
+        assert_eq!(m.selected_effort().as_deref(), Some("max"));
+    }
+
+    /// Text no longer reaches the effort field: its values are a closed list,
+    /// so a letter typed while it has the focus changes nothing.
+    #[test]
+    fn typing_does_not_change_the_effort() {
+        let mut m = AgentNewModal::new(vec!["plan".into()], vec![], vec![]);
+        m.focused_field = AgentFormField::ReasoningEffort;
+        m.type_char('m');
+        m.type_char('a');
+        m.type_char('x');
+        assert_eq!(m.selected_effort(), None);
+    }
+
+    /// «(heredar)» means nothing stored: the key is left out of the file, so
+    /// the profile keeps following the agent's own setting.
+    #[test]
+    fn inheriting_the_effort_writes_no_key_and_choosing_one_writes_it() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let path = crate::tui::agents_config_io::config_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let mut app = super::App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.modal = Some(super::super::modals::AppModal::AgentNew(
+            AgentNewModal::new(vec!["plan".into()], vec![], vec![]),
+        ));
+        if let Some(super::super::modals::AppModal::AgentNew(modal)) = app.modal.as_mut() {
+            modal.name = "sin-esfuerzo".into();
+            modal.base_index = 0;
+        }
+        assert!(app.agent_new_save());
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !written.contains("reasoning_effort"),
+            "«(heredar)» must write no key:\n{written}"
+        );
+
+        let mut app = super::App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.modal = Some(super::super::modals::AppModal::AgentNew(
+            AgentNewModal::new(vec!["plan".into()], vec![], vec![]),
+        ));
+        if let Some(super::super::modals::AppModal::AgentNew(modal)) = app.modal.as_mut() {
+            modal.name = "con-esfuerzo".into();
+            modal.focused_field = AgentFormField::ReasoningEffort;
+            // "(inherit)" then the first generic level: "none".
+            modal.cycle_dropdown(1);
+            modal.focused_field = AgentFormField::Name;
+        }
+        assert!(app.agent_new_save());
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains("reasoning_effort = \"none\""),
+            "the chosen level is written:\n{written}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        drop(home);
     }
 
     #[test]
