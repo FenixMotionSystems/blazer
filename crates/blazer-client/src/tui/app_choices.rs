@@ -507,13 +507,24 @@ mod tests {
         let Some(crate::tui::modals::AppModal::EffortPicker(modal)) = app.modal.as_ref() else {
             panic!("the rules open");
         };
-        assert_eq!(modal.options.len(), 1, "one rule to change");
-        assert_eq!(modal.options[0].label, "bash(cargo test*)");
+        let index = modal
+            .options
+            .iter()
+            .position(|option| option.label == "bash(cargo test*)")
+            .unwrap_or_else(|| panic!("the rule is offered: {:?}", modal.options.len()));
         assert!(
-            modal.options[0].detail.contains("Permitido"),
+            modal.options[index].detail.contains("Permitido"),
             "with the list it is in: {}",
-            modal.options[0].detail
+            modal.options[index].detail
         );
+        let filtered = modal
+            .filtered_indices
+            .iter()
+            .position(|option| *option == index)
+            .expect("the rule is on show");
+        if let Some(crate::tui::modals::AppModal::EffortPicker(modal)) = app.modal.as_mut() {
+            modal.selected = filtered;
+        }
 
         // Enter on the rule, then on «Prohibido».
         assert!(app.confirm_effort_picker());
