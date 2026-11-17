@@ -101,7 +101,17 @@ impl App {
             })
             .unwrap_or_default();
         let cwd = std::env::current_dir().ok();
-        let direct_catalog = blazer_common::llm::load_configured_provider_catalog(cwd.as_deref());
+        // A key saved with `/key` is in the auth store, not in a providers
+        // file: asking the configured catalogue alone hid the provider this
+        // very TUI runs on (same defect the agents form had).
+        let namespaces = blazer_common::auth_lookup_namespaces(
+            self.connection_snapshot
+                .auth_namespace
+                .as_deref()
+                .or(Some("tui")),
+        );
+        let direct_catalog =
+            blazer_common::llm::load_keyed_provider_catalog(cwd.as_deref(), &namespaces);
         let options: Vec<(Vec<String>, Vec<(String, Vec<String>)>)> = TaskSlot::ALL
             .iter()
             .map(|slot| task_model_options(*slot, is_server, &server_providers, &direct_catalog))
@@ -406,6 +416,42 @@ mod tests {
             (vec!["(heredado)".to_string()], vec![]),
             (vec!["(heredado)".to_string(), "local".to_string()], vec![]),
         ]
+    }
+
+    /// The `/models` rows are filled from the same catalogue the agents form
+    /// reads, so they were blind to the same thing: a provider whose key lives
+    /// in the auth store (`/key`) was missing from every row.
+    #[test]
+    fn a_provider_with_a_stored_key_offers_itself_in_the_task_rows() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let anchor = std::env::current_dir().ok();
+        let configured: Vec<String> =
+            blazer_common::llm::load_configured_provider_catalog(anchor.as_deref())
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect();
+        let candidate = blazer_common::llm::load_direct_provider_catalog(anchor.as_deref())
+            .into_iter()
+            .find(|entry| !configured.contains(&entry.id) && !entry.models.is_empty())
+            .expect("the catalogue knows a provider this machine has not configured");
+        blazer_common::auth::store_provider_api_key("tui", &candidate.id, "clave-guardada")
+            .expect("the auth store is writable");
+
+        let mut app = App::default();
+        app.open_task_models_modal();
+
+        let Some(AppModal::TaskModels(modal)) = app.modal.as_ref() else {
+            panic!("the /models modal did not open");
+        };
+        assert!(
+            modal
+                .provider_options
+                .iter()
+                .flatten()
+                .any(|id| id == &candidate.id),
+            "the provider behind the stored key is offered: {:?}",
+            modal.provider_options
+        );
     }
 
     #[test]

@@ -181,8 +181,9 @@ pub enum AgentFormField {
     Model,
     Description,
     SystemPrompt,
-    /// `low` / `medium` / `high` / `max`. The usual reason to keep two
-    /// profiles on the same model is exactly this field.
+    /// The levels the chosen model declares (`low`/`high`/`max`…), or the
+    /// generic ones when the catalogue says nothing. The usual reason to keep
+    /// two profiles on the same model is exactly this field.
     ReasoningEffort,
     MaxIterations,
 }
@@ -275,9 +276,23 @@ pub struct AgentNewModal {
     /// Free-typed model name, used when the selected provider has no known
     /// model list (free-text mode) — see `model_is_dropdown_mode`.
     pub model_text: String,
+    /// A saved model the current provider's list does not contain. It stays as
+    /// one more option so it is seen and saved back rather than replaced by
+    /// «(heredar)» on the first Tab+Enter.
+    pub model_extra: Option<String>,
     pub description: String,
     pub system_prompt: String,
-    pub reasoning_effort: String,
+    /// Selected index into `current_effort_options()`: 0 is «(heredar)», the
+    /// same sentinel the provider and model use.
+    pub effort_index: usize,
+    /// A saved effort the model's ladder does not list, kept as an option for
+    /// the same reason as `model_extra`.
+    pub effort_extra: Option<String>,
+    /// Provider id -> (model id -> the effort levels the catalogue lists for
+    /// it). Built once when the form opens, from the same catalogue the
+    /// `/effort` picker reads, so choosing a model can offer its own ladder
+    /// without loading the catalogue per keystroke.
+    pub efforts_by_provider: Vec<(String, Vec<(String, Vec<String>)>)>,
     pub max_iterations: String,
     pub error: Option<String>,
     /// `Some(original_name)` when this modal is editing an existing profile
@@ -309,35 +324,94 @@ impl AgentNewModal {
             inherited_provider: None,
             model_index: 0,
             model_text: String::new(),
+            model_extra: None,
             description: String::new(),
             system_prompt: String::new(),
-            reasoning_effort: String::new(),
+            effort_index: 0,
+            effort_extra: None,
+            efforts_by_provider: Vec::new(),
             max_iterations: String::new(),
             error: None,
             editing: None,
         }
     }
 
+    /// Give the form the effort ladders of the providers it offers, so the
+    /// Effort field can be a selector of exactly what the chosen model takes.
+    /// Applied after the fields are prefilled, it re-resolves the current pick
+    /// by value: the ladder of the saved effort may well be the new one.
+    pub fn with_effort_ladders(
+        mut self,
+        efforts_by_provider: Vec<(String, Vec<(String, Vec<String>)>)>,
+    ) -> Self {
+        let effort = self.selected_effort();
+        self.efforts_by_provider = efforts_by_provider;
+        self.set_effort(effort);
+        self
+    }
+
     /// Tell the form which provider the session is on, so «(inherit)» can
     /// offer that provider's models. When the form already carries a free-text
     /// model that turns out to be in that list (editing an inherited profile),
     /// it moves back to the dropdown instead of being sent as a loose string.
+    /// Whatever was selected stays selected: both the model and the effort are
+    /// re-resolved by value, because the ladder they were picked from may be a
+    /// different one now that the provider is known.
     pub fn with_inherited_provider(mut self, provider: Option<String>) -> Self {
+        let model = self.selected_model();
+        let effort = self.selected_effort();
         self.inherited_provider = provider;
         if self.model_is_dropdown_mode() {
-            let typed = self.model_text.trim().to_string();
-            if !typed.is_empty() {
-                if let Some(pos) = self
-                    .current_model_options()
-                    .iter()
-                    .position(|option| option == &typed)
-                {
-                    self.model_index = pos;
-                    self.model_text.clear();
-                }
-            }
+            self.set_model(model.as_deref());
         }
+        self.set_effort(effort);
         self
+    }
+
+    /// Point the Model field at `model`: a listed option, the saved value as
+    /// an extra option when the provider has a list that does not include it,
+    /// or free text when the provider has no list at all.
+    fn set_model(&mut self, model: Option<&str>) {
+        self.model_index = 0;
+        self.model_extra = None;
+        self.model_text.clear();
+        let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) else {
+            return;
+        };
+        if let Some(pos) = self
+            .current_model_options()
+            .iter()
+            .position(|option| option == model)
+        {
+            self.model_index = pos;
+        } else if self.model_is_dropdown_mode() {
+            self.model_extra = Some(model.to_string());
+            self.model_index = self.current_model_options().len() - 1;
+        } else {
+            self.model_text = model.to_string();
+        }
+    }
+
+    /// Put the effort selector on `effort`. A value the model's ladder does not
+    /// list — an older profile, a catalogue that changed — becomes one more
+    /// option instead of being silently dropped on save.
+    pub fn set_effort(&mut self, effort: Option<String>) {
+        self.effort_index = 0;
+        self.effort_extra = None;
+        let Some(effort) = effort.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+        else {
+            return;
+        };
+        if let Some(pos) = self
+            .current_effort_options()
+            .iter()
+            .position(|option| option == &effort)
+        {
+            self.effort_index = pos;
+        } else {
+            self.effort_extra = Some(effort);
+            self.effort_index = self.current_effort_options().len() - 1;
+        }
     }
 
     /// Build a modal prefilled from an existing profile record, for the
@@ -374,20 +448,13 @@ impl AgentNewModal {
                 }
             }
         }
-        // Model: prefer a dropdown slot matching the existing value; fall
-        // back to free text (covers providers with no cached model list, or
-        // a model that isn't in that list e.g. deprecated/renamed upstream).
-        if let Some(model) = existing.model.as_deref() {
-            let options = m.current_model_options();
-            if let Some(pos) = options.iter().position(|opt| opt == model) {
-                m.model_index = pos;
-            } else {
-                m.model_text = model.to_string();
-            }
-        }
+        // Model: prefer a dropdown slot matching the existing value; the saved
+        // value itself when the list does not have it; free text when the
+        // provider has no list at all (see `set_model`).
+        m.set_model(existing.model.as_deref());
         m.description = existing.description.clone().unwrap_or_default();
         m.system_prompt = existing.system_prompt.clone().unwrap_or_default();
-        m.reasoning_effort = existing.reasoning_effort.clone().unwrap_or_default();
+        m.set_effort(existing.reasoning_effort.clone());
         m.max_iterations = existing
             .max_iterations
             .map(|n| n.to_string())
@@ -429,8 +496,11 @@ impl AgentNewModal {
                 self.provider_index = new;
                 // The model dropdown depends on the selected provider — reset
                 // it so a stale index from the previous provider's option list
-                // doesn't silently point at the wrong model.
+                // doesn't silently point at the wrong model. The effort follows
+                // that model, so it goes back to «(inherit)» with it.
                 self.model_index = 0;
+                self.model_extra = None;
+                self.effort_index = 0;
                 true
             }
             AgentFormField::Model => {
@@ -443,6 +513,14 @@ impl AgentNewModal {
                 let n = options.len() as isize;
                 let new = (self.model_index as isize + delta).rem_euclid(n) as usize;
                 self.model_index = new;
+                // The effort ladder is the model's, so the pick starts over.
+                self.effort_index = 0;
+                true
+            }
+            AgentFormField::ReasoningEffort => {
+                let n = self.current_effort_options().len() as isize;
+                let new = (self.effort_index as isize + delta).rem_euclid(n) as usize;
+                self.effort_index = new;
                 true
             }
             _ => false,
@@ -463,7 +541,6 @@ impl AgentNewModal {
             }
             AgentFormField::Description => self.description.push(c),
             AgentFormField::SystemPrompt => self.system_prompt.push(c),
-            AgentFormField::ReasoningEffort => self.reasoning_effort.push(c),
             AgentFormField::MaxIterations => {
                 if c.is_ascii_digit() {
                     self.max_iterations.push(c);
@@ -480,7 +557,6 @@ impl AgentNewModal {
             AgentFormField::Model if !self.model_is_dropdown_mode() => self.model_text.as_str(),
             AgentFormField::Description => self.description.as_str(),
             AgentFormField::SystemPrompt => self.system_prompt.as_str(),
-            AgentFormField::ReasoningEffort => self.reasoning_effort.as_str(),
             AgentFormField::MaxIterations => self.max_iterations.as_str(),
             _ => return,
         };
@@ -507,9 +583,6 @@ impl AgentNewModal {
             AgentFormField::SystemPrompt => {
                 self.system_prompt.pop();
             }
-            AgentFormField::ReasoningEffort => {
-                self.reasoning_effort.pop();
-            }
             AgentFormField::MaxIterations => {
                 self.max_iterations.pop();
             }
@@ -535,6 +608,19 @@ impl AgentNewModal {
     /// one when «(inherit)» is selected: `"(inherit)"` plus that provider's
     /// known models (empty when the provider has none cached).
     pub fn current_model_options(&self) -> Vec<String> {
+        let mut out = self.provider_model_options();
+        if let Some(extra) = self.model_extra.as_deref() {
+            if !out.iter().any(|option| option == extra) {
+                out.push(extra.to_string());
+            }
+        }
+        out
+    }
+
+    /// The provider's own list, without the saved value the list lacks: this
+    /// is what decides whether the field is a selector or free text, so an
+    /// extra option cannot turn a list-less provider into a dropdown.
+    fn provider_model_options(&self) -> Vec<String> {
         let mut out = vec!["(inherit)".to_string()];
         let provider = self
             .selected_provider()
@@ -555,7 +641,7 @@ impl AgentNewModal {
     /// through (Base/Provider-style dropdown). False means the Model field is
     /// free text instead (see field docs on `model_text`).
     pub fn model_is_dropdown_mode(&self) -> bool {
-        self.current_model_options().len() > 1
+        self.provider_model_options().len() > 1
     }
 
     /// Returns None for "(inherit)"/empty free text — meaning "use the
@@ -578,7 +664,56 @@ impl AgentNewModal {
             }
         }
     }
+
+    /// The effort levels the chosen model declares, `None` when the catalogue
+    /// says nothing about it (or no model is chosen yet).
+    pub fn model_effort_ladder(&self) -> Option<Vec<String>> {
+        let provider = self
+            .selected_provider()
+            .or(self.inherited_provider.as_deref())?;
+        let model = self.selected_model()?;
+        let (_, models) = self
+            .efforts_by_provider
+            .iter()
+            .find(|(id, _)| id == provider)?;
+        let (_, values) = models.iter().find(|(id, _)| id == &model)?;
+        Some(values.clone())
+    }
+
+    /// Effort options for the CURRENT model, `"(inherit)"` first. When the
+    /// catalogue does not list the model's levels, the generic ones `/effort`
+    /// accepts are offered — a closed list either way, never a box to type in.
+    pub fn current_effort_options(&self) -> Vec<String> {
+        let mut out = vec!["(inherit)".to_string()];
+        match self.model_effort_ladder() {
+            Some(values) => out.extend(values),
+            None => out.extend(GENERIC_EFFORT_LEVELS.iter().map(|value| value.to_string())),
+        }
+        if let Some(extra) = self.effort_extra.as_deref() {
+            if !out.iter().any(|option| option == extra) {
+                out.push(extra.to_string());
+            }
+        }
+        out
+    }
+
+    /// The effort to store. `None` for «(heredar)»: the profile writes no key
+    /// and keeps following whatever the agent was set to.
+    pub fn selected_effort(&self) -> Option<String> {
+        let options = self.current_effort_options();
+        let value = options.get(self.effort_index)?;
+        if value == "(inherit)" {
+            None
+        } else {
+            Some(value.clone())
+        }
+    }
 }
+
+/// The reasoning-effort vocabulary the request accepts, for a model the
+/// catalogue does not describe. The same levels `/effort` offers there.
+const GENERIC_EFFORT_LEVELS: &[&str] =
+    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// The name a `/models` row goes by, on screen and in the title of a borrowed
 /// picker.
@@ -4123,16 +4258,57 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     );
 }
 
+/// How tall a field's box is. Only the system prompt gets room to breathe.
+fn agent_field_rows(field: AgentFormField) -> u16 {
+    match field {
+        AgentFormField::SystemPrompt => 5,
+        _ => 3,
+    }
+}
+
+/// The rows the form spends on everything that is not a field: the help line
+/// for the focused field (two rows, so a narrow terminal still shows it whole),
+/// the error (when there is one) and the keys footer.
+fn agent_form_chrome_rows(has_error: bool) -> u16 {
+    2 + 1 + if has_error { 2 } else { 0 }
+}
+
+/// The first field to draw so the focused one is on screen, moving whole
+/// fields at a time — a field cut in half is a field nobody can read.
+fn agent_first_visible_field(heights: &[u16], focus: usize, viewport: u16) -> usize {
+    let mut start = 0;
+    while start < focus {
+        let rows: u16 = heights[start..=focus].iter().sum();
+        if rows <= viewport {
+            break;
+        }
+        start += 1;
+    }
+    start
+}
+
 pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
-    let area = centered_rect(70, 80, f.area());
+    let lang = app.lang.clone();
+    let fields = AgentFormField::ALL;
+    let has_error = match app.modal.as_ref() {
+        Some(AppModal::AgentNew(modal)) => modal.error.is_some(),
+        _ => return,
+    };
+    // The box is as tall as its content: a form of eight fields in a tall
+    // terminal used to draw a full-height frame with a hole underneath. In a
+    // short one it keeps the room it has and the fields scroll under the focus.
+    let content_rows: u16 = fields.iter().map(|field| agent_field_rows(*field)).sum::<u16>()
+        + agent_form_chrome_rows(has_error);
+    let area = shrink_to_content(centered_rect(70, 100, f.area()), content_rows);
     app.modal_rendered_area = Some(area);
 
-    let lang = app.lang.clone();
     let modal = match app.modal.as_mut() {
         Some(AppModal::AgentNew(m)) => m,
         _ => return,
     };
     let t = |key: &str| i18n::t_simple(&lang, key).to_string();
+    let inherit = t("agent-form-inherit");
+    let none = t("agent-form-none");
 
     f.render_widget(Clear, area);
 
@@ -4154,21 +4330,50 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         horizontal: 2,
     });
 
+    let mut constraints = vec![Constraint::Fill(1)]; // fields
+    constraints.push(Constraint::Length(2)); // help for the focused field
+    if has_error {
+        constraints.push(Constraint::Length(2));
+    }
+    constraints.push(Constraint::Length(1)); // footer
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // Name
-            Constraint::Length(3), // Base
-            Constraint::Length(3), // Provider
-            Constraint::Length(3), // Model
-            Constraint::Length(3), // Description
-            Constraint::Length(5), // System prompt (taller)
-            Constraint::Length(3), // Reasoning effort
-            Constraint::Length(3), // Max iterations
-            Constraint::Length(2), // Error
-            Constraint::Length(1), // Footer
-        ])
+        .constraints(constraints)
         .split(inner);
+    let help_chunk = 1;
+    let error_chunk = 2;
+    let footer_chunk = chunks.len() - 1;
+
+    let heights: Vec<u16> = fields.iter().map(|field| agent_field_rows(*field)).collect();
+    let focus_index = fields
+        .iter()
+        .position(|field| *field == modal.focused_field)
+        .unwrap_or(0);
+    let viewport = chunks[0].height;
+    let start = agent_first_visible_field(&heights, focus_index, viewport);
+    let mut rows: Vec<(AgentFormField, u16)> = Vec::new();
+    let mut used = 0u16;
+    for (index, field) in fields.iter().enumerate().skip(start) {
+        let height = heights[index];
+        if used + height > viewport {
+            break;
+        }
+        used += height;
+        rows.push((*field, height));
+    }
+    if rows.is_empty() {
+        // A viewport too short for even one field: the focused field gets
+        // whatever there is, so typing still lands somewhere visible.
+        rows.push((modal.focused_field, viewport));
+    }
+    let field_constraints: Vec<Constraint> = rows
+        .iter()
+        .map(|(_, height)| Constraint::Length(*height))
+        .collect();
+    let rects = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(field_constraints)
+        .split(chunks[0]);
 
     fn field_block<'a>(title: &'a str, focused: bool, theme: &'a Theme) -> Block<'a> {
         let color = if focused { theme.primary } else { theme.fg_dim };
@@ -4179,140 +4384,187 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .border_style(Style::default().fg(color))
     }
 
-    // Name — read-only once editing an existing profile (renaming would mean
-    // moving a TOML section, an edge case the editor doesn't handle).
-    let name_focus = modal.focused_field == AgentFormField::Name;
-    let name_title = if is_editing {
-        t("agent-form-name-readonly")
-    } else {
-        t("agent-form-name")
-    };
-    let name_color = if is_editing { theme.fg_dim } else { theme.fg };
-    f.render_widget(
-        Paragraph::new(modal.name.as_str())
-            .block(field_block(&name_title, name_focus, theme))
-            .style(Style::default().fg(name_color)),
-        chunks[0],
-    );
-
-    // Base dropdown
-    let base_focus = modal.focused_field == AgentFormField::Base;
-    let base_text = modal
-        .selected_base()
-        .map(|s| format!("< {} >", s))
-        .unwrap_or_else(|| format!("< {} >", t("agent-form-none")));
-    let base_title = t("agent-form-base");
-    f.render_widget(
-        Paragraph::new(base_text)
-            .block(field_block(&base_title, base_focus, theme))
-            .style(Style::default().fg(theme.fg)),
-        chunks[1],
-    );
-
-    // Provider dropdown
-    let prov_focus = modal.focused_field == AgentFormField::Provider;
-    let prov_text = modal
-        .provider_options
-        .get(modal.provider_index)
-        .map(|value| {
-            let shown = if value == "(inherit)" {
-                t("agent-form-inherit")
-            } else {
-                value.clone()
-            };
-            format!("< {} >", shown)
-        })
-        .unwrap_or_else(|| format!("< {} >", t("agent-form-none")));
-    let provider_title = t("agent-form-provider");
-    f.render_widget(
-        Paragraph::new(prov_text)
-            .block(field_block(&provider_title, prov_focus, theme))
-            .style(Style::default().fg(theme.fg)),
-        chunks[2],
-    );
-
-    // Model — dropdown when the selected provider (or the inherited one) has
-    // a known model list, otherwise a free-text field (e.g. direct-mode
-    // providers whose catalog entry has never been refreshed against the API).
-    let model_focus = modal.focused_field == AgentFormField::Model;
-    let model_dropdown = modal.model_is_dropdown_mode();
-    let (model_title, model_text) = if model_dropdown {
-        let options = modal.current_model_options();
-        let text = options
-            .get(modal.model_index)
-            .map(|value| {
-                let shown = if value == "(inherit)" {
-                    t("agent-form-inherit")
+    let focused_field = modal.focused_field;
+    for ((field, _), rect) in rows.iter().zip(rects.iter()) {
+        let focused = *field == focused_field;
+        match field {
+            // Name — read-only once editing an existing profile (renaming
+            // would mean moving a TOML section, an edge case the editor
+            // doesn't handle).
+            AgentFormField::Name => {
+                let title = if is_editing {
+                    t("agent-form-name-readonly")
                 } else {
-                    value.clone()
+                    t("agent-form-name")
                 };
-                format!("< {} >", shown)
-            })
-            .unwrap_or_else(|| format!("< {} >", t("agent-form-inherit")));
-        (t("agent-form-model"), text)
-    } else {
-        (t("agent-form-model-free"), modal.model_text.clone())
-    };
+                let color = if is_editing { theme.fg_dim } else { theme.fg };
+                f.render_widget(
+                    Paragraph::new(modal.name.as_str())
+                        .block(field_block(&title, focused, theme))
+                        .style(Style::default().fg(color)),
+                    *rect,
+                );
+            }
+            AgentFormField::Base => {
+                let text = modal
+                    .selected_base()
+                    .map(|s| format!("< {} >", s))
+                    .unwrap_or_else(|| format!("< {} >", none));
+                let title = t("agent-form-base");
+                f.render_widget(
+                    Paragraph::new(text)
+                        .block(field_block(&title, focused, theme))
+                        .style(Style::default().fg(theme.fg)),
+                    *rect,
+                );
+            }
+            AgentFormField::Provider => {
+                let shown = modal
+                    .provider_options
+                    .get(modal.provider_index)
+                    .map(|value| {
+                        if value == "(inherit)" {
+                            inherit.clone()
+                        } else {
+                            value.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| none.clone());
+                let title = t("agent-form-provider");
+                f.render_widget(
+                    Paragraph::new(format!("< {} >", shown))
+                        .block(field_block(&title, focused, theme))
+                        .style(Style::default().fg(theme.fg)),
+                    *rect,
+                );
+            }
+            // Model — a selector when the selected provider (or the inherited
+            // one) has a known model list, and free text only for a provider
+            // whose models nobody knows.
+            AgentFormField::Model => {
+                let (title, text) = if modal.model_is_dropdown_mode() {
+                    let options = modal.current_model_options();
+                    let shown = options
+                        .get(modal.model_index)
+                        .map(|value| {
+                            if value == "(inherit)" {
+                                inherit.clone()
+                            } else {
+                                value.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| inherit.clone());
+                    (t("agent-form-model"), format!("< {} >", shown))
+                } else {
+                    (t("agent-form-model-free"), modal.model_text.clone())
+                };
+                f.render_widget(
+                    Paragraph::new(text)
+                        .block(field_block(&title, focused, theme))
+                        .style(Style::default().fg(theme.fg)),
+                    *rect,
+                );
+            }
+            AgentFormField::Description => {
+                let title = t("agent-form-description");
+                f.render_widget(
+                    Paragraph::new(modal.description.as_str())
+                        .block(field_block(&title, focused, theme))
+                        .style(Style::default().fg(theme.fg)),
+                    *rect,
+                );
+            }
+            AgentFormField::SystemPrompt => {
+                let title = t("agent-form-system-prompt");
+                f.render_widget(
+                    Paragraph::new(modal.system_prompt.as_str())
+                        .wrap(Wrap { trim: false })
+                        .block(field_block(&title, focused, theme))
+                        .style(Style::default().fg(theme.fg)),
+                    *rect,
+                );
+            }
+            // Effort — a selector: the levels the chosen model declares, or
+            // the generic ones. Typing here never did anything useful.
+            AgentFormField::ReasoningEffort => {
+                let options = modal.current_effort_options();
+                let shown = options
+                    .get(modal.effort_index)
+                    .map(|value| {
+                        if value == "(inherit)" {
+                            inherit.clone()
+                        } else {
+                            value.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| inherit.clone());
+                let title = t("agent-form-reasoning-effort");
+                f.render_widget(
+                    Paragraph::new(format!("< {} >", shown))
+                        .block(field_block(&title, focused, theme))
+                        .style(Style::default().fg(theme.fg)),
+                    *rect,
+                );
+            }
+            AgentFormField::MaxIterations => {
+                let title = t("agent-form-max-iterations");
+                f.render_widget(
+                    Paragraph::new(modal.max_iterations.as_str())
+                        .block(field_block(&title, focused, theme))
+                        .style(Style::default().fg(theme.fg)),
+                    *rect,
+                );
+            }
+        }
+    }
+
+    // What the focused field is for, in one line: «Prompt de sistema» alone
+    // told nobody what belongs in it. The arrows say when the form scrolls.
+    let mut help = t(agent_field_help_key(modal.focused_field));
+    let hidden_above = start > 0;
+    let hidden_below = used < heights[start.min(heights.len() - 1)..].iter().sum::<u16>();
+    if hidden_above {
+        help.insert_str(0, "↑ ");
+    }
+    if hidden_below {
+        help.push_str(" ↓");
+    }
     f.render_widget(
-        Paragraph::new(model_text)
-            .block(field_block(&model_title, model_focus, theme))
-            .style(Style::default().fg(theme.fg)),
-        chunks[3],
+        Paragraph::new(help)
+            .wrap(Wrap { trim: true })
+            .style(Style::default().fg(theme.fg_dim)),
+        chunks[help_chunk],
     );
 
-    // Description
-    let desc_focus = modal.focused_field == AgentFormField::Description;
-    let desc_title = t("agent-form-description");
-    f.render_widget(
-        Paragraph::new(modal.description.as_str())
-            .block(field_block(&desc_title, desc_focus, theme))
-            .style(Style::default().fg(theme.fg)),
-        chunks[4],
-    );
-
-    // System prompt
-    let sp_focus = modal.focused_field == AgentFormField::SystemPrompt;
-    let sp_title = t("agent-form-system-prompt");
-    f.render_widget(
-        Paragraph::new(modal.system_prompt.as_str())
-            .wrap(Wrap { trim: false })
-            .block(field_block(&sp_title, sp_focus, theme))
-            .style(Style::default().fg(theme.fg)),
-        chunks[5],
-    );
-
-    // Reasoning effort
-    let effort_focus = modal.focused_field == AgentFormField::ReasoningEffort;
-    let effort_title = t("agent-form-reasoning-effort");
-    f.render_widget(
-        Paragraph::new(modal.reasoning_effort.as_str())
-            .block(field_block(&effort_title, effort_focus, theme))
-            .style(Style::default().fg(theme.fg)),
-        chunks[6],
-    );
-
-    // Max iterations
-    let mx_focus = modal.focused_field == AgentFormField::MaxIterations;
-    let mx_title = t("agent-form-max-iterations");
-    f.render_widget(
-        Paragraph::new(modal.max_iterations.as_str())
-            .block(field_block(&mx_title, mx_focus, theme))
-            .style(Style::default().fg(theme.fg)),
-        chunks[7],
-    );
-
-    if let Some(err) = modal.error.as_ref() {
-        f.render_widget(
-            Paragraph::new(err.clone()).style(Style::default().fg(theme.error)),
-            chunks[8],
-        );
+    if has_error {
+        if let Some(err) = modal.error.as_ref() {
+            f.render_widget(
+                Paragraph::new(err.clone()).style(Style::default().fg(theme.error)),
+                chunks[error_chunk],
+            );
+        }
     }
 
     let footer = t("agent-form-footer");
     f.render_widget(
         Paragraph::new(footer).style(Style::default().fg(theme.fg_dim)),
-        chunks[9],
+        chunks[footer_chunk],
     );
+}
+
+/// The locale key of the one-line explanation shown under the form while
+/// `field` has the focus.
+fn agent_field_help_key(field: AgentFormField) -> &'static str {
+    match field {
+        AgentFormField::Name => "agent-form-help-name",
+        AgentFormField::Base => "agent-form-help-base",
+        AgentFormField::Provider => "agent-form-help-provider",
+        AgentFormField::Model => "agent-form-help-model",
+        AgentFormField::Description => "agent-form-help-description",
+        AgentFormField::SystemPrompt => "agent-form-help-system-prompt",
+        AgentFormField::ReasoningEffort => "agent-form-help-reasoning-effort",
+        AgentFormField::MaxIterations => "agent-form-help-max-iterations",
+    }
 }
 
 pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
