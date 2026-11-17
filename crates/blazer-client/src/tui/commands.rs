@@ -2306,6 +2306,25 @@ mod localized_command_texts {
         assert!(message.contains("There is no provider «no-existe»"), "{message}");
     }
 
+    /// 17-11: Javiju typed `/provider opencode-go` in direct mode and «no va»,
+    /// while picking it in the modal worked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_by_name_in_direct_mode_switches_the_session() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.lang = lang_es();
+
+        app.handle_command("/provider opencode-go");
+
+        let message = last_message(&app);
+        assert_eq!(
+            app.session_model_pair().1.as_deref(),
+            Some("opencode-go"),
+            "the session runs on it now; the TUI said: {message}"
+        );
+    }
+
     #[test]
     fn provider_usage_and_apiformat_errors_are_translated() {
         let mut app = App::default();
