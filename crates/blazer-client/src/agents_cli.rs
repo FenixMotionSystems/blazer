@@ -472,6 +472,7 @@ mod tests {
             context_tokens: 0,
             context_window: None,
             profile: None,
+            connection: None,
             queued: false,
             pending: None,
             report: None,

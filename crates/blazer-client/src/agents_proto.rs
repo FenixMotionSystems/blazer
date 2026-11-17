@@ -32,6 +32,10 @@ pub enum Request {
         mode: Option<String>,
         #[serde(default)]
         profile: Option<String>,
+        /// `direct` or `server`: the connection this agent runs on, whatever
+        /// `client.toml` says. Absent follows the file.
+        #[serde(default)]
+        connection: Option<String>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
@@ -182,6 +186,10 @@ pub struct AgentSummary {
     /// The profile the agent runs, when it was launched with one.
     #[serde(default)]
     pub profile: Option<String>,
+    /// `direct` or `server`: the connection the agent resolved when it
+    /// started, so `list` and the Deck know where its model calls go.
+    #[serde(default)]
+    pub connection: Option<String>,
     pub queued: bool,
     /// The permission or question it is waiting on, if any.
     pub pending: Option<PendingInfo>,
@@ -379,6 +387,28 @@ mod tests {
                 assert!(!wait_replies);
                 assert_eq!(max_cost, None);
             }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The connection is chosen per agent, so it travels in the start order.
+    /// An order written before it existed means "whatever `client.toml` says".
+    #[test]
+    fn a_start_request_carries_the_connection_it_was_given() {
+        let with: Request = serde_json::from_str(
+            r#"{"type":"start","prompt":"hola","cwd":"/tmp","origin":"cli","connection":"server"}"#,
+        )
+        .unwrap();
+        match with {
+            Request::Start { connection, .. } => assert_eq!(connection.as_deref(), Some("server")),
+            other => panic!("unexpected {other:?}"),
+        }
+        let without: Request = serde_json::from_str(
+            r#"{"type":"start","prompt":"hola","cwd":"/tmp","origin":"cli"}"#,
+        )
+        .unwrap();
+        match without {
+            Request::Start { connection, .. } => assert_eq!(connection, None),
             other => panic!("unexpected {other:?}"),
         }
     }
