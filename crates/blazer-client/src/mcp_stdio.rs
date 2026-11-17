@@ -19,7 +19,7 @@ const INSTRUCTIONS: &str = r#"Blazer runs coding agents headless on this machine
 
 HOW IT GOES
 1. agent_start with `prompt` and an absolute `cwd`. Pick the model with `profile` (a named profile from the person's Blazer config) or with `provider` + `model`; with neither, the person's active connection is used. Set `max_cost` (USD). It answers with the agent's real `name`: use that one, because a name already taken by a finished agent gets a suffix (`fix-2`).
-2. Be told when it stops: right after agent_start, call agent_wait with `names: [<name>]` and without `timeout_ms`. It returns when the agent stops, however long that takes. Claude Code moves a tool call that runs past two minutes to the background: you go on working, and its result reaches you as a task notification when the agent stops. Nothing to poll and nothing to remember. While it waits it reports, once a minute, what the agent is doing (shown in /tasks). After you act on a stop, call agent_wait again the same way for the next one. On {"timed_out": true} (only when your harness could not take progress reports, after 25 minutes) just call it again. A harness that never backgrounds a tool call can instead run `blazer agents watch <name> --once --jsonl` as a background shell command, which prints the next stop and exits; never pipe a watch into `head`, the pipe only ends when the watch dies. Use one way per agent, not both: each stop reaches whichever asks first, once. Stops come one at a time, oldest first, and none is lost; a permission you already answered does not come back. A permission or question left unanswered keeps the agent parked, doing nothing, until you reply.
+2. Be told when it stops: right after agent_start, call agent_wait with `names: [<name>]` and without `timeout_ms`. It returns when the agent stops, however long that takes. Claude Code moves a tool call that runs past two minutes to the background: you go on working, and its result reaches you as a task notification when the agent stops. Nothing to poll and nothing to remember. While it waits it reports, once a minute, what the agent is doing (shown in /tasks). After you act on a stop, call agent_wait again the same way for the next one. No wait lasts longer than 55 minutes (25 when your harness cannot take progress reports), so a session waiting on a long agent wakes before its one-hour prompt cache goes cold. That answer is {"timed_out": true, "agent_stopped": false, …}: nothing failed, the agent is still working, and you just call agent_wait again the same way. A harness that never backgrounds a tool call can instead run `blazer agents watch <name> --once --jsonl` as a background shell command, which prints the next stop and exits; never pipe a watch into `head`, the pipe only ends when the watch dies. Use one way per agent, not both: each stop reaches whichever asks first, once. Stops come one at a time, oldest first, and none is lost; a permission you already answered does not come back. A permission or question left unanswered keeps the agent parked, doing nothing, until you reply.
 3. Act on the stop (below). 4. Review the result yourself: read the diff and run the tests. Its report says what it believes it did, not proof.
 
 WRITING THE PROMPT
@@ -155,13 +155,32 @@ const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// without a token there is no way to tell it the call is alive.
 const UNHEARD_WAIT_MS: u64 = 25 * 60 * 1000;
 
-/// The timeout `agent_wait` passes to the host. `None` waits for the stop.
+/// The longest any `agent_wait` lasts. The caller's prompt cache lives one
+/// hour: a session that waits longer wakes up to pay its whole context again.
+/// Answering at 55 minutes wakes it in time, and it simply waits again
+/// (Javiju, 17-11).
+const CACHE_SAFE_WAIT_MS: u64 = 55 * 60 * 1000;
+
+/// The timeout `agent_wait` passes to the host: what the caller asked for,
+/// never longer than [`CACHE_SAFE_WAIT_MS`].
 fn wait_limit(timeout_ms: Option<u64>, can_send_progress: bool) -> Option<u64> {
-    match timeout_ms {
-        Some(timeout) => Some(timeout),
-        None if can_send_progress => None,
-        None => Some(UNHEARD_WAIT_MS),
-    }
+    let limit = match timeout_ms {
+        Some(timeout) => timeout,
+        None if can_send_progress => CACHE_SAFE_WAIT_MS,
+        None => UNHEARD_WAIT_MS,
+    };
+    Some(limit.min(CACHE_SAFE_WAIT_MS))
+}
+
+/// What a wait cut by its time limit answers. It says outright that the agent
+/// has not stopped, so the caller does not read it as a failure.
+fn timed_out_answer(still: String) -> Value {
+    json!({
+        "timed_out": true,
+        "agent_stopped": false,
+        "still": still,
+        "next": "The agent has not stopped; the wait ran out first. Nothing failed. Call agent_wait again exactly as before.",
+    })
 }
 
 /// Run `work`, and while it runs send a `notifications/progress` every
@@ -362,7 +381,8 @@ async fn call_tool(paths: &RuntimePaths, params: &Value, outbox: Outbox) -> Resu
             // everything lost the stops behind the first, and a stop written
             // just as the caller's timeout fired was lost too (15-11).
             //
-            // Without `timeout_ms` it waits for the stop itself. Claude Code
+            // Without `timeout_ms` it waits for the stop, up to 55 minutes so
+            // the caller's prompt cache does not go cold (17-11). Claude Code
             // moves the call to the background after two minutes and tells
             // its session when it returns: that return is how the agent's
             // stop reaches whoever launched it, unasked (16-11). A progress
@@ -395,11 +415,9 @@ async fn call_tool(paths: &RuntimePaths, params: &Value, outbox: Outbox) -> Resu
                     .await?;
                     Ok(text)
                 }
-                Response::TimedOut => Ok(json!({
-                    "timed_out": true,
-                    "still": waiting_for(paths, &waited).await,
-                })
-                .to_string()),
+                Response::TimedOut => {
+                    Ok(timed_out_answer(waiting_for(paths, &waited).await).to_string())
+                }
                 Response::Error { message } => Err(anyhow::anyhow!(message)),
                 other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
             }
@@ -492,7 +510,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_wait",
-            "description": "Wait until an agent stops and return the stop event (finished with its report, permission, question, context_full, budget, error, stopped or crashed; the instructions say what to do with each). Call it right after agent_start without timeout_ms: past two minutes Claude Code moves it to the background, you keep working, and the stop reaches you as the call's result. Stops come one per call, oldest first, and each one once: a stop that happened before this call is returned too, and one queued behind it waits for the next call. A permission you already answered with agent_reply does not come back. Returns {\"timed_out\": true, \"still\": …} when a timeout passes first.",
+            "description": "Wait until an agent stops and return the stop event (finished with its report, permission, question, context_full, budget, error, stopped or crashed; the instructions say what to do with each). Call it right after agent_start without timeout_ms: past two minutes Claude Code moves it to the background, you keep working, and the stop reaches you as the call's result. Stops come one per call, oldest first, and each one once: a stop that happened before this call is returned too, and one queued behind it waits for the next call. A permission you already answered with agent_reply does not come back. No call lasts more than 55 minutes, so the caller's one-hour prompt cache stays warm: it then returns {\"timed_out\": true, \"agent_stopped\": false, \"still\": …}, which is not a failure; call agent_wait again the same way. The same answer comes when a timeout_ms you passed runs out.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -732,16 +750,30 @@ mod tests {
         assert!(sent.try_recv().is_err());
     }
 
-    /// Without a timeout the wait lasts until the agent stops, as long as the
-    /// server can keep the caller's clock alive. Without a progress token it
-    /// cannot, so it answers before Claude Code's 30-minute idle cut.
+    /// No wait lasts an hour: the caller's prompt cache lives one hour, and a
+    /// session left waiting longer pays its whole context again (17-11).
+    /// Without a progress token it answers even sooner, before Claude Code's
+    /// 30-minute idle cut.
     #[test]
-    fn a_wait_without_timeout_is_bounded_only_when_progress_cannot_be_sent() {
-        assert_eq!(wait_limit(None, true), None);
+    fn no_wait_outlives_the_callers_prompt_cache() {
+        assert_eq!(wait_limit(None, true), Some(CACHE_SAFE_WAIT_MS));
+        assert!(CACHE_SAFE_WAIT_MS < 60 * 60 * 1000);
         assert_eq!(wait_limit(None, false), Some(UNHEARD_WAIT_MS));
         assert!(UNHEARD_WAIT_MS < 30 * 60 * 1000);
         assert_eq!(wait_limit(Some(5_000), true), Some(5_000));
         assert_eq!(wait_limit(Some(5_000), false), Some(5_000));
+        assert_eq!(wait_limit(Some(3 * 60 * 60 * 1000), true), Some(CACHE_SAFE_WAIT_MS));
+    }
+
+    /// A wait cut by the time limit says plainly that the agent has not
+    /// stopped, and that the thing to do is wait again.
+    #[test]
+    fn a_timed_out_wait_says_the_agent_is_still_going() {
+        let answer = timed_out_answer("a: ejecutando".into());
+        assert_eq!(answer["timed_out"], true);
+        assert_eq!(answer["agent_stopped"], false);
+        assert!(answer["next"].as_str().unwrap().contains("agent_wait"));
+        assert_eq!(answer["still"], "a: ejecutando");
     }
 
     fn record(seq: u64) -> TraceRecord {
