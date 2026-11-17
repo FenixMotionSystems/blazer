@@ -23,6 +23,7 @@ use anyhow::{anyhow, Context, Result};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -126,6 +127,9 @@ pub struct LaunchSpec {
     pub provider: Option<String>,
     pub mode: String,
     pub profile: Option<String>,
+    /// `direct` or `server`, already validated. `None` follows the `mode` in
+    /// `client.toml`.
+    pub connection: Option<String>,
     pub name: Option<String>,
     pub max_cost: Option<f64>,
     pub max_steps: Option<usize>,
@@ -147,6 +151,7 @@ impl LaunchSpec {
             provider,
             mode,
             profile,
+            connection,
             name,
             max_cost,
             max_steps,
@@ -156,6 +161,25 @@ impl LaunchSpec {
         } = req
         else {
             return Err(anyhow!("not a start request"));
+        };
+        // `direct` or `server`, normalized here so the rest of the host never
+        // has to wonder what a caller meant by `Server`. Anything else is a
+        // typo, and refusing it beats quietly taking the other route.
+        let connection = match connection
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => {
+                let lowered = value.to_lowercase();
+                if lowered != "direct" && lowered != "server" {
+                    return Err(anyhow!(
+                        "conexión inválida «{value}»: usa «direct» o «server»"
+                    ));
+                }
+                Some(lowered)
+            }
+            None => None,
         };
         let origin = origin.trim().to_string();
         // Any short name a surface has for itself: `cli`, `mcp`, and now
@@ -182,6 +206,7 @@ impl LaunchSpec {
             provider: provider.clone(),
             mode: mode.clone().unwrap_or_else(|| "auto".into()),
             profile: profile.clone(),
+            connection,
             name: name.clone(),
             max_cost: *max_cost,
             max_steps: *max_steps,
@@ -320,6 +345,15 @@ struct ResolvedProvider {
     /// The model's real context window, when known. `None` keeps the host's
     /// fallback (server mode, until encargo 42 asks the server for it).
     context_window: Option<usize>,
+    /// `direct` or `server`, already resolved: who answered the question, the
+    /// launcher or `client.toml`.
+    connection: String,
+    /// In server mode, where the server's own tools live (web search, GitHub,
+    /// mail) and the credential they need — the same pair the TUI passes. A
+    /// server-mode agent used to get the relay and nothing else, so it had
+    /// fewer tools than the people watching it expected.
+    server_tool_base_url: Option<String>,
+    server_auth_token: Option<String>,
 }
 
 /// The context window for a direct connection, decided like the TUI does:
@@ -354,10 +388,12 @@ fn host_tool_mode(
 }
 
 fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
-    let profile = spec
-        .profile
-        .as_deref()
-        .and_then(|name| profile_settings(&spec.cwd, name));
+    let profile = match spec.profile.as_deref() {
+        Some(name) => Some(
+            profile_settings(&spec.cwd, name).ok_or_else(|| unknown_profile(name, &spec.cwd))?,
+        ),
+        None => None,
+    };
     let spec = &LaunchSpec {
         model: spec
             .model
@@ -370,9 +406,18 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         ..spec.clone()
     };
     let connection = read_connection(&spec.cwd);
-    let mode = connection
+    let server_url = connection
         .as_ref()
-        .and_then(|c| c.mode.clone())
+        .and_then(|c| c.server_url.as_deref())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
+    // The launcher's choice wins over the file: one person's TUI can be on
+    // the server while an agent runs against a provider directly.
+    let mode = spec
+        .connection
+        .clone()
+        .or_else(|| connection.as_ref().and_then(|c| c.mode.clone()))
         .unwrap_or_else(|| "direct".into());
     let model = spec
         .model
@@ -382,10 +427,14 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         .unwrap_or_default();
 
     if mode == "server" {
-        let server_url = connection
-            .as_ref()
-            .and_then(|c| c.server_url.clone())
-            .unwrap_or_else(|| "http://localhost:8080".into());
+        // No fallback address: `http://localhost:8080` is this machine, and
+        // silently running there is not what "use the server" asked for.
+        let server_url = server_url.ok_or_else(|| {
+            anyhow!(
+                "la conexión «server» necesita `server_url` en [connection] de client.toml: \
+                 nadie ha dicho a qué servidor conectarse"
+            )
+        })?;
         // The relay sits behind the accounts layer, so the credential is the
         // token `/login` minted (auth store, `blazer-server` slot), never
         // `[connection] api_key`: that is a provider key, and sending it is a
@@ -435,6 +484,11 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             catalog,
             tool_mode: Some(tool_mode),
             context_window,
+            connection: "server".into(),
+            // The server's own tools travel to this process the same way they
+            // do for the TUI: same base, same bearer.
+            server_tool_base_url: Some(server_agent::http_base(&server_url)),
+            server_auth_token: Some(token),
         });
     }
 
@@ -512,6 +566,9 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             catalog,
             tool_mode: Some(tool_mode),
             context_window,
+            connection: "direct".into(),
+            server_tool_base_url: None,
+            server_auth_token: None,
         });
     };
 
@@ -585,6 +642,9 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         catalog,
         tool_mode: Some(tool_mode),
         context_window,
+        connection: "direct".into(),
+        server_tool_base_url: None,
+        server_auth_token: None,
     })
 }
 
@@ -619,7 +679,18 @@ struct ProfileSettings {
     max_iterations: Option<usize>,
 }
 
-fn profile_settings(cwd: &Path, name: &str) -> Option<ProfileSettings> {
+/// One `[agents.*]`, as the error for a missing profile and `agent_models`
+/// show it.
+#[derive(Clone, Debug)]
+struct ProfileInfo {
+    name: String,
+    provider: Option<String>,
+    model: Option<String>,
+    base: Option<String>,
+}
+
+/// The files a profile can live in, in the order they are read.
+fn profile_files(cwd: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for candidate in ["blazer-config.toml", "blazer-server.toml"] {
         let path = cwd.join(candidate);
@@ -633,38 +704,91 @@ fn profile_settings(cwd: &Path, name: &str) -> Option<ProfileSettings> {
             paths.push(path);
         }
     }
-    for path in paths {
+    paths
+}
+
+/// Every `[agents.*]` those files declare, in file order, the first
+/// declaration of a name winning — the order and the files `profile_settings`
+/// looks in, so the list never names a profile the lookup would not find.
+fn profile_entries(cwd: &Path) -> Vec<(String, ProfileSettings)> {
+    let mut entries: Vec<(String, ProfileSettings)> = Vec::new();
+    for path in profile_files(cwd) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
         let Ok(value) = toml::from_str::<toml::Value>(&text) else {
             continue;
         };
-        let Some(profile) = value
-            .get("agents")
-            .and_then(|agents| agents.get(name))
-            .and_then(|profile| profile.as_table())
-        else {
+        let Some(agents) = value.get("agents").and_then(|agents| agents.as_table()) else {
             continue;
         };
-        let get = |key: &str| {
-            profile
-                .get(key)
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-        };
-        return Some(ProfileSettings {
-            base: get("base"),
-            provider: get("provider"),
-            model: get("model"),
-            system_prompt: get("system_prompt"),
-            max_iterations: profile
-                .get("max_iterations")
-                .and_then(|value| value.as_integer())
-                .and_then(|value| usize::try_from(value).ok()),
-        });
+        for (name, profile) in agents {
+            if entries.iter().any(|(seen, _)| seen == name) {
+                continue;
+            }
+            let Some(profile) = profile.as_table() else {
+                continue;
+            };
+            let get = |key: &str| {
+                profile
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            };
+            entries.push((
+                name.clone(),
+                ProfileSettings {
+                    base: get("base"),
+                    provider: get("provider"),
+                    model: get("model"),
+                    system_prompt: get("system_prompt"),
+                    max_iterations: profile
+                        .get("max_iterations")
+                        .and_then(|value| value.as_integer())
+                        .and_then(|value| usize::try_from(value).ok()),
+                },
+            ));
+        }
     }
-    None
+    entries
+}
+
+fn profile_settings(cwd: &Path, name: &str) -> Option<ProfileSettings> {
+    profile_entries(cwd)
+        .into_iter()
+        .find(|(candidate, _)| candidate == name)
+        .map(|(_, settings)| settings)
+}
+
+fn list_profiles(cwd: &Path) -> Vec<ProfileInfo> {
+    profile_entries(cwd)
+        .into_iter()
+        .map(|(name, settings)| ProfileInfo {
+            name,
+            provider: settings.provider,
+            model: settings.model,
+            base: settings.base,
+        })
+        .collect()
+}
+
+/// A profile nobody declared used to be skipped in silence, and the agent ran
+/// on the active connection's model: work done on a model no one asked for.
+/// Say the name back, list the ones that exist, and point at the way round.
+fn unknown_profile(name: &str, cwd: &Path) -> anyhow::Error {
+    let names: Vec<String> = list_profiles(cwd)
+        .into_iter()
+        .map(|profile| profile.name)
+        .collect();
+    let listing = if names.is_empty() {
+        "ninguno".to_string()
+    } else {
+        names.join(", ")
+    };
+    anyhow!(
+        "no existe el perfil «{name}». Perfiles: {listing}. O pasa provider + model; agent_models \
+         los lista"
+    )
 }
 
 fn read_connection(cwd: &Path) -> Option<ConnectionToml> {
@@ -712,6 +836,152 @@ fn user_generation_for(cwd: &Path, mode: &str) -> blazer_core::UserAgentGenerati
         .as_deref()
         .map(crate::tui::App::generation_config_from_toml)
         .unwrap_or_default()
+}
+
+/// How many models one provider lists when nobody asked about it by name.
+/// This answer is read by a model choosing what to run: forty are enough to
+/// choose from and `more` says how many were left out.
+const MODELS_PER_PROVIDER: usize = 40;
+
+/// What this machine can run: the active connection, the `[agents.*]`
+/// profiles, the configured direct providers with their models, and — when a
+/// server is configured — what that server has.
+///
+/// `cwd` is the folder whose project files are read (the home folder when
+/// absent); `provider` asks for one provider's whole model list instead of the
+/// first [`MODELS_PER_PROVIDER`] of each. This is what `agent_models` answers
+/// and what the Deck will read, so it carries no key and no token: only the
+/// names of things.
+pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
+    let root = cwd
+        .map(Path::to_path_buf)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    let connection = read_connection(&root);
+    let mut mode = connection
+        .as_ref()
+        .and_then(|c| c.mode.as_deref())
+        .map(|mode| mode.trim().to_lowercase())
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or_else(|| "direct".into());
+    let server_url = connection
+        .as_ref()
+        .and_then(|c| c.server_url.as_deref())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
+    let mut active_provider = connection.as_ref().and_then(|c| c.provider.clone());
+    let mut active_model = connection
+        .as_ref()
+        .and_then(|c| c.model_name.clone().or_else(|| c.model.clone()));
+
+    let profiles: Vec<Value> = list_profiles(&root)
+        .into_iter()
+        .map(|profile| {
+            json!({
+                "name": profile.name,
+                "provider": profile.provider,
+                "model": profile.model,
+                "base": profile.base,
+            })
+        })
+        .collect();
+
+    let wanted = provider
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(blazer_common::models_dev::normalize_provider_id);
+    let direct: Vec<Value> = blazer_common::llm::load_configured_provider_catalog(Some(&root))
+        .iter()
+        .filter(|entry| match wanted {
+            Some(wanted) => blazer_common::models_dev::normalize_provider_id(&entry.id) == wanted,
+            None => true,
+        })
+        .map(|entry| {
+            let limit = match wanted {
+                // Named by the caller: the whole list, that is what it asked.
+                Some(_) => entry.models.len(),
+                None => MODELS_PER_PROVIDER,
+            };
+            let models: Vec<&String> = entry.models.iter().take(limit).collect();
+            json!({
+                "id": entry.id,
+                "label": entry.label.clone().unwrap_or_else(|| entry.id.clone()),
+                "default_model": entry
+                    .default_model
+                    .clone()
+                    .or_else(|| entry.models.first().cloned()),
+                "models": models,
+                "more": entry.models.len().saturating_sub(models.len()),
+            })
+        })
+        .collect();
+
+    // The server is a question of its own: it may be down, it may have no
+    // session, and neither is a reason to answer nothing at all.
+    let mut server = None;
+    let mut server_state = None;
+    if let Some(url) = server_url.as_deref() {
+        let base = server_agent::http_base(url);
+        let block = match server_agent::token(
+            connection
+                .as_ref()
+                .and_then(|c| c.auth_namespace.as_deref()),
+        ) {
+            None => json!({"url": base, "error": format!("{:#}", no_server_session())}),
+            Some(token) => {
+                let client = server_agent::http_client(Some(&token));
+                match server_agent::fetch_state(&client, url, Some(server_agent::STATE_TIMEOUT)) {
+                    Ok(state) => {
+                        let providers: Vec<Value> = state
+                            .providers
+                            .iter()
+                            .map(|provider| {
+                                json!({
+                                    "id": provider.id,
+                                    "active_model": server_agent::model_for(provider),
+                                    "models": provider.models,
+                                })
+                            })
+                            .collect();
+                        let block = json!({"url": base, "providers": providers});
+                        server_state = Some(state);
+                        block
+                    }
+                    Err(error) => json!({
+                        "url": base,
+                        "error": format!("{:#}", server_state_error(&error, url)),
+                    }),
+                }
+            }
+        };
+        server = Some(block);
+    }
+    // In server mode the server is the one that decides which pair it runs on;
+    // the file only knows where the server is.
+    if let Some(state) = &server_state {
+        mode = "server".into();
+        if !state.active_provider_id.trim().is_empty() {
+            active_provider = Some(state.active_provider_id.clone());
+        }
+        if state.active_model.is_some() {
+            active_model = state.active_model.clone();
+        }
+    }
+
+    let mut report = json!({
+        "active": {
+            "connection": mode,
+            "provider": active_provider,
+            "model": active_model,
+        },
+        "profiles": profiles,
+        "direct": direct,
+    });
+    if let Some(server) = server {
+        report["server"] = server;
+    }
+    report
 }
 
 // =============================================================================
@@ -811,6 +1081,11 @@ struct PersistedAgent {
     provider: Option<String>,
     mode: String,
     profile: Option<String>,
+    /// The connection this agent resolved when it started, so a resumed agent
+    /// keeps going where it was and `list` still says so. Absent in a record
+    /// written before the field existed: that one follows `client.toml`.
+    #[serde(default)]
+    connection: Option<String>,
     origin: String,
     started_at: String,
     updated_at: String,
@@ -870,6 +1145,7 @@ fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
         provider: slot.summary.provider.clone(),
         mode: slot.summary.mode.clone(),
         profile: slot.spec.profile.clone(),
+        connection: slot.summary.connection.clone(),
         origin: slot.summary.origin.clone(),
         started_at: slot.summary.started_at.clone(),
         updated_at: slot.summary.updated_at.clone(),
@@ -928,6 +1204,7 @@ impl PersistedAgent {
             provider: self.provider.clone(),
             mode: self.mode.clone(),
             profile: self.profile.clone(),
+            connection: self.connection.clone(),
             name: Some(self.name.clone()),
             max_cost: self.max_cost,
             max_steps: self.max_steps,
@@ -1099,6 +1376,7 @@ impl Host {
                     context_tokens: record.context_tokens,
                     context_window: record.context_window,
                     profile: record.profile.clone(),
+                    connection: record.connection.clone(),
                     queued: false,
                     pending: None,
                     report: record.report.clone(),
@@ -1274,6 +1552,7 @@ impl Host {
                 .map(|window| window as u64)
                 .or_else(|| Some(agent_context_window(&spec) as u64)),
             profile: spec.profile.clone(),
+            connection: Some(resolved.connection.clone()),
             queued,
             pending: None,
             report: None,
@@ -1339,6 +1618,9 @@ impl Host {
                 catalog: HashMap::new(),
                 tool_mode: None,
                 context_window: None,
+                connection: "direct".into(),
+                server_tool_base_url: None,
+                server_auth_token: None,
             },
         )
     }
@@ -1362,6 +1644,9 @@ impl Host {
                 catalog: HashMap::new(),
                 tool_mode: None,
                 context_window: Some(context_window),
+                connection: "direct".into(),
+                server_tool_base_url: None,
+                server_auth_token: None,
             },
         )
     }
@@ -1385,6 +1670,9 @@ impl Host {
                 catalog: HashMap::new(),
                 tool_mode: Some(tool_mode),
                 context_window: None,
+                connection: "direct".into(),
+                server_tool_base_url: None,
+                server_auth_token: None,
             },
         )
     }
@@ -1407,6 +1695,9 @@ impl Host {
                 catalog: HashMap::new(),
                 tool_mode: None,
                 context_window: None,
+                connection: "direct".into(),
+                server_tool_base_url: None,
+                server_auth_token: None,
             });
         }
     }
@@ -2001,6 +2292,12 @@ impl Host {
         if let Some(mode) = resolved.tool_mode {
             builder = builder.tool_mode(mode);
         }
+        // In server mode the agent gets the server's own tools (web search,
+        // GitHub, mail) through the same base and bearer the TUI uses. In
+        // direct mode both are `None` and nothing changes.
+        builder = builder
+            .server_tool_base_url(resolved.server_tool_base_url.clone())
+            .server_auth_token(resolved.server_auth_token.clone());
         // A profile is a base agent plus prompt/limit overrides, applied with
         // the same builder calls the TUI uses. The explicit mode wins after
         // it, exactly like `/mode`.
@@ -2022,14 +2319,9 @@ impl Host {
             .model_name(spec.model.clone().unwrap_or_else(|| "desconocido".into()))
             .provider_id_opt(spec_provider_id(&spec, name, &self))
             // The `[agents.*]` profiles this installation configured, so the
-            // coordinator can hand work to a child on another provider.
-            .user_generation(user_generation_for(
-                &spec.cwd,
-                read_connection(&spec.cwd)
-                    .and_then(|connection| connection.mode)
-                    .unwrap_or_else(|| "direct".into())
-                    .as_str(),
-            ));
+            // coordinator can hand work to a child on another provider. The
+            // file it reads is the one the agent's own connection uses.
+            .user_generation(user_generation_for(&spec.cwd, &resolved.connection));
         if let Some(root) = self.mailbox_root.as_deref() {
             builder = builder.durable_event_root_opt(Some(root));
         }
@@ -4215,6 +4507,7 @@ mod tests {
             context_tokens: 0,
             context_window: None,
             profile: None,
+            connection: None,
             queued: false,
             pending: None,
             report: None,
@@ -4389,6 +4682,7 @@ mod tests {
             provider: Some("fake".into()),
             mode: "auto".into(),
             profile: None,
+            connection: None,
             name: None,
             max_cost: None,
             max_steps: None,
@@ -4514,6 +4808,394 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // Choosing provider, model and connection without a profile (17-11)
+    // ------------------------------------------------------------------
+
+    /// A typo in `profile` used to be ignored: the host fell back to whatever
+    /// the TUI's active connection was and ran the work on a model nobody
+    /// asked for. It has to say so, and say which profiles do exist.
+    #[test]
+    fn an_unknown_profile_is_an_error_that_names_the_ones_that_exist() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("blazer-server.toml"),
+            "[agents.rapido]\nbase = \"execute\"\nprovider = \"opencode-go\"\nmodel = \"deepseek-v4.1-flash\"\n\n[agents.lento]\nprovider = \"local\"\nmodel = \"qwen\"\n",
+        )
+        .unwrap();
+
+        let mut launch = spec(dir.path(), "x");
+        launch.profile = Some("fantasma".into());
+        let message = format!("{:#}", resolved_provider(&launch).err().expect("the launch is refused"));
+        assert!(
+            message.contains("no existe el perfil «fantasma»"),
+            "the error names the profile: {message}"
+        );
+        assert!(
+            message.contains("rapido") && message.contains("lento"),
+            "and lists the ones the config has: {message}"
+        );
+        assert!(
+            message.contains("provider + model") && message.contains("agent_models"),
+            "and says what to do instead: {message}"
+        );
+    }
+
+    /// With no `[agents.*]` at all the message must still read as a sentence.
+    #[test]
+    fn an_unknown_profile_says_there_are_none_when_the_config_has_none() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = spec(dir.path(), "x");
+        launch.profile = Some("fantasma".into());
+        let message = format!("{:#}", resolved_provider(&launch).err().expect("the launch is refused"));
+        assert!(
+            message.contains("Perfiles: ninguno"),
+            "no profiles is said out loud: {message}"
+        );
+    }
+
+    /// The listing the error borrows: the same files `profile_settings` reads,
+    /// the first one to declare a name winning, exactly like the lookup.
+    #[test]
+    fn the_profiles_are_listed_from_the_files_the_lookup_reads() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dirs::home_dir().expect("the guard left a home");
+        std::fs::create_dir_all(home.join(".blazer")).unwrap();
+        std::fs::write(
+            home.join(".blazer").join("config.toml"),
+            "[agents.de-la-tui]\nprovider = \"opencode-go\"\nmodel = \"deepseek-v4.1-flash\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("blazer-config.toml"),
+            "[agents.rapido]\nbase = \"execute\"\nprovider = \"opencode-go\"\nmodel = \"deepseek-v4.1-flash\"\n",
+        )
+        .unwrap();
+        // The same name in two files: the first file read is the one that
+        // answers, so the listing must not show the loser.
+        std::fs::write(
+            dir.path().join("blazer-server.toml"),
+            "[agents.rapido]\nprovider = \"otro\"\nmodel = \"otro-modelo\"\n\n[agents.del-servidor]\nprovider = \"otro\"\n",
+        )
+        .unwrap();
+
+        let profiles = list_profiles(dir.path());
+        let names: Vec<&str> = profiles.iter().map(|profile| profile.name.as_str()).collect();
+        assert_eq!(names, vec!["rapido", "del-servidor", "de-la-tui"]);
+        let rapido = &profiles[0];
+        assert_eq!(rapido.provider.as_deref(), Some("opencode-go"));
+        assert_eq!(rapido.model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(rapido.base.as_deref(), Some("execute"));
+    }
+
+    /// `connection` is `direct` or `server`, nothing else: a typo must be an
+    /// error here, not a launch that quietly takes the other route.
+    #[test]
+    fn a_connection_that_is_neither_direct_nor_server_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |connection: Option<&str>| Request::Start {
+            prompt: "hola".into(),
+            cwd: dir.path().to_string_lossy().to_string(),
+            model: None,
+            provider: None,
+            mode: None,
+            profile: None,
+            connection: connection.map(str::to_string),
+            name: None,
+            max_cost: None,
+            max_steps: None,
+            origin: "cli".into(),
+            wait_replies: false,
+            coauthor: true,
+        };
+        for asked in ["direct", "server", " Server "] {
+            let spec = LaunchSpec::from_request(&start(Some(asked)))
+                .unwrap_or_else(|error| panic!("«{asked}» must be accepted: {error:#}"));
+            assert_eq!(spec.connection.as_deref(), Some(asked.trim().to_lowercase().as_str()));
+        }
+        assert_eq!(LaunchSpec::from_request(&start(None)).unwrap().connection, None);
+        let error = LaunchSpec::from_request(&start(Some("remoto")))
+            .expect_err("a connection nobody knows is refused")
+            .to_string();
+        assert!(error.contains("«remoto»"), "the error names it: {error}");
+        assert!(
+            error.contains("direct") && error.contains("server"),
+            "and the two that exist: {error}"
+        );
+    }
+
+    /// The choice belongs to the agent: `client.toml` may be in server mode,
+    /// and an agent asked for `direct` must not go near the server at all.
+    #[test]
+    fn a_launch_can_choose_the_connection_over_the_one_in_client_toml() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("blazer-client.toml"),
+            "[connection]\nmode = \"server\"\nserver_url = \"http://127.0.0.1:1\"\nprovider = \"custom\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel_name = \"elegido\"\n",
+        )
+        .unwrap();
+
+        // Nothing asked: the file decides, and its server is not reachable.
+        let mut launch = spec(dir.path(), "x");
+        launch.model = None;
+        assert!(
+            resolved_provider(&launch).is_err(),
+            "the file's server mode is honoured when nobody says otherwise"
+        );
+
+        // Asked for direct: the server in the file is not consulted.
+        launch.connection = Some("direct".into());
+        launch.provider = Some("custom".into());
+        let resolved = resolved_provider(&launch).expect("direct goes nowhere near the server");
+        assert_eq!(resolved.connection, "direct");
+        assert_eq!(resolved.provider_id, "custom");
+        assert_eq!(resolved.model, "elegido");
+        assert_eq!(resolved.server_tool_base_url, None);
+        assert_eq!(resolved.server_auth_token, None);
+    }
+
+    /// Asking for the server without a `server_url` used to land on
+    /// `http://localhost:8080`, which is the machine the agent is already on
+    /// and not the server this person configured.
+    #[test]
+    fn a_server_connection_without_a_server_url_says_which_file_to_fix() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("blazer-client.toml"),
+            "[connection]\nmode = \"direct\"\nprovider = \"custom\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel_name = \"elegido\"\n",
+        )
+        .unwrap();
+
+        let mut launch = spec(dir.path(), "x");
+        launch.connection = Some("server".into());
+        let message = format!(
+            "{:#}",
+            resolved_provider(&launch).err().expect("there is no server to talk to")
+        );
+        assert!(message.contains("server_url"), "it names the missing key: {message}");
+        assert!(
+            !message.contains("localhost:8080"),
+            "and never falls back to a made-up address: {message}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // What this machine can run (`agent_models`), 17-11
+    // ------------------------------------------------------------------
+
+    /// The project files a launch reads, written once for both tests below.
+    fn write_models_fixture(dir: &Path, models: &[String], connection: &str) {
+        let providers = serde_json::json!({
+            "providers": [{
+                "id": "prueba",
+                "label": "Prueba",
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "apiKey": "clave-que-no-sale",
+                "defaultModel": models.first().cloned().unwrap_or_default(),
+                "models": models,
+            }]
+        });
+        std::fs::write(
+            dir.join("blazer-providers.json"),
+            serde_json::to_string_pretty(&providers).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("blazer-client.toml"), connection).unwrap();
+    }
+
+    /// `agent_models` is how a launcher learns what exists on this machine
+    /// without guessing a profile. It carries no key and no token: a model
+    /// reads this answer.
+    #[test]
+    fn the_models_report_lists_providers_profiles_and_the_server() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("token-del-informe", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_models_fixture(
+            dir.path(),
+            &["m1".to_string(), "m2".to_string()],
+            &format!(
+                "[connection]\nmode = \"server\"\nserver_url = \"{}\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\n",
+                relay.url
+            ),
+        );
+        std::fs::write(
+            dir.path().join("blazer-server.toml"),
+            "[agents.rapido]\nbase = \"execute\"\nprovider = \"prueba\"\nmodel = \"m2\"\n",
+        )
+        .unwrap();
+        store_server_token("token-del-informe");
+
+        let report = models_report(Some(dir.path()), None);
+
+        // The server is the one that knows which pair it runs on.
+        assert_eq!(report["active"]["connection"], "server");
+        assert_eq!(report["active"]["provider"], "qwencloud");
+        assert_eq!(report["active"]["model"], "qwen4-max-preview");
+        assert_eq!(report["profiles"][0]["name"], "rapido");
+        assert_eq!(report["profiles"][0]["provider"], "prueba");
+        assert_eq!(report["profiles"][0]["base"], "execute");
+
+        let direct = report["direct"].as_array().expect("a list of providers");
+        let prueba = direct
+            .iter()
+            .find(|entry| entry["id"] == "prueba")
+            .expect("the configured provider is listed");
+        assert_eq!(prueba["label"], "Prueba");
+        assert_eq!(prueba["default_model"], "m1");
+        assert_eq!(prueba["models"], serde_json::json!(["m1", "m2"]));
+        assert_eq!(prueba["more"], 0);
+
+        let server = &report["server"];
+        assert_eq!(server["url"], relay.url);
+        let ids: Vec<&str> = server["providers"]
+            .as_array()
+            .expect("the server's providers")
+            .iter()
+            .filter_map(|provider| provider["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["qwencloud", "deepseek"]);
+        assert_eq!(server["providers"][0]["active_model"], "qwen4-max-preview");
+
+        let text = report.to_string();
+        assert!(
+            !text.contains("clave-que-no-sale"),
+            "a provider key must never leave here: {text}"
+        );
+        assert!(
+            !text.contains("token-del-informe"),
+            "nor the account token: {text}"
+        );
+    }
+
+    /// Forty models are enough to choose from; naming a provider gets the
+    /// whole list. With no server configured there is no `server` key at all.
+    #[test]
+    fn the_models_report_caps_each_provider_unless_you_name_it() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let models: Vec<String> = (1..=45).map(|n| format!("modelo-{n}")).collect();
+        write_models_fixture(
+            dir.path(),
+            &models,
+            "[connection]\nmode = \"direct\"\nprovider = \"prueba\"\nmodel_name = \"modelo-1\"\n",
+        );
+
+        let all = models_report(Some(dir.path()), None);
+        assert_eq!(all["active"]["connection"], "direct");
+        assert_eq!(all["active"]["provider"], "prueba");
+        let prueba = all["direct"]
+            .as_array()
+            .expect("a list of providers")
+            .iter()
+            .find(|entry| entry["id"] == "prueba")
+            .expect("the configured provider is listed");
+        assert_eq!(prueba["models"].as_array().unwrap().len(), 40);
+        assert_eq!(prueba["models"][39], "modelo-40");
+        assert_eq!(prueba["more"], 5);
+        assert!(
+            all.get("server").is_none(),
+            "no server configured, so no server key: {all}"
+        );
+
+        let one = models_report(Some(dir.path()), Some("prueba"));
+        let direct = one["direct"].as_array().expect("a list of providers");
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0]["models"].as_array().unwrap().len(), 45);
+        assert_eq!(direct[0]["more"], 0);
+    }
+
+    /// A server that does not answer is a line in the answer, not a failure:
+    /// the direct providers are still worth listing.
+    #[test]
+    fn a_server_that_cannot_be_read_is_an_error_field_and_nothing_more() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        write_models_fixture(
+            dir.path(),
+            &["m1".to_string()],
+            "[connection]\nmode = \"server\"\nserver_url = \"http://127.0.0.1:1\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\n",
+        );
+        store_server_token("token-viejo");
+
+        let report = models_report(Some(dir.path()), None);
+        let error = report["server"]["error"].as_str().expect("an explanation");
+        assert!(error.contains("127.0.0.1:1"), "it names the server: {error}");
+        assert!(
+            !report["direct"].as_array().unwrap().is_empty(),
+            "the local providers are still there"
+        );
+        assert_eq!(report["active"]["connection"], "server");
+    }
+
+    /// The connection a launch resolved is part of the agent's identity, so it
+    /// survives a restart exactly like its profile does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_summary_carries_the_connection_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("runtime");
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_state_dir(&state),
+        );
+        let provider = ScriptedProvider::new(vec![text("listo")]);
+        let (name, session_id, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+        let before = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .expect("listed");
+        assert_eq!(before.connection.as_deref(), Some("direct"));
+        let _ = host
+            .wait_stop(&[name], Some(Duration::from_secs(15)))
+            .await
+            .expect("the agent finishes");
+        drop(host);
+
+        let restarted = recovered_host(dir.path(), &state);
+        let after = restarted
+            .list()
+            .into_iter()
+            .find(|agent| agent.session_id == session_id)
+            .expect("the record survives");
+        assert_eq!(after.connection.as_deref(), Some("direct"));
+    }
+
+    /// A server-mode agent used to get the relay and nothing else: no web
+    /// search, no GitHub, no mail, while the TUI on the same server had them
+    /// all. The host hands its builder the same base and bearer the TUI does.
+    #[test]
+    fn a_server_mode_agent_carries_the_servers_tool_endpoint() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("token-de-la-tui", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+        store_server_token("token-de-la-tui");
+
+        let resolved =
+            resolved_provider(&server_spec(dir.path(), "di algo")).expect("the server resolves");
+        assert_eq!(resolved.connection, "server");
+        assert_eq!(
+            resolved.server_tool_base_url.as_deref(),
+            Some(relay.url.as_str()),
+            "the agent asks the server for its tools at the address the file names"
+        );
+        assert_eq!(
+            resolved.server_auth_token.as_deref(),
+            Some("token-de-la-tui"),
+            "with the credential `/login` minted, the one the server accepts"
+        );
+    }
+
+    // ------------------------------------------------------------------
     // Phase 1
     // ------------------------------------------------------------------
 
@@ -4530,6 +5212,7 @@ mod tests {
             provider: None,
             mode: None,
             profile: None,
+            connection: None,
             name: None,
             max_cost: None,
             max_steps: None,
@@ -6010,6 +6693,7 @@ mod tests {
             provider: None,
             mode: None,
             profile: None,
+            connection: None,
             name: None,
             max_cost: None,
             max_steps: None,

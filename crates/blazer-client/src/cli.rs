@@ -52,6 +52,9 @@ pub struct RunOptions {
     pub provider: Option<String>,
     pub mode: Option<String>,
     pub profile: Option<String>,
+    /// `direct` or `server`: which connection this agent uses, whatever
+    /// `client.toml` says.
+    pub connection: Option<String>,
     pub name: Option<String>,
     pub max_cost: Option<String>,
     pub max_steps: Option<String>,
@@ -205,6 +208,7 @@ const FLAGS_WITH_VALUE: &[&str] = &[
     "--mode",
     "--permissions",
     "--profile",
+    "--connection",
     "--name",
     "--max-cost",
     "--max-steps",
@@ -268,6 +272,17 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
             }
             "--profile" => {
                 options.profile = Some(take_value(args, &mut index, "--profile")?.into())
+            }
+            "--connection" => {
+                let value = take_value(args, &mut index, "--connection")?;
+                if value != "direct" && value != "server" {
+                    return Err(ParseError {
+                        message: format!(
+                            "conexión desconocida «{value}»: usa `direct` o `server`."
+                        ),
+                    });
+                }
+                options.connection = Some(value.into())
             }
             "--name" => options.name = Some(take_value(args, &mut index, "--name")?.into()),
             "--max-cost" => {
@@ -669,6 +684,10 @@ pub fn command_help(topic: &str) -> String {
                 ("--provider <id>", "El proveedor de ese modelo."),
                 ("--mode <modo>", "auto, plan, accept-edits, yolo…"),
                 ("--profile <nombre>", "Un perfil de agente configurado."),
+                (
+                    "--connection direct|server",
+                    "Por dónde habla con el modelo: directamente o a través del servidor.",
+                ),
                 ("--name <nombre>", "Nombre con el que se le controla después."),
                 ("--max-cost <dinero>", "Lo para al llegar a ese gasto."),
                 ("--max-steps <n>", "Número máximo de pasos."),
@@ -892,6 +911,20 @@ mod tests {
         }
     }
 
+    /// `--connection` says where the model call goes, and a value nobody knows
+    /// is refused here, before anything is launched.
+    #[test]
+    fn run_takes_the_connection_and_refuses_anything_else() {
+        match parse(&["run", "arregla", "--connection", "server"]) {
+            Ok(Cli::Run(options)) => assert_eq!(options.connection.as_deref(), Some("server")),
+            other => panic!("unexpected {other:?}"),
+        }
+        let error = parse(&["run", "arregla", "--connection", "remoto"]).expect_err("refused");
+        assert!(error.message.contains("«remoto»"), "{:?}", error);
+        assert!(error.message.contains("direct") && error.message.contains("server"));
+        assert!(command_help("run").contains("--connection"));
+    }
+
     #[test]
     fn run_parses_the_prompt_and_the_flags_the_design_names() {
         assert_eq!(
@@ -922,6 +955,7 @@ mod tests {
                 provider: None,
                 mode: Some("auto".into()),
                 profile: Some("barato".into()),
+                connection: None,
                 name: Some("sonda".into()),
                 max_cost: Some("0.20".into()),
                 max_steps: Some("40".into()),
@@ -1139,6 +1173,7 @@ mod tests {
                     "--provider",
                     "--mode",
                     "--profile",
+                    "--connection",
                     "--name",
                     "--max-cost",
                     "--max-steps",

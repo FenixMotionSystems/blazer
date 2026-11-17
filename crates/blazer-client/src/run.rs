@@ -53,6 +53,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
         provider: options.provider.clone(),
         mode: options.mode.clone(),
         profile: options.profile.clone(),
+        connection: options.connection.clone(),
         name: options.name.clone(),
         max_cost,
         max_steps,
