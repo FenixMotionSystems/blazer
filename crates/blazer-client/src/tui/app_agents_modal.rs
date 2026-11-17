@@ -750,6 +750,23 @@ mod tests {
         );
     }
 
+    /// The keys footer ran past the box: 70 characters in a box that is 70% of
+    /// the terminal, so at 90 columns the Spanish one lost its tail. It has to
+    /// read whole in an 80-column terminal, in both languages.
+    #[test]
+    fn the_keys_footer_fits_in_eighty_columns() {
+        for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
+            let footer = crate::tui::i18n::t_simple(&lang, "agent-form-footer").to_string();
+            let mut app = agent_form_app(super::super::modals::AgentFormField::Name);
+            app.lang = lang.clone();
+            let screen = draw_agent_new_sized(&mut app, 80, 40);
+            assert!(
+                screen.contains(&footer),
+                "{lang}: the footer is cut at 80 columns:\n{screen}"
+            );
+        }
+    }
+
     /// «Prompt de sistema» gave no clue about what belongs in it. The field's
     /// own line says it, in the language of the TUI, while it has the focus.
     #[test]
