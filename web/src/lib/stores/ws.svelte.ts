@@ -2,7 +2,7 @@ import { parseRunEvent } from '$lib/runnerProtocol';
 import { pushToast, toasts } from './toasts.svelte';
 import { mcpStatusToast } from './toastMessages';
 import { codeRunner } from '$lib/codeRunner.svelte';
-import type { Attachment, ChatMessage, ChatMessageKind, CanvasState } from '$lib/types';
+import type { Attachment, ChatMessage, CanvasState } from '$lib/types';
 import { CanvasParser, patchesFromEdits, type ParsedCanvasEditState, type ParsedCanvasState } from '$lib/canvas-parser';
 import {
   app,
@@ -35,9 +35,13 @@ import { rememberSessionModelFor } from '$lib/stores/sessionModel.svelte';
 import type { ResearchCardData } from '$lib/types';
 import {
   compactionMarkerFromReport,
-  parseLegacyCompactionContent,
   type CompactionReport,
 } from '$lib/chat/compactionMarker';
+import {
+  mapWireAttachmentKind,
+  mapWireMessages,
+  type WireChatMessage,
+} from '$lib/chat/wireMessages';
 
 export type WsStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'closed';
 
@@ -391,28 +395,6 @@ function extractTag(raw: string, tag: string): string {
   return normalizeWhitespace(match?.[1] ?? '');
 }
 
-type WireToolStatus =
-  | 'pending'
-  | 'awaiting_approval'
-  | { running?: { percent?: number; elapsed_ms?: number } }
-  | { success?: { duration_ms?: number } }
-  | { error?: { message?: string } }
-  | 'rejected';
-
-interface WireToolResult {
-  success?: boolean;
-  output?: string;
-  error?: string | null;
-}
-
-interface WireToolCall {
-  id: string;
-  tool_name: string;
-  args: unknown;
-  status: WireToolStatus;
-  result?: WireToolResult | null;
-}
-
 interface WireSession {
   id: string;
   name: string;
@@ -424,35 +406,6 @@ interface WireSession {
   updated_at: string;
   message_count: number;
   ephemeral?: boolean;
-}
-
-interface WireChatMessage {
-  id: string;
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-  thinking?: string | null;
-  tools?: WireToolCall[];
-  attachments?: Array<{
-    id: string;
-    name: string;
-    mimeType?: string | null;
-    kind?: string | null;
-    relativePath?: string | null;
-    sizeBytes?: number | null;
-  }>;
-  /** What kind of message this is when it is not just prose. Free-form on the
-   *  wire; `mapWireMessageKind` keeps only the values this client renders. */
-  kind?: string | null;
-  timestamp: string;
-}
-
-/** Kinds the server sends that this client knows how to render. Anything else
- *  is dropped rather than passed through, so an unknown kind falls back to the
- *  ordinary bubble instead of silently matching nothing. */
-const WIRE_MESSAGE_KINDS: readonly string[] = ['injected', 'research_report', 'compaction'];
-
-function mapWireMessageKind(kind: string | null | undefined): ChatMessageKind | undefined {
-  return kind && WIRE_MESSAGE_KINDS.includes(kind) ? (kind as ChatMessageKind) : undefined;
 }
 
 /// Artifacts published during the turn in flight, waiting to be moved onto the
@@ -522,98 +475,9 @@ function mapWireSession(session: WireSession) {
   };
 }
 
-function mapWireToolStatus(status: WireToolStatus): 'running' | 'done' | 'error' {
-  if (status === 'pending' || status === 'awaiting_approval') return 'running';
-  if (status === 'rejected') return 'error';
-  if (typeof status === 'object' && status !== null) {
-    if ('error' in status) return 'error';
-    if ('success' in status) return 'done';
-    return 'running';
-  }
-  return 'running';
-}
-
 function refreshProjectsForSessionHierarchy(): void {
   if (!isServerConnectionMode(conn.config) || conn.status !== 'connected') return;
   fetchProjects();
-}
-
-function mapWireAttachmentKind(kind?: string | null, mimeType?: string | null): Attachment['type'] {
-  const normalizedKind = (kind ?? '').toLowerCase();
-  const normalizedMime = (mimeType ?? '').toLowerCase();
-
-  if (normalizedKind === 'markdown') return 'md';
-  if (normalizedKind === 'code') return 'code';
-  if (normalizedKind === 'image' || normalizedMime.startsWith('image/')) return 'img';
-  if (normalizedKind === 'audio' || normalizedMime.startsWith('audio/')) return 'aud';
-  if (normalizedKind === 'pdf' || normalizedMime === 'application/pdf') return 'pdf';
-  if (normalizedKind === 'spreadsheet') return 'xls';
-  if (normalizedKind === 'presentation') return 'ppt';
-  if (normalizedKind === 'document' || normalizedKind === 'docx') return 'doc';
-  if (normalizedMime.includes('markdown')) return 'md';
-  if (normalizedMime.includes('sheet') || normalizedMime.includes('excel')) return 'xls';
-  if (normalizedMime.includes('presentation') || normalizedMime.includes('powerpoint')) return 'ppt';
-  if (normalizedMime.includes('word') || normalizedMime.includes('document')) return 'doc';
-  return 'code';
-}
-
-function mapWireMessages(messages: WireChatMessage[]): ChatMessage[] {
-  return messages
-    // A reload's `SessionEntry::Compaction` marker is role System (see
-    // `protocol_session_from_entries` in blazer-core) — everything else this
-    // client ever renders is user/assistant, so it is singled out here
-    // rather than opening the filter to every System message.
-    .filter(
-      (message) =>
-        message.role === 'user' ||
-        message.role === 'assistant' ||
-        (message.role === 'system' && message.kind === 'compaction'),
-    )
-    .map((message) => {
-      // The reload path's marker text is Rust-authored, Spanish-default,
-      // rung-tagged prose (design point B/D) — split it into the same
-      // {content, compactionDetail} shape the live `compacted` event
-      // produces, so both render through the same `<details>` in
-      // MessageList.svelte.
-      if (message.kind === 'compaction') {
-        const parsed = parseLegacyCompactionContent(message.content);
-        return {
-          id: message.id,
-          role: 'assistant' as const,
-          content: parsed.content,
-          compactionDetail: parsed.compactionDetail,
-          kind: 'compaction' as ChatMessageKind,
-          timestamp: formatClock(message.timestamp),
-          done: true,
-        };
-      }
-      return {
-        id: message.id,
-        role: message.role,
-        content: message.content,
-        kind: mapWireMessageKind(message.kind),
-        timestamp: formatClock(message.timestamp),
-        thinkingContent: message.thinking ?? undefined,
-        isThinking: Boolean(message.thinking && message.thinking.trim().length > 0),
-        done: true,
-        attachments: (message.attachments ?? []).map((attachment) => ({
-          id: attachment.id,
-          name: attachment.name,
-          type: mapWireAttachmentKind(attachment.kind, attachment.mimeType),
-          mimeType: attachment.mimeType ?? undefined,
-          kind: attachment.kind ?? undefined,
-          relativePath: attachment.relativePath ?? undefined,
-          size: attachment.sizeBytes ? `${attachment.sizeBytes} B` : undefined,
-        })),
-        toolCalls: (message.tools ?? []).map((tool) => ({
-          id: tool.id,
-          name: tool.tool_name,
-          args: JSON.stringify(tool.args),
-          status: mapWireToolStatus(tool.status),
-          output: tool.result?.output,
-        })),
-      };
-    });
 }
 
 /** Send a control frame.
@@ -2101,7 +1965,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       const session = msg.session as WireSession | undefined;
       const messages = Array.isArray(msg.messages) ? msg.messages as WireChatMessage[] : [];
       if (!session) break;
-      hydrateServerChatSession(mapWireSession(session), mapWireMessages(messages));
+      hydrateServerChatSession(mapWireSession(session), mapWireMessages(messages, formatClock));
       break;
     }
 
