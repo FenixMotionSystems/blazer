@@ -184,6 +184,24 @@ impl ImageAttachment {
     }
 }
 
+/// What the message text calls the `index`-th attachment of a turn (1-based),
+/// named after what it is: `[Image 1]`, `[Audio 2]`, `[Video 3]`.
+///
+/// The number is the attachment's position among all of the turn's, whatever
+/// their kind. Two places have to agree on this string — the TUI, which writes
+/// the marker where the person pasted and matches it again to draw the chip,
+/// and the note that tells the model where each file lives — so the rule lives
+/// here, once.
+pub fn attachment_marker(index: usize, mime_type: &str) -> String {
+    if mime_type.starts_with("audio/") {
+        format!("[Audio {index}]")
+    } else if mime_type.starts_with("video/") {
+        format!("[Video {index}]")
+    } else {
+        format!("[Image {index}]")
+    }
+}
+
 /// One Anthropic thinking block, kept in the shape the API will take back.
 ///
 /// The `signature` is cryptographic. Anthropic refuses a message whose thinking
@@ -8625,6 +8643,19 @@ mod direct_provider_config_tests {
             "and a provider with no stored key is left keyless, not given another's"
         );
         assert_eq!(catalog["llamacpp"].base_url, "https://api.llamacpp.test");
+    }
+}
+
+#[cfg(test)]
+mod attachment_marker_tests {
+    use super::*;
+
+    #[test]
+    fn the_marker_names_the_attachment_by_what_it_is() {
+        assert_eq!(attachment_marker(1, "image/png"), "[Image 1]");
+        assert_eq!(attachment_marker(2, "image/jpeg"), "[Image 2]");
+        assert_eq!(attachment_marker(2, "audio/mpeg"), "[Audio 2]");
+        assert_eq!(attachment_marker(3, "video/mp4"), "[Video 3]");
     }
 }
 

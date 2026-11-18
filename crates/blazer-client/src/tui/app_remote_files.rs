@@ -275,6 +275,15 @@ mod tests {
             path.display()
         );
         assert_eq!(std::fs::read(&path).expect("read"), b"png-bytes");
+        // What the model is told about this picture: the path the client wrote
+        // it to. The core leaves a file that is already inside the session's
+        // assets where it is (see `store_attachment_in_assets`).
+        let note = blazer_core::agent::attachment_paths_note(images);
+        assert!(
+            note.contains(&format!("[Image 1] → {}", path.display())),
+            "{note}"
+        );
+        assert!(note.contains("/assets/user/"), "{note}");
 
         // A document comes back with its path in the message, so the agent can
         // open it even though there is no picture to see.

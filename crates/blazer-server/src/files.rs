@@ -2628,4 +2628,171 @@ startxref
             "must use the cached OCR sidecar: {note}"
         );
     }
+
+    /// A real 8×4 PNG. The note names a size read from the file, so the
+    /// fixture cannot be a handful of magic bytes.
+    const SHOT_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x3c,
+        0xaf, 0xe9, 0xa7, 0x00, 0x00, 0x00, 0x44, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x0d, 0xc9,
+        0x31, 0x01, 0xc0, 0x40, 0x0c, 0x03, 0x31, 0x23, 0x09, 0x12, 0x23, 0x09, 0x12, 0x23, 0x79,
+        0x24, 0x06, 0x71, 0x73, 0x10, 0xb5, 0x5a, 0x25, 0x89, 0x11, 0x16, 0x2b, 0x22, 0x9e, 0xa8,
+        0x38, 0x21, 0x99, 0x31, 0x36, 0x6b, 0x62, 0x9e, 0xa9, 0x39, 0xff, 0x11, 0x26, 0x38, 0x6c,
+        0x48, 0x78, 0xa1, 0xe1, 0xf2, 0x47, 0x99, 0xe2, 0xb2, 0x25, 0xe5, 0x95, 0x96, 0x2b, 0x1f,
+        0x74, 0x4c, 0x31, 0x61, 0x59, 0x3b, 0x70, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    /// Records what the model was sent and answers one short turn.
+    #[derive(Default)]
+    struct RecordingProvider {
+        inputs: std::sync::Mutex<Vec<blazer_common::llm::ChatInput>>,
+    }
+
+    impl blazer_common::llm::LlmProvider for RecordingProvider {
+        fn health(
+            &self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = anyhow::Result<blazer_common::llm::LlmHealth>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async {
+                Ok(blazer_common::llm::LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: blazer_common::llm::ChatInput,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> tokio::sync::mpsc::Receiver<blazer_common::llm::StreamEvent> {
+            use blazer_common::llm::StreamEvent;
+            self.inputs.lock().unwrap().push(input);
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(StreamEvent::Token {
+                        content: "ok".into(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(StreamEvent::Done {
+                        tokens_predicted: 1,
+                        tokens_evaluated: 1,
+                        duration_ms: 1,
+                        finish_reason: None,
+                    })
+                    .await;
+            });
+            rx
+        }
+    }
+
+    /// Web chat: a picture uploaded from the browser is stored once, on the
+    /// server, and the model is told the path and the size of THAT file — the
+    /// one the server's own tools can open.
+    #[tokio::test]
+    async fn an_uploaded_picture_reaches_the_model_with_the_servers_own_path() {
+        use blazer_common::llm::ImageAttachment;
+
+        let base = tempdir().unwrap();
+        let session = "web-shot";
+        let upload = save_base64_uploads(
+            base.path(),
+            session,
+            None,
+            vec![format!(
+                "data:image/png;name=esquema.png;base64,{}",
+                B64.encode(SHOT_PNG)
+            )],
+        )
+        .await
+        .expect("the upload lands");
+        let record = upload.files.into_iter().next().expect("one file");
+        assert_eq!(record.kind, "image");
+        assert_eq!(std::fs::read(&record.absolute_path).unwrap(), SHOT_PNG);
+
+        let provider = std::sync::Arc::new(RecordingProvider::default());
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        let store = base.path().join("sessions");
+        let mut agent = blazer_core::AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(store.clone())
+            .session_id(session.into())
+            .permission_mode(blazer_core::PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        agent
+            .run_with_images_with_display(
+                "mira el esquema [Image 1]".into(),
+                "mira el esquema [Image 1]".into(),
+                vec![ImageAttachment {
+                    path: record.absolute_path.clone(),
+                    mime_type: record.mime_type.clone(),
+                }],
+                // The upload handler above stored it and wrote its record.
+                blazer_core::agent::AttachmentRecord::AlreadyWritten,
+            )
+            .await
+            .expect("turn completes");
+
+        let sent = provider.inputs.lock().unwrap();
+        let user = sent[0]
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .expect("a user message");
+        assert!(
+            user.content.contains(&format!(
+                "[Image 1] → {} (8×4)",
+                record.absolute_path
+            )),
+            "the note names the uploaded file: {}",
+            user.content
+        );
+        assert!(
+            Path::new(&record.absolute_path).is_file(),
+            "and that path exists on the server: {}",
+            record.absolute_path
+        );
+        // Not copied into the session's assets: one file, one record. The
+        // per-kind asset folders the layout creates are empty and do not
+        // count.
+        fn files_under(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    files_under(&path, found);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        let mut leftovers = Vec::new();
+        files_under(
+            &blazer_core::session_assets_dir(&store, session),
+            &mut leftovers,
+        );
+        assert!(
+            leftovers.is_empty(),
+            "the upload is used where it is: {leftovers:?}"
+        );
+
+        drop(sent);
+        drop(agent);
+        let _ = collector.await;
+    }
 }
