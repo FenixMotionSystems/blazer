@@ -117,19 +117,17 @@ import MarqueeText from './ui/MarqueeText.svelte';
     return filteredChatSessions.filter((s) => !inProject.has(s.id) && !s.projectSlug);
   });
 
-  // Sessions running on the person's own computer, as the server lists them.
-  // They are not server sessions: the pane follows each one over its own
-  // socket, so they sit in their own section and match the search on title,
-  // computer and folder.
-  const remoteRows = $derived.by(() => {
-    const query = app.chatSearchQuery.trim();
-    if (!query) return remoteList.rows;
-    const regex = parseSessionRegex(query);
-    return remoteList.rows.filter((row) => {
-      const haystack = `${row.title}\n${row.machine}\n${row.workspace}`.toLowerCase();
-      return regex ? regex.test(haystack) : haystack.includes(query.toLowerCase());
-    });
-  });
+  // Sessions running on the person's own computer are listed in the Coder tab,
+  // beside the jobs this server runs. They are not server sessions: the pane
+  // follows each one over its own socket.
+  //
+  // A server can lack the coder lane (`caps.coder === false`) and still have
+  // these: the tab stays reachable for them, and only the coder part says it is
+  // locked.
+  const remotesAvailable = $derived(
+    isServerConnectionMode(conn.config) && conn.status === 'connected'
+  );
+  const coderTabEnabled = $derived(coderAvailable || remotesAvailable);
 
   $effect(() => {
     void app.chatSearchFocusNonce;
@@ -292,7 +290,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
     <button class="rail-btn" aria-label={copy.projects} title={copy.projects} onclick={() => { goBackToProjects(); app.sidebarOpen = true; }}>
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2 4.5a1 1 0 0 1 1-1h3l1.5 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/></svg>
     </button>
-    {#if coderAvailable}
+    {#if coderTabEnabled}
       <button class="rail-btn" class:active={app.mode === 'coder'} aria-label={copy.coder} title={copy.coder} onclick={() => { app.mode = 'coder'; app.sidebarOpen = true; }}>
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 4 2 8l3.5 4M10.5 4 14 8l-3.5 4"/></svg>
       </button>
@@ -326,10 +324,10 @@ import MarqueeText from './ui/MarqueeText.svelte';
       <button
         class="mode-tab"
         class:active={app.mode === 'coder'}
-        class:disabled={!coderAvailable}
-        disabled={!coderAvailable}
+        class:disabled={!coderTabEnabled}
+        disabled={!coderTabEnabled}
         onclick={() => {
-          if (coderAvailable) {
+          if (coderTabEnabled) {
             app.mode = 'coder';
             if (!app.activeJobId && app.coderJobs.length > 0) {
               app.activeJobId = app.coderJobs[0].id;
@@ -338,7 +336,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
             if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false;
           }
         }}
-        title={!coderAvailable ? 'blazer-remote unavailable in current connection mode' : ''}
+        title={!coderTabEnabled ? copy.coderUnavailable : (!coderAvailable ? copy.coderLockedTitle : '')}
       >
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path d="M5.854 4.854a.5.5 0 1 0-.708-.708l-3.5 3.5a.5.5 0 0 0 0 .708l3.5 3.5a.5.5 0 0 0 .708-.708L2.707 8l3.147-3.146zm4.292 0a.5.5 0 0 1 .708-.708l3.5 3.5a.5.5 0 0 1 0 .708l-3.5 3.5a.5.5 0 0 1-.708-.708L13.293 8l-3.147-3.146z"/>
@@ -410,32 +408,6 @@ import MarqueeText from './ui/MarqueeText.svelte';
       </div>
 
       <div class="sessions-list">
-        {#if remoteRows.length > 0}
-          <div class="list-label">{copy.remoteListLabel}</div>
-          {#each remoteRows as row (row.id)}
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div
-              class="sess-item remote-item marquee-host"
-              class:active={app.activeRemoteId === row.id}
-              onclick={() => openRemote(row.id)}
-              title={`${row.machine || copy.remoteListLabel} · ${copy[remoteStateLabelKey(row)]}`}
-            >
-              <span class="sess-computer" aria-hidden="true">
-                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="1.6" y="2.8" width="12.8" height="8.4" rx="1.4"/>
-                  <path d="M5.6 13.6h4.8M8 11.2v2.4"/>
-                </svg>
-              </span>
-              <span class="sess-title"><MarqueeText text={row.title} /></span>
-              <span class="remote-meta">
-                <span class="sess-dot {remoteStateDotClass(row)}"></span>
-                <span class="remote-machine">{row.machine || copy.remoteListLabel}</span>
-                <span class="remote-state">{copy[remoteStateLabelKey(row)]}</span>
-              </span>
-            </div>
-          {/each}
-        {/if}
         {#snippet sessionRow(sess: import('$lib/types').ChatSession)}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -557,7 +529,6 @@ import MarqueeText from './ui/MarqueeText.svelte';
               </div>
             {/each}
           {:else}
-            {#if remoteRows.length === 0}
             <div class="empty-state">
               <div class="empty-icon">
                 <svg viewBox="0 0 16 16" fill="currentColor">
@@ -566,7 +537,6 @@ import MarqueeText from './ui/MarqueeText.svelte';
               </div>
               <span>{app.chatSearchQuery.trim() ? copy.noSearchMatches : (copy.noConversations ?? 'Sin conversaciones')}</span>
             </div>
-            {/if}
           {/if}
         {:else}
           <!-- Projects list -->
@@ -594,7 +564,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
               {@render sessionRow(sess)}
             {/each}
           {/if}
-          {#if (!showProjectsView || app.projects.length === 0) && looseSessions.length === 0 && remoteRows.length === 0}
+          {#if (!showProjectsView || app.projects.length === 0) && looseSessions.length === 0}
             <div class="empty-state">
               <div class="empty-icon">
                 <svg viewBox="0 0 16 16" fill="currentColor">
@@ -608,19 +578,48 @@ import MarqueeText from './ui/MarqueeText.svelte';
       </div>
     </div>
 
-  <!-- Coder jobs -->
+  <!-- Coder: the jobs this server runs, and the sessions on the person's computer -->
   {:else}
     <div class="sessions-panel">
-      <div class="panel-actions">
-        <button class="new-btn" onclick={() => { app.coderState = 'idle'; app.activeJobId = null; }}>
-          <svg viewBox="0 0 16 16" fill="currentColor">
-            <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/>
-          </svg>
-          {copy.newJob}
-        </button>
-      </div>
+      {#if coderAvailable}
+        <div class="panel-actions">
+          <button class="new-btn" onclick={() => { app.coderState = 'idle'; app.activeJobId = null; }}>
+            <svg viewBox="0 0 16 16" fill="currentColor">
+              <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/>
+            </svg>
+            {copy.newJob}
+          </button>
+        </div>
+      {/if}
 
       <div class="sessions-list">
+        {#if remoteList.rows.length > 0}
+          <div class="list-label">{copy.remoteListLabel}</div>
+          {#each remoteList.rows as row (row.id)}
+            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="sess-item remote-item marquee-host"
+              class:active={app.activeRemoteId === row.id}
+              onclick={() => openRemote(row.id)}
+              title={`${row.machine || copy.remoteListLabel} · ${copy[remoteStateLabelKey(row)]}`}
+            >
+              <span class="sess-computer" aria-hidden="true">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="1.6" y="2.8" width="12.8" height="8.4" rx="1.4"/>
+                  <path d="M5.6 13.6h4.8M8 11.2v2.4"/>
+                </svg>
+              </span>
+              <span class="sess-title"><MarqueeText text={row.title} /></span>
+              <span class="remote-meta">
+                <span class="sess-dot {remoteStateDotClass(row)}"></span>
+                <span class="remote-machine">{row.machine || copy.remoteListLabel}</span>
+                <span class="remote-state">{copy[remoteStateLabelKey(row)]}</span>
+              </span>
+            </div>
+          {/each}
+        {/if}
+
         {#if app.coderJobs.length > 0}
           <div class="list-label">{copy.jobs}</div>
           {#each app.coderJobs as job (job.id)}
@@ -646,7 +645,18 @@ import MarqueeText from './ui/MarqueeText.svelte';
               <div class="cj-branch">⎇ {job.agent_branch}</div>
             </button>
           {/each}
-        {:else}
+        {:else if !coderAvailable}
+          <!-- The coder tab can be locked (a server without blazer-remote) while
+               the sessions on the person's computer still show and open. -->
+          <div class="empty-state">
+            <div class="empty-icon">
+              <svg viewBox="0 0 16 16" fill="currentColor">
+                <path d="M8 1a2 2 0 0 1 2 2v4H6V3a2 2 0 0 1 2-2m3 6V3a3 3 0 0 0-6 0v4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2"/>
+              </svg>
+            </div>
+            <span>{copy.coderLocked}</span>
+          </div>
+        {:else if remoteList.rows.length === 0}
           <div class="empty-state">
             <div class="empty-icon">
               <svg viewBox="0 0 16 16" fill="currentColor">

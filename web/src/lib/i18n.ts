@@ -30,6 +30,9 @@ export const I18N = {
     // Nav
     chat: 'Chat',
     coder: 'Coder',
+    coderLocked: 'El coder no está disponible en este servidor. Las sesiones de tu PC se ven igual.',
+    coderLockedTitle: 'blazer-remote no está disponible: solo se ven las sesiones de tu PC',
+    coderUnavailable: 'blazer-remote no está disponible en este modo de conexión',
     agent: 'Agente',
     docs: 'Docs',
     compactingNote: 'Compactando para poder seguir charlando…',
@@ -688,6 +691,9 @@ export const I18N = {
     // Nav
     chat: 'Chat',
     coder: 'Coder',
+    coderLocked: 'The coder is not available on this server. Sessions on your computer still show.',
+    coderLockedTitle: 'blazer-remote is unavailable: only the sessions on your computer are shown',
+    coderUnavailable: 'blazer-remote is unavailable in this connection mode',
     agent: 'Agent',
     docs: 'Docs',
     compactingNote: 'Compacting so you can keep chatting…',

@@ -8,9 +8,20 @@
   import { createCoderJobController } from '$lib/chat/coderController.svelte';
   import { coderIsCompacting } from '$lib/chat/coderMessages';
   import GithubModal from './GithubModal.svelte';
+  import { copyFor } from '$lib/i18n';
+
+  const copy = $derived(copyFor(app.locale));
 
   const activeJob = $derived(
     app.coderJobs.find(j => j.id === app.activeJobId) ?? null
+  );
+
+  // The tab stays reachable when the server has remote sessions but not the
+  // coder lane (`caps.coder === false`), so this view has to say which part is
+  // missing instead of offering a job form that cannot work.
+  const coderAvailable = $derived(
+    isServerConnectionMode(conn.config)
+      && (conn.status !== 'connected' || conn.caps.coder)
   );
 
   const coderController = $derived(activeJob ? createCoderJobController(activeJob) : null);
@@ -73,7 +84,11 @@
     <ModelSelector tone="coder" />
   </div>
 
-  {#if app.coderState === 'idle' || !activeJob}
+  {#if !coderAvailable && !activeJob}
+    <div class="idle-wrap">
+      <div class="locked-card">{copy.coderLocked}</div>
+    </div>
+  {:else if app.coderState === 'idle' || !activeJob}
     <div class="idle-wrap">
       <JobForm />
     </div>
@@ -192,6 +207,17 @@
   flex: 1; overflow-y: auto; position: relative; z-index: 2;
   display: flex; align-items: flex-start; justify-content: center;
   padding: 24px 32px 44px;
+}
+
+.locked-card {
+  max-width: 420px;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md, 10px);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 .running-wrap {

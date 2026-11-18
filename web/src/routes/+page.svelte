@@ -48,14 +48,14 @@
 
   <main class="main">
     <div class="view" class:active={app.mode === 'chat'}>
+      <ChatView />
+    </div>
+    <div class="view" class:active={app.mode === 'coder'}>
       {#if app.activeRemoteId}
         <RemoteSessionView />
       {:else}
-        <ChatView />
+        <CoderView />
       {/if}
-    </div>
-    <div class="view" class:active={app.mode === 'coder'}>
-      <CoderView />
     </div>
   </main>
 </div>
