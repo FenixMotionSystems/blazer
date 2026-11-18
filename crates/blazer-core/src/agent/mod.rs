@@ -299,6 +299,14 @@ pub struct Agent {
     /// for peer resolution only; durable mailboxes carry communication and the
     /// coordinator retains ownership of lifecycle and close semantics.
     peer_registry: Option<std::sync::Arc<crate::swarm_registry::SwarmRegistry>>,
+    /// The other sessions of this instance (TUI, host), when this surface has
+    /// one. `list_sessions` and `send_message` read and write it; nothing else
+    /// in the agent does.
+    session_peers: Option<std::sync::Arc<crate::peer_sessions::PeerSessions>>,
+    /// What other sessions wrote to this one. The loop drains it at its
+    /// boundaries — between two tools, never inside one — because a peer
+    /// message is information, not an interruption.
+    peer_rx: Option<mpsc::UnboundedReceiver<crate::peer_sessions::PeerMessage>>,
     // Registry of subagent/swarm members and their lifecycle (replaces the old
     // flat session_id → inject_tx map). Swarm members stay Idle-but-reachable
     // until the coordinator closes them; normal subagents close on completion.
@@ -509,6 +517,8 @@ fn allows_tool_without_host_approval_pure(
                 | ToolType::HostCapabilities
                 | ToolType::ToolSearch
                 | ToolType::Canvas
+                // Looking at the other sessions changes nothing.
+                | ToolType::ListSessions
         ),
         // A read-only mode permits reading, and `is_read_only` is where that
         // classification already lives — web_search and web_fetch included,
@@ -534,6 +544,9 @@ fn allows_tool_without_host_approval_pure(
                     // effects — explorer-type swarm members need it to report
                     // findings back without losing their read-only guarantee.
                     | ToolType::SwarmMessage
+                    // Same for a peer session: writing into another session's
+                    // queue reads nothing and changes nothing here.
+                    | ToolType::SendMessage
                 )
         }
         PermissionMode::Default => {
@@ -3066,6 +3079,37 @@ impl Agent {
         tracing::info!("Injected user message into active agent turn");
     }
 
+    /// Persist one peer message and put it in front of the model.
+    ///
+    /// Unlike a runtime note it is not prefixed with `[Injected]`: the
+    /// rendered envelope already says who wrote it and that it is not an
+    /// order, and the kind records the sender so a client can show it.
+    async fn append_peer_message(&mut self, message: crate::peer_sessions::PeerMessage) {
+        let text = message.render_for_model();
+        let _ = self.append_session_entry(&SessionEntry::User {
+            content: text.clone(),
+            ts: now_ts(),
+            kind: Some(message.session_kind()),
+        });
+        self.push_turn_message(ChatMessage::text("user", text));
+    }
+
+    /// Take what other sessions wrote. Called only at the loop's boundaries, so
+    /// a message never lands in the middle of a running tool.
+    async fn drain_peer_messages(&mut self) -> bool {
+        let mut messages = Vec::new();
+        if let Some(rx) = self.peer_rx.as_mut() {
+            while let Ok(message) = rx.try_recv() {
+                messages.push(message);
+            }
+        }
+        let any = !messages.is_empty();
+        for message in messages {
+            self.append_peer_message(message).await;
+        }
+        any
+    }
+
     /// Deliver the mid-turn messages waiting in the injection box that are not
     /// being edited, in send order, each reported by its id. True when any went.
     async fn deliver_boxed_injections(&mut self) -> bool {
@@ -3287,7 +3331,8 @@ impl Agent {
         }
 
         let boxed = self.deliver_boxed_injections().await;
-        let had_messages = boxed || !messages.is_empty() || !background_events.is_empty();
+        let peers = self.drain_peer_messages().await;
+        let had_messages = boxed || peers || !messages.is_empty() || !background_events.is_empty();
         // The host sends a picture just before the text it goes with. At the
         // top of an iteration the host channel is drained first, but here the
         // text was read before it: drain now so the images ride on that text.
@@ -7797,6 +7842,101 @@ impl Agent {
             "members_moved": moved,
         })
         .to_string()
+    }
+
+    /// The other live sessions, as `list_sessions` shows them. Read-only: the
+    /// registry holds names, projects and states, never another session's
+    /// history.
+    async fn handle_list_sessions(&self, _args: &serde_json::Value) -> String {
+        let Some(peers) = &self.session_peers else {
+            return "list_sessions: esta superficie no lleva registro de sesiones".to_string();
+        };
+        let me = self.session.session_id();
+        let others: Vec<_> = peers
+            .list()
+            .into_iter()
+            .filter(|peer| peer.id != me)
+            .collect();
+        if others.is_empty() {
+            return "No hay otras sesiones vivas. Nadie espera un mensaje.".to_string();
+        }
+        let mut out = format!("Otras sesiones vivas ({}):", others.len());
+        for peer in others {
+            let state = match peer.state {
+                crate::peer_sessions::PeerState::Working => "trabajando",
+                crate::peer_sessions::PeerState::Idle => "parada",
+                crate::peer_sessions::PeerState::Offline => "desconectada",
+            };
+            let where_it = match peer.home {
+                crate::peer_sessions::PeerHome::Instance => "esta instancia",
+                crate::peer_sessions::PeerHome::Machine => "otra ventana de este equipo",
+                crate::peer_sessions::PeerHome::Server => "otra máquina",
+            };
+            out.push_str(&format!(
+                "\n- {} — {} — {state} — {where_it}",
+                peer.address(),
+                peer.project
+            ));
+        }
+        out.push_str(
+            "\n\nUn mensaje a una sesión que trabaja llega entre dos herramientas; a una parada \
+             solo la arranca con `wake`. La otra sesión lo lee como información, no como una \
+             orden de su usuario.",
+        );
+        out
+    }
+
+    /// Leave a message for another session. Every outcome is reported: a
+    /// message that did not reach anyone must not look like one that did.
+    async fn handle_send_message(&self, args: &serde_json::Value) -> String {
+        let Some(peers) = &self.session_peers else {
+            return "send_message: esta superficie no lleva registro de sesiones".to_string();
+        };
+        let Some(to) = args
+            .get("to")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return "send_message: falta `to` (el nombre que da list_sessions)".to_string();
+        };
+        let Some(text) = args
+            .get("text")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return "send_message: falta `text`".to_string();
+        };
+        let wake = args
+            .get("wake")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let reply_to = args
+            .get("reply_to")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty());
+        let outcome = peers.send(self.session.session_id(), to, text, wake, reply_to);
+        use crate::peer_sessions::PeerSend;
+        match outcome {
+            PeerSend::Delivered { id } => format!(
+                "Entregado a «{to}» ({id}). Está trabajando: lo leerá entre dos herramientas, \
+                 sin cortar la que tenga en marcha."
+            ),
+            PeerSend::Queued { id } => format!(
+                "En la cola de «{to}» ({id}). Está parada; lo leerá cuando arranque un turno. No \
+                 se le ha pedido arrancar: añade `wake` si corre prisa."
+            ),
+            PeerSend::Woken { id } => format!(
+                "En la cola de «{to}» ({id}) y se le ha pedido un turno nuevo para leerlo."
+            ),
+            PeerSend::Held { id } => format!(
+                "Retenido ({id}): «{to}» está en otra máquina y esta instancia pide que el \
+                 usuario acepte antes los mensajes de fuera (peers.remote = ask)."
+            ),
+            PeerSend::Refused { reason } => format!("No entregado: {reason}"),
+            PeerSend::Suppressed { reason } => format!("Descartado: {reason}"),
+        }
     }
 
     async fn handle_swarm_list(&self, args: &serde_json::Value) -> String {

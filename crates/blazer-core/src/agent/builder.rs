@@ -71,6 +71,10 @@ pub struct AgentBuilder {
     is_subagent: bool,
     coordinator_session_id: Option<String>,
     peer_registry: Option<std::sync::Arc<crate::swarm_registry::SwarmRegistry>>,
+    /// The other sessions of this instance and the channel they write this
+    /// turn on. Set by the surface that owns the registry (TUI, host).
+    session_peers: Option<std::sync::Arc<crate::peer_sessions::PeerSessions>>,
+    peer_rx: Option<mpsc::UnboundedReceiver<crate::peer_sessions::PeerMessage>>,
     agent_definition: Option<AgentDefinition>,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
@@ -121,6 +125,8 @@ impl AgentBuilder {
             is_subagent: false,
             coordinator_session_id: None,
             peer_registry: None,
+            session_peers: None,
+            peer_rx: None,
             agent_definition: None,
             host_rx: None,
             injection_rx: None,
@@ -482,6 +488,18 @@ impl AgentBuilder {
         self
     }
 
+    /// Give this agent the instance's session registry and the channel other
+    /// sessions write this turn on.
+    pub fn session_peers(
+        mut self,
+        peers: std::sync::Arc<crate::peer_sessions::PeerSessions>,
+        inbox: mpsc::UnboundedReceiver<crate::peer_sessions::PeerMessage>,
+    ) -> Self {
+        self.session_peers = Some(peers);
+        self.peer_rx = Some(inbox);
+        self
+    }
+
     pub fn swarm_events_tx(mut self, tx: mpsc::UnboundedSender<(String, AgentMessage)>) -> Self {
         self.swarm_events_tx = Some(tx);
         self
@@ -559,6 +577,8 @@ impl AgentBuilder {
             is_subagent,
             coordinator_session_id,
             peer_registry,
+            session_peers,
+            peer_rx,
             agent_definition,
             host_rx,
             injection_rx,
@@ -931,6 +951,11 @@ impl AgentBuilder {
                         | ToolType::OracleCall
                         | ToolType::SwarmSpawn
                         | ToolType::SwitchMode
+                        // A worker reports to its parent. Letting it write
+                        // into arbitrary sessions would be a way around
+                        // whatever its own parent was denied.
+                        | ToolType::ListSessions
+                        | ToolType::SendMessage
                 )
             });
             // A member may ask its coordinator only when it HAS one; it never
@@ -1235,6 +1260,8 @@ impl AgentBuilder {
             rewind_store: crate::tools::rewind::RewindStore::new(),
             coordinator_session_id,
             peer_registry,
+            session_peers,
+            peer_rx,
             // Member registry: scoped to the COORDINATOR session (stable across
             // turns) for top-level agents, so live members stay reachable after
             // the coordinator's turn closes and its per-turn Agent is dropped.

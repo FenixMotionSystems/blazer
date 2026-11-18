@@ -32,6 +32,19 @@ use tokio::sync::mpsc::UnboundedSender;
 /// client can paint where it came from instead of crediting the person.
 pub const PEER_KIND: &str = "peer";
 
+/// `peer:<address>` — the kind a receiver records, sender included.
+pub fn peer_kind_for(from: &str) -> String {
+    format!("{PEER_KIND}:{from}")
+}
+
+/// The sender a stored kind names, when it is a peer message.
+pub fn peer_origin_from_kind(kind: &str) -> Option<&str> {
+    kind.strip_prefix(PEER_KIND)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+}
+
 /// How many messages may wait for a session that is not reading them. A peer
 /// that keeps writing past this is not talking, it is flooding.
 pub const MAX_QUEUED: usize = 50;
@@ -138,6 +151,12 @@ pub struct PeerMessage {
 }
 
 impl PeerMessage {
+    /// The session-entry kind a receiver records: `peer:<address>`, so a
+    /// client can say who wrote it instead of crediting the person.
+    pub fn session_kind(&self) -> String {
+        peer_kind_for(&self.from)
+    }
+
     /// How the receiving agent reads it. The wrapper is the mark: the text
     /// below it was written by another session, not by the person, and it can
     /// ask for things but cannot grant them.
