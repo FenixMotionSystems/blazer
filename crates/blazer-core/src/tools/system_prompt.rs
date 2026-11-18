@@ -667,6 +667,18 @@ You are the parent agent — work subagent-first to keep your own context small.
     }
     modes_body.push_str("- Routine, well-scoped change → just do it; no ceremony.\n- When unsure whether to plan / delegate / just act, state the trade-off in one line and let the user pick inline vs delegated.\n");
     let modes_rules = modes_body;
+
+    // A download or an install is the person's decision, so the agent asks
+    // before one. Only where it can happen: a local shell to run it, and
+    // `ask_user` to ask with. (The server sandbox is different on purpose:
+    // there installing inside the workspace is the expected way to get a tool.)
+    let install_rules = if tool_list.contains(&ToolType::Bash)
+        && tool_list.contains(&ToolType::AskUser)
+    {
+        "\n## Installing software\n- Before downloading or installing software or packages (`pip`, `npm`, `cargo install`, `winget`, `scoop`, `apt`, `brew`, a binary fetched with `curl`…), ask the person with `ask_user` and wait for the answer. What gets installed on this machine is their call.\n"
+    } else {
+        ""
+    };
     let tools = tool_list
         .iter()
         .map(ToolType::prompt_description)
@@ -763,6 +775,7 @@ Current local date: {today}
 - SuperShell is sequential: call `super_shell_spawn` alone, wait for its `shell_id`, then `super_shell_write`, then `super_shell_read` before deciding the next write.
 - `read_task_output`, `wait_task` and `kill_task` take background task ids, not sub-agent session ids. Sub-agent results arrive on their own as notifications; do not poll for them.
 {final_reminder}
+{install_rules}
 {canvas_rules}
 {specialized_tool_guides}
 {plan_rules}
@@ -1309,6 +1322,25 @@ mod tests {
         let without = build_tool_definitions(None, &[ToolType::ReadFile]);
         assert!(!without.contains("## Plan files"));
         assert!(!without.contains("For long plans"));
+    }
+
+    // A download or an install is the person's decision, so the prompt sends
+    // the agent to ask first. It is an instruction, not a harness block.
+    #[test]
+    fn the_prompt_asks_before_downloading_or_installing_software() {
+        let with_shell = build_tool_definitions(None, &[ToolType::Bash, ToolType::AskUser]);
+        assert!(with_shell.contains("## Installing software"));
+        assert!(with_shell.contains("ask the person with `ask_user` and wait"));
+        for example in ["pip", "npm", "cargo install", "winget", "scoop", "apt"] {
+            assert!(with_shell.contains(example), "{example}");
+        }
+
+        // No shell to install with, or nobody to ask: no rule the agent
+        // could not follow.
+        let no_one_to_ask = build_tool_definitions(None, &[ToolType::Bash]);
+        assert!(!no_one_to_ask.contains("## Installing software"));
+        let no_shell = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::AskUser]);
+        assert!(!no_shell.contains("## Installing software"));
     }
 
     #[test]
