@@ -122,7 +122,8 @@ pub fn price_with(cost: Option<ModelCost>, usage: &TokenUsage) -> (Option<f64>, 
     (Some(estimate.usd), source)
 }
 
-type PriceMemo = std::collections::HashMap<(String, String), Option<ModelCost>>;
+type PriceKey = (String, String, String);
+type PriceMemo = std::collections::HashMap<PriceKey, Option<ModelCost>>;
 static PRICES: std::sync::OnceLock<std::sync::Mutex<PriceMemo>> = std::sync::OnceLock::new();
 
 /// Forget remembered prices (after the price book changes).
@@ -134,10 +135,35 @@ pub fn forget_prices() {
     }
 }
 
+/// What a remembered price belongs to. A project may pin its own price for a
+/// model (`<project>/.blazer/providers.json`), so the folder that asked is part
+/// of the key: one process carries several projects, and the first one to ask
+/// must not decide what the others pay.
+fn price_key(anchor: Option<&Path>, provider: &str, model: &str) -> PriceKey {
+    (
+        anchor
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default(),
+        provider.to_string(),
+        model.to_string(),
+    )
+}
+
 /// Price a call by looking `(provider, model)` up. The lookup parses a large
 /// catalogue, so it is remembered per pair for the life of the process.
 pub fn price_call(provider: &str, model: &str, usage: &TokenUsage) -> (Option<f64>, CostSource) {
-    price_with(model_cost(provider, model), usage)
+    price_call_in(None, provider, model, usage)
+}
+
+/// [`price_call`] with the folder the call came from: the project's own
+/// providers (and their prices) are read from there.
+pub fn price_call_in(
+    anchor: Option<&Path>,
+    provider: &str,
+    model: &str,
+    usage: &TokenUsage,
+) -> (Option<f64>, CostSource) {
+    price_with(model_cost_in(anchor, provider, model), usage)
 }
 
 /// The hand-written override for one model, read from providers.json. The
@@ -223,18 +249,19 @@ pub fn model_costs(
             .iter()
             .filter(|model| {
                 m.as_ref()
-                    .is_none_or(|m| !m.contains_key(&(provider.to_string(), (*model).clone())))
+                    .is_none_or(|m| !m.contains_key(&price_key(None, provider, model)))
             })
             .cloned()
             .collect()
     };
     if !missing.is_empty() {
-        let anchor = std::env::current_dir().ok();
-        let found = crate::cost::costs_for_models(anchor.as_deref(), provider, &missing);
+        // No folder: this lists a provider's models for a screen, not the
+        // price of one project's call.
+        let found = crate::cost::costs_for_models(None, provider, &missing);
         if let Ok(mut m) = memo.lock() {
             for model in missing {
                 let cost = found.get(&model).copied();
-                m.insert((provider.to_string(), model), cost);
+                m.insert(price_key(None, provider, &model), cost);
             }
         }
     }
@@ -242,7 +269,7 @@ pub fn model_costs(
     for model in wanted {
         let cost = m
             .as_ref()
-            .and_then(|m| m.get(&(provider.to_string(), model.clone())).copied().flatten());
+            .and_then(|m| m.get(&price_key(None, provider, &model)).copied().flatten());
         if let Some(cost) = cost {
             out.insert(model, cost);
         }
@@ -256,6 +283,13 @@ pub fn model_costs(
 /// A hand-written price or `plan: true` wins over both the price book and the
 /// catalogue.
 pub fn model_cost(provider: &str, model: &str) -> Option<ModelCost> {
+    model_cost_in(None, provider, model)
+}
+
+/// [`model_cost`] with the folder the call came from. A project may pin its own
+/// providers and their prices; the answer is remembered per folder, so a
+/// project's pinned price never prices another project's call.
+pub fn model_cost_in(anchor: Option<&Path>, provider: &str, model: &str) -> Option<ModelCost> {
     let overrides = provider_overrides(provider);
     if let Some(over) = override_for(&overrides, model) {
         match cost_from_override(over) {
@@ -264,13 +298,12 @@ pub fn model_cost(provider: &str, model: &str) -> Option<ModelCost> {
         }
     }
     let memo = PRICES.get_or_init(Default::default);
-    let key = (provider.to_string(), model.to_string());
+    let key = price_key(anchor, provider, model);
     let cached = memo.lock().ok().and_then(|m| m.get(&key).copied());
     let cost = match cached {
         Some(cost) => cost,
         None => {
-            let anchor = std::env::current_dir().ok();
-            let cost = crate::cost::cost_for_model(anchor.as_deref(), provider, model);
+            let cost = crate::cost::cost_for_model(anchor, provider, model);
             if let Ok(mut m) = memo.lock() {
                 m.insert(key, cost);
             }
@@ -729,6 +762,42 @@ pub fn to_csv(entries: &[LedgerEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The remembered price was keyed by `(provider, model)` while the lookup
+    /// read the process's folder: the first session to ask decided what every
+    /// other session in that process paid. A project that pins its own price
+    /// for a model must not be able to price another project's calls.
+    #[test]
+    fn a_remembered_price_belongs_to_the_project_that_asked() {
+        let pinned = tempfile::tempdir().unwrap();
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(pinned.path().join(".blazer")).unwrap();
+        std::fs::write(
+            pinned.path().join(".blazer").join("providers.json"),
+            r#"{"providers": [{"id": "prueba", "baseUrl": "http://127.0.0.1:1/v1", "model_costs": {
+                "modelo-x": {"input": 3.0, "output": 9.0}
+            }}]}"#,
+        )
+        .unwrap();
+        forget_prices();
+
+        let entry = crate::llm::resolve_direct_provider(Some(pinned.path()), "prueba")
+            .expect("the project's own provider file");
+        assert_eq!(
+            entry.model_costs.get("modelo-x").map(|cost| cost.input),
+            Some(3.0),
+            "the pinned price should be readable"
+        );
+        let with_its_own_price = model_cost_in(Some(pinned.path()), "prueba", "modelo-x");
+        assert_eq!(with_its_own_price.map(|c| c.input), Some(3.0));
+
+        let other_project = model_cost_in(Some(plain.path()), "prueba", "modelo-x");
+        assert!(
+            other_project.is_none(),
+            "a project without its own price got the other project's: {other_project:?}"
+        );
+        forget_prices();
+    }
 
     fn entry(
         id: &str,

@@ -109,7 +109,12 @@ impl Agent {
                 cached_input: cached,
                 cache_write_input: written,
             };
-            let (cost_usd, cost_source) = ledger::price_call(&provider, &model, &usage);
+            let (cost_usd, cost_source) = ledger::price_call_in(
+                self.workspace_dir.as_deref(),
+                &provider,
+                &model,
+                &usage,
+            );
             ledger::record(&LedgerEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 ts: chrono::Utc::now().to_rfc3339(),
