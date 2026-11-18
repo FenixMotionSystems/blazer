@@ -448,7 +448,7 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
 
-        let mut link = RemoteLink::connect_with(
+        let link = RemoteLink::connect_with(
             &format!("https://localhost:{port}"),
             "token",
             LinkOptions {

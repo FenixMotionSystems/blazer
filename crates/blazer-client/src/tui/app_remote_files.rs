@@ -136,7 +136,13 @@ impl App {
                 note: String::new(),
             });
         }
-        let dir = self.remote_assets_dir(key).join("user");
+        // The same folder a picture pasted here lands in: one place per
+        // session for everything the person attached, wherever it came from.
+        let dir = blazer_core::session_asset_dir(
+            &self.remote_assets_dir(key),
+            key,
+            blazer_core::AssetKind::User,
+        );
         std::fs::create_dir_all(&dir).map_err(|error| {
             i18n::t(
                 &self.lang,
