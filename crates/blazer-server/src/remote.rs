@@ -86,11 +86,21 @@ pub enum OrderOutcome {
 pub struct RemoteSessions {
     inner: Arc<RwLock<HashMap<String, Arc<RemoteSession>>>>,
     next_watcher: Arc<AtomicU64>,
+    /// The browser notices to hand a state change to. `None` in tests and in a
+    /// server built without a way to reach anybody.
+    notifier: Option<crate::push::PushNotifier>,
 }
 
 impl RemoteSessions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_notifier(notifier: crate::push::PushNotifier) -> Self {
+        Self {
+            notifier: Some(notifier),
+            ..Self::default()
+        }
     }
 
     /// A session came on offer — first time, or again after a reconnect. Its
@@ -151,6 +161,7 @@ impl RemoteSessions {
         let Some(session) = self.session(session_id) else {
             return;
         };
+        let previous = session.info.read().expect("remote info poisoned").state;
         session.info.write().expect("remote info poisoned").state = state;
         *session.updated_at.write().expect("remote clock poisoned") = chrono::Utc::now();
         self.deliver(
@@ -160,6 +171,21 @@ impl RemoteSessions {
                 state: state.as_str().to_string(),
             },
         );
+
+        // A session that starts waiting on its person, or that finishes a turn,
+        // is the one thing worth waking a closed tab for. Repeating the same
+        // state is not.
+        if previous != state {
+            if let (Some(notifier), Some(reason)) = (&self.notifier, push_reason(previous, state)) {
+                let info = session.info.read().expect("remote info poisoned").clone();
+                notifier.notify_in_background(crate::push::PushEvent::remote(
+                    session_id,
+                    &info.title,
+                    &info.machine,
+                    reason,
+                ));
+            }
+        }
     }
 
     /// Each finished step, to every watcher. A watcher still waiting for the
@@ -341,6 +367,28 @@ impl RemoteSessions {
             .expect("remote registry poisoned")
             .get(session_id)
             .cloned()
+    }
+}
+
+/// Which state changes deserve a browser notice. `idle` after `working` is a
+/// finished turn; `idle` after waiting means the answer already exists, here or
+/// somewhere else, which is not news.
+fn push_reason(
+    previous: RemoteSessionState,
+    next: RemoteSessionState,
+) -> Option<crate::push::PushReason> {
+    if previous == next {
+        return None;
+    }
+    match (previous, next) {
+        (_, RemoteSessionState::WaitingPermission) => {
+            Some(crate::push::PushReason::Permission { tool: None })
+        }
+        (_, RemoteSessionState::WaitingAnswer) => Some(crate::push::PushReason::Answer),
+        (RemoteSessionState::Working, RemoteSessionState::Idle) => {
+            Some(crate::push::PushReason::Done)
+        }
+        _ => None,
     }
 }
 
@@ -556,6 +604,22 @@ mod tests {
             content: text.to_string(),
             session_id: "s1".into(),
         }
+    }
+
+    #[test]
+    fn only_waiting_or_a_finished_turn_deserves_a_browser_notice() {
+        use crate::push::PushReason;
+        use RemoteSessionState::*;
+
+        assert_eq!(
+            push_reason(Working, WaitingPermission),
+            Some(PushReason::Permission { tool: None })
+        );
+        assert_eq!(push_reason(Working, WaitingAnswer), Some(PushReason::Answer));
+        assert_eq!(push_reason(Working, Idle), Some(PushReason::Done));
+        assert_eq!(push_reason(WaitingPermission, WaitingPermission), None);
+        assert_eq!(push_reason(WaitingAnswer, Idle), None);
+        assert_eq!(push_reason(Idle, Working), None);
     }
 
     /// The whole point of the buffer: a watcher that arrives mid-turn sees the

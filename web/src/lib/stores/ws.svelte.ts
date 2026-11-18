@@ -32,6 +32,7 @@ import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
 import { rememberSessionModelFor } from '$lib/stores/sessionModel.svelte';
+import { observeCoderFrame, observeServerFrame } from './notifications.svelte';
 import type { ResearchCardData } from '$lib/types';
 import {
   compactionMarkerFromReport,
@@ -1547,6 +1548,12 @@ function handleMessage(msg: Record<string, unknown>): void {
     codeRunner.handleRunEvent(runEvent);
     return;
   }
+
+  // Two things a frame is worth besides drawing it: a browser notice when it
+  // needs the person or ends a turn, and nothing at all for a session open in
+  // front of them (the decision is in $lib/notifications).
+  observeServerFrame(msg);
+  observeCoderFrame(msg);
 
   const msgSessionId = msg.session_id as string | undefined;
   const isBuilderSession = msgSessionId && msgSessionId === ws.builderSessionId;

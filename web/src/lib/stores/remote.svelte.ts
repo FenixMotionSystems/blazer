@@ -18,6 +18,7 @@ import { app } from './app.svelte';
 import { copyFor } from '$lib/i18n';
 import { conn, effectiveServerUrl, isServerMode, serverFetch, serverRemoteWatchUrl } from './connection.svelte';
 import { pushToast } from './toasts.svelte';
+import { observeRemoteRows, observeRemoteState } from './notifications.svelte';
 import {
   remoteRowsFromSessions,
   type RemoteSessionRow,
@@ -99,6 +100,7 @@ export async function refreshRemoteSessions(): Promise<void> {
     const rows = remoteRowsFromSessions(body);
     remoteList.rows = rows;
     remoteList.loaded = true;
+    observeRemoteRows(rows);
     // A session that left the list has closed its TUI: a pane still open on it
     // must say so instead of looking alive.
     for (const [id, view] of Object.entries(remoteWatch.views)) {
@@ -149,6 +151,10 @@ function applyFrame(id: string, frame: Record<string, unknown>): void {
   if (frame.type === 'remote_state_changed') {
     const state = (remoteWatch.views[id].state ?? 'idle') as RemoteState;
     remoteList.rows = remoteList.rows.map((row) => (row.id === id ? { ...row, state } : row));
+    observeRemoteState(id, state, {
+      title: remoteWatch.views[id].title,
+      machine: remoteWatch.views[id].machine,
+    });
   }
   if (frame.type === 'session_loaded') {
     const title = remoteWatch.views[id].title;

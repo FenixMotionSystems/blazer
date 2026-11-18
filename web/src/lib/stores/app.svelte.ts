@@ -1012,15 +1012,17 @@ export function enterProject(slug: string): void {
 }
 
 /** Open a session that runs on the person's computer. The pane watches it over
- *  its own socket; nothing of it goes through `load_session`. */
+ *  its own socket; nothing of it goes through `load_session`. It belongs to the
+ *  Coder tab, beside the jobs the server runs. */
 export function openRemoteSession(id: string): void {
   if (!id.trim()) return;
-  app.mode = 'chat';
+  app.mode = 'coder';
   app.activeRemoteId = id;
 }
 
 export function closeRemoteSession(): void {
   app.activeRemoteId = null;
+  app.mode = 'coder';
 }
 
 export function leaveProject(): void {

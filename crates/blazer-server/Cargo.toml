@@ -66,6 +66,12 @@ calamine = "0.37"
 # file and reads it back (pandoc will not stream a docx to stdout).
 tempfile = "3"
 
+# Web Push (RFC 8030, 8291, 8188): VAPID signing and payload encryption for the
+# notices that reach a closed tab. Default features are off because they pull an
+# HTTP client (isahc) that needs OpenSSL; the request is built here and sent with
+# the reqwest this crate already uses.
+web-push = { version = "0.11", default-features = false }
+
 [dev-dependencies]
 # Router-level API tests need `ServiceExt::oneshot`.
 tower = { version = "0.5", features = ["util"] }
