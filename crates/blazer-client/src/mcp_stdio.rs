@@ -52,9 +52,9 @@ pub async fn run_cli() -> Result<i32> {
     serve(
         tokio::io::BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
-        move |message, outbox| {
+        move |message, outbox, closing| {
             let paths = paths.clone();
-            async move { handle_message_with(&paths, message, outbox).await }
+            async move { handle_message_with(&paths, message, outbox, closing).await }
         },
     )
     .await?;
@@ -65,18 +65,28 @@ pub async fn run_cli() -> Result<i32> {
 /// notifications, written to stdout by the same writer as the answers.
 pub type Outbox = tokio::sync::mpsc::UnboundedSender<Value>;
 
+/// How long a call already running gets to finish once the input has closed.
+/// A host that stopped answering is not worth keeping the process alive for.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Read JSON-RPC lines and answer each request in a task of its own.
 ///
 /// One at a time, an `agent_wait` that lasts hours held up every other call:
 /// Claude Code moves a long call to the background and goes on calling the
 /// server (16-11). A `notifications/cancelled` drops the call it names, which
-/// then answers nothing, as MCP asks. When the input closes, the calls still
-/// running are dropped: nobody is left to read their answers.
+/// then answers nothing, as MCP asks.
+///
+/// When the input closes, the answers still owed are still owed: a client that
+/// sends and closes (`printf '<request>' | blazer mcp`) used to lose every
+/// call in flight, because closing the pipe dropped them (18-11). The calls
+/// are told the server is closing — a wait answers with its cut instead of
+/// lasting an hour — and each one is given [`SHUTDOWN_GRACE`] to write its
+/// answer before the process exits.
 pub async fn serve<R, W, H, F>(input: R, output: W, handler: H) -> Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
-    H: Fn(Value, Outbox) -> F + Send + Sync + 'static,
+    H: Fn(Value, Outbox, tokio_util::sync::CancellationToken) -> F + Send + Sync + 'static,
     F: std::future::Future<Output = Option<Value>> + Send + 'static,
 {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -93,8 +103,15 @@ where
             }
         }
     });
-    let running: std::sync::Arc<std::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>> =
-        Default::default();
+    // Aborting a call drops its future and with it the answer, so the handle a
+    // `notifications/cancelled` uses and the one the shutdown waits on are
+    // kept apart.
+    type Running = std::sync::Arc<
+        std::sync::Mutex<HashMap<String, (tokio::task::AbortHandle, tokio::task::JoinHandle<()>)>>,
+    >;
+    let running: Running = Default::default();
+    // Told to every call the moment the input closes.
+    let closing = tokio_util::sync::CancellationToken::new();
     let handler = std::sync::Arc::new(handler);
     let mut lines = input.lines();
     while let Some(line) = lines.next_line().await? {
@@ -117,13 +134,13 @@ where
                 .pointer("/params/requestId")
                 .map(Value::to_string)
                 .unwrap_or_default();
-            if let Some(task) = running.lock().unwrap().remove(&id) {
-                task.abort();
+            if let Some((abort, _)) = running.lock().unwrap().remove(&id) {
+                abort.abort();
             }
             continue;
         }
         let key = message.get("id").map(Value::to_string);
-        let call = handler(message, outbox.clone());
+        let call = handler(message, outbox.clone(), closing.clone());
         let replies = outbox.clone();
         let done = std::sync::Arc::clone(&running);
         let finished_key = key.clone();
@@ -136,11 +153,23 @@ where
             }
         });
         if let Some(key) = key {
-            running.lock().unwrap().insert(key, task.abort_handle());
+            running
+                .lock()
+                .unwrap()
+                .insert(key, (task.abort_handle(), task));
         }
     }
-    for (_, task) in running.lock().unwrap().drain() {
-        task.abort();
+    // The input closed: nobody will ask again, but what was already asked is
+    // owed an answer.
+    closing.cancel();
+    let pending: Vec<(tokio::task::AbortHandle, tokio::task::JoinHandle<()>)> =
+        running.lock().unwrap().drain().map(|(_, pair)| pair).collect();
+    let grace = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+    for (abort, mut task) in pending {
+        tokio::select! {
+            _ = &mut task => {}
+            _ = tokio::time::sleep_until(grace) => abort.abort(),
+        }
     }
     drop(outbox);
     let _ = writer.await;
@@ -180,6 +209,19 @@ fn timed_out_answer(still: String) -> Value {
         "agent_stopped": false,
         "still": still,
         "next": "The agent has not stopped; the wait ran out first. Nothing failed. Call agent_wait again exactly as before.",
+    })
+}
+
+/// What a wait answers when the server's input closed under it. Same shape as
+/// a wait that ran out of time, with `closing` saying why nothing more will
+/// come: the agent is fine, there is just nobody left to read its stop.
+fn closing_answer() -> Value {
+    json!({
+        "timed_out": true,
+        "agent_stopped": false,
+        "closing": true,
+        "still": "the MCP server's input closed; the agents keep running",
+        "next": "The server stopped waiting because its input closed. Nothing failed and the agent has not stopped; call agent_wait again from a session that can read the answer.",
     })
 }
 
@@ -226,12 +268,24 @@ where
 /// One JSON-RPC message in, zero or one response out (tests).
 pub async fn handle_message(paths: &RuntimePaths, message: Value) -> Option<Value> {
     let (outbox, _) = tokio::sync::mpsc::unbounded_channel();
-    handle_message_with(paths, message, outbox).await
+    handle_message_with(
+        paths,
+        message,
+        outbox,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
 }
 
 /// One JSON-RPC message in, zero or one response out; what the call says
-/// meanwhile goes through `outbox`.
-pub async fn handle_message_with(paths: &RuntimePaths, message: Value, outbox: Outbox) -> Option<Value> {
+/// meanwhile goes through `outbox`, and `closing` tells it the server is
+/// shutting down (a wait answers with its cut instead of lasting an hour).
+pub async fn handle_message_with(
+    paths: &RuntimePaths,
+    message: Value,
+    outbox: Outbox,
+    closing: tokio_util::sync::CancellationToken,
+) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     if id.is_none() {
@@ -251,7 +305,7 @@ pub async fn handle_message_with(paths: &RuntimePaths, message: Value, outbox: O
         "tools/list" => Ok(json!({"tools": tool_definitions()})),
         "tools/call" => {
             let params = message.get("params").cloned().unwrap_or(Value::Null);
-            match call_tool(paths, &params, outbox).await {
+            match call_tool(paths, &params, outbox, closing).await {
                 Ok(text) => Ok(json!({
                     "content": [{"type": "text", "text": text}],
                     "isError": false,
@@ -275,7 +329,12 @@ pub async fn handle_message_with(paths: &RuntimePaths, message: Value, outbox: O
     })
 }
 
-async fn call_tool(paths: &RuntimePaths, params: &Value, outbox: Outbox) -> Result<String> {
+async fn call_tool(
+    paths: &RuntimePaths,
+    params: &Value,
+    outbox: Outbox,
+    closing: tokio_util::sync::CancellationToken,
+) -> Result<String> {
     // MCP puts the token for progress notifications in the call's `_meta`.
     let progress_token = params.pointer("/_meta/progressToken").cloned();
     let name = params
@@ -404,14 +463,21 @@ async fn call_tool(paths: &RuntimePaths, params: &Value, outbox: Outbox) -> Resu
             );
             let waited: Vec<String> = names.clone();
             let request = Request::NextStop { names, timeout_ms };
-            let response = with_progress(
-                host::request(paths, &request),
-                progress_token,
-                PROGRESS_EVERY,
-                outbox,
-                || waiting_for(paths, &waited),
-            )
-            .await?;
+            let response = tokio::select! {
+                biased;
+                // Nobody is left to read a stop: the input closed. Answer with
+                // the cut the caller already knows how to read, instead of
+                // keeping the process alive for a stop that goes nowhere
+                // (18-11).
+                _ = closing.cancelled() => return Ok(closing_answer().to_string()),
+                response = with_progress(
+                    host::request(paths, &request),
+                    progress_token,
+                    PROGRESS_EVERY,
+                    outbox,
+                    || waiting_for(paths, &waited),
+                ) => response?,
+            };
             match response {
                 Response::Event { event } => {
                     let text = serde_json::to_string(&event)?;
@@ -734,12 +800,31 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     /// A handler with one slow method, to see what the server does around it.
-    async fn slow_or_fast(message: Value, _outbox: Outbox) -> Option<Value> {
+    async fn slow_or_fast(
+        message: Value,
+        _outbox: Outbox,
+        _closing: tokio_util::sync::CancellationToken,
+    ) -> Option<Value> {
         let id = message.get("id").cloned()?;
         if message["method"] == "slow" {
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         }
         Some(json!({"jsonrpc": "2.0", "id": id, "result": message["method"]}))
+    }
+
+    /// A handler shaped like `agent_wait`: it waits for something that may
+    /// never come, and when the server closes it answers with its cut.
+    async fn waits_or_cuts(
+        message: Value,
+        _outbox: Outbox,
+        closing: tokio_util::sync::CancellationToken,
+    ) -> Option<Value> {
+        let id = message.get("id").cloned()?;
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => {}
+            _ = closing.cancelled() => {}
+        }
+        Some(json!({"jsonrpc": "2.0", "id": id, "result": {"cut": true}}))
     }
 
     async fn next_line(lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>) -> Value {
@@ -791,6 +876,76 @@ mod tests {
         );
         drop(client_in);
         let _ = server.await;
+    }
+
+    /// 18-11: `printf '<request>' | blazer mcp` answered nothing. Closing
+    /// stdin dropped every call still running, so a client that sends and
+    /// closes lost its answer. The calls finish and their answers are written
+    /// before the server exits.
+    #[tokio::test]
+    async fn a_call_still_running_when_stdin_closes_still_answers() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, mut client_out) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve(
+            tokio::io::BufReader::new(server_in),
+            server_out,
+            slow_or_fast,
+        ));
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slow\"}\n")
+            .await
+            .unwrap();
+        // The whole point: send and close the pipe.
+        client_in.shutdown().await.unwrap();
+
+        let mut text = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client_out.read_to_string(&mut text),
+        )
+        .await
+        .expect("the answer arrives after the input closed")
+        .unwrap();
+        server.await.unwrap().unwrap();
+        let answer: Value = serde_json::from_str(text.trim()).expect("one answer line");
+        assert_eq!(answer["id"], 1);
+        assert_eq!(answer["result"], "slow");
+    }
+
+    /// A long wait is cut when the server closes — with its usual answer, not
+    /// by hanging for the hour — so the process exits and the client that
+    /// closed the pipe still gets a line.
+    #[tokio::test]
+    async fn a_wait_is_cut_and_answered_when_stdin_closes() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, mut client_out) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve(
+            tokio::io::BufReader::new(server_in),
+            server_out,
+            waits_or_cuts,
+        ));
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"agent_wait\"}\n")
+            .await
+            .unwrap();
+        client_in.shutdown().await.unwrap();
+
+        let mut text = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client_out.read_to_string(&mut text),
+        )
+        .await
+        .expect("the wait is cut instead of lasting the hour")
+        .unwrap();
+        server.await.unwrap().unwrap();
+        let answer: Value = serde_json::from_str(text.trim()).expect("one answer line");
+        assert_eq!(answer["id"], 7);
+        assert_eq!(answer["result"]["cut"], true);
     }
 
     /// Claude Code aborts a stdio call that says nothing for 30 minutes; a
@@ -858,6 +1013,21 @@ mod tests {
         assert_eq!(answer["agent_stopped"], false);
         assert!(answer["next"].as_str().unwrap().contains("agent_wait"));
         assert_eq!(answer["still"], "a: ejecutando");
+    }
+
+    /// A wait cut because the server's input closed says why, and still says
+    /// the agent has not stopped: nothing failed, there is just nobody left to
+    /// read a stop.
+    #[test]
+    fn a_wait_cut_by_the_server_closing_says_the_agent_is_still_going() {
+        let answer = closing_answer();
+        assert_eq!(answer["timed_out"], true);
+        assert_eq!(answer["agent_stopped"], false);
+        assert_eq!(answer["closing"], true);
+        assert!(
+            answer["still"].as_str().unwrap().contains("input closed"),
+            "{answer}"
+        );
     }
 
     /// `Response::Agents` has carried what the day costs since the ledger
