@@ -3694,6 +3694,9 @@ pub fn session_origin_badge(origin: Option<&str>) -> Option<String> {
     match origin {
         Some("mcp") => Some("[mcp]".into()),
         Some("cli") => Some("[cli]".into()),
+        // A session from another computer says which one further down the row;
+        // a second badge repeating "remote" only takes width.
+        Some("remote") => None,
         Some(other) => Some(format!("[{other}]")),
         None => None,
     }
@@ -3716,6 +3719,13 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
     let spinner = SESSION_SPINNER[((chrono::Local::now().timestamp_millis() / 150)
         .rem_euclid(SESSION_SPINNER.len() as i64)) as usize];
     let elsewhere_label = crate::tui::i18n::t_simple(&lang, "session-picker-elsewhere").to_string();
+    // Which rows are copies of another computer's session: the row says on
+    // which computer and when it last saved, and opening it brings it here.
+    let remote_rows: std::collections::HashMap<String, (String, bool)> = app
+        .remote_copies
+        .iter()
+        .map(|row| (row.id.clone(), (row.machine.clone(), row.connected)))
+        .collect();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::SessionPicker(m)) => m,
@@ -3870,6 +3880,27 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                         Style::default()
                             .fg(theme.accent)
                             .add_modifier(Modifier::BOLD)
+                    },
+                ));
+            }
+            if let Some((machine, connected)) = remote_rows.get(&entry.id) {
+                // Which computer has it, and whether it is there right now:
+                // the two things that decide whether `/remote take` can ask it
+                // to let go.
+                let label = if *connected {
+                    format!(" {machine}")
+                } else {
+                    format!(
+                        " {machine} · {}",
+                        crate::tui::i18n::t_simple(&lang, "session-picker-remote-away")
+                    )
+                };
+                header.push(Span::styled(
+                    label,
+                    if is_selected {
+                        Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.accent)
                     },
                 ));
             }

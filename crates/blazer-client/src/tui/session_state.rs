@@ -21,6 +21,10 @@ pub struct TuiSessionState {
     pub read_only: bool,
     /// Who holds the lock when `read_only`, when that could be read.
     pub read_only_owner: Option<blazer_core::SessionOwnerInfo>,
+    /// The computer a read-only session really runs on, when it is not this
+    /// one: its copy was brought here from the server (`/take` moves it back).
+    /// `None` for a session another window of this machine holds.
+    pub remote_machine: Option<String>,
     /// Model and provider this session was left on. `None` only for a session
     /// that predates the pair; the loader fills those from the installation
     /// default and marks them pending.
@@ -146,6 +150,7 @@ impl TuiSessionState {
             owner_lock: None,
             read_only: false,
             read_only_owner: None,
+            remote_machine: None,
             model: None,
             provider_id: None,
             model_pair_pending: false,

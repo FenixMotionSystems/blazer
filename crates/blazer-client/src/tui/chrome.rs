@@ -536,6 +536,23 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
     // Another window runs this session. Its status belongs to that window, so
     // this one says so instead of showing "Listo" for a session it cannot run.
     if app.active_session_is_read_only() {
+        // A copy brought from another computer says which one: "another
+        // window" would be a lie about where the work is.
+        if let Some(machine) = app
+            .active_session()
+            .and_then(|session| session.remote_machine.clone())
+        {
+            return (
+                "⧉",
+                tr!(
+                    app,
+                    "status-session-on-machine",
+                    machine = machine
+                )
+                .to_string(),
+                theme.warning,
+            );
+        }
         return (
             "⧉",
             tr!(app, "status-session-elsewhere").to_string(),

@@ -71,6 +71,15 @@ impl RemoteLinkSender {
         };
         let _ = self.frames.send(frame);
     }
+
+    /// In answer to a release: this owner stopped, uploaded what it had (the
+    /// copy frame goes out just before this one) and is not writing the session
+    /// any more. The server moves the owner number on it.
+    pub fn send_released(&self, session_id: &str) {
+        let _ = self.frames.send(RemoteOwnerMessage::Released {
+            session_id: session_id.to_string(),
+        });
+    }
 }
 
 /// How the link presents itself when it opens the socket.
@@ -235,6 +244,12 @@ fn record_offer(offered: &mut BTreeMap<String, RemoteSessionInfo>, frame: &Remot
             }
         }
         RemoteOwnerMessage::Gone { session_id } => {
+            offered.remove(session_id);
+        }
+        // Nothing here changes what the link offers: a `Released` is the end of
+        // the offer (the surface drops it right after), and the rest is not
+        // part of an offer at all.
+        RemoteOwnerMessage::Released { session_id } => {
             offered.remove(session_id);
         }
         // A copy is not part of what is replayed: what comes back after a
@@ -471,6 +486,7 @@ mod tests {
             model: None,
             permission_mode: "chat".into(),
             install_id: "inst-workstation".into(),
+            owner_epoch: 0,
             state: RemoteSessionState::Working,
         });
 
@@ -516,6 +532,7 @@ mod tests {
                     model: None,
                     permission_mode: "chat".into(),
                     install_id: "inst-workstation".into(),
+                    owner_epoch: 0,
                     state: RemoteSessionState::Working,
                 },
             },
@@ -649,6 +666,7 @@ mod tests {
             model: None,
             permission_mode: "chat".into(),
             install_id: "inst-workstation".into(),
+            owner_epoch: 0,
             state: RemoteSessionState::Working,
         });
         link.step(

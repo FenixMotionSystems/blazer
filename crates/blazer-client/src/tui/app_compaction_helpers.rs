@@ -22,6 +22,20 @@ impl App {
             return false;
         };
 
+        // A copy of another computer's session is brought here first: the same
+        // picker row, one download, and it opens read-only until `/remote take`.
+        if let Some(row) = self
+            .remote_copies
+            .iter()
+            .find(|row| row.id == entry.id)
+            .cloned()
+        {
+            self.close_modal();
+            let message = self.open_remote_copy(&row, None).await;
+            self.push_system_message(message);
+            return true;
+        }
+
         self.close_modal();
         match self.load_session_from_picker_entry(&entry) {
             Ok(message) => self.push_system_message(message),
