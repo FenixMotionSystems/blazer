@@ -960,7 +960,11 @@ impl App {
                 let model = s.model.clone();
                 let provider_id = s.provider_id.clone();
                 s.session = Some(SessionIndexEntry {
-                    id: uuid::Uuid::new_v4().to_string(),
+                    // The panel's own id, never a second one minted here: one
+                    // id per conversation means a session's key and its
+                    // directory can never name different conversations, which
+                    // is what sent a running turn's text into a newer one.
+                    id: s.id.clone(),
                     title: Some("Blazer Session".into()),
                     preview: None,
                     project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
@@ -977,35 +981,6 @@ impl App {
         self.active_session()
             .and_then(|s| s.session.as_ref())
             .expect("session must exist")
-    }
-
-    pub(super) fn reset_runtime_state(&mut self) {
-        if let Some(s) = self.active_session_mut() {
-            s.messages.clear();
-            s.scroll_offset = 0;
-            s.streaming_response = None;
-            s.agent_host_tx = None;
-            s.pending_approvals.clear();
-            s.pending_user_question = None;
-            s.denied_tool_ids.clear();
-            s.active_tool_catalog.clear();
-            s.tool_start_times.clear();
-            s.collapsed_thinking.clear();
-            s.collapsed_tools.clear();
-            s.session_approved.clear();
-            // The todo strip belongs to this conversation; the old list stays
-            // on disk hooked to its own session.
-            s.todos.clear();
-            // A new conversation has no messages waiting for the old one.
-            s.injection_box =
-                std::sync::Arc::new(blazer_core::injection_box::InjectionBox::default());
-        }
-        self.server_ws_tx = None;
-        self.clear_command_queue();
-        self.last_response_tokens_used = 0;
-        self.last_input_tokens = 0;
-        self.last_output_tokens = 0;
-        self.reset_view_state();
     }
 
     /// The App-global view state a fresh conversation starts from. Nothing
@@ -1244,11 +1219,27 @@ impl App {
     }
 
     pub(super) fn start_new_session(&mut self, reason: Option<&str>) {
+        // A new conversation always gets a panel of its own. Reusing the panel
+        // it came from left that panel's key naming a conversation that was no
+        // longer in it: the selector, which finds an open session by its id,
+        // met the stale key and showed the new, empty conversation under the
+        // old name until the TUI restarted. It also wiped whatever the old
+        // panel still held — its transcript, its owner lock and its agent
+        // channel — when what it held was a turn that kept writing.
+        self.new_session();
+        self.reset_view_state();
         let name = format!("Blazer Session {}", chrono::Local::now().format("%H:%M"));
         let now = chrono::Utc::now().to_rfc3339();
+        let key = self
+            .active_session_id
+            .clone()
+            .expect("new_session always leaves a panel");
         let index_entry = SessionIndexEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            title: Some(name.clone()),
+            // The panel key IS the on-disk id, like every session opened from
+            // the selector or a fork: one id per conversation, so no lookup can
+            // take one for another.
+            id: key,
+            title: Some(name),
             preview: None,
             project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
             agent_slug: None,
@@ -1259,24 +1250,10 @@ impl App {
             created_at: now.clone(),
             last_updated: now,
         };
-        if self.active_session().is_some_and(|s| s.is_agent_running) {
-            // A generation is still running in the focused session. Its events
-            // are routed by this session's key, so reusing that key made the
-            // running answer stream into the new, empty conversation. The new
-            // conversation gets a key of its own; the running one keeps its
-            // transcript, host channel and server stream and carries on.
-            self.new_session();
-            self.reset_view_state();
-        } else {
-            self.reset_runtime_state();
-        }
         if let Some(s) = self.active_session_mut() {
-            // Reusing the idle state for a new conversation: the lock on the
-            // old one is released with it. A new id is claimed on its first turn.
+            // Nothing is claimed yet: the first turn takes the lock, once the
+            // session has a directory to hold it.
             s.session = Some(index_entry);
-            s.owner_lock = None;
-            s.read_only = false;
-            s.read_only_owner = None;
         }
         self.release_idle_session_owners();
         self.add_welcome_message();
@@ -2461,5 +2438,443 @@ mod supershell_notice_tests {
         );
         assert!(!messages[0].content.contains('\x1b'), "{:?}", messages[0].content);
         assert!(messages[0].content.contains("compile failed"));
+    }
+}
+
+#[cfg(test)]
+mod session_switch_tests {
+    //! Moving between conversations: `/new`, Ctrl+Shift+N and the selector.
+    //!
+    //! A session's transcript, its owner lock and its stream belong to the
+    //! conversation, not to whichever panel happens to be on screen. These
+    //! tests pin that going somewhere else never takes any of the three with it.
+
+    use crate::tui::test_env::HomeGuard;
+    use crate::tui::{AgentMessage, App, AppModal, AppStatus, StreamingResponse};
+    use blazer_common::MessageRole;
+    use blazer_core::{SessionEntry, SessionIndexEntry, SessionStore};
+    use std::path::Path;
+
+    fn now() -> String {
+        chrono::Utc::now().to_rfc3339()
+    }
+
+    fn index_entry(id: &str, title: &str) -> SessionIndexEntry {
+        SessionIndexEntry {
+            id: id.to_string(),
+            title: Some(title.to_string()),
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: None,
+            created_at: now(),
+            last_updated: now(),
+        }
+    }
+
+    fn assistant(content: &str) -> SessionEntry {
+        SessionEntry::Assistant {
+            content: content.to_string(),
+            thinking: None,
+            ts: now(),
+            input_tokens: None,
+            output_tokens: None,
+            model: None,
+            provider: None,
+            kind: None,
+        }
+    }
+
+    /// A session already on disk with a short conversation, the way the picker
+    /// and `--resume` find one.
+    fn seed_session(dir: &Path, id: &str, title: &str, ask: &str, answer: &str) -> SessionIndexEntry {
+        let mut store = SessionStore::new_in_dir(dir, id).expect("session store");
+        store.ensure_open().expect("open the session");
+        store
+            .append(&SessionEntry::User {
+                content: ask.to_string(),
+                ts: now(),
+                kind: None,
+            })
+            .expect("append the question");
+        store.append(&assistant(answer)).expect("append the answer");
+        index_entry(id, title)
+    }
+
+    /// An `App` that started with no panel at all, then opened `entry` the way
+    /// the selector does.
+    fn app_with_open_session(entry: &SessionIndexEntry, dir: &Path) -> App {
+        let mut app = App::default();
+        app.sessions.clear();
+        app.active_session_id = None;
+        app.load_session_from_picker_entry_in_dir(entry, dir)
+            .expect("open the session from the picker");
+        app
+    }
+
+    /// Javiju's main case (Windows, 10-11): one conversation is answering, the
+    /// person opens a new one to work on something else, and every event of the
+    /// running turn — chunks, the end of the turn, its spend — is named by ITS
+    /// session id. That is where it has to land. The new conversation cannot
+    /// show a word of it, and coming back to the old one shows its whole
+    /// transcript.
+    #[test]
+    fn a_turn_that_keeps_running_lands_in_its_own_session_and_on_its_own_file() {
+        let _home = HomeGuard::new();
+        let dir = App::local_sessions_dir();
+        std::fs::create_dir_all(&dir).expect("sessions dir");
+        let old = seed_session(&dir, "sesion-vieja", "La de antes", "hola", "qué tal");
+
+        let mut app = app_with_open_session(&old, &dir);
+        assert_eq!(app.active_session().unwrap().messages.len(), 2);
+
+        // Working: the turn runs in this process, with its channel and its run
+        // flag, exactly as `handle_submit_kind` leaves them.
+        let (host_tx, _host_rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let s = app.active_session_mut().unwrap();
+            s.is_agent_running = true;
+            s.agent_host_tx = Some(host_tx);
+            s.streaming_response = Some(StreamingResponse::new());
+        }
+        app.status = AppStatus::Generating;
+
+        app.handle_command("/new");
+
+        let new_key = app.active_session_id.clone().expect("new session");
+        assert_ne!(
+            new_key, "sesion-vieja",
+            "/new reused the panel of the session that is working"
+        );
+
+        // The rest of the turn arrives while the new conversation is on screen.
+        app.handle_session_agent_message(
+            "sesion-vieja",
+            AgentMessage::ThinkingChunk("pienso".into()),
+        );
+        app.handle_session_agent_message(
+            "sesion-vieja",
+            AgentMessage::ResponseChunk("sigo trabajando".into()),
+        );
+        // A tool that was in flight when the person left, finishing now.
+        app.sessions
+            .get_mut("sesion-vieja")
+            .unwrap()
+            .active_tool_catalog
+            .insert(
+                "tool-1".to_string(),
+                crate::tui::models::ToolStub {
+                    tool_name: "read_file".into(),
+                    args: serde_json::json!({ "path": "a.txt" }),
+                },
+            );
+        app.handle_session_agent_message(
+            "sesion-vieja",
+            AgentMessage::ToolCompleted {
+                tool_id: "tool-1".into(),
+                result: blazer_core::protocol::ToolResult::ok("contenido"),
+            },
+        );
+        app.handle_session_agent_message(
+            "sesion-vieja",
+            AgentMessage::LlmCallUsage {
+                input_tokens: 1_200,
+                output_tokens: 40,
+                cached_input_tokens: None,
+                cache_write_input_tokens: None,
+            },
+        );
+        app.handle_session_agent_message(
+            "sesion-vieja",
+            AgentMessage::ResponseComplete {
+                tokens_used: 1_240,
+                duration_ms: 900,
+                estimated_context_tokens: 1_240,
+                max_context_tokens: 200_000,
+                compaction_trigger_tokens: 180_000,
+                last_input_tokens: 1_200,
+                last_output_tokens: 40,
+                turn_input_tokens: 1_200,
+                turn_output_tokens: 40,
+                turn_cached_input_tokens: None,
+                turn_cache_write_input_tokens: None,
+                finish_reason: None,
+            },
+        );
+
+        let running = &app.sessions["sesion-vieja"];
+        let answer = running
+            .messages
+            .iter()
+            .find(|m| matches!(m.role, MessageRole::Assistant) && m.content.contains("sigo trabajando"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the answer did not stay in the session that wrote it: {:?}",
+                    running.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>()
+                )
+            });
+        assert!(
+            answer.tools.iter().any(|tool| {
+                tool.tool_name == "read_file"
+                    && matches!(tool.status, blazer_common::protocol::ToolStatus::Success { .. })
+            }),
+            "the tool that finished with the turn is missing from it: {:?}",
+            answer.tools.iter().map(|t| &t.tool_name).collect::<Vec<_>>()
+        );
+        assert!(!running.is_agent_running, "the turn did not close on its own session");
+        assert!(
+            !app.active_session()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| m.content.contains("sigo trabajando")),
+            "the answer leaked into the new conversation"
+        );
+        // The bill is the account's, not a panel's: the turn counts once.
+        assert_eq!(app.spent_tokens.input, 1_200);
+
+        // The agent writes its own transcript, as it does in production: the
+        // turn goes to A's conversation.jsonl, and A stays A.
+        let mut store = SessionStore::new_in_dir(&dir, "sesion-vieja").expect("store");
+        store
+            .append(&assistant("sigo trabajando desde A"))
+            .expect("append the turn");
+        store
+            .append(&SessionEntry::ToolCall {
+                name: "read_file".into(),
+                args: serde_json::json!({ "path": "a.txt" }),
+                result: "contenido".into(),
+                ts: now(),
+            })
+            .expect("append the tool call");
+        drop(store);
+
+        // Coming back shows the conversation, not the empty one.
+        app.load_session_from_picker_entry_in_dir(&old, &dir)
+            .expect("come back to the old session");
+        let back = app.active_session().unwrap();
+        assert_eq!(back.session.as_ref().map(|e| e.id.as_str()), Some("sesion-vieja"));
+        assert!(back.messages.iter().any(|m| m.content == "hola"));
+        assert!(back.messages.iter().any(|m| m.content.contains("sigo trabajando")));
+
+        // …and a window that never saw it reads the same thing off the file.
+        let reopened = app_with_open_session(&old, &dir);
+        let disk = &reopened.active_session().unwrap().messages;
+        assert!(disk.iter().any(|m| m.content == "hola"));
+        assert!(disk.iter().any(|m| m.content.contains("sigo trabajando desde A")));
+        assert!(
+            disk.iter()
+                .any(|m| m.tools.iter().any(|t| t.tool_name == "read_file")),
+            "the tool call of the turn is missing from the transcript"
+        );
+    }
+
+    /// The reproduction in the encargo: `/sessions` → Enter on S1 → `/new` →
+    /// `/sessions` → Enter on S1. The window kept the panel key of the session
+    /// it came from, so the second visit found that key, believed S1 was
+    /// already open, and showed the new, empty conversation under S1's name.
+    /// The old one did not come back until a restart.
+    #[test]
+    fn coming_back_to_a_session_opened_before_the_new_one_shows_its_own_conversation() {
+        let _home = HomeGuard::new();
+        let dir = App::local_sessions_dir();
+        std::fs::create_dir_all(&dir).expect("sessions dir");
+        let s1 = seed_session(&dir, "sesion-uno", "La primera", "hola", "qué tal");
+
+        let mut app = app_with_open_session(&s1, &dir);
+
+        app.handle_command("/new");
+        assert_ne!(app.active_session_id.as_deref(), Some("sesion-uno"));
+
+        app.load_session_from_picker_entry_in_dir(&s1, &dir)
+            .expect("come back to S1");
+
+        let back = app.active_session().unwrap();
+        assert_eq!(
+            back.session.as_ref().map(|e| e.id.as_str()),
+            Some("sesion-uno"),
+            "the panel the picker opened is not S1"
+        );
+        assert!(
+            back.messages.iter().any(|m| m.content == "hola"),
+            "coming back to S1 shows the new, empty conversation: {:?}",
+            back.messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// `/new` at rest dropped the panel lock and cleared the panel's state
+    /// without looking at `agent_host_tx`, which `release_idle_session_owners`
+    /// treats as "still busy". A session with an open agent channel is not at
+    /// rest, and whatever arrives on that channel would land in the new
+    /// conversation.
+    #[test]
+    fn a_new_conversation_never_detaches_a_session_still_holding_its_agent_channel() {
+        let _home = HomeGuard::new();
+        let dir = App::local_sessions_dir();
+        std::fs::create_dir_all(&dir).expect("sessions dir");
+        let old = seed_session(&dir, "con-anfitrion", "Con anfitrión", "hola", "qué tal");
+
+        let mut app = app_with_open_session(&old, &dir);
+        let (host_tx, _host_rx) = tokio::sync::mpsc::unbounded_channel();
+        app.active_session_mut().unwrap().agent_host_tx = Some(host_tx);
+
+        app.handle_command("/new");
+
+        let kept = app
+            .sessions
+            .get("con-anfitrion")
+            .expect("the session with a live agent channel is gone");
+        assert!(kept.agent_host_tx.is_some(), "its agent channel was dropped");
+        assert_eq!(
+            kept.session.as_ref().map(|e| e.id.as_str()),
+            Some("con-anfitrion"),
+            "the panel now names another conversation"
+        );
+        assert!(kept.messages.iter().any(|m| m.content == "hola"));
+        assert_ne!(app.active_session_id.as_deref(), Some("con-anfitrion"));
+    }
+
+    /// The focused panel shows `id`'s own conversation, and it is this
+    /// window's to write: not read-only, and holding its lock.
+    fn assert_own_conversation(app: &App, id: &str, first_question: &str) {
+        let session = app.active_session().expect("a focused session");
+        assert_eq!(
+            session.session.as_ref().map(|e| e.id.as_str()),
+            Some(id),
+            "the focused panel is not {id}"
+        );
+        assert!(
+            !session.read_only,
+            "{id} is showing itself as «otra ventana»"
+        );
+        assert!(session.owner_lock.is_some(), "{id} lost its lock");
+        assert!(
+            session.messages.iter().any(|m| m.content == first_question),
+            "{id} is not showing its own conversation: {:?}",
+            session
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The round trip the person asked for: A, B, back to A, a new
+    /// conversation, back to A. Every stop shows its own transcript, keeps its
+    /// lock, and never meets its own lock and reports itself as another window.
+    #[test]
+    fn a_session_survives_a_round_trip_through_another_one_and_a_new_conversation() {
+        let _home = HomeGuard::new();
+        let dir = App::local_sessions_dir();
+        std::fs::create_dir_all(&dir).expect("sessions dir");
+        let a = seed_session(&dir, "sesion-a", "A", "pregunta de A", "respuesta de A");
+        let b = seed_session(&dir, "sesion-b", "B", "pregunta de B", "respuesta de B");
+
+        let mut app = App::default();
+        app.sessions.clear();
+        app.active_session_id = None;
+
+        app.load_session_from_picker_entry_in_dir(&a, &dir).unwrap();
+        assert_own_conversation(&app, "sesion-a", "pregunta de A");
+
+        app.load_session_from_picker_entry_in_dir(&b, &dir).unwrap();
+        assert_own_conversation(&app, "sesion-b", "pregunta de B");
+
+        app.load_session_from_picker_entry_in_dir(&a, &dir).unwrap();
+        assert_own_conversation(&app, "sesion-a", "pregunta de A");
+
+        app.handle_command("/new");
+        assert!(
+            app.active_session()
+                .unwrap()
+                .messages
+                .iter()
+                .all(|m| !m.content.contains("pregunta de A")),
+            "the new conversation is showing A"
+        );
+
+        app.load_session_from_picker_entry_in_dir(&a, &dir).unwrap();
+        assert_own_conversation(&app, "sesion-a", "pregunta de A");
+    }
+
+    /// Five sessions in the index, the fifth one still working. Opening a new
+    /// conversation while it works must not touch the other five: their ids,
+    /// their titles and their creation dates stay on disk, the new one gets an
+    /// entry of its own at its first turn, and the selector lists every one.
+    #[test]
+    fn a_new_session_while_another_works_keeps_every_entry_in_the_index() {
+        let _home = HomeGuard::new();
+        let dir = App::local_sessions_dir();
+        std::fs::create_dir_all(&dir).expect("sessions dir");
+        let mut seeded = Vec::new();
+        for n in 1..=5 {
+            seeded.push(seed_session(
+                &dir,
+                &format!("sesion-{n}"),
+                &format!("Sesión {n}"),
+                "hola",
+                "qué tal",
+            ));
+        }
+        let before = blazer_core::load_session_index_in_dir(&dir).expect("index");
+        assert_eq!(before.len(), 5, "{:?}", before.iter().map(|e| &e.id).collect::<Vec<_>>());
+
+        // The fifth is the one that is working when the person opens a new one.
+        let mut app = app_with_open_session(&seeded[4], &dir);
+        let (host_tx, _host_rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let s = app.active_session_mut().unwrap();
+            s.is_agent_running = true;
+            s.agent_host_tx = Some(host_tx);
+            s.streaming_response = Some(StreamingResponse::new());
+        }
+        app.status = AppStatus::Generating;
+
+        app.handle_command("/new");
+
+        // The new conversation's first turn: the agent opens its own store,
+        // which is what puts the entry in the index.
+        let new_id = app.active_disk_session_id().expect("the new session's id");
+        assert_ne!(new_id, "sesion-5");
+        SessionStore::new_in_dir(&dir, &new_id)
+            .expect("store")
+            .ensure_open()
+            .expect("open the new session");
+
+        let after = blazer_core::load_session_index_in_dir(&dir).expect("index");
+        assert_eq!(
+            after.len(),
+            6,
+            "index: {:?}",
+            after.iter().map(|e| (&e.id, &e.title)).collect::<Vec<_>>()
+        );
+        for entry in &before {
+            let kept = after
+                .iter()
+                .find(|e| e.id == entry.id)
+                .unwrap_or_else(|| panic!("{} left the index", entry.id));
+            assert_eq!(kept.title, entry.title, "{} lost its title", entry.id);
+            assert_eq!(
+                kept.created_at, entry.created_at,
+                "{}'s entry was replaced", entry.id
+            );
+        }
+        assert!(
+            after.iter().any(|e| e.id == new_id),
+            "the new session never reached the index"
+        );
+
+        app.open_session_picker();
+        let rows = match app.modal.as_ref() {
+            Some(AppModal::SessionPicker(modal)) => modal.entries.len(),
+            _ => panic!("no session picker was opened"),
+        };
+        assert_eq!(rows, 6, "the selector does not list every session");
     }
 }

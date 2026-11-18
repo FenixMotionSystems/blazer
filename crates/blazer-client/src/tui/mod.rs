@@ -980,13 +980,13 @@ impl App {
 
     /// The focused session's id **on disk** (`TuiSessionState.session.id`).
     ///
-    /// `active_session_id` is only the key of the panel's slot in `sessions`:
-    /// `/new` mints a new conversation inside the same slot and the key keeps
-    /// pointing at the one before. Anything that names a directory, a
-    /// `SessionStore`, the state dir or the ledger has to use the inner id,
-    /// not the key (11-11: `/skill` and `/todo` read an empty folder). Falls
-    /// back to the key while the session has no index entry yet — nothing has
-    /// been written, so the key is the only id there is.
+    /// A panel's key in `sessions` is the conversation's id too — `/new`, a
+    /// fork and every session opened from the selector all key the panel by
+    /// the id on disk — but the inner id is the one that travels: it names the
+    /// directory, the `SessionStore`, the state dir and the ledger. Anything
+    /// that writes has to use it, and it falls back to the key while the
+    /// session has no index entry yet (nothing has been written, so the key is
+    /// the only id there is).
     pub(crate) fn active_disk_session_id(&self) -> Option<String> {
         let key = self.active_session_id.as_deref()?;
         let inner = self
@@ -1650,6 +1650,15 @@ impl App {
         // longer needed and would duplicate a decision the core already
         // owns exclusively (compaction redesign, 2026-09-28, point 1).
 
+        // The lock comes before the message goes in. A refusal used to be
+        // decided after the message had already been pushed: the transcript
+        // showed a message that was never sent, and a message made only of
+        // images never reached the first check at all (no text, so it decided
+        // nothing was starting).
+        let session_id = self.ensure_session().id.clone();
+        if !self.active_session_may_start_turn(false) {
+            return;
+        }
         // Push user message, including any image attachments for display
         if !internal_mailbox_turn {
             if let Some(s) = self.active_session_mut() {
@@ -1673,13 +1682,6 @@ impl App {
             }
         }
 
-        let session_id = self.ensure_session().id.clone();
-        // A brand-new session could not be held by anyone else, but it only
-        // gets its lock now, once it has an on-disk id. Existing sessions were
-        // claimed above and this is then a no-op.
-        if !self.active_session_may_start_turn(false) {
-            return;
-        }
         // An old session that took the installation default, or a pair picked
         // before the file existed, is recorded now — its first turn.
         self.flush_pending_session_pair();
