@@ -22,7 +22,9 @@
     sendLabel,
     showStop = false,
     showAttachments = true,
+    showTools = true,
     slashCommands = false,
+    draftKey: draftKeyOverride,
     onsend,
     onstop
   }: {
@@ -30,7 +32,13 @@
     sendLabel?: string;
     showStop?: boolean;
     showAttachments?: boolean;
+    /** The canvas and Deep Research buttons: they act on THIS window, so a
+     *  composer writing somewhere else (a remote session) leaves them out. */
+    showTools?: boolean;
     slashCommands?: boolean;
+    /** The chat this composer writes for, when it is not `app.activeChatId`
+     *  (a remote session). Left out, the window's open chat is the one. */
+    draftKey?: string;
     onsend?: (text: string, attachments: Attachment[], opts?: { steer?: boolean }) => void;
     onstop?: () => void;
   } = $props();
@@ -38,7 +46,8 @@
   // The draft belongs to the open chat. ChatPane does not key this component by
   // session, so without this the text typed in one chat stayed in the box after
   // switching to another. draftKey is the chat `text` and `pending` belong to.
-  let draftKey = draftKeyFor(app.activeChatId);
+  const currentDraftKey = () => draftKeyOverride ?? draftKeyFor(app.activeChatId);
+  let draftKey = currentDraftKey();
   const initialDraft = takeDraft(composerDrafts, draftKey);
   let text = $state(initialDraft.text);
   let pending: Attachment[] = $state(initialDraft.pending);
@@ -48,7 +57,7 @@
   // teardown: a teardown can run in the middle of a write to `text` and read the
   // value from before it, which saved a message that had just been sent as a draft.
   $effect(() => {
-    const key = draftKeyFor(app.activeChatId);
+    const key = currentDraftKey();
     untrack(() => {
       if (key === draftKey) return;
       storeDraft(composerDrafts, draftKey, { text, pending });
@@ -549,6 +558,7 @@
             <AttachPopover onFiles={uploadFiles} />
           </span>
         {/if}
+        {#if showTools}
         <button
           type="button"
           class="canvas-btn desktop-tool"
@@ -632,6 +642,7 @@
             </div>
           {/if}
         </div>
+        {/if}
       </div>
       <div class="model-slot">
         {#if design.modelPlacement === 'favorites'}<ModelChip />{/if}

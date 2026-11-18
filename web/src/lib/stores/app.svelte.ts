@@ -134,6 +134,10 @@ export const app = $state({
 
   // Chat
   activeChatId:  initialActiveChatId,
+  // A session running on the person's own computer, open in the pane instead
+  // of `activeChatId`. The TUI's session keys are not server session ids, so
+  // the two cannot share the field (design 2026-11-12, point 6).
+  activeRemoteId: null as string | null,
   chatSessions:  seedSessions(persistedSessions),
   chatMessages:  persistedMessages,
   chatSearchQuery: '',
@@ -821,6 +825,7 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
 }
 
 export function loadChatSession(id: string): void {
+  app.activeRemoteId = null;
   if (app.activeChatId !== id) {
     _settleOpenStream?.();
     // Switching conversations disarms "Investigar". It belongs to the turn you
@@ -865,6 +870,7 @@ export function loadChatSession(id: string): void {
 
 export function startNewChat(): void {
   _settleOpenStream?.();
+  app.activeRemoteId = null;
   if (app.isGenerating) {
     const last = app.messages.at(-1);
     if (last && last.role === 'assistant') last.done = true;
@@ -1003,6 +1009,18 @@ export function setPendingAgentSlug(slug: string | null): void {
 
 export function enterProject(slug: string): void {
   app.activeProjectSlug = slug;
+}
+
+/** Open a session that runs on the person's computer. The pane watches it over
+ *  its own socket; nothing of it goes through `load_session`. */
+export function openRemoteSession(id: string): void {
+  if (!id.trim()) return;
+  app.mode = 'chat';
+  app.activeRemoteId = id;
+}
+
+export function closeRemoteSession(): void {
+  app.activeRemoteId = null;
 }
 
 export function leaveProject(): void {

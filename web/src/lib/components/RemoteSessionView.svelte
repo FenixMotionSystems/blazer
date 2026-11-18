@@ -1,0 +1,247 @@
+<script lang="ts">
+  // Following a session that runs on the person's computer (design 2026-11-12,
+  // points 5 and 6). The work stays on that computer; this is the same chat
+  // pane as ever, reading the frames its watch socket sends.
+  import MarqueeText from '$lib/components/ui/MarqueeText.svelte';
+  import ChatPane from './chat/ChatPane.svelte';
+  import AgentQuestion from './chat/AgentQuestion.svelte';
+  import { copyFor } from '$lib/i18n';
+  import { untrack } from 'svelte';
+  import { app, closeRemoteSession } from '$lib/stores/app.svelte';
+  import {
+    answerRemoteQuestion,
+    approveRemoteTool,
+    rejectRemoteTool,
+    remoteWatch,
+    sendRemoteMessage,
+    setRemotePermissionMode,
+    stopRemoteSession,
+    unwatchRemoteSession,
+    watchRemoteSession,
+  } from '$lib/stores/remote.svelte';
+  import { REMOTE_MODES, modeLabelKey, type RemoteMode } from '$lib/remote/watch';
+  import { remoteStateDotClass, remoteStateLabelKey } from '$lib/remote/sessions';
+  import type { ChatController } from '$lib/chat/types';
+
+  const copy = $derived(copyFor(app.locale));
+  const id = $derived(app.activeRemoteId ?? '');
+  const view = $derived(id ? remoteWatch.views[id] : undefined);
+  const presence = $derived({ connected: view?.connected ?? false, state: view?.state ?? 'idle' });
+
+  // One socket per session followed, closed when the pane goes away. The body
+  // is untracked on purpose: the subscription depends on which session is open
+  // and on nothing else — a frame landing in the store must not re-subscribe.
+  $effect(() => {
+    const sid = app.activeRemoteId;
+    if (!sid) return;
+    untrack(() => watchRemoteSession(sid));
+    return () => unwatchRemoteSession(sid);
+  });
+
+  const controller: ChatController = {
+    get messages() { return view?.messages ?? []; },
+    // The owner says what it is doing; `working` is the only state that has a
+    // turn in flight.
+    get status() { return view?.state === 'working' ? 'running' : 'idle'; },
+    mode: 'interactive',
+    get canSend() { return Boolean(view?.connected); },
+    get pendingQuestion() { return view?.question?.text ?? null; },
+    send(text, _attachments, opts) {
+      if (id) sendRemoteMessage(id, text, [], opts);
+    },
+    stop() {
+      if (id) stopRemoteSession(id);
+    },
+  };
+
+  function onModeChange(event: Event) {
+    const mode = (event.currentTarget as HTMLSelectElement).value as RemoteMode;
+    if (id) setRemotePermissionMode(id, mode);
+  }
+</script>
+
+<div class="remote-view">
+  <header class="remote-topbar">
+    <button class="remote-close" aria-label={copy.back} title={copy.back} onclick={closeRemoteSession}>
+      <svg viewBox="0 0 16 16" fill="currentColor">
+        <path fill-rule="evenodd" d="M11.354 1.646a.5.5 0 0 1 0 .708L5.707 8l5.647 5.646a.5.5 0 0 1-.708.708l-6-6a.5.5 0 0 1 0-.708l6-6a.5.5 0 0 1 .708 0z"/>
+      </svg>
+    </button>
+
+    <span class="remote-icon" aria-hidden="true">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="1.6" y="2.8" width="12.8" height="8.4" rx="1.4"/>
+        <path d="M5.6 13.6h4.8M8 11.2v2.4"/>
+      </svg>
+    </span>
+
+    <div class="remote-titles">
+      <div class="remote-title"><MarqueeText text={view?.title || copy.remoteListLabel} /></div>
+      <div class="remote-sub">
+        <span class="sess-dot {remoteStateDotClass(presence)}"></span>
+        <span class="remote-machine">{view?.machine || '—'}</span>
+        <span class="remote-dot">·</span>
+        <span class="remote-state">{copy[remoteStateLabelKey(presence)]}</span>
+        {#if view?.workspace}
+          <span class="remote-dot remote-path-sep">·</span>
+          <span class="remote-path">{view.workspace}</span>
+        {/if}
+      </div>
+    </div>
+
+    <label class="remote-mode">
+      <span class="remote-mode-label">{copy.remotePermissionMode}</span>
+      <select
+        class="remote-mode-select"
+        aria-label={copy.remotePermissionMode}
+        value={view?.mode ?? 'chat'}
+        onchange={onModeChange}
+        disabled={!view?.connected}
+      >
+        {#each REMOTE_MODES as mode (mode)}
+          <option value={mode}>{copy[modeLabelKey(mode)]}</option>
+        {/each}
+      </select>
+    </label>
+  </header>
+
+  {#if view && !view.connected}
+    <div class="remote-banner">{copy.remoteOwnerGone}</div>
+  {:else if view?.loading}
+    <div class="remote-banner">{copy.remoteConnecting}</div>
+  {/if}
+
+  <div class="remote-pane">
+    <ChatPane
+      {controller}
+      showAttachments={false}
+      showTools={false}
+      draftKey={`remote:${id}`}
+      onapprove={(toolId: string) => approveRemoteTool(id, toolId)}
+      onreject={(toolId: string) => rejectRemoteTool(id, toolId)}
+    >
+      <AgentQuestion
+        slot="dock"
+        question={view?.question ?? null}
+        onanswer={(answer: string) => answerRemoteQuestion(id, answer)}
+      />
+    </ChatPane>
+  </div>
+</div>
+
+<style>
+  .remote-view {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    background: var(--bg);
+  }
+
+  .remote-topbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    flex-shrink: 0;
+    min-width: 0;
+  }
+
+  .remote-close {
+    display: flex; align-items: center; justify-content: center;
+    width: 28px; height: 28px; flex-shrink: 0;
+    border: none; border-radius: var(--r-sm);
+    background: transparent; color: var(--text-3);
+    cursor: pointer;
+  }
+  .remote-close:hover { background: var(--surface-2); color: var(--text-2); }
+  .remote-close svg { width: 14px; height: 14px; }
+
+  .remote-icon {
+    display: flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; flex-shrink: 0;
+    color: var(--accent);
+  }
+  .remote-icon svg { width: 20px; height: 20px; }
+
+  .remote-titles { flex: 1; min-width: 0; }
+  .remote-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+  }
+  .remote-sub {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    margin-top: 2px;
+    font-size: 11px;
+    color: var(--text-3);
+  }
+  .remote-sub .sess-dot { flex-shrink: 0; }
+  .remote-machine { color: var(--text-2); white-space: nowrap; }
+  .remote-dot { color: var(--text-3); }
+  .remote-state { white-space: nowrap; }
+  .remote-path {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    direction: rtl;
+    text-align: left;
+  }
+  /* The dot colours live in the sidebar's scope; the topbar needs its own. */
+  .sess-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+  :global(.dot-dim) { background: var(--text-3); }
+  :global(.dot-accent) {
+    background: var(--accent);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 50%, transparent);
+    animation: remote-pulse 1.8s infinite;
+  }
+  :global(.dot-green) { background: var(--green); }
+  :global(.dot-yellow) { background: var(--yellow); }
+  @keyframes remote-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+
+  .remote-mode {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .remote-mode-label { font-size: 11px; color: var(--text-3); }
+  .remote-mode-select {
+    font-family: inherit;
+    font-size: 12px;
+    color: var(--text);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    padding: 4px 6px;
+    cursor: pointer;
+  }
+  .remote-mode-select:disabled { opacity: 0.5; cursor: default; }
+
+  .remote-banner {
+    flex-shrink: 0;
+    padding: 6px 12px;
+    font-size: 11.5px;
+    color: var(--yellow);
+    background: var(--yellow-soft);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .remote-pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+  @media (max-width: 768px) {
+    .remote-topbar { padding: 8px 10px; gap: 8px; }
+    .remote-mode-label { display: none; }
+    .remote-path, .remote-path-sep { display: none; }
+    .remote-title { font-size: 13px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    :global(.dot-accent) { animation: none; }
+  }
+</style>

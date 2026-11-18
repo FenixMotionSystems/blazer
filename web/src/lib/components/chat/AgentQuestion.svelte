@@ -1,10 +1,23 @@
 <script lang="ts">
   import { app } from '$lib/stores/app.svelte';
   import { answerAgentQuestion } from '$lib/stores/ws.svelte';
+  import type { AgentQuestion as AgentQuestionData } from '$lib/askUser';
 
   // The question the agent asked with ask_user, pinned above the composer
   // until it is answered. A choice answers with one click; anything typed in
   // the composer while it is open goes as the answer too (2026-10-31).
+  //
+  // A pane whose session does not live in this store (a remote session) passes
+  // its own question and its own way of answering; without them the card reads
+  // and answers the open chat's, as always.
+  let {
+    question: questionProp,
+    onanswer,
+  }: {
+    question?: AgentQuestionData | null;
+    onanswer?: (answer: string) => void;
+  } = $props();
+
   const T = {
     es: { asks: 'El agente pregunta', typeHint: 'o escribe tu respuesta abajo' },
     en: { asks: 'The agent asks', typeHint: 'or type your answer below' },
@@ -12,17 +25,28 @@
 
   const t = $derived(T[app.locale] ?? T.es);
   const sessionId = $derived(app.activeChatId);
-  const question = $derived(sessionId ? app.pendingQuestions[sessionId] : undefined);
+  const question = $derived(
+    questionProp !== undefined
+      ? questionProp
+      : sessionId
+        ? app.pendingQuestions[sessionId]
+        : undefined,
+  );
+
+  function answer(value: string) {
+    if (onanswer) onanswer(value);
+    else if (sessionId) answerAgentQuestion(sessionId, value);
+  }
 </script>
 
-{#if sessionId && question}
+{#if question}
   <div class="ask" role="group" aria-label={t.asks}>
     <div class="ask-head">{t.asks}</div>
     <div class="ask-text">{question.text}</div>
     {#if question.options.length}
       <div class="ask-options">
         {#each question.options as option (option)}
-          <button class="ask-btn" onclick={() => answerAgentQuestion(sessionId, option)}>{option}</button>
+          <button class="ask-btn" onclick={() => answer(option)}>{option}</button>
         {/each}
       </div>
     {/if}

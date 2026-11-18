@@ -1,6 +1,7 @@
 <script lang="ts">
   import Sidebar      from '$lib/components/Sidebar.svelte';
   import ChatView     from '$lib/components/chat/ChatView.svelte';
+  import RemoteSessionView from '$lib/components/RemoteSessionView.svelte';
   import CoderView    from '$lib/components/coder/CoderView.svelte';
   import Modal        from '$lib/components/ui/Modal.svelte';
   import AuthGate     from '$lib/components/auth/AuthGate.svelte';
@@ -47,7 +48,11 @@
 
   <main class="main">
     <div class="view" class:active={app.mode === 'chat'}>
-      <ChatView />
+      {#if app.activeRemoteId}
+        <RemoteSessionView />
+      {:else}
+        <ChatView />
+      {/if}
     </div>
     <div class="view" class:active={app.mode === 'coder'}>
       <CoderView />

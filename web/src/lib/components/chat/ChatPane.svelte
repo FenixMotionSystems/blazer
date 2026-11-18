@@ -17,15 +17,19 @@
   let {
     controller,
     showAttachments = true,
+    showTools = true,
     compacting = false,
     onapprove,
     onreject,
     oncanvasopen,
     centered,
-    slashCommands = false
+    slashCommands = false,
+    draftKey
   }: {
     controller: ChatController;
     showAttachments?: boolean;
+    /** Canvas / Deep Research buttons in the composer; they act on this window. */
+    showTools?: boolean;
     compacting?: boolean;
     onapprove?: (id: string) => void;
     onreject?: (id: string) => void;
@@ -37,6 +41,12 @@
      *  agent works. The coder and the agent builder share this pane and must
      *  not start a new chat on "/new". */
     slashCommands?: boolean;
+    /** Where the composer's draft is kept. Left out, it is the open chat. A pane
+     *  whose session is not `app.activeChatId` (a remote session) passes its own
+     *  so the draft never lands in somebody else's composer. */
+    draftKey?: string;
+    /** Something to pin above the composer (a question the session is waiting
+     *  on). The pane owns the dock, so it comes in through the `dock` slot. */
   } = $props();
 
   let paneH = $state(0);
@@ -153,9 +163,12 @@
     <div class="hero-greet" aria-hidden={centered ? undefined : 'true'}><slot name="hero" /></div>
   {/if}
   {#if slashCommands}<SkillProposal /><AgentQuestion /><QueuedMessages />{/if}
+  <slot name="dock"></slot>
   <ChatInput
     showAttachments={showAttachments}
+    showTools={showTools}
     slashCommands={slashCommands}
+    draftKey={draftKey}
     showStop={controller.status === 'running'}
     placeholder={controller.pendingQuestion
       ? copy.answerAgent
