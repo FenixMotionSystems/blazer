@@ -2064,6 +2064,26 @@ mod tests {
                 .any(|message| message.content == "esto no llegó a subirse"),
             "what never uploaded is still here"
         );
+
+        // And it can be kept: `/session fork` writes it as a session of this
+        // computer, with a new id, leaving the lost one exactly as it was.
+        let said = app.fork_session_in(&sessions_dir, Some("lo que no subió"));
+        let kept = app.active_disk_session_id().expect("the new session");
+        assert_ne!(kept, id);
+        assert!(said.contains("lo que no subió"), "{said}");
+        let kept_state = app.active_session().expect("the fork is open");
+        assert!(!kept_state.read_only, "the new one is ours");
+        assert!(kept_state
+            .messages
+            .iter()
+            .any(|message| message.content == "esto no llegó a subirse"));
+        let lost = &app.sessions[id];
+        assert!(lost.read_only, "the lost one is still read-only");
+        assert_eq!(
+            lost.messages.len(),
+            1,
+            "and was not mixed with the new session"
+        );
     }
 
     /// A release goes up in the order the server needs: the copy first, under
