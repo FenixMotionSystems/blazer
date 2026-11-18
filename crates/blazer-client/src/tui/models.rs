@@ -105,6 +105,23 @@ pub struct BlazerClientToml {
     /// Absent on every config written before this feature; absent means unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workloads: Option<BlazerClientTomlWorkloads>,
+    /// Remote control of the sessions this client runs. See
+    /// [`BlazerClientTomlRemote`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<BlazerClientTomlRemote>,
+}
+
+/// `[remote]` — the one part of remote control that is remembered.
+///
+/// Offering a single session (`/remote live`) is this process's memory and
+/// dies with it: the server keeps no copy in live mode, so a restart has
+/// nothing to re-offer. `all` is different — it says "every session I open is
+/// offered", which is a preference about this client and has to survive the
+/// restart to mean anything.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct BlazerClientTomlRemote {
+    #[serde(default)]
+    pub all: bool,
 }
 
 /// `[workloads]` — which model this TUI asks for, per task.

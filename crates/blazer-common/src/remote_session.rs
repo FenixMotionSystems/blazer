@@ -1,0 +1,212 @@
+//! Remote control of a session that runs somewhere else.
+//!
+//! A session's owner — the TUI today, the headless host later — announces it
+//! here, sends each finished step already translated to `ServerMessage`, and
+//! answers orders that arrive from a browser. The server only relays: it
+//! executes nothing and calls no model for these sessions (`AGENTS.md`).
+//!
+//! Two directions, two enums:
+//!
+//! - [`RemoteOwnerMessage`]: owner → server (announce, state, steps, snapshot).
+//! - [`RemoteOwnerCommand`]: server → owner (an order typed elsewhere, and the
+//!   request for the conversation so far when somebody starts watching).
+//!
+//! The browser's own vocabulary is the ordinary one: it receives
+//! `ServerMessage` frames exactly as it does for a session living on the
+//! server, and sends `ClientMessage`. That is deliberate — the web needs no
+//! second format to follow a session on somebody's PC.
+
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::{ChatMessage, ClientMessage, ServerMessage};
+
+/// Where an owner registers the sessions it is offering.
+pub const REMOTE_OWNER_PATH: &str = "/ws/remote/owner";
+
+/// `/ws/remote/watch/{session_id}` — one browser per connection.
+pub const REMOTE_WATCH_PATH_PREFIX: &str = "/ws/remote/watch/";
+
+/// What the session is doing, as the list and the watchers show it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteSessionState {
+    /// Not running a turn and not waiting on anybody: finished, or never
+    /// started.
+    Idle,
+    Working,
+    WaitingPermission,
+    WaitingAnswer,
+}
+
+impl RemoteSessionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::WaitingPermission => "waiting_permission",
+            Self::WaitingAnswer => "waiting_answer",
+        }
+    }
+}
+
+/// How a session presents itself to the server when its owner connects.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteSessionInfo {
+    pub session_id: String,
+    pub title: String,
+    /// The computer's name ("workstation", "portatil"), so the list can say where
+    /// the work actually is.
+    pub machine: String,
+    /// The folder the session works in on that computer.
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub state: RemoteSessionState,
+}
+
+/// Frames the owner sends. One connection carries every session that owner is
+/// offering: the TUI announces its open ones, the host will announce its
+/// agents.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RemoteOwnerMessage {
+    /// This session is on offer. Sent again after a reconnect.
+    Announce { session: RemoteSessionInfo },
+    /// What it is doing now. Only changes are sent.
+    State {
+        session_id: String,
+        state: RemoteSessionState,
+    },
+    /// Each finished step, already in the browser's own vocabulary. Never the
+    /// letter-by-letter drip: a whole message, a tool with its result, a
+    /// question, a permission, a change of state.
+    Step {
+        session_id: String,
+        messages: Vec<ServerMessage>,
+    },
+    /// The conversation so far, in answer to
+    /// [`RemoteOwnerCommand::SendSnapshot`].
+    Snapshot {
+        session_id: String,
+        title: String,
+        messages: Vec<ChatMessage>,
+    },
+    /// The session is no longer on offer: closed, or remote turned off.
+    Gone { session_id: String },
+}
+
+/// Frames the server sends to the owner.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RemoteOwnerCommand {
+    /// Somebody typed this from the web. The owner treats it as if it had been
+    /// typed on the computer itself.
+    Order {
+        session_id: String,
+        order: ClientMessage,
+    },
+    /// Somebody just started watching: send the conversation from the last
+    /// compaction on.
+    SendSnapshot { session_id: String },
+    /// A watcher answered this permission or question already; the order that
+    /// lost the race was not delivered.
+    AlreadyResolved {
+        session_id: String,
+        /// The tool-call id or question id that had already been answered.
+        id: String,
+    },
+    Pong,
+}
+
+/// The reason a losing order comes back with: the same words the browser is
+/// shown.
+pub const ALREADY_RESOLVED_REASON: &str = "already answered by another watcher";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The browser's vocabulary is the ordinary one: a step is an ordinary
+    /// `ServerMessage`, so the web needs no second reader.
+    #[test]
+    fn a_step_carries_the_ordinary_server_messages() {
+        let frame = RemoteOwnerMessage::Step {
+            session_id: "s1".into(),
+            messages: vec![ServerMessage::ToolRequest {
+                id: "t1".into(),
+                name: "ReadFile".into(),
+                args: serde_json::json!({ "path": "a" }),
+                requires_approval: false,
+                risk_warning: None,
+                session_id: "s1".into(),
+            }],
+        };
+        let value = serde_json::to_value(&frame).expect("serialize");
+        assert_eq!(value["type"], "step");
+        assert_eq!(value["session_id"], "s1");
+        assert_eq!(value["messages"][0]["type"], "tool_request");
+        assert_eq!(value["messages"][0]["name"], "ReadFile");
+    }
+
+    #[test]
+    fn an_announcement_names_the_computer_and_the_state() {
+        let frame = RemoteOwnerMessage::Announce {
+            session: RemoteSessionInfo {
+                session_id: "s1".into(),
+                title: "Arreglar el build".into(),
+                machine: "workstation".into(),
+                workspace: "/home/user/proyectos/blazer".into(),
+                model: Some("deepseek".into()),
+                state: RemoteSessionState::Working,
+            },
+        };
+        let value = serde_json::to_value(&frame).expect("serialize");
+        assert_eq!(value["type"], "announce");
+        assert_eq!(value["session"]["machine"], "workstation");
+        assert_eq!(value["session"]["state"], "working");
+    }
+
+    /// Every state the list can show has a stable spelling on the wire.
+    #[test]
+    fn the_states_are_spelled_for_the_web() {
+        for (state, spelled) in [
+            (RemoteSessionState::Idle, "idle"),
+            (RemoteSessionState::Working, "working"),
+            (RemoteSessionState::WaitingPermission, "waiting_permission"),
+            (RemoteSessionState::WaitingAnswer, "waiting_answer"),
+        ] {
+            assert_eq!(state.as_str(), spelled);
+            assert_eq!(
+                serde_json::to_value(state).expect("serialize"),
+                serde_json::json!(spelled)
+            );
+            let back: RemoteSessionState =
+                serde_json::from_value(serde_json::json!(spelled)).expect("deserialize");
+            assert_eq!(back, state);
+        }
+    }
+
+    #[test]
+    fn an_order_carries_an_ordinary_client_message() {
+        let frame = RemoteOwnerCommand::Order {
+            session_id: "s1".into(),
+            order: ClientMessage::StopGeneration,
+        };
+        let value = serde_json::to_value(&frame).expect("serialize");
+        assert_eq!(value["type"], "order");
+        assert_eq!(value["order"]["type"], "stop_generation");
+    }
+
+    /// The owner's answer to a snapshot request travels back whole.
+    #[test]
+    fn a_snapshot_carries_the_conversation_whole() {
+        let frame = RemoteOwnerMessage::Snapshot {
+            session_id: "s1".into(),
+            title: "Arreglar el build".into(),
+            messages: vec![ChatMessage::new_user("hola".into())],
+        };
+        let value = serde_json::to_value(&frame).expect("serialize");
+        assert_eq!(value["type"], "snapshot");
+        assert_eq!(value["messages"][0]["content"], "hola");
+    }
+}

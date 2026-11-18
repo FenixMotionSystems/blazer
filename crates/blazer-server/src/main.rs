@@ -68,6 +68,7 @@ mod memory_api;
 mod ocr_handlers;
 mod permissions_handlers;
 mod relay;
+mod remote;
 mod research;
 mod runner;
 mod session_manager;
@@ -354,6 +355,10 @@ pub struct AppState {
     /// The Nexus event mailbox: one JSONL plus the live SSE fan-out. See
     /// [`events`].
     pub events: Arc<events::EventStore>,
+    /// Sessions whose owner is somewhere else (a TUI today, the headless host
+    /// later): announcements, watchers and the orders crossing between them.
+    /// See [`remote`].
+    pub remote: remote::RemoteSessions,
 }
 
 /// The socket a running session is currently speaking to.
@@ -1241,6 +1246,7 @@ async fn main() -> Result<()> {
         chatgpt_login: Default::default(),
         live_sinks: Default::default(),
         events: Arc::new(events::EventStore::open(events::events_file(&config))),
+        remote: remote::RemoteSessions::new(),
     };
 
     // Background: migrate sessions from old workspace-scoped paths + prune on startup.
@@ -1654,6 +1660,16 @@ async fn main() -> Result<()> {
         .route("/api/auth/setup", post(auth_setup_handler))
         .route("/api/auth/login", post(auth_login_handler))
         .route("/ws/chat", get(ws_chat_handler))
+        // Remote control: the owner's link and one browser per session. Both
+        // authenticate on the handshake's token, exactly like /ws/chat.
+        .route(
+            blazer_common::remote_session::REMOTE_OWNER_PATH,
+            get(remote::ws_remote_owner_handler),
+        )
+        .route(
+            "/ws/remote/watch/{session_id}",
+            get(remote::ws_remote_watch_handler),
+        )
         .merge(protected)
         // Fallback: anything not matched above → static files
         .fallback_service(serve_dir)
@@ -2265,6 +2281,27 @@ async fn handle_client_message(
 
         ClientMessage::StopGeneration => {
             state.session_manager.cancel_all().await;
+        }
+
+        ClientMessage::SetPermissionMode { session_id, mode } => {
+            // A chat that lives on the server changes mode by sending `mode`
+            // with its next message. This order exists for sessions whose owner
+            // is a TUI on someone's computer: the remote relay hands it straight
+            // to that TUI, which applies it as `/mode` would. Reaching here
+            // means a web tab sent it for a server session, where it means
+            // nothing yet — say so rather than pretend.
+            debug!(
+                session = %session_id,
+                mode = %mode,
+                "set_permission_mode for a server-hosted session: ignored"
+            );
+            let _ = tx.send(WsMessage::Text(
+                serde_json::to_string(&ServerMessage::Error {
+                    message: "this session runs on the server: send the new mode with your next message".to_string(),
+                    session_id,
+                })?
+                .into(),
+            ));
         }
 
         ClientMessage::ListSessions { surface } => {
@@ -4098,7 +4135,7 @@ async fn handle_client_message(
 
             tokio::spawn(async move {
                 let mut research_tracker = research_tracker;
-                while let Some(agent_msg) = agent_rx.recv().await {
+                'turn: while let Some(agent_msg) = agent_rx.recv().await {
                     let sid = session_id_c.clone();
                     // Resolved per message, never captured: the tab watching
                     // this run may not be the tab that started it.
@@ -4265,230 +4302,41 @@ async fn handle_client_message(
                             });
                         }
                     }
-                    let server_msg = match agent_msg {
-                        AgentMessage::ResponseChunk(content) => Some(ServerMessage::Chunk {
-                            content,
-                            session_id: sid,
-                        }),
-                        AgentMessage::ThinkingChunk(content) => Some(ServerMessage::Thinking {
-                            content,
-                            session_id: sid,
-                        }),
-                        AgentMessage::CanvasPreview {
-                            title,
-                            canvas_type,
-                            content,
-                        } => Some(ServerMessage::CanvasPreview {
-                            title,
-                            canvas_type,
-                            content,
-                            session_id: sid,
-                        }),
-                        AgentMessage::ResponseComplete {
-                            tokens_used,
-                            duration_ms,
-                            estimated_context_tokens,
-                            max_context_tokens,
-                            compaction_trigger_tokens,
-                            last_input_tokens,
-                            last_output_tokens,
-                            // The web totals its own spend from these; the
-                            // WebSocket shape has no field for them yet, so
-                            // they stop here rather than being half-forwarded.
-                            turn_input_tokens: _,
-                            turn_output_tokens: _,
-                            turn_cached_input_tokens: _,
-                            turn_cache_write_input_tokens: _,
-                            finish_reason: _,
-                        } => {
-                            let tps = if duration_ms > 0 {
-                                tokens_used as f32 / (duration_ms as f32 / 1000.0)
-                            } else {
-                                0.0
-                            };
-                            Some(ServerMessage::Done {
-                                tokens_used,
-                                duration_ms,
-                                tokens_per_sec: tps,
-                                estimated_context_tokens,
-                                max_context_tokens,
-                                compaction_trigger_tokens,
-                                last_input_tokens,
-                                last_output_tokens,
-                                session_id: sid,
-                            })
-                        }
-                        AgentMessage::ToolRequest {
-                            tool_id,
-                            tool_name,
-                            args,
-                            requires_approval,
-                            risk_warning,
-                        } => {
-                            let handle = state_c.session_manager.get(&sid).await;
-                            let client_runs =
-                                handle.as_ref().map_or(false, |h| h.client_executes_tools);
-
-                            let server_msg = ServerMessage::ToolRequest {
-                                id: tool_id,
-                                name: tool_name.clone(),
-                                args,
-                                requires_approval,
-                                risk_warning,
-                                session_id: sid,
-                            };
-
-                            let is_server_side = ToolType::from_name(&tool_name)
-                                .map_or(false, |t| t.is_server_side());
-
-                            if client_runs && !is_server_side {
-                                // Send to client for local execution; the outer block must not re-send
-                                let json = match serde_json::to_string(&server_msg) {
-                                    Ok(j) => j,
-                                    Err(e) => {
-                                        warn!("Failed to serialize ToolRequest: {}", e);
-                                        break;
-                                    }
-                                };
-                                let _ = tx_c.send(WsMessage::Text(json.into()));
-                                None // already sent, skip the normal Some(ServerMessage) path
-                            } else {
-                                Some(server_msg) // server executes (always for server-side tools)
-                            }
-                        }
-                        AgentMessage::ToolNotRun {
-                            tool_id,
-                            tool_name,
-                            args,
-                            reason,
-                        } => {
-                            let handle = state_c.session_manager.get(&sid).await;
-                            let client_runs =
-                                handle.as_ref().map_or(false, |h| h.client_executes_tools);
-                            if client_runs {
-                                // A client that runs tools gets the outcome, never a
-                                // request: a request there is permission to run.
-                                Some(ServerMessage::ToolNotRun {
-                                    id: tool_id,
-                                    name: tool_name,
-                                    args,
-                                    reason,
-                                    session_id: sid,
-                                })
-                            } else {
-                                // Nothing on this side runs a tool it is sent, so the
-                                // request is only a row for the web to show, followed
-                                // by the failed result that closes it.
-                                let request = ServerMessage::ToolRequest {
-                                    id: tool_id.clone(),
-                                    name: tool_name,
-                                    args,
-                                    requires_approval: false,
-                                    risk_warning: None,
-                                    session_id: sid.clone(),
-                                };
-                                match serde_json::to_string(&request) {
-                                    Ok(json) => {
-                                        let _ = tx_c.send(WsMessage::Text(json.into()));
-                                    }
-                                    Err(e) => warn!("Failed to serialize ToolRequest: {}", e),
+                    // Whether this surface runs tools is a property of the
+                    // session, not of the message, so it is asked once and
+                    // handed to the translation.
+                    let client_runs = state_c
+                        .session_manager
+                        .get(&sid)
+                        .await
+                        .as_ref()
+                        .map_or(false, |handle| handle.client_executes_tools);
+                    // A call that surface runs itself goes out before this
+                    // run's own side events, and is not written again below.
+                    let client_runs_this = matches!(
+                        &agent_msg,
+                        AgentMessage::ToolRequest { tool_name, .. }
+                            if client_runs && !blazer_core::wire::is_server_side_tool(tool_name)
+                    );
+                    let mut steps = blazer_core::wire::translate_agent_message(
+                        &blazer_core::wire::WireContext {
+                            session_id: &sid,
+                            client_runs_tools: client_runs,
+                            ask_id: None,
+                            ask_options: gate_options.take(),
+                        },
+                        agent_msg,
+                    );
+                    if client_runs_this {
+                        for step in steps.drain(..) {
+                            match serde_json::to_string(&step) {
+                                Ok(json) => {
+                                    let _ = tx_c.send(WsMessage::Text(json.into()));
                                 }
-                                Some(ServerMessage::ToolResult {
-                                    id: tool_id,
-                                    output: String::new(),
-                                    session_id: sid,
-                                    success: false,
-                                    error: Some(reason),
-                                })
+                                Err(e) => warn!("Failed to serialize ToolRequest: {}", e),
                             }
                         }
-                        AgentMessage::TurnStopped { text } => Some(ServerMessage::SkillNotice {
-                            text,
-                            session_id: sid,
-                        }),
-                        AgentMessage::ToolCompleted { tool_id, result } => {
-                            Some(ServerMessage::ToolResult {
-                                id: tool_id,
-                                output: result.output,
-                                session_id: sid,
-                                success: result.success,
-                                error: result.error,
-                            })
-                        }
-                        AgentMessage::ToolProgress {
-                            tool_id,
-                            percent,
-                            message,
-                        } => Some(ServerMessage::ToolProgress {
-                            id: tool_id,
-                            percent,
-                            message,
-                            session_id: sid,
-                        }),
-                        AgentMessage::AskUserQuestion {
-                            question,
-                            options,
-                            allow_freeform,
-                        } => Some(ServerMessage::AskUserQuestion {
-                            session_id: sid,
-                            id: uuid::Uuid::new_v4().to_string(),
-                            question,
-                            options: gate_options.unwrap_or(options),
-                            allow_freeform,
-                        }),
-                        AgentMessage::Error { message } => Some(ServerMessage::Error {
-                            message,
-                            session_id: sid,
-                        }),
-                        AgentMessage::SkillNotice { text } => Some(ServerMessage::SkillNotice {
-                            text,
-                            session_id: sid,
-                        }),
-                        AgentMessage::SkillProposal {
-                            id,
-                            name,
-                            description,
-                        } => Some(ServerMessage::SkillProposal {
-                            session_id: sid,
-                            id,
-                            name,
-                            description,
-                        }),
-                        AgentMessage::UserMessageDelivered { id } => {
-                            Some(ServerMessage::UserMessageDelivered {
-                                session_id: sid,
-                                id,
-                            })
-                        }
-                        AgentMessage::PermissionModeChanged { mode, previous } => {
-                            Some(ServerMessage::PermissionModeChanged {
-                                mode,
-                                previous,
-                                session_id: sid,
-                            })
-                        }
-                        AgentMessage::Compacting => {
-                            Some(ServerMessage::Compacting { session_id: sid })
-                        }
-                        AgentMessage::Compacted {
-                            messages_compacted,
-                            tokens_before,
-                            tokens_after,
-                            part,
-                            session_id: _,
-                            summary,
-                            report,
-                        } => Some(ServerMessage::Compacted {
-                            messages_compacted,
-                            tokens_before,
-                            tokens_after,
-                            part,
-                            session_id: sid,
-                            summary,
-                            report: report.and_then(|r| serde_json::to_value(r).ok()),
-                        }),
-                        _ => None,
-                    };
+                    }
 
                     // Deep Research card events ride ahead of the event that
                     // produced them (the plan card precedes its gate ask).
@@ -4501,7 +4349,7 @@ async fn handle_client_message(
                         }
                     }
 
-                    if let Some(m) = server_msg {
+                    for m in steps {
                         // A chat started as temporary may have been saved while
                         // this turn ran, so ask the transcript, not the flag
                         // the turn began with.
@@ -4525,7 +4373,7 @@ async fn handle_client_message(
                             Ok(j) => j,
                             Err(e) => {
                                 warn!("Failed to serialize agent message: {}", e);
-                                break;
+                                break 'turn;
                             }
                         };
                         let _ = tx_c.send(WsMessage::Text(json.into()));
@@ -4576,7 +4424,7 @@ async fn handle_client_message(
                             });
                         }
                         if is_terminal {
-                            break;
+                            break 'turn;
                         }
                     }
                 }
@@ -4923,7 +4771,7 @@ mod project_root_tests {
 
     /// Minimal `AppState` for tests that only need `state.config.storage.worktrees_dir`
     /// to point at a given directory — mirrors `agentes.rs`'s `test_state_with_worktrees_dir`.
-    fn test_state_with_worktrees_dir(worktrees_dir: &std::path::Path) -> crate::AppState {
+    pub(crate) fn test_state_with_worktrees_dir(worktrees_dir: &std::path::Path) -> crate::AppState {
         use tokio::sync::RwLock;
 
         let mut config = crate::config::Config::default();
@@ -4963,6 +4811,7 @@ mod project_root_tests {
             events: std::sync::Arc::new(crate::events::EventStore::open(
                 worktrees_dir.join("events.jsonl"),
             )),
+            remote: crate::remote::RemoteSessions::new(),
         }
     }
 

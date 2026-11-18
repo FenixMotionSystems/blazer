@@ -3044,6 +3044,10 @@ fn protocol_session_from_entries(
             updated_at,
             message_count: messages.len(),
             ephemeral,
+            origin: None,
+            machine: None,
+            connected: None,
+            state: None,
         },
         messages,
     )

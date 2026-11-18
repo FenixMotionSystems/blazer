@@ -1907,6 +1907,7 @@ mod tests {
             events: std::sync::Arc::new(crate::events::EventStore::open(
                 worktrees_dir.join("events.jsonl"),
             )),
+            remote: crate::remote::RemoteSessions::new(),
         }
     }
 

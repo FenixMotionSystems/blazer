@@ -86,6 +86,36 @@ These extras are additive. Prefer local tools for all file and workspace operati
         Ok(path.display().to_string())
     }
 
+    /// `[remote] all` from a parsed config. Split out from the reader below so
+    /// "absent means off" is testable without a real file on disk.
+    pub(super) fn remote_all_in(config: &BlazerClientToml) -> bool {
+        config
+            .remote
+            .as_ref()
+            .map(|remote| remote.all)
+            .unwrap_or(false)
+    }
+
+    /// `[remote] all` as it stands on disk: whether every session this client
+    /// opens is offered for remote control.
+    pub(super) fn remote_all_enabled() -> bool {
+        find_client_config_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|content| toml::from_str::<BlazerClientToml>(&content).ok())
+            .map(|config| Self::remote_all_in(&config))
+            .unwrap_or(false)
+    }
+
+    /// Persist the `/remote all` switch (`[remote] all`). Returns the file
+    /// written, like `set_skills_enabled`: a switch that failed to save would
+    /// come back off at the next restart, and the person must be told.
+    pub(super) fn set_remote_all(enabled: bool) -> std::result::Result<String, String> {
+        let (path, mut config) = Self::load_client_toml_for_write()?;
+        config.remote.get_or_insert_with(Default::default).all = enabled;
+        Self::save_client_toml(&path, &config)?;
+        Ok(path.display().to_string())
+    }
+
     pub(super) fn load_client_toml_for_write(
     ) -> std::result::Result<(std::path::PathBuf, BlazerClientToml), String> {
         let path = Self::client_config_path_for_write()?;
@@ -135,6 +165,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                 workspace: None,
                 ui: None,
                 workloads: None,
+                remote: None,
             }
         };
         Ok((path.to_path_buf(), config))

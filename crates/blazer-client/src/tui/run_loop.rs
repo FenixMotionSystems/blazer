@@ -629,6 +629,13 @@ where
             }
         }
 
+        // Remote control: offers the sessions `/remote all` covers, reports
+        // what each one is doing, and applies the orders that arrived from the
+        // web. Nothing to do — a couple of hash lookups — while it is off.
+        if app.remote_all || app.remote.is_offered_any() {
+            app.remote_pump().await;
+        }
+
         let is_currently_image_preview = matches!(app.modal, Some(AppModal::ImagePreview(_)));
         if !is_currently_image_preview && last_modal_was_image_preview {
             let mut stdout = std::io::stdout();
@@ -1100,6 +1107,13 @@ where
                     }
                     res = session_events_rx.recv() => {
                         if let Some((session_id, msg)) = res {
+                            // The remote side gets each finished step, and the
+                            // whole reply when the turn ends — never the drip.
+                            if matches!(msg, AgentMessage::ResponseComplete { .. }) {
+                                app.remote_note_turn_complete(&session_id, &msg);
+                            } else {
+                                app.remote_note_step(&session_id, &msg);
+                            }
                             app.handle_session_agent_message(&session_id, msg);
                             needs_redraw = true;
                         }

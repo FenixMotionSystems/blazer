@@ -291,6 +291,10 @@ mod tests {
             updated_at,
             message_count: 2,
             ephemeral: false,
+            origin: None,
+            machine: None,
+            connected: None,
+            state: None,
         }
     }
 

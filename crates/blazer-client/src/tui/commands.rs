@@ -1673,6 +1673,13 @@ impl App {
                     self.push_system_message(m);
                 }
             },
+            SyncCommand::Remote => {
+                let args: Vec<&str> = parts[1..].to_vec();
+                let message = self.remote_command(&args);
+                if !message.trim().is_empty() {
+                    self.push_system_message(message);
+                }
+            }
             },
         }
         self.save_history();

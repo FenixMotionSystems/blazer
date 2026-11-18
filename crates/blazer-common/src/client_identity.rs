@@ -119,6 +119,17 @@ fn read_install_id(path: &Path) -> Option<String> {
     (id.chars().filter(char::is_ascii_hexdigit).count() >= LABEL_ID_CHARS).then(|| id.to_string())
 }
 
+/// This machine's name, short enough to read in a list: "workstation", "portatil".
+///
+/// The same value the key label uses, exposed because the remote session list
+/// says where the work actually is, and a session that does not say which
+/// computer it runs on is a session nobody can place.
+pub fn machine_name() -> String {
+    machine_hostname()
+        .map(|name| name.split('.').next().unwrap_or_default().to_string())
+        .unwrap_or_default()
+}
+
 /// This machine's name, from the most reliable source each platform has.
 ///
 /// Not `$HOSTNAME`: that is a bash variable, and zsh — the default shell on

@@ -109,6 +109,7 @@ pub enum SyncCommand {
     Theme,
     Matrix,
     Lang,
+    Remote,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -674,6 +675,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Help),
+    },
+    CommandSpec {
+        // Remote control of the sessions this process runs. `/remote` alone
+        // says what is on; `live` offers this session, `all` offers every one
+        // and is remembered in `client.toml`, `keep` (a copy on the server) is
+        // still to come.
+        name: "remote",
+        short: "rem",
+        aliases: &[],
+        desc: "cmddesc-remote",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Remote),
     },
 ];
 

@@ -380,6 +380,10 @@ impl App {
                         .count(),
                     ephemeral: false,
                     agent_slug: None,
+                    origin: None,
+                    machine: None,
+                    connected: None,
+                    state: None,
                 },
                 history_messages,
             )

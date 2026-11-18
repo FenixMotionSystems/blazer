@@ -189,6 +189,14 @@ pub enum ClientMessage {
 
     // Control
     StopGeneration,
+    /// Change the session's permission mode (ask / edit / auto / plan). The web
+    /// sends it for a session it follows remotely; the server relays it to the
+    /// owner, which applies it exactly as `/mode` would. A chat living on the
+    /// server changes mode by sending `mode` with its next message instead.
+    SetPermissionMode {
+        session_id: String,
+        mode: String,
+    },
     ApproveToolExecution {
         id: String,
         /// Optional approval payload (batch approval: which `swarm_spawn`
@@ -354,6 +362,23 @@ pub enum ServerMessage {
         mode: String,
         previous: String,
         session_id: String,
+    },
+    // A watcher's order lost the race: another watcher had already answered
+    // that permission or question, so it was never delivered to the session's
+    // owner — { "type": "remote_order_rejected", "session_id": "...",
+    // "id": "t1", "reason": "..." }
+    RemoteOrderRejected {
+        session_id: String,
+        id: String,
+        reason: String,
+    },
+    // What a session whose owner is somewhere else is doing right now —
+    // { "type": "remote_state_changed", "session_id": "...", "state":
+    // "idle" | "working" | "waiting_permission" | "waiting_answer" }. Sent to
+    // watchers so the web does not have to poll the session list for it.
+    RemoteStateChanged {
+        session_id: String,
+        state: String,
     },
     SessionDeleted {
         id: String,
@@ -684,6 +709,22 @@ pub struct Session {
     pub message_count: usize,
     #[serde(default)]
     pub ephemeral: bool,
+    /// Where a session that does not live on this server runs: `remote` for one
+    /// whose owner is a TUI or host somewhere else. `None` for the server's own.
+    /// Skipped when absent so the many frames that describe a local session are
+    /// exactly what they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The computer the session runs on, for a remote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Whether its owner is connected right now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected: Option<bool>,
+    /// What it is doing (`idle`, `working`, `waiting_permission`,
+    /// `waiting_answer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -813,6 +854,10 @@ impl Session {
             updated_at: now,
             message_count: 0,
             ephemeral: false,
+            origin: None,
+            machine: None,
+            connected: None,
+            state: None,
         }
     }
 }
