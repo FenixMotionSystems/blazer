@@ -348,6 +348,13 @@ cmd-server-direct-saved =  · el servidor { $url } queda guardado sin usar
 cmd-server-direct-error = No se pudo cambiar a modo directo: { $error }
 cmd-server-save-error = No se pudo guardar la dirección: { $error }
 cmd-server-next-turn =  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)
+cmd-server-access-status-off = Cloudflare Access: sin token de servicio. Si el servidor está detrás de una aplicación de Access, «/server access <client-id>» lo da de alta: el id queda en client.toml y el secreto en el almacén de claves.
+cmd-server-access-status-on = Cloudflare Access: token de servicio en uso (id { $id }). Todas las llamadas al servidor lo llevan.
+cmd-server-access-status-no-secret = Cloudflare Access: id { $id } guardado, pero falta el secreto. «/server access { $id }» lo vuelve a pedir.
+cmd-server-access-saved = Cloudflare Access: id { $id } guardado en { $path }. Escribe ahora el secreto en el campo privado; no se guarda en el toml ni se vuelve a mostrar.
+cmd-server-access-intro = Escribe o pega el secreto del token de servicio de Cloudflare Access (el que creaste con el id { $id }). Se ve como puntos.
+cmd-server-access-off = Cloudflare Access: token borrado. Las llamadas al servidor ya no lo llevan.
+cmd-server-access-error = Cloudflare Access: no se pudo guardar: { $error }
 
 # ==============================================================================
 # Model picker (app_model_picker.rs)
@@ -1102,6 +1109,9 @@ help-cmd-server-detail =
     `/server` es además la familia de lo que necesita el server:
     `/server login`, `/server link`, `/server sync` y `/server workspace` hacen
     lo mismo que sus atajos.
+    `/server access <client-id>` da de alta el token de servicio de Cloudflare
+    Access, para un servidor detrás del túnel: el id se guarda en la config y
+    el secreto se escribe en un campo privado. `/server access off` lo quita.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Iniciar sesión en el blazer-server (guarda el JWT).

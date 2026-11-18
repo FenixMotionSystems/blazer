@@ -24,6 +24,9 @@ use ratatui::{
 pub struct KeyEntryModal {
     /// The id the key is filed under: `fal`, `openrouter`, `exa`…
     pub provider: String,
+    /// Which text introduces the field. Absent is `/key`'s own; a credential
+    /// that is not an API key (`/server access`) says what it is for.
+    pub intro: Option<&'static str>,
     pub input: String,
     cursor: usize,
     pub error: Option<String>,
@@ -33,10 +36,16 @@ impl KeyEntryModal {
     pub fn new(provider: &str) -> Self {
         Self {
             provider: provider.trim().to_lowercase(),
+            intro: None,
             input: String::new(),
             cursor: 0,
             error: None,
         }
+    }
+
+    pub fn with_intro(mut self, intro: &'static str) -> Self {
+        self.intro = Some(intro);
+        self
     }
 
     pub fn insert(&mut self, text: &str) {
@@ -167,9 +176,12 @@ impl App {
         }
         let provider = modal.provider.clone();
         let key = modal.input.trim().to_string();
-        match blazer_common::auth::store_provider_api_key("tui", &provider, &key) {
+        match self.store_key_for_service(&provider, &key) {
             Ok(_) => {
                 self.modal = None;
+                // A token for the door changes what every outbound request
+                // carries, so the change takes effect now, not at restart.
+                Self::configure_access_from(&self.connection_snapshot);
                 let message = i18n::t(&self.lang, "key-saved", &[("id", &provider)]).to_string();
                 self.push_system_message(message);
             }
@@ -191,11 +203,14 @@ pub fn render_key_entry_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         _ => return,
     };
     let outer = centered_rect(70, 60, f.area());
+    let intro = i18n::t(
+        &app.lang,
+        modal.intro.unwrap_or("key-intro"),
+        &[("id", &modal.provider)],
+    )
+    .to_string();
     let mut lines: Vec<Line> = vec![
-        Line::from(Span::styled(
-            i18n::t(&app.lang, "key-intro", &[("id", &modal.provider)]).to_string(),
-            Style::default().fg(theme.fg),
-        )),
+        Line::from(Span::styled(intro, Style::default().fg(theme.fg))),
         Line::default(),
         Line::from(vec![
             Span::styled("▌ ", Style::default().fg(theme.accent)),

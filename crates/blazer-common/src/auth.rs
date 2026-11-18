@@ -347,8 +347,7 @@ async fn login_request(
     password: &str,
 ) -> std::result::Result<String, String> {
     let url = format!("{}/api/auth/login", base);
-    let resp = reqwest::Client::new()
-        .post(&url)
+    let resp = crate::access::apply_headers(reqwest::Client::new().post(&url))
         .json(&serde_json::json!({ "username": username, "password": password }))
         .timeout(std::time::Duration::from_secs(15))
         .send()
@@ -377,13 +376,13 @@ async fn create_api_key(base: &str, jwt: &str, label: &str) -> std::result::Resu
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client
-        .post(format!("{}/api/auth/api-keys", base))
-        .bearer_auth(jwt)
-        .json(&serde_json::json!({ "label": label }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let resp = crate::access::apply_headers(
+        client.post(format!("{}/api/auth/api-keys", base)).bearer_auth(jwt),
+    )
+    .json(&serde_json::json!({ "label": label }))
+    .send()
+    .await
+    .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }

@@ -348,6 +348,13 @@ cmd-server-direct-saved =  · server { $url } is saved and unused
 cmd-server-direct-error = Could not switch to direct mode: { $error }
 cmd-server-save-error = Could not save the address: { $error }
 cmd-server-next-turn =  ·  applies on the next turn (the run in progress keeps the previous one)
+cmd-server-access-status-off = Cloudflare Access: no service token. If the server is behind an Access application, «/server access <client-id>» sets one up: the id goes into client.toml and the secret into the credential store.
+cmd-server-access-status-on = Cloudflare Access: service token in use (id { $id }). Every call to the server carries it.
+cmd-server-access-status-no-secret = Cloudflare Access: id { $id } is saved, but the secret is missing. «/server access { $id }» asks for it again.
+cmd-server-access-saved = Cloudflare Access: id { $id } saved in { $path }. Now type the secret into the private field; it is not written to the toml and never shown again.
+cmd-server-access-intro = Type or paste the secret of the Cloudflare Access service token (the one you created with the id { $id }). It is shown as dots.
+cmd-server-access-off = Cloudflare Access: token removed. Calls to the server no longer carry it.
+cmd-server-access-error = Cloudflare Access: could not save: { $error }
 
 # ==============================================================================
 # Model picker (app_model_picker.rs)
@@ -1103,6 +1110,9 @@ help-cmd-server-detail =
     `/server` is also the family of what needs the server: `/server login`,
     `/server link`, `/server sync` and `/server workspace` do the same as their
     shortcuts.
+    `/server access <client-id>` sets up the Cloudflare Access service token,
+    for a server behind the tunnel: the id is saved to the config and the
+    secret is typed into a private field. `/server access off` removes it.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Log in to blazer-server (saves the JWT).

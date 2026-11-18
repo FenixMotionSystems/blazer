@@ -75,6 +75,9 @@ arboard = { version = "3", default-features = false, features = ["image-data"] }
 
 [dev-dependencies]
 tempfile = "3"
+# A real TLS server in the remote-link test, with a certificate of its own.
+rustls = "0.23"
+tokio-rustls = "0.26"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

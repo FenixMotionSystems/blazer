@@ -59,6 +59,9 @@ pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
             headers.insert(reqwest::header::AUTHORIZATION, value);
         }
     }
+    // The Cloudflare Access service token, when this installation has one: the
+    // public hostname refuses a request that cannot identify itself.
+    headers.extend(blazer_common::access::header_map());
     reqwest::Client::builder()
         .default_headers(headers)
         .build()
@@ -308,6 +311,14 @@ pub(crate) fn relay_client(
             "provider_id": provider_id,
         }));
     }
+    // The relay is reached through the same public hostname as everything
+    // else: the service token rides along, and only along (a direct provider
+    // never sees it).
+    config.extra_headers.extend(
+        blazer_common::access::outbound_headers()
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value)),
+    );
     Ok(config)
 }
 
@@ -346,6 +357,55 @@ pub(crate) fn child_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Behind the tunnel, every request to the server has to identify itself to
+    /// Cloudflare Access — the sync and login calls included, which is why the
+    /// headers are on the client and not on one call site.
+    #[test]
+    fn the_server_http_client_carries_the_service_token() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let (head_tx, head_rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("one request");
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).expect("read the request");
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..read]);
+            }
+            let _ = head_tx.send(String::from_utf8_lossy(&head).to_string());
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+        });
+
+        blazer_common::access::configure(blazer_common::access::AccessToken::new(
+            "abc123.access",
+            "s3cr3t",
+        ));
+        let client = http_client(Some("t0k"));
+        let answered = block_on(async move {
+            client
+                .get(format!("{url}/api/backend"))
+                .send()
+                .await
+                .map(|response| response.status().as_u16())
+        })
+        .expect("the request reached the fake server");
+        assert_eq!(answered, 200);
+
+        let head = head_rx.recv().expect("the request head");
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("cf-access-client-id: abc123.access"), "{head}");
+        assert!(lower.contains("cf-access-client-secret: s3cr3t"), "{head}");
+        assert!(lower.contains("authorization: bearer t0k"), "{head}");
+
+        blazer_common::access::configure(None);
+    }
 
     fn state(json: serde_json::Value) -> ServerBackendStateView {
         serde_json::from_value(json).unwrap()
