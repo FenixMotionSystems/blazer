@@ -1,7 +1,9 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { APP_HOST } from '$lib/runtime';
-import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession }  from '$lib/stores/app.svelte';
+  import { tick } from 'svelte';
+  import { canRenameSession, cleanSessionTitle, renameSessionOnServer } from '$lib/sessionRename';
+import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession }  from '$lib/stores/app.svelte';
 import { remoteList, startRemoteListSync, stopRemoteListSync } from '$lib/stores/remote.svelte';
 import { remoteStateDotClass, remoteStateLabelKey } from '$lib/remote/sessions';
 import { isProjectGenerating } from '$lib/projectGenerating';
@@ -228,6 +230,63 @@ import MarqueeText from './ui/MarqueeText.svelte';
     });
   }
 
+  // Renaming a row in place: the pencil puts the title in a field on the same
+  // row, Enter saves it, Esc drops it. The title is what the server keeps in
+  // the transcript (locked, so auto-naming does not overwrite it), which is
+  // the same thing `/session rename` writes from the TUI.
+  let renamingId = $state<string | null>(null);
+  let renameText = $state('');
+  let renameInput = $state<HTMLInputElement | null>(null);
+
+  async function startRename(id: string, title: string, e: Event) {
+    e.stopPropagation();
+    renamingId = id;
+    renameText = title;
+    await tick();
+    renameInput?.focus();
+    renameInput?.select();
+    // A long title would otherwise scroll to its end, hiding the words the
+    // person knows the row by.
+    if (renameInput) renameInput.scrollLeft = 0;
+  }
+
+  function cancelRename() {
+    renamingId = null;
+    renameText = '';
+  }
+
+  async function commitRename(e?: Event) {
+    e?.stopPropagation();
+    const id = renamingId;
+    if (!id) return;
+    const typed = renameText;
+    cancelRename();
+    if (!cleanSessionTitle(typed)) return;
+    if (APP_HOST === 'web' && isServerConnectionMode(conn.config)) {
+      const outcome = await renameSessionOnServer(
+        effectiveServerUrl(),
+        id,
+        typed,
+        serverFetch,
+      );
+      if (!outcome.ok) return;
+      setChatSessionMetadata(id, { title: outcome.title });
+      return;
+    }
+    setChatSessionMetadata(id, { title: cleanSessionTitle(typed) });
+  }
+
+  function onRenameKey(e: KeyboardEvent) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitRename(e);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelRename();
+    }
+  }
+
   function openMoveSessionPicker(id: string, e: Event) {
     e.stopPropagation();
     if (app.projects.length === 0) fetchProjects();
@@ -417,7 +476,19 @@ import MarqueeText from './ui/MarqueeText.svelte';
             onclick={() => openSession(sess.id)}
           >
             <span class="sess-dot dot-dim"></span>
-            <span class="sess-title"><MarqueeText text={sess.title} /></span>
+            {#if renamingId === sess.id}
+              <input
+                class="sess-rename"
+                bind:value={renameText}
+                bind:this={renameInput}
+                onkeydown={onRenameKey}
+                onblur={() => commitRename()}
+                onclick={(e) => e.stopPropagation()}
+                aria-label={copy.renameChat}
+              />
+            {:else}
+              <span class="sess-title"><MarqueeText text={sess.title} /></span>
+            {/if}
             {#if app.generatingSessions.has(sess.id)}
               <span class="generating-dot" title={copy.generating}>●</span>
             {/if}
@@ -452,6 +523,13 @@ import MarqueeText from './ui/MarqueeText.svelte';
                 <path d="M1 3.5A1.5 1.5 0 0 1 2.5 2h2.764a1.5 1.5 0 0 1 1.342.83l.415.83A1.5 1.5 0 0 0 8.36 4.5H13.5A1.5 1.5 0 0 1 15 6v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12V3.5z"/>
               </svg>
             </button>
+            {#if canRenameSession(sess)}
+              <button class="sess-edit" onclick={(e) => startRename(sess.id, sess.title, e)} title={copy.renameChat} aria-label={copy.renameChat}>
+                <svg viewBox="0 0 16 16" fill="currentColor">
+                  <path d="M11.013 1.427a1.75 1.75 0 0 1 2.474 0l1.086 1.086a1.75 1.75 0 0 1 0 2.474l-8.61 8.61c-.21.21-.47.364-.756.445l-3.251.93a.75.75 0 0 1-.928-.928l.929-3.25c.081-.286.235-.547.445-.756l8.611-8.611zm1.414.884a.25.25 0 0 0-.354 0l-.47.47 1.086 1.086.47-.47a.25.25 0 0 0 0-.354l-1.086-1.086zM11.83 4.94 3.75 13.02l-.47 1.646 1.646-.47 8.08-8.08-1.086-1.086z"/>
+                </svg>
+              </button>
+            {/if}
             <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title={copy.deleteChat}>
               <svg viewBox="0 0 16 16" fill="currentColor">
                 <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
@@ -485,7 +563,19 @@ import MarqueeText from './ui/MarqueeText.svelte';
                 onclick={() => openSession(sess.id)}
               >
                 <span class="sess-dot dot-dim"></span>
-                <span class="sess-title"><MarqueeText text={sess.title} /></span>
+                {#if renamingId === sess.id}
+                  <input
+                    class="sess-rename"
+                    bind:value={renameText}
+                    bind:this={renameInput}
+                    onkeydown={onRenameKey}
+                    onblur={() => commitRename()}
+                    onclick={(e) => e.stopPropagation()}
+                    aria-label={copy.renameChat}
+                  />
+                {:else}
+                  <span class="sess-title"><MarqueeText text={sess.title} /></span>
+                {/if}
                 {#if app.generatingSessions.has(sess.id)}
                   <span class="generating-dot" title={copy.generating}>●</span>
                 {/if}
@@ -520,6 +610,13 @@ import MarqueeText from './ui/MarqueeText.svelte';
                     <path d="M1 3.5A1.5 1.5 0 0 1 2.5 2h2.764a1.5 1.5 0 0 1 1.342.83l.415.83A1.5 1.5 0 0 0 8.36 4.5H13.5A1.5 1.5 0 0 1 15 6v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 1 12V3.5z"/>
                   </svg>
                 </button>
+                {#if canRenameSession(sess)}
+                  <button class="sess-edit" onclick={(e) => startRename(sess.id, sess.title, e)} title={copy.renameChat} aria-label={copy.renameChat}>
+                    <svg viewBox="0 0 16 16" fill="currentColor">
+                      <path d="M11.013 1.427a1.75 1.75 0 0 1 2.474 0l1.086 1.086a1.75 1.75 0 0 1 0 2.474l-8.61 8.61c-.21.21-.47.364-.756.445l-3.251.93a.75.75 0 0 1-.928-.928l.929-3.25c.081-.286.235-.547.445-.756l8.611-8.611zm1.414.884a.25.25 0 0 0-.354 0l-.47.47 1.086 1.086.47-.47a.25.25 0 0 0 0-.354l-1.086-1.086zM11.83 4.94 3.75 13.02l-.47 1.646 1.646-.47 8.08-8.08-1.086-1.086z"/>
+                    </svg>
+                  </button>
+                {/if}
                 <button class="sess-del" onclick={(e) => deleteSession(sess.id, e)} title={copy.deleteChat}>
                   <svg viewBox="0 0 16 16" fill="currentColor">
                     <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
@@ -1079,7 +1176,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  padding-right: 38px; /* Room for actions */
+  padding-right: 70px; /* Room for the three actions: folder, pencil, trash */
 }
 
 /* Delete button */
@@ -1095,9 +1192,45 @@ import MarqueeText from './ui/MarqueeText.svelte';
 .sess-item:hover .sess-del { opacity: 1; }
 .sess-del:hover { background: rgba(248,113,113,0.15); color: var(--red); }
 
+/* Rename button: next to delete, same size, so the row's actions read as one
+   group. */
+.sess-edit {
+  position: absolute; right: 28px; bottom: 6px;
+  width: 20px; height: 20px;
+  background: transparent; border: none; color: var(--text-3);
+  border-radius: 4px; cursor: pointer; opacity: 0;
+  display: flex; align-items: center; justify-content: center;
+  transition: all 0.18s;
+}
+.sess-edit svg { width: 11px; height: 11px; }
+.sess-item:hover .sess-edit { opacity: 1; }
+.sess-edit:hover { background: rgba(99,102,241,0.15); color: var(--accent); }
+
+/* A touch screen has no hover: on a phone the three actions are the only way
+   to rename, move or delete, so they are always visible there. */
+@media (hover: none) {
+  .sess-item .sess-edit,
+  .sess-item .sess-del,
+  .sess-item .sess-move { opacity: 1; }
+}
+
+/* The title, while it is being typed: a field in the row, in the same place
+   and at the same size as the title it replaces. */
+.sess-rename {
+  grid-area: title;
+  min-width: 0; width: 100%;
+  font: inherit; font-size: 12.5px;
+  color: var(--text);
+  background: var(--surface-1, var(--surface-2));
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 1px 4px;
+  outline: none;
+}
+
 /* Move button */
 .sess-move {
-  position: absolute; right: 28px; bottom: 6px;
+  position: absolute; right: 48px; bottom: 6px;
   width: 20px; height: 20px;
   background: transparent; border: none; color: var(--text-3);
   border-radius: 4px; cursor: pointer; opacity: 0;
