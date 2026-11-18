@@ -58,7 +58,8 @@ pub fn pick_name(in_use: impl Fn(&str) -> bool) -> String {
         .find_map(|round| {
             let candidates: Vec<String> = names().map(|name| format!("{name}-{round}")).collect();
             let free: Vec<&String> = candidates.iter().filter(|n| !in_use(n)).collect();
-            free.get(random_index(free.len())).map(|name| (*name).to_string())
+            free.get(random_index(free.len()))
+                .map(|name| (*name).to_string())
         })
         .expect("every round hands out every name once, so some round has a free one")
 }
@@ -163,10 +164,7 @@ mod tests {
         );
         let mut seen = std::collections::HashSet::new();
         for name in &names {
-            assert!(
-                seen.insert(*name),
-                "«{name}» appears twice in the list"
-            );
+            assert!(seen.insert(*name), "«{name}» appears twice in the list");
             assert!(
                 name.chars().all(|ch| ch.is_ascii_alphabetic()),
                 "«{name}» must be plain lowercase letters: it travels as an id"
