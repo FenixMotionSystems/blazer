@@ -774,6 +774,14 @@ impl ToolExecutor {
             .map(|(session_id, _)| session_id.clone())
     }
 
+    /// The folder a connector (storage, GitHub) resolves its workspace paths
+    /// against: the agent's own, from the same manifest snapshot as everything
+    /// else. An agent built without one has none — the folder the process runs
+    /// in belongs to no session.
+    fn connector_workspace_root(&self, manifest: Option<&str>) -> Option<PathBuf> {
+        self.agent_workspace_dir(manifest)
+    }
+
     /// The background task `id`, if it is this session's. One process runs
     /// several sessions, so a task id from another one (or one that another
     /// session started) must not open its log or stop its process.
@@ -1652,10 +1660,7 @@ impl ToolExecutor {
                         .as_ref()
                         .and_then(|p| p.scratch_dir.clone())
                         .or_else(|| self.web_fetch_dir.lock().unwrap().clone());
-                    let workspace_root = policy
-                        .as_ref()
-                        .and_then(|p| p.workspace_root.clone())
-                        .or_else(|| std::env::current_dir().ok());
+                    let workspace_root = self.connector_workspace_root(effective.as_deref());
                     storage::storage_read(&args, scratch_dir.as_deref(), workspace_root.as_deref())
                         .await
                 }
@@ -1667,11 +1672,7 @@ impl ToolExecutor {
                 if remote_url.is_some() {
                     self.execute_server_side_via_remote(&tool, &args).await
                 } else {
-                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
-                    let workspace_root = policy
-                        .as_ref()
-                        .and_then(|p| p.workspace_root.clone())
-                        .or_else(|| std::env::current_dir().ok());
+                    let workspace_root = self.connector_workspace_root(effective.as_deref());
                     storage::storage_write(&args, workspace_root.as_deref()).await
                 }
             }
@@ -1702,11 +1703,7 @@ impl ToolExecutor {
                 if remote_url.is_some() {
                     self.execute_server_side_via_remote(&tool, &args).await
                 } else if self.outbound_api_allowed() {
-                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
-                    let cwd = policy
-                        .as_ref()
-                        .and_then(|p| p.workspace_root.clone())
-                        .or_else(|| std::env::current_dir().ok());
+                    let cwd = self.connector_workspace_root(effective.as_deref());
                     github::github_read(&args, cwd.as_deref())
                         .await
                         .map(|r| r.output)
@@ -1723,11 +1720,7 @@ impl ToolExecutor {
                 if remote_url.is_some() {
                     self.execute_server_side_via_remote(&tool, &args).await
                 } else if self.outbound_api_allowed() {
-                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
-                    let cwd = policy
-                        .as_ref()
-                        .and_then(|p| p.workspace_root.clone())
-                        .or_else(|| std::env::current_dir().ok());
+                    let cwd = self.connector_workspace_root(effective.as_deref());
                     github::github_write(&args, cwd.as_deref())
                         .await
                         .map(|r| r.output)
@@ -3585,6 +3578,30 @@ mod agent_folder_tests {
         assert!(
             message.contains("Co-Authored-By: "),
             "with the switch on the commit carries the trailer: {message}"
+        );
+    }
+
+    /// The connectors that take a workspace path (storage copies a file to or
+    /// from the project, GitHub reads the repo it sits in) resolve it against
+    /// the agent's folder. An agent built without one gets no folder at all,
+    /// not the folder the process happens to run in.
+    #[test]
+    fn a_connector_resolves_workspace_paths_in_the_agent_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        assert_ne!(dir.as_path(), std::env::current_dir().unwrap().as_path());
+
+        let with_a_folder = host_agent(&dir);
+        assert_eq!(
+            with_a_folder.connector_workspace_root(None).as_deref(),
+            Some(dir.as_path())
+        );
+
+        let without_a_folder = ToolExecutor::new();
+        assert_eq!(
+            without_a_folder.connector_workspace_root(None),
+            None,
+            "a session without a folder must not read the process's"
         );
     }
 
