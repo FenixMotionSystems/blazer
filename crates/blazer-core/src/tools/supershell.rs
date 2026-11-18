@@ -226,6 +226,35 @@ pub fn global_shell_registry() -> &'static SuperShellRegistry {
     GLOBAL_SHELL_REGISTRY.get_or_init(SuperShellRegistry::new)
 }
 
+/// Whether a shell spawned by `owner` may be read, typed into or killed by
+/// `asker`. The registry is global, so one process with several sessions would
+/// otherwise let any of them drive another's shell. A shell with no owner (one
+/// started outside an agent) and an asker with no session (a plain tool
+/// executor) stay as they were.
+pub fn shell_belongs_to(owner: Option<&str>, asker: Option<&str>) -> bool {
+    match (owner, asker) {
+        (Some(owner), Some(asker)) => owner == asker,
+        _ => true,
+    }
+}
+
+/// The shell `shell_id`, if it is the asking session's.
+fn owned_shell(
+    shell_id: &str,
+    asker: Option<&str>,
+) -> anyhow::Result<SuperShellHandle> {
+    let handle = global_shell_registry()
+        .get(shell_id)
+        .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
+    if !shell_belongs_to(handle.owner.as_deref(), asker) {
+        return Err(anyhow::anyhow!(
+            "SuperShell {} belongs to another session",
+            shell_id
+        ));
+    }
+    Ok(handle)
+}
+
 // =============================================================================
 // spawn_supershell — PTY spawn with log tee task
 // =============================================================================
@@ -444,12 +473,11 @@ pub async fn supershell_write(
     shell_id: &str,
     text: &str,
     watch_patterns: Option<&[String]>,
+    asker: Option<&str>,
 ) -> anyhow::Result<String> {
     use std::sync::atomic::Ordering;
 
-    let handle = global_shell_registry()
-        .get(shell_id)
-        .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
+    let handle = owned_shell(shell_id, asker)?;
 
     // Update watch_patterns if provided
     if let Some(patterns) = watch_patterns {
@@ -873,10 +901,9 @@ pub async fn supershell_read(
     execution: Option<i64>,
     offset: usize,
     max_lines: usize,
+    asker: Option<&str>,
 ) -> anyhow::Result<String> {
-    let handle = global_shell_registry()
-        .get(shell_id)
-        .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
+    let handle = owned_shell(shell_id, asker)?;
 
     let content = tokio::fs::read_to_string(&handle.log_path)
         .await
@@ -972,10 +999,11 @@ pub async fn supershell_read(
 // =============================================================================
 
 /// List all recorded executions for a shell with timestamps and log positions.
-pub async fn supershell_list_executions(shell_id: &str) -> anyhow::Result<String> {
-    let handle = global_shell_registry()
-        .get(shell_id)
-        .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
+pub async fn supershell_list_executions(
+    shell_id: &str,
+    asker: Option<&str>,
+) -> anyhow::Result<String> {
+    let handle = owned_shell(shell_id, asker)?;
 
     let idx = handle.exec_index.lock().unwrap_or_else(|e| e.into_inner());
     if idx.is_empty() {
@@ -1008,10 +1036,8 @@ pub async fn supershell_list_executions(shell_id: &str) -> anyhow::Result<String
 // =============================================================================
 
 /// Terminate a running shell and remove it from the registry.
-pub async fn supershell_kill(shell_id: &str) -> anyhow::Result<String> {
-    let handle = global_shell_registry()
-        .get(shell_id)
-        .ok_or_else(|| anyhow::anyhow!("SuperShell not found: {}", shell_id))?;
+pub async fn supershell_kill(shell_id: &str, asker: Option<&str>) -> anyhow::Result<String> {
+    let handle = owned_shell(shell_id, asker)?;
 
     // Write 'exit\n' to the shell for a clean exit
     {
@@ -1112,6 +1138,18 @@ mod tests {
         global_shell_registry().remove(&handle.id);
     }
 
+    /// The shell registry is global: without this, a session could read, type
+    /// into or kill the shell another session is working in.
+    #[test]
+    fn a_shell_belongs_to_the_session_that_spawned_it() {
+        assert!(shell_belongs_to(Some("sesion-a"), Some("sesion-a")));
+        assert!(!shell_belongs_to(Some("sesion-a"), Some("sesion-b")));
+        // A shell started outside any agent is nobody's in particular, and an
+        // asker with no session cannot be told apart: both stay open.
+        assert!(shell_belongs_to(None, Some("sesion-b")));
+        assert!(shell_belongs_to(Some("sesion-a"), None));
+    }
+
     /// A shell that waits for input must reach the agent that writes to it
     /// with the words that tell it how to answer. The panel notice and the
     /// wake-up carry the same ones, so both read them from here.
@@ -1200,7 +1238,7 @@ mod tests {
         let handle = spawn_supershell(None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-        let result = supershell_write(&handle.id, "echo hello\n", None).await;
+        let result = supershell_write(&handle.id, "echo hello\n", None, None).await;
         assert!(result.is_ok(), "write failed: {:?}", result.err());
 
         // Give tee task time to write to log
@@ -1220,16 +1258,16 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
 
         let text = submitted_text("echo NO_NEWLINE_MARKER_42", true);
-        supershell_write(&handle.id, &text, None).await.unwrap();
+        supershell_write(&handle.id, &text, None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
         let executions = handle.exec_index.lock().unwrap().len();
-        let out = supershell_read(&handle.id, Some(-1), 0, 100)
+        let out = supershell_read(&handle.id, Some(-1), 0, 100, None)
             .await
             .unwrap_or_default();
         // Close the shell BEFORE asserting: a failing assertion with the PTY
         // still open leaves the reader task blocked and hangs the whole suite.
-        let _ = supershell_kill(&handle.id).await;
+        let _ = supershell_kill(&handle.id, None).await;
 
         assert_eq!(executions, 1, "recorded as an execution");
         let clean = strip_ansi(&out);
@@ -1249,12 +1287,12 @@ mod tests {
         let handle = spawn_supershell(None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
 
-        supershell_write(&handle.id, "echo test_marker_xyz\n", None)
+        supershell_write(&handle.id, "echo test_marker_xyz\n", None, None)
             .await
             .unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(400)).await;
 
-        let result = supershell_read(&handle.id, None, 0, 100).await.unwrap();
+        let result = supershell_read(&handle.id, None, 0, 100, None).await.unwrap();
         assert!(result.len() > 0, "read returned nothing: {:?}", result);
 
         global_shell_registry().remove(&handle.id);
@@ -1265,21 +1303,21 @@ mod tests {
         let handle = spawn_supershell(None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
 
-        supershell_write(&handle.id, "echo first\n", None)
+        supershell_write(&handle.id, "echo first\n", None, None)
             .await
             .unwrap();
-        supershell_write(&handle.id, "echo second\n", None)
+        supershell_write(&handle.id, "echo second\n", None, None)
             .await
             .unwrap();
 
-        let result = supershell_list_executions(&handle.id).await.unwrap();
+        let result = supershell_list_executions(&handle.id, None).await.unwrap();
         assert!(result.contains("echo first"), "missing first: {result}");
         assert!(result.contains("echo second"), "missing second: {result}");
 
         // Clean teardown: kill the shell so the PTY closes and the tee blocking-read
         // task gets EOF. Just removing it from the registry (the old bug) left that
         // task blocked, so the tokio runtime couldn't shut down → the suite hung.
-        let _ = supershell_kill(&handle.id).await;
+        let _ = supershell_kill(&handle.id, None).await;
     }
 
     #[tokio::test]
@@ -1288,7 +1326,7 @@ mod tests {
         let id = handle.id.clone();
         assert!(global_shell_registry().get(&id).is_some());
 
-        let result = supershell_kill(&id).await;
+        let result = supershell_kill(&id, None).await;
         assert!(result.is_ok(), "kill failed: {:?}", result.err());
 
         // Registry entry removed
@@ -1303,7 +1341,7 @@ mod tests {
     async fn windows_shell_answers_cursor_query_runs_commands_and_kills() {
         let handle = spawn_supershell(None, None).await.unwrap();
         let id = handle.id.clone();
-        supershell_write(&id, "Write-Output ('BLAZER_' + 'CONPTY_READY')\n", None)
+        supershell_write(&id, "Write-Output ('BLAZER_' + 'CONPTY_READY')\n", None, None)
             .await
             .unwrap();
 
@@ -1322,7 +1360,7 @@ mod tests {
         .expect("PowerShell never completed the ConPTY cursor handshake");
         assert!(output.contains("BLAZER_CONPTY_READY"));
 
-        tokio::time::timeout(std::time::Duration::from_secs(3), supershell_kill(&id))
+        tokio::time::timeout(std::time::Duration::from_secs(3), supershell_kill(&id, None))
             .await
             .expect("super_shell_kill blocked after broadcasting Exited")
             .expect("super_shell_kill returned an error");
@@ -1349,7 +1387,7 @@ mod tests {
 
         let mut events = global_shell_registry().subscribe();
         // Shell exits on its own — deliberately NOT calling supershell_kill.
-        supershell_write(&id, "exit\n", None).await.unwrap();
+        supershell_write(&id, "exit\n", None, None).await.unwrap();
         // The watcher polls the child every two seconds; wait for that state
         // transition rather than assuming PTY EOF arrives first (it doesn't on
         // Windows ConPTY while the master is still registered).
@@ -1393,11 +1431,11 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
 
         // Block the shell on a long foreground process; `exit` alone can't free it.
-        supershell_write(&id, "sleep 300\n", None).await.unwrap();
+        supershell_write(&id, "sleep 300\n", None, None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 
         let killed =
-            tokio::time::timeout(std::time::Duration::from_secs(5), supershell_kill(&id)).await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), supershell_kill(&id, None)).await;
         assert!(killed.is_ok(), "supershell_kill hung on a blocked shell");
         assert!(killed.unwrap().is_ok(), "supershell_kill returned an error");
         assert!(
@@ -1462,7 +1500,7 @@ mod tests {
         // waiting on a shell nobody will ever kill, so the runtime drop waits on
         // it in turn: the suite HANGS instead of failing (it did, for over 20
         // minutes). Collect, kill, then assert.
-        supershell_kill(&shell_id).await.unwrap();
+        supershell_kill(&shell_id, None).await.unwrap();
         drop(handle);
 
         let mut spawned_owner = None;

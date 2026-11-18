@@ -774,6 +774,25 @@ impl ToolExecutor {
             .map(|(session_id, _)| session_id.clone())
     }
 
+    /// The background task `id`, if it is this session's. One process runs
+    /// several sessions, so a task id from another one (or one that another
+    /// session started) must not open its log or stop its process.
+    fn own_task(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<crate::tools::task_registry::BackgroundTask> {
+        let registry = crate::tools::task_registry::global_registry();
+        if !registry.is_owned_by(id, self.injection_tx.as_ref()) {
+            return Err(anyhow::anyhow!(
+                "Task not found: {} (it belongs to another session)",
+                id
+            ));
+        }
+        registry
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("Task not found: {}", id))
+    }
+
     /// File a finished generation in the spending ledger, if one is running.
     fn record_generation(&self, receipt: &generate::GenerationReceipt) {
         use blazer_common::generation::pricing::CostBasis;
@@ -1981,9 +2000,7 @@ impl ToolExecutor {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(2)
                     .min(50) as usize;
-                let task = crate::tools::task_registry::global_registry()
-                    .get(task_id)
-                    .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
+                let task = self.own_task(task_id)?;
                 let content = tokio::fs::read_to_string(&task.log_path)
                     .await
                     .unwrap_or_default();
@@ -2009,9 +2026,7 @@ impl ToolExecutor {
                             blazer_common::tools::timeout_error_message("wait_task", timeout_ms)
                         ));
                     }
-                    let task = crate::tools::task_registry::global_registry()
-                        .get(task_id)
-                        .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
+                    let task = self.own_task(task_id)?;
                     if !matches!(
                         task.status,
                         crate::tools::task_registry::TaskStatus::Running
@@ -2027,9 +2042,7 @@ impl ToolExecutor {
                     .get("task_id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing task_id"))?;
-                let task = crate::tools::task_registry::global_registry()
-                    .get(task_id)
-                    .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
+                let task = self.own_task(task_id)?;
                 #[cfg(unix)]
                 {
                     if let Some(pid) = task.pid {
@@ -2100,7 +2113,13 @@ impl ToolExecutor {
                     .filter(|v: &Vec<String>| !v.is_empty());
                 let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(true);
                 let text = supershell::submitted_text(text, submit);
-                supershell::supershell_write(shell_id, &text, watch_patterns.as_deref()).await
+                supershell::supershell_write(
+                    shell_id,
+                    &text,
+                    watch_patterns.as_deref(),
+                    self.owner_session_id().as_deref(),
+                )
+                .await
             }
             ToolType::SuperShellRead => {
                 let shell_id = args
@@ -2111,21 +2130,29 @@ impl ToolExecutor {
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                 let max_lines =
                     args.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-                supershell::supershell_read(shell_id, execution, offset, max_lines).await
+                supershell::supershell_read(
+                    shell_id,
+                    execution,
+                    offset,
+                    max_lines,
+                    self.owner_session_id().as_deref(),
+                )
+                .await
             }
             ToolType::SuperShellListExecutions => {
                 let shell_id = args
                     .get("shell_id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing shell_id"))?;
-                supershell::supershell_list_executions(shell_id).await
+                supershell::supershell_list_executions(shell_id, self.owner_session_id().as_deref())
+                    .await
             }
             ToolType::SuperShellKill => {
                 let shell_id = args
                     .get("shell_id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing shell_id"))?;
-                supershell::supershell_kill(shell_id).await
+                supershell::supershell_kill(shell_id, self.owner_session_id().as_deref()).await
             }
 
             // Computer Use
@@ -3042,7 +3069,59 @@ mod workspace_guide_flow_tests {
 
 #[cfg(test)]
 mod task_output_tests {
-    use super::task_output_window;
+    use super::{task_output_window, ToolExecutor, ToolType};
+
+    /// One process runs several sessions. A task id taken from another session's
+    /// report (or guessed) must not open that session's log.
+    #[tokio::test]
+    async fn a_session_only_reads_its_own_background_tasks() {
+        use crate::tools::task_registry::{BackgroundTask, TaskStatus};
+        let (mine, _mine_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (theirs, _theirs_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("otra-sesion.log");
+        std::fs::write(&log, "salida de la otra sesion\n").unwrap();
+        let id = format!("tarea-{}", uuid::Uuid::new_v4());
+        crate::tools::task_registry::global_registry().insert_watched(
+            BackgroundTask {
+                id: id.clone(),
+                command: "make".to_string(),
+                status: TaskStatus::Completed(0),
+                log_path: log.clone(),
+                pid: None,
+                started_at: chrono::Utc::now(),
+                completed_at: Some(chrono::Utc::now()),
+            },
+            Some(&theirs),
+        );
+
+        let mut other_session = ToolExecutor::new();
+        other_session.injection_tx = Some(mine);
+        let error = other_session
+            .execute(
+                ToolType::ReadTaskOutput,
+                serde_json::json!({ "task_id": id }),
+            )
+            .await
+            .expect_err("another session's task")
+            .to_string();
+        assert!(
+            error.contains("another session"),
+            "the read was refused for the wrong reason: {error}"
+        );
+
+        // Its own session still reads it.
+        let mut owner = ToolExecutor::new();
+        owner.injection_tx = Some(theirs);
+        let read = owner
+            .execute(
+                ToolType::ReadTaskOutput,
+                serde_json::json!({ "task_id": id }),
+            )
+            .await
+            .expect("the owning session reads its own task");
+        assert!(read.output.contains("salida de la otra sesion"), "{}", read.output);
+    }
 
     /// Background logs keep the colour codes the child wrote. The model (and
     /// the panel) must not pay for `\x1b[7m` tokens.
