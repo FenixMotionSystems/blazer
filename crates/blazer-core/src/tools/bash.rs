@@ -1032,19 +1032,38 @@ pub fn cleanup_old_tmp_files() {
     };
     let tmp = home.join(".blazer").join("tmp");
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
-    sweep_dir_older_than(&tmp, cutoff);
+    // A background task that has been quiet for a week is still running, and
+    // its log is where its output will appear. It belongs to the session that
+    // started it, so age alone does not make it sweepable.
+    let running: Vec<PathBuf> = crate::tools::task_registry::global_registry()
+        .list()
+        .into_iter()
+        .filter(|task| {
+            matches!(
+                task.status,
+                crate::tools::task_registry::TaskStatus::Running
+            )
+        })
+        .map(|task| task.log_path)
+        .collect();
+    sweep_dir_older_than(&tmp, cutoff, &running);
     if let Ok(entries) = std::fs::read_dir(&tmp) {
         for entry in entries.flatten() {
             if entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-                sweep_dir_older_than(&entry.path(), cutoff);
+                sweep_dir_older_than(&entry.path(), cutoff, &running);
             }
         }
     }
 }
 
-/// Delete the FILES directly inside `dir` older than `cutoff`. Subdirectories
-/// are left alone — the caller decides how deep to go.
-fn sweep_dir_older_than(dir: &std::path::Path, cutoff: std::time::SystemTime) {
+/// Delete the FILES directly inside `dir` older than `cutoff`, except those in
+/// `keep` (the logs of tasks that are still running). Subdirectories are left
+/// alone — the caller decides how deep to go.
+fn sweep_dir_older_than(
+    dir: &std::path::Path,
+    cutoff: std::time::SystemTime,
+    keep: &[PathBuf],
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1053,8 +1072,12 @@ fn sweep_dir_older_than(dir: &std::path::Path, cutoff: std::time::SystemTime) {
         if meta.is_dir() {
             continue;
         }
+        let path = entry.path();
+        if keep.iter().any(|kept| kept == &path) {
+            continue;
+        }
         if meta.modified().map(|t| t < cutoff).unwrap_or(false) {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -1246,6 +1269,32 @@ mod tests {
     }
 
     #[test]
+    fn the_sweep_keeps_the_log_of_a_background_task_that_is_still_running() {
+        // A background command can go quiet for days (a server, a watcher) and
+        // still be running. Its log is the only place its output will appear,
+        // and it belongs to the session that started it: age alone must not
+        // take it away.
+        let root = tempfile::tempdir().unwrap();
+        let running = root.path().join("tarea-en-marcha.log");
+        let stale = root.path().join("viejo.log");
+        for path in [&running, &stale] {
+            std::fs::write(path, "x").unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600))
+                .unwrap();
+        }
+
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
+        sweep_dir_older_than(root.path(), cutoff, std::slice::from_ref(&running));
+
+        assert!(
+            running.exists(),
+            "the log of a task still running was swept away"
+        );
+        assert!(!stale.exists(), "a file nothing is using still goes");
+    }
+
+    #[test]
     fn the_sweep_reaches_files_one_level_down() {
         // Direct-mode web_fetch writes whole pages into tmp/web_fetch/. The
         // sweep only read the top level, so the retention that path claims to
@@ -1269,10 +1318,10 @@ mod tests {
             file.set_modified(stale).unwrap();
         }
 
-        sweep_dir_older_than(root.path(), cutoff);
+        sweep_dir_older_than(root.path(), cutoff, &[]);
         for entry in std::fs::read_dir(root.path()).unwrap().flatten() {
             if entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-                sweep_dir_older_than(&entry.path(), cutoff);
+                sweep_dir_older_than(&entry.path(), cutoff, &[]);
             }
         }
 

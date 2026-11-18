@@ -37,6 +37,10 @@ pub struct TaskRegistry {
     /// Who hears about each task when it ends. The registry is global, so this
     /// is what tells one agent's tasks from another's.
     watchers: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>,
+    /// Who started each task, kept apart from `watchers` because that one is
+    /// dropped when the task ends and "whose task is this" outlives the
+    /// notification: another session must not read a finished log either.
+    owners: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>,
 }
 
 impl TaskRegistry {
@@ -44,6 +48,7 @@ impl TaskRegistry {
         Self {
             tasks: Mutex::new(HashMap::new()),
             watchers: Mutex::new(HashMap::new()),
+            owners: Mutex::new(HashMap::new()),
         }
     }
 
@@ -58,8 +63,28 @@ impl TaskRegistry {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(task.id.clone(), watcher.clone());
+            self.owners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(task.id.clone(), watcher.clone());
         }
         self.insert(task);
+    }
+
+    /// Whether task `id` belongs to the agent behind `channel`. One process runs
+    /// several sessions, so a task id guessed or taken from another report must
+    /// not open that session's log. A task whose owner was never recorded (a job
+    /// started outside any agent) is nobody's in particular and stays visible.
+    pub fn is_owned_by(
+        &self,
+        id: &str,
+        channel: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> bool {
+        let owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
+        match (owners.get(id), channel) {
+            (Some(owner), Some(asker)) => owner.same_channel(asker),
+            _ => true,
+        }
     }
 
     /// Is a task that reports to this channel still running? An agent waits for
