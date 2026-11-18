@@ -1,3 +1,4 @@
+use blazer_common::connectors::{connector_of, Connector, ConnectorsConfig};
 use blazer_common::tools::ToolType;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -613,6 +614,95 @@ fn render_mcp_tool_line(entry: &McpToolEntry) -> String {
     )
 }
 
+/// How well `tool` answers the search `terms`; zero means it does not match.
+fn tool_match_score(tool: &ToolType, terms: &[String]) -> usize {
+    let mut score = 0usize;
+    let name = tool.name().to_lowercase();
+    let description = tool.description().to_lowercase();
+    let keywords = keywords_for(tool);
+
+    for term in terms {
+        if name == *term {
+            score += 30;
+        } else if name.contains(term) {
+            score += 12;
+        }
+
+        if description.contains(term) {
+            score += 5;
+        }
+
+        for keyword in keywords {
+            if *keyword == term {
+                score += 10;
+            } else if keyword.contains(term) {
+                score += 4;
+            }
+        }
+    }
+
+    score
+}
+
+/// What to answer when a search matched nothing but a switched-off connector
+/// holds a tool that would have matched.
+///
+/// A connector's tools are not offered to the agent while it is off, so they
+/// cannot be listed or called; without this the answer was "No tools matched",
+/// which hid both the tool and the reason it was missing (seen 2026-11-17).
+fn switched_off_connector_note(
+    query: &str,
+    terms: &[String],
+    allowed_names: Option<&HashSet<String>>,
+    connectors: &ConnectorsConfig,
+) -> Option<String> {
+    let mut found: Vec<(&'static Connector, Vec<String>)> = Vec::new();
+    for tool in ToolType::all() {
+        if allowed_names.is_some_and(|allowed| allowed.contains(tool.name())) {
+            continue;
+        }
+        let Some(connector) = connector_of(tool) else {
+            continue;
+        };
+        if connectors.is_enabled(connector.id) || tool_match_score(tool, terms) == 0 {
+            continue;
+        }
+        let name = format!("`{}`", tool.name());
+        match found.iter_mut().find(|(seen, _)| seen.id == connector.id) {
+            Some((_, names)) => names.push(name),
+            None => found.push((connector, vec![name])),
+        }
+    }
+
+    if found.is_empty() {
+        return None;
+    }
+    let what = found
+        .iter()
+        .map(|(connector, tools)| {
+            let is = if tools.len() == 1 {
+                "is a tool"
+            } else {
+                "are tools"
+            };
+            format!(
+                "{} {is} of the {} connector, which is switched off.",
+                tools.join(", "),
+                connector.name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let switch = if found.len() == 1 {
+        "Switch it on"
+    } else {
+        "Switch them on"
+    };
+    Some(format!(
+        "No tool is available for '{query}'. {what} {switch} in `/extras` (TUI) or Connectors (web settings), then search again."
+    ))
+}
+
 fn render_tool_line(tool: ToolType) -> String {
     let args = tool.args_hint();
     let mut flags = String::new();
@@ -667,6 +757,24 @@ pub async fn tool_search_filtered(
     args: &Value,
     manifest: Option<&str>,
     mcp_tools: &[McpToolEntry],
+) -> anyhow::Result<String> {
+    tool_search_filtered_with_connectors(
+        args,
+        manifest,
+        mcp_tools,
+        &ConnectorsConfig::load(),
+    )
+    .await
+}
+
+/// `tool_search_filtered` with the connector switches passed in, so the answer
+/// for a switched-off connector can be exercised without reading a real
+/// `connectors.json`.
+pub async fn tool_search_filtered_with_connectors(
+    args: &Value,
+    manifest: Option<&str>,
+    mcp_tools: &[McpToolEntry],
+    connectors: &ConnectorsConfig,
 ) -> anyhow::Result<String> {
     let query = args
         .get("query")
@@ -782,36 +890,9 @@ pub async fn tool_search_filtered(
                 .map(|allowed| allowed.contains(tool.name()))
                 .unwrap_or(true)
         })
-        .map(|tool| ToolSearchEntry {
-            tool: tool.clone(),
-            keywords: keywords_for(tool),
-        })
-        .filter_map(|entry| {
-            let mut score = 0usize;
-            let name = entry.tool.name().to_lowercase();
-            let description = entry.tool.description().to_lowercase();
-
-            for term in &terms {
-                if name == *term {
-                    score += 30;
-                } else if name.contains(term) {
-                    score += 12;
-                }
-
-                if description.contains(term) {
-                    score += 5;
-                }
-
-                for keyword in entry.keywords {
-                    if *keyword == term {
-                        score += 10;
-                    } else if keyword.contains(term) {
-                        score += 4;
-                    }
-                }
-            }
-
-            (score > 0).then_some((score, entry.tool.clone()))
+        .filter_map(|tool| {
+            let score = tool_match_score(tool, &terms);
+            (score > 0).then_some((score, tool.clone()))
         })
         .collect::<Vec<_>>();
 
@@ -830,6 +911,11 @@ pub async fn tool_search_filtered(
     all_results.truncate(max_results);
 
     if all_results.is_empty() {
+        if let Some(note) =
+            switched_off_connector_note(query, &terms, allowed_names.as_ref(), connectors)
+        {
+            return Ok(note);
+        }
         return Ok(format!(
             "No tools matched '{query}'. Try broader keywords or call tool_search() with no args."
         ));
@@ -843,7 +929,8 @@ pub async fn tool_search_filtered(
 
 #[cfg(test)]
 mod tool_search_tests {
-    use super::tool_search_filtered;
+    use super::{tool_search_filtered, tool_search_filtered_with_connectors};
+    use blazer_common::connectors::ConnectorsConfig;
     use blazer_common::ToolType;
     use serde_json::json;
 
@@ -853,6 +940,63 @@ mod tool_search_tests {
             .map(|t| json!({ "id": t.name() }))
             .collect();
         json!({ "tools": { "available": available } }).to_string()
+    }
+
+    fn manifest_with_only_read_file() -> String {
+        json!({ "tools": { "available": [{ "id": "read_file" }] } }).to_string()
+    }
+
+    // Live 2026-11-17: with the YouTube connector off (no connectors.json at
+    // all), tool_search answered "No tools matched 'youtube'", hiding both the
+    // tool and the reason it was missing.
+    #[tokio::test]
+    async fn a_search_only_the_switched_off_connector_answers_says_so() {
+        let out = tool_search_filtered_with_connectors(
+            &json!({ "query": "youtube" }),
+            Some(&manifest_with_only_read_file()),
+            &[],
+            &ConnectorsConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(out.contains("youtube_search"), "{out}");
+        assert!(out.contains("YouTube connector"), "{out}");
+        assert!(out.contains("switched off"), "{out}");
+        assert!(out.contains("/extras"), "{out}");
+        assert!(!out.contains("No tools matched"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_connector_that_is_on_is_not_offered_as_an_excuse() {
+        let mut config = ConnectorsConfig::default();
+        config.set_enabled("youtube", true);
+        let out = tool_search_filtered_with_connectors(
+            &json!({ "query": "youtube" }),
+            Some(&manifest_with_only_read_file()),
+            &[],
+            &config,
+        )
+        .await
+        .unwrap();
+
+        assert!(out.contains("No tools matched"), "{out}");
+        assert!(!out.contains("switched off"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_plain_tool_outside_the_manifest_never_mentions_connectors() {
+        let out = tool_search_filtered_with_connectors(
+            &json!({ "query": "generate_video" }),
+            Some(&manifest_with_only_read_file()),
+            &[],
+            &ConnectorsConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(out.contains("No tools matched"), "{out}");
+        assert!(!out.contains("connector"), "{out}");
     }
 
     // Live 2026-10-02: the agent searched "image generation", "muse" and

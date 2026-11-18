@@ -3541,11 +3541,8 @@ fn note_touched_paths(slot: &mut AgentSlot, tool: &str, args: &Value) {
         "new_path",
     ] {
         if let Some(value) = args.get(key).and_then(Value::as_str) {
-            let path = Path::new(value);
-            let absolute = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                slot.spec.cwd.join(path)
+            let Some(absolute) = local_path_from(&slot.spec.cwd, value, cfg!(windows)) else {
+                continue;
             };
             let shown = absolute.to_string_lossy().to_string();
             if !is_inside(&slot.spec.cwd, &absolute) {
@@ -3560,12 +3557,100 @@ fn note_touched_paths(slot: &mut AgentSlot, tool: &str, args: &Value) {
     }
 }
 
-fn is_inside(root: &Path, path: &Path) -> bool {
-    let Ok(root) = root.canonicalize() else {
-        return path.starts_with(root);
+/// The absolute local path a tool argument names, or `None` when it names none.
+///
+/// A path rooted without a drive letter (`/root/.blazer/tmp/web_fetch/x.md`)
+/// is another machine's on Windows: joining it onto the folder slid it under
+/// the folder's own drive, so the report listed the server's file as a local
+/// one (17-11). Unix has no drive letters and such a path is simply absolute.
+fn local_path_from(cwd: &Path, raw: &str, windows: bool) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw);
+    if !windows {
+        return Some(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        });
+    }
+    // The Windows rules, spelled out as text so they can be exercised anywhere.
+    let text = raw.replace('\\', "/");
+    let has_drive = text.len() >= 2
+        && text.as_bytes()[1] == b':'
+        && text.as_bytes()[0].is_ascii_alphabetic();
+    if has_drive || text.starts_with("//") {
+        Some(path.to_path_buf())
+    } else if text.starts_with('/') {
+        None
+    } else {
+        Some(cwd.join(path))
+    }
+}
+
+/// `path` reduced to what two spellings of the same path always share:
+/// separators, the drive letter's case, a `\\?\` verbatim prefix, `.` and
+/// `..` and a trailing separator stop mattering. `windows` also folds case,
+/// because that filesystem does.
+fn path_key(path: &str, windows: bool) -> String {
+    let mut text = path.trim().to_string();
+    if windows {
+        // `canonicalize` answers with a verbatim path (`\\?\D:\…`) while tool
+        // arguments arrive plain (`D:\…`).
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            text = format!(r"\\{rest}");
+        } else if let Some(rest) = text
+            .strip_prefix(r"\\?\")
+            .or_else(|| text.strip_prefix(r"\\.\"))
+        {
+            text = rest.to_string();
+        }
+    }
+
+    let rooted = text.starts_with('/') || text.starts_with('\\');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in text.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut key = String::new();
+    if rooted {
+        key.push('/');
+    }
+    key.push_str(&segments.join("/"));
+    if windows {
+        key = key.to_lowercase();
+    }
+    key
+}
+
+/// Whether `path` is `root` or lies below it.
+fn path_is_under(root: &Path, path: &Path, windows: bool) -> bool {
+    let root = path_key(&root.to_string_lossy(), windows);
+    if root.is_empty() {
+        return false;
+    }
+    let path = path_key(&path.to_string_lossy(), windows);
+    let prefix = if root.ends_with('/') {
+        root.clone()
+    } else {
+        format!("{root}/")
     };
+    path == root || path.starts_with(&prefix)
+}
+
+fn is_inside(root: &Path, path: &Path) -> bool {
+    let windows = cfg!(windows);
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    path.starts_with(root)
+    path_is_under(&root, &path, windows)
 }
 
 fn build_report(slot: &AgentSlot, spec: &LaunchSpec) -> RunReport {
@@ -4552,6 +4637,59 @@ async fn handle_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 17-11, Windows: the report listed INFORME.md and other files inside the
+    // agent's own folder as "outside", because the comparison did not
+    // normalize separators, the drive's case or the `\\?\` prefix that
+    // canonicalize answers with.
+    #[test]
+    fn files_inside_the_folder_are_inside_however_windows_spells_them() {
+        let cwd = Path::new(r"D:\root\agente");
+        for written in [
+            r"D:\root\agente\INFORME.md",
+            "D:/root/agente/INFORME.md",
+            r"d:\ROOT\agente\INFORME.md",
+            r"\\?\D:\root\agente\INFORME.md",
+            r"D:\root\agente\.\INFORME.md",
+        ] {
+            let absolute = local_path_from(cwd, written, true).expect(written);
+            assert!(path_is_under(cwd, &absolute, true), "{written}");
+        }
+        for outside in [
+            r"D:\root\agente\..\otro\INFORME.md",
+            r"D:\root\agente-old\informe.md",
+        ] {
+            let absolute = local_path_from(cwd, outside, true).expect(outside);
+            assert!(!path_is_under(cwd, &absolute, true), "{outside}");
+        }
+    }
+
+    // 17-11, Windows: `/root/.blazer/tmp/web_fetch/…md` — a server's path —
+    // came out as `D:/root/.blazer/tmp/web_fetch/…md`, a file on the agent's
+    // drive, because the path was joined onto the folder like a relative one.
+    #[test]
+    fn a_server_path_is_not_a_file_on_this_machine() {
+        let cwd = Path::new(r"D:\root\agente");
+        assert_eq!(
+            local_path_from(cwd, "/root/.blazer/tmp/web_fetch/x.md", true),
+            None
+        );
+        // Relative paths still resolve against the folder.
+        let relative = local_path_from(cwd, r"dist\out.txt", true).expect("relative");
+        assert_eq!(
+            path_key(&relative.to_string_lossy(), true),
+            path_key(r"D:\root\agente\dist\out.txt", true)
+        );
+        // On Unix a rooted path is this machine's, and the folder's own files
+        // compare inside.
+        let unix = local_path_from(Path::new("/home/j/agente"), "/home/j/agente/x.md", false);
+        assert_eq!(unix, Some(PathBuf::from("/home/j/agente/x.md")));
+        assert!(path_is_under(
+            Path::new("/home/j/agente"),
+            &PathBuf::from("/home/j/agente/x.md"),
+            false
+        ));
+    }
 
     /// 17-11, Windows: a client that finds every pipe instance busy waits and
     /// tries again; only ERROR_PIPE_BUSY means that, not any other failure.

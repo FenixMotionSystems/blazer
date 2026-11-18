@@ -65,22 +65,75 @@ pub fn has_local_yt_dlp_and_ffmpeg() -> bool {
 }
 
 fn find_in_path_or_common(bin_name: &str) -> Option<PathBuf> {
-    if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
-            let candidate = dir.join(bin_name);
+    find_in_path(bin_name, &search_dirs(), &executable_extensions())
+}
+
+/// Directories a bare command name is resolved against: `PATH`, plus the usual
+/// Unix bin directories. The fixed ones are Unix-only; on Windows `C:\usr\bin`
+/// is meaningless.
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path_os| std::env::split_paths(&path_os).collect())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    dirs.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
+    dirs
+}
+
+/// Extensions Windows appends to a bare command name, from `PATHEXT`.
+fn executable_extensions() -> String {
+    if cfg!(windows) {
+        std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+    } else {
+        String::new()
+    }
+}
+
+/// File names to probe in each directory for `bin_name`.
+///
+/// `pathext` is the `PATHEXT` value ("; "-separated, leading dots) on Windows and
+/// empty elsewhere. On Windows a command lives on disk as `yt-dlp.exe`, so probing
+/// only the bare name never finds it. `bin_name` itself is probed last so an
+/// already-extended name (`yt-dlp.exe`) still resolves.
+fn executable_names(bin_name: &str, pathext: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for raw in pathext.split(';') {
+        let ext = raw.trim();
+        if ext.is_empty() {
+            continue;
+        }
+        let ext = if ext.starts_with('.') {
+            ext.to_string()
+        } else {
+            format!(".{ext}")
+        };
+        if !bin_name.to_ascii_lowercase().ends_with(&ext.to_ascii_lowercase()) {
+            names.push(format!("{bin_name}{ext}"));
+        }
+    }
+    if !names.iter().any(|name| name == bin_name) {
+        names.push(bin_name.to_string());
+    }
+    names
+}
+
+/// Resolve `bin_name` in `dirs`, trying every executable name for the platform.
+///
+/// `dirs` and `pathext` are parameters so the lookup can be exercised for any
+/// platform from any platform.
+fn find_in_path(bin_name: &str, dirs: &[PathBuf], pathext: &str) -> Option<PathBuf> {
+    let names = executable_names(bin_name, pathext);
+    for dir in dirs {
+        for name in &names {
+            let candidate = dir.join(name);
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
-    for dir in ["/usr/local/bin", "/usr/bin", "/bin"] {
-        let candidate = Path::new(dir).join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
     None
 }
+
 
 /// Normalize a YouTube URL or 11-character video ID into `(video_id, canonical_watch_url)`.
 ///
@@ -1635,6 +1688,65 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_windows_executable_names_from_pathext() {
+        // Unix (no PATHEXT): only the bare name, exactly as before.
+        assert_eq!(executable_names("yt-dlp", ""), vec!["yt-dlp"]);
+        // Windows: every PATHEXT extension, then the bare name.
+        assert_eq!(
+            executable_names("yt-dlp", ".COM;.EXE;.BAT;.CMD"),
+            vec![
+                "yt-dlp.COM",
+                "yt-dlp.EXE",
+                "yt-dlp.BAT",
+                "yt-dlp.CMD",
+                "yt-dlp"
+            ]
+        );
+        // A name that already carries the extension is not extended twice.
+        assert_eq!(
+            executable_names("ffmpeg.exe", ".COM;.EXE;.BAT;.CMD"),
+            vec![
+                "ffmpeg.exe.COM",
+                "ffmpeg.exe.BAT",
+                "ffmpeg.exe.CMD",
+                "ffmpeg.exe"
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_windows_executables_through_pathext() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("yt-dlp.exe"), b"stub").unwrap();
+        let dirs = [dir.path().to_path_buf()];
+
+        // Unix semantics (no PATHEXT): the .exe on disk is invisible, as before.
+        assert_eq!(find_in_path("yt-dlp", &dirs, ""), None);
+        // Windows semantics: yt-dlp.exe is found without spelling the extension.
+        // PATHEXT spells the extension in upper case; the disk name is matched
+        // case-insensitively by Windows, so the probe uses the on-disk spelling.
+        assert_eq!(
+            find_in_path("yt-dlp", &dirs, ".com;.exe;.bat;.cmd"),
+            Some(dir.path().join("yt-dlp.exe"))
+        );
+        // An explicit extension still resolves to the same file.
+        assert_eq!(
+            find_in_path("yt-dlp.exe", &dirs, ".com;.exe;.bat;.cmd"),
+            Some(dir.path().join("yt-dlp.exe"))
+        );
+    }
+
+    #[test]
+    fn windows_lookup_falls_back_to_the_bare_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("yt-dlp"), b"stub").unwrap();
+        assert_eq!(
+            find_in_path("yt-dlp", &[dir.path().to_path_buf()], ".COM;.EXE"),
+            Some(dir.path().join("yt-dlp"))
+        );
+    }
 
     #[test]
     fn normalizes_youtube_urls_and_rejects_non_youtube() {

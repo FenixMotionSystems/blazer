@@ -1051,7 +1051,7 @@ fn delete_level(target: &str, recursive: bool, ctx: &RiskContext, cwd: Option<&s
     if let Some(ws) = workspace_text(ctx) {
         // Deleting the workspace root, or an ancestor that contains it, wipes
         // the project just the same.
-        if path == ws || ws.starts_with(&format!("{path}/")) || path == "/" {
+        if text_is_under(&ws, &path) || path == "/" {
             return RiskLevel::Forbidden;
         }
     }
@@ -1112,7 +1112,7 @@ fn place_of(raw: &str, ctx: &RiskContext, cwd: Option<&str>) -> Place {
         return Place::Protected;
     }
     if let Some(ws) = workspace_text(ctx) {
-        if path == ws || path.starts_with(&format!("{ws}/")) {
+        if text_is_under(&path, &ws) {
             return Place::Inside;
         }
     }
@@ -1127,8 +1127,34 @@ fn workspace_text(ctx: &RiskContext) -> Option<String> {
     ctx.workspace_root
         .as_deref()
         .map(path_to_text)
-        .map(|p| p.to_ascii_lowercase())
+        .map(|p| normalize_text(&p))
         .filter(|p| !p.is_empty())
+}
+
+/// Two spellings of one place, ready to compare as text.
+///
+/// A path with a drive letter is a Windows path, and that filesystem compares
+/// without case: the folder holds `C:\Users\me`, and the command names
+/// `c:\users\javiju`, yet both are the same place. Lowercasing only the drive
+/// (as the path texts do) left the rest of the capitalised folder unmatched,
+/// so a delete inside it read as outside and came out CRITICAL (17-11).
+/// A Unix path keeps its case.
+fn place_key(path: &str) -> String {
+    if path.len() >= 2 && path.as_bytes()[1] == b':' {
+        path.to_ascii_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+/// Whether `path` is `root` or lies below it.
+fn text_is_under(path: &str, root: &str) -> bool {
+    let path = place_key(path.trim_end_matches('/'));
+    let root = place_key(root.trim_end_matches('/'));
+    if root.is_empty() {
+        return false;
+    }
+    path == root || path.starts_with(&format!("{root}/"))
 }
 
 fn path_to_text(path: &Path) -> String {
@@ -1251,10 +1277,20 @@ fn looks_temporary(raw: &str) -> bool {
 
 fn normalize_text(p: &str) -> String {
     let p = p.replace('\\', "/");
+    // `canonicalize` answers a verbatim path on Windows (`\\?\C:\x`, and
+    // `\\?\UNC\server\share` for a share); it names the same place as the
+    // plain spelling.
+    let stripped = p
+        .strip_prefix("//?/UNC/")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| p.strip_prefix("//?/").map(str::to_string))
+        .or_else(|| p.strip_prefix("//./").map(str::to_string))
+        .unwrap_or_else(|| p.to_string());
+    let p = stripped.as_str();
     let (drive, rest) = if p.len() >= 2 && p.as_bytes()[1] == b':' {
         (Some(p[..2].to_ascii_lowercase()), &p[2..])
     } else {
-        (None, p.as_str())
+        (None, p)
     };
     let absolute = rest.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
@@ -1650,6 +1686,93 @@ mod tests {
     fn level_in_workspace(cmd: &str) -> RiskLevel {
         let ws = std::path::Path::new("/home/ana/proyectos/app");
         classify_bash_command_in(cmd, Some(ws), Some(ws))
+    }
+
+    /// The context of an agent on Windows: the folder it works in, on the drive
+    /// that folder sits on. Capitalised, as a Windows profile is.
+    fn windows_level(cmd: &str) -> RiskLevel {
+        let cwd = std::path::Path::new(r"C:\Users\me\proyecto");
+        classify_bash_command_in(cmd, Some(cwd), Some(cwd))
+    }
+
+    /// Seen 17-11: the folder had capitals (`C:\Users\…`), and every delete
+    /// inside it was "outside" for the comparison, so CRITICAL in auto mode.
+    /// A Windows path is case-insensitive; the folder and the command are the
+    /// same place whatever their case.
+    #[test]
+    fn a_windows_folder_with_capitals_is_still_inside() {
+        let cwd = std::path::Path::new(r"C:\Users\me\proyecto");
+        for piece in [
+            r"Remove-Item -Recurse -Force .\tmp",
+            r"Remove-Item -Recurse -Force C:\Users\me\proyecto\tmp",
+            r"Remove-Item -Recurse -Force C:\Users\me\proyecto\tmp\dist",
+            r"Remove-Item -Recurse -Force c:\users\javiju\PROYECTO\dist",
+        ] {
+            let level = classify_bash_command_in(piece, Some(cwd), Some(cwd));
+            assert!(level < RiskLevel::Critical, "{piece} -> {level:?}");
+        }
+        // Outside the folder is still outside.
+        assert_eq!(
+            classify_bash_command_in(
+                r"Remove-Item -Recurse -Force C:\Users\me\otro",
+                Some(cwd),
+                Some(cwd)
+            ),
+            RiskLevel::Critical
+        );
+    }
+
+    /// `canonicalize` answers `\\?\C:\…` on Windows. The same folder written
+    /// that way is still the same place.
+    #[test]
+    fn a_verbatim_windows_folder_is_the_same_place() {
+        let cwd = std::path::Path::new(r"\\?\C:\Users\me\proyecto");
+        for piece in [
+            r"Remove-Item -Recurse -Force .\tmp",
+            r"Remove-Item -Recurse -Force C:\Users\me\proyecto\tmp",
+            r"Remove-Item -Recurse -Force \\?\C:\Users\me\proyecto\tmp",
+        ] {
+            let level = classify_bash_command_in(piece, Some(cwd), Some(cwd));
+            assert!(level < RiskLevel::Critical, "{piece} -> {level:?}");
+        }
+    }
+
+    /// Seen 17-11: six `Remove-Item` calls of temporaries inside the agent's own
+    /// folder, with relative paths and no wildcards, came out as CRITICAL and
+    /// asked for permission even in auto mode.
+    #[test]
+    fn powershell_deletes_inside_the_folder_are_not_critical() {
+        let pieces = [
+            r"Remove-Item -Recurse -Force .\tmp",
+            r"Remove-Item .\a.png, .\b.png",
+            r#"Remove-Item "shots\x.png" -ErrorAction SilentlyContinue"#,
+            r"Remove-Item .\shots\x.png -ErrorAction SilentlyContinue",
+            r"if (Test-Path .\out) { Remove-Item .\out -Recurse }",
+            r"Remove-Item -Recurse -Force .\dist; Remove-Item .\tmp",
+            r"Get-ChildItem .\tmp\*.png | Remove-Item -Force",
+            r"Remove-Item .\dist -Recurse -Force -ErrorAction SilentlyContinue",
+        ];
+        for piece in pieces {
+            let level = windows_level(piece);
+            assert!(level < RiskLevel::Critical, "{piece} -> {level:?}");
+        }
+    }
+
+    /// Outside the folder, or with the wildcards that sweep it, still asks.
+    #[test]
+    fn powershell_deletes_outside_the_folder_still_ask() {
+        assert_eq!(
+            windows_level(r"Remove-Item -Recurse -Force D:\otro"),
+            RiskLevel::Critical
+        );
+        assert_eq!(
+            windows_level(r"Remove-Item -Recurse -Force C:\Users"),
+            RiskLevel::Forbidden
+        );
+        assert_eq!(
+            windows_level(r"Remove-Item -Recurse -Force $env:USERPROFILE"),
+            RiskLevel::Forbidden
+        );
     }
 
     /// Seen 15-11: a Fenix Deck agent unpacking a crate into its own scratch
