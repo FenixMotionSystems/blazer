@@ -2492,19 +2492,18 @@ impl Host {
             }
         });
 
-        // Two branches, not one wrapped future: an extra future layer on the
-        // turn's own is enough to overflow a worker's 2 MB stack.
-        let run = if prompt.trim().is_empty() {
-            // A wake: the message is already in the agent's peer queue, and
-            // nothing anybody typed is promoted to a user message.
-            std::panic::AssertUnwindSafe(agent.run_internal_mailbox_turn())
-                .catch_unwind()
-                .await
-        } else {
-            std::panic::AssertUnwindSafe(agent.run_with_images(prompt, Vec::new()))
-                .catch_unwind()
-                .await
-        };
+        // The turn's future is boxed: it is huge, and held inline here — two of
+        // them, one per branch — it overflowed a worker's 2 MB stack. On the
+        // heap only a pointer stays in this frame.
+        let turn: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send + '_>> =
+            if prompt.trim().is_empty() {
+                // A wake: the message is already in the agent's peer queue, and
+                // nothing anybody typed is promoted to a user message.
+                Box::pin(agent.run_internal_mailbox_turn())
+            } else {
+                Box::pin(agent.run_with_images(prompt, Vec::new()))
+            };
+        let run = std::panic::AssertUnwindSafe(turn).catch_unwind().await;
         match run {
             Ok(Ok(())) => {
                 // Park until every child that is still working has reported.
