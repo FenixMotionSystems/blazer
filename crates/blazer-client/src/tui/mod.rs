@@ -720,6 +720,17 @@ pub struct App {
     /// `[remote] all` in `client.toml`: every session this client opens is
     /// offered from birth. Read at startup and written by `/remote all`.
     pub(crate) remote_all: bool,
+    /// Copies of sessions that belong to another computer, as the server last
+    /// listed them. The picker shows them next to the local ones, and opening
+    /// one brings it here read-only until `/remote take` says otherwise.
+    pub(crate) remote_copies: Vec<app_remote::RemoteCopyRow>,
+    /// A copy waiting for the person to say in which folder to continue, when
+    /// the one the session worked in does not exist here. Never created on its
+    /// own: `is_dir` is checked before anything is unpacked.
+    pub(crate) pending_remote_copy: Option<app_remote::PendingRemoteCopy>,
+    /// A `/remote take` of a session whose owner is away, waiting for the yes
+    /// that moves it. Nothing happens without it.
+    pub(crate) pending_take: Option<app_remote::PendingTake>,
 }
 
 /// Resolve the project root for the current working directory and render it as
@@ -791,6 +802,9 @@ impl Default for App {
             usage_windows: Vec::new(),
             remote: Default::default(),
             remote_all: Self::remote_all_enabled(),
+            remote_copies: Vec::new(),
+            pending_remote_copy: None,
+            pending_take: None,
             spent_tokens: Default::default(),
             spend_cache: Default::default(),
             // Nothing has failed to report yet, so the totals start whole.

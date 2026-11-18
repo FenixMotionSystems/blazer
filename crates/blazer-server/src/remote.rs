@@ -28,6 +28,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use axum::http::StatusCode;
+use axum::Json;
 use blazer_common::protocol::{ChatMessage, ClientMessage, ServerMessage, Session};
 use blazer_common::remote_session::{
     RemoteOwnerCommand, RemoteOwnerMessage, RemoteSessionInfo, RemoteSessionState,
@@ -39,7 +40,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 /// The origin marker the session list and the web use for these sessions.
-pub const REMOTE_ORIGIN: &str = "remote";
+pub use blazer_common::remote_session::REMOTE_ORIGIN;
 
 #[derive(Deserialize)]
 pub struct WsAuthQuery {
@@ -72,9 +73,48 @@ struct RemoteSession {
     /// With one, the session survives its owner: it stays in the list, marked
     /// disconnected, and can be read.
     kept: AtomicBool,
+    /// Ownership moved (`/take`) and no offer has claimed the new number yet.
+    /// Until one does, the registry does not know which installation owns the
+    /// session, so an offer only counts if it carries the number that moved.
+    owner_unknown: AtomicBool,
+    /// A take waiting for the owner to answer that it has let go.
+    pending_take: Mutex<Option<tokio::sync::oneshot::Sender<u64>>>,
+    /// When the last copy came up, RFC 3339. The disk copy carries its own, but
+    /// a live session's uploads never touch the disk, and its picker row says
+    /// when the owner last saved it.
+    last_copy_at: RwLock<Option<String>>,
     connected: AtomicBool,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: RwLock<chrono::DateTime<chrono::Utc>>,
+}
+
+/// What became of an announcement.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AnnounceOutcome {
+    /// The offer stands: this connection is the session's owner, under this
+    /// number.
+    Accepted { epoch: u64 },
+    /// Ownership moved since this process last held the session. The offer is
+    /// not registered: the session is read-only for this connection, and what
+    /// it never uploaded is offered as a session of its own.
+    NotOwner { epoch: u64, machine: String },
+}
+
+/// What became of a `/take`: the request to move a session to another computer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TakeOutcome {
+    /// Ownership moved. Whoever asked writes copies under this number now.
+    Taken { epoch: u64 },
+    /// The owner is away. The person has to be told which computer had it and
+    /// say yes before anything moves.
+    NeedsConfirmation { machine: String },
+    /// Neither the registry nor a copy knows this session.
+    Unknown,
+    /// The owner is connected but did not answer in time. A live process may
+    /// still be writing, so nothing moves.
+    NoAnswer,
+    /// Somebody else is already waiting for this owner to let go.
+    InProgress,
 }
 
 /// What became of an order a watcher sent.
@@ -113,21 +153,54 @@ impl RemoteSessions {
 
     /// A session came on offer — first time, or again after a reconnect. Its
     /// watchers, if any, stay: the browser keeps watching the same session.
+    ///
+    /// An offer is also how an owner that was away for the moment ownership
+    /// moved finds out: it comes back with the number it remembers, and a
+    /// number the registry has moved past is refused instead of being given
+    /// the session back (`AnnounceOutcome::NotOwner`).
     pub fn announce(
         &self,
         info: RemoteSessionInfo,
         owner: mpsc::UnboundedSender<RemoteOwnerCommand>,
-    ) {
+    ) -> AnnounceOutcome {
         let now = chrono::Utc::now();
         let mut inner = self.inner.write().expect("remote registry poisoned");
         match inner.get(&info.session_id) {
             Some(existing) => {
-                *existing.info.write().expect("remote info poisoned") = info;
+                let epoch = existing.owner_epoch.load(Ordering::SeqCst);
+                let mut current = existing.info.write().expect("remote info poisoned");
+                let unclaimed = existing.owner_unknown.load(Ordering::SeqCst);
+                let same_install = !current.install_id.is_empty()
+                    && current.install_id == info.install_id;
+                // A number proves ownership. Without one, only the installation
+                // that already has the session may come back — and never while
+                // the session is waiting for its new owner to claim it.
+                let accepted = if unclaimed {
+                    info.owner_epoch == epoch
+                } else if info.owner_epoch == epoch {
+                    true
+                } else {
+                    info.owner_epoch == 0 && same_install
+                };
+                if !accepted {
+                    return AnnounceOutcome::NotOwner {
+                        epoch,
+                        machine: current.machine.clone(),
+                    };
+                }
+                *current = info;
+                drop(current);
                 *existing.owner.write().expect("remote owner poisoned") = Some(owner);
+                existing.owner_unknown.store(false, Ordering::SeqCst);
                 existing.connected.store(true, Ordering::SeqCst);
                 *existing.updated_at.write().expect("remote clock poisoned") = now;
+                AnnounceOutcome::Accepted { epoch }
             }
             None => {
+                // A session nobody knows: the first offer gives out number 1,
+                // and an owner that still remembers a higher one keeps it —
+                // the registry may have restarted under it.
+                let epoch = info.owner_epoch.max(1);
                 inner.insert(
                     info.session_id.clone(),
                     Arc::new(RemoteSession {
@@ -135,15 +208,43 @@ impl RemoteSessions {
                         owner: RwLock::new(Some(owner)),
                         watchers: Mutex::new(HashMap::new()),
                         answered: Mutex::new(HashSet::new()),
-                        owner_epoch: AtomicU64::new(1),
+                        owner_epoch: AtomicU64::new(epoch),
                         kept: AtomicBool::new(false),
+                        owner_unknown: AtomicBool::new(false),
+                        pending_take: Mutex::new(None),
+                        last_copy_at: RwLock::new(None),
                         connected: AtomicBool::new(true),
                         created_at: now,
                         updated_at: RwLock::new(now),
                     }),
                 );
+                AnnounceOutcome::Accepted { epoch }
             }
         }
+    }
+
+    /// A session known only from the copy it left on disk (`/take` after a
+    /// server restart, or from a computer that is away): it enters the registry
+    /// as an owned-by-nobody session, under the number its copy carries.
+    pub fn adopt_copy(&self, info: RemoteSessionInfo, epoch: u64) {
+        let now = chrono::Utc::now();
+        let mut inner = self.inner.write().expect("remote registry poisoned");
+        inner.entry(info.session_id.clone()).or_insert_with(|| {
+            Arc::new(RemoteSession {
+                info: RwLock::new(info),
+                owner: RwLock::new(None),
+                watchers: Mutex::new(HashMap::new()),
+                answered: Mutex::new(HashSet::new()),
+                owner_epoch: AtomicU64::new(epoch.max(1)),
+                kept: AtomicBool::new(true),
+                owner_unknown: AtomicBool::new(false),
+                pending_take: Mutex::new(None),
+                last_copy_at: RwLock::new(None),
+                connected: AtomicBool::new(false),
+                created_at: now,
+                updated_at: RwLock::new(now),
+            })
+        });
     }
 
     /// The owner stopped offering this session. Watchers are dropped with it:
@@ -178,6 +279,87 @@ impl RemoteSessions {
         Some(epoch)
     }
 
+    /// Move this session to whoever asked for it.
+    ///
+    /// With the owner here, it is asked to let go first, and the number only
+    /// moves when the owner answers that it has stopped and uploaded what it
+    /// had: a copy that arrives after the number moved would be refused, and
+    /// the work it carried would be lost. With the owner away there is nobody
+    /// to ask, so the person has to say yes — `confirm` is that yes, and
+    /// without it nothing changes.
+    pub async fn take(
+        &self,
+        session_id: &str,
+        confirm: bool,
+        timeout: std::time::Duration,
+    ) -> TakeOutcome {
+        let Some(session) = self.session(session_id) else {
+            return TakeOutcome::Unknown;
+        };
+        let machine = session.info.read().expect("remote info poisoned").machine.clone();
+
+        if session.connected.load(Ordering::SeqCst) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            {
+                let mut pending = session.pending_take.lock().expect("pending take poisoned");
+                if pending.is_some() {
+                    return TakeOutcome::InProgress;
+                }
+                *pending = Some(tx);
+            }
+            let sent = self.send_to_owner(
+                &session,
+                RemoteOwnerCommand::Release {
+                    session_id: session_id.to_string(),
+                },
+            );
+            if !sent {
+                *session.pending_take.lock().expect("pending take poisoned") = None;
+            } else {
+                return match tokio::time::timeout(timeout, rx).await {
+                    Ok(Ok(epoch)) => TakeOutcome::Taken { epoch },
+                    Ok(Err(_)) => TakeOutcome::NoAnswer,
+                    Err(_) => {
+                        *session.pending_take.lock().expect("pending take poisoned") = None;
+                        TakeOutcome::NoAnswer
+                    }
+                };
+            }
+        }
+
+        if !confirm {
+            return TakeOutcome::NeedsConfirmation { machine };
+        }
+        match self.take_ownership(session_id) {
+            Some(epoch) => {
+                session.owner_unknown.store(true, Ordering::SeqCst);
+                TakeOutcome::Taken { epoch }
+            }
+            None => TakeOutcome::Unknown,
+        }
+    }
+
+    /// The owner answered: it stopped, uploaded what it had and is not writing
+    /// this session any more. The number moves and whoever was waiting for the
+    /// session gets it.
+    pub fn release_done(&self, session_id: &str) -> Option<u64> {
+        let session = self.session(session_id)?;
+        let epoch = session.owner_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        session.owner_unknown.store(true, Ordering::SeqCst);
+        *session.owner.write().expect("remote owner poisoned") = None;
+        session.connected.store(false, Ordering::SeqCst);
+        *session.updated_at.write().expect("remote clock poisoned") = chrono::Utc::now();
+        if let Some(waiter) = session
+            .pending_take
+            .lock()
+            .expect("pending take poisoned")
+            .take()
+        {
+            let _ = waiter.send(epoch);
+        }
+        Some(epoch)
+    }
+
     /// Whether a copy of this session is stored on this server.
     pub fn has_copy(&self, session_id: &str) -> bool {
         self.session(session_id)
@@ -196,6 +378,8 @@ impl RemoteSessions {
     pub fn copy_stored(&self, session_id: &str) {
         if let Some(session) = self.session(session_id) {
             session.kept.store(true, Ordering::SeqCst);
+            *session.last_copy_at.write().expect("copy clock poisoned") =
+                Some(chrono::Utc::now().to_rfc3339());
             *session.updated_at.write().expect("remote clock poisoned") = chrono::Utc::now();
         }
     }
@@ -212,6 +396,13 @@ impl RemoteSessions {
         }
         *session.owner.write().expect("remote owner poisoned") = None;
         session.connected.store(false, Ordering::SeqCst);
+        // A take waiting on this owner will never be answered now: drop it so
+        // the person is not left waiting for the timeout.
+        let _ = session
+            .pending_take
+            .lock()
+            .expect("pending take poisoned")
+            .take();
         *session.updated_at.write().expect("remote clock poisoned") = chrono::Utc::now();
         let state = session.info.read().expect("remote info poisoned").state;
         self.deliver(
@@ -457,6 +648,11 @@ impl RemoteSessions {
                 let info = session.info.read().expect("remote info poisoned").clone();
                 let created = session.created_at;
                 let updated = *session.updated_at.read().expect("remote clock poisoned");
+                let uploaded_at = session
+                    .last_copy_at
+                    .read()
+                    .expect("copy clock poisoned")
+                    .clone();
                 serde_json::json!({
                     "id": info.session_id,
                     "title": info.title,
@@ -469,6 +665,12 @@ impl RemoteSessions {
                     "provider_id": serde_json::Value::Null,
                     "origin": REMOTE_ORIGIN,
                     "machine": info.machine,
+                    // Which installation on that computer owns it, and whether
+                    // there is a copy to bring: the two things another
+                    // computer's picker needs to list a session it could take.
+                    "install_id": info.install_id,
+                    "has_copy": session.kept.load(Ordering::SeqCst),
+                    "uploaded_at": uploaded_at,
                     "connected": session.connected.load(Ordering::SeqCst),
                     "state": info.state.as_str(),
                     "created_at": created.to_rfc3339(),
@@ -599,18 +801,36 @@ async fn handle_owner_socket(socket: WebSocket, state: Arc<crate::AppState>) {
                 match frame {
                     RemoteOwnerMessage::Announce { session } => {
                         debug!(session = %session.session_id, "remote session announced");
-                        announced.insert(session.session_id.clone());
                         let session_id = session.session_id.clone();
-                        state.remote.announce(session, commands_tx.clone());
-                        // The number this owner writes copies under.
-                        let epoch = state.remote.owner_epoch(&session_id).unwrap_or(1);
-                        let told = serde_json::to_string(&RemoteOwnerCommand::Epoch {
-                            session_id,
-                            epoch,
-                        })
-                        .ok();
-                        if let Some(told) = told {
+                        let outcome = state.remote.announce(session, commands_tx.clone());
+                        let told = match outcome {
+                            AnnounceOutcome::Accepted { epoch } => {
+                                announced.insert(session_id.clone());
+                                RemoteOwnerCommand::Epoch {
+                                    session_id,
+                                    epoch,
+                                }
+                            }
+                            // It lost the session while it was away: it is not
+                            // the owner, so nothing of it is registered here and
+                            // a disconnect will not take the session away.
+                            AnnounceOutcome::NotOwner { epoch, machine } => {
+                                announced.remove(&session_id);
+                                RemoteOwnerCommand::NotOwner {
+                                    session_id,
+                                    epoch,
+                                    machine,
+                                }
+                            }
+                        };
+                        if let Ok(told) = serde_json::to_string(&told) {
                             let _ = frames_tx.send(WsMessage::Text(told.into()));
+                        }
+                    }
+                    RemoteOwnerMessage::Released { session_id } => {
+                        if state.remote.release_done(&session_id).is_some() {
+                            announced.remove(&session_id);
+                            debug!(session = %session_id, "remote owner let go of the session");
                         }
                     }
                     RemoteOwnerMessage::Copy {
@@ -655,6 +875,7 @@ async fn handle_owner_socket(socket: WebSocket, state: Arc<crate::AppState>) {
                                 model: None,
                                 permission_mode: "chat".into(),
                                 install_id: install_id.clone(),
+                                owner_epoch: 0,
                                 state: RemoteSessionState::Idle,
                             });
                         let marker = crate::sessions::RemoteCopyMarker {
@@ -671,6 +892,10 @@ async fn handle_owner_socket(socket: WebSocket, state: Arc<crate::AppState>) {
                             title: info.title.clone(),
                             workspace: info.workspace.clone(),
                             permission_mode: info.permission_mode.clone(),
+                            // The copy keeps the number it was written under, so
+                            // a take after a server restart moves past it.
+                            owner_epoch,
+                            uploaded_at: chrono::Utc::now().to_rfc3339(),
                             messages,
                         };
                         match crate::sessions::store_remote_copy(
@@ -864,6 +1089,111 @@ async fn handle_watch_socket(socket: WebSocket, session_id: String, state: Arc<c
     state.remote.remove_watcher(&session_id, watcher_id);
 }
 
+// =============================================================================
+// Taking the session from another computer
+// =============================================================================
+
+/// How long `/take` waits for a connected owner to stop, upload and say it has
+/// let go. Long enough for a turn to be cut and a folder packaged; short enough
+/// that a hung owner does not hold the person on the new computer hostage.
+pub const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[derive(Deserialize, Default)]
+pub struct TakeRequest {
+    /// The person's yes. Only needed when the owner is away: a connected owner
+    /// is asked to let go, and that is the whole question.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+/// `POST /api/remote/take/{session_id}` — move a session to the computer that
+/// asked for it.
+///
+/// Three answers matter to the client, and they are JSON rather than only a
+/// status code because the words differ: taken (with the number to write
+/// under), it belongs to a connected owner and it is letting go (nothing yet
+/// changed), or the owner is away and this asks the person first.
+pub async fn take_session_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Path(session_id): Path<String>,
+    Json(request): Json<TakeRequest>,
+) -> impl IntoResponse {
+    if !blazer_core::is_safe_session_id(&session_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid session id" })),
+        )
+            .into_response();
+    }
+    let dir = crate::sessions_dir(&state.config);
+    // A session nobody has on offer — the server restarted under it, or its
+    // computer is away — is adopted from the copy it left here, under the
+    // number that copy carries. That is what makes a take possible at all
+    // after a restart, and what keeps the number going up instead of back to 1.
+    if state.remote.info(&session_id).is_none() {
+        if let Some((info, _)) = crate::sessions::remote_copy_offer(&dir, &session_id) {
+            let epoch = info.owner_epoch;
+            state.remote.adopt_copy(info, epoch);
+        }
+    }
+
+    let outcome = state
+        .remote
+        .take(&session_id, request.confirm, RELEASE_TIMEOUT)
+        .await;
+    // The copy may have just been re-uploaded by the owner that let go, so the
+    // machine and the time are read after the fact.
+    let copy = crate::sessions::remote_copy_offer(&dir, &session_id);
+    let machine = copy.as_ref().map(|(info, _)| info.machine.clone());
+    let uploaded_at = copy.as_ref().and_then(|(_, uploaded_at)| uploaded_at.clone());
+
+    match outcome {
+        TakeOutcome::Taken { epoch } => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "taken": true,
+                "epoch": epoch,
+                "machine": machine,
+                "uploaded_at": uploaded_at,
+            })),
+        )
+            .into_response(),
+        TakeOutcome::NeedsConfirmation { machine: owner_machine } => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "taken": false,
+                "needs_confirmation": true,
+                "machine": owner_machine,
+                "uploaded_at": uploaded_at,
+            })),
+        )
+            .into_response(),
+        TakeOutcome::NoAnswer => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(serde_json::json!({
+                "taken": false,
+                "error": "the session's owner did not let go in time",
+            })),
+        )
+            .into_response(),
+        TakeOutcome::InProgress => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "taken": false,
+                "error": "another computer is already taking this session",
+            })),
+        )
+            .into_response(),
+        TakeOutcome::Unknown => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "no session and no copy with that id",
+            })),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,6 +1207,7 @@ mod tests {
             model: Some("deepseek".into()),
             permission_mode: "chat".into(),
             install_id: "inst-workstation".into(),
+            owner_epoch: 0,
             state,
         }
     }
@@ -1188,6 +1519,153 @@ mod tests {
         assert!(live.list().is_empty());
     }
 
+    // ── Taking the session from another computer (D7) ───────────────────────
+
+    /// The owner is here: it is asked to let go, and the number moves only when
+    /// it answers that it has uploaded what it had. Both halves happen on the
+    /// same socket, in that order, so the copy it sends lands under the number
+    /// that was still its own.
+    #[tokio::test]
+    async fn a_present_owner_is_asked_to_release_and_the_number_moves_after_it_does() {
+        let (registry, mut owner) = registry_with_owner();
+        registry.copy_stored("s1");
+
+        let taking = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry
+                    .take("s1", true, std::time::Duration::from_secs(5))
+                    .await
+            })
+        };
+        match owner.recv().await.expect("the order") {
+            RemoteOwnerCommand::Release { session_id } => assert_eq!(session_id, "s1"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            registry.owner_epoch("s1"),
+            Some(1),
+            "nothing moves until the owner says it has uploaded"
+        );
+
+        assert_eq!(registry.release_done("s1"), Some(2));
+        assert_eq!(
+            taking.await.expect("the take finished"),
+            TakeOutcome::Taken { epoch: 2 }
+        );
+        assert!(
+            !registry.copy_epoch_is_current("s1", 1),
+            "the copy the old owner uploads afterwards is refused"
+        );
+    }
+
+    /// An offer that lost is refused, with the number and the computer that
+    /// hold the session now — never silently re-registered as its owner.
+    #[test]
+    fn an_offer_that_lost_is_told_who_has_the_session() {
+        let (registry, _owner) = registry_with_owner();
+        registry.copy_stored("s1");
+        registry.owner_gone("s1");
+        assert_eq!(registry.take_ownership("s1"), Some(2));
+
+        // The taker announces the number it was given.
+        let mut taker = info(RemoteSessionState::Idle);
+        taker.machine = "portatil".into();
+        taker.install_id = "inst-portatil".into();
+        taker.owner_epoch = 2;
+        let (taker_tx, mut taker_rx) = mpsc::unbounded_channel();
+        assert_eq!(
+            registry.announce(taker, taker_tx),
+            AnnounceOutcome::Accepted { epoch: 2 }
+        );
+
+        // The owner that was away comes back believing it still has number 1.
+        let mut old = info(RemoteSessionState::Idle);
+        old.owner_epoch = 1;
+        let (old_tx, mut old_rx) = mpsc::unbounded_channel();
+        assert_eq!(
+            registry.announce(old, old_tx),
+            AnnounceOutcome::NotOwner {
+                epoch: 2,
+                machine: "portatil".into(),
+            }
+        );
+        // Its connection did not become the session's owner: orders still go
+        // to the computer that took it.
+        assert_eq!(
+            registry.order("s1", ClientMessage::StopGeneration),
+            OrderOutcome::Delivered
+        );
+        assert!(taker_rx.try_recv().is_ok(), "the taker keeps the session");
+        assert!(
+            old_rx.try_recv().is_err(),
+            "nothing reaches the offer that lost"
+        );
+        assert_eq!(registry.list()[0]["machine"], "portatil");
+    }
+
+    /// An owner that is away cannot be asked to let go: the person is told when
+    /// it last uploaded, and without a yes nothing moves.
+    #[tokio::test]
+    async fn an_owner_that_is_away_only_lets_go_with_a_yes() {
+        let (registry, _owner) = registry_with_owner();
+        registry.copy_stored("s1");
+        registry.owner_gone("s1");
+
+        assert_eq!(
+            registry
+                .take("s1", false, std::time::Duration::from_secs(5))
+                .await,
+            TakeOutcome::NeedsConfirmation {
+                machine: "workstation".into(),
+            }
+        );
+        assert_eq!(
+            registry.owner_epoch("s1"),
+            Some(1),
+            "asking is not taking: the number and the copy stay as they were"
+        );
+        assert!(registry.copy_epoch_is_current("s1", 1));
+
+        assert_eq!(
+            registry
+                .take("s1", true, std::time::Duration::from_secs(5))
+                .await,
+            TakeOutcome::Taken { epoch: 2 }
+        );
+        assert!(!registry.copy_epoch_is_current("s1", 1));
+    }
+
+    /// A session nobody knows and no copy of: there is nothing to take.
+    #[tokio::test]
+    async fn taking_a_session_that_is_not_there_answers_so() {
+        let registry = RemoteSessions::new();
+        assert_eq!(
+            registry
+                .take("nadie", true, std::time::Duration::from_secs(5))
+                .await,
+            TakeOutcome::Unknown
+        );
+    }
+
+    /// The owner is connected but never answers (a hung process, a network
+    /// that swallows the frame): the take gives up instead of moving ownership
+    /// behind the back of an owner that may still be writing.
+    #[tokio::test]
+    async fn an_owner_that_does_not_answer_does_not_lose_the_session() {
+        let (registry, _owner) = registry_with_owner();
+        registry.copy_stored("s1");
+
+        assert_eq!(
+            registry
+                .take("s1", true, std::time::Duration::from_millis(50))
+                .await,
+            TakeOutcome::NoAnswer
+        );
+        assert_eq!(registry.owner_epoch("s1"), Some(1));
+        assert!(registry.copy_epoch_is_current("s1", 1));
+    }
+
     /// A `.tar.zst` bundle shaped like the ones the TUI sends: `<id>/…`.
     fn copy_bundle(session_id: &str) -> Vec<u8> {
         use tar::{Builder, Header};
@@ -1287,6 +1765,17 @@ mod tests {
         assert_eq!(rows[0]["origin"], REMOTE_ORIGIN);
         assert_eq!(rows[0]["machine"], "workstation");
         assert_eq!(rows[0]["connected"], false);
+        // Which installation wrote it, that there is a copy at all, and when
+        // it last came up: what another computer's picker needs to list it.
+        assert_eq!(rows[0]["install_id"], "inst-workstation");
+        assert_eq!(rows[0]["has_copy"], true);
+        assert!(
+            rows[0]["uploaded_at"]
+                .as_str()
+                .is_some_and(|when| when.starts_with("20")),
+            "the upload time: {:?}",
+            rows[0]["uploaded_at"]
+        );
 
         // Readable: the watcher gets the conversation the owner left behind.
         let mut watcher = tokio_tungstenite::connect_async(format!(
@@ -1358,6 +1847,10 @@ mod tests {
             .route(
                 "/ws/remote/watch/{session_id}",
                 get(ws_remote_watch_handler),
+            )
+            .route(
+                "/api/remote/take/{session_id}",
+                axum::routing::post(take_session_handler),
             )
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1645,5 +2138,110 @@ mod tests {
                 .all(|row| row["origin"] != REMOTE_ORIGIN),
             "gone from the list once its owner disconnects"
         );
+    }
+
+    /// `/take` with the owner here, over the real socket and the real endpoint:
+    /// the server asks it to let go, the owner uploads what it had and says so,
+    /// and only then does the number move. From that moment its uploads are
+    /// refused, and so is the offer it makes when it comes back believing it
+    /// still owns the session.
+    #[tokio::test]
+    async fn taking_a_session_from_a_connected_owner_moves_it_and_then_refuses_it() {
+        let (addr, state, token, _dir) = live_server().await;
+        let mut owner = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}{REMOTE_OWNER_PATH}?token={token}"
+        ))
+        .await
+        .expect("the owner connects")
+        .0;
+        send(
+            &mut owner,
+            &RemoteOwnerMessage::Announce {
+                session: info(RemoteSessionState::Working),
+            },
+        )
+        .await;
+        let epoch = match next_frame::<RemoteOwnerCommand>(&mut owner).await {
+            RemoteOwnerCommand::Epoch { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(epoch, 1);
+
+        let copy = |epoch: u64| RemoteOwnerMessage::Copy {
+            session_id: "s1".into(),
+            owner_epoch: epoch,
+            machine: "workstation".into(),
+            install_id: "inst-workstation".into(),
+            bundle: blazer_common::remote_session::encode_bundle(&copy_bundle("s1")),
+            messages: vec![ChatMessage::new_user("hola".into())],
+        };
+        send(&mut owner, &copy(epoch)).await;
+        until(|| state.remote.has_copy("s1")).await;
+
+        // The other computer asks for the session.
+        let asking = tokio::spawn({
+            let url = format!("http://{addr}/api/remote/take/s1");
+            let token = token.clone();
+            async move {
+                reqwest::Client::new()
+                    .post(url)
+                    .bearer_auth(token)
+                    .json(&serde_json::json!({ "confirm": false }))
+                    .send()
+                    .await
+                    .expect("the take request")
+                    .json::<serde_json::Value>()
+                    .await
+                    .expect("an answer")
+            }
+        });
+
+        match next_frame::<RemoteOwnerCommand>(&mut owner).await {
+            RemoteOwnerCommand::Release { session_id } => assert_eq!(session_id, "s1"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            state.remote.owner_epoch("s1"),
+            Some(1),
+            "the number does not move until the owner has uploaded and said so"
+        );
+
+        // What the owner had, uploaded under the number that was still its own,
+        // and then its word that it has let go.
+        send(&mut owner, &copy(epoch)).await;
+        send(
+            &mut owner,
+            &RemoteOwnerMessage::Released {
+                session_id: "s1".into(),
+            },
+        )
+        .await;
+
+        let answer = asking.await.expect("the take finished");
+        assert_eq!(answer["taken"], true);
+        assert_eq!(answer["epoch"], 2);
+        assert_eq!(answer["machine"], "workstation");
+
+        // A later upload from the old owner is refused, not written.
+        send(&mut owner, &copy(epoch)).await;
+        match next_frame::<RemoteOwnerCommand>(&mut owner).await {
+            RemoteOwnerCommand::CopyRefused { reason, .. } => {
+                assert_eq!(reason, STALE_OWNER_REASON)
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // And when it comes back offering the session it thinks it still has,
+        // it is told who has it now.
+        let mut back = info(RemoteSessionState::Idle);
+        back.owner_epoch = epoch;
+        send(&mut owner, &RemoteOwnerMessage::Announce { session: back }).await;
+        match next_frame::<RemoteOwnerCommand>(&mut owner).await {
+            RemoteOwnerCommand::NotOwner { epoch, machine, .. } => {
+                assert_eq!(epoch, 2);
+                assert_eq!(machine, "workstation");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

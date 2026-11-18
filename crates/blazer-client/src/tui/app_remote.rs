@@ -85,7 +85,7 @@ impl RemoteControl {
 
 /// What a `/remote` line asked for, once parsed. Pure, so the vocabulary is
 /// pinned by a test instead of by the message it happens to print.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RemoteRequest {
     /// `/remote live` — this session, in memory.
     ThisSession,
@@ -100,7 +100,116 @@ pub(super) enum RemoteRequest {
     /// `/remote keep` — this session, and a copy on the server after each
     /// turn (`/remote live` without one).
     Keep,
+    /// `/remote take [yes]`: take this read-only copy of another computer. The
+    /// yes is only needed when that computer is away.
+    Take { confirm: bool },
+    /// `/remote folder [ruta]`: where to continue a copy whose own folder is
+    /// not on this computer.
+    Folder { path: Option<String> },
     Usage,
+}
+
+/// A session another computer owns, as the server lists it: a copy that can be
+/// brought here, with the name of the computer that has it and when it last
+/// saved it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RemoteCopyRow {
+    pub id: String,
+    pub title: Option<String>,
+    pub machine: String,
+    pub install_id: String,
+    pub uploaded_at: Option<String>,
+    pub workspace: String,
+    pub connected: bool,
+}
+
+/// A copy waiting for the person to say where to continue it here.
+#[derive(Clone, Debug)]
+pub(super) struct PendingRemoteCopy {
+    pub row: RemoteCopyRow,
+    /// A project of this computer with the same name as the one the session
+    /// worked in, when there is one.
+    pub proposed: Option<std::path::PathBuf>,
+}
+
+/// A `/remote take` waiting for the yes that moves a session whose owner is
+/// away.
+#[derive(Clone, Debug)]
+pub(super) struct PendingTake {
+    pub key: String,
+    pub machine: String,
+    pub uploaded_at: Option<String>,
+}
+
+/// Where a session that came from another computer continues here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RemoteFolder {
+    /// The folder it worked in exists on this computer.
+    Here(std::path::PathBuf),
+    /// It does not: ask, proposing a project with the same name when there is
+    /// one. A folder is never created to fit a session.
+    Ask {
+        proposed: Option<std::path::PathBuf>,
+    },
+}
+
+/// What the server answered to a `/take`, read as what happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TakeStep {
+    /// Ownership moved: this computer writes copies under this number now.
+    Taken { epoch: u64 },
+    /// Its owner is away: nothing moved, and the person has to say yes.
+    NeedsYes {
+        machine: String,
+        uploaded_at: Option<String>,
+    },
+    /// The owner is here but did not let go in time.
+    NoAnswer,
+    /// Neither the server nor a copy knows the session.
+    NotACopy,
+    Failed(String),
+}
+
+/// The three answers that matter, out of the endpoint's status and body.
+/// Pure, so the branches are pinned by a test instead of by what happens to
+/// arrive.
+pub(super) fn parse_take_answer(status: u16, body: &serde_json::Value) -> TakeStep {
+    let text = |name: &str| {
+        body.get(name)
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    if (200..300).contains(&status) {
+        return TakeStep::Taken {
+            epoch: body
+                .get("epoch")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(1),
+        };
+    }
+    // Only `needs_confirmation` asks for a yes. A 409 that says something else
+    // is somebody else already taking the session, and that is a failure.
+    if status == 409
+        && body
+            .get("needs_confirmation")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    {
+        let uploaded_at = text("uploaded_at");
+        return TakeStep::NeedsYes {
+            machine: text("machine"),
+            uploaded_at: (!uploaded_at.is_empty()).then_some(uploaded_at),
+        };
+    }
+    if status == 504 {
+        return TakeStep::NoAnswer;
+    }
+    if status == 404 {
+        return TakeStep::NotACopy;
+    }
+    TakeStep::Failed(text("error"))
 }
 
 pub(super) fn parse_remote_request(args: &[&str]) -> RemoteRequest {
@@ -116,6 +225,18 @@ pub(super) fn parse_remote_request(args: &[&str]) -> RemoteRequest {
         ["all"] => RemoteRequest::All,
         ["all", "off"] => RemoteRequest::AllOff,
         ["keep"] => RemoteRequest::Keep,
+        ["take"] => RemoteRequest::Take { confirm: false },
+        // The yes only matters when the other computer is away; the TUI asks
+        // first and this is the answer.
+        ["take", "yes"] | ["take", "si"] | ["take", "sí"] => {
+            RemoteRequest::Take { confirm: true }
+        }
+        ["folder", rest @ ..] => {
+            let path = rest.join(" ").trim().to_string();
+            RemoteRequest::Folder {
+                path: (!path.is_empty()).then_some(path),
+            }
+        }
         _ => RemoteRequest::Usage,
     }
 }
@@ -130,8 +251,567 @@ impl App {
             RemoteRequest::All => self.remote_all_on(),
             RemoteRequest::AllOff => self.remote_all_off(),
             RemoteRequest::Keep => self.remote_offer_kept(),
+            RemoteRequest::Take { confirm } => self.remote_take_command(confirm),
+            RemoteRequest::Folder { path } => self.remote_folder_command(path),
             RemoteRequest::Usage => crate::tr!(self, "cmd-remote-usage").to_string(),
         }
+    }
+
+    /// The copies the picker offers, out of the server's own listing: sessions
+    /// that belong to another computer and have a copy to bring. Pure, so the
+    /// rule is pinned by a test instead of by whatever the server happens to
+    /// send.
+    pub(super) fn remote_copy_rows(
+        listing: &serde_json::Value,
+        our_install: &str,
+        our_machine: &str,
+    ) -> Vec<RemoteCopyRow> {
+        let empty = Vec::new();
+        let rows = listing
+            .get("sessions")
+            .and_then(|sessions| sessions.as_array())
+            .unwrap_or(&empty);
+        let mut out: Vec<RemoteCopyRow> = rows
+            .iter()
+            .filter(|row| row.get("origin").and_then(|o| o.as_str()) == Some("remote"))
+            .filter(|row| row.get("has_copy").and_then(|c| c.as_bool()).unwrap_or(false))
+            .filter(|row| Self::copy_is_another_computers(row, our_install, our_machine))
+            .filter_map(|row| {
+                let text = |name: &str| {
+                    row.get(name)
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                };
+                Some(RemoteCopyRow {
+                    id: text("id")?,
+                    title: text("title"),
+                    machine: text("machine").unwrap_or_default(),
+                    install_id: text("install_id").unwrap_or_default(),
+                    uploaded_at: text("uploaded_at").or_else(|| text("last_updated")),
+                    workspace: text("workspace")
+                        .or_else(|| text("project_dir"))
+                        .unwrap_or_default(),
+                    connected: row
+                        .get("connected")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| b.uploaded_at.cmp(&a.uploaded_at));
+        out
+    }
+
+    /// Whether a listed session belongs to another owner than this process.
+    ///
+    /// The installation is the precise answer: the copy says which one of
+    /// Blazer's installs wrote it, and this one's own copies are already in the
+    /// local list. When the listing does not say, the computer's name is the
+    /// next best thing — and when it says neither, the row is left out rather
+    /// than offered as somebody else's session.
+    fn copy_is_another_computers(
+        row: &serde_json::Value,
+        our_install: &str,
+        our_machine: &str,
+    ) -> bool {
+        let install = row
+            .get("install_id")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim();
+        if !install.is_empty() {
+            return install != our_install;
+        }
+        let machine = row
+            .get("machine")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim();
+        !machine.is_empty() && machine != our_machine
+    }
+
+    /// Ask the server which copies another computer has and keep them for the
+    /// picker. One listing per picker open; failure leaves no rows rather than
+    /// a stale screen.
+    pub(super) fn refresh_remote_copies(&mut self) {
+        let listing = self.remote_server_listing();
+        self.remote_copies = match listing {
+            Some(listing) => Self::remote_copy_rows(
+                &listing,
+                &blazer_common::client_identity::install_id(),
+                &blazer_common::client_identity::machine_name(),
+            ),
+            None => Vec::new(),
+        };
+    }
+
+    /// `/api/sessions` as the server answers it. `None` when there is no server
+    /// configured, or it does not answer: remote copies are an extra on the
+    /// picker, never a reason to fail opening it — which is also why the wait is
+    /// short. A LAN or a Cloudflare tunnel answers in milliseconds; a server
+    /// that is away must not hold the picker shut.
+    fn remote_server_listing(&self) -> Option<serde_json::Value> {
+        let (url, token) = self.remote_endpoint()?;
+        let base = blazer_common::normalize_http_base_url(&url);
+        let client = crate::server_agent::http_client(Some(&token));
+        crate::server_agent::block_on(async move {
+            let res = client
+                .get(format!("{base}/api/sessions"))
+                .timeout(std::time::Duration::from_secs(3))
+                .send()
+                .await
+                .ok()?;
+            if !res.status().is_success() {
+                return None;
+            }
+            res.json::<serde_json::Value>().await.ok()
+        })
+    }
+
+    /// Where a session that came from another computer continues here: the
+    /// folder it worked in when it exists, and otherwise a question — with a
+    /// project of this computer that has the same name as the proposal. It
+    /// never invents a folder.
+    pub(super) fn remote_session_folder(
+        remote_workspace: &str,
+        known_projects: &[std::path::PathBuf],
+    ) -> RemoteFolder {
+        let remote_workspace = remote_workspace.trim();
+        if remote_workspace.is_empty() {
+            return RemoteFolder::Ask { proposed: None };
+        }
+        let path = std::path::PathBuf::from(remote_workspace);
+        if path.is_dir() {
+            return RemoteFolder::Here(path);
+        }
+        let name = path.file_name();
+        let proposed = name.and_then(|name| {
+            known_projects
+                .iter()
+                .find(|candidate| candidate.is_dir() && candidate.file_name() == Some(name))
+                .cloned()
+        });
+        RemoteFolder::Ask { proposed }
+    }
+
+    /// `/remote folder [ruta]`: where to continue a copy whose own folder is
+    /// not on this computer. With no path it takes the proposal; a path is
+    /// checked to exist and is never created.
+    fn remote_folder_command(&mut self, path: Option<String>) -> String {
+        let Some(pending) = self.pending_remote_copy.clone() else {
+            return crate::tr!(self, "remote-copy-nothing-pending").to_string();
+        };
+        let folder = match path {
+            Some(path) => std::path::PathBuf::from(path.trim()),
+            None => match pending.proposed.clone() {
+                Some(proposed) => proposed,
+                // Nothing to propose: the question stands, unanswered.
+                None => {
+                    let text = crate::tr!(
+                        self,
+                        "remote-copy-ask-folder",
+                        folder = pending.row.workspace.clone()
+                    )
+                    .to_string();
+                    return text;
+                }
+            },
+        };
+        if !folder.is_dir() {
+            return crate::tr!(
+                self,
+                "remote-copy-folder-missing",
+                folder = folder.display().to_string()
+            )
+            .to_string();
+        }
+        self.pending_remote_copy = None;
+        let row = pending.row;
+        crate::server_agent::block_on(async move {
+            self.open_remote_copy(&row, Some(folder)).await
+        })
+    }
+
+    /// `/remote take [yes]`: this read-only copy becomes this computer's
+    /// session.
+    ///
+    /// The server asks its owner to let go. With the owner away there is nobody
+    /// to ask, so the first `/remote take` only says who has it and since when;
+    /// nothing moves until `/remote take yes`.
+    fn remote_take_command(&mut self, confirm: bool) -> String {
+        let Some(key) = self.active_session_id.clone() else {
+            return crate::tr!(self, "remote-take-nothing").to_string();
+        };
+        let Some(machine) = self
+            .sessions
+            .get(&key)
+            .filter(|session| session.read_only)
+            .and_then(|session| session.remote_machine.clone())
+        else {
+            return crate::tr!(self, "remote-take-not-a-copy").to_string();
+        };
+        let Some(id) = self.active_disk_session_id() else {
+            return crate::tr!(self, "remote-take-nothing").to_string();
+        };
+        let Some((url, token)) = self.remote_endpoint() else {
+            return crate::tr!(self, "cmd-remote-no-server").to_string();
+        };
+        let base = blazer_common::normalize_http_base_url(&url);
+        let client = crate::server_agent::http_client(Some(&token));
+        let endpoint = format!("{base}/api/remote/take/{id}");
+        let answer = crate::server_agent::block_on(async move {
+            client
+                .post(&endpoint)
+                .json(&serde_json::json!({ "confirm": confirm }))
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+                .map_err(|error| error.to_string())
+        });
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(error) => {
+                return crate::tr!(self, "remote-take-failed", error = error).to_string()
+            }
+        };
+        let status = answer.status();
+        let body: serde_json::Value = crate::server_agent::block_on(async move {
+            answer.json::<serde_json::Value>().await.unwrap_or_default()
+        });
+
+        match parse_take_answer(status.as_u16(), &body) {
+            TakeStep::Taken { epoch } => {
+                // The session is this computer's now: it is written here like
+                // any other, and offered to the web under the number that just
+                // moved.
+                if let Some(session) = self.sessions.get_mut(&key) {
+                    session.read_only = false;
+                    session.remote_machine = None;
+                }
+                let sessions_dir = self
+                    .sessions
+                    .get(&key)
+                    .and_then(|session| session.session.as_ref())
+                    .and_then(|entry| entry.project_dir.clone())
+                    .map(|dir| Self::sessions_dir_for_workspace(std::path::Path::new(&dir)))
+                    .unwrap_or_else(Self::local_sessions_dir);
+                self.claim_session_owner(&key, &sessions_dir, false).ok();
+                self.remote.epoch.insert(key.clone(), epoch);
+                // The question, if there was one, is answered.
+                self.pending_take = None;
+                // Its owner uploaded what it had a moment before letting go:
+                // bring it again, or the last of that computer's work would be
+                // missing here.
+                self.refresh_remote_copy(&key);
+                // And it is offered with a copy from now on: the next computer
+                // that takes it must find what happens here.
+                let _ = self.remote_offer(&key, true);
+                self.save_history();
+                crate::tr!(self, "remote-take-taken", epoch = epoch.to_string()).to_string()
+            }
+            TakeStep::NeedsYes {
+                machine: owner_machine,
+                uploaded_at,
+            } => {
+                // Nothing has moved: the server wants the person's yes, said
+                // here because the other computer cannot be asked.
+                let owner_machine = if owner_machine.trim().is_empty() {
+                    machine.clone()
+                } else {
+                    owner_machine
+                };
+                self.pending_take = Some(PendingTake {
+                    key,
+                    machine: owner_machine.clone(),
+                    uploaded_at: uploaded_at.clone(),
+                });
+                match uploaded_at {
+                    Some(uploaded_at) => crate::tr!(
+                        self,
+                        "remote-take-away",
+                        machine = owner_machine,
+                        uploaded_at = uploaded_at
+                    )
+                    .to_string(),
+                    None => {
+                        crate::tr!(self, "remote-take-away-no-date", machine = owner_machine)
+                            .to_string()
+                    }
+                }
+            }
+            TakeStep::NoAnswer => {
+                crate::tr!(self, "remote-take-no-answer", machine = machine).to_string()
+            }
+            TakeStep::NotACopy => crate::tr!(self, "remote-take-not-a-copy").to_string(),
+            TakeStep::Failed(error) => {
+                crate::tr!(self, "remote-take-failed", error = error).to_string()
+            }
+        }
+    }
+
+    /// The copy's bytes, from the server's own export endpoint — the same
+    /// archive the sync modal pulls, so the folder here is an ordinary session.
+    async fn download_remote_copy(&self, id: &str) -> std::result::Result<Vec<u8>, String> {
+        let Some((url, token)) = self.remote_endpoint() else {
+            return Err(crate::tr!(self, "cmd-remote-no-server").to_string());
+        };
+        let base = blazer_common::normalize_http_base_url(&url);
+        let client = crate::server_agent::http_client(Some(&token));
+        let answer = client
+            .get(format!("{base}/api/sessions/{id}/export"))
+            .timeout(std::time::Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !answer.status().is_success() {
+            return Err(answer.status().to_string());
+        }
+        answer
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Bring an open copy up to date with what the server holds now. Used after
+    /// a take: the owner that let go uploaded what it had just before, and
+    /// without this the last of that computer's work would be missing here.
+    fn refresh_remote_copy(&mut self, key: &str) {
+        let Some((id, project_dir)) = self.sessions.get(key).and_then(|session| {
+            session
+                .session
+                .as_ref()
+                .map(|entry| (entry.id.clone(), entry.project_dir.clone()))
+        }) else {
+            return;
+        };
+        let sessions_dir = project_dir
+            .map(|dir| Self::sessions_dir_for_workspace(std::path::Path::new(&dir)))
+            .unwrap_or_else(Self::local_sessions_dir);
+        let Ok(data) = crate::server_agent::block_on(self.download_remote_copy(&id)) else {
+            return;
+        };
+        if crate::tui::session_sync::extract_bundle(&sessions_dir, &data).is_err() {
+            return;
+        }
+        if let Ok(Some((_, messages))) = blazer_core::load_protocol_session(&sessions_dir, &id) {
+            if let Some(session) = self.sessions.get_mut(key) {
+                session.messages = messages;
+                session.scroll_offset = usize::MAX;
+            }
+        }
+    }
+
+    /// Bring a copy of another computer's session here and open it, read-only.
+    ///
+    /// `folder` is the one the person chose when the session's own is not on
+    /// this computer. Without one the folder question is asked first, and this
+    /// returns that question: nothing is downloaded, and no folder is created.
+    pub(super) async fn open_remote_copy(
+        &mut self,
+        row: &RemoteCopyRow,
+        folder: Option<std::path::PathBuf>,
+    ) -> String {
+        let folder = match folder {
+            Some(folder) if folder.is_dir() => folder,
+            Some(folder) => {
+                return crate::tr!(
+                    self,
+                    "remote-copy-folder-missing",
+                    folder = folder.display().to_string()
+                )
+                .to_string()
+            }
+            None => match Self::remote_session_folder(&row.workspace, &self.known_projects()) {
+                RemoteFolder::Here(folder) => folder,
+                RemoteFolder::Ask { proposed } => {
+                    self.pending_remote_copy = Some(PendingRemoteCopy {
+                        row: row.clone(),
+                        proposed: proposed.clone(),
+                    });
+                    return match proposed {
+                        Some(proposed) => crate::tr!(
+                            self,
+                            "remote-copy-ask-folder-proposed",
+                            folder = row.workspace.clone(),
+                            proposed = proposed.display().to_string()
+                        )
+                        .to_string(),
+                        None => crate::tr!(
+                            self,
+                            "remote-copy-ask-folder",
+                            folder = row.workspace.clone()
+                        )
+                        .to_string(),
+                    };
+                }
+            },
+        };
+
+        // The folder the session continues in decides where it is unpacked:
+        // the same way any other session of that project is stored.
+        let sessions_dir = Self::sessions_dir_for_workspace(&folder);
+        let id = row.id.clone();
+
+        // Something with this id is already here — this computer used to own
+        // the session, most likely. Downloading the other copy over it would
+        // wipe the steps that never left here, and two histories must never
+        // mix: open what is here, read-only, and let the person decide.
+        if blazer_core::session_dir(&sessions_dir, &id).is_dir() {
+            let now = chrono::Utc::now().to_rfc3339();
+            let entry = SessionIndexEntry {
+                id: id.clone(),
+                title: row.title.clone(),
+                preview: None,
+                project_dir: Some(folder.display().to_string()),
+                agent_slug: None,
+                model: None,
+                provider_id: None,
+                parent_session_id: None,
+                origin: Some(blazer_common::remote_session::REMOTE_ORIGIN.to_string()),
+                created_at: now.clone(),
+                last_updated: row.uploaded_at.clone().unwrap_or(now),
+            };
+            if let Err(error) = self.load_remote_copy_session(&entry, &sessions_dir, &row.machine)
+            {
+                return crate::tr!(self, "remote-copy-open-failed", error = error.to_string())
+                    .to_string();
+            }
+            return crate::tr!(
+                self,
+                "remote-copy-local-kept",
+                machine = row.machine.clone()
+            )
+            .to_string();
+        }
+
+        let data = match self.download_remote_copy(&id).await {
+            Ok(data) => data,
+            Err(error) => {
+                return crate::tr!(
+                    self,
+                    "remote-copy-download-failed",
+                    machine = row.machine.clone(),
+                    error = error
+                )
+                .to_string()
+            }
+        };
+
+        // The folder the session continues in decides where it is unpacked:
+        // the same way any other session of that project is stored.
+        if let Err(error) = crate::tui::session_sync::extract_bundle(&sessions_dir, &data) {
+            return crate::tr!(self, "remote-copy-open-failed", error = error.to_string())
+                .to_string();
+        }
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let entry = SessionIndexEntry {
+            id: id.clone(),
+            title: row.title.clone(),
+            preview: None,
+            project_dir: Some(folder.display().to_string()),
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: Some(
+                blazer_common::remote_session::REMOTE_ORIGIN.to_string(),
+            ),
+            created_at: now.clone(),
+            last_updated: row.uploaded_at.clone().unwrap_or(now),
+        };
+        if let Err(error) = self.load_remote_copy_session(&entry, &sessions_dir, &row.machine) {
+            return crate::tr!(self, "remote-copy-open-failed", error = error.to_string())
+                .to_string();
+        }
+
+        match &row.uploaded_at {
+            Some(uploaded_at) => crate::tr!(
+                self,
+                "remote-copy-opened",
+                machine = row.machine.clone(),
+                uploaded = uploaded_at.clone()
+            )
+            .to_string(),
+            None => crate::tr!(self, "remote-copy-opened-no-date", machine = row.machine.clone())
+                .to_string(),
+        }
+    }
+
+    /// Open a brought copy as a read-only session: no owner lock, no resume
+    /// recap (that would call a model for a session this computer does not
+    /// own), and the transcript the copy carries.
+    fn load_remote_copy_session(
+        &mut self,
+        entry: &SessionIndexEntry,
+        sessions_dir: &std::path::Path,
+        machine: &str,
+    ) -> anyhow::Result<()> {
+        let Some((session, messages)) = blazer_core::load_protocol_session(sessions_dir, &entry.id)?
+        else {
+            anyhow::bail!("the copy carries no transcript");
+        };
+        let switching_away = self
+            .active_session()
+            .and_then(|state| state.session.as_ref())
+            .is_some_and(|current| current.id != entry.id);
+        if switching_away {
+            self.save_history();
+        }
+        let key = entry.id.clone();
+        let mut state = TuiSessionState::new(key.clone());
+        state.mode = session.mode.clone();
+        state.model = entry.model.clone();
+        state.provider_id = entry.provider_id.clone();
+        state.model_pair_pending = false;
+        state.messages = messages;
+        state.scroll_offset = usize::MAX;
+        state.read_only = true;
+        state.remote_machine = Some(machine.to_string());
+        state.session = Some(SessionIndexEntry {
+            id: entry.id.clone(),
+            title: Some(session.name.clone()),
+            preview: entry.preview.clone(),
+            project_dir: entry.project_dir.clone(),
+            agent_slug: None,
+            model: entry.model.clone(),
+            provider_id: entry.provider_id.clone(),
+            parent_session_id: None,
+            origin: Some(
+                blazer_common::remote_session::REMOTE_ORIGIN.to_string(),
+            ),
+            created_at: entry.created_at.clone(),
+            last_updated: entry.last_updated.clone(),
+        });
+        self.sessions.insert(key.clone(), state);
+        self.active_session_id = Some(key);
+        self.status = AppStatus::Ready;
+        Ok(())
+    }
+
+    /// The projects this computer knows: the one it is in, and those the
+    /// session indexes remember. What "a project with the same name" is looked
+    /// up in.
+    pub(super) fn known_projects(&self) -> Vec<std::path::PathBuf> {
+        let mut projects = vec![Self::current_workspace_dir()];
+        for dir in Self::all_known_session_dirs() {
+            let Ok(entries) = blazer_core::load_session_index_in_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let Some(project_dir) = entry.project_dir else {
+                    continue;
+                };
+                let project_dir = std::path::PathBuf::from(project_dir);
+                if project_dir.is_dir() && !projects.contains(&project_dir) {
+                    projects.push(project_dir);
+                }
+            }
+        }
+        projects
     }
 
     fn remote_status_text(&self) -> String {
@@ -351,6 +1031,7 @@ impl App {
             // `yolo` session labelled «Chat» was drawing the wrong switches.
             permission_mode: session.mode.clone(),
             install_id: blazer_common::client_identity::install_id(),
+            owner_epoch: self.remote.epoch.get(key).copied().unwrap_or(0),
             state: Self::remote_state_of(session),
         })
     }
@@ -632,8 +1313,111 @@ impl App {
                     }
                 }
                 RemoteOwnerCommand::Pong => {}
+                // Another computer is taking the session (`/take`): let go of
+                // it as the web's stop would, upload what there is, and answer.
+                RemoteOwnerCommand::Release { session_id } => {
+                    self.remote_let_go(&session_id);
+                }
+                // This offer lost the session to another computer while this
+                // process was away: read-only here from now on.
+                RemoteOwnerCommand::NotOwner {
+                    session_id,
+                    epoch,
+                    machine,
+                } => {
+                    self.remote_lost_ownership(&session_id, epoch, &machine);
+                }
             }
         }
+    }
+
+    /// The server asks this owner to let go: another computer is taking the
+    /// session. The turn is stopped as Esc stops it, what there is goes up, and
+    /// then this window says it has let go — in that order, on one socket, so
+    /// the copy lands under the number that is still this owner's.
+    fn remote_let_go(&mut self, announced_id: &str) {
+        let Some(key) = self.remote_key_for(announced_id) else {
+            return;
+        };
+        if self
+            .sessions
+            .get(&key)
+            .is_some_and(|session| session.is_agent_running)
+        {
+            self.switch_to_session_key(&key);
+            self.abandon_active_turn();
+        }
+        self.remote_upload_copy_then_release(&key);
+        // From here this window reads it: the work continues on the computer
+        // that asked for it.
+        if let Some(session) = self.sessions.get_mut(&key) {
+            session.read_only = true;
+            session.remote_machine = None;
+        }
+        // Not offered any more, and no `Gone`: the server keeps the session and
+        // its copy for the computer that took it.
+        self.remote.offered.remove(&key);
+        let text = crate::tr!(self, "remote-released").to_string();
+        self.push_system_message(text);
+    }
+
+    /// This offer lost: ownership moved while this process was away. The
+    /// session is read-only here now, and what never made it to the server is
+    /// offered as a session of its own — the two histories never mix.
+    fn remote_lost_ownership(&mut self, announced_id: &str, epoch: u64, machine: &str) {
+        let Some(key) = self.remote_key_for(announced_id) else {
+            return;
+        };
+        if let Some(session) = self.sessions.get_mut(&key) {
+            session.read_only = true;
+            session.remote_machine = Some(machine.to_string());
+        }
+        self.remote.offered.remove(&key);
+        self.remote.epoch.insert(key, epoch);
+        let text = crate::tr!(self, "remote-lost-ownership", machine = machine).to_string();
+        self.push_system_message(text);
+    }
+
+    fn remote_key_for(&self, announced_id: &str) -> Option<String> {
+        self.remote
+            .offered
+            .iter()
+            .find(|(_, offered)| offered.id == announced_id)
+            .map(|(key, _)| key.clone())
+    }
+
+    /// Upload the copy as it stands and then say this owner has let go. The two
+    /// frames are queued by the same task, so the copy is written under the
+    /// number that is still this owner's when the server reads the answer.
+    fn remote_upload_copy_then_release(&mut self, key: &str) {
+        let Some(offered) = self.remote.offered.get(key).cloned() else {
+            return;
+        };
+        let Some(sender) = self.remote.link.as_ref().map(|link| link.sender()) else {
+            return;
+        };
+        let dir = self.remote_session_dir(key);
+        let messages = self
+            .sessions
+            .get(key)
+            .map(|session| Self::remote_snapshot_of(&session.messages))
+            .unwrap_or_default();
+        let epoch = self.remote.epoch.get(key).copied().unwrap_or(1);
+        let session_id = offered.id;
+        let machine = blazer_common::client_identity::machine_name();
+        let install_id = blazer_common::client_identity::install_id();
+        tokio::task::spawn_blocking(move || {
+            // A session that was never saved has no folder to pack; the answer
+            // still has to travel, or the other computer waits for nothing.
+            if let Some(bundle) = dir.as_ref().and_then(|dir| {
+                crate::tui::session_sync::build_bundle(dir, &[session_id.clone()])
+                    .ok()
+                    .filter(|bundle| !bundle.is_empty())
+            }) {
+                sender.send_copy(&session_id, epoch, &machine, &install_id, bundle, messages);
+            }
+            sender.send_released(&session_id);
+        });
     }
 
     /// Send the session's copy to the server: the folder, packed, and the
@@ -950,6 +1734,467 @@ mod tests {
     use super::*;
     use blazer_common::remote_session::RemoteSessionState;
 
+    /// The server's listing, as the picker reads it: copies of another
+    /// computer's sessions, and nothing else.
+    #[test]
+    fn only_other_computers_copies_come_to_the_picker() {
+        let listing = serde_json::json!({ "sessions": [
+            { "id": "local", "origin": null, "title": "mía" },
+            { "id": "mismo", "origin": "remote", "machine": "este-pc",
+              "install_id": "inst-aqui", "has_copy": true,
+              "uploaded_at": "2026-11-18T10:00:00Z" },
+            // This installation's own copy: it is in the local list already.
+            { "id": "sin-copia", "origin": "remote", "machine": "workstation",
+              "install_id": "inst-otra", "has_copy": false },
+            { "id": "workstation-viva", "origin": "remote", "machine": "workstation",
+              "install_id": "inst-otra", "has_copy": true, "connected": true,
+              "uploaded_at": "2026-11-18T09:00:00Z", "title": "Arreglar el build",
+              "workspace": "/w", "state": "working" },
+            { "id": "portatil", "origin": "remote", "machine": "portatil",
+              "has_copy": true, "uploaded_at": "2026-11-17T08:00:00Z",
+              "title": "Otra", "workspace": "/x" },
+            // Another installation on this same machine is still another
+            // owner: it is not written from here.
+            { "id": "otra-inst", "origin": "remote", "machine": "este-pc",
+              "install_id": "inst-otra-2", "has_copy": true,
+              "uploaded_at": "2026-11-16T08:00:00Z" },
+            // Nothing says whose it is: guessing would put somebody else's
+            // session on this list as if it were ours to bring.
+            { "id": "sin-datos", "origin": "remote", "has_copy": true },
+        ]});
+
+        let rows = App::remote_copy_rows(&listing, "inst-aqui", "este-pc");
+
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["workstation-viva", "portatil", "otra-inst"]);
+        let live = &rows[0];
+        assert_eq!(live.machine, "workstation");
+        assert!(live.connected);
+        assert_eq!(live.uploaded_at.as_deref(), Some("2026-11-18T09:00:00Z"));
+        assert_eq!(live.title.as_deref(), Some("Arreglar el build"));
+        assert_eq!(live.workspace, "/w");
+        assert!(!rows[1].connected, "no owner connected is not an error");
+    }
+
+    /// The folder a session that came from another computer continues in here:
+    /// its own when it exists, otherwise the question — with a project of this
+    /// computer that has the same name as the proposal. Nothing is created.
+    #[test]
+    fn a_folder_that_is_not_here_is_asked_about_never_created() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let blazer = home.path().join("proyectos/blazer");
+        std::fs::create_dir_all(&blazer).expect("the same project");
+        let known = vec![blazer.clone(), home.path().join("proyectos/otra")];
+
+        // The session's own folder is here: nothing to ask.
+        assert!(matches!(
+            App::remote_session_folder(&blazer.display().to_string(), &known),
+            RemoteFolder::Here(ref folder) if folder == &blazer
+        ));
+
+        // It is not, but this computer has a project with the same name.
+        match App::remote_session_folder("/otra-casa/proyectos/blazer", &known) {
+            RemoteFolder::Ask { proposed } => assert_eq!(proposed.as_deref(), Some(blazer.as_path())),
+            other => panic!("{other:?}"),
+        }
+
+        // Neither: ask, with nothing to propose, and create nothing.
+        let missing = home.path().join("por-venir");
+        match App::remote_session_folder("/otra-casa/proyectos/nada", &known) {
+            RemoteFolder::Ask { proposed } => assert!(proposed.is_none()),
+            other => panic!("{other:?}"),
+        }
+        assert!(!missing.exists());
+        assert!(!home.path().join("proyectos/nada").exists());
+
+        // A session that never recorded a folder is the same question.
+        assert!(matches!(
+            App::remote_session_folder("  ", &known),
+            RemoteFolder::Ask { proposed: None }
+        ));
+    }
+
+    /// The three answers `/take` can get, and what each one means: taken,
+    /// "its owner is away, do you want to go ahead", or nothing changed.
+    #[test]
+    fn the_answer_to_a_take_says_which_of_the_three_it_is() {
+        assert_eq!(
+            parse_take_answer(200, &serde_json::json!({ "taken": true, "epoch": 2 })),
+            TakeStep::Taken { epoch: 2 }
+        );
+        assert_eq!(
+            parse_take_answer(
+                409,
+                &serde_json::json!({
+                    "needs_confirmation": true,
+                    "machine": "workstation",
+                    "uploaded_at": "2026-11-18T16:02:00Z"
+                })
+            ),
+            TakeStep::NeedsYes {
+                machine: "workstation".into(),
+                uploaded_at: Some("2026-11-18T16:02:00Z".into()),
+            }
+        );
+        // Away, and with no record of when it last uploaded.
+        assert_eq!(
+            parse_take_answer(
+                409,
+                &serde_json::json!({ "needs_confirmation": true, "machine": "workstation" })
+            ),
+            TakeStep::NeedsYes {
+                machine: "workstation".into(),
+                uploaded_at: None,
+            }
+        );
+        // A different 409 is not a question: somebody else is taking it.
+        assert_eq!(
+            parse_take_answer(
+                409,
+                &serde_json::json!({
+                    "error": "another computer is already taking this session"
+                })
+            ),
+            TakeStep::Failed("another computer is already taking this session".into())
+        );
+        assert_eq!(
+            parse_take_answer(504, &serde_json::json!({})),
+            TakeStep::NoAnswer
+        );
+        assert_eq!(
+            parse_take_answer(404, &serde_json::json!({})),
+            TakeStep::NotACopy
+        );
+        assert_eq!(
+            parse_take_answer(500, &serde_json::json!({ "error": "boom" })),
+            TakeStep::Failed("boom".into())
+        );
+    }
+
+    /// An owner that is here lets go: the turn is stopped as Esc stops it, the
+    /// session stops being offered, and this window only reads it from then on.
+    #[tokio::test]
+    async fn a_release_stops_the_turn_and_leaves_the_session_read_only() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        let (tx, mut host) = tokio::sync::mpsc::unbounded_channel();
+        if let Some(session) = app.sessions.get_mut(&key) {
+            session.agent_host_tx = Some(tx);
+            session.is_agent_running = true;
+        }
+        app.remote.offered.insert(
+            key.clone(),
+            Offered {
+                id: key.clone(),
+                keep: true,
+            },
+        );
+
+        app.remote_let_go(&key);
+
+        assert!(
+            matches!(host.try_recv(), Ok(HostMessage::Cancel)),
+            "the turn is cut, as Esc cuts it"
+        );
+        assert!(!app.remote.is_offered(&key), "it is not offered any more");
+        let session = &app.sessions[&key];
+        assert!(session.read_only, "this window only reads it now");
+        assert!(session.remote_machine.is_none());
+    }
+
+    /// The owner that comes back after somebody else took the session: it is
+    /// read-only here, says which computer has it, and stops being offered.
+    /// What never left this computer is offered as a session of its own.
+    #[test]
+    fn a_lost_session_is_read_only_and_says_which_computer_has_it() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let key = app.active_session_id.clone().expect("a session");
+        app.remote.offered.insert(
+            key.clone(),
+            Offered {
+                id: key.clone(),
+                keep: true,
+            },
+        );
+
+        app.remote_lost_ownership(&key, 2, "portatil");
+
+        assert!(!app.remote.is_offered(&key));
+        let session = &app.sessions[&key];
+        assert!(session.read_only);
+        assert_eq!(session.remote_machine.as_deref(), Some("portatil"));
+        assert_eq!(app.remote.epoch.get(&key), Some(&2));
+        let said = session
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(said.contains("portatil"), "{said}");
+        assert!(
+            said.contains("/session fork"),
+            "the unsent work is offered as a new session: {said}"
+        );
+    }
+
+    /// A copy brought from another computer opens read-only, says which
+    /// computer it is from, and does not claim the session: no owner lock, so
+    /// it cannot start writing here by accident.
+    #[test]
+    fn a_brought_copy_opens_read_only_and_names_its_computer() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = "copia-de-workstation";
+        let mut store = blazer_core::SessionStore::new_in_dir(dir.path(), id).expect("store");
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "desde la workstation".to_string(),
+                ts: "2026-11-18T10:00:00Z".to_string(),
+                kind: None,
+            })
+            .expect("append");
+        drop(store);
+
+        let entry = SessionIndexEntry {
+            id: id.to_string(),
+            title: Some("La de la workstation".into()),
+            preview: None,
+            project_dir: Some("/otra-casa/proyectos/blazer".into()),
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: Some(blazer_common::remote_session::REMOTE_ORIGIN.to_string()),
+            created_at: "2026-11-18T10:00:00Z".into(),
+            last_updated: "2026-11-18T10:00:00Z".into(),
+        };
+        let mut app = App::default();
+        app.load_remote_copy_session(&entry, dir.path(), "workstation")
+            .expect("the copy opens");
+
+        let session = app.active_session().expect("the copy is on screen");
+        assert!(session.read_only);
+        assert_eq!(session.remote_machine.as_deref(), Some("workstation"));
+        assert!(session.owner_lock.is_none(), "the lock is the owner's");
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.messages[0].content, "desde la workstation");
+        assert!(!session.is_agent_running);
+        assert!(
+            app.pending_take.is_none(),
+            "opening is not taking: nothing has moved"
+        );
+    }
+
+    /// A copy whose folder is not on this computer stops at the question: no
+    /// transcript is written anywhere and no folder appears.
+    #[tokio::test]
+    async fn a_copy_with_no_folder_here_asks_and_writes_nothing() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let row = RemoteCopyRow {
+            id: "copia".into(),
+            title: Some("La de la workstation".into()),
+            machine: "workstation".into(),
+            install_id: "inst-workstation".into(),
+            uploaded_at: Some("2026-11-18T10:00:00Z".into()),
+            workspace: "/otra-casa/proyectos/blazer".into(),
+            connected: false,
+        };
+
+        let said = app.open_remote_copy(&row, None).await;
+        assert!(said.contains("/remote folder"), "{said}");
+        assert!(app.pending_remote_copy.is_some(), "the question is open");
+        assert!(!std::path::Path::new("/otra-casa/proyectos/blazer").exists());
+
+        // A folder that does not exist is refused outright, and still nothing
+        // is created.
+        let nowhere = std::path::PathBuf::from("/otra-casa/proyectos");
+        let said = app.open_remote_copy(&row, Some(nowhere.clone())).await;
+        assert!(said.contains("no existe"), "{said}");
+        assert!(!nowhere.exists());
+    }
+
+    /// The old owner that comes back to a session somebody else took: what is
+    /// still here is opened read-only and the server's copy is NOT unpacked
+    /// over it, so the steps that never uploaded survive to be forked.
+    #[tokio::test]
+    async fn what_never_uploaded_is_not_overwritten_by_the_servers_copy() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let project = tempfile::tempdir().expect("tempdir");
+        let id = "la-de-aqui";
+        let sessions_dir = App::sessions_dir_for_workspace(project.path());
+        let mut store =
+            blazer_core::SessionStore::new_in_dir(&sessions_dir, id).expect("a local session");
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "esto no llegó a subirse".to_string(),
+                ts: "2026-11-18T10:00:00Z".to_string(),
+                kind: None,
+            })
+            .expect("append");
+        drop(store);
+
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let row = RemoteCopyRow {
+            id: id.into(),
+            title: Some("La de aquí".into()),
+            machine: "portatil".into(),
+            install_id: "inst-portatil".into(),
+            uploaded_at: Some("2026-11-18T11:00:00Z".into()),
+            workspace: project.path().display().to_string(),
+            connected: false,
+        };
+
+        // No server is configured, and none is needed: this path must not
+        // download anything.
+        let said = app.open_remote_copy(&row, Some(project.path().to_path_buf())).await;
+        assert!(said.contains("/session fork"), "{said}");
+        let session = app.active_session().expect("the local copy is open");
+        assert!(session.read_only);
+        assert_eq!(session.remote_machine.as_deref(), Some("portatil"));
+        assert!(
+            session
+                .messages
+                .iter()
+                .any(|message| message.content == "esto no llegó a subirse"),
+            "what never uploaded is still here"
+        );
+
+        // And it can be kept: `/session fork` writes it as a session of this
+        // computer, with a new id, leaving the lost one exactly as it was.
+        let said = app.fork_session_in(&sessions_dir, Some("lo que no subió"));
+        let kept = app.active_disk_session_id().expect("the new session");
+        assert_ne!(kept, id);
+        assert!(said.contains("lo que no subió"), "{said}");
+        let kept_state = app.active_session().expect("the fork is open");
+        assert!(!kept_state.read_only, "the new one is ours");
+        assert!(kept_state
+            .messages
+            .iter()
+            .any(|message| message.content == "esto no llegó a subirse"));
+        let lost = &app.sessions[id];
+        assert!(lost.read_only, "the lost one is still read-only");
+        assert_eq!(
+            lost.messages.len(),
+            1,
+            "and was not mixed with the new session"
+        );
+    }
+
+    /// A release goes up in the order the server needs: the copy first, under
+    /// the number that is still this owner's, and then the word that it has let
+    /// go. The two frames travel on the one socket the link already has.
+    #[tokio::test]
+    async fn letting_go_uploads_the_copy_before_saying_it_has_let_go() {
+        use futures::StreamExt;
+
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a test port");
+        let port = listener.local_addr().expect("address").port();
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("the link connects");
+            let mut socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("the upgrade");
+            while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) =
+                socket.next().await
+            {
+                let frame: blazer_common::remote_session::RemoteOwnerMessage =
+                    serde_json::from_str(&text).expect("a frame");
+                match frame {
+                    blazer_common::remote_session::RemoteOwnerMessage::Copy {
+                        owner_epoch, ..
+                    } => {
+                        let _ = seen_tx.send(format!("copy:{owner_epoch}"));
+                    }
+                    blazer_common::remote_session::RemoteOwnerMessage::Released {
+                        session_id,
+                    } => {
+                        let _ = seen_tx.send(format!("released:{session_id}"));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        let id = app.active_disk_session_id().expect("an id");
+        // A session that has been saved once: there is a folder to pack.
+        let sessions_dir = App::local_sessions_dir();
+        std::fs::create_dir_all(blazer_core::session_dir(&sessions_dir, &id))
+            .expect("a saved session");
+        std::fs::write(
+            blazer_core::session_file_path(&sessions_dir, &id),
+            "{\"type\":\"user\",\"content\":\"hola\"}\n",
+        )
+        .expect("a transcript");
+        if let Some(session) = app.sessions.get_mut(&key) {
+            session.session = Some(SessionIndexEntry {
+                id: id.clone(),
+                title: Some("La de aquí".into()),
+                preview: None,
+                project_dir: Some(App::current_workspace_dir().display().to_string()),
+                agent_slug: None,
+                model: None,
+                provider_id: None,
+                parent_session_id: None,
+                origin: None,
+                created_at: String::new(),
+                last_updated: String::new(),
+            });
+        }
+        app.remote.link = Some(crate::remote_link::RemoteLink::connect(
+            &format!("http://127.0.0.1:{port}"),
+            "token",
+        ));
+        app.remote.offered.insert(
+            key.clone(),
+            Offered {
+                id: id.clone(),
+                keep: true,
+            },
+        );
+        app.remote.epoch.insert(key.clone(), 3);
+
+        app.remote_upload_copy_then_release(&key);
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(15), seen.recv())
+            .await
+            .expect("the copy arrives")
+            .expect("the fake server is running");
+        let second = tokio::time::timeout(std::time::Duration::from_secs(15), seen.recv())
+            .await
+            .expect("the answer arrives")
+            .expect("the fake server is running");
+        assert_eq!(first, "copy:3", "the copy is written under the number held");
+        assert_eq!(second, format!("released:{id}"));
+    }
+
+    /// `/remote take` in a session that is not another computer's copy says so
+    /// and touches nothing.
+    #[test]
+    fn taking_what_is_not_a_copy_does_nothing() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        assert_eq!(
+            app.remote_command(&["take"]),
+            crate::tui::i18n::t_simple(&app.lang, "remote-take-not-a-copy")
+        );
+        assert!(app.pending_take.is_none());
+        assert!(!app.sessions.values().any(|session| session.read_only));
+    }
+
     #[test]
     fn the_order_speaks_one_vocabulary() {
         assert_eq!(parse_remote_request(&[]), RemoteRequest::Status);
@@ -958,6 +2203,26 @@ mod tests {
         assert_eq!(parse_remote_request(&["all"]), RemoteRequest::All);
         assert_eq!(parse_remote_request(&["all", "off"]), RemoteRequest::AllOff);
         assert_eq!(parse_remote_request(&["keep"]), RemoteRequest::Keep);
+        // `/take` is a subcommand of `/remote`, not a new order: the family is
+        // where a session is taken, kept and let go.
+        assert_eq!(
+            parse_remote_request(&["take"]),
+            RemoteRequest::Take { confirm: false }
+        );
+        assert_eq!(
+            parse_remote_request(&["take", "yes"]),
+            RemoteRequest::Take { confirm: true }
+        );
+        assert_eq!(
+            parse_remote_request(&["folder"]),
+            RemoteRequest::Folder { path: None }
+        );
+        assert_eq!(
+            parse_remote_request(&["folder", "/home/user/proyectos/blazer"]),
+            RemoteRequest::Folder {
+                path: Some("/home/user/proyectos/blazer".into())
+            }
+        );
         assert_eq!(parse_remote_request(&["keep", "x"]), RemoteRequest::Usage);
         assert_eq!(parse_remote_request(&["inventado"]), RemoteRequest::Usage);
     }

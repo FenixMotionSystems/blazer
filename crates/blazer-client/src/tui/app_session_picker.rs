@@ -24,7 +24,13 @@ impl App {
         }
         match blazer_core::load_session_index_in_dir(&sessions_dir) {
             Ok(entries) => {
-                let entries = order_picker_entries(entries);
+                // Copies of another computer's sessions come from the server,
+                // next to the local ones: same picker, one row per session.
+                self.refresh_remote_copies();
+                let entries = with_remote_copies(
+                    order_picker_entries(entries),
+                    &self.remote_copies,
+                );
 
                 if entries.is_empty() {
                     return i18n::t_simple(&self.lang, "no-saved-sessions").to_string();
@@ -116,6 +122,20 @@ impl App {
             return Some((
                 ToastKind::Warning,
                 i18n::t_simple(&self.lang, "session-delete-elsewhere").to_string(),
+            ));
+        }
+        // A copy of another computer's session is not this computer's to
+        // delete: the row is here to be brought, and deleting it here would
+        // leave the server's copy untouched behind a row that says otherwise.
+        if self
+            .remote_copies
+            .iter()
+            .any(|row| row.id == highlighted)
+        {
+            modal.pending_delete = None;
+            return Some((
+                ToastKind::Warning,
+                i18n::t_simple(&self.lang, "session-delete-remote").to_string(),
             ));
         }
         if active_id.as_deref() == Some(highlighted.as_str()) {
@@ -551,9 +571,39 @@ pub(super) fn order_picker_entries(mut entries: Vec<SessionIndexEntry>) -> Vec<S
     entries
 }
 
+/// The local rows plus a row for each copy of another computer's session that
+/// is not here already. The copy's row says where it runs and when its owner
+/// last saved it; opening it brings the session here read-only.
+pub(super) fn with_remote_copies(
+    mut entries: Vec<SessionIndexEntry>,
+    copies: &[super::app_remote::RemoteCopyRow],
+) -> Vec<SessionIndexEntry> {
+    for copy in copies {
+        if entries.iter().any(|entry| entry.id == copy.id) {
+            continue;
+        }
+        entries.push(SessionIndexEntry {
+            id: copy.id.clone(),
+            title: copy.title.clone(),
+            preview: None,
+            project_dir: Some(copy.workspace.clone()),
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: Some(blazer_common::remote_session::REMOTE_ORIGIN.to_string()),
+            created_at: copy.uploaded_at.clone().unwrap_or_default(),
+            last_updated: copy.uploaded_at.clone().unwrap_or_default(),
+        });
+    }
+    entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
+    entries
+}
+
 #[cfg(test)]
 mod listing_tests {
-    use super::order_picker_entries;
+    use super::{order_picker_entries, with_remote_copies};
+    use crate::tui::app_remote::RemoteCopyRow;
     use blazer_core::SessionIndexEntry;
 
     fn entry(id: &str, title: &str, last_updated: &str) -> SessionIndexEntry {
@@ -572,6 +622,18 @@ mod listing_tests {
         }
     }
 
+    fn copy_row(id: &str, last_updated: &str) -> RemoteCopyRow {
+        RemoteCopyRow {
+            id: id.to_string(),
+            title: Some(format!("copia {id}")),
+            machine: "workstation".into(),
+            install_id: "inst-workstation".into(),
+            uploaded_at: Some(last_updated.to_string()),
+            workspace: "/home/user/proyectos/blazer".into(),
+            connected: false,
+        }
+    }
+
     #[test]
     fn sessions_with_the_same_title_are_all_listed() {
         let rows = order_picker_entries(vec![
@@ -585,6 +647,36 @@ mod listing_tests {
         assert!(ids.contains(&"ade04fa0"));
         assert!(ids.contains(&"8a690756"));
         assert_eq!(ids[0], "8a690756", "newest first");
+    }
+
+    /// Another computer's copies sit in the same list, marked as remote and in
+    /// the order of their last upload — and a session that is already here is
+    /// not listed twice.
+    #[test]
+    fn the_copies_of_another_computer_join_the_list_once() {
+        let local = vec![entry("aqui", "La de aquí", "2026-11-18T12:00:00Z")];
+        let copies = vec![
+            copy_row("workstation", "2026-11-18T10:00:00Z"),
+            copy_row("aqui", "2026-11-18T11:00:00Z"),
+        ];
+
+        let rows = with_remote_copies(local, &copies);
+
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["aqui", "workstation"], "newest first, one row per id");
+        let remote = rows.iter().find(|row| row.id == "workstation").expect("the copy");
+        assert_eq!(
+            remote.origin.as_deref(),
+            Some(blazer_common::remote_session::REMOTE_ORIGIN)
+        );
+        assert_eq!(remote.last_updated, "2026-11-18T10:00:00Z");
+        assert_eq!(
+            remote.project_dir.as_deref(),
+            Some("/home/user/proyectos/blazer")
+        );
+        // The local row is untouched: its origin is still its own.
+        let local = rows.iter().find(|row| row.id == "aqui").expect("the local");
+        assert!(local.origin.is_none());
     }
 }
 
