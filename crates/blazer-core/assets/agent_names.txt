@@ -23,7 +23,6 @@ electra
 maia
 sadr
 wezen
-alhena
 mizar
 alcor
 dubhe
@@ -32,19 +31,14 @@ kochab
 nekkar
 segin
 schedar
-caph
 enif
 markab
-scheat
-algenib
-alpheratz
 mintaka
 alnilam
 bellatrix
 saiph
 aldebaran
 elnath
-alcyone
 taygeta
 merope
 procyon
@@ -52,12 +46,10 @@ gomeisa
 capella
 arcturus
 izar
-seginus
 alkaid
 avior
 naos
 suhail
-aludra
 mirzam
 adhara
 canopus
@@ -98,7 +90,6 @@ dorado
 reticulum
 sculptor
 fornax
-caelum
 pictor
 antlia
 pyxis
@@ -122,3 +113,8 @@ taurus
 aries
 pisces
 leo
+nashira
+lesath
+tarazed
+sargas
+girtab
