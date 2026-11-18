@@ -62,6 +62,7 @@ impl App {
                     scroll: 0,
                     pending_delete: None,
                     held_elsewhere,
+                    renaming: None,
                 }));
                 self.modal_scroll = 0;
                 String::new()
@@ -73,6 +74,134 @@ impl App {
             )
             .to_string(),
         }
+    }
+
+    /// Ctrl+R in the session picker: turn the highlighted row's title into a
+    /// field, seeded with the title it has now.
+    ///
+    /// A copy of another computer's session is refused: its title lives on
+    /// that machine, and renaming the copy here would say something the
+    /// session itself does not say. Returns the toast to raise, if any.
+    pub(super) fn session_picker_start_rename(&mut self) -> Option<(ToastKind, String)> {
+        let remote_ids: std::collections::HashSet<String> = self
+            .remote_copies
+            .iter()
+            .map(|row| row.id.clone())
+            .collect();
+        let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
+            return None;
+        };
+        let Some((id, title)) = modal
+            .highlighted()
+            .map(|entry| (entry.id.clone(), entry.title.clone().unwrap_or_default()))
+        else {
+            return Some((
+                ToastKind::Info,
+                i18n::t_simple(&self.lang, "session-rename-nothing").to_string(),
+            ));
+        };
+        if remote_ids.contains(&id) {
+            return Some((
+                ToastKind::Warning,
+                i18n::t_simple(&self.lang, "session-rename-remote").to_string(),
+            ));
+        }
+        modal.pending_delete = None;
+        modal.renaming = Some(SessionRename {
+            session_id: id,
+            input: title,
+        });
+        None
+    }
+
+    /// Keys that land in the rename field, while one is open. Returns false
+    /// when no field is open, so the caller can keep treating them normally.
+    pub(super) fn session_picker_rename_edit(
+        &mut self,
+        push: Option<char>,
+        backspace: bool,
+    ) -> bool {
+        let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let Some(rename) = modal.renaming.as_mut() else {
+            return false;
+        };
+        match (push, backspace) {
+            (Some(ch), _) if !ch.is_control() => rename.input.push(ch),
+            (None, true) => {
+                rename.input.pop();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Enter with a title being typed: save it and close the field.
+    pub(super) fn session_picker_confirm_rename(&mut self) -> Option<(ToastKind, String)> {
+        let sessions_dir = Self::local_sessions_dir();
+        self.session_picker_confirm_rename_in(&sessions_dir)
+    }
+
+    pub(super) fn session_picker_confirm_rename_in(
+        &mut self,
+        sessions_dir: &Path,
+    ) -> Option<(ToastKind, String)> {
+        let (id, input) = match self.modal.as_ref() {
+            Some(AppModal::SessionPicker(modal)) => match modal.renaming.as_ref() {
+                Some(rename) => (rename.session_id.clone(), rename.input.clone()),
+                None => return None,
+            },
+            _ => return None,
+        };
+        // The field closes either way: a title that saves and one that cannot
+        // both leave the row a row again.
+        if let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() {
+            modal.renaming = None;
+        }
+        let title = input.trim().to_string();
+        if title.is_empty() {
+            return Some((
+                ToastKind::Warning,
+                i18n::t_simple(&self.lang, "session-rename-empty").to_string(),
+            ));
+        }
+        match self.rename_session_in(sessions_dir, &id, &title) {
+            Ok(message) => {
+                if let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() {
+                    if let Some(entry) = modal.entries.iter_mut().find(|entry| entry.id == id) {
+                        entry.title = Some(title.clone());
+                    }
+                }
+                Some((ToastKind::Success, message))
+            }
+            Err(message) => Some((ToastKind::Error, message)),
+        }
+    }
+
+    /// Esc with a title being typed: throw it away and keep the picker open.
+    pub(super) fn session_picker_cancel_rename(&mut self) -> bool {
+        let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.renaming.take().is_some()
+    }
+
+    /// Raise the toast a rename asked for, reusing one card for a warning so
+    /// holding Ctrl+R does not stack copies of the same sentence.
+    pub(super) fn raise_session_rename_toast(&mut self, kind: ToastKind, message: String) {
+        let title = i18n::t_simple(&self.lang, "session-picker-title");
+        if kind != ToastKind::Warning {
+            self.session_delete_toast = None;
+            self.toasts.push(kind, title, message);
+            return;
+        }
+        if let Some(id) = self.session_delete_toast {
+            if self.toasts.refresh(id, message.clone()) {
+                return;
+            }
+        }
+        self.session_delete_toast = Some(self.toasts.push(kind, title, message));
     }
 
     /// Ctrl+D in the session picker: arm, then delete.
@@ -90,6 +219,11 @@ impl App {
     /// picker already marks these with a spinner, so the rule the user sees
     /// and the rule enforced here are the same one.
     pub(super) fn session_picker_delete(&mut self) -> Option<(ToastKind, String)> {
+        // A row whose title is being typed is not a row to delete: the first
+        // Ctrl+D closes the field instead.
+        if self.session_picker_cancel_rename() {
+            return None;
+        }
         let running_ids: std::collections::HashSet<String> = self
             .sessions
             .values()
@@ -267,6 +401,11 @@ impl App {
         push: Option<char>,
         backspace: bool,
     ) -> bool {
+        // With a title being typed, the box is the field: the filter stays as
+        // it was and no key of the new title leaks into the search.
+        if self.session_picker_rename_edit(push, backspace) {
+            return true;
+        }
         let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
             return false;
         };
@@ -286,6 +425,9 @@ impl App {
     }
 
     pub(super) fn update_session_picker_filter_word(&mut self, backspace: bool) -> bool {
+        if self.session_picker_rename_edit(None, backspace) {
+            return true;
+        }
         let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
             return false;
         };
@@ -302,6 +444,9 @@ impl App {
         let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
             return false;
         };
+        // Walking away from a row abandons a title being typed on it, like it
+        // abandons an armed delete.
+        modal.renaming = None;
         if modal.filtered_indices.is_empty() {
             return true;
         }
@@ -714,6 +859,7 @@ mod delete_arming_tests {
             scroll: 0,
             pending_delete: None,
             held_elsewhere: Default::default(),
+            renaming: None,
         }
     }
 
@@ -753,5 +899,298 @@ mod delete_arming_tests {
         assert_eq!(m.highlighted().map(|e| e.id.as_str()), Some("c"));
         m.press_delete();
         assert_eq!(m.pending_delete.as_deref(), Some("c"));
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+    use crate::tui::app_remote::RemoteCopyRow;
+    use crate::tui::modals::{SessionPickerModal, SessionRename};
+    use crate::tui::session_state::TuiSessionState;
+
+    fn entry(id: &str, title: &str) -> SessionIndexEntry {
+        SessionIndexEntry {
+            id: id.to_string(),
+            title: Some(title.to_string()),
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: None,
+            created_at: String::new(),
+            last_updated: String::new(),
+        }
+    }
+
+    fn app_with_picker(rows: &[(&str, &str)]) -> App {
+        let mut app = App::default();
+        let entries: Vec<_> = rows.iter().map(|(id, title)| entry(id, title)).collect();
+        app.modal = Some(AppModal::SessionPicker(SessionPickerModal {
+            title: String::new(),
+            subtitle: String::new(),
+            filtered_indices: (0..entries.len()).collect(),
+            entries,
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            pending_delete: None,
+            held_elsewhere: Default::default(),
+            renaming: None,
+        }));
+        app
+    }
+
+    fn renaming(app: &App) -> Option<&SessionRename> {
+        match app.modal.as_ref() {
+            Some(AppModal::SessionPicker(modal)) => modal.renaming.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn row_title(app: &App, id: &str) -> Option<String> {
+        match app.modal.as_ref() {
+            Some(AppModal::SessionPicker(modal)) => modal
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| entry.title.clone()),
+            _ => None,
+        }
+    }
+
+    /// Ctrl+R turns the highlighted row's title into a field, seeded with the
+    /// title it has now: the person edits what they see.
+    #[test]
+    fn ctrl_r_opens_the_title_in_place() {
+        let mut app = app_with_picker(&[("s1", "La de antes"), ("s2", "Otra")]);
+        assert!(app.session_picker_start_rename().is_none());
+        let open = renaming(&app).expect("a field opens on the highlighted row");
+        assert_eq!(open.session_id, "s1");
+        assert_eq!(open.input, "La de antes");
+    }
+
+    /// Typing goes into the title, not into the filter that would hide the row
+    /// under the person's own keystrokes.
+    #[test]
+    fn typing_goes_to_the_title_and_not_to_the_filter() {
+        let mut app = app_with_picker(&[("s1", "viejo")]);
+        app.session_picker_start_rename();
+        for ch in "Vega y el mar".chars() {
+            assert!(app.update_session_picker_filter(Some(ch), false));
+        }
+        assert_eq!(
+            renaming(&app).map(|rename| rename.input.as_str()),
+            Some("viejoVega y el mar"),
+            "the field is seeded with the old title and typing extends it"
+        );
+        match app.modal.as_ref() {
+            Some(AppModal::SessionPicker(modal)) => {
+                assert_eq!(modal.filter, "", "the search box was not touched")
+            }
+            _ => panic!("picker closed"),
+        }
+        // Backspace edits the title too.
+        assert!(app.update_session_picker_filter(None, true));
+        assert_eq!(
+            renaming(&app).map(|rename| rename.input.as_str()),
+            Some("viejoVega y el ma")
+        );
+    }
+
+    /// Enter writes the title into that session's transcript on disk and the
+    /// row says the new one at once.
+    #[test]
+    fn enter_saves_the_title_to_disk_and_to_the_row() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_picker(&[("s1", "viejo")]);
+        app.session_picker_start_rename();
+        match app.modal.as_mut() {
+            Some(AppModal::SessionPicker(modal)) => {
+                modal.renaming = Some(SessionRename {
+                    session_id: "s1".into(),
+                    input: "  Nuevo título  ".into(),
+                })
+            }
+            _ => unreachable!(),
+        }
+
+        let (kind, message) = app
+            .session_picker_confirm_rename_in(sessions.path())
+            .expect("Enter answers");
+        assert_eq!(kind, ToastKind::Success, "{message}");
+        assert!(
+            blazer_core::session_has_locked_title(sessions.path(), "s1"),
+            "the title is on disk, locked against the auto-namer"
+        );
+        assert_eq!(row_title(&app, "s1").as_deref(), Some("Nuevo título"));
+        assert!(renaming(&app).is_none(), "the field closes after saving");
+    }
+
+    /// Esc throws the title away: nothing on disk, the row as it was, and the
+    /// picker still open.
+    #[test]
+    fn esc_drops_the_title_and_leaves_the_row_alone() {
+        let mut app = app_with_picker(&[("s1", "viejo")]);
+        app.session_picker_start_rename();
+        app.update_session_picker_filter(Some('X'), false);
+
+        assert!(app.session_picker_cancel_rename());
+        assert!(renaming(&app).is_none());
+        assert_eq!(row_title(&app, "s1").as_deref(), Some("viejo"));
+        assert!(
+            app.modal.is_some(),
+            "Esc on the field is not Esc on the picker"
+        );
+    }
+
+    /// A copy of another computer's session keeps its title there: renaming the
+    /// copy here would say something the session itself does not say.
+    #[test]
+    fn a_remote_copy_is_not_renamed_from_here() {
+        let mut app = app_with_picker(&[("workstation", "La de la workstation")]);
+        app.remote_copies = vec![RemoteCopyRow {
+            id: "workstation".into(),
+            title: Some("La de la workstation".into()),
+            machine: "workstation".into(),
+            install_id: "inst-workstation".into(),
+            uploaded_at: None,
+            workspace: "/home/user/proyectos/blazer".into(),
+            connected: false,
+        }];
+
+        let (kind, message) = app.session_picker_start_rename().expect("a refusal");
+        assert_eq!(kind, ToastKind::Warning);
+        assert!(!message.is_empty());
+        assert!(renaming(&app).is_none(), "no field opens on that row");
+    }
+
+    /// A blank title would leave a row nobody can find; it is refused and the
+    /// field closes rather than swallowing the next keystroke.
+    #[test]
+    fn an_empty_title_is_refused() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_picker(&[("s1", "viejo")]);
+        app.session_picker_start_rename();
+        match app.modal.as_mut() {
+            Some(AppModal::SessionPicker(modal)) => {
+                modal.renaming = Some(SessionRename {
+                    session_id: "s1".into(),
+                    input: "   ".into(),
+                })
+            }
+            _ => unreachable!(),
+        }
+
+        let (kind, _) = app
+            .session_picker_confirm_rename_in(sessions.path())
+            .expect("Enter answers");
+        assert_eq!(kind, ToastKind::Warning);
+        assert_eq!(row_title(&app, "s1").as_deref(), Some("viejo"));
+        assert!(!blazer_core::session_has_locked_title(
+            sessions.path(),
+            "s1"
+        ));
+        assert!(renaming(&app).is_none());
+    }
+
+    /// Ctrl+D with a title being typed closes the field instead of arming a
+    /// delete on the row the person was editing.
+    #[test]
+    fn ctrl_d_on_a_row_being_renamed_only_closes_the_field() {
+        let mut app = app_with_picker(&[("s1", "viejo")]);
+        app.session_picker_start_rename();
+        assert!(app.session_picker_delete().is_none());
+        match app.modal.as_ref() {
+            Some(AppModal::SessionPicker(modal)) => {
+                assert!(modal.renaming.is_none());
+                assert_eq!(modal.pending_delete, None, "nothing was armed");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// The new title reaches the panel that is open on that session.
+    #[test]
+    fn the_open_session_panel_shows_the_new_title() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_picker(&[("s1", "viejo")]);
+        let mut state = TuiSessionState::new("s1".into());
+        state.session = Some(entry("s1", "viejo"));
+        app.sessions.insert("s1".into(), state);
+
+        app.session_picker_start_rename();
+        match app.modal.as_mut() {
+            Some(AppModal::SessionPicker(modal)) => {
+                modal.renaming = Some(SessionRename {
+                    session_id: "s1".into(),
+                    input: "Renombrada".into(),
+                })
+            }
+            _ => unreachable!(),
+        }
+        app.session_picker_confirm_rename_in(sessions.path());
+
+        assert_eq!(
+            app.sessions["s1"]
+                .session
+                .as_ref()
+                .and_then(|session| session.title.as_deref()),
+            Some("Renombrada"),
+            "the panel's header reads the session title, so it follows at once"
+        );
+    }
+
+    /// The row is drawn as a field, and the key line swaps to the two keys
+    /// that end the edit: nobody has to remember Ctrl+R to find out about it.
+    #[test]
+    fn the_modal_draws_the_field_and_its_keys() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut app = app_with_picker(&[("s1", "viejo"), ("s2", "otra")]);
+        app.lang = crate::tui::i18n::lang_es();
+        app.session_picker_start_rename();
+        match app.modal.as_mut() {
+            Some(AppModal::SessionPicker(modal)) => {
+                modal.renaming = Some(SessionRename {
+                    session_id: "s1".into(),
+                    input: "Nuevo título".into(),
+                })
+            }
+            _ => unreachable!(),
+        }
+
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::modals::render_session_picker_modal(frame, &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("✎"), "no field marker:\n{screen}");
+        assert!(
+            screen.contains("Nuevo título"),
+            "the typed title is not in the row:\n{screen}"
+        );
+        assert!(
+            screen.contains("Enter") && screen.contains("guardar"),
+            "the key line does not offer Enter to save:\n{screen}"
+        );
+        assert!(
+            screen.contains("Esc") && screen.contains("cancelar"),
+            "the key line does not offer Esc to cancel:\n{screen}"
+        );
+        assert!(
+            !screen.contains("aplazar"),
+            "sanity: the screen is the picker"
+        );
     }
 }

@@ -2251,6 +2251,17 @@ pub struct SessionPickerModal {
     /// Ids whose owner lock another process holds right now. Shown as
     /// "en otra ventana" instead of ✓, which only means "finished" otherwise.
     pub held_elsewhere: std::collections::HashSet<String>,
+    /// Ctrl+R: the highlighted row's title, being edited in place. The id is
+    /// stored with the text so Enter and Esc reach the same row even if the
+    /// list is filtered or redrawn while they are pressed.
+    pub renaming: Option<SessionRename>,
+}
+
+/// One title being typed over a row of the session picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRename {
+    pub session_id: String,
+    pub input: String,
 }
 
 impl SessionPickerModal {
@@ -3734,14 +3745,24 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
 
     f.render_widget(Clear, area);
 
-    // The keys this modal answers to, most important first. Ctrl+D leads
-    // because it is the one nobody can guess and the one with consequences.
-    let session_hints: [Hint; 4] = [
-        ("Ctrl+D", "borrar ×2"),
-        ("↑↓", "mover"),
-        ("Enter", "abrir"),
-        ("Esc", "cerrar"),
-    ];
+    let renaming_hint = crate::tui::i18n::t_simple(&lang, "session-rename-hint");
+    let save_hint = crate::tui::i18n::t_simple(&lang, "session-rename-save-hint");
+    let cancel_hint = crate::tui::i18n::t_simple(&lang, "session-rename-cancel-hint");
+
+    // The keys this modal answers to, most important first. Ctrl+D is the one
+    // with consequences; while a title is being typed, the two keys that end
+    // the edit take over.
+    let session_hints: Vec<Hint> = if modal.renaming.is_some() {
+        vec![("Enter", save_hint.as_ref()), ("Esc", cancel_hint.as_ref())]
+    } else {
+        vec![
+            ("Ctrl+R", renaming_hint.as_ref()),
+            ("Ctrl+D", "borrar ×2"),
+            ("↑↓", "mover"),
+            ("Enter", "abrir"),
+            ("Esc", "cerrar"),
+        ]
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -3871,6 +3892,22 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 Span::styled(format!(" [{}] ", age), date_style),
                 Span::styled(entry.last_updated.clone(), date_style),
             ];
+            // Ctrl+R: the title becomes a field in the same row, so the person
+            // edits what they are looking at and not a copy of it elsewhere.
+            if modal
+                .renaming
+                .as_ref()
+                .is_some_and(|rename| rename.session_id == entry.id)
+            {
+                let rename = modal.renaming.as_ref().expect("checked just above");
+                let field = format!("{}▏", rename.input);
+                header = vec![
+                    Span::styled("✎ ", marker_style),
+                    Span::styled(format!("{:<28}", field), title_style),
+                    Span::styled(format!(" [{}] ", age), date_style),
+                    Span::styled(entry.last_updated.clone(), date_style),
+                ];
+            }
             if let Some(badge) = session_origin_badge(entry.origin.as_deref()) {
                 header.push(Span::styled(
                     format!(" {badge}"),

@@ -1700,22 +1700,35 @@ impl App {
         let Some(disk_id) = self.active_disk_session_id() else {
             return i18n::t_simple(&self.lang, "cmd-rename-usage").into_owned();
         };
-        match blazer_core::SessionStore::new_in_dir(sessions_dir, &disk_id) {
-            Ok(mut store) => {
-                if let Err(e) = store.append_locked_title(new_title) {
-                    return i18n::t(&self.lang, "cmd-rename-save-failed", &[("error", &e)])
-                        .into_owned();
-                }
-                if let Some(session) = self.active_session_mut().and_then(|s| s.session.as_mut())
-                {
+        self.rename_session_in(sessions_dir, &disk_id, new_title)
+            .unwrap_or_else(|message| message)
+    }
+
+    /// The one write behind both `/rename` and Ctrl+R in the session picker:
+    /// the title goes into `session_id`'s transcript with `title_locked`, so
+    /// the auto-namer never overwrites it, and every panel showing that
+    /// session learns the new title.
+    pub(super) fn rename_session_in(
+        &mut self,
+        sessions_dir: &Path,
+        session_id: &str,
+        new_title: &str,
+    ) -> Result<String, String> {
+        let mut store = blazer_core::SessionStore::new_in_dir(sessions_dir, session_id)
+            .map_err(|e| i18n::t(&self.lang, "cmd-rename-open-failed", &[("error", &e)]).into_owned())?;
+        store
+            .append_locked_title(new_title)
+            .map_err(|e| {
+                i18n::t(&self.lang, "cmd-rename-save-failed", &[("error", &e)]).into_owned()
+            })?;
+        for state in self.sessions.values_mut() {
+            if let Some(session) = state.session.as_mut() {
+                if session.id == session_id {
                     session.title = Some(new_title.to_string());
                 }
-                i18n::t(&self.lang, "cmd-rename-set", &[("title", &new_title)]).into_owned()
-            }
-            Err(e) => {
-                i18n::t(&self.lang, "cmd-rename-open-failed", &[("error", &e)]).into_owned()
             }
         }
+        Ok(i18n::t(&self.lang, "cmd-rename-set", &[("title", &new_title)]).into_owned())
     }
 }
 
