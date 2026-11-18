@@ -930,6 +930,10 @@ impl App {
                 .count(),
             ephemeral: false,
             agent_slug: None,
+            origin: None,
+            machine: None,
+            connected: None,
+            state: None,
         };
 
         let Some(summary) = build_away_summary(&temp_session, &s.messages, chrono::Utc::now())

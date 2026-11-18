@@ -421,19 +421,33 @@ fn build_message_lines(
                     Style::default().fg(theme.fg_dim),
                 ),
             ]),
-            MessageRole::User => Line::from(vec![
-                Span::styled("▶ ", Style::default().fg(theme.primary)),
-                Span::styled(
-                    tr!(app, "you-label"),
-                    Style::default()
-                        .fg(theme.primary)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
+            MessageRole::User => {
+                let mut spans = vec![
+                    Span::styled("▶ ", Style::default().fg(theme.primary)),
+                    Span::styled(
+                        tr!(app, "you-label"),
+                        Style::default()
+                            .fg(theme.primary)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                // A message that arrived from the web says so: whoever finds
+                // this transcript later must be able to tell their own words
+                // from the ones typed on a phone.
+                if msg.kind.as_deref() == Some("remote") {
+                    spans.push(Span::styled(
+                        format!(" · {}", tr!(app, "remote-message-label")),
+                        Style::default()
+                            .fg(theme.warning)
+                            .add_modifier(Modifier::ITALIC),
+                    ));
+                }
+                spans.push(Span::styled(
                     format!("  {}", timestamp),
                     Style::default().fg(theme.fg_dim),
-                ),
-            ]),
+                ));
+                Line::from(spans)
+            }
             MessageRole::Assistant => Line::from(vec![
                 Span::styled("◆ ", Style::default().fg(theme.accent)),
                 Span::styled(

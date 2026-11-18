@@ -35,6 +35,7 @@ mod agents_cli;
 mod mcp_stdio;
 mod server_agent;
 mod attach;
+mod remote_link;
 
 #[cfg(feature = "demo")]
 mod demo;

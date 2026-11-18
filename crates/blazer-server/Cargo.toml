@@ -69,3 +69,6 @@ tempfile = "3"
 [dev-dependencies]
 # Router-level API tests need `ServiceExt::oneshot`.
 tower = { version = "0.5", features = ["util"] }
+# The remote-control endpoints are WebSockets: the only honest way to test
+# them is to upgrade a real connection and talk to them.
+tokio-tungstenite.workspace = true

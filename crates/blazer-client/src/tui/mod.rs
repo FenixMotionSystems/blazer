@@ -141,6 +141,7 @@ mod app_permissions;
 mod app_probe;
 mod app_provider_picker;
 mod app_recap;
+mod app_remote;
 mod app_rewind_picker;
 mod app_scroll;
 mod app_server_backend;
@@ -710,6 +711,13 @@ pub struct App {
     // --- Windowed transcript render cache ---
     pub(crate) transcript_height_cache: crate::tui::render::height_cache::TranscriptHeightCache,
     pub(crate) transcript_line_cache: crate::tui::render::chat::TranscriptLineCache,
+
+    /// Sessions this process offers to the web, and the link that carries
+    /// them. See [`app_remote`].
+    pub(crate) remote: app_remote::RemoteControl,
+    /// `[remote] all` in `client.toml`: every session this client opens is
+    /// offered from birth. Read at startup and written by `/remote all`.
+    pub(crate) remote_all: bool,
 }
 
 /// Resolve the project root for the current working directory and render it as
@@ -779,6 +787,8 @@ impl Default for App {
             last_arrow_up: None,
             last_arrow_down: None,
             usage_windows: Vec::new(),
+            remote: Default::default(),
+            remote_all: Self::remote_all_enabled(),
             spent_tokens: Default::default(),
             spend_cache: Default::default(),
             // Nothing has failed to report yet, so the totals start whole.
@@ -1061,15 +1071,24 @@ impl App {
             v
         };
         if let Some(id) = ids.get(index) {
-            self.active_session_id = Some(id.clone());
-            let running = self.active_session().map_or(false, |s| s.is_agent_running);
-            self.status = if running {
-                AppStatus::Generating
-            } else {
-                AppStatus::Ready
-            };
-            self.reset_global_token_counters_for_session_switch();
+            self.switch_to_session_key(id);
         }
+    }
+
+    /// Focus one session by the key this process knows it by. The session
+    /// picker counts positions; a remote order names the session it is for.
+    pub(crate) fn switch_to_session_key(&mut self, key: &str) {
+        if !self.sessions.contains_key(key) {
+            return;
+        }
+        self.active_session_id = Some(key.to_string());
+        let running = self.active_session().map_or(false, |s| s.is_agent_running);
+        self.status = if running {
+            AppStatus::Generating
+        } else {
+            AppStatus::Ready
+        };
+        self.reset_global_token_counters_for_session_switch();
     }
 
     /// These token counters are App-global (not per-session — there is no

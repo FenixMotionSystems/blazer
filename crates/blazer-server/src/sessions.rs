@@ -53,6 +53,10 @@ pub(crate) fn is_safe_archive_entry(entry_path: &std::path::Path) -> bool {
 
 /// Returns the sessions index as JSON.
 /// Includes title, preview, timestamps — everything in index.json.
+///
+/// Sessions whose owner is another computer are not on disk here: they come
+/// from the remote registry, live, and they leave the list when their owner
+/// disconnects (live mode keeps nothing).
 pub async fn list_sessions_handler(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {
     let dir = sessions_dir(&state.config);
     match load_session_index_in_dir(&dir) {
@@ -68,7 +72,12 @@ pub async fn list_sessions_handler(State(state): State<Arc<crate::AppState>>) ->
                 entries.retain(|entry| visible_ids.contains(&entry.id));
             }
             entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
-            Json(json!({ "sessions": entries })).into_response()
+            let mut sessions = serde_json::to_value(&entries)
+                .ok()
+                .and_then(|value| value.as_array().cloned())
+                .unwrap_or_default();
+            sessions.extend(state.remote.list());
+            Json(json!({ "sessions": sessions })).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

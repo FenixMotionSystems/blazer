@@ -419,6 +419,22 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
             },
         ),
     ];
+    // Remote control: the person needs one look to know whether what is on
+    // this screen can also be followed from the phone, and whether the link
+    // is up right now.
+    if let Some(key) = app.active_session_id.clone() {
+        if app.remote.is_offered(&key) {
+            let (label, color) = if app.remote.live(&key) {
+                (tr!(app, "remote-status-live").to_string(), theme.success)
+            } else {
+                (tr!(app, "remote-status-offline").to_string(), theme.warning)
+            };
+            status_spans.push(Span::styled(
+                format!(" · {} ", label),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
     // P5b — right-side shortcuts as chips (bg = theme.bg_alt,
     // fg = theme.bg) so the eye reads them as actionable tags
     // instead of dim prose. Split on whitespace: each non-empty
