@@ -764,11 +764,28 @@ fn list_line(agent: &crate::agents_proto::AgentSummary) -> Value {
         "current": agent.current,
         "started_at": agent.started_at,
         "updated_at": agent.updated_at,
-        "ending": agent
-            .report
-            .as_ref()
-            .and_then(|report| ending_line(&report.response)),
+        // Only a stopped agent has an ending. A live one may still carry the
+        // report of its previous turn, which is not where this one is going.
+        "ending": if agent_is_live(&agent.status) {
+            Value::Null
+        } else {
+            agent
+                .report
+                .as_ref()
+                .and_then(|report| ending_line(&report.response))
+                .map(Value::String)
+                .unwrap_or(Value::Null)
+        },
     })
+}
+
+/// Whether the agent is doing something right now, as opposed to having
+/// stopped (the statuses the protocol documents as live).
+fn agent_is_live(status: &str) -> bool {
+    matches!(
+        status,
+        "queued" | "running" | "waiting_permission" | "waiting_question"
+    )
 }
 
 /// How much of a report's first line the list shows.
@@ -1157,14 +1174,30 @@ mod tests {
     /// report says nothing rather than an empty line.
     #[test]
     fn a_working_agent_says_what_it_is_doing_now() {
-        let mut agent = finished_agent("corriendo", "");
+        let mut agent = finished_agent("corriendo", "Resumen del turno anterior.");
         agent.status = "running".into();
         agent.current = Some("corriendo los tests del MCP".into());
-        agent.report = None;
         let answer: Value =
             serde_json::from_str(&agent_list_answer(vec![agent], 1, Some(0.0), 0)).unwrap();
         assert_eq!(answer["agents"][0]["current"], "corriendo los tests del MCP");
+        assert!(
+            answer["agents"][0]["ending"].is_null(),
+            "an agent that has not stopped has no ending: {answer}"
+        );
+
+        // An agent waiting for an answer is still going, and its report from
+        // the previous turn is not where this one ended.
+        let mut waiting = finished_agent("esperando", "Resumen del turno anterior.");
+        waiting.status = "waiting_permission".into();
+        let answer: Value =
+            serde_json::from_str(&agent_list_answer(vec![waiting], 1, Some(0.0), 0)).unwrap();
         assert!(answer["agents"][0]["ending"].is_null(), "{answer}");
+
+        // A stopped agent does show it.
+        let stopped = finished_agent("parado", "Resumen del turno anterior.");
+        let answer: Value =
+            serde_json::from_str(&agent_list_answer(vec![stopped], 1, Some(0.0), 0)).unwrap();
+        assert_eq!(answer["agents"][0]["ending"], "Resumen del turno anterior.");
     }
 
     /// The report left the list, not the protocol: `agent_read` answers the
