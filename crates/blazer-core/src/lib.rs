@@ -36,6 +36,7 @@ pub mod todo;
 pub mod tool_output_log;
 pub mod tools;
 pub mod workspace_change_hook;
+pub mod wire;
 pub mod worktree;
 
 #[cfg(test)]
