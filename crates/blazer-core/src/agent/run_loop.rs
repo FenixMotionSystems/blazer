@@ -333,7 +333,9 @@ impl Agent {
         self.drain_durable_events();
         // Messages other sessions left while this one was stopped arrive in
         // the same place: the run's opening context, not mid-call.
-        self.drain_peer_messages().await;
+        if self.has_peer_messages() {
+            self.drain_peer_messages().await;
+        }
 
         // Design point 1: check BEFORE the first call of the turn too, not
         // only after responses/tool rounds. The caller already pushed the new
@@ -460,7 +462,9 @@ impl Agent {
                 // What other sessions wrote reaches the model here, between
                 // two tools: the tool that was in flight has already finished
                 // and its result is in the history above.
-                self.drain_peer_messages().await;
+                if self.has_peer_messages() {
+                    self.drain_peer_messages().await;
+                }
 
                 // Handle steer: inject new user message and continue to next iteration
                 // An empty steer is "send now" from the web: it only cut the

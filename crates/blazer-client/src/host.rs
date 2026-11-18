@@ -2492,17 +2492,19 @@ impl Host {
             }
         });
 
-        let run = std::panic::AssertUnwindSafe(async {
-            if prompt.trim().is_empty() {
-                // A wake: the message is already in the agent's peer queue,
-                // and nothing anybody typed is promoted to a user message.
-                agent.run_internal_mailbox_turn().await
-            } else {
-                agent.run_with_images(prompt, Vec::new()).await
-            }
-        })
-        .catch_unwind()
-        .await;
+        // Two branches, not one wrapped future: an extra future layer on the
+        // turn's own is enough to overflow a worker's 2 MB stack.
+        let run = if prompt.trim().is_empty() {
+            // A wake: the message is already in the agent's peer queue, and
+            // nothing anybody typed is promoted to a user message.
+            std::panic::AssertUnwindSafe(agent.run_internal_mailbox_turn())
+                .catch_unwind()
+                .await
+        } else {
+            std::panic::AssertUnwindSafe(agent.run_with_images(prompt, Vec::new()))
+                .catch_unwind()
+                .await
+        };
         match run {
             Ok(Ok(())) => {
                 // Park until every child that is still working has reported.
@@ -3381,6 +3383,17 @@ impl Host {
             state.announce(name);
         }
         state.live = state.live.saturating_sub(1);
+        // A turn that ended early has no live channel any more: say so, so the
+        // next message waits in the queue instead of being reported delivered.
+        if let Some(session_id) = state
+            .agents
+            .get(name)
+            .map(|slot| slot.summary.session_id.clone())
+        {
+            self.peers.release_live(&session_id);
+            self.peers
+                .set_state(&session_id, blazer_core::peer_sessions::PeerState::Idle);
+        }
     }
 
     fn finish_turn(&self, name: &str, spec: &LaunchSpec) {

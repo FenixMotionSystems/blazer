@@ -3094,6 +3094,15 @@ impl Agent {
         self.push_turn_message(ChatMessage::text("user", text));
     }
 
+    /// True when another session wrote something this loop has not read yet.
+    /// Cheap enough for the top of every iteration, and it keeps the drain's
+    /// async frames out of a chain that is already deep.
+    fn has_peer_messages(&self) -> bool {
+        self.peer_rx
+            .as_ref()
+            .is_some_and(|rx| rx.len() > 0)
+    }
+
     /// Take what other sessions wrote. Called only at the loop's boundaries, so
     /// a message never lands in the middle of a running tool.
     async fn drain_peer_messages(&mut self) -> bool {
@@ -3331,7 +3340,11 @@ impl Agent {
         }
 
         let boxed = self.deliver_boxed_injections().await;
-        let peers = self.drain_peer_messages().await;
+        let peers = if self.has_peer_messages() {
+            self.drain_peer_messages().await
+        } else {
+            false
+        };
         let had_messages = boxed || peers || !messages.is_empty() || !background_events.is_empty();
         // The host sends a picture just before the text it goes with. At the
         // top of an iteration the host channel is drained first, but here the
