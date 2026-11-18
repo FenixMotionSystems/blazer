@@ -47,10 +47,10 @@
     if (isServerConnectionMode(conn.config)) {
       const providerKind = conn.backend?.activeProviderKind?.trim();
       return providerKind
-        ? `Server routing via ${providerKind}`
-        : 'Server-managed autonomous coding';
+        ? `${copy.coderHintServerVia} ${providerKind}`
+        : copy.coderHintServer;
     }
-    return 'Direct provider mode';
+    return copy.coderHintDirect;
   });
 </script>
 
@@ -78,7 +78,7 @@
     {/if}
     <div class="coder-copy">
       <div class="coder-kicker">blazer-remote</div>
-      <div class="coder-title">Autonomous coding lane</div>
+      <div class="coder-title">{copy.autonomousCodingLane}</div>
       <div class="coder-subtitle">{coderHint}</div>
     </div>
     <ModelSelector tone="coder" />

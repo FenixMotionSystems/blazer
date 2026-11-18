@@ -580,7 +580,10 @@ export const I18N = {
     jobPullRequestOpened: 'Pull Request opened',
     viewPrOnGithubJob: 'View PR on GitHub',
     // CoderView
-    autonomousCodingLane: 'Autonomous coding lane',
+    autonomousCodingLane: 'Programación autónoma',
+    coderHintServerVia: 'El servidor enruta por',
+    coderHintServer: 'Programación autónoma gestionada por el servidor',
+    coderHintDirect: 'Proveedor directo',
     // AgentView
     agentControl: 'Agent Control',
     missionControl: 'MISSION CONTROL',
@@ -1262,6 +1265,9 @@ export const I18N = {
     viewPrOnGithubJob: 'View PR on GitHub',
     // CoderView
     autonomousCodingLane: 'Autonomous coding lane',
+    coderHintServerVia: 'Server routing via',
+    coderHintServer: 'Server-managed autonomous coding',
+    coderHintDirect: 'Direct provider mode',
     // AgentView
     agentControl: 'Agent Control',
     missionControl: 'MISSION CONTROL',

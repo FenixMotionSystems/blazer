@@ -36,6 +36,20 @@ use crate::config::Config;
 /// notice comes back after this.
 const PRESENCE_TTL: Duration = Duration::from_secs(45);
 
+/// Who to contact about this sender, the VAPID `sub` claim. Apple's push
+/// service refuses a signature without one, and Mozilla's asks for it; it
+/// must be a `mailto:` or an `https:` URL. `BLAZER_VAPID_SUBJECT` overrides
+/// the project page for an installation that wants its own contact.
+const DEFAULT_VAPID_SUBJECT: &str = "https://github.com/FenixMotionSystems/blazer";
+
+fn vapid_subject() -> String {
+    std::env::var("BLAZER_VAPID_SUBJECT")
+        .ok()
+        .map(|subject| subject.trim().to_string())
+        .filter(|subject| subject.starts_with("mailto:") || subject.starts_with("https://"))
+        .unwrap_or_else(|| DEFAULT_VAPID_SUBJECT.to_string())
+}
+
 /// Where the VAPID pair and the subscriptions live: the server's data folder,
 /// beside the session surfaces (`<storage.sessions_dir>/push`).
 pub fn push_dir(config: &Config) -> PathBuf {
@@ -439,9 +453,12 @@ impl PushSender for WebPushSender {
         let mut message = WebPushMessageBuilder::new(&info);
         message.set_payload(ContentEncoding::Aes128Gcm, payload);
         message.set_ttl(3600);
-        let signature = VapidSignatureBuilder::from_base64_no_sub(&self.keys.private_key)
+        let mut signature = VapidSignatureBuilder::from_base64_no_sub(&self.keys.private_key)
             .map_err(|error| anyhow!("VAPID key rejected: {error}"))?
-            .add_sub_info(&info)
+            .add_sub_info(&info);
+        let subject = vapid_subject();
+        signature.add_claim("sub", subject.as_str());
+        let signature = signature
             .build()
             .map_err(|error| anyhow!("VAPID signing failed: {error}"))?;
         message.set_vapid_signature(signature);
