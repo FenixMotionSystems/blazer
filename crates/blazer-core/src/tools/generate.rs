@@ -334,8 +334,12 @@ pub struct GenerationReceipt {
 /// an unreadable input, a model that cannot do the operation, no key. Those are
 /// the model's to fix, and a approval card for a call that cannot run would
 /// only teach the person to click through them.
-pub async fn preflight(kind: GenerationKind, args: &Value) -> Result<(), String> {
-    let base = std::env::current_dir().unwrap_or_default();
+pub async fn preflight(
+    kind: GenerationKind,
+    args: &Value,
+    base: Option<&Path>,
+) -> Result<(), String> {
+    let base = base_dir(base);
     let (request, model, _output) = prepare(kind, args, &base)
         .await
         .map_err(|e| e.to_string())?;
@@ -443,9 +447,22 @@ fn cost_line(cost: &Option<GenerationCost>, provider: &str) -> String {
     }
 }
 
-pub async fn generate(kind: GenerationKind, args: &Value) -> Result<GenerationReceipt> {
+/// The folder a call resolves its relative paths against: the agent's. One
+/// process carries several agents, so its own folder is only what is left when
+/// the runtime handed no folder at all.
+fn base_dir(base: Option<&Path>) -> PathBuf {
+    base.map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default()
+}
+
+pub async fn generate(
+    kind: GenerationKind,
+    args: &Value,
+    base: Option<&Path>,
+) -> Result<GenerationReceipt> {
     let started = std::time::Instant::now();
-    let base = std::env::current_dir().unwrap_or_default();
+    let base = base_dir(base);
     let (mut request, model, output) = prepare(kind, args, &base).await?;
 
     // A tier name points at a family (or an id); the family picks the
@@ -713,6 +730,7 @@ mod tests {
         let result = preflight(
             GenerationKind::Image,
             &json!({"prompt": "p", "output_path": "out.png", "model": "banana"}),
+            None,
         )
         .await;
         std::env::remove_var("BLAZER_GENERATION_MODELS_FILE");
@@ -883,6 +901,7 @@ mod tests {
         let receipt = generate(
             GenerationKind::Image,
             &json!({"prompt": "an aurora", "output_path": output, "model": "muse"}),
+            Some(dir.path()),
         )
         .await
         .expect("the generation completes");
@@ -972,13 +991,18 @@ mod tests {
         let _env = ENV.lock().await;
         std::env::remove_var("FAL_KEY");
         std::env::remove_var("FAL_API_KEY");
-        let no_prompt = preflight(GenerationKind::Image, &json!({"output_path": "a.png"}))
-            .await
-            .unwrap_err();
+        let no_prompt = preflight(
+            GenerationKind::Image,
+            &json!({"output_path": "a.png"}),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(no_prompt.contains("prompt"), "{no_prompt}");
         let wrong_op = preflight(
             GenerationKind::Video,
             &json!({"prompt": "p", "output_path": "v.mp4", "model": "muse"}),
+            None,
         )
         .await
         .unwrap_err();

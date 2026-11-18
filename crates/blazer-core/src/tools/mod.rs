@@ -1800,16 +1800,22 @@ impl ToolExecutor {
             )),
 
             ToolType::GenerateImage => {
-                let receipt =
-                    generate::generate(blazer_common::generation::GenerationKind::Image, &args)
-                        .await?;
+                let receipt = generate::generate(
+                    blazer_common::generation::GenerationKind::Image,
+                    &args,
+                    workspace_dir.as_deref(),
+                )
+                .await?;
                 self.record_generation(&receipt);
                 Ok(receipt.text)
             }
             ToolType::GenerateVideo => {
-                let receipt =
-                    generate::generate(blazer_common::generation::GenerationKind::Video, &args)
-                        .await?;
+                let receipt = generate::generate(
+                    blazer_common::generation::GenerationKind::Video,
+                    &args,
+                    workspace_dir.as_deref(),
+                )
+                .await?;
                 self.record_generation(&receipt);
                 Ok(receipt.text)
             }
@@ -3509,6 +3515,37 @@ mod agent_folder_tests {
         let mut executor = ToolExecutor::new_with_host_capabilities(None, None);
         executor.set_workspace_dir(Some(dir.to_path_buf()));
         executor
+    }
+
+    /// A paid generation resolves its paths in the agent's folder. One process
+    /// carries several agents, so the folder it was started from belongs to
+    /// none of them.
+    #[tokio::test]
+    async fn a_generation_call_resolves_its_paths_in_the_agent_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let process_cwd = std::env::current_dir().unwrap();
+        assert_ne!(dir.as_path(), process_cwd.as_path());
+        let agent = host_agent(&dir);
+
+        // The input is not there, so the call stops while it is still free —
+        // and the error says which folder it looked in.
+        let error = agent
+            .execute(
+                ToolType::GenerateImage,
+                serde_json::json!({
+                    "prompt": "a lighthouse",
+                    "output_path": "out/lighthouse.png",
+                    "image": "photo.png"
+                }),
+            )
+            .await
+            .expect_err("the input file does not exist")
+            .to_string();
+        assert!(
+            error.contains(&dir.display().to_string()),
+            "the generation looked in the process's folder instead of the agent's: {error}"
+        );
     }
 
     #[tokio::test]

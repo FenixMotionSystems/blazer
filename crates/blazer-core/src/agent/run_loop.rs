@@ -2548,8 +2548,12 @@ impl Agent {
                     // input, a model that cannot do it, no key) is the model's
                     // to fix: say so now, before asking anyone to approve it.
                     if let Some(kind) = generation_kind(&tool_type) {
-                        if let Err(reason) =
-                            crate::tools::generate::preflight(kind, &call.arguments).await
+                        if let Err(reason) = crate::tools::generate::preflight(
+                            kind,
+                            &call.arguments,
+                            self.workspace_dir.as_deref(),
+                        )
+                        .await
                         {
                             let _ = self
                                 .event_tx
