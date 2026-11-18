@@ -200,6 +200,18 @@ export function serverWebSocketUrl(baseUrl: string): string {
   return url.toString();
 }
 
+/** `/ws/remote/watch/{id}?token=…` — following a session that runs on somebody's
+ *  computer. The id is the TUI's own session key: `load_session` knows nothing
+ *  about it (crates/blazer-common/src/remote_session.rs). */
+export function serverRemoteWatchUrl(baseUrl: string, sessionId: string): string {
+  const url = new URL(
+    `${normalizeUrl(baseUrl).replace(/^http/, 'ws')}/ws/remote/watch/${encodeURIComponent(sessionId)}`,
+  );
+  const token = conn.config.apiToken?.trim();
+  if (token) url.searchParams.set('token', token);
+  return url.toString();
+}
+
 export function serverAssetUrl(url: string): string {
   const token = conn.config.apiToken?.trim();
   if (!token) return url;

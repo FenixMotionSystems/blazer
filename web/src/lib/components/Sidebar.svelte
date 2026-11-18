@@ -1,7 +1,9 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { APP_HOST } from '$lib/runtime';
-import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject, confirmModal }  from '$lib/stores/app.svelte';
+import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession }  from '$lib/stores/app.svelte';
+import { remoteList, startRemoteListSync, stopRemoteListSync } from '$lib/stores/remote.svelte';
+import { remoteStateDotClass, remoteStateLabelKey } from '$lib/remote/sessions';
 import { isProjectGenerating } from '$lib/projectGenerating';
 import { shouldPromptForAgent } from '$lib/agentPicker';
 import { formatModelLabel } from '$lib/modelLabel';
@@ -115,6 +117,20 @@ import MarqueeText from './ui/MarqueeText.svelte';
     return filteredChatSessions.filter((s) => !inProject.has(s.id) && !s.projectSlug);
   });
 
+  // Sessions running on the person's own computer, as the server lists them.
+  // They are not server sessions: the pane follows each one over its own
+  // socket, so they sit in their own section and match the search on title,
+  // computer and folder.
+  const remoteRows = $derived.by(() => {
+    const query = app.chatSearchQuery.trim();
+    if (!query) return remoteList.rows;
+    const regex = parseSessionRegex(query);
+    return remoteList.rows.filter((row) => {
+      const haystack = `${row.title}\n${row.machine}\n${row.workspace}`.toLowerCase();
+      return regex ? regex.test(haystack) : haystack.includes(query.toLowerCase());
+    });
+  });
+
   $effect(() => {
     void app.chatSearchFocusNonce;
     if (app.mode !== 'chat') return;
@@ -147,6 +163,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
     if (typeof window !== 'undefined' && window.innerWidth < 768) {
       app.sidebarOpen = false;
     }
+    app.activeRemoteId = null;
     void restoreSessionModel(id);
     if (APP_HOST === 'web' && isServerConnectionMode(conn.config)) {
       requestLoadSession(id);
@@ -154,6 +171,26 @@ import MarqueeText from './ui/MarqueeText.svelte';
     }
     loadChatSession(id);
   }
+
+  /** A session on the person's computer: the pane follows it over its own
+   *  socket, so it never goes through `load_session`. */
+  function openRemote(id: string) {
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      app.sidebarOpen = false;
+    }
+    openRemoteSession(id);
+  }
+
+  // The remote rows change without telling anybody, so the list is polled while
+  // the sidebar is there. Stopped (and restarted) with the connection.
+  $effect(() => {
+    if (!isServerConnectionMode(conn.config) || conn.status !== 'connected') {
+      stopRemoteListSync();
+      return;
+    }
+    startRemoteListSync();
+    return () => stopRemoteListSync();
+  });
 
   let showAgentPicker = $state(false);
   let agentPickerOptions = $state<{ slug: string; name: string }[]>([]);
@@ -373,6 +410,32 @@ import MarqueeText from './ui/MarqueeText.svelte';
       </div>
 
       <div class="sessions-list">
+        {#if remoteRows.length > 0}
+          <div class="list-label">{copy.remoteListLabel}</div>
+          {#each remoteRows as row (row.id)}
+            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="sess-item remote-item marquee-host"
+              class:active={app.activeRemoteId === row.id}
+              onclick={() => openRemote(row.id)}
+              title={`${row.machine || copy.remoteListLabel} · ${copy[remoteStateLabelKey(row)]}`}
+            >
+              <span class="sess-computer" aria-hidden="true">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="1.6" y="2.8" width="12.8" height="8.4" rx="1.4"/>
+                  <path d="M5.6 13.6h4.8M8 11.2v2.4"/>
+                </svg>
+              </span>
+              <span class="sess-title"><MarqueeText text={row.title} /></span>
+              <span class="remote-meta">
+                <span class="sess-dot {remoteStateDotClass(row)}"></span>
+                <span class="remote-machine">{row.machine || copy.remoteListLabel}</span>
+                <span class="remote-state">{copy[remoteStateLabelKey(row)]}</span>
+              </span>
+            </div>
+          {/each}
+        {/if}
         {#snippet sessionRow(sess: import('$lib/types').ChatSession)}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -494,6 +557,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
               </div>
             {/each}
           {:else}
+            {#if remoteRows.length === 0}
             <div class="empty-state">
               <div class="empty-icon">
                 <svg viewBox="0 0 16 16" fill="currentColor">
@@ -502,6 +566,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
               </div>
               <span>{app.chatSearchQuery.trim() ? copy.noSearchMatches : (copy.noConversations ?? 'Sin conversaciones')}</span>
             </div>
+            {/if}
           {/if}
         {:else}
           <!-- Projects list -->
@@ -529,7 +594,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
               {@render sessionRow(sess)}
             {/each}
           {/if}
-          {#if (!showProjectsView || app.projects.length === 0) && looseSessions.length === 0}
+          {#if (!showProjectsView || app.projects.length === 0) && looseSessions.length === 0 && remoteRows.length === 0}
             <div class="empty-state">
               <div class="empty-icon">
                 <svg viewBox="0 0 16 16" fill="currentColor">
@@ -855,6 +920,33 @@ import MarqueeText from './ui/MarqueeText.svelte';
   border-left-color: var(--accent);
 }
 
+/* Remote session item: a computer, its name and what it is doing. */
+.remote-item {
+  grid-template-areas:
+    "dot title time"
+    ". meta meta";
+}
+.sess-computer {
+  grid-area: dot;
+  display: flex; align-items: center; justify-content: center;
+  width: 13px; height: 13px;
+  color: var(--text-3);
+}
+.remote-item.active .sess-computer { color: var(--accent); }
+.sess-computer svg { width: 13px; height: 13px; }
+.remote-meta {
+  grid-area: meta;
+  display: flex; align-items: center; gap: 5px;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.remote-machine {
+  color: var(--text-2);
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.remote-state { white-space: nowrap; }
+
 /* Project item */
 .project-item {
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -961,6 +1053,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
 .dot-dim    { background: var(--text-3); }
 .dot-accent { background: var(--accent); box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 50%, transparent); animation: pulse 1.8s infinite; }
 .dot-green  { background: var(--green); }
+.dot-yellow { background: var(--yellow); }
 .dot-red    { background: var(--red); }
 .sess-title {
   grid-area: title;
