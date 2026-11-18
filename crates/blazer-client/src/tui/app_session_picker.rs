@@ -410,11 +410,11 @@ impl App {
         // If the target session is already loaded in self.sessions, just switch to
         // it — do NOT reload or reset it (it may be generating in background).
         //
-        // Found by its on-disk id as well as by map key: a session started in
-        // this window is keyed by its panel id, which is not the id the picker
-        // lists. Looking it up by map key alone loaded a second copy of a
-        // session this window was running, and that copy met the first one's
-        // owner lock: "En otra ventana" about our own session (13-11).
+        // Found by its on-disk id as well as by map key. A panel's key is the
+        // id on disk for every session this window starts or opens, but the
+        // match is kept on both: looking a running session up by key alone is
+        // what once loaded a second copy of it, and that copy met the first
+        // one's owner lock: "En otra ventana" about our own session (13-11).
         let existing_key = self.session_key_for_runtime_id(&entry.id);
         let freshly_loaded = existing_key.is_none();
         let key = existing_key.unwrap_or_else(|| entry.id.clone());

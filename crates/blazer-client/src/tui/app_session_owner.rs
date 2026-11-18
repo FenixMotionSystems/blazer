@@ -26,10 +26,11 @@ impl App {
 
     /// Makes this process the owner of the session loaded under `key`.
     ///
-    /// The lock is keyed by the on-disk id (`TuiSessionState.session.id`), not
-    /// by the TUI map key. `create_dir` is for a turn that is about to write:
-    /// the directory is made first. Without it a missing directory means the
-    /// session has never been written and nobody else can hold it.
+    /// The lock is keyed by the id the session is written with: its index
+    /// entry's id, or the panel's own id while it has none yet (that is the id
+    /// its first turn will write). `create_dir` is for a turn that is about to
+    /// write: the directory is made first. Without it a missing directory means
+    /// the session has never been written and nobody else can hold it.
     ///
     /// On refusal the session is marked read-only, so every later send is
     /// refused until the session is opened again from the picker.
@@ -50,10 +51,16 @@ impl App {
             state.read_only_owner = None;
             return Ok(());
         }
-        let Some(disk_id) = state.session.as_ref().map(|entry| entry.id.clone()) else {
-            // A session with no on-disk id yet cannot be held by anyone else.
-            return Ok(());
-        };
+        // The id the session will be written with. A session with no index
+        // entry yet is not held by anyone TODAY, but the first turn is about to
+        // write that directory under the panel's own id — so the lock has to be
+        // taken here, before anything is written, and not a second time after
+        // the composer has been emptied.
+        let disk_id = state
+            .session
+            .as_ref()
+            .map(|entry| entry.id.clone())
+            .unwrap_or_else(|| state.id.clone());
         let dir = session_dir(sessions_dir, &disk_id);
         if create_dir {
             if let Err(error) = std::fs::create_dir_all(&dir) {
@@ -385,5 +392,84 @@ mod owner_tests {
         assert!(app.sessions["running"].owner_lock.is_some());
         assert!(app.sessions["focused"].owner_lock.is_some());
         assert!(app.sessions["idle"].owner_lock.is_none());
+    }
+
+    /// A session with no index entry yet used to count as "nobody can hold it":
+    /// the first lock check passed, the composer was emptied, and the second
+    /// check — the one that refused — ran after the message was already in the
+    /// transcript. It left text that looked sent and never was, and an empty
+    /// box. The claim takes the id the session is about to write with, so the
+    /// first check is the one that decides, before anything moves.
+    #[tokio::test]
+    async fn a_session_that_cannot_get_its_directory_keeps_the_typed_text() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let sessions_dir = App::local_sessions_dir();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let key = "sin-carpeta".to_string();
+        let mut app = App::default();
+        app.sessions.clear();
+        app.sessions
+            .insert(key.clone(), session_state::TuiSessionState::new(key.clone()));
+        app.active_session_id = Some(key.clone());
+        // A plain file where the session's directory has to go: creating the
+        // directory fails, so claiming the session does too.
+        std::fs::write(session_dir(&sessions_dir, &key), b"not a directory").unwrap();
+
+        app.active_session_mut().unwrap().input = "hola".into();
+        app.handle_submit().await;
+
+        let session = app.active_session().unwrap();
+        assert_eq!(
+            session.input, "hola",
+            "a refused message must stay in the composer"
+        );
+        assert!(
+            !session
+                .messages
+                .iter()
+                .any(|m| matches!(m.role, blazer_common::MessageRole::User)),
+            "nothing was sent, so nothing may look sent"
+        );
+        assert!(session.read_only, "the refusal must be reported, not swallowed");
+        assert!(!session.is_agent_running);
+    }
+
+    /// A message made only of images carries no text, so the check that runs
+    /// before the composer is emptied decides nothing is starting and leaves
+    /// the claim to the second one — which used to run after the message was
+    /// already in the transcript. Refused, that message stayed on screen as if
+    /// it had been sent.
+    #[tokio::test]
+    async fn an_image_only_message_is_not_left_in_the_transcript_when_the_lock_refuses() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let sessions_dir = App::local_sessions_dir();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let key = "solo-imagen".to_string();
+        let mut app = App::default();
+        app.sessions.clear();
+        app.sessions
+            .insert(key.clone(), session_state::TuiSessionState::new(key.clone()));
+        app.active_session_id = Some(key.clone());
+        std::fs::write(session_dir(&sessions_dir, &key), b"not a directory").unwrap();
+
+        app.active_session_mut().unwrap().pending_images.push(
+            blazer_common::llm::ImageAttachment {
+                path: "/tmp/blazer-test-image.png".into(),
+                mime_type: "image/png".into(),
+            },
+        );
+        app.handle_submit().await;
+
+        let session = app.active_session().unwrap();
+        assert!(
+            !session
+                .messages
+                .iter()
+                .any(|m| matches!(m.role, blazer_common::MessageRole::User)),
+            "a refused message must not be painted as sent: {:?}",
+            session.messages.iter().map(|m| &m.content).collect::<Vec<_>>()
+        );
+        assert!(session.read_only);
+        assert!(!session.is_agent_running);
     }
 }
