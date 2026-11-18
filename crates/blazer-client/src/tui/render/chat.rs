@@ -2159,7 +2159,8 @@ pub fn render_subagent_cards(
         let name = s
             .sub_agent_name
             .as_deref()
-            .unwrap_or(agent_fallback.as_ref());
+            .map(blazer_core::subagent_name::display_name)
+            .unwrap_or_else(|| agent_fallback.to_string());
         let agent_type = s
             .agent_type_name
             .as_deref()

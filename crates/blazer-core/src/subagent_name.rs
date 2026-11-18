@@ -9,47 +9,58 @@
 
 use std::path::Path;
 
-/// Short, pronounceable names. Kept free of words that read as insults or
-/// body parts in English (`zit`, `narc`, `cuss`) and of the numbered
-/// duplicates an earlier list carried (`jib2`, `woad2`, `zarf2`): a name is
-/// how a person tells one agent from another, not a serial number.
-static NAMES: &[&str] = &[
-    "zepr", "paco", "mira", "fenn", "lox", "dara", "quip", "nova", "rex", "blix", "ash", "wren",
-    "finn", "jade", "oryx", "teal", "vex", "yara", "zola", "axel", "bram", "cara", "dex", "echo",
-    "flux", "gale", "hiro", "ilex", "juno", "koda", "luna", "mox", "nori", "onyx", "pike", "quin",
-    "rook", "sage", "tora", "ursa", "vale", "wax", "xeno", "yogi", "zinc", "aero", "bolt", "cleo",
-    "dusk", "earl", "faro", "gust", "haze", "iris", "jolt", "kelp", "lark", "meld", "nix", "opal",
-    "pyre", "quark", "rift", "skip", "tarn", "umb", "volt", "wasp", "xi", "yarrow", "zest", "alph",
-    "brisk", "cove", "dale", "eddy", "fray", "glow", "helm", "inca", "jib", "knot", "lisp", "mast",
-    "nest", "orb", "pell", "ream", "silt", "tuft", "wick", "yew", "zeal", "apex", "burr", "crag",
-    "dosk", "eel", "fizz", "grit", "hilt", "imp", "jest", "keel", "lime", "molt", "ode",
-    "pith", "quell", "rand", "scud", "tern", "ulm", "vane", "whim", "yarn", "zag", "abr", "blip",
-    "clad", "dote", "emit", "fob", "gybe", "hulk", "ire", "jag", "knap", "laud", "mote", "nap",
-    "oka", "pew", "quay", "rind", "swab", "tamp", "updo", "vow", "woad", "yore", "alb", "brig",
-    "dole", "eft", "froe", "gab", "hob", "ilk", "kith", "laze", "mewl", "oast", "pall", "quaff",
-    "rasp", "scut", "trod", "umph", "veld", "waft", "yawl", "abut", "bole", "chit", "dint", "erst",
-    "firn", "gorp", "hent", "inia", "jape", "kame", "lave", "merk", "nobs", "ogee", "pard", "qoph",
-    "rime", "sard", "tace", "umbo", "viga", "ylem", "alod", "burl", "czar", "deys", "esne", "fado",
-    "gair",
-];
+/// Real stars and constellations, one per line, lowercase: the pool a member
+/// is named from. It is a file rather than a literal so the list can be read
+/// and edited like the reference material it is (see the file's own header).
+static NAMES_FILE: &str = include_str!("../assets/agent_names.txt");
 
-/// A short name for `member_id`, skipping every name `in_use` already holds.
+/// The names the pool offers, in file order.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    NAMES_FILE
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// The name as a person reads it: the identifier travels lowercase (`vega`,
+/// `vega-2`) because it is also an address, and the screen lifts its first
+/// letter (`Vega`).
+pub fn display_name(name: &str) -> String {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// A fresh random index. A v4 uuid is the platform's own randomness and is
+/// already in use for ids, so the pool does not pull in another crate for it.
+fn random_index(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let bytes = uuid::Uuid::new_v4();
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&bytes.as_bytes()[..8]);
+    (u64::from_le_bytes(raw) % len as u64) as usize
+}
+
+/// One of the free names, drawn at random.
 ///
-/// The starting point comes from the member's own id, so it does not depend on
-/// the clock or the platform; from there the first free name is taken. Only
-/// with every name in use is one repeated.
-pub fn pick_name(member_id: &str, in_use: impl Fn(&str) -> bool) -> &'static str {
-    // FNV-1a: tiny, and the same on every platform and compiler version.
-    let hash = member_id
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
-    let start = (hash % NAMES.len() as u64) as usize;
-    (0..NAMES.len())
-        .map(|step| NAMES[(start + step) % NAMES.len()])
-        .find(|name| !in_use(name))
-        .unwrap_or(NAMES[start])
+/// When every name is taken, the pool starts again with a number — `vega-2`,
+/// `vega-3` — never a nameless agent and never a silent duplicate.
+pub fn pick_name(in_use: impl Fn(&str) -> bool) -> String {
+    let free: Vec<&str> = names().filter(|name| !in_use(name)).collect();
+    if let Some(name) = free.get(random_index(free.len())) {
+        return (*name).to_string();
+    }
+    (2..)
+        .find_map(|round| {
+            let candidates: Vec<String> = names().map(|name| format!("{name}-{round}")).collect();
+            let free: Vec<&String> = candidates.iter().filter(|n| !in_use(n)).collect();
+            free.get(random_index(free.len())).map(|name| (*name).to_string())
+        })
+        .expect("every round hands out every name once, so some round has a free one")
 }
 
 /// The name the coordinator asked for, when it is usable: trimmed, lowercased,
@@ -77,7 +88,8 @@ pub fn requested_name(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-/// The name already written in `<sidecar_dir>/<session_id>/agent.json`.
+/// The name already written in `<sidecar_dir>/<session_id>/agent.json`, as the
+/// identifier it is: a hand-edited capital must not make it a second name.
 pub fn read_name(sidecar_dir: &Path, session_id: &str) -> Option<String> {
     if session_id.is_empty() || session_id.contains(['/', '\\', '.']) {
         return None;
@@ -89,7 +101,7 @@ pub fn read_name(sidecar_dir: &Path, session_id: &str) -> Option<String> {
         .and_then(|name| name.as_str())
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(str::to_string)
+        .map(str::to_lowercase)
 }
 
 /// The name this agent is to be born with, and the one it keeps for life.
@@ -107,18 +119,22 @@ pub fn assign_name(
     if let Some(existing) = read_name(sidecar_dir, session_id) {
         return existing;
     }
+    // Two spellings of one name are one agent: the identifier (`vega`) and the
+    // form the screen shows (`Vega`). Both are asked about, so a set that
+    // forgot to normalise cannot hand out a twin.
+    let taken = |candidate: &str| in_use(candidate) || in_use(&display_name(candidate));
     if let Some(name) = requested.and_then(requested_name) {
         // Two live members answering to one name make every tool that takes a
         // name refuse it as ambiguous; the second gets a number instead.
-        if !in_use(&name) {
+        if !taken(&name) {
             return name;
         }
         return (2..)
             .map(|n| format!("{name}-{n}"))
-            .find(|candidate| !in_use(candidate))
+            .find(|candidate| !taken(candidate))
             .expect("an unbounded range always yields a free name");
     }
-    pick_name(session_id, in_use).to_string()
+    pick_name(taken)
 }
 
 #[cfg(test)]
@@ -135,20 +151,53 @@ mod tests {
         .unwrap();
     }
 
-    /// The list is what a person reads dozens of times a day: no rude words
-    /// and no numbered twins.
+    /// The list is what a person reads dozens of times a day: real words,
+    /// short, and no two the same.
     #[test]
-    fn the_list_carries_no_insults_or_numbered_duplicates() {
-        for banned in ["zit", "narc", "cuss", "jib2", "woad2", "zarf2"] {
+    fn the_list_is_real_short_star_names() {
+        let names: Vec<&str> = names().collect();
+        assert!(
+            names.len() >= 100,
+            "the pool must carry ~100 names, got {}",
+            names.len()
+        );
+        let mut seen = std::collections::HashSet::new();
+        for name in &names {
             assert!(
-                !NAMES.contains(&banned),
-                "«{banned}» must not be offered as a name"
+                seen.insert(*name),
+                "«{name}» appears twice in the list"
+            );
+            assert!(
+                name.chars().all(|ch| ch.is_ascii_alphabetic()),
+                "«{name}» must be plain lowercase letters: it travels as an id"
+            );
+            assert!(
+                name.len() <= 9,
+                "«{name}» is too long to read in a panel title"
             );
         }
-        let mut seen = std::collections::HashSet::new();
-        for name in NAMES {
-            assert!(seen.insert(*name), "«{name}» appears twice in the list");
+        // The four-letter word generator this replaced.
+        for gibberish in ["qoph", "ylem", "esne", "umph", "zepr", "dosk"] {
+            assert!(
+                !names.contains(&gibberish),
+                "«{gibberish}» is not a name anybody can remember"
+            );
         }
+        // Rude words, numbered twins and `null` are still out.
+        for banned in ["zit", "narc", "cuss", "null"] {
+            assert!(!names.contains(&banned), "«{banned}» must not be offered");
+        }
+    }
+
+    /// Somebody glancing at three panels must be able to tell them apart.
+    #[test]
+    fn two_picks_are_not_always_the_same_name() {
+        let picks: std::collections::HashSet<String> =
+            (0..200).map(|_| pick_name(|_| false)).collect();
+        assert!(
+            picks.len() > 1,
+            "the name is drawn at random, not always the first of the list"
+        );
     }
 
     /// Born without a proposal, the name is picked and written down; asking
@@ -212,6 +261,83 @@ mod tests {
     /// `null` reads as "no value" wherever a name travels as JSON.
     #[test]
     fn the_list_does_not_offer_null() {
-        assert!(!NAMES.contains(&"null"));
+        assert!(!names().any(|name| name == "null"));
+    }
+
+    /// Only the names nobody answers to are drawn from.
+    #[test]
+    fn a_pick_skips_every_name_already_in_use() {
+        let all: Vec<&str> = names().collect();
+        let free = all[all.len() - 1];
+        for _ in 0..20 {
+            assert_eq!(
+                pick_name(|name| name != free),
+                free,
+                "the one free name is the only one that can be handed out"
+            );
+        }
+    }
+
+    /// Every name in use: the same list starts again with a number, the way
+    /// Codex names its second Hypatia, and never a nameless agent.
+    #[test]
+    fn an_exhausted_list_starts_again_with_a_number() {
+        let all: Vec<&str> = names().collect();
+        let numbered = pick_name(|name| !name.ends_with("-2"));
+        assert!(
+            numbered.ends_with("-2"),
+            "«{numbered}» should be a second round name"
+        );
+        let base = numbered.trim_end_matches("-2");
+        assert!(all.contains(&base), "«{base}» must be one of the names");
+
+        let third = pick_name(|name| !name.ends_with("-3"));
+        assert!(
+            third.ends_with("-3"),
+            "with the second round taken too, the third round is drawn"
+        );
+    }
+
+    /// A sidecar from an older version keeps its name even though the list no
+    /// longer carries it: the name a member was born with is its own.
+    #[test]
+    fn an_old_name_survives_even_when_the_list_dropped_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write_sidecar(dir.path(), "member-old", "qoph");
+        assert_eq!(
+            assign_name(dir.path(), "member-old", Some("vega"), |_| false),
+            "qoph"
+        );
+    }
+
+    /// Names travel as identifiers, so a capital letter must not make a name
+    /// look free, and the stored spelling is always the lowercase one.
+    #[test]
+    fn a_name_is_compared_without_caring_about_case() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            assign_name(dir.path(), "member-e", Some("VEGA"), |name| name == "vega"),
+            "vega-2"
+        );
+        // The screen spells it with a capital; that spelling is taken too.
+        assert_eq!(
+            assign_name(dir.path(), "member-g", Some("vega"), |name| name == "Vega"),
+            "vega-2"
+        );
+        write_sidecar(dir.path(), "member-f", "Vega");
+        assert_eq!(
+            read_name(dir.path(), "member-f").as_deref(),
+            Some("vega"),
+            "read back as the identifier it is"
+        );
+    }
+
+    /// On screen the name reads like a name; the identifier stays lowercase.
+    #[test]
+    fn the_displayed_name_starts_with_a_capital() {
+        assert_eq!(display_name("vega"), "Vega");
+        assert_eq!(display_name("vega-2"), "Vega-2");
+        assert_eq!(display_name("explorer"), "Explorer");
+        assert_eq!(display_name(""), "");
     }
 }

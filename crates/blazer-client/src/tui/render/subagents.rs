@@ -27,7 +27,8 @@ fn render_mini_topbar(
     let name = s
         .sub_agent_name
         .as_deref()
-        .unwrap_or(agent_fallback.as_ref());
+        .map(blazer_core::subagent_name::display_name)
+        .unwrap_or_else(|| agent_fallback.to_string());
     let agent_type = s
         .agent_type_name
         .as_deref()
@@ -256,8 +257,45 @@ mod panel_name_tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(
-            screen.contains("mote · explore — Revisa el gestor de correo"),
+            screen.contains("Mote · explore — Revisa el gestor de correo"),
             "panel title is missing the name/type/objective:\n{screen}"
         );
+    }
+
+    /// Three members in the grid, three different names: this is the screen the
+    /// person uses to tell them apart, so a shared label (or the agent type
+    /// standing in for the name) makes the grid useless.
+    #[test]
+    fn three_panels_show_three_different_names() {
+        let mut app = App::default();
+        let parent = app.active_session_id.clone().expect("default session");
+        app.swarm_coordinator_id = Some(parent.clone());
+        for (id, name) in [("c1", "vega"), ("c2", "lyra"), ("c3", "orion")] {
+            let mut child = TuiSessionState::new(id.to_string());
+            child.is_subagent = true;
+            child.parent_session_id = Some(parent.clone());
+            child.sub_agent_name = Some(name.into());
+            child.agent_type_name = Some("execute".into());
+            child.sub_agent_turn_active = true;
+            app.sessions.insert(id.into(), child);
+        }
+
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_subagents_grid(frame, frame.area(), &mut app, &theme);
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for name in ["Vega", "Lyra", "Orion"] {
+            assert!(screen.contains(name), "«{name}» is missing:\n{screen}");
+        }
     }
 }

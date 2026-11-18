@@ -444,7 +444,7 @@ impl SwarmRegistry {
         // name for the same reason.
         let by_name: Vec<&str> = members
             .values()
-            .filter(|member| !member.name.is_empty() && member.name == id)
+            .filter(|member| !member.name.is_empty() && member.name.eq_ignore_ascii_case(id))
             .map(|member| member.session_id.as_str())
             .collect();
         match by_name.len() {
@@ -633,6 +633,12 @@ mod tests {
         );
         assert_eq!(
             reg.resolve_member_id("mote").expect("the name resolves"),
+            "n1"
+        );
+        // The screen shows «Mote»; the identifier is «mote». One agent, so
+        // either spelling has to reach it.
+        assert_eq!(
+            reg.resolve_member_id("Mote").expect("the name resolves"),
             "n1"
         );
         // The uuid and its prefix keep working.
