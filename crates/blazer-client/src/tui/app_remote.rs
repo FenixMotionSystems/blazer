@@ -37,6 +37,8 @@ pub(super) struct RemoteControl {
     /// The last state told to the server for each session, so only changes
     /// travel.
     last_state: HashMap<String, RemoteSessionState>,
+    /// The last permission mode told to the server, for the same reason.
+    last_mode: HashMap<String, String>,
     /// The id of the last question asked in each session, so an answer coming
     /// back from the web is matched to the question it belongs to.
     last_ask: HashMap<String, String>,
@@ -266,6 +268,7 @@ impl App {
             return false;
         };
         self.remote.last_state.remove(key);
+        self.remote.last_mode.remove(key);
         self.remote.last_ask.remove(key);
         if let Some(link) = self.remote.link.as_ref() {
             link.gone(&announced_id);
@@ -297,6 +300,9 @@ impl App {
             machine: blazer_common::client_identity::machine_name(),
             workspace,
             model: session.model.clone(),
+            // The web shows the mode and changes it; a watcher that joined a
+            // `yolo` session labelled «Chat» was drawing the wrong switches.
+            permission_mode: session.mode.clone(),
             state: Self::remote_state_of(session),
         })
     }
@@ -498,6 +504,26 @@ impl App {
                 self.remote.offered.get(&key).cloned(),
             ) {
                 link.set_state(&announced_id, state);
+            }
+        }
+
+        // The permission mode, also only when it changed. Changing it from the
+        // web lands here like any other order, so this is what tells the other
+        // watchers (and the web's own switches) that it took.
+        for key in self.remote.offered_keys() {
+            let Some(session) = self.sessions.get(&key) else {
+                continue;
+            };
+            let mode = session.mode.clone();
+            if self.remote.last_mode.get(&key) == Some(&mode) {
+                continue;
+            }
+            self.remote.last_mode.insert(key.clone(), mode.clone());
+            if let (Some(link), Some(announced_id)) = (
+                self.remote.link.as_ref(),
+                self.remote.offered.get(&key).cloned(),
+            ) {
+                link.set_mode(&announced_id, &mode);
             }
         }
 
@@ -814,6 +840,22 @@ mod tests {
             App::remote_state_of(&session_with(RemoteSessionState::WaitingAnswer)),
             RemoteSessionState::WaitingAnswer
         );
+    }
+
+    /// The announcement says where the work is and what the session is doing —
+    /// including the permission mode, which the web draws as switches and can
+    /// change from the phone.
+    #[test]
+    fn the_announcement_carries_the_permission_mode() {
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        app.sessions.get_mut(&key).unwrap().mode = "yolo".into();
+        let info = app.remote_info_for(&key).expect("an announcement");
+        assert_eq!(info.permission_mode, "yolo");
+
+        app.sessions.get_mut(&key).unwrap().mode = "plan".into();
+        let info = app.remote_info_for(&key).expect("an announcement");
+        assert_eq!(info.permission_mode, "plan");
     }
 
     /// The photo starts at the last compaction: everything above the marker is

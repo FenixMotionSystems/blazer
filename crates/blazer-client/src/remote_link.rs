@@ -117,6 +117,13 @@ impl RemoteLink {
         });
     }
 
+    pub fn set_mode(&self, session_id: &str, mode: &str) {
+        self.send(RemoteOwnerMessage::Mode {
+            session_id: session_id.to_string(),
+            mode: mode.to_string(),
+        });
+    }
+
     pub fn step(&self, session_id: &str, messages: Vec<ServerMessage>) {
         if messages.is_empty() {
             return;
@@ -182,6 +189,11 @@ fn record_offer(offered: &mut BTreeMap<String, RemoteSessionInfo>, frame: &Remot
         RemoteOwnerMessage::State { session_id, state } => {
             if let Some(info) = offered.get_mut(session_id) {
                 info.state = *state;
+            }
+        }
+        RemoteOwnerMessage::Mode { session_id, mode } => {
+            if let Some(info) = offered.get_mut(session_id) {
+                info.permission_mode = mode.clone();
             }
         }
         RemoteOwnerMessage::Gone { session_id } => {
@@ -415,6 +427,7 @@ mod tests {
             machine: "workstation".into(),
             workspace: "/w".into(),
             model: None,
+            permission_mode: "chat".into(),
             state: RemoteSessionState::Working,
         });
 
@@ -458,6 +471,7 @@ mod tests {
                     machine: "workstation".into(),
                     workspace: "/w".into(),
                     model: None,
+                    permission_mode: "chat".into(),
                     state: RemoteSessionState::Working,
                 },
             },
@@ -589,6 +603,7 @@ mod tests {
             machine: "workstation".into(),
             workspace: "/w".into(),
             model: None,
+            permission_mode: "chat".into(),
             state: RemoteSessionState::Working,
         });
         link.step(

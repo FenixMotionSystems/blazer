@@ -162,6 +162,34 @@ impl RemoteSessions {
         );
     }
 
+    /// The permission mode the owner is in now. The first frame a watcher gets
+    /// already carries it; this is for the changes that happen while somebody
+    /// is watching, and the browser is told in the vocabulary it already
+    /// understands (`permission_mode_changed`).
+    pub fn set_mode(&self, session_id: &str, mode: &str) {
+        let Some(session) = self.session(session_id) else {
+            return;
+        };
+        let previous = {
+            let mut info = session.info.write().expect("remote info poisoned");
+            let previous = info.permission_mode.clone();
+            info.permission_mode = mode.to_string();
+            previous
+        };
+        *session.updated_at.write().expect("remote clock poisoned") = chrono::Utc::now();
+        if previous == mode {
+            return;
+        }
+        self.deliver(
+            session_id,
+            ServerMessage::PermissionModeChanged {
+                mode: mode.to_string(),
+                previous,
+                session_id: session_id.to_string(),
+            },
+        );
+    }
+
     /// Each finished step, to every watcher. A watcher still waiting for the
     /// conversation keeps them in order until it has it.
     pub fn deliver_step(&self, session_id: &str, messages: Vec<ServerMessage>) {
@@ -316,6 +344,7 @@ impl RemoteSessions {
                     "agent_slug": serde_json::Value::Null,
                     "parent_session_id": serde_json::Value::Null,
                     "model": info.model,
+                    "mode": info.permission_mode,
                     "provider_id": serde_json::Value::Null,
                     "origin": REMOTE_ORIGIN,
                     "machine": info.machine,
@@ -366,7 +395,7 @@ pub fn remote_session_frame(info: &RemoteSessionInfo, title: String, message_cou
             title
         },
         preview: None,
-        mode: "chat".to_string(),
+        mode: info.permission_mode.clone(),
         workspace: info.workspace.clone(),
         agent_slug: None,
         created_at: now,
@@ -432,6 +461,9 @@ async fn handle_owner_socket(socket: WebSocket, state: Arc<crate::AppState>) {
                     }
                     RemoteOwnerMessage::State { session_id, state: value } => {
                         state.remote.set_state(&session_id, value);
+                    }
+                    RemoteOwnerMessage::Mode { session_id, mode } => {
+                        state.remote.set_mode(&session_id, &mode);
                     }
                     RemoteOwnerMessage::Step { session_id, messages } => {
                         state.remote.deliver_step(&session_id, messages);
@@ -540,6 +572,7 @@ mod tests {
             machine: "workstation".into(),
             workspace: "/home/user/proyectos/blazer".into(),
             model: Some("deepseek".into()),
+            permission_mode: "chat".into(),
             state,
         }
     }
@@ -698,6 +731,48 @@ mod tests {
 
         registry.set_state("s1", RemoteSessionState::WaitingPermission);
         assert_eq!(registry.list()[0]["state"], "waiting_permission");
+    }
+
+    /// The permission mode travels with the offer, and a change of it reaches
+    /// the browser in the vocabulary it already understands. Without it a
+    /// watcher opened every session labelled «Chat», whatever the PC was in.
+    #[test]
+    fn the_mode_travels_with_the_offer_and_with_its_changes() {
+        let (registry, _owner) = registry_with_owner();
+        assert_eq!(registry.list()[0]["mode"], "chat");
+        assert_eq!(
+            remote_session_frame(&info(RemoteSessionState::Idle), "t".into(), 0).mode,
+            "chat"
+        );
+
+        let (_, mut rx, _) = registry.add_watcher("s1").expect("watching");
+        registry.deliver_snapshot("s1", "Arreglar el build".into(), vec![]);
+        let _ = rx.try_recv().expect("the photo");
+
+        registry.set_mode("s1", "plan");
+        match rx.try_recv().expect("the change") {
+            ServerMessage::PermissionModeChanged {
+                mode, previous, ..
+            } => {
+                assert_eq!(mode, "plan");
+                assert_eq!(previous, "chat");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(registry.list()[0]["mode"], "plan");
+
+        // The same mode again is not news.
+        registry.set_mode("s1", "plan");
+        assert!(rx.try_recv().is_err());
+
+        // A watcher that arrives now is told the current mode in its first
+        // frame instead of defaulting to chat.
+        let (_, mut rx2, _) = registry.add_watcher("s1").expect("watching");
+        registry.deliver_snapshot("s1", "Arreglar el build".into(), vec![]);
+        match rx2.try_recv().expect("the photo") {
+            ServerMessage::SessionLoaded { session, .. } => assert_eq!(session.mode, "plan"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A watcher hears the state change without asking for it.
