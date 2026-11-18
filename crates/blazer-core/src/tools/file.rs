@@ -14,29 +14,29 @@ pub const DEFAULT_READ_FILE_LINE_LIMIT: usize = 250;
 /// generated source. `limit: 1` used to mean "put 100 MB in the history".
 const MAX_LINE_CHARS: usize = 2_000;
 
-/// Process-wide registry of per-path locks for `edit_file`. Every session's
-/// (and every swarm member's) `ToolExecutor` is its own independent instance
-/// with no shared state — without this, two concurrent `edit_file` calls to
-/// the SAME path (background + foreground session, or two swarm members)
-/// each read the pristine file, compute their own edit against that stale
-/// snapshot, and whichever writes last silently discards the other's change.
-/// `write_file` deliberately isn't covered: it overwrites wholesale, so
-/// there's no read-modify-write window to protect — the "last write wins"
-/// outcome is what overwriting means, a lock doesn't change that semantics.
-static EDIT_FILE_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+/// Process-wide registry of per-path locks for `edit_file` and `write_file`.
+/// Every session's (and every swarm member's) `ToolExecutor` is its own
+/// independent instance with no shared state — without this, two concurrent
+/// calls to the SAME path (background + foreground session, or two swarm
+/// members) each read the pristine file, compute their own edit against that
+/// stale snapshot, and whichever writes last silently discards the other's
+/// change. `write_file` takes the same path lock so its overwrite cannot land
+/// in the middle of another session's read-modify-write.
+static PATH_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> = OnceLock::new();
 
-fn edit_file_lock_registry() -> &'static StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>> {
-    EDIT_FILE_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+fn path_lock_registry() -> &'static StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>> {
+    PATH_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 /// Acquires the lock for `path`'s canonical form, so different relative/
 /// absolute spellings of the same file share one lock. Falls back to the
-/// raw path if canonicalization fails (e.g. the file doesn't exist — rare
-/// for `edit_file`, which requires an existing file, but stay defensive).
-async fn acquire_edit_lock(path: &str) -> tokio::sync::OwnedMutexGuard<()> {
+/// raw path if canonicalization fails (e.g. the file doesn't exist yet, which
+/// is the normal case for `write_file`, so a path that does not exist is only
+/// spelled one way).
+async fn acquire_path_lock(path: &str) -> tokio::sync::OwnedMutexGuard<()> {
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     let lock = {
-        let mut registry = edit_file_lock_registry().lock().unwrap();
+        let mut registry = path_lock_registry().lock().unwrap();
         registry
             .entry(key)
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
@@ -45,23 +45,34 @@ async fn acquire_edit_lock(path: &str) -> tokio::sync::OwnedMutexGuard<()> {
     lock.lock_owned().await
 }
 
-/// Write a file atomically: write to a sibling temp file, then rename over the
-/// target. A crash or full disk mid-write can never leave the user's file
-/// truncated/corrupted — the rename either fully succeeds or the original
-/// stays intact. The temp file sits in the same dir so the rename is atomic
-/// (same filesystem). Falls back to a direct write only if the path has no
-/// parent (shouldn't happen for real files).
-async fn write_atomic(path: &str, content: &str) -> anyhow::Result<()> {
-    let p = Path::new(path);
-    let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) else {
-        fs::write(path, content).await?;
-        return Ok(());
-    };
-    let file_name = p
+/// The temporary file a write goes through before it is renamed over the
+/// target: a sibling (same filesystem, so the rename is atomic) whose name is
+/// its own. It used to be `.{name}.blazer-tmp.{pid}`, one per process, so two
+/// sessions writing the same file wrote the same temporary.
+fn temporary_sibling(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty())?;
+    let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
-    let tmp = parent.join(format!(".{file_name}.blazer-tmp.{}", std::process::id()));
+    Some(parent.join(format!(
+        ".{file_name}.blazer-tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    )))
+}
+
+/// Write a file atomically: write to a sibling temp file, then rename over the
+/// target. A crash or full disk mid-write can never leave the user's file
+/// truncated/corrupted — the rename either fully succeeds or the original
+/// stays intact. Falls back to a direct write only if the path has no
+/// parent (shouldn't happen for real files).
+async fn write_atomic(path: &str, content: &str) -> anyhow::Result<()> {
+    let p = Path::new(path);
+    let Some(tmp) = temporary_sibling(p) else {
+        fs::write(path, content).await?;
+        return Ok(());
+    };
     fs::write(&tmp, content).await?;
     fs::rename(&tmp, p).await?;
     Ok(())
@@ -260,6 +271,11 @@ pub async fn write_file(args: &Value) -> anyhow::Result<String> {
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
+    // The same lock `edit_file` takes, for the whole write: another session's
+    // read-modify-write on this path must not fall between our read of nothing
+    // and our rename.
+    let _lock_guard = acquire_path_lock(path).await;
+
     if create_dirs {
         if let Some(parent) = Path::new(path).parent() {
             fs::create_dir_all(parent).await?;
@@ -298,7 +314,7 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
     // Held for the whole read-modify-write cycle below, so a concurrent
     // edit_file on the same path (another session, another swarm member)
     // waits instead of computing its own edit against a stale snapshot.
-    let _lock_guard = acquire_edit_lock(path).await;
+    let _lock_guard = acquire_path_lock(path).await;
 
     let content = fs::read_to_string(path).await?;
     // The multi-edit shape models reach for: a list of string replacements,
@@ -854,14 +870,14 @@ mod tests {
         let path = "/tmp/blazer-test-edit-lock-path-marker.txt";
         let order: Arc<StdMutex<Vec<&'static str>>> = Arc::new(StdMutex::new(Vec::new()));
 
-        let guard1 = acquire_edit_lock(path).await;
+        let guard1 = acquire_path_lock(path).await;
         let order2 = Arc::clone(&order);
         let handle = tokio::spawn(async move {
-            let _guard2 = acquire_edit_lock(path).await;
+            let _guard2 = acquire_path_lock(path).await;
             order2.lock().unwrap().push("second-acquired");
         });
 
-        // Give the spawned task time to reach acquire_edit_lock and block on it.
+        // Give the spawned task time to reach acquire_path_lock and block on it.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         order.lock().unwrap().push("first-still-holding");
         drop(guard1);
@@ -870,7 +886,52 @@ mod tests {
         assert_eq!(
             *order.lock().unwrap(),
             vec!["first-still-holding", "second-acquired"],
-            "second acquire_edit_lock call must block until the first guard is dropped"
+            "second acquire_path_lock call must block until the first guard is dropped"
+        );
+    }
+
+    /// `write_file` takes the same per-path lock as `edit_file`: a file
+    /// overwritten while another session holds the path would otherwise land
+    /// under an edit that was computed against the file it replaced.
+    #[tokio::test]
+    async fn write_file_waits_for_the_lock_of_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nota.txt");
+        let path_str = path.to_string_lossy().to_string();
+
+        let guard = acquire_path_lock(&path_str).await;
+        let target = path_str.clone();
+        let writing = tokio::spawn(async move {
+            write_file(&json!({ "path": target, "content": "nuevo\n" })).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !path.exists(),
+            "write_file wrote while another session held the file's lock"
+        );
+        drop(guard);
+        writing.await.unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "nuevo\n");
+    }
+
+    /// The temporary name a write uses is its own. One per process
+    /// (`{name}.blazer-tmp.{pid}`) was shared by every session, so two writes
+    /// of one file wrote the same temporary and the rename moved whatever was
+    /// left of it.
+    #[test]
+    fn two_writes_of_one_file_never_share_a_temporary_name() {
+        let path = Path::new("/tmp/ajustes.json");
+        let first = temporary_sibling(path).unwrap();
+        let second = temporary_sibling(path).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), path.parent());
+        assert!(
+            first
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".ajustes.json.blazer-tmp."),
+            "{first:?}"
         );
     }
 
