@@ -221,6 +221,7 @@ mod tests {
                 workspace: "/home/user/proyectos/blazer".into(),
                 model: Some("deepseek".into()),
                 permission_mode: "yolo".into(),
+                install_id: "inst-workstation".into(),
                 state: RemoteSessionState::Working,
             },
         };
