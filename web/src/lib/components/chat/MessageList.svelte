@@ -461,8 +461,8 @@
                     {#if tc.risk_warning}
                       <div class="risk-warning">{tc.risk_warning}</div>
                     {/if}
-                    <button class="btn-allow" onclick={() => onapprove?.(tc.id ?? '')}>✓ Allow</button>
-                    <button class="btn-deny"  onclick={() => onreject?.(tc.id ?? '')}>✕ Deny</button>
+                    <button class="btn-allow" onclick={() => onapprove?.(tc.id ?? '')}>✓ {copy.allow}</button>
+                    <button class="btn-deny"  onclick={() => onreject?.(tc.id ?? '')}>✕ {copy.deny}</button>
                   </div>
                 {/if}
                 {#if toolOpen}
