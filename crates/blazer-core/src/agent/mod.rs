@@ -4667,12 +4667,14 @@ impl Agent {
     }
 
     /// Names already taken by the members alive right now, so a new member is
-    /// never handed a name a sibling is answering to.
+    /// never handed a name a sibling is answering to. Stored as the identifier
+    /// (`vega`): the capitalised form on screen is the same agent, and a name
+    /// is compared without caring about the case.
     fn live_subagent_names(&self) -> std::collections::HashSet<String> {
         self.running_subagents
             .list()
             .into_iter()
-            .map(|member| member.name)
+            .map(|member| member.name.to_lowercase())
             .filter(|name| !name.is_empty())
             .collect()
     }
@@ -6654,7 +6656,7 @@ impl Agent {
                 member.name.as_deref(),
                 |name| taken_names.contains(name),
             );
-            taken_names.insert(name.clone());
+            taken_names.insert(name.to_lowercase());
             member.name = Some(name);
             plan.push((session_id, member));
         }
@@ -8007,6 +8009,11 @@ impl Agent {
         let mut out = String::new();
         let session_id: Option<crate::swarm_event::AgentSessionId> =
             self.session.session_id().parse().ok();
+        // A member's name is what tells it from its siblings; the sidecar is
+        // where it lives, and the id in parentheses is what the tools take.
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
 
         if let Some(store) = self.swarm_store() {
             // Swarms, scoped.
@@ -8106,9 +8113,21 @@ impl Agent {
                     .reasoning_effort
                     .clone()
                     .unwrap_or_else(|| "auto".to_string());
+                let short_id =
+                    &member.session_id.as_str()[..8.min(member.session_id.as_str().len())];
+                let who = match crate::subagent_name::read_name(
+                    &subagent_dir,
+                    member.session_id.as_str(),
+                ) {
+                    Some(name) => format!(
+                        "{} ({short_id})",
+                        crate::subagent_name::display_name(&name)
+                    ),
+                    None => short_id.to_string(),
+                };
                 out.push_str(&format!(
                     "  {} [{}] {} [{}] profile={} model={} provider={} effort={} swarm={} {} — {}\n",
-                    &member.session_id.as_str()[..8.min(member.session_id.as_str().len())],
+                    who,
                     member.launch.builtin_role,
                     member.state.as_str(),
                     member
@@ -8158,12 +8177,18 @@ impl Agent {
                     crate::swarm_registry::MemberStatus::Closed => "[closed]",
                     crate::swarm_registry::MemberStatus::Crashed => "[crashed]",
                 };
+                let short_id = &m.session_id[..8.min(m.session_id.len())];
+                let who = if m.name.is_empty() {
+                    short_id.to_string()
+                } else {
+                    format!(
+                        "{} ({short_id})",
+                        crate::subagent_name::display_name(&m.name)
+                    )
+                };
                 out.push_str(&format!(
                     "  {} [{}] {} — {}\n",
-                    &m.session_id[..8.min(m.session_id.len())],
-                    m.agent_type,
-                    marker,
-                    m.objective
+                    who, m.agent_type, marker, m.objective
                 ));
             }
         }

@@ -123,7 +123,10 @@ impl crate::tui::App {
             .filter(|session| session.is_subagent)
             .and_then(|session| session.sub_agent_name.clone());
         let title = match member {
-            Some(name) => format!("Blazer · {name}"),
+            Some(name) => format!(
+                "Blazer · {}",
+                blazer_core::subagent_name::display_name(&name)
+            ),
             None => "Blazer".to_string(),
         };
         self.pending_desktop_notices.push(DesktopNotice { title, body, urgent });

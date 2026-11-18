@@ -201,7 +201,11 @@ impl App {
                         // same grid all «reading session-registry.ts» told the
                         // person nothing.
                         s.current_tool_activity = Some(match s.sub_agent_name.as_deref() {
-                            Some(name) if !name.is_empty() => format!("{} · {}", name, activity),
+                            Some(name) if !name.is_empty() => format!(
+                                "{} · {}",
+                                blazer_core::subagent_name::display_name(name),
+                                activity
+                            ),
                             _ => activity,
                         });
                     }
@@ -1547,7 +1551,12 @@ impl App {
                     let obj_short: String = objective.chars().take(40).collect();
                     child_state.session = Some(SessionIndexEntry {
                         id: child_session_id.clone(),
-                        title: Some(format!("{} · {} — {}", name, agent_type, obj_short)),
+                        title: Some(format!(
+                            "{} · {} — {}",
+                            blazer_core::subagent_name::display_name(&name),
+                            agent_type,
+                            obj_short
+                        )),
                         preview: None,
                         project_dir: None,
                         agent_slug: None,
@@ -2300,10 +2309,14 @@ mod swarm_panel_lifecycle_tests {
         );
 
         let child = &app.sessions["child-named"];
-        assert_eq!(child.sub_agent_name.as_deref(), Some("mote"));
+        assert_eq!(
+            child.sub_agent_name.as_deref(),
+            Some("mote"),
+            "the identifier stays lowercase: it is also an address"
+        );
         assert_eq!(
             child.session.as_ref().and_then(|s| s.title.as_deref()),
-            Some("mote · explore — Revisa el gestor de correo y reporta")
+            Some("Mote · explore — Revisa el gestor de correo y reporta")
         );
     }
 

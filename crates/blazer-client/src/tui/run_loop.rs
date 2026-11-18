@@ -1270,12 +1270,22 @@ where
                                 continue;
                             }
                             match (key.code, key.modifiers) {
-                                // Ctrl+D twice on the same row deletes a saved
-                                // session, the way opencode does it. It has to
-                                // be a modifier: the picker filters as you
-                                // type, so a bare letter would be swallowed by
-                                // the search box before it could ever mean
-                                // "delete".
+                                // Ctrl+R renames the row under the cursor and
+                                // Ctrl+D (twice, on the same row) deletes it.
+                                // Both have to be modifiers: the picker filters
+                                // as you type, so a bare letter would be
+                                // swallowed by the search box before it could
+                                // ever mean "rename".
+                                (KeyCode::Char('r'), KeyModifiers::CONTROL)
+                                    if matches!(app.modal, Some(AppModal::SessionPicker(_))) =>
+                                {
+                                    if let Some((kind, message)) =
+                                        app.session_picker_start_rename()
+                                    {
+                                        app.raise_session_picker_toast(kind, message);
+                                    }
+                                    continue;
+                                }
                                 (KeyCode::Char('d'), KeyModifiers::CONTROL)
                                     if matches!(app.modal, Some(AppModal::SessionPicker(_))) =>
                                 {
@@ -1285,7 +1295,7 @@ where
                                         // be readable over that modal and gone
                                         // when it stops being true, neither of
                                         // which the transcript can do.
-                                        app.raise_session_delete_toast(kind, message);
+                                        app.raise_session_picker_toast(kind, message);
                                     }
                                     continue;
                                 }
@@ -1416,6 +1426,9 @@ where
                                             };
                                         if was_api_step {
                                             // Step closed, modal stays open
+                                        } else if app.session_picker_cancel_rename() {
+                                            // A title being typed: Esc drops it and
+                                            // leaves the picker open.
                                         } else if app.cancel_rewind_picker() {
                                             // Revert picker handled Esc (back out of confirm or close)
                                         } else if app.cancel_tools_modal() {
@@ -1677,6 +1690,14 @@ where
                                             continue;
                                         }
                                         if app.confirm_provider_picker().await {
+                                            continue;
+                                        }
+                                        // A title being typed ends here: Enter
+                                        // saves it instead of opening the row.
+                                        if let Some((kind, message)) =
+                                            app.session_picker_confirm_rename()
+                                        {
+                                            app.raise_session_picker_toast(kind, message);
                                             continue;
                                         }
                                         if app.confirm_session_picker().await {

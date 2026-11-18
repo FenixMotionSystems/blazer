@@ -645,7 +645,7 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
             .get("sender_name")
             .and_then(|v| v.as_str())
             .filter(|n| !n.is_empty())
-            .map(str::to_string)
+            .map(blazer_core::subagent_name::display_name)
             .unwrap_or(sender);
         with_message_snippet(format!("{} → {}", sender, target), args)
     } else if let Some(session_id) = args.get("session_id").and_then(|v| v.as_str()) {
@@ -656,7 +656,11 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .filter(|n| !n.is_empty())
         {
-            Some(name) => format!("{} · {}", name, short_id),
+            Some(name) => format!(
+                "{} · {}",
+                blazer_core::subagent_name::display_name(name),
+                short_id
+            ),
             None => short_id,
         };
         with_message_snippet(named, args)

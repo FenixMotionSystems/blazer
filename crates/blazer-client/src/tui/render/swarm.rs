@@ -52,8 +52,9 @@ pub fn render_swarm_panel(
             let name = s
                 .sub_agent_name
                 .as_deref()
-                .or_else(|| s.session.as_ref().and_then(|se| se.title.as_deref()))
-                .unwrap_or(agent_fallback.as_ref());
+                .map(blazer_core::subagent_name::display_name)
+                .or_else(|| s.session.as_ref().and_then(|se| se.title.clone()))
+                .unwrap_or_else(|| agent_fallback.to_string());
             let status = swarm_status(app, s);
             format!(" {} — {} ", name, status)
         })

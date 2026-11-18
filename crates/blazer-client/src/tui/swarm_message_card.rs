@@ -106,7 +106,9 @@ pub(crate) fn delivered_message(
         .map(|id| id.to_string())
         .unwrap_or_default();
     let sender_name = match (&event.from.kind, event.from.display_name.as_deref()) {
-        (_, Some(name)) if !name.is_empty() => name.to_string(),
+        (_, Some(name)) if !name.is_empty() => {
+            blazer_core::subagent_name::display_name(name)
+        }
         (EndpointKind::User, _) => "user".to_string(),
         _ => sender_id.chars().take(8).collect(),
     };
@@ -230,7 +232,8 @@ mod tests {
 
         let shown = screen(&mut app, 100, 16);
         assert!(shown.contains("revisa el parser"), "text missing: {shown}");
-        assert!(shown.contains("coordinador"), "sender missing: {shown}");
+        // The sender reads as a name, capitalised like every other panel.
+        assert!(shown.contains("Coordinador"), "sender missing: {shown}");
         assert!(shown.contains("Entregado"), "state missing: {shown}");
         assert!(
             !shown.contains("<agent_event"),

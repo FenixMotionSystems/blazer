@@ -13796,6 +13796,43 @@ mod swarm_scope_tests {
         }
     }
 
+    /// The list of agents is the coordinator's whole view of its team, and the
+    /// person reads it in the tool card. Three members used to look alike — a
+    /// uuid prefix, the role, the profile and the model, no name — which is
+    /// what «three with the same name» means when read from here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_list_names_each_member() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(3);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (_swarm, sids) = spawn_batch(&mut agent, &["one", "two", "three"]).await;
+        wait_for_completion_notification(&mut agent).await;
+
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
+        let listed = agent.handle_swarm_list(&serde_json::json!({})).await;
+        let mut seen = std::collections::HashSet::new();
+        for sid in &sids {
+            let name = crate::subagent_name::read_name(&subagent_dir, sid)
+                .unwrap_or_else(|| panic!("member {sid} must have a name on disk"));
+            assert!(
+                listed.contains(&crate::subagent_name::display_name(&name)),
+                "the list must show «{name}»: {listed}"
+            );
+            assert!(seen.insert(name), "each member keeps its own name");
+        }
+
+        for sid in &sids {
+            agent.running_subagents.close(sid);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn close_all_is_scoped_to_the_addressed_swarm() {
         let sessions = tempfile::TempDir::new().unwrap();
