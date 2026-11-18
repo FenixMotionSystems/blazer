@@ -17,11 +17,121 @@ use blazer_core::{
     cleanup_tool_output_session, is_safe_session_id, load_protocol_sessions,
     load_session_index_in_dir, remove_from_session_index_in_dir, session_dir,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 use tracing::warn;
 
+use crate::remote::REMOTE_ORIGIN;
+use blazer_common::remote_session::RemoteSessionState;
 use crate::{legacy_sessions_dir, sessions_dir};
+
+/// The file a copy leaves in its folder, next to `conversation.jsonl`: who
+/// wrote it and what the browser last saw (see [`RemoteCopyMarker`]).
+pub(crate) const REMOTE_COPY_FILE: &str = "remote-copy.json";
+
+pub fn remote_copy_marker_path(dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+    session_dir(dir, session_id).join(REMOTE_COPY_FILE)
+}
+
+/// The marker a copy of a session owned by another computer leaves in its
+/// folder: who wrote it, and what the browser last saw. The folder itself is an
+/// ordinary session here (the list, the export and the delete work on it); this
+/// is what makes it possible to read it, and to say on which computer it runs,
+/// after the server restarts and the live registry is empty again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct RemoteCopyMarker {
+    pub machine: String,
+    pub install_id: String,
+    pub title: String,
+    pub workspace: String,
+    pub permission_mode: String,
+    /// From the last compaction on, exactly as the owner sent it.
+    pub messages: Vec<blazer_common::protocol::ChatMessage>,
+}
+
+fn read_remote_copy_marker(
+    dir: &std::path::Path,
+    session_id: &str,
+) -> Option<RemoteCopyMarker> {
+    let raw = std::fs::read_to_string(remote_copy_marker_path(dir, session_id)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// A copy stored here: what it says about itself, and the title the index has
+/// for it. `None` when there is no copy (or it is unreadable).
+pub(crate) fn remote_copy(
+    dir: &std::path::Path,
+    session_id: &str,
+) -> Option<(String, RemoteCopyMarker)> {
+    let marker = read_remote_copy_marker(dir, session_id)?;
+    let title = load_session_index_in_dir(dir)
+        .ok()
+        .and_then(|entries| {
+            entries
+                .into_iter()
+                .find(|entry| entry.id == session_id)
+                .and_then(|entry| entry.title)
+        })
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| marker.title.clone());
+    Some((title, marker))
+}
+
+/// Write a copy that arrived from its owner: the folder, replaced whole, plus
+/// the marker that says where it came from.
+///
+/// The bundle is unpacked next to the session and swapped in, so a failed
+/// upload never leaves half a session where a good copy used to be.
+pub(crate) async fn store_remote_copy(
+    state: &Arc<crate::AppState>,
+    marker: RemoteCopyMarker,
+    bundle: Vec<u8>,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    if !is_safe_session_id(session_id) {
+        anyhow::bail!("invalid session id");
+    }
+    let dir = sessions_dir(&state.config);
+    std::fs::create_dir_all(&dir)?;
+    let staging = dir.join(format!(".incoming-{session_id}"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+    std::fs::create_dir_all(&staging)?;
+    let extracted = extract_session_archive(&bundle, &staging).await;
+    if let Err(error) = extracted {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    let staged_session = staging.join(session_id);
+    if !staged_session.is_dir() {
+        let _ = std::fs::remove_dir_all(&staging);
+        anyhow::bail!("the bundle carries no {session_id} folder");
+    }
+    let marker_json = serde_json::to_string(&marker)?;
+    std::fs::write(staged_session.join(REMOTE_COPY_FILE), marker_json)?;
+
+    let current = session_dir(&dir, session_id);
+    if current.exists() {
+        std::fs::remove_dir_all(&current)?;
+    }
+    std::fs::rename(&staged_session, &current)?;
+    let _ = std::fs::remove_dir_all(&staging);
+
+    // The list reads the index, so the copy has to be in it — and marked as
+    // belonging to another computer.
+    let _ = blazer_core::update_session_index_in_dir(
+        &dir,
+        session_id,
+        None,
+        Some(marker.title.trim()),
+        None,
+        None,
+    );
+    let _ = blazer_core::set_session_origin_in_dir(&dir, session_id, REMOTE_ORIGIN);
+    Ok(())
+}
 
 /// True when a tar entry path is safe to unpack under the sessions dir: it must be
 /// relative (no root/prefix), free of `..` components, and rooted at a valid
@@ -76,6 +186,33 @@ pub async fn list_sessions_handler(State(state): State<Arc<crate::AppState>>) ->
                 .ok()
                 .and_then(|value| value.as_array().cloned())
                 .unwrap_or_default();
+            // A copy of a session that lives on somebody else's computer is an
+            // ordinary entry here, and the live registry publishes the same
+            // session while its owner is connected: one row, not two, and the
+            // live one wins because it knows what the session is doing.
+            let known = state.remote.known_ids();
+            for row in sessions.iter_mut() {
+                let Some(id) = row.get("id").and_then(|id| id.as_str()).map(str::to_string)
+                else {
+                    continue;
+                };
+                if known.contains(&id) {
+                    *row = serde_json::Value::Null;
+                    continue;
+                }
+                if row.get("origin").and_then(|origin| origin.as_str()) != Some(REMOTE_ORIGIN) {
+                    continue;
+                }
+                if let Some((_, marker)) = remote_copy(&dir, &id) {
+                    row["machine"] = json!(marker.machine);
+                    // Its owner is not connected: that is what makes the web
+                    // draw it grey and read-only.
+                    row["connected"] = json!(false);
+                    row["state"] = json!(RemoteSessionState::Idle.as_str());
+                    row["workspace"] = json!(marker.workspace);
+                }
+            }
+            sessions.retain(|row| !row.is_null());
             sessions.extend(state.remote.list());
             Json(json!({ "sessions": sessions })).into_response()
         }

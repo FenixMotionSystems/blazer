@@ -42,6 +42,37 @@ pub struct RemoteLink {
     url: String,
 }
 
+/// A handle that can send frames without borrowing the link: packing a session
+/// into a bundle is disk work, and it happens on its own task.
+#[derive(Clone)]
+pub struct RemoteLinkSender {
+    frames: mpsc::UnboundedSender<RemoteOwnerMessage>,
+}
+
+impl RemoteLinkSender {
+    /// The session with a copy (`/remote keep`): its folder, packed, and the
+    /// conversation the browser last saw.
+    pub fn send_copy(
+        &self,
+        session_id: &str,
+        owner_epoch: u64,
+        machine: &str,
+        install_id: &str,
+        bundle: Vec<u8>,
+        messages: Vec<ChatMessage>,
+    ) {
+        let frame = RemoteOwnerMessage::Copy {
+            session_id: session_id.to_string(),
+            owner_epoch,
+            machine: machine.to_string(),
+            install_id: install_id.to_string(),
+            bundle: blazer_common::remote_session::encode_bundle(&bundle),
+            messages,
+        };
+        let _ = self.frames.send(frame);
+    }
+}
+
 /// How the link presents itself when it opens the socket.
 ///
 /// `access` is the Cloudflare Access service token: a public hostname in front
@@ -86,6 +117,13 @@ impl RemoteLink {
             commands,
             connected,
             url,
+        }
+    }
+
+    /// A handle for work that must not hold the link: the copy upload.
+    pub fn sender(&self) -> RemoteLinkSender {
+        RemoteLinkSender {
+            frames: self.frames.clone(),
         }
     }
 
@@ -199,7 +237,11 @@ fn record_offer(offered: &mut BTreeMap<String, RemoteSessionInfo>, frame: &Remot
         RemoteOwnerMessage::Gone { session_id } => {
             offered.remove(session_id);
         }
-        RemoteOwnerMessage::Step { .. } | RemoteOwnerMessage::Snapshot { .. } => {}
+        // A copy is not part of what is replayed: what comes back after a
+        // reconnect is the offer, and the next turn uploads the copy anyway.
+        RemoteOwnerMessage::Step { .. }
+        | RemoteOwnerMessage::Snapshot { .. }
+        | RemoteOwnerMessage::Copy { .. } => {}
     }
 }
 
@@ -428,6 +470,7 @@ mod tests {
             workspace: "/w".into(),
             model: None,
             permission_mode: "chat".into(),
+            install_id: "inst-workstation".into(),
             state: RemoteSessionState::Working,
         });
 
@@ -472,6 +515,7 @@ mod tests {
                     workspace: "/w".into(),
                     model: None,
                     permission_mode: "chat".into(),
+                    install_id: "inst-workstation".into(),
                     state: RemoteSessionState::Working,
                 },
             },
@@ -604,6 +648,7 @@ mod tests {
             workspace: "/w".into(),
             model: None,
             permission_mode: "chat".into(),
+            install_id: "inst-workstation".into(),
             state: RemoteSessionState::Working,
         });
         link.step(
