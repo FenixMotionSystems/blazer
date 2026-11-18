@@ -385,6 +385,16 @@ impl Agent {
         // Rate-limit / transient server-error retries for the current run.
         // Reset per run (per new user input), like the other counters.
         let mut rate_limit_retries: u32 = 0;
+        // First-byte stalls: the provider took the request and never began
+        // answering. Its own budget and its own short pause, because the
+        // request was never the problem — the provider was slow, and the cut
+        // used to end the turn with nothing said (18-11).
+        let mut first_byte_retries: u32 = 0;
+        const MAX_FIRST_BYTE_RETRIES: u32 = 2;
+        // Short on purpose: the wait for the first byte was already minutes,
+        // and a long pause here only delays the answer the person is waiting
+        // for. The retry itself gets a fresh first-byte allowance.
+        const FIRST_BYTE_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
         // Guard: consecutive iterations that yield tool_calls with no usable
         // name (empty/whitespace). Without a cap, a model stuck emitting empty
         // tool_calls can spin until max_iterations with no useful output and
@@ -1152,6 +1162,9 @@ impl Agent {
                             // left the fifth limit hours later with no retry
                             // left and no way to earn one back.
                             rate_limit_retries = 0;
+                            // Same for the first-byte budget: a provider that
+                            // answers has earned its two tries again.
+                            first_byte_retries = 0;
                             // A request that landed after lightening its images
                             // proves this budget works for this provider. Keep
                             // it for the process and tell the person the exact
@@ -1190,6 +1203,69 @@ impl Agent {
                                 &message,
                                 has_attachments,
                             );
+                            // The provider took the request and never began
+                            // answering: that is the provider being slow, not
+                            // the payload being wrong, so the turn asks again
+                            // twice instead of stopping and leaving someone to
+                            // say «sigue» (18-11). A pause never comes here: it
+                            // cancels the turn below and returns.
+                            if kind
+                                == blazer_common::provider_error::ProviderErrorKind::FirstByteStall
+                            {
+                                if first_byte_retries < MAX_FIRST_BYTE_RETRIES {
+                                    first_byte_retries += 1;
+                                    let waited = self
+                                        .main_provider
+                                        .stream_limits()
+                                        .map(|limits| limits.first_byte.as_secs());
+                                    tracing::warn!(
+                                        target: "blazer::retry",
+                                        attempt = first_byte_retries,
+                                        max = MAX_FIRST_BYTE_RETRIES,
+                                        first_byte_secs = waited,
+                                        "the provider never sent its first byte; asking again"
+                                    );
+                                    self.host_rx = host_rx;
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentMessage::ProviderStallRetry {
+                                            waited_secs: waited,
+                                            attempt: first_byte_retries,
+                                            of: MAX_FIRST_BYTE_RETRIES,
+                                        })
+                                        .await;
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(FIRST_BYTE_RETRY_WAIT) => {}
+                                        _ = self.turn_token.cancelled() => {
+                                            let _ = self.set_state(AgentState::Idle).await;
+                                            return Ok(());
+                                        }
+                                    }
+                                    continue 'turn;
+                                }
+                                // Out of tries: stop, and say how heavy the
+                                // request was — the one figure that tells a
+                                // prompt which is too big from a provider that
+                                // is not there.
+                                let text = format!(
+                                    "{} — the request was {} (about {} tokens), and the provider \
+                                     did not begin answering after {} more tries.",
+                                    blazer_common::stream_guard::without_stall_mark(&message),
+                                    blazer_common::image_limits::human_bytes(
+                                        last_request_body_bytes
+                                    ),
+                                    self.estimated_context_tokens_now(None),
+                                    MAX_FIRST_BYTE_RETRIES,
+                                );
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::Error {
+                                        message: text.clone(),
+                                    })
+                                    .await;
+                                self.set_state(AgentState::Error { message: text }).await?;
+                                return Ok(());
+                            }
                             // A body that is too large is NOT a full context
                             // window: compacting cannot remove bytes that are
                             // not tokens, and doing it once emptied a 1M-token
@@ -4632,6 +4708,279 @@ pub(crate) mod native_loop_tests {
             !seen.iter().any(|m| matches!(m, AgentMessage::Error { .. })),
             "the turn must end on the answer, not an error"
         );
+    }
+
+    /// A provider endpoint that accepts the request and then says nothing,
+    /// with a first-byte limit short enough for a test. `answer_from` is the
+    /// 1-based connection that finally answers properly; every one before it
+    /// stalls. Returns the client and a counter of the POSTs it received.
+    async fn stalling_provider(
+        answer_from: usize,
+    ) -> (
+        Arc<blazer_common::llm::OpenAiCompatClient>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&posts);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                // Read the head first: the client writes a body, and answering
+                // (or hanging) before it lands resets the connection.
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 8192];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if !head.starts_with(b"POST") {
+                    // The OpenAI client probes GET /props for llama.cpp's
+                    // reasoning caps; a 404 ends that question.
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+                let call = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                if call < answer_from {
+                    // Not one byte: exactly the stall the first-byte limit
+                    // exists for.
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        let _ = socket.shutdown().await;
+                    });
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = socket
+                        .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"hola\"}}]}\n\n")
+                        .await;
+                    let _ = socket
+                        .write_all(
+                            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        )
+                        .await;
+                    let _ = socket.write_all(b"data: [DONE]\n\n").await;
+                    let _ = socket.flush().await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        let config = blazer_common::llm::ProviderConfig {
+            base_url: format!("http://{addr}/v1"),
+            model_name: Some("stall-test".into()),
+            stream_limits: blazer_common::stream_guard::StreamLimits {
+                first_byte: Duration::from_millis(250),
+                silence: Duration::from_secs(10),
+            },
+            context_window_tokens: Some(200_000),
+            ..Default::default()
+        };
+        (
+            Arc::new(blazer_common::llm::OpenAiCompatClient::new(config)),
+            posts,
+        )
+    }
+
+    /// 18-11: OpenCode Go (DeepSeek) now and then takes longer than the
+    /// five-minute first-byte limit, and the cut ended the turn — someone had
+    /// to tell the agent to go on. The first byte is asked for again, twice,
+    /// and the final error says how heavy the request was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_first_byte_stall_is_retried_twice_and_then_reports_the_request_size() {
+        use std::sync::atomic::Ordering;
+
+        let (provider, posts) = stalling_provider(usize::MAX).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("first-byte-stall".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .profile_overrides(None, Some(1))
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent.run_with_images("go on".into(), vec![]).await.unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            3,
+            "the request, and then two more tries"
+        );
+        let attempts: Vec<(u32, u32)> = seen
+            .iter()
+            .filter_map(|msg| match msg {
+                AgentMessage::ProviderStallRetry { attempt, of, .. } => Some((*attempt, *of)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempts, vec![(1, 2), (2, 2)], "each retry is shown");
+
+        let error = seen
+            .iter()
+            .find_map(|msg| match msg {
+                AgentMessage::Error { message } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("the turn stops with an error");
+        assert!(error.contains("first-byte"), "{error}");
+        assert!(
+            error.contains("about") && error.contains("tokens"),
+            "the error says how heavy the request was: {error}"
+        );
+        assert!(
+            !error.contains("blazer:first-byte-stall"),
+            "the mark is not for people to read: {error}"
+        );
+    }
+
+    /// The person's pause is not a provider problem: a turn cancelled while
+    /// the provider is silent ends there, with no retry and no error. The
+    /// retry budget is the loop's own, and it never overrides a decision to
+    /// stop (18-11).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pause_is_never_retried() {
+        use std::sync::atomic::Ordering;
+
+        let (provider, posts) = stalling_provider(usize::MAX).await;
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let dir = tempfile::tempdir().unwrap();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .host_message_receiver(host_rx)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("first-byte-paused".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .profile_overrides(None, Some(1))
+            .build(event_tx)
+            .expect("agent builds");
+        // Pause as soon as the request is on the wire: the provider has said
+        // nothing yet, which is exactly the five minutes the person gives up on.
+        let paused_while_silent = Arc::clone(&posts);
+        let pauser = tokio::spawn(async move {
+            while paused_while_silent.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = host_tx.send(HostMessage::Pause {
+                reason: crate::swarm_event::AgentStopReason {
+                    code: crate::swarm_event::AgentStopCode::UserPause,
+                    detail: None,
+                    requested_by: crate::swarm_event::AgentEndpoint {
+                        kind: crate::swarm_event::EndpointKind::User,
+                        session_id: None,
+                        display_name: None,
+                        role: None,
+                    },
+                },
+            });
+        });
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent.run_with_images("go on".into(), vec![]).await.unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+        pauser.await.unwrap();
+
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            1,
+            "the paused turn does not ask the provider again"
+        );
+        assert!(
+            seen.iter()
+                .all(|msg| !matches!(msg, AgentMessage::ProviderStallRetry { .. })),
+            "nothing to retry when the turn was stopped on purpose"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|msg| matches!(msg, AgentMessage::Error { .. })),
+            "a pause is not an error"
+        );
+    }
+
+    /// The second try lands: the turn carries on as if nothing had happened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_provider_that_answers_on_the_second_try_carries_on() {
+        use std::sync::atomic::Ordering;
+
+        let (provider, posts) = stalling_provider(2).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("first-byte-recovers".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .profile_overrides(None, Some(1))
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent.run_with_images("go on".into(), vec![]).await.unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+
+        assert_eq!(posts.load(Ordering::SeqCst), 2, "asked once more");
+        assert!(
+            seen.iter().any(|msg| matches!(
+                msg,
+                AgentMessage::ResponseChunk(text) if text.contains("hola")
+            )),
+            "the answer that finally arrived is the turn's"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|msg| matches!(msg, AgentMessage::Error { .. })),
+            "the turn must end on the answer, not an error"
+        );
+        let attempts: Vec<(u32, u32)> = seen
+            .iter()
+            .filter_map(|msg| match msg {
+                AgentMessage::ProviderStallRetry { attempt, of, .. } => Some((*attempt, *of)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempts, vec![(1, 2)]);
     }
 
     /// A 429 told to one agent holds every agent on that provider: a swarm

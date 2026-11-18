@@ -143,6 +143,18 @@ pub enum AgentMessage {
     /// closed before this text, so the text lands after the reply it explains.
     TurnStopped { text: String },
 
+    /// The provider accepted the request and never sent its first byte, so the
+    /// turn is asking again after a short pause instead of stopping (18-11).
+    /// Typed, not a notice string, so each surface words it in the language the
+    /// person is reading.
+    ProviderStallRetry {
+        /// The first-byte allowance that tripped, when the provider knows it.
+        waited_secs: Option<u64>,
+        /// Which retry this is, and how many there are in all.
+        attempt: u32,
+        of: u32,
+    },
+
     /// P11 — early tool name announcement. Emitted as soon as the
     /// ThinkingParser sees the start of a `<tool_call>{"name": "X", …}`
     /// block, before the block is complete. Lets the client show

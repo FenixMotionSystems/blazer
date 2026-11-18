@@ -3522,6 +3522,21 @@ fn notice_line(message: &AgentMessage) -> Option<String> {
             messages_compacted, ..
         } => Some(format!("sesión compactada ({messages_compacted} mensajes)")),
         AgentMessage::ToolCallPending { name } => Some(format!("preparando {name}")),
+        // The loop is asking again by itself: without this line an agent that
+        // goes quiet for another first-byte allowance reads as hung (18-11).
+        AgentMessage::ProviderStallRetry {
+            waited_secs,
+            attempt,
+            of,
+        } => Some(match waited_secs {
+            Some(secs) => format!(
+                "el proveedor no respondió en {}; reintento {attempt} de {of}",
+                blazer_common::stream_guard::describe_duration(std::time::Duration::from_secs(
+                    *secs
+                ))
+            ),
+            None => format!("el proveedor no respondió; reintento {attempt} de {of}"),
+        }),
         AgentMessage::UsageWindows(_) => None,
         _ => None,
     }
@@ -4699,6 +4714,29 @@ mod tests {
         assert!(!pipe_busy(&std::io::Error::from_raw_os_error(2)));
         assert!(!pipe_busy(&std::io::Error::other("otro")));
     }
+
+    /// 18-11: a first-byte stall is retried by the loop, and the host's trace
+    /// says so — an agent that goes quiet for another five minutes with no
+    /// line about it reads as hung.
+    #[test]
+    fn a_first_byte_retry_leaves_a_line_in_the_hosts_trace() {
+        let line = notice_line(&AgentMessage::ProviderStallRetry {
+            waited_secs: Some(300),
+            attempt: 1,
+            of: 2,
+        })
+        .expect("a line");
+        assert_eq!(line, "el proveedor no respondió en 5 min; reintento 1 de 2");
+
+        let untimed = notice_line(&AgentMessage::ProviderStallRetry {
+            waited_secs: None,
+            attempt: 2,
+            of: 2,
+        })
+        .expect("a line");
+        assert_eq!(untimed, "el proveedor no respondió; reintento 2 de 2");
+    }
+
     use serde_json::json;
     use std::future::Future;
     use std::pin::Pin;

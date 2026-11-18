@@ -2697,6 +2697,14 @@ pub trait LlmProvider: Send + Sync {
         input: ChatInput,
         cancel: CancellationToken,
     ) -> mpsc::Receiver<StreamEvent>;
+
+    /// The stream deadlines this provider enforces, when it knows them. The
+    /// agent loop says the first-byte allowance out loud when it retries a
+    /// stall, and `None` (the default for a provider that has no HTTP stream
+    /// of its own) simply means the notice names no figure.
+    fn stream_limits(&self) -> Option<crate::stream_guard::StreamLimits> {
+        None
+    }
 }
 
 // =============================================================================
@@ -3476,6 +3484,10 @@ pub(crate) fn splice_media_parts(body: &mut serde_json::Value, parts: &[serde_js
 }
 
 impl LlmProvider for OpenAiCompatClient {
+    fn stream_limits(&self) -> Option<crate::stream_guard::StreamLimits> {
+        Some(self.config.stream_limits)
+    }
+
     fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>> {
         Box::pin(async move {
             // GET /v1/models — standard OpenAI-compat health probe
@@ -5195,6 +5207,10 @@ impl AnthropicCompatClient {
 }
 
 impl LlmProvider for AnthropicCompatClient {
+    fn stream_limits(&self) -> Option<crate::stream_guard::StreamLimits> {
+        Some(self.config.stream_limits)
+    }
+
     fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>> {
         Box::pin(async move {
             Ok(LlmHealth {

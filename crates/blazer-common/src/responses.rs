@@ -395,6 +395,10 @@ impl OpenAiResponsesClient {
 }
 
 impl LlmProvider for OpenAiResponsesClient {
+    fn stream_limits(&self) -> Option<crate::stream_guard::StreamLimits> {
+        Some(self.config.stream_limits)
+    }
+
     fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>> {
         Box::pin(async move {
             // `/responses` has no GET probe, so ask the models list on the same

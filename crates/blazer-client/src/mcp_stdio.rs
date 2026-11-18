@@ -36,7 +36,7 @@ STOPS (every stop is kept until delivered; none is lost)
 - crashed: the host process died mid-run. The session is kept: agent_send resumes it.
 
 WHILE IT WORKS
-agent_read shows its messages and tool calls a page at a time: its latest lines, or with `since` the lines after the last one you saw. Every `ts` is UTC; `now` in agent_list and agent_read is the same clock, so compare against it, not against your local time. agent_send to a working agent is a steer it reads at its next step; to a stopped agent it is a new turn. agent_list shows every agent with its state, spend and context. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
+agent_read shows its messages and tool calls a page at a time: its latest lines, or with `since` the lines after the last one you saw. Every `ts` is UTC; `now` in agent_list and agent_read is the same clock, so compare against it, not against your local time. agent_send to a working agent is a steer it reads at its next step; to a stopped agent it is a new turn. agent_list shows every agent as one short line — state, provider and model, spend, context used, what it is doing now, and the first line of where it ended — never its report: the report arrives whole with the stop from agent_wait, and agent_read has the agent with it. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
 
 MODES (`mode`)
 auto (default): approves everything except what is always denied. edit: file edits pass, commands ask. ask: every tool asks. plan: reads and plans, changes nothing. yolo: no questions at all. Always denied, in every mode and whatever you answer: `git push`, image and video generation, and what the safety guardrails refuse. Pushing is the person's call.
@@ -52,9 +52,9 @@ pub async fn run_cli() -> Result<i32> {
     serve(
         tokio::io::BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
-        move |message, outbox| {
+        move |message, outbox, closing| {
             let paths = paths.clone();
-            async move { handle_message_with(&paths, message, outbox).await }
+            async move { handle_message_with(&paths, message, outbox, closing).await }
         },
     )
     .await?;
@@ -65,18 +65,28 @@ pub async fn run_cli() -> Result<i32> {
 /// notifications, written to stdout by the same writer as the answers.
 pub type Outbox = tokio::sync::mpsc::UnboundedSender<Value>;
 
+/// How long a call already running gets to finish once the input has closed.
+/// A host that stopped answering is not worth keeping the process alive for.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Read JSON-RPC lines and answer each request in a task of its own.
 ///
 /// One at a time, an `agent_wait` that lasts hours held up every other call:
 /// Claude Code moves a long call to the background and goes on calling the
 /// server (16-11). A `notifications/cancelled` drops the call it names, which
-/// then answers nothing, as MCP asks. When the input closes, the calls still
-/// running are dropped: nobody is left to read their answers.
+/// then answers nothing, as MCP asks.
+///
+/// When the input closes, the answers still owed are still owed: a client that
+/// sends and closes (`printf '<request>' | blazer mcp`) used to lose every
+/// call in flight, because closing the pipe dropped them (18-11). The calls
+/// are told the server is closing — a wait answers with its cut instead of
+/// lasting an hour — and each one is given [`SHUTDOWN_GRACE`] to write its
+/// answer before the process exits.
 pub async fn serve<R, W, H, F>(input: R, output: W, handler: H) -> Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
-    H: Fn(Value, Outbox) -> F + Send + Sync + 'static,
+    H: Fn(Value, Outbox, tokio_util::sync::CancellationToken) -> F + Send + Sync + 'static,
     F: std::future::Future<Output = Option<Value>> + Send + 'static,
 {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -93,8 +103,15 @@ where
             }
         }
     });
-    let running: std::sync::Arc<std::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>> =
-        Default::default();
+    // Aborting a call drops its future and with it the answer, so the handle a
+    // `notifications/cancelled` uses and the one the shutdown waits on are
+    // kept apart.
+    type Running = std::sync::Arc<
+        std::sync::Mutex<HashMap<String, (tokio::task::AbortHandle, tokio::task::JoinHandle<()>)>>,
+    >;
+    let running: Running = Default::default();
+    // Told to every call the moment the input closes.
+    let closing = tokio_util::sync::CancellationToken::new();
     let handler = std::sync::Arc::new(handler);
     let mut lines = input.lines();
     while let Some(line) = lines.next_line().await? {
@@ -117,13 +134,13 @@ where
                 .pointer("/params/requestId")
                 .map(Value::to_string)
                 .unwrap_or_default();
-            if let Some(task) = running.lock().unwrap().remove(&id) {
-                task.abort();
+            if let Some((abort, _)) = running.lock().unwrap().remove(&id) {
+                abort.abort();
             }
             continue;
         }
         let key = message.get("id").map(Value::to_string);
-        let call = handler(message, outbox.clone());
+        let call = handler(message, outbox.clone(), closing.clone());
         let replies = outbox.clone();
         let done = std::sync::Arc::clone(&running);
         let finished_key = key.clone();
@@ -136,11 +153,23 @@ where
             }
         });
         if let Some(key) = key {
-            running.lock().unwrap().insert(key, task.abort_handle());
+            running
+                .lock()
+                .unwrap()
+                .insert(key, (task.abort_handle(), task));
         }
     }
-    for (_, task) in running.lock().unwrap().drain() {
-        task.abort();
+    // The input closed: nobody will ask again, but what was already asked is
+    // owed an answer.
+    closing.cancel();
+    let pending: Vec<(tokio::task::AbortHandle, tokio::task::JoinHandle<()>)> =
+        running.lock().unwrap().drain().map(|(_, pair)| pair).collect();
+    let grace = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+    for (abort, mut task) in pending {
+        tokio::select! {
+            _ = &mut task => {}
+            _ = tokio::time::sleep_until(grace) => abort.abort(),
+        }
     }
     drop(outbox);
     let _ = writer.await;
@@ -180,6 +209,19 @@ fn timed_out_answer(still: String) -> Value {
         "agent_stopped": false,
         "still": still,
         "next": "The agent has not stopped; the wait ran out first. Nothing failed. Call agent_wait again exactly as before.",
+    })
+}
+
+/// What a wait answers when the server's input closed under it. Same shape as
+/// a wait that ran out of time, with `closing` saying why nothing more will
+/// come: the agent is fine, there is just nobody left to read its stop.
+fn closing_answer() -> Value {
+    json!({
+        "timed_out": true,
+        "agent_stopped": false,
+        "closing": true,
+        "still": "the MCP server's input closed; the agents keep running",
+        "next": "The server stopped waiting because its input closed. Nothing failed and the agent has not stopped; call agent_wait again from a session that can read the answer.",
     })
 }
 
@@ -226,12 +268,24 @@ where
 /// One JSON-RPC message in, zero or one response out (tests).
 pub async fn handle_message(paths: &RuntimePaths, message: Value) -> Option<Value> {
     let (outbox, _) = tokio::sync::mpsc::unbounded_channel();
-    handle_message_with(paths, message, outbox).await
+    handle_message_with(
+        paths,
+        message,
+        outbox,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
 }
 
 /// One JSON-RPC message in, zero or one response out; what the call says
-/// meanwhile goes through `outbox`.
-pub async fn handle_message_with(paths: &RuntimePaths, message: Value, outbox: Outbox) -> Option<Value> {
+/// meanwhile goes through `outbox`, and `closing` tells it the server is
+/// shutting down (a wait answers with its cut instead of lasting an hour).
+pub async fn handle_message_with(
+    paths: &RuntimePaths,
+    message: Value,
+    outbox: Outbox,
+    closing: tokio_util::sync::CancellationToken,
+) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     if id.is_none() {
@@ -251,7 +305,7 @@ pub async fn handle_message_with(paths: &RuntimePaths, message: Value, outbox: O
         "tools/list" => Ok(json!({"tools": tool_definitions()})),
         "tools/call" => {
             let params = message.get("params").cloned().unwrap_or(Value::Null);
-            match call_tool(paths, &params, outbox).await {
+            match call_tool(paths, &params, outbox, closing).await {
                 Ok(text) => Ok(json!({
                     "content": [{"type": "text", "text": text}],
                     "isError": false,
@@ -275,7 +329,12 @@ pub async fn handle_message_with(paths: &RuntimePaths, message: Value, outbox: O
     })
 }
 
-async fn call_tool(paths: &RuntimePaths, params: &Value, outbox: Outbox) -> Result<String> {
+async fn call_tool(
+    paths: &RuntimePaths,
+    params: &Value,
+    outbox: Outbox,
+    closing: tokio_util::sync::CancellationToken,
+) -> Result<String> {
     // MCP puts the token for progress notifications in the call's `_meta`.
     let progress_token = params.pointer("/_meta/progressToken").cloned();
     let name = params
@@ -404,14 +463,21 @@ async fn call_tool(paths: &RuntimePaths, params: &Value, outbox: Outbox) -> Resu
             );
             let waited: Vec<String> = names.clone();
             let request = Request::NextStop { names, timeout_ms };
-            let response = with_progress(
-                host::request(paths, &request),
-                progress_token,
-                PROGRESS_EVERY,
-                outbox,
-                || waiting_for(paths, &waited),
-            )
-            .await?;
+            let response = tokio::select! {
+                biased;
+                // Nobody is left to read a stop: the input closed. Answer with
+                // the cut the caller already knows how to read, instead of
+                // keeping the process alive for a stop that goes nowhere
+                // (18-11).
+                _ = closing.cancelled() => return Ok(closing_answer().to_string()),
+                response = with_progress(
+                    host::request(paths, &request),
+                    progress_token,
+                    PROGRESS_EVERY,
+                    outbox,
+                    || waiting_for(paths, &waited),
+                ) => response?,
+            };
             match response {
                 Response::Event { event } => {
                     let text = serde_json::to_string(&event)?;
@@ -514,7 +580,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_list",
-            "description": "List every live and recent headless agent: state, model, folder, spend, context and what it is doing now (or the queue).",
+            "description": "List every live and recent headless agent, one short line each: name, state, provider and model, spend, context used (with the model's window), what it is doing now, when it started and last moved, and the first line of where it ended. The whole report is not here: it comes with the stop from agent_wait, or in agent_read. Also says what the day has cost (spend_today_usd, null when the ledger could not be read, and spend_today_unpriced for the calls nobody could price) and `now` (UTC, the clock every ts uses).",
             "inputSchema": {"type": "object", "properties": {}}
         }),
         json!({
@@ -664,20 +730,78 @@ fn read_page(mut events: Vec<TraceRecord>, since: Option<u64>, limit: usize) -> 
 /// not the same as a day that cost nothing. `spend_today_unpriced` counts the
 /// calls nobody could price — they are not in the total, so a nonzero count
 /// means the real figure is higher.
+///
+/// Each agent is one short line, never its report: five agents carrying their
+/// whole reports answered 122 KB, more than a tool call can hold (18-11). The
+/// report itself comes with the stop from `agent_wait`, or from `agent_read`.
 fn agent_list_answer(
     agents: Vec<crate::agents_proto::AgentSummary>,
     max_concurrent: usize,
     spend_today_usd: Option<f64>,
     spend_today_unpriced: u64,
 ) -> String {
+    let listed: Vec<Value> = agents.iter().map(list_line).collect();
     json!({
         "now": now_utc(),
-        "agents": agents,
+        "agents": listed,
         "max_concurrent": max_concurrent,
         "spend_today_usd": spend_today_usd,
         "spend_today_unpriced": spend_today_unpriced,
     })
     .to_string()
+}
+
+/// One agent as `agent_list` shows it: where it stands, not what it said.
+fn list_line(agent: &crate::agents_proto::AgentSummary) -> Value {
+    json!({
+        "name": agent.name,
+        "status": agent.status,
+        "provider": agent.provider,
+        "model": agent.model,
+        "cost_usd": agent.cost_usd,
+        "context_tokens": agent.context_tokens,
+        "context_window": agent.context_window,
+        "current": agent.current,
+        "started_at": agent.started_at,
+        "updated_at": agent.updated_at,
+        // Only a stopped agent has an ending. A live one may still carry the
+        // report of its previous turn, which is not where this one is going.
+        "ending": if agent_is_live(&agent.status) {
+            Value::Null
+        } else {
+            agent
+                .report
+                .as_ref()
+                .and_then(|report| ending_line(&report.response))
+                .map(Value::String)
+                .unwrap_or(Value::Null)
+        },
+    })
+}
+
+/// Whether the agent is doing something right now, as opposed to having
+/// stopped (the statuses the protocol documents as live).
+fn agent_is_live(status: &str) -> bool {
+    matches!(
+        status,
+        "queued" | "running" | "waiting_permission" | "waiting_question"
+    )
+}
+
+/// How much of a report's first line the list shows.
+const ENDING_MAX: usize = 200;
+
+/// The first line of a report, cut at [`ENDING_MAX`] characters: enough to
+/// know how it ended without carrying the report. `None` when there is
+/// nothing worth showing.
+fn ending_line(response: &str) -> Option<String> {
+    let first = response.lines().map(str::trim).find(|line| !line.is_empty())?;
+    if first.chars().count() <= ENDING_MAX {
+        return Some(first.to_string());
+    }
+    let mut cut: String = first.chars().take(ENDING_MAX - 1).collect();
+    cut.push('…');
+    Some(cut)
 }
 
 /// The host's timestamps are UTC. Saying what time it is now, in the same
@@ -693,12 +817,31 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     /// A handler with one slow method, to see what the server does around it.
-    async fn slow_or_fast(message: Value, _outbox: Outbox) -> Option<Value> {
+    async fn slow_or_fast(
+        message: Value,
+        _outbox: Outbox,
+        _closing: tokio_util::sync::CancellationToken,
+    ) -> Option<Value> {
         let id = message.get("id").cloned()?;
         if message["method"] == "slow" {
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         }
         Some(json!({"jsonrpc": "2.0", "id": id, "result": message["method"]}))
+    }
+
+    /// A handler shaped like `agent_wait`: it waits for something that may
+    /// never come, and when the server closes it answers with its cut.
+    async fn waits_or_cuts(
+        message: Value,
+        _outbox: Outbox,
+        closing: tokio_util::sync::CancellationToken,
+    ) -> Option<Value> {
+        let id = message.get("id").cloned()?;
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => {}
+            _ = closing.cancelled() => {}
+        }
+        Some(json!({"jsonrpc": "2.0", "id": id, "result": {"cut": true}}))
     }
 
     async fn next_line(lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>) -> Value {
@@ -750,6 +893,76 @@ mod tests {
         );
         drop(client_in);
         let _ = server.await;
+    }
+
+    /// 18-11: `printf '<request>' | blazer mcp` answered nothing. Closing
+    /// stdin dropped every call still running, so a client that sends and
+    /// closes lost its answer. The calls finish and their answers are written
+    /// before the server exits.
+    #[tokio::test]
+    async fn a_call_still_running_when_stdin_closes_still_answers() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, mut client_out) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve(
+            tokio::io::BufReader::new(server_in),
+            server_out,
+            slow_or_fast,
+        ));
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slow\"}\n")
+            .await
+            .unwrap();
+        // The whole point: send and close the pipe.
+        client_in.shutdown().await.unwrap();
+
+        let mut text = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client_out.read_to_string(&mut text),
+        )
+        .await
+        .expect("the answer arrives after the input closed")
+        .unwrap();
+        server.await.unwrap().unwrap();
+        let answer: Value = serde_json::from_str(text.trim()).expect("one answer line");
+        assert_eq!(answer["id"], 1);
+        assert_eq!(answer["result"], "slow");
+    }
+
+    /// A long wait is cut when the server closes — with its usual answer, not
+    /// by hanging for the hour — so the process exits and the client that
+    /// closed the pipe still gets a line.
+    #[tokio::test]
+    async fn a_wait_is_cut_and_answered_when_stdin_closes() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut client_in, server_in) = tokio::io::duplex(4096);
+        let (server_out, mut client_out) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve(
+            tokio::io::BufReader::new(server_in),
+            server_out,
+            waits_or_cuts,
+        ));
+        client_in
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"agent_wait\"}\n")
+            .await
+            .unwrap();
+        client_in.shutdown().await.unwrap();
+
+        let mut text = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client_out.read_to_string(&mut text),
+        )
+        .await
+        .expect("the wait is cut instead of lasting the hour")
+        .unwrap();
+        server.await.unwrap().unwrap();
+        let answer: Value = serde_json::from_str(text.trim()).expect("one answer line");
+        assert_eq!(answer["id"], 7);
+        assert_eq!(answer["result"]["cut"], true);
     }
 
     /// Claude Code aborts a stdio call that says nothing for 30 minutes; a
@@ -819,6 +1032,21 @@ mod tests {
         assert_eq!(answer["still"], "a: ejecutando");
     }
 
+    /// A wait cut because the server's input closed says why, and still says
+    /// the agent has not stopped: nothing failed, there is just nobody left to
+    /// read a stop.
+    #[test]
+    fn a_wait_cut_by_the_server_closing_says_the_agent_is_still_going() {
+        let answer = closing_answer();
+        assert_eq!(answer["timed_out"], true);
+        assert_eq!(answer["agent_stopped"], false);
+        assert_eq!(answer["closing"], true);
+        assert!(
+            answer["still"].as_str().unwrap().contains("input closed"),
+            "{answer}"
+        );
+    }
+
     /// `Response::Agents` has carried what the day costs since the ledger
     /// landed, and the MCP face threw it away. It comes out always, empty list
     /// included: `0` when the day cost nothing, `null` only when the ledger
@@ -852,6 +1080,140 @@ mod tests {
             tool: None,
             text: format!("línea {seq}"),
         }
+    }
+
+    /// A finished agent as `list` sees it, carrying the report that used to
+    /// travel whole: five such agents answered 122 KB, more than a tool call
+    /// can carry (18-11).
+    fn finished_agent(name: &str, report: &str) -> crate::agents_proto::AgentSummary {
+        crate::agents_proto::AgentSummary {
+            name: name.into(),
+            session_id: format!("sesión-{name}"),
+            status: "finished".into(),
+            model: Some("deepseek-v4.1-flash".into()),
+            provider: Some("opencode-go".into()),
+            cwd: "/home/user/proyectos/blazer".into(),
+            mode: "auto".into(),
+            origin: "mcp".into(),
+            started_at: "2026-11-18T09:00:00Z".into(),
+            updated_at: "2026-11-18T09:41:12Z".into(),
+            current: None,
+            cost_usd: Some(0.7345),
+            input_tokens: 128_400,
+            output_tokens: 9_120,
+            context_tokens: 74_210,
+            context_window: Some(200_000),
+            profile: None,
+            connection: Some("direct".into()),
+            queued: false,
+            pending: None,
+            report: Some(crate::agents_proto::RunReport {
+                response: report.into(),
+                changed_files: (0..60)
+                    .map(|n| format!("crates/blazer-client/src/fichero-{n}.rs"))
+                    .collect(),
+                diff_stat: Some("60 files changed, 2100 insertions(+), 300 deletions(-)".into()),
+                ..Default::default()
+            }),
+            children: Vec::new(),
+        }
+    }
+
+    /// The list says where every agent stands, not what it did: the report
+    /// belongs to `agent_read` and `agent_wait`.
+    #[test]
+    fn agent_list_stays_small_even_when_every_agent_left_a_long_report() {
+        let long = format!(
+            "Resumen corto: hecho.\n{}",
+            "Cuerpo del informe que no debe viajar en la lista.\n".repeat(800)
+        );
+        let agents: Vec<_> = ["fix-auth", "tests-loops", "mcp-listo", "deck", "docs"]
+            .iter()
+            .map(|name| finished_agent(name, &long))
+            .collect();
+        let text = agent_list_answer(agents, 3, Some(2.5), 0);
+        assert!(
+            text.len() < 1_500 * 5,
+            "five agents answered {} characters: the list is carrying the reports",
+            text.len()
+        );
+        assert!(!text.contains("Cuerpo del informe"), "the report body stayed in the list");
+        assert!(!text.contains("changed_files"), "the report stayed in the list");
+
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        let listed = &answer["agents"][0];
+        assert_eq!(listed["name"], "fix-auth");
+        assert_eq!(listed["status"], "finished");
+        assert_eq!(listed["provider"], "opencode-go");
+        assert_eq!(listed["model"], "deepseek-v4.1-flash");
+        assert_eq!(listed["cost_usd"], 0.7345);
+        assert_eq!(listed["context_tokens"], 74_210);
+        assert_eq!(listed["context_window"], 200_000);
+        assert_eq!(listed["started_at"], "2026-11-18T09:00:00Z");
+        assert_eq!(listed["updated_at"], "2026-11-18T09:41:12Z");
+        assert_eq!(listed["ending"], "Resumen corto: hecho.");
+        assert_eq!(answer["spend_today_usd"], 2.5);
+        assert_eq!(answer["spend_today_unpriced"], 0);
+        assert!(answer["now"].is_string());
+    }
+
+    /// The short line of the end: the report's first line, cut so one runaway
+    /// paragraph cannot grow the list again.
+    #[test]
+    fn the_ending_line_is_the_reports_first_line_and_never_long() {
+        assert_eq!(ending_line("\n\n  Hecho: 3 ficheros.\nMás detalle."), Some("Hecho: 3 ficheros.".into()));
+        let long = "a".repeat(400);
+        let cut = ending_line(&long).expect("a line");
+        assert!(cut.chars().count() <= ENDING_MAX, "{cut}");
+        assert!(cut.ends_with('…'), "{cut}");
+        assert!(ending_line("   \n\n").is_none());
+        assert!(ending_line("").is_none());
+    }
+
+    /// A working agent says what it is doing, and a stopped one without a
+    /// report says nothing rather than an empty line.
+    #[test]
+    fn a_working_agent_says_what_it_is_doing_now() {
+        let mut agent = finished_agent("corriendo", "Resumen del turno anterior.");
+        agent.status = "running".into();
+        agent.current = Some("corriendo los tests del MCP".into());
+        let answer: Value =
+            serde_json::from_str(&agent_list_answer(vec![agent], 1, Some(0.0), 0)).unwrap();
+        assert_eq!(answer["agents"][0]["current"], "corriendo los tests del MCP");
+        assert!(
+            answer["agents"][0]["ending"].is_null(),
+            "an agent that has not stopped has no ending: {answer}"
+        );
+
+        // An agent waiting for an answer is still going, and its report from
+        // the previous turn is not where this one ended.
+        let mut waiting = finished_agent("esperando", "Resumen del turno anterior.");
+        waiting.status = "waiting_permission".into();
+        let answer: Value =
+            serde_json::from_str(&agent_list_answer(vec![waiting], 1, Some(0.0), 0)).unwrap();
+        assert!(answer["agents"][0]["ending"].is_null(), "{answer}");
+
+        // A stopped agent does show it.
+        let stopped = finished_agent("parado", "Resumen del turno anterior.");
+        let answer: Value =
+            serde_json::from_str(&agent_list_answer(vec![stopped], 1, Some(0.0), 0)).unwrap();
+        assert_eq!(answer["agents"][0]["ending"], "Resumen del turno anterior.");
+    }
+
+    /// The report left the list, not the protocol: `agent_read` answers the
+    /// agent itself and `agent_wait` the stop, and both still carry it.
+    #[test]
+    fn the_report_still_comes_out_of_agent_read_and_agent_wait() {
+        let agent = finished_agent("informe", "Hecho: 3 ficheros.\nDetalle largo");
+        let read = serde_json::to_value(&agent).unwrap();
+        assert_eq!(
+            read["report"]["response"],
+            "Hecho: 3 ficheros.\nDetalle largo"
+        );
+        assert_eq!(read["report"]["changed_files"].as_array().unwrap().len(), 60);
+
+        let listed = list_line(&agent);
+        assert!(listed.get("report").is_none(), "{listed}");
     }
 
     /// `agent_read` with `since=0` answered 150 KB on one line and the tool
