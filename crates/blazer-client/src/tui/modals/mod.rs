@@ -1570,6 +1570,12 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-remote-title",
+            summary_key: "help-cmd-remote-summary",
+            detail_key: "help-cmd-remote-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-help-title",
             summary_key: "help-cmd-help-summary",
             detail_key: "help-cmd-help-detail",

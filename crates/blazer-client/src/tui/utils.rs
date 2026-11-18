@@ -1818,6 +1818,7 @@ mod command_wiring_tests {
                             | SyncCommand::Theme
                             | SyncCommand::Matrix
                             | SyncCommand::Lang
+                            | SyncCommand::Remote
                     ));
                 }
                 CommandHandler::Async(_) => {

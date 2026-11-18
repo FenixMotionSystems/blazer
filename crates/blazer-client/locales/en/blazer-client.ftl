@@ -777,6 +777,7 @@ cmd-remote-all-off = Remote: stopped offering every session.
 cmd-remote-save-failed = Could not save the setting: { $error }
 cmd-remote-no-server = No server configured with a URL and a credential («/login»): nothing is offered. Direct mode works too, when a server is configured.
 cmd-remote-no-session = No session is open.
+cmd-remote-not-owner = Another window owns this session: here you can only watch it.
 cmd-remote-keep-later = «keep» (a copy on the server) is still to come; for now there is only «live».
 cmd-remote-usage = Usage: /remote [live | off | all | all off]
 remote-untitled-session = untitled
@@ -1167,6 +1168,9 @@ help-cmd-browser-detail = Enables or disables browser automation tools. Also ava
 help-cmd-lang-title = /lang, /language
 help-cmd-lang-summary = Switch language between English and Spanish.
 help-cmd-lang-detail = Changes the UI language. Use /lang en for English or /lang es for Spanish.
+help-cmd-remote-title = /remote, /rem
+help-cmd-remote-summary = Follow this session from the web, without moving the work off the PC.
+help-cmd-remote-detail = /remote (or /remote live) offers this session while the TUI is open: the web sees it, and from there you can type, approve permissions, answer and stop. /remote off stops offering it. /remote all offers every session and every one you open, and is saved to the config; /remote all off clears it. «keep» (a copy on the server) is still to come.
 
 help-cmd-help-title = /help, /h, /?
 help-cmd-help-summary = Show this help modal.

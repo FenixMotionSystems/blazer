@@ -108,13 +108,6 @@ pub enum RemoteOwnerCommand {
     /// Somebody just started watching: send the conversation from the last
     /// compaction on.
     SendSnapshot { session_id: String },
-    /// A watcher answered this permission or question already; the order that
-    /// lost the race was not delivered.
-    AlreadyResolved {
-        session_id: String,
-        /// The tool-call id or question id that had already been answered.
-        id: String,
-    },
     Pong,
 }
 

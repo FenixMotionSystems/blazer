@@ -260,11 +260,27 @@ impl RemoteSessions {
         let Some(session) = self.session(session_id) else {
             return OrderOutcome::NoOwner;
         };
-        if let Some(id) = answered_id(&order) {
-            let mut answered = session.answered.lock().expect("answers poisoned");
-            if !answered.insert(id.clone()) {
-                return OrderOutcome::AlreadyResolved(id);
+        // The id is only spent once the owner actually has the order: an
+        // owner that is away may come back, and then that answer is still the
+        // first one.
+        let mut answered = session.answered.lock().expect("answers poisoned");
+        let id = answered_id(&order);
+        if let Some(id) = &id {
+            if answered.contains(id) {
+                return OrderOutcome::AlreadyResolved(id.clone());
             }
+        }
+        if !self.send_to_owner(
+            &session,
+            RemoteOwnerCommand::Order {
+                session_id: session_id.to_string(),
+                order,
+            },
+        ) {
+            return OrderOutcome::NoOwner;
+        }
+        if let Some(id) = id {
+            answered.insert(id.clone());
             // Ids are unique per call, so the set only grows while a session
             // lives; a cap keeps a very long one from growing without bound.
             if answered.len() > 4096 {
@@ -272,13 +288,7 @@ impl RemoteSessions {
                 answered.insert(id);
             }
         }
-        match self.send_to_owner(&session, RemoteOwnerCommand::Order {
-            session_id: session_id.to_string(),
-            order,
-        }) {
-            true => OrderOutcome::Delivered,
-            false => OrderOutcome::NoOwner,
-        }
+        OrderOutcome::Delivered
     }
 
     fn send_to_owner(&self, session: &Arc<RemoteSession>, command: RemoteOwnerCommand) -> bool {

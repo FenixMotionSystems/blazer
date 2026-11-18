@@ -237,6 +237,12 @@ impl App {
         if self.remote.is_offered(key) {
             return Ok(());
         }
+        // Only the owner of a session can put it in remote: this window is
+        // showing somebody else's session read-only (D1), and offering it
+        // would hand the web a session that cannot obey a single order.
+        if self.sessions.get(key).is_some_and(|session| session.read_only) {
+            return Err(crate::tr!(self, "cmd-remote-not-owner").to_string());
+        }
         let Some(info) = self.remote_info_for(key) else {
             return Err(crate::tr!(self, "cmd-remote-no-session").to_string());
         };
@@ -458,7 +464,7 @@ impl App {
             let keys: Vec<String> = self
                 .sessions
                 .iter()
-                .filter(|(_, session)| !session.is_subagent)
+                .filter(|(_, session)| !session.is_subagent && !session.read_only)
                 .map(|(key, _)| key.clone())
                 .collect();
             for key in keys {
@@ -473,9 +479,16 @@ impl App {
 
         // The state, only when it changed.
         for key in self.remote.offered_keys() {
-            let Some(state) = self.sessions.get(&key).map(Self::remote_state_of) else {
+            let Some(session) = self.sessions.get(&key) else {
                 continue;
             };
+            // A question answered here (on the keyboard) closes its id: an
+            // answer arriving late from the web must not reach the agent as a
+            // second response to something it is no longer waiting on.
+            if session.pending_user_question.is_none() {
+                self.remote.last_ask.remove(&key);
+            }
+            let state = Self::remote_state_of(session);
             if self.remote.last_state.get(&key) == Some(&state) {
                 continue;
             }
@@ -506,7 +519,7 @@ impl App {
                 RemoteOwnerCommand::Order { session_id, order } => {
                     self.remote_apply_order(&session_id, order).await;
                 }
-                RemoteOwnerCommand::AlreadyResolved { .. } | RemoteOwnerCommand::Pong => {}
+                RemoteOwnerCommand::Pong => {}
             }
         }
     }
@@ -894,6 +907,20 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(text.contains("[remote]"), "{text}");
         assert!(text.contains("all = true"), "{text}");
+    }
+
+    /// A session another window owns is shown here, not run here: offering it
+    /// would hand the web something that cannot obey a single order.
+    #[test]
+    fn a_session_another_window_owns_is_not_offered() {
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        app.sessions.get_mut(&key).unwrap().read_only = true;
+        assert_eq!(
+            app.remote_command(&["live"]),
+            crate::tr!(app, "cmd-remote-not-owner").to_string()
+        );
+        assert!(!app.remote.is_offered(&key));
     }
 
     /// An offered session with its host channel open, so what an order sends

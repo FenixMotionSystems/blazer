@@ -4333,7 +4333,10 @@ async fn handle_client_message(
                                 Ok(json) => {
                                     let _ = tx_c.send(WsMessage::Text(json.into()));
                                 }
-                                Err(e) => warn!("Failed to serialize ToolRequest: {}", e),
+                                Err(e) => {
+                                    warn!("Failed to serialize ToolRequest: {}", e);
+                                    break 'turn;
+                                }
                             }
                         }
                     }
