@@ -45,6 +45,25 @@ pub fn peer_origin_from_kind(kind: &str) -> Option<&str> {
         .filter(|origin| !origin.is_empty())
 }
 
+/// What the person sees of a stored peer message: the text the other session
+/// wrote, without the envelope the model needs and without the sentence
+/// explaining the envelope to it.
+pub fn peer_message_body(content: &str) -> &str {
+    let Some(start) = content.find("<peer-message ") else {
+        return content;
+    };
+    let Some(end) = content.rfind("</peer-message>") else {
+        return content;
+    };
+    let Some(line_end) = content[start..].find('\n').map(|offset| start + offset + 1) else {
+        return content;
+    };
+    if line_end >= end {
+        return content;
+    }
+    content[line_end..end].trim()
+}
+
 /// How many messages may wait for a session that is not reading them. A peer
 /// that keeps writing past this is not talking, it is flooding.
 pub const MAX_QUEUED: usize = 50;
@@ -875,5 +894,28 @@ mod tests {
         let outcome = registry.send("a", "workstation", "eco", true, None);
 
         assert!(matches!(outcome, PeerSend::Refused { .. }), "{outcome:?}");
+    }
+
+    #[test]
+    fn a_stored_peer_message_keeps_its_sender_and_shows_only_what_was_written() {
+        let registry = registry();
+        local(&registry, "b", "fix-build");
+        local(&registry, "a", "workstation");
+        let id = registry
+            .send("a", "fix-build", "texto para la persona", false, None)
+            .message_id()
+            .expect("id")
+            .to_string();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        registry.bind_live("b", tx);
+        let message = rx.try_recv().expect("queued");
+        assert_eq!(message.id, id);
+
+        let kind = message.session_kind();
+        assert_eq!(peer_origin_from_kind(&kind), Some("workstation"));
+
+        let rendered = message.render_for_model();
+        assert_eq!(peer_message_body(&rendered), "texto para la persona");
+        assert_eq!(peer_message_body("un mensaje normal"), "un mensaje normal");
     }
 }

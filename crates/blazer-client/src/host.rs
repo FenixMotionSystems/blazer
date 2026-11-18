@@ -1281,11 +1281,20 @@ pub struct Host {
     /// Where durable child results live. The same root the TUI uses by default,
     /// so a parent hosted here and a TUI parent read the same mailbox shape.
     mailbox_root: Option<PathBuf>,
+    /// The other sessions of this machine, as this host sees them. An agent of
+    /// this host is registered here under its own name, so any session of the
+    /// same Blazer can write to it.
+    peers: Arc<blazer_core::peer_sessions::PeerSessions>,
+    /// Wakes that arrived for an agent of this host that was stopped.
+    peer_wakes: Mutex<mpsc::UnboundedReceiver<blazer_core::peer_sessions::PeerMessage>>,
+    peer_wake_tx: mpsc::UnboundedSender<blazer_core::peer_sessions::PeerMessage>,
 }
 
 impl Host {
     pub fn new(max_concurrent: usize) -> Self {
         let (broadcast, _) = broadcast::channel(512);
+        let peers = Arc::new(blazer_core::peer_sessions::PeerSessions::default());
+        let (peer_wake_tx, peer_wakes) = mpsc::unbounded_channel();
         Self {
             state: Arc::new(Mutex::new(HostState {
                 agents: HashMap::new(),
@@ -1299,6 +1308,43 @@ impl Host {
             sessions_root: None,
             state_dir: None,
             mailbox_root: Some(blazer_core::session::blazer_dir().join("swarm-runtime")),
+            peers,
+            peer_wakes: Mutex::new(peer_wakes),
+            peer_wake_tx,
+        }
+    }
+
+    /// The registry this host's agents answer in. Tests use it to write to a
+    /// hosted agent the way another session would.
+    pub fn peers(&self) -> Arc<blazer_core::peer_sessions::PeerSessions> {
+        Arc::clone(&self.peers)
+    }
+
+    /// Start the turns other sessions asked for. A host agent that was stopped
+    /// keeps its queue; the wake only gives it a turn to read it.
+    pub fn peer_wake_pump(self: &Arc<Self>) {
+        let mut wakes = Vec::new();
+        {
+            let mut rx = self.peer_wakes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while let Ok(message) = rx.try_recv() {
+                wakes.push(message);
+            }
+        }
+        for message in wakes {
+            let name = {
+                let state = self.lock();
+                state
+                    .agents
+                    .values()
+                    .find(|slot| slot.summary.session_id == message.to_id)
+                    .map(|slot| slot.summary.name.clone())
+            };
+            let Some(name) = name else { continue };
+            // The message is already in its queue; the turn reads it from
+            // there, so it is not passed again as the prompt.
+            if let Err(error) = self.resume_with(&name, "") {
+                tracing::debug!(target: "blazer::peers", %error, "a peer wake did not start a turn");
+            }
         }
     }
 
@@ -1532,6 +1578,13 @@ impl Host {
             spec.provider = Some(resolved.provider_id.clone());
         }
         let mut state = self.lock();
+        // Read before `spec` moves into the slot: the project is the folder
+        // this agent was born in.
+        let project = spec
+            .cwd
+            .file_name()
+            .map(|folder| folder.to_string_lossy().to_string())
+            .unwrap_or_default();
         let name = match spec.name.clone().filter(|name| !name.trim().is_empty()) {
             Some(name) => {
                 if state
@@ -1626,6 +1679,17 @@ impl Host {
         drop(state);
         self.persist(&name);
         self.lock().announce(&name);
+        // This agent is a destination now: another session can write to it by
+        // name, and a wake brings a stopped one back for one turn.
+        let peer = self.peers.register(blazer_core::peer_sessions::PeerRegistration {
+            id: session_id.clone(),
+            name: name.clone(),
+            project,
+            machine: String::new(),
+            home: blazer_core::peer_sessions::PeerHome::Instance,
+            state: blazer_core::peer_sessions::PeerState::Idle,
+        });
+        self.peers.set_waker(&peer.id, self.peer_wake_tx.clone());
 
         let host = Arc::clone(self);
         let spawned_name = name.clone();
@@ -2076,6 +2140,14 @@ impl Host {
     }
 
     fn resume(self: &Arc<Self>, name: &str, message: &str) -> Result<()> {
+        self.resume_with(name, message)
+    }
+
+    /// Resume a turn whose prompt is already waiting somewhere else — the
+    /// agent's own queue, in the peer-wake path. An empty prompt is what tells
+    /// `run_agent_with_prompt` to run an internal turn instead of inventing a
+    /// user message nobody wrote.
+    fn resume_with(self: &Arc<Self>, name: &str, message: &str) -> Result<()> {
         let spec = {
             let mut state = self.lock();
             let slot = state
@@ -2256,6 +2328,12 @@ impl Host {
         let (event_tx, event_rx) = mpsc::channel(512);
         let (host_tx, host_rx) = mpsc::unbounded_channel();
         let (swarm_tx, mut swarm_rx) = mpsc::unbounded_channel();
+        // What other sessions write to this one during the turn comes down
+        // this channel; the agent reads it between two tools.
+        let (peer_tx, peer_rx) = mpsc::unbounded_channel();
+        self.peers.bind_live(&session_id, peer_tx);
+        self.peers
+            .set_state(&session_id, blazer_core::peer_sessions::PeerState::Working);
         let capped = {
             let mut state = self.lock();
             match state.agents.get_mut(name) {
@@ -2321,6 +2399,7 @@ impl Host {
             .skills_enabled(true)
             .with_hook(Arc::new(PolicyHook { capped }))
             .swarm_events_tx(swarm_tx)
+            .session_peers(self.peers.clone(), peer_rx)
             .with_auto_approve_read_only(false);
         // Without this the builder falls back to the text protocol, and a
         // model trained on native calls answers in its own markup.
@@ -2413,9 +2492,17 @@ impl Host {
             }
         });
 
-        let run = std::panic::AssertUnwindSafe(agent.run_with_images(prompt, Vec::new()))
-            .catch_unwind()
-            .await;
+        let run = std::panic::AssertUnwindSafe(async {
+            if prompt.trim().is_empty() {
+                // A wake: the message is already in the agent's peer queue,
+                // and nothing anybody typed is promoted to a user message.
+                agent.run_internal_mailbox_turn().await
+            } else {
+                agent.run_with_images(prompt, Vec::new()).await
+            }
+        })
+        .catch_unwind()
+        .await;
         match run {
             Ok(Ok(())) => {
                 // Park until every child that is still working has reported.
@@ -3297,6 +3384,18 @@ impl Host {
     }
 
     fn finish_turn(&self, name: &str, spec: &LaunchSpec) {
+        // The turn is over: what another session writes now waits in the
+        // queue instead of landing nowhere, and the registry says so.
+        if let Some(session_id) = self
+            .lock()
+            .agents
+            .get(name)
+            .map(|slot| slot.summary.session_id.clone())
+        {
+            self.peers.release_live(&session_id);
+            self.peers
+                .set_state(&session_id, blazer_core::peer_sessions::PeerState::Idle);
+        }
         let (forced, error, response, cancelled, report, status) = {
             let state = self.lock();
             let Some(slot) = state.agents.get(name) else {
@@ -4286,6 +4385,9 @@ pub async fn serve(
                     _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
+                // Another session asked one of this host's agents to read
+                // something while it was stopped.
+                host.peer_wake_pump();
                 if exit_when_idle && host.is_idle() && clients.load(Ordering::SeqCst) == 0 {
                     idle.notify_one();
                 }
@@ -8533,5 +8635,71 @@ mod tests {
 
         shutdown.cancel();
         let _ = server.await;
+    }
+
+    /// A session of this same Blazer writes to a hosted agent while it is
+    /// stopped, with `wake`: the agent gets one turn and reads the message as
+    /// information, not as a prompt somebody typed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wake_brings_a_stopped_host_agent_back_for_one_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with(dir.path());
+        // One answer for the first turn, one for the turn the wake starts.
+        let provider = ScriptedProvider::new(vec![text("listo"), text("leído")]);
+        let spec = LaunchSpec {
+            prompt: "empieza".into(),
+            cwd: dir.path().to_path_buf(),
+            model: None,
+            provider: None,
+            mode: "auto".into(),
+            profile: None,
+            connection: None,
+            name: Some("fix-build".into()),
+            max_cost: None,
+            max_steps: None,
+            origin: "cli".into(),
+            wait_replies: false,
+            coauthor: false,
+        };
+        let (name, _session_id, _) = host
+            .start_with_test_provider(spec, provider.clone(), "fake", "fake-model")
+            .unwrap();
+        host.wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the first turn ends");
+
+        let outcome = host.peers().send(
+            "otra-sesion",
+            &name,
+            "mensaje que solo vale como información",
+            true,
+            None,
+        );
+        assert!(
+            matches!(outcome, blazer_core::peer_sessions::PeerSend::Woken { .. }),
+            "{outcome:?}"
+        );
+
+        host.peer_wake_pump();
+        host.wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the woken turn ends");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "one turn each");
+        assert!(
+            inputs[1]
+                .messages
+                .iter()
+                .any(|message| message.content.contains("mensaje que solo vale como información")),
+            "the woken turn reads the message"
+        );
+        assert!(
+            inputs[1].messages.iter().all(|message| !message
+                .content
+                .trim()
+                .is_empty()),
+            "nobody's empty prompt became a user message"
+        );
     }
 }
