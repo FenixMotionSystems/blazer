@@ -23,6 +23,11 @@ use crate::protocol::{ChatMessage, ClientMessage, ServerMessage};
 /// Where an owner registers the sessions it is offering.
 pub const REMOTE_OWNER_PATH: &str = "/ws/remote/owner";
 
+/// The origin the session list and the web use for sessions whose owner is
+/// another computer. One spelling, because the server's listing, the web and
+/// each computer's picker all compare against it.
+pub const REMOTE_ORIGIN: &str = "remote";
+
 /// `/ws/remote/watch/{session_id}` — one browser per connection.
 pub const REMOTE_WATCH_PATH_PREFIX: &str = "/ws/remote/watch/";
 
@@ -76,6 +81,13 @@ pub struct RemoteSessionInfo {
     /// are still two owners, and a copy says which one wrote it.
     #[serde(default)]
     pub install_id: String,
+    /// The owner number the announcer believes it holds, when it knows one.
+    /// `0` means it never got one: a first offer, or a process that lost its
+    /// memory. Ownership moving (`/take`) hands out the next number, and an
+    /// offer carrying an older one is the owner that has not heard the news
+    /// yet — the server refuses it instead of giving it the session back.
+    #[serde(default)]
+    pub owner_epoch: u64,
     pub state: RemoteSessionState,
 }
 
@@ -115,6 +127,11 @@ pub enum RemoteOwnerMessage {
     },
     /// The session is no longer on offer: closed, or remote turned off.
     Gone { session_id: String },
+    /// In answer to [`RemoteOwnerCommand::Release`]: this owner stopped its
+    /// turn, uploaded the copy as it stands and is not writing this session
+    /// any more. The server moves the owner number on this, so the copy that
+    /// came just before it is written under the number that was still its own.
+    Released { session_id: String },
     /// With a copy (`/remote keep`): the whole session folder as it stands
     /// after a turn, and the conversation the browser last saw.
     ///
@@ -164,6 +181,19 @@ pub enum RemoteOwnerCommand {
     /// more. The owner reloads before uploading again; it never writes over
     /// another owner's copy.
     CopyRefused { session_id: String, reason: String },
+    /// Somebody asked for this session from another computer: stop the turn if
+    /// there is one, upload the copy as it stands, and answer with
+    /// [`RemoteOwnerMessage::Released`]. From then on this owner only reads.
+    Release { session_id: String },
+    /// This offer lost: since this process last held the session, ownership
+    /// moved to another computer. The session is read-only here now, and the
+    /// steps that never left this computer are offered as a session of their
+    /// own — two histories never mix.
+    NotOwner {
+        session_id: String,
+        epoch: u64,
+        machine: String,
+    },
     Pong,
 }
 
@@ -222,6 +252,7 @@ mod tests {
                 model: Some("deepseek".into()),
                 permission_mode: "yolo".into(),
                 install_id: "inst-workstation".into(),
+                owner_epoch: 0,
                 state: RemoteSessionState::Working,
             },
         };
@@ -302,5 +333,49 @@ mod tests {
         let value = serde_json::to_value(&frame).expect("serialize");
         assert_eq!(value["type"], "snapshot");
         assert_eq!(value["messages"][0]["content"], "hola");
+    }
+
+    /// Taking the session from another computer: the server asks its owner to
+    /// let go, the owner answers when it has uploaded what it had, and an offer
+    /// that lost is told so with the number and the computer that has it now.
+    #[test]
+    fn taking_the_session_has_its_own_orders_and_answers() {
+        let release = serde_json::to_value(&RemoteOwnerCommand::Release {
+            session_id: "s1".into(),
+        })
+        .expect("serialize");
+        assert_eq!(release["type"], "release");
+        assert_eq!(release["session_id"], "s1");
+
+        let released = serde_json::to_value(&RemoteOwnerMessage::Released {
+            session_id: "s1".into(),
+        })
+        .expect("serialize");
+        assert_eq!(released["type"], "released");
+
+        let refused = serde_json::to_value(&RemoteOwnerCommand::NotOwner {
+            session_id: "s1".into(),
+            epoch: 2,
+            machine: "portatil".into(),
+        })
+        .expect("serialize");
+        assert_eq!(refused["type"], "not_owner");
+        assert_eq!(refused["epoch"], 2);
+        assert_eq!(refused["machine"], "portatil");
+    }
+
+    /// An offer from an owner that predates the number says nothing about it,
+    /// and the server treats that as "I hold no number".
+    #[test]
+    fn an_offer_without_a_number_holds_none() {
+        let value = serde_json::json!({
+            "session_id": "s1",
+            "title": "Arreglar el build",
+            "machine": "workstation",
+            "workspace": "/w",
+            "state": "working"
+        });
+        let info: RemoteSessionInfo = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(info.owner_epoch, 0);
     }
 }

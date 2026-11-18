@@ -46,8 +46,21 @@ pub(crate) struct RemoteCopyMarker {
     pub title: String,
     pub workspace: String,
     pub permission_mode: String,
+    /// The owner number the copy was written under. A `/take` after the server
+    /// restarted reads it here, so the next owner gets a number above the last
+    /// one used instead of starting again at 1.
+    #[serde(default = "first_owner_number")]
+    pub owner_epoch: u64,
+    /// When its owner last uploaded it, RFC 3339. Absent from copies written
+    /// before it existed, and then the index's timestamp is used.
+    #[serde(default)]
+    pub uploaded_at: String,
     /// From the last compaction on, exactly as the owner sent it.
     pub messages: Vec<blazer_common::protocol::ChatMessage>,
+}
+
+fn first_owner_number() -> u64 {
+    1
 }
 
 fn read_remote_copy_marker(
@@ -76,6 +89,46 @@ pub(crate) fn remote_copy(
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| marker.title.clone());
     Some((title, marker))
+}
+
+/// When the owner last uploaded `session_id`, RFC 3339. The marker carries it;
+/// a copy written before it did falls back to the index, which is stamped on
+/// every upload.
+pub(crate) fn remote_copy_uploaded_at(
+    dir: &std::path::Path,
+    session_id: &str,
+    marker: &RemoteCopyMarker,
+) -> Option<String> {
+    if !marker.uploaded_at.trim().is_empty() {
+        return Some(marker.uploaded_at.clone());
+    }
+    load_session_index_in_dir(dir)
+        .ok()?
+        .into_iter()
+        .find(|entry| entry.id == session_id)
+        .map(|entry| entry.last_updated)
+}
+
+/// The copy of a session as an offer, for `/take` on a session the registry
+/// does not know — after a server restart, or when its computer is away.
+pub(crate) fn remote_copy_offer(
+    dir: &std::path::Path,
+    session_id: &str,
+) -> Option<(blazer_common::remote_session::RemoteSessionInfo, Option<String>)> {
+    let (title, marker) = remote_copy(dir, session_id)?;
+    let uploaded_at = remote_copy_uploaded_at(dir, session_id, &marker);
+    let info = blazer_common::remote_session::RemoteSessionInfo {
+        session_id: session_id.to_string(),
+        title,
+        machine: marker.machine.clone(),
+        workspace: marker.workspace.clone(),
+        model: None,
+        permission_mode: marker.permission_mode.clone(),
+        install_id: marker.install_id.clone(),
+        owner_epoch: marker.owner_epoch,
+        state: RemoteSessionState::Idle,
+    };
+    Some((info, uploaded_at))
 }
 
 /// Write a copy that arrived from its owner: the folder, replaced whole, plus
@@ -210,6 +263,15 @@ pub async fn list_sessions_handler(State(state): State<Arc<crate::AppState>>) ->
                     row["connected"] = json!(false);
                     row["state"] = json!(RemoteSessionState::Idle.as_str());
                     row["workspace"] = json!(marker.workspace);
+                    // What another computer needs to list it as something it
+                    // could bring: whose it is, that there is a copy, and when
+                    // it last came up.
+                    row["install_id"] = json!(marker.install_id);
+                    row["has_copy"] = json!(true);
+                    row["uploaded_at"] = match remote_copy_uploaded_at(&dir, &id, &marker) {
+                        Some(uploaded_at) => json!(uploaded_at),
+                        None => serde_json::Value::Null,
+                    };
                 }
             }
             sessions.retain(|row| !row.is_null());

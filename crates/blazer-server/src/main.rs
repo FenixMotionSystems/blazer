@@ -1532,6 +1532,13 @@ async fn main() -> Result<()> {
         .route("/api/mcp/prompts", get(mcp_prompts_handler))
         // Session management REST API
         .route("/api/sessions", get(list_sessions_handler))
+        // Moving one of those sessions to the computer that asks for it
+        // (`/take`): the server asks its owner to let go, or — with the owner
+        // away — waits for the person's yes before the number moves.
+        .route(
+            "/api/remote/take/{session_id}",
+            post(remote::take_session_handler),
+        )
         .route("/api/sessions/{id}", delete(delete_session_handler))
         .route("/api/sessions/{id}/export", get(export_session_handler))
         .route(
