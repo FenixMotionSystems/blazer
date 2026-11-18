@@ -13,6 +13,11 @@ pub enum ProviderErrorKind {
     /// look identical at the status line and need opposite reactions:
     /// compacting the text cannot fix a body made heavy by attachments.
     RequestTooLarge,
+    /// The provider accepted the request and never began answering: the
+    /// first-byte limit cut it. Its own case because its own retry — the
+    /// payload is fine, the provider was slow, and asking again usually works
+    /// (18-11). Recognised by the stream guard's mark, never by prose.
+    FirstByteStall,
     RateLimit,
     Auth,
     ServerError,
@@ -164,6 +169,12 @@ pub fn classify_with_attachments(
     has_attachments: bool,
 ) -> ProviderErrorKind {
     let lower = message.to_ascii_lowercase();
+    // A first-byte stall is decided by the stream guard's mark, before any
+    // word is read: its prose is written to avoid every classifier phrase, and
+    // no provider can produce the mark (18-11).
+    if crate::stream_guard::is_first_byte_stall(message) {
+        return ProviderErrorKind::FirstByteStall;
+    }
     // The agent loop classifies from the error text alone: the status code does
     // not travel with `StreamEvent::Error`. Every client writes it into the text
     // ("HTTP 503 (…): …"), so read it back. Without this a 502/503/504 matched
@@ -261,6 +272,7 @@ pub fn describe(kind: ProviderErrorKind) -> &'static str {
     match kind {
         ProviderErrorKind::ContextOverflow => "context window exceeded",
         ProviderErrorKind::RequestTooLarge => "request body too large",
+        ProviderErrorKind::FirstByteStall => "no first byte from the provider",
         ProviderErrorKind::RateLimit => "rate limit / quota",
         ProviderErrorKind::Auth => "authentication failed",
         ProviderErrorKind::ServerError => "provider server error",
@@ -268,12 +280,16 @@ pub fn describe(kind: ProviderErrorKind) -> &'static str {
     }
 }
 
-/// Whether this error class is worth retrying with the same payload.
+/// Whether this error class is worth retrying with the same payload, on the
+/// generic backoff the agent loop and the relay share.
 ///
 /// Context overflow and auth are NEVER retryable (will just fail again).
 /// Rate limit and server errors ARE retryable with backoff. A body that is
 /// too large is retryable only after the request is lightened, which the agent
 /// loop does explicitly — so the generic same-payload retry must not take it.
+/// A first-byte stall has its own budget and its own short wait in the agent
+/// loop (two more tries, `MAX_FIRST_BYTE_RETRIES` in `run_loop`): it is
+/// deliberately not here, so the growing backoff and the relay do not spend it.
 pub fn is_retryable(kind: ProviderErrorKind) -> bool {
     matches!(
         kind,
@@ -453,6 +469,40 @@ mod tests {
     #[test]
     fn overflow_is_not_retryable() {
         assert!(!is_retryable(ProviderErrorKind::ContextOverflow));
+    }
+
+    /// 2026-11-18: OpenCode Go (DeepSeek) now and then takes longer than the
+    /// five-minute first-byte limit, and the cut ended the turn. The message
+    /// had been worded on purpose to avoid every retry phrase, so the loop
+    /// could not tell it from a dead end. It is a kind now, decided by the mark
+    /// the stream guard puts at the head of the message — not by prose.
+    #[test]
+    fn a_marked_first_byte_stall_is_its_own_kind() {
+        let marked = format!(
+            "{}{}",
+            crate::stream_guard::FIRST_BYTE_STALL_MARK,
+            "no response from the provider within 5 min (first-byte limit)"
+        );
+        assert_eq!(
+            classify(None, &marked),
+            ProviderErrorKind::FirstByteStall
+        );
+        // The same words without the mark stay nobody's guess: a provider that
+        // writes this sentence is not a stall we know anything about.
+        assert_eq!(
+            classify(
+                None,
+                "no response from the provider within 5 min (first-byte limit)"
+            ),
+            ProviderErrorKind::Other
+        );
+        // The agent loop owns this retry: its own budget and its own short
+        // wait, not the rate-limit one that grows to half a minute.
+        assert!(!is_retryable(ProviderErrorKind::FirstByteStall));
+        assert_eq!(
+            describe(ProviderErrorKind::FirstByteStall),
+            "no first byte from the provider"
+        );
     }
 
     /// 2026-11-11, Windows: reading a few ~0.8 MB PNGs made OpenCode Go answer

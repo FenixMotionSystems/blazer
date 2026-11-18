@@ -192,8 +192,11 @@ impl StreamClock {
 
     /// What to tell the user when the deadline passes. Worded to avoid the
     /// phrases the send-retry and error classifiers key on ("timed out",
-    /// "rate limit", "context window"): a stall must not be retried blindly
-    /// for another quarter of an hour.
+    /// "rate limit", "context window"), so the prose alone never triggers a
+    /// retry. A first-byte stall is a case of its own and says so with
+    /// [`FIRST_BYTE_STALL_MARK`]: the provider that never started answering is
+    /// the one worth asking again, and the agent loop must not have to guess it
+    /// from words (18-11).
     pub fn stall_message(&self) -> String {
         if self.started {
             format!(
@@ -204,13 +207,33 @@ impl StreamClock {
             )
         } else {
             format!(
-                "no response from the provider within {} (first-byte limit). A local model \
-                 may still be reading a very large prompt: raise `first_byte_timeout_secs` \
-                 for this provider if so; otherwise the provider is stuck, try again",
+                "{FIRST_BYTE_STALL_MARK}no response from the provider within {} (first-byte \
+                 limit). A local model may still be reading a very large prompt: raise \
+                 `first_byte_timeout_secs` for this provider if so; otherwise the provider is \
+                 stuck, try again",
                 describe_duration(self.limits.first_byte)
             )
         }
     }
+}
+
+/// The mark a first-byte stall carries at the head of its message.
+///
+/// The message string is the only channel between the provider clients and the
+/// agent loop, and the loop retries this case on a budget of its own. The words
+/// of a stall are deliberately unlike any provider's, so the loop needs a mark
+/// no provider prose could ever produce — not another phrase to guess from.
+pub const FIRST_BYTE_STALL_MARK: &str = "[blazer:first-byte-stall] ";
+
+/// Whether this error is a first-byte stall: the provider accepted the request
+/// and never began answering.
+pub fn is_first_byte_stall(message: &str) -> bool {
+    message.starts_with(FIRST_BYTE_STALL_MARK)
+}
+
+/// The message without the stall mark, for anyone who reads it.
+pub fn without_stall_mark(message: &str) -> &str {
+    message.strip_prefix(FIRST_BYTE_STALL_MARK).unwrap_or(message)
 }
 
 // ── Errors delivered inside the stream ──────────────────────────────────────
@@ -562,17 +585,56 @@ mod tests {
         clock.touch();
         let mid = clock.stall_message();
         assert!(mid.contains("silent") && mid.contains("90 s"), "{mid}");
-        for message in [first, mid] {
+        for message in [&first, &mid] {
             let lowered = message.to_ascii_lowercase();
             assert!(
                 !lowered.contains("timed out"),
                 "would be retried by the send loop"
             );
-            assert_eq!(
-                crate::provider_error::classify(None, &message),
-                crate::provider_error::ProviderErrorKind::Other
-            );
         }
+        // The silence of a stream that had started is nobody's retry: the
+        // answer was already arriving. The first byte is (see
+        // `a_first_byte_stall_is_marked_and_the_mark_is_not_shown`).
+        assert_eq!(
+            crate::provider_error::classify(None, &first),
+            crate::provider_error::ProviderErrorKind::FirstByteStall
+        );
+        assert_eq!(
+            crate::provider_error::classify(None, &mid),
+            crate::provider_error::ProviderErrorKind::Other
+        );
+    }
+
+    /// 18-11: OpenCode Go now and then takes more than the 5-minute
+    /// first-byte limit, and the cut ended the turn because the wording had
+    /// been made deliberately unclassifiable. The case now carries a mark no
+    /// provider prose could produce, so the agent loop can retry it on its own
+    /// budget; the mark is stripped before anyone reads the message.
+    #[test]
+    fn a_first_byte_stall_is_marked_and_the_mark_is_not_shown() {
+        let limits = StreamLimits {
+            first_byte: Duration::from_secs(300),
+            silence: Duration::from_secs(90),
+        };
+        let mut clock = StreamClock::start(limits);
+        let first = clock.stall_message();
+        assert!(is_first_byte_stall(&first), "{first}");
+        assert!(without_stall_mark(&first).contains("first-byte limit"));
+        assert!(
+            !without_stall_mark(&first).contains("["),
+            "no mark survives in the text a person reads: {first}"
+        );
+
+        // Silence in the middle of an answer is NOT this case: the stream had
+        // started, so asking again would resend a request that was answering.
+        clock.touch();
+        let mid = clock.stall_message();
+        assert!(!is_first_byte_stall(&mid), "{mid}");
+        assert_eq!(without_stall_mark(&mid), mid);
+
+        // Anything a provider writes is left alone.
+        assert_eq!(without_stall_mark("HTTP 429: slow down"), "HTTP 429: slow down");
+        assert!(!is_first_byte_stall("HTTP 429: slow down"));
     }
 
     #[test]

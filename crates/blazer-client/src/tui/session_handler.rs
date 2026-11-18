@@ -1277,6 +1277,36 @@ impl App {
             AgentMessage::SkillNotice { text } => {
                 self.push_system_message_to(session_id, text);
             }
+            // The provider took the request and never began answering, so the
+            // turn is asking again by itself. Said out loud, in the person's
+            // language: an agent that goes quiet for another five minutes
+            // looks hung (18-11).
+            AgentMessage::ProviderStallRetry {
+                waited_secs,
+                attempt,
+                of,
+            } => {
+                let waited = waited_secs.map(|secs| {
+                    blazer_common::stream_guard::describe_duration(std::time::Duration::from_secs(
+                        secs,
+                    ))
+                });
+                let text = match waited.as_deref() {
+                    Some(waited) => i18n::t(
+                        &self.lang,
+                        "provider-stall-retry",
+                        &[("waited", &waited), ("attempt", &attempt), ("of", &of)],
+                    )
+                    .to_string(),
+                    None => i18n::t(
+                        &self.lang,
+                        "provider-stall-retry-untimed",
+                        &[("attempt", &attempt), ("of", &of)],
+                    )
+                    .to_string(),
+                };
+                self.push_system_message_to(session_id, text);
+            }
             // The brake ended the turn. The reply and its not-run rows are still
             // streaming, so close them first: the notice explains them and must
             // land after them. Only this notice does that; an ordinary notice
@@ -1554,6 +1584,61 @@ impl App {
                 self.swarm_coordinator_id = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod provider_stall_notice_tests {
+    use super::*;
+
+    fn notice(lang: &str, waited_secs: Option<u64>) -> String {
+        let mut app = App::default();
+        app.lang = if lang == "en" {
+            crate::tui::i18n::lang_en()
+        } else {
+            crate::tui::i18n::lang_es()
+        };
+        let sid = app.active_session_id.clone().expect("default session");
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ProviderStallRetry {
+                waited_secs,
+                attempt: 1,
+                of: 2,
+            },
+        );
+        app.sessions[&sid]
+            .messages
+            .last()
+            .expect("a notice")
+            .content
+            .clone()
+    }
+
+    /// 18-11: a first-byte stall is retried by itself, and the person is told
+    /// so — in the language they are reading, with the wait that tripped and
+    /// which try this is.
+    #[test]
+    fn a_first_byte_retry_is_shown_in_the_persons_language() {
+        let es = notice("es", Some(300));
+        assert!(es.contains("no respondió"), "{es}");
+        assert!(es.contains("5 min"), "{es}");
+        assert!(es.contains("reintento 1 de 2"), "{es}");
+
+        let en = notice("en", Some(300));
+        assert!(en.contains("did not answer"), "{en}");
+        assert!(en.contains("5 min"), "{en}");
+        assert!(en.contains("retry 1 of 2"), "{en}");
+    }
+
+    /// A provider that cannot report its own deadlines still says the retry
+    /// happened; it names no figure rather than inventing one.
+    #[test]
+    fn the_notice_names_no_wait_when_the_provider_does_not_know_it() {
+        let es = notice("es", None);
+        assert!(es.contains("reintento 1 de 2"), "{es}");
+        assert!(!es.contains("None"), "{es}");
+        assert!(!es.contains("en ;"), "no dangling preposition: {es}");
     }
 }
 
