@@ -5665,6 +5665,12 @@ pub(crate) mod native_loop_tests {
 
         let last = agent.history.last().expect("the injection was appended");
         assert!(last.content.contains("ya te lo enseño yo"));
+        assert!(
+            last.content
+                .contains("[Image 1] → /tmp/esquema.png"),
+            "the model is told where the picture it was handed is: {}",
+            last.content
+        );
         assert_eq!(last.images, vec![image], "the picture rides on its text");
         assert!(
             agent.pending_injection_images.is_empty(),
@@ -5711,6 +5717,11 @@ pub(crate) mod native_loop_tests {
 
         let last = agent.history.last().expect("delivered");
         assert!(last.content.contains("mira esto"));
+        assert!(
+            last.content.contains("[Image 1] → /tmp/esquema.png"),
+            "a delivered picture says where it is: {}",
+            last.content
+        );
         assert_eq!(last.images, vec![image]);
         assert!(
             !agent.history.iter().any(|m| m.content.contains("a medias")),

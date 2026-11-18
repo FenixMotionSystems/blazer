@@ -208,6 +208,20 @@ fn encode_jpeg(image: &image::DynamicImage) -> Result<Vec<u8>, image::ImageError
     Ok(out)
 }
 
+/// The pixel size of an image on disk, read from its header without decoding
+/// the pixels. `None` when the file is not there or its format does not say.
+///
+/// The note that tells the model where an attachment lives names this size, so
+/// the model can tell a screenshot it should crop from a small icon.
+pub fn image_dimensions(path: &std::path::Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 /// The note that replaces an image which does not travel.
 pub fn image_not_attached_note(img: &ImageAttachment, original_bytes: u64, reason: &str) -> String {
     let label = if img.path.starts_with("data:") {
@@ -442,6 +456,25 @@ mod tests {
     fn dimensions(bytes: &[u8]) -> (u32, u32) {
         let image = image::load_from_memory(bytes).unwrap();
         (image.width(), image.height())
+    }
+
+    #[test]
+    fn an_image_on_disk_reports_the_size_it_was_saved_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("esquema.png");
+        std::fs::write(&path, noisy_png(320, 48)).unwrap();
+
+        assert_eq!(image_dimensions(&path), Some((320, 48)));
+    }
+
+    #[test]
+    fn a_file_that_is_not_an_image_has_no_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join("notas.txt");
+        std::fs::write(&text, b"no soy una imagen").unwrap();
+
+        assert_eq!(image_dimensions(&text), None);
+        assert_eq!(image_dimensions(&dir.path().join("no-existe.png")), None);
     }
 
     #[test]

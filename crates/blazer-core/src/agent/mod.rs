@@ -2501,45 +2501,50 @@ impl Agent {
 
         let mut resolved_images: Vec<blazer_common::llm::ImageAttachment> = Vec::new();
         for img in &images {
-            let src = std::path::Path::new(&img.path);
-            let file_name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("{}.png", uuid::Uuid::new_v4()));
-            // Copy to session assets dir so the image travels with the session
-            let dest = assets_dir.join(&file_name);
-            let stored_path = if std::fs::copy(src, &dest).is_ok() {
-                dest.to_string_lossy().into_owned()
-            } else {
-                img.path.clone()
+            // Where the picture stays. Only the TUI's pasted file has to be
+            // copied in here (`WriteHere`): the server's upload handler stored
+            // and recorded the original before the turn started
+            // (`AlreadyWritten`), and a photo from the phone is already in this
+            // session's `assets/user/`. Copying either of them again left the
+            // same picture twice on disk, and the second copy is the one the
+            // model would have been told about.
+            let stored_path = match record {
+                AttachmentRecord::AlreadyWritten => img.path.clone(),
+                AttachmentRecord::WriteHere => {
+                    let source = std::path::Path::new(&img.path);
+                    match store_attachment_in_assets(&assets_dir, source) {
+                        Some(stored) => {
+                            let original_name = source
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| format!("{}.png", uuid::Uuid::new_v4()));
+                            let path = stored.to_string_lossy().into_owned();
+                            // Record it only when nobody else did, and BEFORE
+                            // the User entry below: a reader attaches pending
+                            // attachments to the next user message, which is
+                            // how the image stays tied to the message it came
+                            // with. Without the entry a pasted image showed its
+                            // card for one turn and was gone after a reload,
+                            // even though the file sat safely in `assets/`.
+                            let size_bytes = std::fs::metadata(&path)
+                                .map(|meta| meta.len())
+                                .unwrap_or(0);
+                            let _ = self.append_session_entry(&SessionEntry::Attachment {
+                                file_id: uuid::Uuid::new_v4().to_string(),
+                                original_name,
+                                stored_path: path.clone(),
+                                mime_type: img.mime_type.clone(),
+                                kind: "image".to_string(),
+                                size_bytes,
+                                preview: None,
+                                ts: ts.clone(),
+                            });
+                            path
+                        }
+                        None => img.path.clone(),
+                    }
+                }
             };
-            // Record the attachment only when nobody else did. The server's
-            // upload handler writes its own entry before the turn starts, and
-            // a second one there surfaced a duplicate chip (the internal copy,
-            // named "<uuid>-<original>") on every reload from the server. The
-            // TUI has no upload handler, so on that path this is the only
-            // writer there is — without it a pasted image showed its card for
-            // one turn and was gone from the transcript after a reload, even
-            // though the file itself sat safely in `assets/` the whole time.
-            //
-            // It goes in BEFORE the User entry below: a reader attaches
-            // pending attachments to the next user message, which is how the
-            // image stays tied to the message it came with.
-            if record == AttachmentRecord::WriteHere {
-                let size_bytes = std::fs::metadata(&stored_path)
-                    .map(|meta| meta.len())
-                    .unwrap_or(0);
-                let _ = self.append_session_entry(&SessionEntry::Attachment {
-                    file_id: uuid::Uuid::new_v4().to_string(),
-                    original_name: file_name.clone(),
-                    stored_path: stored_path.clone(),
-                    mime_type: img.mime_type.clone(),
-                    kind: "image".to_string(),
-                    size_bytes,
-                    preview: None,
-                    ts: ts.clone(),
-                });
-            }
             resolved_images.push(blazer_common::llm::ImageAttachment {
                 path: stored_path,
                 mime_type: img.mime_type.clone(),
@@ -3064,7 +3069,12 @@ impl Agent {
         let content = format!("[Injected mid-session] {}", injected);
         // Only the human's own message carries the pictures they sent with it.
         let message = if from_the_human && !self.pending_injection_images.is_empty() {
+            // These arrive from the host's upload handler, which already
+            // stored them at full size (the only sender of
+            // `HostMessage::InjectionImages`), so they are not copied again;
+            // the note still has to name them or the model cannot open one.
             let images = std::mem::take(&mut self.pending_injection_images);
+            let content = format!("{content}{}", attachment_paths_note(&images));
             ChatMessage::with_images("user", content, images)
         } else {
             ChatMessage::text("user", content)
@@ -3142,6 +3152,7 @@ impl Agent {
             let message = if images.is_empty() {
                 ChatMessage::text("user", content)
             } else {
+                let content = format!("{content}{}", attachment_paths_note(&images));
                 ChatMessage::with_images("user", content, images)
             };
             self.push_turn_message(message);
@@ -3190,11 +3201,10 @@ impl Agent {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("{}.png", uuid::Uuid::new_v4()));
-            let dest = assets_dir.join(format!("{}-{}", uuid::Uuid::new_v4(), original_name));
-            if std::fs::copy(source, &dest).is_err() {
+            let Some(dest) = store_attachment_in_assets(&assets_dir, source) else {
                 stored_images.push(image);
                 continue;
-            }
+            };
             let path = dest.to_string_lossy().into_owned();
             let size_bytes = std::fs::metadata(&path)
                 .map(|metadata| metadata.len())
@@ -12102,19 +12112,80 @@ mod session_write_failure_tests {
     }
 }
 
-/// "[Image 1] is at …" for each attachment of a message, in the order the
-/// markers number them, for the model's copy of the message.
-fn attachment_paths_note(images: &[blazer_common::llm::ImageAttachment]) -> String {
-    let list: Vec<String> = images
+/// The line per attachment that tells the model where its original file is.
+///
+/// The pixels it receives are reduced (`blazer_common::image_limits`): on a
+/// schematic, a PCB or a wide screenshot the labels stop being readable. The
+/// original is kept at full size, and `read_file` on it comes back as an image
+/// the model can look at, so this note names the path and the size the person
+/// attached. One line per attachment, right after their words.
+///
+/// Numbered as in the text: `[Image 1] → /ruta/foto.png (2871×828)`. Audio and
+/// video get their path and no size — their dimensions say nothing about a
+/// clip.
+///
+/// Public because the TUI's transcript must be proven to carry the markers
+/// WITHOUT it: the note belongs to the model's copy of the message, never to
+/// what the person reads.
+pub fn attachment_paths_note(images: &[blazer_common::llm::ImageAttachment]) -> String {
+    let lines: Vec<String> = images
         .iter()
         .enumerate()
-        .map(|(i, image)| format!("[Image {}] = {}", i + 1, image.path))
+        .map(|(index, image)| {
+            let marker = blazer_common::llm::attachment_marker(index + 1, &image.mime_type);
+            let measurable = !image.mime_type.starts_with("audio/")
+                && !image.mime_type.starts_with("video/");
+            match measurable
+                .then(|| {
+                    blazer_common::image_limits::image_dimensions(std::path::Path::new(
+                        &image.path,
+                    ))
+                })
+                .flatten()
+            {
+                Some((width, height)) => {
+                    format!("{marker} → {} ({width}×{height})", image.path)
+                }
+                None => format!("{marker} → {}", image.path),
+            }
+        })
         .collect();
-    format!(
-        "\n\n(Files attached to this message, numbered as in the text: {}. \
-         Pass these paths to tools that take an image input, such as generate_image.)",
-        list.join("; ")
-    )
+    format!("\n\n{}", lines.join("\n"))
+}
+
+/// Where an attachment the turn has to store ends up: a copy inside the
+/// session's assets, under the name the person knows.
+///
+/// A file already inside the assets directory is left where it is — a photo
+/// from the phone arrives already written to `assets/user/`, and copying it
+/// again would have the model open a second file that the transcript (`[Image
+/// 1]`) does not name. `None` means it could not be stored, and the caller
+/// keeps the path it was given.
+fn store_attachment_in_assets(
+    assets_dir: &std::path::Path,
+    source: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if !source.is_file() {
+        return None;
+    }
+    if source.starts_with(assets_dir) {
+        return Some(source.to_path_buf());
+    }
+    let file_name = source
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{}.png", uuid::Uuid::new_v4()));
+    let mut dest = assets_dir.join(&file_name);
+    if dest.exists() {
+        // The same file pasted again is not stored twice. A different file
+        // under the same name (two screenshots both called `image.png`) must
+        // not overwrite the first one the earlier message is still using.
+        match (std::fs::read(&dest), std::fs::read(source)) {
+            (Ok(stored), Ok(original)) if stored == original => return Some(dest),
+            _ => dest = assets_dir.join(format!("{}-{}", uuid::Uuid::new_v4(), file_name)),
+        }
+    }
+    std::fs::copy(source, &dest).ok().map(|_| dest)
 }
 
 #[cfg(test)]
@@ -12123,23 +12194,27 @@ mod attachment_path_tests {
     use crate::agent::run_loop::native_loop_tests::ScriptedProvider;
     use blazer_common::llm::ImageAttachment;
 
-    #[test]
-    fn each_attachment_is_listed_with_its_number_and_path() {
-        let note = attachment_paths_note(&[
-            ImageAttachment::from_path("/a/one.png"),
-            ImageAttachment::from_path("/b/two screenshot.jpg"),
-        ]);
-        assert!(note.contains("[Image 1] = /a/one.png"), "{note}");
-        assert!(note.contains("[Image 2] = /b/two screenshot.jpg"), "{note}");
-    }
+    /// A real 8×4 PNG. The note has to name a size read from the file, so the
+    /// fixture cannot be a handful of magic bytes, and the stored copy has to
+    /// be this file byte for byte.
+    const SHOT_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x3c,
+        0xaf, 0xe9, 0xa7, 0x00, 0x00, 0x00, 0x44, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x0d, 0xc9,
+        0x31, 0x01, 0xc0, 0x40, 0x0c, 0x03, 0x31, 0x23, 0x09, 0x12, 0x23, 0x09, 0x12, 0x23, 0x79,
+        0x24, 0x06, 0x71, 0x73, 0x10, 0xb5, 0x5a, 0x25, 0x89, 0x11, 0x16, 0x2b, 0x22, 0x9e, 0xa8,
+        0x38, 0x21, 0x99, 0x31, 0x36, 0x6b, 0x62, 0x9e, 0xa9, 0x39, 0xff, 0x11, 0x26, 0x38, 0x6c,
+        0x48, 0x78, 0xa1, 0xe1, 0xf2, 0x47, 0x99, 0xe2, 0xb2, 0x25, 0xe5, 0x95, 0x96, 0x2b, 0x1f,
+        0x74, 0x4c, 0x31, 0x61, 0x59, 0x3b, 0x70, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
 
-    /// The model gets the paths; the transcript the person reads does not.
-    #[tokio::test]
-    async fn the_model_is_told_where_an_attached_picture_is_and_the_transcript_is_not() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let shot = dir.path().join("captura.png");
-        std::fs::write(&shot, [0x89, b'P', b'N', b'G']).unwrap();
-        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+    const SESSION: &str = "attachment-paths";
+
+    /// An agent whose provider answers one turn and keeps what it was sent.
+    fn agent_in(store: &std::path::Path) -> (Agent, Arc<ScriptedProvider>, tokio::task::JoinHandle<()>)
+    {
+        let answer = vec![
             StreamEvent::Token {
                 content: "ok".into(),
             },
@@ -12149,39 +12224,254 @@ mod attachment_path_tests {
                 duration_ms: 1,
                 finish_reason: None,
             },
-        ]]));
+        ];
+        let provider = Arc::new(ScriptedProvider::new(vec![answer]));
         let (event_tx, mut event_rx) = mpsc::channel(64);
-        let mut agent = AgentBuilder::new()
+        let agent = AgentBuilder::new()
             .main_provider(provider.clone())
-            .session_store_dir(dir.path().to_path_buf())
-            .session_id("attachment-paths".into())
+            .session_store_dir(store.to_path_buf())
+            .session_id(SESSION.into())
             .permission_mode(PermissionMode::BypassPermissions)
             .build(event_tx)
             .expect("agent builds");
-        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let events = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        (agent, provider, events)
+    }
+
+    /// The turn's user message as the provider received it.
+    fn sent_to_the_model(provider: &ScriptedProvider) -> String {
+        let sent = provider.inputs.lock().unwrap();
+        sent[0]
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .expect("a user message")
+            .content
+            .clone()
+    }
+
+    fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&next) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    fn attachment_entries(agent: &Agent) -> usize {
+        agent
+            .session
+            .load()
+            .expect("session loads")
+            .iter()
+            .filter(|entry| matches!(entry, SessionEntry::Attachment { .. }))
+            .count()
+    }
+
+    /// A picture pasted in the TUI: the model is told where the original file
+    /// is and what size it has, that file is the picture at its original
+    /// resolution, and it is stored once. The transcript keeps the person's
+    /// words alone.
+    #[tokio::test]
+    async fn a_pasted_picture_reaches_the_model_with_its_path_and_its_original_size() {
+        let store = tempfile::TempDir::new().unwrap();
+        let shot = store.path().join("captura.png");
+        std::fs::write(&shot, SHOT_PNG).unwrap();
+        let (mut agent, provider, events) = agent_in(store.path());
 
         agent
             .run_with_images(
-                "hazme algo parecido a [Image 1]".into(),
+                "mira el esquema [Image 1]".into(),
+                vec![ImageAttachment::from_path(shot.to_string_lossy())],
+            )
+            .await
+            .expect("turn completes");
+        let entries = agent.session.load().expect("session loads");
+
+        let sent = sent_to_the_model(&provider);
+        assert!(
+            sent.starts_with("mira el esquema [Image 1]"),
+            "the person's words come first: {sent}"
+        );
+        let assets = agent.session.assets_dir();
+        let stored = files_under(&assets);
+        assert_eq!(stored.len(), 1, "stored once: {stored:?}");
+        let stored = stored[0].clone();
+        assert_eq!(std::fs::read(&stored).unwrap(), SHOT_PNG, "unreduced");
+        assert!(
+            sent.contains(&format!(
+                "[Image 1] → {} (8×4)",
+                stored.display()
+            )),
+            "the model is told where it is and how big: {sent}"
+        );
+
+        assert_eq!(attachment_entries(&agent), 1, "one record, not two");
+        let user = entries
+            .iter()
+            .find_map(|entry| match entry {
+                SessionEntry::User { content, kind: None, .. } => Some(content),
+                _ => None,
+            })
+            .expect("the user entry");
+        assert_eq!(
+            user, "mira el esquema [Image 1]",
+            "the transcript keeps the person's words, without the note"
+        );
+
+        drop(agent);
+        let _ = events.await;
+    }
+
+    /// A photo from the phone is already in the session's assets when the turn
+    /// starts (`assets/user/`). Copying it again would leave the model reading
+    /// a second file while the transcript shows the first.
+    #[tokio::test]
+    async fn an_image_that_already_lives_in_the_session_assets_is_not_copied_again() {
+        let store = tempfile::TempDir::new().unwrap();
+        let user_dir = crate::session::session_asset_dir(
+            store.path(),
+            SESSION,
+            crate::session::AssetKind::User,
+        );
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let shot = user_dir.join("4f1c-foto.png");
+        std::fs::write(&shot, SHOT_PNG).unwrap();
+        let (mut agent, provider, events) = agent_in(store.path());
+
+        agent
+            .run_with_images(
+                "hecho desde el móvil [Image 1]".into(),
+                vec![ImageAttachment::from_path(shot.to_string_lossy())],
+            )
+            .await
+            .expect("turn completes");
+
+        let sent = sent_to_the_model(&provider);
+        assert!(
+            sent.contains(&format!("[Image 1] → {} (8×4)", shot.display())),
+            "the note names the file the client wrote: {sent}"
+        );
+        assert_eq!(
+            files_under(&agent.session.assets_dir()).len(),
+            1,
+            "no second copy of the same picture"
+        );
+        assert_eq!(attachment_entries(&agent), 1, "one record, not two");
+
+        drop(agent);
+        let _ = events.await;
+    }
+
+    /// The web's upload handler stores the picture and records it before the
+    /// turn starts. The turn keeps that file: a copy would be the same picture
+    /// twice on the server and a second chip on every reload.
+    #[tokio::test]
+    async fn an_image_the_upload_handler_stored_is_used_where_it_is() {
+        let store = tempfile::TempDir::new().unwrap();
+        let uploaded_dir = store.path().join("projects").join("assets");
+        std::fs::create_dir_all(&uploaded_dir).unwrap();
+        let uploaded = uploaded_dir.join("9a2b-foto.png");
+        std::fs::write(&uploaded, SHOT_PNG).unwrap();
+        let (mut agent, provider, events) = agent_in(store.path());
+
+        agent
+            .run_with_images_with_display(
+                "mira [Image 1]".into(),
+                "mira [Image 1]".into(),
+                vec![ImageAttachment::from_path(uploaded.to_string_lossy())],
+                AttachmentRecord::AlreadyWritten,
+            )
+            .await
+            .expect("turn completes");
+
+        let sent = sent_to_the_model(&provider);
+        assert!(
+            sent.contains(&format!("[Image 1] → {} (8×4)", uploaded.display())),
+            "the note names the uploaded file: {sent}"
+        );
+        assert!(
+            files_under(&agent.session.assets_dir()).is_empty(),
+            "nothing was copied into the session"
+        );
+        assert_eq!(attachment_entries(&agent), 0, "the handler already recorded it");
+
+        drop(agent);
+        let _ = events.await;
+    }
+
+    /// Resuming: the note was stored with the message, not recomputed, and the
+    /// file it names is still there.
+    #[tokio::test]
+    async fn a_resumed_session_still_knows_where_the_picture_is() {
+        let store = tempfile::TempDir::new().unwrap();
+        let shot = store.path().join("captura.png");
+        std::fs::write(&shot, SHOT_PNG).unwrap();
+        let (mut agent, _provider, events) = agent_in(store.path());
+        agent
+            .run_with_images(
+                "mira [Image 1]".into(),
                 vec![ImageAttachment::from_path(shot.to_string_lossy())],
             )
             .await
             .expect("turn completes");
         drop(agent);
-        let _ = collector.await;
+        let _ = events.await;
 
-        let sent = provider.inputs.lock().unwrap();
-        let user = sent[0]
-            .messages
+        let (resumed, _provider, events) = agent_in(store.path());
+        let user = resumed
+            .history
             .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .expect("a user message");
-        assert!(user.content.contains("[Image 1] = "), "{}", user.content);
-        assert!(user.content.contains("captura.png"), "{}", user.content);
+            .find(|message| message.role == "user")
+            .expect("the turn comes back");
         assert!(
-            user.content.starts_with("hazme algo parecido a [Image 1]"),
-            "the person's words come first"
+            user.content.contains("[Image 1] → "),
+            "the note was saved with the message: {}",
+            user.content
+        );
+        let named = user
+            .content
+            .split("[Image 1] → ")
+            .nth(1)
+            .and_then(|rest| rest.split(" (").next())
+            .expect("a path in the note");
+        assert!(
+            std::path::Path::new(named).is_file(),
+            "the file the note names is still there: {named}"
+        );
+
+        drop(resumed);
+        let _ = events.await;
+    }
+
+    /// Audio and video ride the same note: a path and no size, because their
+    /// dimensions say nothing about a clip.
+    #[test]
+    fn audio_and_video_are_named_by_kind_without_a_size() {
+        let note = attachment_paths_note(&[
+            ImageAttachment::from_path("/capturas/foto.png"),
+            ImageAttachment::from_path("/capturas/nota.mp3"),
+            ImageAttachment::from_path("/capturas/clip.mp4"),
+        ]);
+        assert!(note.contains("[Image 1] → /capturas/foto.png"), "{note}");
+        assert!(note.contains("[Audio 2] → /capturas/nota.mp3"), "{note}");
+        assert!(note.contains("[Video 3] → /capturas/clip.mp4"), "{note}");
+        assert_eq!(
+            note.matches("(").count(),
+            0,
+            "neither file is an image that can be measured: {note}"
         );
     }
 }

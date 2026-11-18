@@ -1853,6 +1853,51 @@ mod rebuilt_transcript_tests {
     use crate::tui::App;
     use blazer_core::SessionEntry;
 
+    /// The model's copy of a message carries the note naming each attachment's
+    /// original file; the transcript keeps the person's own words, with the
+    /// marker the chip is drawn from and no path. Both live in the same
+    /// session file, so a reload must not pick the wrong one.
+    #[test]
+    fn a_reloaded_transcript_paints_the_marker_and_not_the_note() {
+        use blazer_common::llm::{ChatMessage, ImageAttachment};
+
+        let note = blazer_core::agent::attachment_paths_note(&[ImageAttachment::from_path(
+            "/home/user/.blazer/sessions/abc/assets/esquema.png",
+        )]);
+        let model_copy = ChatMessage::with_images(
+            "user",
+            format!("mira el esquema [Image 1]{note}"),
+            vec![ImageAttachment::from_path(
+                "/home/user/.blazer/sessions/abc/assets/esquema.png",
+            )],
+        );
+        let entries = vec![
+            SessionEntry::TurnStart {
+                ts: "2026-11-18T09:00:00Z".into(),
+            },
+            SessionEntry::User {
+                content: "mira el esquema [Image 1]".into(),
+                ts: "2026-11-18T09:00:00Z".into(),
+                kind: None,
+            },
+            SessionEntry::WireTurn {
+                messages: vec![model_copy],
+                ts: "2026-11-18T09:05:00Z".into(),
+            },
+        ];
+
+        let messages =
+            App::session_entries_to_chat_messages(&entries, &crate::tui::i18n::lang_es());
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "mira el esquema [Image 1]");
+        assert!(
+            !messages[0].content.contains("→"),
+            "the path is the model's, not the screen's: {}",
+            messages[0].content
+        );
+    }
+
     // Live bug (2026-09-23): right after an emergency compaction the TUI
     // showed raw `<tool_call>{…}</tool_call>` text. That rung (and micro) are
     // the only paths that repaint the chat from the JSONL, whose assistant
