@@ -187,23 +187,6 @@ impl App {
         modal.renaming.take().is_some()
     }
 
-    /// Raise the toast a rename asked for, reusing one card for a warning so
-    /// holding Ctrl+R does not stack copies of the same sentence.
-    pub(super) fn raise_session_rename_toast(&mut self, kind: ToastKind, message: String) {
-        let title = i18n::t_simple(&self.lang, "session-picker-title");
-        if kind != ToastKind::Warning {
-            self.session_delete_toast = None;
-            self.toasts.push(kind, title, message);
-            return;
-        }
-        if let Some(id) = self.session_delete_toast {
-            if self.toasts.refresh(id, message.clone()) {
-                return;
-            }
-        }
-        self.session_delete_toast = Some(self.toasts.push(kind, title, message));
-    }
-
     /// Ctrl+D in the session picker: arm, then delete.
     ///
     /// Returns the toast to raise — kind and text. It returns rather than
@@ -325,28 +308,29 @@ impl App {
         }
     }
 
-    /// Raise the toast `session_picker_delete` asked for.
+    /// Raise the toast a session-picker action asked for.
     ///
     /// Warnings reuse one card. Holding Ctrl+D re-arms the same delete over and
-    /// over, and a fresh toast per press would fill the stack with four copies
-    /// of one sentence and evict everything else. Anything conclusive —
-    /// deleted, failed — gets its own card, because those are events rather
+    /// over (and Ctrl+R on a row that cannot be renamed refuses again), and a
+    /// fresh toast per press would fill the stack with four copies of one
+    /// sentence and evict everything else. Anything conclusive — deleted,
+    /// renamed, failed — gets its own card, because those are events rather
     /// than a state being restated.
-    pub(super) fn raise_session_delete_toast(&mut self, kind: ToastKind, message: String) {
+    pub(super) fn raise_session_picker_toast(&mut self, kind: ToastKind, message: String) {
         // Translated like the rest: the title used to be the Spanish literal
         // "Sesiones", which is also the picker's own title.
         let title = i18n::t_simple(&self.lang, "session-picker-title");
         if kind != ToastKind::Warning {
-            self.session_delete_toast = None;
+            self.session_picker_toast = None;
             self.toasts.push(kind, title, message);
             return;
         }
-        if let Some(id) = self.session_delete_toast {
+        if let Some(id) = self.session_picker_toast {
             if self.toasts.refresh(id, message.clone()) {
                 return;
             }
         }
-        self.session_delete_toast = Some(self.toasts.push(kind, title, message));
+        self.session_picker_toast = Some(self.toasts.push(kind, title, message));
     }
 
     pub(super) fn refilter_session_picker(modal: &mut SessionPickerModal) {

@@ -1282,7 +1282,7 @@ where
                                     if let Some((kind, message)) =
                                         app.session_picker_start_rename()
                                     {
-                                        app.raise_session_rename_toast(kind, message);
+                                        app.raise_session_picker_toast(kind, message);
                                     }
                                     continue;
                                 }
@@ -1295,7 +1295,7 @@ where
                                         // be readable over that modal and gone
                                         // when it stops being true, neither of
                                         // which the transcript can do.
-                                        app.raise_session_delete_toast(kind, message);
+                                        app.raise_session_picker_toast(kind, message);
                                     }
                                     continue;
                                 }
@@ -1697,7 +1697,7 @@ where
                                         if let Some((kind, message)) =
                                             app.session_picker_confirm_rename()
                                         {
-                                            app.raise_session_rename_toast(kind, message);
+                                            app.raise_session_picker_toast(kind, message);
                                             continue;
                                         }
                                         if app.confirm_session_picker().await {

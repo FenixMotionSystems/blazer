@@ -349,8 +349,9 @@ pub struct App {
     /// `/sync push`.
     pub(crate) toasts: crate::tui::toast::Toasts,
     /// The card the session picker's "armed"/"refused" warnings reuse, so
-    /// holding Ctrl+D restates one message instead of stacking four.
-    pub(crate) session_delete_toast: Option<u64>,
+    /// holding Ctrl+D (or Ctrl+R on a row that cannot be renamed) restates one
+    /// message instead of stacking four.
+    pub(crate) session_picker_toast: Option<u64>,
     /// The card that explains why Up stopped, reused so leaning on the key
     /// restates one sentence instead of stacking a wall of them.
     pub(crate) history_hint_toast: Option<u64>,
@@ -806,7 +807,7 @@ impl Default for App {
             local_mcp: None,
             local_mcp_events: None,
             toasts: Default::default(),
-            session_delete_toast: None,
+            session_picker_toast: None,
             history_hint_toast: None,
             last_arrow_up: None,
             last_arrow_down: None,
