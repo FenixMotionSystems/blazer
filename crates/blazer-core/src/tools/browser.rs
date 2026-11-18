@@ -445,6 +445,67 @@ fn select_browser() -> anyhow::Result<DetectedBrowser> {
     }
 }
 
+// ─── Profile directory (one per browser slot) ────────────────────────────────
+
+/// The Chromium profile a browser slot launches into. One process carries
+/// several sessions, and a profile is single-writer: two browsers started on
+/// the same one fight over its `SingletonLock` and the second refuses to run.
+pub fn new_profile_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "blazer-browser-session-{}",
+        uuid::Uuid::new_v4()
+    ))
+}
+
+/// Whether the `SingletonLock` at `lock` was left by a Chromium that is gone.
+/// Chromium writes it as a symlink to `<host>-<pid>`; a lock whose process is
+/// still alive belongs to a browser that is using the profile, and taking it
+/// away leaves that browser running without the lock it believes it holds.
+fn stale_profile_lock(lock: &std::path::Path) -> bool {
+    let Ok(target) = std::fs::read_link(lock) else {
+        // Not a symlink (another platform's shape) or unreadable: not ours to
+        // judge, so it stays.
+        return false;
+    };
+    let Some(pid) = target
+        .to_str()
+        .and_then(|text| text.rsplit('-').next())
+        .and_then(|pid| pid.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    !process_is_alive(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_is_alive(pid: u32) -> bool {
+    // Signal 0 asks the kernel whether the process exists without touching it.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn process_is_alive(_pid: u32) -> bool {
+    // Nothing portable to ask, and a live browser's lock is worse to lose than
+    // a profile is to be blocked by: it stays.
+    true
+}
+
+/// Get a profile ready to launch into: the directory exists, and a lock left
+/// by a crashed Chromium is cleared away. Only a stale lock is touched.
+pub fn prepare_profile_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let lock = dir.join("SingletonLock");
+    if stale_profile_lock(&lock) {
+        let _ = std::fs::remove_file(&lock);
+    }
+    Ok(())
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -460,6 +521,49 @@ mod tests {
         assert!(is_browser_enabled());
         disable_browser();
         assert!(!is_browser_enabled());
+    }
+
+    /// One process carries several sessions; two browsers must not launch into
+    /// the same Chromium profile, or the second refuses to start and the first
+    /// loses the lock it is using.
+    #[test]
+    fn every_browser_slot_gets_its_own_profile() {
+        let first = new_profile_dir();
+        let second = new_profile_dir();
+        assert_ne!(first, second);
+        assert!(first.starts_with(std::env::temp_dir()));
+    }
+
+    /// Chromium writes `SingletonLock` as a symlink to `<host>-<pid>`. A lock
+    /// whose browser is still running is not ours to remove, and the old code
+    /// removed it from every session's browser.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_of_a_live_browser_is_left_alone_and_a_dead_ones_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let lock = profile.join("SingletonLock");
+
+        // Our own process is alive, so this lock belongs to a running browser.
+        std::os::unix::fs::symlink(format!("host-{}", std::process::id()), &lock).unwrap();
+        prepare_profile_dir(&profile).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&lock).is_ok(),
+            "a live browser's lock was taken away"
+        );
+
+        // A browser that is gone leaves its pid behind: that lock is stale.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(format!("host-{dead_pid}"), &lock).unwrap();
+        prepare_profile_dir(&profile).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&lock).is_err(),
+            "a crashed browser's lock blocked the profile forever"
+        );
     }
 
     #[test]
@@ -672,11 +776,22 @@ pub mod session {
         pub session: Option<BrowserSession>,
         pub last_connect_url: Option<String>,
         pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+        /// The Chromium profile this slot launches into (see
+        /// [`super::new_profile_dir`]): its own, kept for the life of the slot
+        /// so a reopened browser finds its logins again.
+        pub profile_dir: Option<std::path::PathBuf>,
     }
 
     impl BrowserSlotState {
         pub fn reconnect_url(&self) -> Option<&str> {
             reconnect_url_decision(self.session.is_some(), self.last_connect_url.as_deref())
+        }
+
+        /// The profile to launch into, chosen the first time it is asked for.
+        pub fn profile_dir(&mut self) -> std::path::PathBuf {
+            self.profile_dir
+                .get_or_insert_with(super::new_profile_dir)
+                .clone()
         }
     }
 
@@ -686,6 +801,7 @@ pub mod session {
             injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
             session_slot: Arc<Mutex<BrowserSlotState>>,
             headless: bool,
+            profile_dir: &std::path::Path,
         ) -> anyhow::Result<BrowserSession> {
             let chrome_path = find_chromium_binary().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -693,11 +809,10 @@ pub mod session {
                 )
             })?;
 
-            // Use a fixed user data dir so we can reliably clean stale lock files
-            // left by previous crashed Chromium instances.
-            let user_data_dir = std::env::temp_dir().join("blazer-browser-session");
-            let _ = std::fs::create_dir_all(&user_data_dir);
-            let _ = std::fs::remove_file(user_data_dir.join("SingletonLock"));
+            // This slot's own profile: a lock left by a crashed Chromium is
+            // cleared, one of a browser that is still running is not.
+            super::prepare_profile_dir(profile_dir)?;
+            let user_data_dir = profile_dir.to_path_buf();
 
             // Computed before chrome_path is moved into the builder below. Only
             // consumed under #[cfg(windows)], so allow it unused elsewhere.
@@ -1001,15 +1116,17 @@ pub async fn browser_open(
     session_arc: Arc<tokio::sync::Mutex<session::BrowserSlotState>>,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> anyhow::Result<String> {
-    let slot = session_arc.lock().await;
-    if slot.session.is_some() {
-        return Err(anyhow::anyhow!(
-            "Browser already open. Use browser_close first or navigate with browser_navigate."
-        ));
-    }
+    let profile_dir = {
+        let mut slot = session_arc.lock().await;
+        if slot.session.is_some() {
+            return Err(anyhow::anyhow!(
+                "Browser already open. Use browser_close first or navigate with browser_navigate."
+            ));
+        }
+        slot.profile_dir()
+    };
     let args: BrowserOpenArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_open args: {}", e))?;
-    drop(slot);
 
     // `connect_url` is explicitly a Chrome/CDP URL supplied by the user. For a
     // new browser, resolve the user's environment preference or autodetect a
@@ -1041,6 +1158,7 @@ pub async fn browser_open(
             injection_tx.clone(),
             Arc::clone(&session_arc),
             args.headless.unwrap_or(false),
+            &profile_dir,
         )
         .await?
     };
