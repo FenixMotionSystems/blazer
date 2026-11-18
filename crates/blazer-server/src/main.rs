@@ -67,6 +67,7 @@ mod mcp_handlers;
 mod memory_api;
 mod ocr_handlers;
 mod permissions_handlers;
+mod push;
 mod relay;
 mod remote;
 mod research;
@@ -135,6 +136,38 @@ pub(crate) fn sessions_dir(config: &Config) -> PathBuf {
 pub(crate) fn sessions_dir_for_surface(config: &Config, surface: Option<ClientSurface>) -> PathBuf {
     let surface = surface.unwrap_or(config.agent.default_surface);
     PathBuf::from(&config.storage.sessions_dir).join(surface.as_str())
+}
+
+/// The steps of a turn that are worth waking a closed tab for: a call waiting
+/// on the person's permission, a question waiting on their answer, and the end
+/// of the turn.
+fn push_reason_for_step(step: &ServerMessage) -> Option<push::PushReason> {
+    match step {
+        ServerMessage::ToolRequest {
+            requires_approval: true,
+            name,
+            ..
+        } => Some(push::PushReason::Permission {
+            tool: Some(name.clone()),
+        }),
+        ServerMessage::AskUserQuestion { .. } => Some(push::PushReason::Answer),
+        ServerMessage::Done { .. } => Some(push::PushReason::Done),
+        _ => None,
+    }
+}
+
+/// The name a notice calls the session. The frame does not carry it, so it is
+/// read from the same file the list reads; a nameless session is named by id.
+fn session_title_for_notice(
+    config: &Config,
+    surface: ClientSurface,
+    session_id: &str,
+) -> String {
+    let dir = sessions_dir_for_surface(config, Some(surface));
+    match load_protocol_session_with_index_workspace(&dir, session_id) {
+        Ok(Some((session, _))) if !session.name.trim().is_empty() => session.name,
+        _ => session_id.to_string(),
+    }
 }
 
 fn load_protocol_sessions_for_surface_with_index_workspace(
@@ -359,6 +392,9 @@ pub struct AppState {
     /// later): announcements, watchers and the orders crossing between them.
     /// See [`remote`].
     pub remote: remote::RemoteSessions,
+    /// Browser notices that survive a closed tab: VAPID, subscriptions, the
+    /// presence of a visible tab and the sending. See [`push`].
+    pub push: push::PushService,
 }
 
 /// The socket a running session is currently speaking to.
@@ -1222,6 +1258,10 @@ async fn main() -> Result<()> {
     }
     let accounts: api_auth::Accounts = Arc::new(RwLock::new(account_store));
 
+    // One push service for the process: the remote registry and the turn loops
+    // both hand it the moments worth a notice.
+    let push = push::PushService::open(&config);
+
     let state = AppState {
         config: config.clone(),
         backend,
@@ -1246,7 +1286,8 @@ async fn main() -> Result<()> {
         chatgpt_login: Default::default(),
         live_sinks: Default::default(),
         events: Arc::new(events::EventStore::open(events::events_file(&config))),
-        remote: remote::RemoteSessions::new(),
+        remote: remote::RemoteSessions::with_notifier(push.notifier()),
+        push,
     };
 
     // Background: migrate sessions from old workspace-scoped paths + prune on startup.
@@ -1583,6 +1624,15 @@ async fn main() -> Result<()> {
             "/api/coder/jobs/{id}/cancel",
             post(cancel_coder_job_handler),
         )
+        // Browser notices with the tab closed: what the page needs to subscribe,
+        // the subscription itself, and the presence that keeps the server quiet
+        // for the session somebody is looking at.
+        .route("/api/push/config", get(push::config_handler))
+        .route(
+            "/api/push/subscriptions",
+            post(push::subscribe_handler).delete(push::unsubscribe_handler),
+        )
+        .route("/api/push/presence", post(push::presence_handler))
         // Account management (protected: only an authenticated admin can manage keys).
         .route("/api/auth/me", get(auth_me_handler))
         .route("/api/auth/refresh", post(auth_refresh_handler))
@@ -3133,6 +3183,32 @@ async fn handle_client_message(
                         loop {
                             match progress_rx.recv().await {
                                 Ok(message) => {
+                                    // An agent that stops to ask is waiting on
+                                    // its person: tell the tabs that are not
+                                    // looking at this job.
+                                    if message.starts_with("[ask:") {
+                                        let job = state_fwd
+                                            .coder_manager
+                                            .jobs
+                                            .read()
+                                            .await
+                                            .get(&job_id_fwd)
+                                            .cloned();
+                                        if let Some(job) = job {
+                                            let title = if job.task.trim().is_empty() {
+                                                job.repo.clone()
+                                            } else {
+                                                job.task.clone()
+                                            };
+                                            state_fwd.push.notifier().notify_in_background(
+                                                crate::push::PushEvent::coder(
+                                                    &job.id,
+                                                    &title,
+                                                    crate::push::PushReason::Answer,
+                                                ),
+                                            );
+                                        }
+                                    }
                                     let _ = tx_fwd.send(WsMessage::Text(
                                         serde_json::to_string(&ServerMessage::CoderJobProgress {
                                             session_id: session_id_fwd.clone(),
@@ -3146,13 +3222,33 @@ async fn handle_client_message(
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                                     // Job task finished — read final status
-                                    let status = state_fwd
+                                    let job = state_fwd
                                         .coder_manager
                                         .jobs
                                         .read()
                                         .await
                                         .get(&job_id_fwd)
-                                        .map(|j| j.status.clone());
+                                        .cloned();
+                                    let status = job.as_ref().map(|j| j.status.clone());
+                                    if matches!(
+                                        &status,
+                                        Some(coder::CoderJobStatus::Done { .. })
+                                    ) {
+                                        if let Some(job) = &job {
+                                            let title = if job.task.trim().is_empty() {
+                                                job.repo.clone()
+                                            } else {
+                                                job.task.clone()
+                                            };
+                                            state_fwd.push.notifier().notify_in_background(
+                                                crate::push::PushEvent::coder(
+                                                    &job.id,
+                                                    &title,
+                                                    crate::push::PushReason::Done,
+                                                ),
+                                            );
+                                        }
+                                    }
                                     match status {
                                         Some(coder::CoderJobStatus::Done { pr_url }) => {
                                             let _ = tx_fwd.send(WsMessage::Text(
@@ -4327,6 +4423,25 @@ async fn handle_client_message(
                         },
                         agent_msg,
                     );
+                    // A step that needs the person, or that ends the turn, is
+                    // also worth a notice on the devices that are not this tab.
+                    // The presence check keeps it quiet where the session is
+                    // already on screen, and a failed push never reaches here.
+                    for step in &steps {
+                        let Some(reason) = push_reason_for_step(step) else {
+                            continue;
+                        };
+                        let notifier = state_c.push.notifier();
+                        let config = state_c.config.clone();
+                        let session = session_id_c.clone();
+                        let surface = resolved_surface;
+                        tokio::spawn(async move {
+                            let title = session_title_for_notice(&config, surface, &session);
+                            notifier
+                                .notify(&crate::push::PushEvent::chat(&session, &title, reason))
+                                .await;
+                        });
+                    }
                     if client_runs_this {
                         for step in steps.drain(..) {
                             match serde_json::to_string(&step) {
@@ -4779,6 +4894,10 @@ mod project_root_tests {
 
         let mut config = crate::config::Config::default();
         config.storage.worktrees_dir = worktrees_dir.to_string_lossy().into_owned();
+        config.storage.sessions_dir = worktrees_dir
+            .join("sessions")
+            .to_string_lossy()
+            .into_owned();
         config
             .providers
             .insert("default".into(), crate::config::LlmConfig::default());
@@ -4815,6 +4934,7 @@ mod project_root_tests {
                 worktrees_dir.join("events.jsonl"),
             )),
             remote: crate::remote::RemoteSessions::new(),
+            push: crate::push::PushService::open(&config),
         }
     }
 

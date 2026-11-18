@@ -1872,6 +1872,10 @@ mod tests {
 
         let mut config = crate::config::Config::default();
         config.storage.worktrees_dir = worktrees_dir.to_string_lossy().into_owned();
+        config.storage.sessions_dir = worktrees_dir
+            .join("sessions")
+            .to_string_lossy()
+            .into_owned();
         config
             .providers
             .insert("default".into(), crate::config::LlmConfig::default());
@@ -1908,6 +1912,7 @@ mod tests {
                 worktrees_dir.join("events.jsonl"),
             )),
             remote: crate::remote::RemoteSessions::new(),
+            push: crate::push::PushService::open(&config),
         }
     }
 

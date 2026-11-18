@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Request, State},
-    http::{header::AUTHORIZATION, StatusCode},
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     middleware::Next,
     response::Response,
 };
@@ -117,6 +117,19 @@ pub async fn require_token(
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+/// The account behind a request's bearer token. `require_token` has already
+/// checked it on every route that calls this; a handler asks for the name
+/// because a push subscription belongs to a user, not to the server.
+pub async fn user_name(accounts: &Accounts, headers: &HeaderMap) -> Option<String> {
+    let token = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let token = blazer_common::accounts::bearer_token(token)?;
+    accounts
+        .read()
+        .await
+        .authenticate(token.trim())
+        .map(|account| account.username)
 }
 
 /// Validate a WebSocket `?token=` (no header available on the WS handshake).
