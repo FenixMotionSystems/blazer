@@ -680,7 +680,7 @@ impl App {
     /// Where this session's folder is, if it has one. A session lives under its
     /// project's sessions dir; the current workspace is where a brand-new one
     /// will land.
-    fn remote_session_dir(&self, key: &str) -> Option<std::path::PathBuf> {
+    pub(super) fn remote_session_dir(&self, key: &str) -> Option<std::path::PathBuf> {
         let project_dir = self
             .sessions
             .get(key)
@@ -714,14 +714,20 @@ impl App {
             // A message starts a turn, and a turn belongs to the session in
             // front: focus follows the order, as it would if the person had
             // switched to that session to type.
-            ClientMessage::Message { content, .. } => {
-                self.remote_start_turn(&key, content).await;
+            ClientMessage::Message {
+                content,
+                attachments,
+                ..
+            } => {
+                self.remote_start_turn(&key, content, attachments).await;
             }
             ClientMessage::InjectUserMessage { content, steer, .. } => {
                 if steer {
                     self.remote_steer(&key, content);
                 } else if !self.remote_remind(&key, content.clone()) {
-                    self.remote_start_turn(&key, content).await;
+                    // An injection carries ids, not files: only a new turn can
+                    // bring an attachment with it.
+                    self.remote_start_turn(&key, content, Vec::new()).await;
                 }
             }
             ClientMessage::StopGeneration => {
@@ -755,8 +761,19 @@ impl App {
         }
     }
 
-    async fn remote_start_turn(&mut self, key: &str, content: String) {
-        if content.trim().is_empty() {
+    async fn remote_start_turn(&mut self, key: &str, content: String, attachments: Vec<String>) {
+        // A file from the phone lands in the session first: a turn that starts
+        // without it would answer a message that asked about a picture nobody
+        // can see.
+        let taken = match self.remote_take_attachments(key, &attachments) {
+            Ok(taken) => taken,
+            Err(error) => {
+                self.push_system_message(error);
+                return;
+            }
+        };
+        let content = format!("{content}{}", taken.note);
+        if content.trim().is_empty() && taken.saved.is_empty() {
             return;
         }
         self.switch_to_session_key(key);
@@ -780,11 +797,18 @@ impl App {
             session.input = draft.0;
             session.input_cursor = draft.1;
         }
-        self.remote_mark_user_message(key, &content);
+        self.remote_mark_user_message(key, &content, &taken.saved);
     }
 
-    /// It reached the model from a phone, and the transcript says so.
-    fn remote_mark_user_message(&mut self, key: &str, content: &str) {
+    /// It reached the model from a phone, and the transcript says so — and
+    /// shows the file that came with it, because that is where the person put
+    /// it.
+    fn remote_mark_user_message(
+        &mut self,
+        key: &str,
+        content: &str,
+        attachments: &[blazer_common::protocol::ChatAttachment],
+    ) {
         if let Some(session) = self.sessions.get_mut(key) {
             if let Some(message) = session.messages.iter_mut().rev().find(|message| {
                 matches!(message.role, MessageRole::User)
@@ -792,6 +816,9 @@ impl App {
                     && message.content == content
             }) {
                 message.kind = Some("remote".to_string());
+                if !attachments.is_empty() {
+                    message.attachments = attachments.to_vec();
+                }
             }
         }
     }
@@ -1303,7 +1330,7 @@ mod tests {
         let mut app = App::default();
         let key = app.active_session_id.clone().expect("a session");
         app.push_user_message("desde el móvil");
-        app.remote_mark_user_message(&key, "desde el móvil");
+        app.remote_mark_user_message(&key, "desde el móvil", &[]);
         assert_eq!(
             app.sessions[&key].messages.last().unwrap().kind.as_deref(),
             Some("remote")
@@ -1311,7 +1338,7 @@ mod tests {
 
         // A different message is left alone.
         app.push_user_message("tecleado aquí");
-        app.remote_mark_user_message(&key, "otra cosa");
+        app.remote_mark_user_message(&key, "otra cosa", &[]);
         assert_eq!(app.sessions[&key].messages.last().unwrap().kind, None);
     }
 }

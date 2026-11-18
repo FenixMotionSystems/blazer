@@ -209,6 +209,13 @@
   // Shared upload path for paste and drag-and-drop.
   async function uploadFiles(filesToUpload: File[]) {
     if (filesToUpload.length === 0) return;
+    // A session that runs on the person's computer has no workspace here: the
+    // file travels inside the message instead of being uploaded to the server
+    // (design point 8). The PC writes it into the session's own assets.
+    if (app.activeRemoteId) {
+      await attachForRemoteSession(filesToUpload);
+      return;
+    }
 
     if (!app.activeChatId) updateActiveChatSession();
     const sessionId = app.activeChatId ?? ensureActiveChatSessionId();
@@ -321,6 +328,60 @@
     if (bytes === 0) return '0 B';
     const k = 1024, sizes = ['B', 'KB', 'MB', 'GB'], i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
+  }
+
+  /** Cap on one attachment sent to a remote session — the same ceiling the TUI
+   *  enforces when it writes it to the session, said here first so the file is
+   *  not sent to be refused. */
+  const REMOTE_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024;
+
+  function readAsDataUrl(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.onerror = () => reject(reader.error ?? new Error('read failed'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  /** The composer for a remote session: each file becomes a `data:` URL with its
+   *  name in it, which is what the TUI's order carries (the same shape the server
+   *  accepts for its own chats). */
+  async function attachForRemoteSession(files: File[]) {
+    const copy = copyFor(app.locale);
+    for (const file of files) {
+      if (file.size > REMOTE_ATTACHMENT_MAX_BYTES) {
+        uploadError = `${file.name}: ${copy.remoteAttachmentTooBig.replace('{limit}', String(REMOTE_ATTACHMENT_MAX_BYTES / (1024 * 1024)))}`;
+        setTimeout(() => { uploadError = null; }, 6000);
+        continue;
+      }
+      try {
+        const raw = await readAsDataUrl(file);
+        const comma = raw.indexOf(',');
+        const header = comma >= 0 ? raw.slice(5, comma) : (file.type || 'application/octet-stream');
+        const payload = comma >= 0 ? raw.slice(comma + 1) : '';
+        if (!payload) continue;
+        const kind = file.type.startsWith('image/')
+          ? 'image'
+          : file.type === 'application/pdf'
+            ? 'pdf'
+            : 'document';
+        changePendingFor(draftKey, (list) => [
+          ...list,
+          {
+            type: classifyToAttachType(kind),
+            name: file.name,
+            size: formatBytes(file.size),
+            mimeType: file.type || 'application/octet-stream',
+            kind,
+            dataUrl: `data:${header};name=${file.name};base64,${payload}`,
+          },
+        ]);
+      } catch {
+        uploadError = `${file.name}: ${copy.remoteAttachmentSendFailed}`;
+        setTimeout(() => { uploadError = null; }, 6000);
+      }
+    }
   }
 
   function classifyToAttachType(backendKind: string): AttachType {

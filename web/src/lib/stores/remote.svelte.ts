@@ -261,24 +261,29 @@ function sendOrder(id: string, frame: Record<string, unknown>): boolean {
  *  what is typed is the answer to it. */
 export function sendRemoteMessage(id: string, content: string, attachments: Attachment[] = [], opts: { steer?: boolean } = {}): void {
   const body = content.trim();
-  if (!body) return;
+  // A file from the phone rides inside the message: the session runs on the
+  // person's computer, and the PC is what writes it into the session's assets.
+  const files = attachments
+    .map((attachment) => attachment.dataUrl?.trim())
+    .filter((value): value is string => Boolean(value));
+  if (!body && files.length === 0) return;
   const view = remoteWatch.views[id];
   if (!view) return;
   if (view.question) {
     answerRemoteQuestion(id, body);
     return;
   }
-  if (attachments.length) {
-    // Attachments from the phone are a separate piece of work (design point 8);
-    // better to say so than to drop them silently.
+  if (files.length && view.state === 'working') {
+    // Mid-turn there is no message to attach to: the file waits for the next
+    // turn instead of being dropped without a word.
     const copy = copyFor(app.locale);
-    pushToast({ kind: 'warning', title: copy.remoteListLabel, body: copy.remoteNoAttachments, sticky: false });
+    pushToast({ kind: 'warning', title: copy.remoteListLabel, body: copy.remoteAttachmentsNextTurn, sticky: false });
     return;
   }
   // Mid-turn, a message is an injection; idle, it starts a turn of its own.
   const sent = view.state === 'working'
     ? sendOrder(id, { type: 'inject_user_message', content: body, steer: opts.steer === true })
-    : sendOrder(id, { type: 'message', content: body });
+    : sendOrder(id, { type: 'message', content: body, ...(files.length ? { attachments: files } : {}) });
   if (!sent) return;
   remoteWatch.views[id] = withUserMessage(view, body, context());
 }

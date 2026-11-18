@@ -142,7 +142,7 @@ mod app_probe;
 mod app_provider_picker;
 mod app_recap;
 mod app_remote;
-// mod app_remote_files;
+mod app_remote_files;
 mod app_rewind_picker;
 mod app_scroll;
 mod app_server_backend;

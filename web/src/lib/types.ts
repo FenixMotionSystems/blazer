@@ -135,6 +135,11 @@ export interface Attachment {
   uploading?: boolean;
   /** Client-side key used to swap the placeholder chip for the server's record. */
   tempId?: string;
+  /** The file itself, for a session that runs on the person's computer: it has
+   *  no workspace on this server, so the bytes travel inside the message
+   *  (`data:<mime>;name=<file>;base64,…`). Absent for server-side uploads, which
+   *  send an id instead. */
+  dataUrl?: string;
 }
 
 export interface ToolCall {
