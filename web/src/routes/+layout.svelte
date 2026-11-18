@@ -6,7 +6,7 @@
   import { conn, isServerMode } from '$lib/stores/connection.svelte';
   import { requestLoadSession } from '$lib/stores/ws.svelte';
   import { restoreSessionModel } from '$lib/stores/modelSelection.svelte';
-  import { openSessionFromLocation, startNotificationPresence, syncPresence } from '$lib/stores/notifications.svelte';
+  import { openSessionFromLocation, startNotificationBridge, startNotificationPresence, syncPresence } from '$lib/stores/notifications.svelte';
   import { APP_HOST } from '$lib/runtime';
   import { design } from '$lib/stores/design.svelte';
   import { accentFor, fontStepCss } from '$lib/design';
@@ -46,6 +46,7 @@
 
   onMount(() => {
     const stopPresence = startNotificationPresence();
+    const stopBridge = startNotificationBridge();
 
     // A notice for a chat on the server asks the tab that owns the socket to
     // bind it before the pane shows the transcript.
@@ -76,6 +77,7 @@
     window.addEventListener('unhandledrejection', onUnhandledRejection);
     return () => {
       stopPresence();
+      stopBridge();
       window.removeEventListener('blazer:open-chat', onOpenChat);
       window.removeEventListener('vite:preloadError', onPreloadError);
       window.removeEventListener('unhandledrejection', onUnhandledRejection);

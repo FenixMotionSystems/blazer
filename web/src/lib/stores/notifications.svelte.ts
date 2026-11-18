@@ -121,14 +121,12 @@ function notifyCheck() {
   };
 }
 
-/** The session this tab is showing, as the server knows it. */
+/** The id of what this tab is showing: the session, the remote session or the
+ *  coder job — the same id the notice carries and presence sends. */
 function openSessionId(): string | null {
   if (app.mode === 'coder' && app.activeRemoteId) return app.activeRemoteId;
   if (app.mode === 'chat' && app.activeChatId) return app.activeChatId;
-  if (app.mode === 'coder' && app.activeJobId) {
-    const job = app.coderJobs.find((entry) => entry.id === app.activeJobId);
-    if (job?.session_id) return job.session_id;
-  }
+  if (app.mode === 'coder' && app.activeJobId) return app.activeJobId;
   return null;
 }
 
@@ -158,7 +156,7 @@ function show(words: { title: string; body: string }, target: NoticeTarget, reas
   const options = {
     body: words.body,
     tag: `${target.origin}:${target.id}:${reason}`,
-    data: target,
+    data: { session_id: target.id, origin: target.origin },
     icon: '/favicon.png',
   };
   const local = () => {
@@ -277,7 +275,7 @@ async function subscribePush(): Promise<void> {
     const saved = await serverFetch(`${effectiveServerUrl()}/api/push/subscriptions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ endpoint: json.endpoint, keys: json.keys }),
+      body: JSON.stringify({ endpoint: json.endpoint, keys: json.keys, locale: app.locale }),
     });
     if (!saved.ok) throw new Error(`subscribe ${saved.status}`);
     notifyState.push = 'on';
@@ -409,9 +407,31 @@ export function syncPresence(): void {
   }
 }
 
+/** The service worker opens a session by message when the page is already
+ *  open; with no page it opens `/?session=…`, which `openSessionFromLocation`
+ *  reads. */
+export function startNotificationBridge(): () => void {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return () => {};
+  }
+  const onMessage = (event: MessageEvent) => {
+    const data = event.data as { type?: unknown; session_id?: unknown; origin?: unknown } | null;
+    if (data?.type !== 'blazer:open-session' || typeof data.session_id !== 'string') return;
+    const origin = data.origin === 'remote' || data.origin === 'coder' ? data.origin : 'chat';
+    openNoticeTarget({ id: data.session_id, title: '', origin });
+  };
+  navigator.serviceWorker.addEventListener('message', onMessage);
+  return () => navigator.serviceWorker.removeEventListener('message', onMessage);
+}
+
 /** Called once from the layout. Returns the cleanup. */
 export function startNotificationPresence(): () => void {
   refreshNotificationPermission();
+  // A reload keeps the subscription the browser already holds; sending it
+  // again also repairs a server whose data folder was wiped.
+  if (notifyState.enabled && notifyState.permission === 'granted') {
+    void subscribePush();
+  }
   const onChange = () => syncPresence();
   document.addEventListener('visibilitychange', onChange);
   heartbeat = setInterval(() => {
