@@ -2559,6 +2559,25 @@ mod session_switch_tests {
             "sesion-vieja",
             AgentMessage::ResponseChunk("sigo trabajando".into()),
         );
+        // A tool that was in flight when the person left, finishing now.
+        app.sessions
+            .get_mut("sesion-vieja")
+            .unwrap()
+            .active_tool_catalog
+            .insert(
+                "tool-1".to_string(),
+                crate::tui::models::ToolStub {
+                    tool_name: "read_file".into(),
+                    args: serde_json::json!({ "path": "a.txt" }),
+                },
+            );
+        app.handle_session_agent_message(
+            "sesion-vieja",
+            AgentMessage::ToolCompleted {
+                tool_id: "tool-1".into(),
+                result: blazer_core::protocol::ToolResult::ok("contenido"),
+            },
+        );
         app.handle_session_agent_message(
             "sesion-vieja",
             AgentMessage::LlmCallUsage {
@@ -2587,12 +2606,23 @@ mod session_switch_tests {
         );
 
         let running = &app.sessions["sesion-vieja"];
+        let answer = running
+            .messages
+            .iter()
+            .find(|m| matches!(m.role, MessageRole::Assistant) && m.content.contains("sigo trabajando"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the answer did not stay in the session that wrote it: {:?}",
+                    running.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>()
+                )
+            });
         assert!(
-            running
-                .messages
-                .iter()
-                .any(|m| matches!(m.role, MessageRole::Assistant) && m.content.contains("sigo trabajando")),
-            "the answer did not stay in the session that wrote it"
+            answer.tools.iter().any(|tool| {
+                tool.tool_name == "read_file"
+                    && matches!(tool.status, blazer_common::protocol::ToolStatus::Success { .. })
+            }),
+            "the tool that finished with the turn is missing from it: {:?}",
+            answer.tools.iter().map(|t| &t.tool_name).collect::<Vec<_>>()
         );
         assert!(!running.is_agent_running, "the turn did not close on its own session");
         assert!(
