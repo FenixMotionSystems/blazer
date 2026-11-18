@@ -363,6 +363,8 @@ fn should_expose_in_prompt(
             | ToolType::SwarmMove
             | ToolType::SwarmMerge
             | ToolType::SwitchMode
+            | ToolType::ListSessions
+            | ToolType::SendMessage
             | ToolType::BrowserOpen
             | ToolType::BrowserNavigate
             | ToolType::BrowserScreenshot

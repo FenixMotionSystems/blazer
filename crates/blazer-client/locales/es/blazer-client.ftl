@@ -820,6 +820,7 @@ remote-untitled-session = sin título
 remote-status-live = remoto: en vivo
 remote-status-offline = remoto: sin conexión
 remote-message-label = remoto
+peer-message-label = de { $origin }
 cmd-theme-changed = Tema cambiado a "{ $name }".
 cmd-theme-unknown = Tema desconocido: { $name }. Usa /theme para ver los temas disponibles.
 cmd-theme-list-title = Temas disponibles:

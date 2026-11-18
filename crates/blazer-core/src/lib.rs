@@ -31,6 +31,11 @@ pub mod swarm_runtime;
 pub use swarm_runtime::{MailboxHub, MailboxWake, SendOutcome, WakeSignal, WakeSubscription};
 pub mod swarm_registry;
 pub use swarm_registry::discover_persisted_swarms;
+pub mod peer_sessions;
+pub use peer_sessions::{
+    process_registry, PeerHome, PeerMessage, PeerRegistration, PeerSend, PeerSession, PeerSessions,
+    PeerState, RemoteInbound, PEER_KIND,
+};
 pub mod skill_proposals;
 pub mod todo;
 pub mod tool_output_log;

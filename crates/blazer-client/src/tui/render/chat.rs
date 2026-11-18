@@ -394,6 +394,15 @@ fn build_message_lines(
         let is_compaction_note = is_user && msg.content.starts_with("[emergency compaction:");
         let is_compaction_marker =
             matches!(msg.role, MessageRole::System) && msg.content.starts_with("[Compactado");
+        // A message another session wrote. Its author is not the person, and
+        // the envelope the model reads is not for human eyes.
+        let peer_origin = is_user
+            .then(|| {
+                msg.kind
+                    .as_deref()
+                    .and_then(blazer_core::peer_sessions::peer_origin_from_kind)
+            })
+            .flatten();
 
         let timestamp = chrono::DateTime::<chrono::Local>::from(msg.timestamp)
             .format("%H:%M")
@@ -425,7 +434,12 @@ fn build_message_lines(
                 let mut spans = vec![
                     Span::styled("▶ ", Style::default().fg(theme.primary)),
                     Span::styled(
-                        tr!(app, "you-label"),
+                        match peer_origin {
+                            Some(origin) => {
+                                format!("{}", tr!(app, "peer-message-label", origin = origin))
+                            }
+                            None => tr!(app, "you-label").to_string(),
+                        },
                         Style::default()
                             .fg(theme.primary)
                             .add_modifier(Modifier::BOLD),
@@ -943,8 +957,12 @@ fn build_message_lines(
                 theme,
             )
         } else if is_user || is_recap {
+            let body = match peer_origin {
+                Some(_) => blazer_core::peer_sessions::peer_message_body(&msg.content),
+                None => msg.content.as_str(),
+            };
             render_markdown_prefixed(
-                &msg.content,
+                body,
                 inner.width as usize,
                 "  ",
                 Style::default(),

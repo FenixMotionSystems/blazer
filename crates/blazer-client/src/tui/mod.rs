@@ -58,6 +58,7 @@ pub(crate) fn image_picker() -> ratatui_image::picker::Picker {
         .unwrap_or_else(ratatui_image::picker::Picker::halfblocks)
 }
 mod app_compaction;
+mod app_peers;
 mod app_compaction_helpers;
 mod app_context_metrics;
 // The headless host (`crate::host`) sizes its agents' window with the TUI's
@@ -624,6 +625,14 @@ pub struct App {
     // --- Parallel session management ---
     pub(crate) sessions: std::collections::HashMap<String, session_state::TuiSessionState>,
     pub(crate) active_session_id: Option<String>,
+    /// The other sessions of this Blazer. Each one is registered by name here,
+    /// and a message from another session reaches it through this registry.
+    pub(crate) session_peers: std::sync::Arc<blazer_core::peer_sessions::PeerSessions>,
+    /// The channel a peer message with `wake` arrives on when its session is
+    /// stopped; the loop below starts the turn.
+    peer_wake_tx: tokio::sync::mpsc::UnboundedSender<blazer_core::peer_sessions::PeerMessage>,
+    pub(crate) peer_wake_rx:
+        tokio::sync::mpsc::UnboundedReceiver<blazer_core::peer_sessions::PeerMessage>,
     /// Unified channel: every running agent forwards (session_id, AgentMessage) here.
     /// The event loop drains this each frame instead of polling a single agent_rx.
     pub(crate) session_events_tx:
@@ -782,7 +791,9 @@ impl Default for App {
             session_state::TuiSessionState::new(initial_id.clone()),
         );
         let (theme, active_theme_name, available_themes) = Self::startup_themes();
-        Self {
+        let session_peers = std::sync::Arc::new(blazer_core::PeerSessions::default());
+        let (peer_wake_tx, peer_wake_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = Self {
             mode_menu_selected: None,
             status: AppStatus::Starting,
             // `Default` deliberately does NOT read `client.toml` here — dozens
@@ -923,7 +934,12 @@ impl Default for App {
             transcript_height_cache:
                 crate::tui::render::height_cache::TranscriptHeightCache::default(),
             transcript_line_cache: Default::default(),
-        }
+            session_peers,
+            peer_wake_tx,
+            peer_wake_rx,
+        };
+        app.sync_peer_sessions();
+        app
     }
 }
 
@@ -2069,6 +2085,15 @@ impl App {
                 .with_hook(Arc::new(blazer_mcp::McpDetectionHook::new(mcp_manager)))
                 .mcp_summary_hint(MCP_PROMPT_HINT.to_string());
         }
+        // Other sessions of this Blazer can reach this turn. The registry keeps
+        // the queue while no turn is open and hands it over here, so a message
+        // that waited is part of the turn's opening context.
+        let peer_session_id = self.active_session_id.clone().unwrap_or_default();
+        let (peer_tx, peer_rx) = tokio::sync::mpsc::unbounded_channel();
+        self.session_peers.bind_live(&peer_session_id, peer_tx);
+        self.session_peers
+            .set_state(&peer_session_id, blazer_core::peer_sessions::PeerState::Working);
+        builder = builder.session_peers(self.session_peers.clone(), peer_rx);
         builder = builder.swarm_events_tx(self.session_events_tx.clone());
         match builder.build(tx) {
             Ok(mut agent) => {
@@ -2093,6 +2118,8 @@ impl App {
                 }
                 let input = user_input.clone();
                 let images = pending_images.clone();
+                let peers_for_end = self.session_peers.clone();
+                let peer_session_for_end = peer_session_id.clone();
                 tokio::spawn(async move {
                     match kind {
                         SubmitKind::InternalMailbox | SubmitKind::RuntimeNote => {
@@ -2105,6 +2132,13 @@ impl App {
                             let _ = agent.run_with_images(input, images).await;
                         }
                     }
+                    // The turn is over: what arrives now waits in the queue
+                    // until the next one, instead of landing nowhere.
+                    peers_for_end.release_live(&peer_session_for_end);
+                    peers_for_end.set_state(
+                        &peer_session_for_end,
+                        blazer_core::peer_sessions::PeerState::Idle,
+                    );
                 });
                 if kind == SubmitKind::Compact {
                     // Same trigger the dedicated compaction agent used: the run

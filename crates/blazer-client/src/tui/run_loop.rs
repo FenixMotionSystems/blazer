@@ -636,6 +636,10 @@ where
             app.remote_pump().await;
         }
 
+        // Other sessions: it registers the sessions of this window and starts
+        // the turn of one that another agent woke.
+        app.peer_wake_pump().await;
+
         let is_currently_image_preview = matches!(app.modal, Some(AppModal::ImagePreview(_)));
         if !is_currently_image_preview && last_modal_was_image_preview {
             let mut stdout = std::io::stdout();
