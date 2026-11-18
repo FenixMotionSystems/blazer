@@ -27,16 +27,31 @@ use blazer_common::remote_session::{
 };
 use std::collections::HashMap;
 
+/// One session this process offers to the server.
+#[derive(Clone, Debug)]
+pub(super) struct Offered {
+    /// The id the server knows it by: the TUI's own key.
+    pub id: String,
+    /// With a copy (`/remote keep`): after each turn the session is uploaded
+    /// and stored next to the server's own, so it survives this process.
+    pub keep: bool,
+}
+
 /// What `/remote` has turned on in this process.
 #[derive(Default)]
 pub(super) struct RemoteControl {
-    /// Session key → the id the server knows it by.
-    offered: HashMap<String, String>,
+    /// Session key → what the server was told about it.
+    offered: HashMap<String, Offered>,
+    /// The number the server says this owner writes its copy under. Sent with
+    /// every copy; the server refuses an upload carrying another one.
+    epoch: HashMap<String, u64>,
     /// The link, once a server is configured and something is offered.
     link: Option<RemoteLink>,
     /// The last state told to the server for each session, so only changes
     /// travel.
     last_state: HashMap<String, RemoteSessionState>,
+    /// The last permission mode told to the server, for the same reason.
+    last_mode: HashMap<String, String>,
     /// The id of the last question asked in each session, so an answer coming
     /// back from the web is matched to the question it belongs to.
     last_ask: HashMap<String, String>,
@@ -82,8 +97,9 @@ pub(super) enum RemoteRequest {
     AllOff,
     /// `/remote` alone: what is on right now.
     Status,
-    /// `keep` is D6 (a copy on the server) and is not in this version.
-    Later,
+    /// `/remote keep` — this session, and a copy on the server after each
+    /// turn (`/remote live` without one).
+    Keep,
     Usage,
 }
 
@@ -99,7 +115,7 @@ pub(super) fn parse_remote_request(args: &[&str]) -> RemoteRequest {
         ["off"] => RemoteRequest::Off,
         ["all"] => RemoteRequest::All,
         ["all", "off"] => RemoteRequest::AllOff,
-        ["keep"] => RemoteRequest::Later,
+        ["keep"] => RemoteRequest::Keep,
         _ => RemoteRequest::Usage,
     }
 }
@@ -113,9 +129,7 @@ impl App {
             RemoteRequest::Off => self.remote_stop_active(),
             RemoteRequest::All => self.remote_all_on(),
             RemoteRequest::AllOff => self.remote_all_off(),
-            RemoteRequest::Later => {
-                crate::tr!(self, "cmd-remote-keep-later").to_string()
-            }
+            RemoteRequest::Keep => self.remote_offer_kept(),
             RemoteRequest::Usage => crate::tr!(self, "cmd-remote-usage").to_string(),
         }
     }
@@ -129,7 +143,14 @@ impl App {
         if !session_on && !all_on {
             return crate::tr!(self, "cmd-remote-status-off").to_string();
         }
-        let mut text = if session_on {
+        let kept = self
+            .active_session_id
+            .as_deref()
+            .and_then(|key| self.remote.offered.get(key))
+            .is_some_and(|offered| offered.keep);
+        let mut text = if kept {
+            crate::tr!(self, "cmd-remote-status-kept").to_string()
+        } else if session_on {
             crate::tr!(self, "cmd-remote-status-live").to_string()
         } else {
             crate::tr!(self, "cmd-remote-status-off").to_string()
@@ -161,8 +182,25 @@ impl App {
         if self.remote.is_offered(&key) {
             return crate::tr!(self, "cmd-remote-already-live").to_string();
         }
-        match self.remote_offer(&key) {
+        match self.remote_offer(&key, false) {
             Ok(()) => crate::tr!(self, "cmd-remote-now-live").to_string(),
+            Err(why) => why,
+        }
+    }
+
+    /// `/remote keep`: live, and a copy on the server after each turn.
+    fn remote_offer_kept(&mut self) -> String {
+        let Some(key) = self.active_session_id.clone() else {
+            return crate::tr!(self, "cmd-remote-no-session").to_string();
+        };
+        match self.remote_offer(&key, true) {
+            Ok(()) => {
+                // The copy exists from now, not from the end of the next turn:
+                // the point of keeping one is that closing the TUI loses
+                // nothing of what is already here.
+                self.remote_upload_copy(&key);
+                crate::tr!(self, "cmd-remote-now-kept").to_string()
+            }
             Err(why) => why,
         }
     }
@@ -190,7 +228,7 @@ impl App {
             .collect();
         let mut offered = 0;
         for key in keys {
-            if self.remote_offer(&key).is_ok() {
+            if self.remote_offer(&key, false).is_ok() {
                 offered += 1;
             }
         }
@@ -233,8 +271,11 @@ impl App {
 
     /// Offer one session to the server. The link is created on the first one:
     /// nothing is connected while nothing is offered.
-    fn remote_offer(&mut self, key: &str) -> std::result::Result<(), String> {
-        if self.remote.is_offered(key) {
+    fn remote_offer(&mut self, key: &str, keep: bool) -> std::result::Result<(), String> {
+        if let Some(offered) = self.remote.offered.get_mut(key) {
+            // Offering it again is how `/remote keep` turns a live session
+            // into a kept one; the rest of the offer stays.
+            offered.keep |= keep;
             return Ok(());
         }
         // Only the owner of a session can put it in remote: this window is
@@ -256,17 +297,26 @@ impl App {
         if let Some(link) = self.remote.link.as_ref() {
             link.announce(info);
         }
-        self.remote.offered.insert(key.to_string(), announced_id);
+        self.remote.offered.insert(
+            key.to_string(),
+            Offered {
+                id: announced_id,
+                keep,
+            },
+        );
         Ok(())
     }
 
     /// Stop offering one session. The rest of the link stays up.
     fn remote_stop(&mut self, key: &str) -> bool {
-        let Some(announced_id) = self.remote.offered.remove(key) else {
+        let Some(offered) = self.remote.offered.remove(key) else {
             return false;
         };
+        let announced_id = offered.id;
         self.remote.last_state.remove(key);
+        self.remote.last_mode.remove(key);
         self.remote.last_ask.remove(key);
+        self.remote.epoch.remove(key);
         if let Some(link) = self.remote.link.as_ref() {
             link.gone(&announced_id);
         }
@@ -297,6 +347,10 @@ impl App {
             machine: blazer_common::client_identity::machine_name(),
             workspace,
             model: session.model.clone(),
+            // The web shows the mode and changes it; a watcher that joined a
+            // `yolo` session labelled «Chat» was drawing the wrong switches.
+            permission_mode: session.mode.clone(),
+            install_id: blazer_common::client_identity::install_id(),
             state: Self::remote_state_of(session),
         })
     }
@@ -333,7 +387,8 @@ impl App {
     /// and the whole reply travels when the turn ends (see
     /// `remote_note_turn_complete`).
     pub(super) fn remote_note_step(&mut self, key: &str, msg: &AgentMessage) {
-        let Some(announced_id) = self.remote.offered.get(key).cloned() else {
+        let Some(announced_id) = self.remote.offered.get(key).map(|offered| offered.id.clone())
+        else {
             return;
         };
         if !Self::remote_message_is_a_step(msg) {
@@ -368,9 +423,10 @@ impl App {
     /// This is the one place a message travels as a message instead of as a
     /// drip: the web shows the finished text, not the typing.
     pub(super) fn remote_note_turn_complete(&mut self, key: &str, msg: &AgentMessage) {
-        let Some(announced_id) = self.remote.offered.get(key).cloned() else {
+        let Some(offered) = self.remote.offered.get(key).cloned() else {
             return;
         };
+        let announced_id = offered.id;
         let AgentMessage::ResponseComplete { .. } = msg else {
             return;
         };
@@ -403,6 +459,9 @@ impl App {
             link.step(&announced_id, steps);
         }
         self.remote_note_step(key, msg);
+        if offered.keep {
+            self.remote_upload_copy(key);
+        }
     }
 
     /// Messages that are not steps: the drip, the transient indicators and the
@@ -436,7 +495,7 @@ impl App {
             .remote
             .offered
             .iter()
-            .find(|(_, id)| id.as_str() == announced_id)
+            .find(|(_, offered)| offered.id == announced_id)
             .map(|(key, _)| key.clone())
         else {
             return;
@@ -469,7 +528,7 @@ impl App {
                 .collect();
             for key in keys {
                 if !self.remote.is_offered(&key) {
-                    let _ = self.remote_offer(&key);
+                    let _ = self.remote_offer(&key, false);
                 }
             }
         }
@@ -495,9 +554,29 @@ impl App {
             self.remote.last_state.insert(key.clone(), state);
             if let (Some(link), Some(announced_id)) = (
                 self.remote.link.as_ref(),
-                self.remote.offered.get(&key).cloned(),
+                self.remote.offered.get(&key).map(|offered| offered.id.clone()),
             ) {
                 link.set_state(&announced_id, state);
+            }
+        }
+
+        // The permission mode, also only when it changed. Changing it from the
+        // web lands here like any other order, so this is what tells the other
+        // watchers (and the web's own switches) that it took.
+        for key in self.remote.offered_keys() {
+            let Some(session) = self.sessions.get(&key) else {
+                continue;
+            };
+            let mode = session.mode.clone();
+            if self.remote.last_mode.get(&key) == Some(&mode) {
+                continue;
+            }
+            self.remote.last_mode.insert(key.clone(), mode.clone());
+            if let (Some(link), Some(announced_id)) = (
+                self.remote.link.as_ref(),
+                self.remote.offered.get(&key).map(|offered| offered.id.clone()),
+            ) {
+                link.set_mode(&announced_id, &mode);
             }
         }
 
@@ -519,9 +598,105 @@ impl App {
                 RemoteOwnerCommand::Order { session_id, order } => {
                     self.remote_apply_order(&session_id, order).await;
                 }
+                RemoteOwnerCommand::Epoch { session_id, epoch } => {
+                    if let Some(key) = self
+                        .remote
+                        .offered
+                        .iter()
+                        .find(|(_, offered)| offered.id == session_id)
+                        .map(|(key, _)| key.clone())
+                    {
+                        self.remote.epoch.insert(key, epoch);
+                    }
+                }
+                RemoteOwnerCommand::CopyRefused { session_id, reason } => {
+                    let key = self
+                        .remote
+                        .offered
+                        .iter()
+                        .find(|(_, offered)| offered.id == session_id)
+                        .map(|(key, _)| key.clone());
+                    if let Some(key) = key {
+                        // Somebody else owns the session now: stop writing over
+                        // it and say so, here and on the web.
+                        if let Some(offered) = self.remote.offered.get_mut(&key) {
+                            offered.keep = false;
+                        }
+                        let text = crate::tui::i18n::t(
+                            &self.lang,
+                            "cmd-remote-copy-refused",
+                            &[("reason", &reason)],
+                        )
+                        .to_string();
+                        self.push_system_message(text);
+                    }
+                }
                 RemoteOwnerCommand::Pong => {}
             }
         }
+    }
+
+    /// Send the session's copy to the server: the folder, packed, and the
+    /// conversation from the last compaction on.
+    ///
+    /// Packing touches the disk, so it happens on its own blocking task and the
+    /// loop keeps running; the frame goes out when it is ready. A session with
+    /// no file yet (never saved) has nothing to copy, and says nothing.
+    pub(super) fn remote_upload_copy(&mut self, key: &str) {
+        let Some(offered) = self.remote.offered.get(key).cloned() else {
+            return;
+        };
+        if !offered.keep {
+            return;
+        }
+        let Some(sender) = self.remote.link.as_ref().map(|link| link.sender()) else {
+            return;
+        };
+        let Some(dir) = self.remote_session_dir(key) else {
+            return;
+        };
+        let Some(session) = self.sessions.get(key) else {
+            return;
+        };
+        let messages = Self::remote_snapshot_of(&session.messages);
+        let epoch = self.remote.epoch.get(key).copied().unwrap_or(1);
+        let session_id = offered.id;
+        let machine = blazer_common::client_identity::machine_name();
+        let install_id = blazer_common::client_identity::install_id();
+        tokio::task::spawn_blocking(move || {
+            let Ok(bundle) = crate::tui::session_sync::build_bundle(&dir, &[session_id.clone()])
+            else {
+                return;
+            };
+            // An empty bundle means the session was never saved: there is no
+            // folder to copy, and an empty copy would replace a good one.
+            if bundle.is_empty() {
+                return;
+            }
+            sender.send_copy(&session_id, epoch, &machine, &install_id, bundle, messages);
+        });
+    }
+
+    /// Where this session's folder is, if it has one. A session lives under its
+    /// project's sessions dir; the current workspace is where a brand-new one
+    /// will land.
+    pub(super) fn remote_session_dir(&self, key: &str) -> Option<std::path::PathBuf> {
+        let project_dir = self
+            .sessions
+            .get(key)
+            .and_then(|session| session.session.as_ref())
+            .and_then(|entry| entry.project_dir.clone());
+        let mut candidates = Vec::new();
+        if let Some(project_dir) = project_dir.filter(|dir| !dir.trim().is_empty()) {
+            candidates.push(Self::sessions_dir_for_workspace(std::path::Path::new(
+                &project_dir,
+            )));
+        }
+        candidates.push(Self::local_sessions_dir());
+        candidates.extend(Self::all_known_session_dirs());
+        candidates
+            .into_iter()
+            .find(|dir| blazer_core::session_dir(dir, key).is_dir())
     }
 
     /// An order from the web, applied as if it had been typed here.
@@ -530,7 +705,7 @@ impl App {
             .remote
             .offered
             .iter()
-            .find(|(_, id)| id.as_str() == announced_id)
+            .find(|(_, offered)| offered.id == announced_id)
             .map(|(key, _)| key.clone())
         else {
             return;
@@ -539,14 +714,20 @@ impl App {
             // A message starts a turn, and a turn belongs to the session in
             // front: focus follows the order, as it would if the person had
             // switched to that session to type.
-            ClientMessage::Message { content, .. } => {
-                self.remote_start_turn(&key, content).await;
+            ClientMessage::Message {
+                content,
+                attachments,
+                ..
+            } => {
+                self.remote_start_turn(&key, content, attachments).await;
             }
             ClientMessage::InjectUserMessage { content, steer, .. } => {
                 if steer {
                     self.remote_steer(&key, content);
                 } else if !self.remote_remind(&key, content.clone()) {
-                    self.remote_start_turn(&key, content).await;
+                    // An injection carries ids, not files: only a new turn can
+                    // bring an attachment with it.
+                    self.remote_start_turn(&key, content, Vec::new()).await;
                 }
             }
             ClientMessage::StopGeneration => {
@@ -580,8 +761,19 @@ impl App {
         }
     }
 
-    async fn remote_start_turn(&mut self, key: &str, content: String) {
-        if content.trim().is_empty() {
+    async fn remote_start_turn(&mut self, key: &str, content: String, attachments: Vec<String>) {
+        // A file from the phone lands in the session first: a turn that starts
+        // without it would answer a message that asked about a picture nobody
+        // can see.
+        let taken = match self.remote_take_attachments(key, &attachments) {
+            Ok(taken) => taken,
+            Err(error) => {
+                self.push_system_message(error);
+                return;
+            }
+        };
+        let content = format!("{content}{}", taken.note);
+        if content.trim().is_empty() && taken.saved.is_empty() {
             return;
         }
         self.switch_to_session_key(key);
@@ -605,11 +797,18 @@ impl App {
             session.input = draft.0;
             session.input_cursor = draft.1;
         }
-        self.remote_mark_user_message(key, &content);
+        self.remote_mark_user_message(key, &content, &taken.saved);
     }
 
-    /// It reached the model from a phone, and the transcript says so.
-    fn remote_mark_user_message(&mut self, key: &str, content: &str) {
+    /// It reached the model from a phone, and the transcript says so — and
+    /// shows the file that came with it, because that is where the person put
+    /// it.
+    fn remote_mark_user_message(
+        &mut self,
+        key: &str,
+        content: &str,
+        attachments: &[blazer_common::protocol::ChatAttachment],
+    ) {
         if let Some(session) = self.sessions.get_mut(key) {
             if let Some(message) = session.messages.iter_mut().rev().find(|message| {
                 matches!(message.role, MessageRole::User)
@@ -617,6 +816,9 @@ impl App {
                     && message.content == content
             }) {
                 message.kind = Some("remote".to_string());
+                if !attachments.is_empty() {
+                    message.attachments = attachments.to_vec();
+                }
             }
         }
     }
@@ -755,7 +957,7 @@ mod tests {
         assert_eq!(parse_remote_request(&["off"]), RemoteRequest::Off);
         assert_eq!(parse_remote_request(&["all"]), RemoteRequest::All);
         assert_eq!(parse_remote_request(&["all", "off"]), RemoteRequest::AllOff);
-        assert_eq!(parse_remote_request(&["keep"]), RemoteRequest::Later);
+        assert_eq!(parse_remote_request(&["keep"]), RemoteRequest::Keep);
         assert_eq!(parse_remote_request(&["keep", "x"]), RemoteRequest::Usage);
         assert_eq!(parse_remote_request(&["inventado"]), RemoteRequest::Usage);
     }
@@ -814,6 +1016,22 @@ mod tests {
             App::remote_state_of(&session_with(RemoteSessionState::WaitingAnswer)),
             RemoteSessionState::WaitingAnswer
         );
+    }
+
+    /// The announcement says where the work is and what the session is doing —
+    /// including the permission mode, which the web draws as switches and can
+    /// change from the phone.
+    #[test]
+    fn the_announcement_carries_the_permission_mode() {
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        app.sessions.get_mut(&key).unwrap().mode = "yolo".into();
+        let info = app.remote_info_for(&key).expect("an announcement");
+        assert_eq!(info.permission_mode, "yolo");
+
+        app.sessions.get_mut(&key).unwrap().mode = "plan".into();
+        let info = app.remote_info_for(&key).expect("an announcement");
+        assert_eq!(info.permission_mode, "plan");
     }
 
     /// The photo starts at the last compaction: everything above the marker is
@@ -889,6 +1107,59 @@ mod tests {
         assert!(!app.remote.is_offered(&key));
     }
 
+    /// Keep is live plus a copy: the same offer, flagged, so the turn that ends
+    /// later knows it has to upload.
+    #[test]
+    fn keep_turns_an_offer_into_a_copy() {
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        app.remote.offered.insert(
+            key.clone(),
+            Offered {
+                id: key.clone(),
+                keep: false,
+            },
+        );
+        assert!(app.remote_offer(&key, true).is_ok());
+        assert!(app.remote.offered.get(&key).expect("offered").keep);
+        // And the status bar says which of the two it is.
+        app.lang = crate::tui::i18n::lang_es();
+        let status = app.remote_status_text();
+        assert_eq!(
+            status.lines().next().unwrap_or_default(),
+            crate::tui::i18n::t_simple(&app.lang, "cmd-remote-status-kept")
+        );
+    }
+
+    /// The copy is the session's own folder, so the upload has to find it: in
+    /// its project's sessions, or in the current workspace's.
+    #[test]
+    fn the_upload_finds_the_session_folder() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        let sessions = App::sessions_dir_for_workspace(&App::current_workspace_dir());
+        std::fs::create_dir_all(blazer_core::session_dir(&sessions, &key))
+            .expect("a saved session");
+        assert_eq!(app.remote_session_dir(&key), Some(sessions));
+
+        // A session that was never saved has nothing to copy.
+        let never_saved = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(app.remote_session_dir(never_saved), None);
+        let _ = &mut app;
+    }
+
+    /// An order to keep a session with no server configured changes nothing:
+    /// there is nowhere to put the copy, and the order says so.
+    #[test]
+    fn keep_without_a_server_says_so() {
+        let mut app = App::default();
+        let key = app.active_session_id.clone().expect("a session");
+        let message = app.remote_command(&["keep"]);
+        assert_eq!(message, crate::tr!(app, "cmd-remote-no-server").to_string());
+        assert!(!app.remote.is_offered(&key));
+    }
+
     /// `/remote all` is the one part that is remembered.
     #[test]
     fn the_all_switch_is_written_to_the_client_config() {
@@ -939,7 +1210,13 @@ mod tests {
                 risk_warning: None,
             });
         }
-        app.remote.offered.insert(key.clone(), key.clone());
+        app.remote.offered.insert(
+            key.clone(),
+            Offered {
+                id: key.clone(),
+                keep: false,
+            },
+        );
         (app, key, rx)
     }
 
@@ -1053,7 +1330,7 @@ mod tests {
         let mut app = App::default();
         let key = app.active_session_id.clone().expect("a session");
         app.push_user_message("desde el móvil");
-        app.remote_mark_user_message(&key, "desde el móvil");
+        app.remote_mark_user_message(&key, "desde el móvil", &[]);
         assert_eq!(
             app.sessions[&key].messages.last().unwrap().kind.as_deref(),
             Some("remote")
@@ -1061,7 +1338,7 @@ mod tests {
 
         // A different message is left alone.
         app.push_user_message("tecleado aquí");
-        app.remote_mark_user_message(&key, "otra cosa");
+        app.remote_mark_user_message(&key, "otra cosa", &[]);
         assert_eq!(app.sessions[&key].messages.last().unwrap().kind, None);
     }
 }

@@ -61,7 +61,26 @@ pub struct RemoteSessionInfo {
     pub workspace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The permission mode the session is in — `chat`, `ask`, `edit`, `auto`,
+    /// `yolo` or `plan`, the same names the TUI's picker uses.
+    ///
+    /// It travels with the offer because the browser shows it (and changes it
+    /// from the phone), and a watcher that joined would otherwise open a
+    /// `yolo` session labelled "Chat" and draw the wrong switches. Absent from
+    /// an owner that predates it, and then it is `chat`, which is what the web
+    /// used to assume for every remote session.
+    #[serde(default = "default_permission_mode")]
+    pub permission_mode: String,
+    /// Which installation of Blazer on that computer owns it
+    /// (`blazer-common/src/client_identity.rs`). Two TUIs on the same machine
+    /// are still two owners, and a copy says which one wrote it.
+    #[serde(default)]
+    pub install_id: String,
     pub state: RemoteSessionState,
+}
+
+fn default_permission_mode() -> String {
+    "chat".to_string()
 }
 
 /// Frames the owner sends. One connection carries every session that owner is
@@ -77,6 +96,9 @@ pub enum RemoteOwnerMessage {
         session_id: String,
         state: RemoteSessionState,
     },
+    /// The permission mode it is in now. Only changes are sent, for the same
+    /// reason: the browser already has the one that came with the offer.
+    Mode { session_id: String, mode: String },
     /// Each finished step, already in the browser's own vocabulary. Never the
     /// letter-by-letter drip: a whole message, a tool with its result, a
     /// question, a permission, a change of state.
@@ -93,7 +115,33 @@ pub enum RemoteOwnerMessage {
     },
     /// The session is no longer on offer: closed, or remote turned off.
     Gone { session_id: String },
+    /// With a copy (`/remote keep`): the whole session folder as it stands
+    /// after a turn, and the conversation the browser last saw.
+    ///
+    /// The folder travels packed (`<id>/conversation.jsonl`, `<id>/assets/…`)
+    /// so the copy on the server is an ordinary session there: the list, the
+    /// archive and the delete work on it without a second storage.
+    ///
+    /// `owner_epoch` is the number the server told this owner to write under.
+    /// An upload carrying an older one is refused: two computers never write
+    /// the same session, even if one of them was offline when ownership moved.
+    Copy {
+        session_id: String,
+        owner_epoch: u64,
+        machine: String,
+        install_id: String,
+        /// Base64 of the `.tar.zst` bundle.
+        bundle: String,
+        /// From the last compaction on, exactly like the snapshot a watcher
+        /// gets while the owner is here.
+        messages: Vec<ChatMessage>,
+    },
 }
+
+/// Why a copy came back: the number it was written under is no longer the
+/// session's, so somebody else owns it now.
+pub const STALE_OWNER_REASON: &str =
+    "this session was written by another owner since; reload it before uploading again";
 
 /// Frames the server sends to the owner.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,7 +156,29 @@ pub enum RemoteOwnerCommand {
     /// Somebody just started watching: send the conversation from the last
     /// compaction on.
     SendSnapshot { session_id: String },
+    /// The owner number this session is being written under. Sent when the
+    /// offer is accepted and again whenever ownership moves: a copy uploaded
+    /// with a number the server does not hold is refused.
+    Epoch { session_id: String, epoch: u64 },
+    /// A copy did not land: the number it carried is not the session's any
+    /// more. The owner reloads before uploading again; it never writes over
+    /// another owner's copy.
+    CopyRefused { session_id: String, reason: String },
     Pong,
+}
+
+/// The `Copy` frame's bundle as bytes: the server writes it, the owner builds
+/// it. Base64 because the frame is JSON and the bundle is compressed bytes.
+pub fn decode_bundle(bundle: &str) -> std::result::Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(bundle.trim())
+        .map_err(|error| format!("unreadable bundle: {error}"))
+}
+
+pub fn encode_bundle(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// The reason a losing order comes back with: the same words the browser is
@@ -150,6 +220,8 @@ mod tests {
                 machine: "workstation".into(),
                 workspace: "/home/user/proyectos/blazer".into(),
                 model: Some("deepseek".into()),
+                permission_mode: "yolo".into(),
+                install_id: "inst-workstation".into(),
                 state: RemoteSessionState::Working,
             },
         };
@@ -157,6 +229,35 @@ mod tests {
         assert_eq!(value["type"], "announce");
         assert_eq!(value["session"]["machine"], "workstation");
         assert_eq!(value["session"]["state"], "working");
+        assert_eq!(value["session"]["permission_mode"], "yolo");
+    }
+
+    /// An announcement from an owner that predates the mode is a chat session
+    /// — what the web assumed for every remote session before it was sent.
+    #[test]
+    fn an_announcement_without_a_mode_is_a_chat_session() {
+        let value = serde_json::json!({
+            "session_id": "s1",
+            "title": "Arreglar el build",
+            "machine": "workstation",
+            "workspace": "/w",
+            "state": "working"
+        });
+        let info: RemoteSessionInfo = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(info.permission_mode, "chat");
+    }
+
+    /// A mode change is its own frame, with the names the picker uses.
+    #[test]
+    fn a_mode_change_travels_as_its_own_frame() {
+        let frame = RemoteOwnerMessage::Mode {
+            session_id: "s1".into(),
+            mode: "plan".into(),
+        };
+        let value = serde_json::to_value(&frame).expect("serialize");
+        assert_eq!(value["type"], "mode");
+        assert_eq!(value["session_id"], "s1");
+        assert_eq!(value["mode"], "plan");
     }
 
     /// Every state the list can show has a stable spelling on the wire.

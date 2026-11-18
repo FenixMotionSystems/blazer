@@ -142,9 +142,11 @@ mod app_probe;
 mod app_provider_picker;
 mod app_recap;
 mod app_remote;
+mod app_remote_files;
 mod app_rewind_picker;
 mod app_scroll;
 mod app_server_backend;
+mod app_server_access;
 mod app_session_meta;
 mod app_session_model;
 mod app_session_owner;
@@ -928,6 +930,10 @@ impl App {
         if let Ok(path) = Self::client_config_path_for_write() {
             app.connection_snapshot = Self::connection_snapshot_at(&path);
         }
+        // The Cloudflare Access service token, if this installation has one:
+        // every outbound request to the server has to carry it from the first
+        // one onwards (the login included).
+        Self::configure_access_from(&app.connection_snapshot);
         // Startup keys from the environment, in spend order. Reading only
         // EXA_API_KEY here meant a terminal with PARALLEL_API_KEY exported still
         // reported "no search provider configured".

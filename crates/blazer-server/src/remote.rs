@@ -31,7 +31,7 @@ use axum::http::StatusCode;
 use blazer_common::protocol::{ChatMessage, ClientMessage, ServerMessage, Session};
 use blazer_common::remote_session::{
     RemoteOwnerCommand, RemoteOwnerMessage, RemoteSessionInfo, RemoteSessionState,
-    ALREADY_RESOLVED_REASON,
+    ALREADY_RESOLVED_REASON, STALE_OWNER_REASON,
 };
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -64,6 +64,14 @@ struct RemoteSession {
     /// Permission and question ids already answered from the web. The first
     /// answer wins; a later one is never delivered.
     answered: Mutex<HashSet<String>>,
+    /// The number of the owner that may write the copy. It starts at 1 and goes
+    /// up whenever ownership moves; an upload carrying another number is
+    /// refused, so two computers never write the same session.
+    owner_epoch: AtomicU64,
+    /// Whether a copy of this session was ever stored for it (`/remote keep`).
+    /// With one, the session survives its owner: it stays in the list, marked
+    /// disconnected, and can be read.
+    kept: AtomicBool,
     connected: AtomicBool,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: RwLock<chrono::DateTime<chrono::Utc>>,
@@ -127,6 +135,8 @@ impl RemoteSessions {
                         owner: RwLock::new(Some(owner)),
                         watchers: Mutex::new(HashMap::new()),
                         answered: Mutex::new(HashSet::new()),
+                        owner_epoch: AtomicU64::new(1),
+                        kept: AtomicBool::new(false),
                         connected: AtomicBool::new(true),
                         created_at: now,
                         updated_at: RwLock::new(now),
@@ -144,6 +154,91 @@ impl RemoteSessions {
             session.connected.store(false, Ordering::SeqCst);
             session.watchers.lock().expect("watchers poisoned").clear();
         }
+    }
+
+    /// The offer as the owner last described it.
+    pub fn info(&self, session_id: &str) -> Option<RemoteSessionInfo> {
+        self.session(session_id)
+            .map(|session| session.info.read().expect("remote info poisoned").clone())
+    }
+
+    /// The owner number this session is written under. The owner is told it
+    /// when its offer is accepted, and again if ownership ever moves.
+    pub fn owner_epoch(&self, session_id: &str) -> Option<u64> {
+        self.session(session_id)
+            .map(|session| session.owner_epoch.load(Ordering::SeqCst))
+    }
+
+    /// Bump the owner number: from now on only the new owner may write the
+    /// copy. Returns the number the new owner has to write under.
+    pub fn take_ownership(&self, session_id: &str) -> Option<u64> {
+        let session = self.session(session_id)?;
+        let epoch = session.owner_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        *session.updated_at.write().expect("remote clock poisoned") = chrono::Utc::now();
+        Some(epoch)
+    }
+
+    /// Whether a copy of this session is stored on this server.
+    pub fn has_copy(&self, session_id: &str) -> bool {
+        self.session(session_id)
+            .is_some_and(|session| session.kept.load(Ordering::SeqCst))
+    }
+
+    /// The number a copy may be written under, or `None` when it is stale. The
+    /// check and the write are not atomic with each other, but only the owner
+    /// holding the current number can pass it, and the number only moves when
+    /// ownership is taken away from it.
+    pub fn copy_epoch_is_current(&self, session_id: &str, epoch: u64) -> bool {
+        self.owner_epoch(session_id) == Some(epoch)
+    }
+
+    /// A copy landed: from now on the session has one.
+    pub fn copy_stored(&self, session_id: &str) {
+        if let Some(session) = self.session(session_id) {
+            session.kept.store(true, Ordering::SeqCst);
+            *session.updated_at.write().expect("remote clock poisoned") = chrono::Utc::now();
+        }
+    }
+
+    /// The owner's link ended. In live mode the offer dies with it; with a copy
+    /// the session stays, disconnected, so the browser can still read it.
+    pub fn owner_gone(&self, session_id: &str) {
+        let Some(session) = self.session(session_id) else {
+            return;
+        };
+        if !session.kept.load(Ordering::SeqCst) {
+            self.unregister(session_id);
+            return;
+        }
+        *session.owner.write().expect("remote owner poisoned") = None;
+        session.connected.store(false, Ordering::SeqCst);
+        *session.updated_at.write().expect("remote clock poisoned") = chrono::Utc::now();
+        let state = session.info.read().expect("remote info poisoned").state;
+        self.deliver(
+            session_id,
+            ServerMessage::RemoteStateChanged {
+                session_id: session_id.to_string(),
+                state: state.as_str().to_string(),
+            },
+        );
+    }
+
+    /// Every session the registry knows, connected or not — the rows it
+    /// publishes itself, so the disk listing does not repeat them.
+    pub fn known_ids(&self) -> HashSet<String> {
+        self.inner
+            .read()
+            .expect("remote registry poisoned")
+            .values()
+            .map(|session| {
+                session
+                    .info
+                    .read()
+                    .expect("remote info poisoned")
+                    .session_id
+                    .clone()
+            })
+            .collect()
     }
 
     /// The session is known and its owner is connected right now.
@@ -186,6 +281,34 @@ impl RemoteSessions {
                 ));
             }
         }
+    }
+
+    /// The permission mode the owner is in now. The first frame a watcher gets
+    /// already carries it; this is for the changes that happen while somebody
+    /// is watching, and the browser is told in the vocabulary it already
+    /// understands (`permission_mode_changed`).
+    pub fn set_mode(&self, session_id: &str, mode: &str) {
+        let Some(session) = self.session(session_id) else {
+            return;
+        };
+        let previous = {
+            let mut info = session.info.write().expect("remote info poisoned");
+            let previous = info.permission_mode.clone();
+            info.permission_mode = mode.to_string();
+            previous
+        };
+        *session.updated_at.write().expect("remote clock poisoned") = chrono::Utc::now();
+        if previous == mode {
+            return;
+        }
+        self.deliver(
+            session_id,
+            ServerMessage::PermissionModeChanged {
+                mode: mode.to_string(),
+                previous,
+                session_id: session_id.to_string(),
+            },
+        );
     }
 
     /// Each finished step, to every watcher. A watcher still waiting for the
@@ -342,6 +465,7 @@ impl RemoteSessions {
                     "agent_slug": serde_json::Value::Null,
                     "parent_session_id": serde_json::Value::Null,
                     "model": info.model,
+                    "mode": info.permission_mode,
                     "provider_id": serde_json::Value::Null,
                     "origin": REMOTE_ORIGIN,
                     "machine": info.machine,
@@ -414,7 +538,7 @@ pub fn remote_session_frame(info: &RemoteSessionInfo, title: String, message_cou
             title
         },
         preview: None,
-        mode: "chat".to_string(),
+        mode: info.permission_mode.clone(),
         workspace: info.workspace.clone(),
         agent_slug: None,
         created_at: now,
@@ -476,10 +600,108 @@ async fn handle_owner_socket(socket: WebSocket, state: Arc<crate::AppState>) {
                     RemoteOwnerMessage::Announce { session } => {
                         debug!(session = %session.session_id, "remote session announced");
                         announced.insert(session.session_id.clone());
+                        let session_id = session.session_id.clone();
                         state.remote.announce(session, commands_tx.clone());
+                        // The number this owner writes copies under.
+                        let epoch = state.remote.owner_epoch(&session_id).unwrap_or(1);
+                        let told = serde_json::to_string(&RemoteOwnerCommand::Epoch {
+                            session_id,
+                            epoch,
+                        })
+                        .ok();
+                        if let Some(told) = told {
+                            let _ = frames_tx.send(WsMessage::Text(told.into()));
+                        }
+                    }
+                    RemoteOwnerMessage::Copy {
+                        session_id,
+                        owner_epoch,
+                        machine,
+                        install_id,
+                        bundle,
+                        messages,
+                    } => {
+                        let refused = !state
+                            .remote
+                            .copy_epoch_is_current(&session_id, owner_epoch);
+                        if refused {
+                            // Somebody else owns the session now. The copy is
+                            // not written: two histories must never mix.
+                            let refused = serde_json::to_string(
+                                &RemoteOwnerCommand::CopyRefused {
+                                    session_id: session_id.clone(),
+                                    reason: STALE_OWNER_REASON.to_string(),
+                                },
+                            );
+                            if let Ok(refused) = refused {
+                                let _ =
+                                    frames_tx.send(WsMessage::Text(refused.into()));
+                            }
+                            continue;
+                        }
+                        let Ok(bytes) = blazer_common::remote_session::decode_bundle(&bundle)
+                        else {
+                            warn!(session = %session_id, "remote copy: unreadable bundle");
+                            continue;
+                        };
+                        let info = state
+                            .remote
+                            .info(&session_id)
+                            .unwrap_or_else(|| RemoteSessionInfo {
+                                session_id: session_id.clone(),
+                                title: session_id.clone(),
+                                machine: machine.clone(),
+                                workspace: String::new(),
+                                model: None,
+                                permission_mode: "chat".into(),
+                                install_id: install_id.clone(),
+                                state: RemoteSessionState::Idle,
+                            });
+                        let marker = crate::sessions::RemoteCopyMarker {
+                            machine: if machine.trim().is_empty() {
+                                info.machine.clone()
+                            } else {
+                                machine.clone()
+                            },
+                            install_id: if install_id.trim().is_empty() {
+                                info.install_id.clone()
+                            } else {
+                                install_id.clone()
+                            },
+                            title: info.title.clone(),
+                            workspace: info.workspace.clone(),
+                            permission_mode: info.permission_mode.clone(),
+                            messages,
+                        };
+                        match crate::sessions::store_remote_copy(
+                            &state, marker, bytes, &session_id,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                debug!(session = %session_id, "remote copy stored");
+                                state.remote.copy_stored(&session_id);
+                            }
+                            Err(error) => {
+                                warn!(session = %session_id, "remote copy refused: {error}");
+                                let refused = serde_json::to_string(
+                                    &RemoteOwnerCommand::CopyRefused {
+                                        session_id: session_id.clone(),
+                                        reason: error.to_string(),
+                                    },
+                                );
+                                if let Ok(refused) = refused {
+                                    let _ =
+                                        frames_tx.send(WsMessage::Text(refused.into()));
+                                }
+                            }
+                        }
                     }
                     RemoteOwnerMessage::State { session_id, state: value } => {
                         state.remote.set_state(&session_id, value);
+                    }
+                    RemoteOwnerMessage::Mode { session_id, mode } => {
+                        state.remote.set_mode(&session_id, &mode);
                     }
                     RemoteOwnerMessage::Step { session_id, messages } => {
                         state.remote.deliver_step(&session_id, messages);
@@ -503,9 +725,10 @@ async fn handle_owner_socket(socket: WebSocket, state: Arc<crate::AppState>) {
         }
     }
 
-    // Live mode: the offer dies with the connection.
+    // Live mode: the offer dies with the connection. With a copy it stays,
+    // disconnected, so the browser can still read it.
     for session_id in announced {
-        state.remote.unregister(&session_id);
+        state.remote.owner_gone(&session_id);
     }
     writer.abort();
 }
@@ -521,11 +744,75 @@ pub async fn ws_remote_watch_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if !state.remote.knows(&session_id) {
-        // Unknown, or its owner has gone: there is nothing to watch.
-        return StatusCode::NOT_FOUND.into_response();
+        // Its owner has gone. With a copy (`/remote keep`) the session is still
+        // there, read-only: the browser reads it and every order is refused.
+        let dir = crate::sessions_dir(&state.config);
+        let Some((title, marker)) = crate::sessions::remote_copy(&dir, &session_id) else {
+            // Unknown, and no copy either: there is nothing to watch.
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        return ws
+            .on_upgrade(move |socket| handle_copy_watch(socket, session_id, title, marker))
+            .into_response();
     }
     ws.on_upgrade(move |socket| handle_watch_socket(socket, session_id, state))
         .into_response()
+}
+
+/// A session whose owner is away, served from its copy: the conversation as it
+/// was when the owner left, and nothing else. There is nobody to order around,
+/// so every order comes back as "the owner is not connected".
+async fn handle_copy_watch(
+    socket: WebSocket,
+    session_id: String,
+    title: String,
+    marker: crate::sessions::RemoteCopyMarker,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let now = chrono::Utc::now();
+    let frame = ServerMessage::SessionLoaded {
+        session: Session {
+            id: session_id.clone(),
+            name: title,
+            preview: None,
+            mode: marker.permission_mode.clone(),
+            workspace: marker.workspace.clone(),
+            agent_slug: None,
+            created_at: now,
+            updated_at: now,
+            message_count: marker.messages.len(),
+            ephemeral: false,
+            origin: Some(REMOTE_ORIGIN.to_string()),
+            machine: Some(marker.machine.clone()),
+            connected: Some(false),
+            state: Some(RemoteSessionState::Idle.as_str().to_string()),
+        },
+        messages: marker.messages,
+    };
+    if let Ok(text) = serde_json::to_string(&frame) {
+        if sink.send(WsMessage::Text(text.into())).await.is_err() {
+            return;
+        }
+    }
+    while let Some(incoming) = stream.next().await {
+        let Ok(WsMessage::Text(text)) = incoming else {
+            continue;
+        };
+        let Ok(order) = serde_json::from_str::<ClientMessage>(&text) else {
+            continue;
+        };
+        let answer = ServerMessage::Error {
+            message: "the session's owner is not connected: its copy can only be read"
+                .to_string(),
+            session_id: session_id.clone(),
+        };
+        let _ = order;
+        if let Ok(text) = serde_json::to_string(&answer) {
+            if sink.send(WsMessage::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    }
 }
 
 async fn handle_watch_socket(socket: WebSocket, session_id: String, state: Arc<crate::AppState>) {
@@ -588,6 +875,8 @@ mod tests {
             machine: "workstation".into(),
             workspace: "/home/user/proyectos/blazer".into(),
             model: Some("deepseek".into()),
+            permission_mode: "chat".into(),
+            install_id: "inst-workstation".into(),
             state,
         }
     }
@@ -764,6 +1053,48 @@ mod tests {
         assert_eq!(registry.list()[0]["state"], "waiting_permission");
     }
 
+    /// The permission mode travels with the offer, and a change of it reaches
+    /// the browser in the vocabulary it already understands. Without it a
+    /// watcher opened every session labelled «Chat», whatever the PC was in.
+    #[test]
+    fn the_mode_travels_with_the_offer_and_with_its_changes() {
+        let (registry, _owner) = registry_with_owner();
+        assert_eq!(registry.list()[0]["mode"], "chat");
+        assert_eq!(
+            remote_session_frame(&info(RemoteSessionState::Idle), "t".into(), 0).mode,
+            "chat"
+        );
+
+        let (_, mut rx, _) = registry.add_watcher("s1").expect("watching");
+        registry.deliver_snapshot("s1", "Arreglar el build".into(), vec![]);
+        let _ = rx.try_recv().expect("the photo");
+
+        registry.set_mode("s1", "plan");
+        match rx.try_recv().expect("the change") {
+            ServerMessage::PermissionModeChanged {
+                mode, previous, ..
+            } => {
+                assert_eq!(mode, "plan");
+                assert_eq!(previous, "chat");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(registry.list()[0]["mode"], "plan");
+
+        // The same mode again is not news.
+        registry.set_mode("s1", "plan");
+        assert!(rx.try_recv().is_err());
+
+        // A watcher that arrives now is told the current mode in its first
+        // frame instead of defaulting to chat.
+        let (_, mut rx2, _) = registry.add_watcher("s1").expect("watching");
+        registry.deliver_snapshot("s1", "Arreglar el build".into(), vec![]);
+        match rx2.try_recv().expect("the photo") {
+            ServerMessage::SessionLoaded { session, .. } => assert_eq!(session.mode, "plan"),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// A watcher hears the state change without asking for it.
     #[test]
     fn a_state_change_reaches_the_watcher_at_once() {
@@ -814,6 +1145,182 @@ mod tests {
         assert_eq!(frame.state.as_deref(), Some("idle"));
         assert_eq!(frame.name, "otro");
         assert_eq!(frame.message_count, 3);
+    }
+
+    // ── With a copy (`/remote keep`) ─────────────────────────────────────────
+
+    /// The number the copy is written under is the server's, and only the
+    /// owner holding it may write. That is what keeps two computers from
+    /// writing the same session.
+    #[test]
+    fn only_the_current_owner_number_may_write_the_copy() {
+        let (registry, _owner) = registry_with_owner();
+        assert_eq!(registry.owner_epoch("s1"), Some(1));
+        assert!(registry.copy_epoch_is_current("s1", 1));
+
+        assert_eq!(registry.take_ownership("s1"), Some(2));
+        assert!(
+            !registry.copy_epoch_is_current("s1", 1),
+            "the owner that lost the session cannot write over it"
+        );
+        assert!(registry.copy_epoch_is_current("s1", 2));
+        assert_eq!(registry.take_ownership("s1"), Some(3));
+    }
+
+    /// A copy makes the session outlive its owner: the row stays, marked
+    /// disconnected, and the browser can still read it. Live mode keeps the
+    /// behaviour it had — the row leaves with the owner.
+    #[test]
+    fn a_copy_keeps_the_session_listed_after_its_owner_leaves() {
+        let (registry, _owner) = registry_with_owner();
+        registry.copy_stored("s1");
+
+        registry.owner_gone("s1");
+
+        assert!(!registry.knows("s1"));
+        let row = registry.list().remove(0);
+        assert_eq!(row["connected"], false);
+        assert_eq!(row["machine"], "workstation");
+
+        // The live-mode session, without a copy, still disappears.
+        let (live, _owner) = registry_with_owner();
+        live.owner_gone("s1");
+        assert!(live.list().is_empty());
+    }
+
+    /// A `.tar.zst` bundle shaped like the ones the TUI sends: `<id>/…`.
+    fn copy_bundle(session_id: &str) -> Vec<u8> {
+        use tar::{Builder, Header};
+        use zstd::stream::write::Encoder;
+
+        let mut encoder = Encoder::new(Vec::new(), 3).expect("encoder");
+        {
+            let mut tar = Builder::new(&mut encoder);
+            for (name, body) in [
+                (format!("{session_id}/conversation.jsonl"), "{\"type\":\"user\"}\n"),
+                (format!("{session_id}/assets/foto.png"), "png"),
+            ] {
+                let mut header = Header::new_gnu();
+                header.set_path(&name).expect("path");
+                header.set_size(body.len() as u64);
+                header.set_cksum();
+                tar.append(&header, body.as_bytes()).expect("append");
+            }
+            tar.finish().expect("finish");
+        }
+        encoder.finish().expect("zstd")
+    }
+
+    /// End to end with a copy: the owner uploads it, goes away, and the copy is
+    /// still in the list as an ordinary session of the server — with the
+    /// computer's name, disconnected — and a watcher can read it. Writing to it
+    /// is refused: there is nobody to write for.
+    #[tokio::test]
+    async fn the_copy_outlives_the_owner_and_is_readable_but_not_writable() {
+        let (addr, state, token, dir) = live_server().await;
+        let sessions_dir = crate::sessions_dir(&state.config);
+
+        let mut owner = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}{REMOTE_OWNER_PATH}?token={token}"
+        ))
+        .await
+        .expect("the owner connects")
+        .0;
+        send(
+            &mut owner,
+            &RemoteOwnerMessage::Announce {
+                session: info(RemoteSessionState::Working),
+            },
+        )
+        .await;
+        until(|| state.remote.knows("s1")).await;
+        // The number it must write under comes with the accepted offer.
+        let told: RemoteOwnerCommand = next_frame(&mut owner).await;
+        let epoch = match told {
+            RemoteOwnerCommand::Epoch { epoch, .. } => epoch,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(epoch, 1);
+
+        send(
+            &mut owner,
+            &RemoteOwnerMessage::Copy {
+                session_id: "s1".into(),
+                owner_epoch: epoch,
+                machine: "workstation".into(),
+                install_id: "inst-workstation".into(),
+                bundle: blazer_common::remote_session::encode_bundle(&copy_bundle("s1")),
+                messages: vec![ChatMessage::new_user("hola".into())],
+            },
+        )
+        .await;
+        until(|| state.remote.has_copy("s1")).await;
+        // The folder is where the server keeps every session: the list, the
+        // archive and the delete work on it without a second storage.
+        assert!(sessions_dir.join("s1/conversation.jsonl").is_file());
+        assert!(sessions_dir.join("s1/assets/foto.png").is_file());
+        assert!(crate::sessions::remote_copy_marker_path(&sessions_dir, "s1").is_file());
+        let _ = dir;
+
+        // The TUI goes away.
+        owner.close(None).await.expect("close");
+        drop(owner);
+        until(|| !state.remote.knows("s1")).await;
+
+        // Listed, by the ordinary listing, as a session of another computer
+        // that is not connected — and only once, not twice.
+        let response = crate::sessions::list_sessions_handler(axum::extract::State(
+            Arc::clone(&state),
+        ))
+        .await;
+        let body = axum::body::to_bytes(response.into_response().into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        let listing: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let rows: Vec<&serde_json::Value> = listing["sessions"]
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter(|row| row["id"] == "s1")
+            .collect();
+        assert_eq!(rows.len(), 1, "one row, not the disk copy and the live one");
+        assert_eq!(rows[0]["origin"], REMOTE_ORIGIN);
+        assert_eq!(rows[0]["machine"], "workstation");
+        assert_eq!(rows[0]["connected"], false);
+
+        // Readable: the watcher gets the conversation the owner left behind.
+        let mut watcher = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/ws/remote/watch/s1?token={token}"
+        ))
+        .await
+        .expect("the watcher connects to the copy")
+        .0;
+        match next_frame::<ServerMessage>(&mut watcher).await {
+            ServerMessage::SessionLoaded { session, messages } => {
+                assert_eq!(session.id, "s1");
+                assert_eq!(session.connected, Some(false));
+                assert_eq!(session.machine.as_deref(), Some("workstation"));
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].content, "hola");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // And not writable: there is no owner to carry the order to.
+        // A watcher typing into the copy.
+        let order: ClientMessage = serde_json::from_value(serde_json::json!({
+            "type": "message",
+            "content": "sigue",
+            "session_id": "s1"
+        }))
+        .expect("an ordinary order");
+        send(&mut watcher, &order).await;
+        match next_frame::<ServerMessage>(&mut watcher).await {
+            ServerMessage::Error { message, .. } => {
+                assert!(message.contains("not connected"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     // ── Over real sockets ────────────────────────────────────────────────────
@@ -920,6 +1427,9 @@ mod tests {
         )
         .await;
         until(|| state.remote.knows("s1")).await;
+        // The number this owner writes copies under comes with the offer.
+        let epoch: RemoteOwnerCommand = next_frame(&mut owner).await;
+        assert!(matches!(epoch, RemoteOwnerCommand::Epoch { .. }), "{epoch:?}");
 
         // A browser arrives. The server asks the owner for the conversation.
         let mut first = tokio_tungstenite::connect_async(format!(

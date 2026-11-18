@@ -81,6 +81,7 @@ fn build_client(token: &str) -> Result<reqwest::Client, String> {
     if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
         headers.insert(reqwest::header::AUTHORIZATION, value);
     }
+    headers.extend(crate::access::header_map());
     reqwest::Client::builder()
         .default_headers(headers)
         .build()

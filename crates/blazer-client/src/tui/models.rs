@@ -213,6 +213,13 @@ pub struct BlazerClientTomlConnection {
     /// Remote session-sync slug this project is linked to (the "git remote" for
     /// sessions). Set with `/link <slug>`; used by `/sync` to push/pull.
     pub sync_slug: Option<String>,
+    /// Cloudflare Access service-token id, for a `blazer-server` behind a
+    /// tunnel with an Access application in front. Set with
+    /// `/server access <id>`; the secret that goes with it is not here — it
+    /// lives in the credential store (`~/.blazer/auth.json`) under
+    /// `cloudflare-access`.
+    #[serde(default)]
+    pub access_client_id: Option<String>,
     /// User-declared context window per model id, for direct mode. Wins over
     /// models.dev. Empty/absent means "fall back to models.dev autodetect".
     #[serde(default)]

@@ -42,10 +42,65 @@ pub struct RemoteLink {
     url: String,
 }
 
+/// A handle that can send frames without borrowing the link: packing a session
+/// into a bundle is disk work, and it happens on its own task.
+#[derive(Clone)]
+pub struct RemoteLinkSender {
+    frames: mpsc::UnboundedSender<RemoteOwnerMessage>,
+}
+
+impl RemoteLinkSender {
+    /// The session with a copy (`/remote keep`): its folder, packed, and the
+    /// conversation the browser last saw.
+    pub fn send_copy(
+        &self,
+        session_id: &str,
+        owner_epoch: u64,
+        machine: &str,
+        install_id: &str,
+        bundle: Vec<u8>,
+        messages: Vec<ChatMessage>,
+    ) {
+        let frame = RemoteOwnerMessage::Copy {
+            session_id: session_id.to_string(),
+            owner_epoch,
+            machine: machine.to_string(),
+            install_id: install_id.to_string(),
+            bundle: blazer_common::remote_session::encode_bundle(&bundle),
+            messages,
+        };
+        let _ = self.frames.send(frame);
+    }
+}
+
+/// How the link presents itself when it opens the socket.
+///
+/// `access` is the Cloudflare Access service token: a public hostname in front
+/// of the server refuses a request that is not a browser, and this is how a
+/// program says who it is. `tls` exists for the suite, which talks to a server
+/// whose certificate no trust store knows; production leaves it `None` and
+/// gets the ordinary public roots.
+#[derive(Clone, Default)]
+pub struct LinkOptions {
+    pub access: Option<blazer_common::access::AccessToken>,
+    pub tls: Option<tokio_tungstenite::Connector>,
+}
+
 impl RemoteLink {
     /// Start the link to `server_url` (the ordinary http(s) base the TUI
     /// already talks to) with `token` (the credential `/login` minted).
     pub fn connect(server_url: &str, token: &str) -> Self {
+        Self::connect_with(
+            server_url,
+            token,
+            LinkOptions {
+                access: blazer_common::access::current(),
+                tls: None,
+            },
+        )
+    }
+
+    pub fn connect_with(server_url: &str, token: &str, options: LinkOptions) -> Self {
         let url = owner_ws_url(server_url, token);
         let (frames, frames_rx) = mpsc::unbounded_channel();
         let (commands_tx, commands) = mpsc::unbounded_channel();
@@ -55,12 +110,20 @@ impl RemoteLink {
             frames_rx,
             commands_tx,
             Arc::clone(&connected),
+            options,
         ));
         Self {
             frames,
             commands,
             connected,
             url,
+        }
+    }
+
+    /// A handle for work that must not hold the link: the copy upload.
+    pub fn sender(&self) -> RemoteLinkSender {
+        RemoteLinkSender {
+            frames: self.frames.clone(),
         }
     }
 
@@ -89,6 +152,13 @@ impl RemoteLink {
         self.send(RemoteOwnerMessage::State {
             session_id: session_id.to_string(),
             state,
+        });
+    }
+
+    pub fn set_mode(&self, session_id: &str, mode: &str) {
+        self.send(RemoteOwnerMessage::Mode {
+            session_id: session_id.to_string(),
+            mode: mode.to_string(),
         });
     }
 
@@ -159,10 +229,19 @@ fn record_offer(offered: &mut BTreeMap<String, RemoteSessionInfo>, frame: &Remot
                 info.state = *state;
             }
         }
+        RemoteOwnerMessage::Mode { session_id, mode } => {
+            if let Some(info) = offered.get_mut(session_id) {
+                info.permission_mode = mode.clone();
+            }
+        }
         RemoteOwnerMessage::Gone { session_id } => {
             offered.remove(session_id);
         }
-        RemoteOwnerMessage::Step { .. } | RemoteOwnerMessage::Snapshot { .. } => {}
+        // A copy is not part of what is replayed: what comes back after a
+        // reconnect is the offer, and the next turn uploads the copy anyway.
+        RemoteOwnerMessage::Step { .. }
+        | RemoteOwnerMessage::Snapshot { .. }
+        | RemoteOwnerMessage::Copy { .. } => {}
     }
 }
 
@@ -172,15 +251,48 @@ fn owner_frame(frame: &RemoteOwnerMessage) -> Option<WsMessage> {
         .map(|text| WsMessage::Text(text.into()))
 }
 
+/// The upgrade request: the owner's address, and the service token when one is
+/// configured.
+fn owner_request(
+    url: &str,
+    access: Option<&blazer_common::access::AccessToken>,
+) -> std::result::Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+
+    let mut request = url.into_client_request().map_err(|error| error.to_string())?;
+    for (name, value) in access.iter().flat_map(|token| token.headers()) {
+        let value = HeaderValue::from_str(&value).map_err(|error| error.to_string())?;
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| error.to_string())?;
+        request.headers_mut().insert(name, value);
+    }
+    Ok(request)
+}
+
 async fn run_link(
     url: String,
     mut frames: mpsc::UnboundedReceiver<RemoteOwnerMessage>,
     commands: mpsc::UnboundedSender<RemoteOwnerCommand>,
     connected: Arc<AtomicBool>,
+    options: LinkOptions,
 ) {
     let mut offered: BTreeMap<String, RemoteSessionInfo> = BTreeMap::new();
     loop {
-        match tokio_tungstenite::connect_async(url.as_str()).await {
+        let request = match owner_request(&url, options.access.as_ref()) {
+            Ok(request) => request,
+            Err(error) => {
+                warn!("remote link: unusable address {url}: {error}");
+                return;
+            }
+        };
+        match tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            options.tls.clone(),
+        )
+        .await
+        {
             Ok((mut socket, _)) => {
                 debug!("remote link connected to {url}");
                 connected.store(true, Ordering::SeqCst);
@@ -263,6 +375,113 @@ async fn run_link(
 mod tests {
     use super::*;
 
+    /// A public hostname answers `wss://` behind a Cloudflare Access
+    /// application, so the link has to cross TLS and say who it is: the
+    /// service token rides on the upgrade request.
+    ///
+    /// The server here is a real TLS one with a certificate of its own, which
+    /// is also why the connector is handed in: nobody's trust store knows this
+    /// certificate, and the point is the request the link presents, not the
+    /// chain.
+    #[tokio::test]
+    async fn the_link_crosses_tls_and_presents_the_service_token() {
+        use tokio_tungstenite::tungstenite::http::{Request, Response};
+        use tokio_tungstenite::Connector;
+
+        const CERT_DER: &[u8] =
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/cert.der"));
+        const CA_DER: &[u8] =
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/ca.der"));
+        const KEY_DER: &[u8] =
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tls/key.der"));
+
+        let cert = tokio_rustls::rustls::pki_types::CertificateDer::from(CERT_DER.to_vec());
+        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(KEY_DER.to_vec())
+            .expect("a private key");
+        let server_config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .expect("a server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a test port");
+        let port = listener.local_addr().expect("address").port();
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("the connection");
+            let tls = acceptor.accept(stream).await.expect("the TLS handshake");
+            let mut socket = tokio_tungstenite::accept_hdr_async(
+                tls,
+                move |request: &Request<()>, response: Response<()>| {
+                    let header = |name: &str| {
+                        request
+                            .headers()
+                            .get(name)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    let _ = seen_tx.send((
+                        header("cf-access-client-id"),
+                        header("cf-access-client-secret"),
+                    ));
+                    Ok(response)
+                },
+            )
+            .await
+            .expect("the upgrade");
+            // Keep the socket open long enough for the link to see it is up.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(300), socket.next())
+                .await;
+        });
+
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots
+            .add(tokio_rustls::rustls::pki_types::CertificateDer::from(
+                CA_DER.to_vec(),
+            ))
+            .expect("trust the test CA");
+        let client_config = tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let link = RemoteLink::connect_with(
+            &format!("https://localhost:{port}"),
+            "token",
+            LinkOptions {
+                access: Some(
+                    blazer_common::access::AccessToken::new("abc.access", "s3cr3t")
+                        .expect("both halves"),
+                ),
+                tls: Some(Connector::Rustls(std::sync::Arc::new(client_config))),
+            },
+        );
+        assert_eq!(
+            link.url(),
+            format!("wss://localhost:{port}/ws/remote/owner?token=token")
+        );
+        link.announce(RemoteSessionInfo {
+            session_id: "s1".into(),
+            title: "Arreglar el build".into(),
+            machine: "workstation".into(),
+            workspace: "/w".into(),
+            model: None,
+            permission_mode: "chat".into(),
+            install_id: "inst-workstation".into(),
+            state: RemoteSessionState::Working,
+        });
+
+        let header = tokio::time::timeout(std::time::Duration::from_secs(15), seen.recv())
+            .await
+            .expect("the TLS server saw the upgrade in time")
+            .expect("the TLS server is still running");
+        assert_eq!(header.0, "abc.access");
+        assert_eq!(header.1, "s3cr3t");
+    }
+
     /// The link talks to the same server the TUI already uses, on the socket
     /// the server opens for owners.
     #[test]
@@ -295,6 +514,8 @@ mod tests {
                     machine: "workstation".into(),
                     workspace: "/w".into(),
                     model: None,
+                    permission_mode: "chat".into(),
+                    install_id: "inst-workstation".into(),
                     state: RemoteSessionState::Working,
                 },
             },
@@ -426,6 +647,8 @@ mod tests {
             machine: "workstation".into(),
             workspace: "/w".into(),
             model: None,
+            permission_mode: "chat".into(),
+            install_id: "inst-workstation".into(),
             state: RemoteSessionState::Working,
         });
         link.step(

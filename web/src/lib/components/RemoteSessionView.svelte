@@ -46,8 +46,8 @@
     mode: 'interactive',
     get canSend() { return Boolean(view?.connected); },
     get pendingQuestion() { return view?.question?.text ?? null; },
-    send(text, _attachments, opts) {
-      if (id) sendRemoteMessage(id, text, [], opts);
+    send(text, attachments, opts) {
+      if (id) sendRemoteMessage(id, text, attachments, opts);
     },
     stop() {
       if (id) stopRemoteSession(id);
@@ -114,7 +114,7 @@
   <div class="remote-pane">
     <ChatPane
       {controller}
-      showAttachments={false}
+      showAttachments
       showTools={false}
       draftKey={`remote:${id}`}
       onapprove={(toolId: string) => approveRemoteTool(id, toolId)}

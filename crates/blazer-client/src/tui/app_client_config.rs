@@ -158,6 +158,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                         .as_ref()
                         .and_then(|cfg| cfg.reasoning_effort.clone()),
                     sync_slug: None,
+                    access_client_id: None,
                     model_context_sizes: BTreeMap::new(),
                     model_output_tokens: BTreeMap::new(),
                     preserve_reasoning: current.as_ref().and_then(|cfg| cfg.preserve_reasoning),
@@ -306,6 +307,8 @@ These extras are additive. Prefer local tools for all file and workspace operati
         mutator(connection);
         Self::apply_connection_runtime_overrides(connection);
         self.connection_snapshot = connection.clone();
+        // The service token in the config may have just changed (or gone).
+        Self::configure_access_from(connection);
         Self::save_client_toml(path, &config)?;
         Ok(path.display().to_string())
     }

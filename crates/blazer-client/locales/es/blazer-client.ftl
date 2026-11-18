@@ -348,6 +348,13 @@ cmd-server-direct-saved =  · el servidor { $url } queda guardado sin usar
 cmd-server-direct-error = No se pudo cambiar a modo directo: { $error }
 cmd-server-save-error = No se pudo guardar la dirección: { $error }
 cmd-server-next-turn =  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)
+cmd-server-access-status-off = Cloudflare Access: sin token de servicio. Si el servidor está detrás de una aplicación de Access, «/server access <client-id>» lo da de alta: el id queda en client.toml y el secreto en el almacén de claves.
+cmd-server-access-status-on = Cloudflare Access: token de servicio en uso (id { $id }). Todas las llamadas al servidor lo llevan.
+cmd-server-access-status-no-secret = Cloudflare Access: id { $id } guardado, pero falta el secreto. «/server access { $id }» lo vuelve a pedir.
+cmd-server-access-saved = Cloudflare Access: id { $id } guardado en { $path }. Escribe ahora el secreto en el campo privado; no se guarda en el toml ni se vuelve a mostrar.
+cmd-server-access-intro = Escribe o pega el secreto del token de servicio de Cloudflare Access (el que creaste con el id { $id }). Se ve como puntos.
+cmd-server-access-off = Cloudflare Access: token borrado. Las llamadas al servidor ya no lo llevan.
+cmd-server-access-error = Cloudflare Access: no se pudo guardar: { $error }
 
 # ==============================================================================
 # Model picker (app_model_picker.rs)
@@ -766,6 +773,7 @@ cmd-lang-current = Current language: { $lang }. Usage: /lang en | /lang es
 cmddesc-remote = Control remoto desde la web: /remote live | off | all | all off
 cmd-remote-status-off = Remoto: apagado. «/remote live» ofrece esta sesión; «/remote all» ofrece todas.
 cmd-remote-status-live = Remoto: esta sesión está en vivo.
+cmd-remote-status-kept = Remoto: con copia. Esta sesión se guarda en el servidor al acabar cada turno.
 cmd-remote-status-all = Ajuste global: todas las sesiones se ofrecen («/remote all off» lo quita).
 cmd-remote-status-link = Enlace: { $link } · { $url }
 cmd-remote-link-up = conectado
@@ -780,8 +788,11 @@ cmd-remote-save-failed = No pude guardar el ajuste: { $error }
 cmd-remote-no-server = No hay servidor configurado con URL y credencial («/login»): no ofrezco nada. En modo directo también funciona, si hay servidor configurado.
 cmd-remote-no-session = No hay ninguna sesión abierta.
 cmd-remote-not-owner = Esta sesión la tiene otra ventana: aquí solo se puede mirar.
-cmd-remote-keep-later = «keep» (una copia en el servidor) llegará más adelante; por ahora solo hay «live».
-cmd-remote-usage = Uso: /remote [live | off | all | all off]
+cmd-remote-now-kept = Remoto: con copia. La sesión ya sale en la web, y su copia se guarda al acabar cada turno.
+cmd-remote-copy-refused = Copia no subida: { $reason }. Se deja de subir esta sesión.
+cmd-remote-usage = Uso: /remote [live | keep | off | all | all off]
+cmd-remote-attachment-failed = No se pudo guardar el adjunto que llegó de la web: { $error }
+cmd-remote-attachment-too-big = El adjunto «{ $name }» pasa del tope de { $limit } MB y no se ha guardado. Cópialo al PC de otra forma.
 remote-untitled-session = sin título
 remote-status-live = remoto: en vivo
 remote-status-offline = remoto: sin conexión
@@ -1102,6 +1113,9 @@ help-cmd-server-detail =
     `/server` es además la familia de lo que necesita el server:
     `/server login`, `/server link`, `/server sync` y `/server workspace` hacen
     lo mismo que sus atajos.
+    `/server access <client-id>` da de alta el token de servicio de Cloudflare
+    Access, para un servidor detrás del túnel: el id se guarda en la config y
+    el secreto se escribe en un campo privado. `/server access off` lo quita.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Iniciar sesión en el blazer-server (guarda el JWT).
@@ -1171,7 +1185,7 @@ help-cmd-lang-summary = Cambiar idioma entre español e inglés.
 help-cmd-lang-detail = Cambia el idioma de la interfaz. Usa /lang en para inglés o /lang es para español.
 help-cmd-remote-title = /remote, /rem
 help-cmd-remote-summary = Seguir esta sesión desde la web, sin mover el trabajo del PC.
-help-cmd-remote-detail = /remote (o /remote live) ofrece esta sesión mientras la TUI esté abierta: la web la ve, y desde ella puedes escribir, aprobar permisos, responder y parar. /remote off deja de ofrecerla. /remote all ofrece todas las sesiones y las que abras, y se guarda en la configuración; /remote all off lo quita. «keep» (una copia en el servidor) llegará más adelante.
+help-cmd-remote-detail = /remote (o /remote live) ofrece esta sesión mientras la TUI esté abierta: la web la ve, y desde ella puedes escribir, aprobar permisos, responder y parar. /remote off deja de ofrecerla. /remote all ofrece todas las sesiones y las que abras, y se guarda en la configuración; /remote all off lo quita. «/remote keep» hace lo mismo y además guarda una copia de la sesión en el servidor al acabar cada turno, junto a las demás sesiones; al cerrar la TUI se queda ahí, en gris, y se puede leer.
 
 help-cmd-help-title = /help, /h, /?
 help-cmd-help-summary = Mostrar este modal de ayuda.

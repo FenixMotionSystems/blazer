@@ -26,11 +26,18 @@ const LABEL_HOST_CHARS: usize = 24;
 
 /// Label for a key minted by `surface` (`tui`, `fenixpad`, …) on this machine.
 pub fn client_key_label(surface: &str) -> String {
-    let install_id = crate::auth::home_dir()
-        .map(|home| load_or_create_install_id(&home.join(".blazer")))
-        .unwrap_or_default();
+    let install_id = install_id();
     let hostname = machine_hostname().unwrap_or_default();
     compose_key_label(surface, &hostname, &install_id)
+}
+
+/// This installation's id (`~/.blazer/install-id`), created the first time it
+/// is asked for. What tells two installs on the same machine apart — a copy a
+/// TUI writes says which one wrote it.
+pub fn install_id() -> String {
+    crate::auth::home_dir()
+        .map(|home| load_or_create_install_id(&home.join(".blazer")))
+        .unwrap_or_default()
 }
 
 /// The label, from its three parts. Pure, so the format can be tested without

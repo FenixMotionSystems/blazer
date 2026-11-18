@@ -1,3 +1,4 @@
+pub mod access;
 pub mod accounts;
 pub mod agentsmd;
 pub mod auth;

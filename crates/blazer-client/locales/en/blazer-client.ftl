@@ -348,6 +348,13 @@ cmd-server-direct-saved =  · server { $url } is saved and unused
 cmd-server-direct-error = Could not switch to direct mode: { $error }
 cmd-server-save-error = Could not save the address: { $error }
 cmd-server-next-turn =  ·  applies on the next turn (the run in progress keeps the previous one)
+cmd-server-access-status-off = Cloudflare Access: no service token. If the server is behind an Access application, «/server access <client-id>» sets one up: the id goes into client.toml and the secret into the credential store.
+cmd-server-access-status-on = Cloudflare Access: service token in use (id { $id }). Every call to the server carries it.
+cmd-server-access-status-no-secret = Cloudflare Access: id { $id } is saved, but the secret is missing. «/server access { $id }» asks for it again.
+cmd-server-access-saved = Cloudflare Access: id { $id } saved in { $path }. Now type the secret into the private field; it is not written to the toml and never shown again.
+cmd-server-access-intro = Type or paste the secret of the Cloudflare Access service token (the one you created with the id { $id }). It is shown as dots.
+cmd-server-access-off = Cloudflare Access: token removed. Calls to the server no longer carry it.
+cmd-server-access-error = Cloudflare Access: could not save: { $error }
 
 # ==============================================================================
 # Model picker (app_model_picker.rs)
@@ -766,6 +773,7 @@ cmd-lang-current = Current language: { $lang }. Usage: /lang en | /lang es
 cmddesc-remote = Remote control from the web: /remote live | off | all | all off
 cmd-remote-status-off = Remote: off. «/remote live» offers this session; «/remote all» offers every one.
 cmd-remote-status-live = Remote: this session is live.
+cmd-remote-status-kept = Remote: with a copy. This session is saved to the server at the end of every turn.
 cmd-remote-status-all = Global setting: every session is offered («/remote all off» clears it).
 cmd-remote-status-link = Link: { $link } · { $url }
 cmd-remote-link-up = connected
@@ -780,8 +788,11 @@ cmd-remote-save-failed = Could not save the setting: { $error }
 cmd-remote-no-server = No server configured with a URL and a credential («/login»): nothing is offered. Direct mode works too, when a server is configured.
 cmd-remote-no-session = No session is open.
 cmd-remote-not-owner = Another window owns this session: here you can only watch it.
-cmd-remote-keep-later = «keep» (a copy on the server) is still to come; for now there is only «live».
-cmd-remote-usage = Usage: /remote [live | off | all | all off]
+cmd-remote-now-kept = Remote: with a copy. The session is on the web, and its copy is saved at the end of every turn.
+cmd-remote-copy-refused = Copy not uploaded: { $reason }. This session stops being uploaded.
+cmd-remote-usage = Usage: /remote [live | keep | off | all | all off]
+cmd-remote-attachment-failed = Could not save the attachment that came from the web: { $error }
+cmd-remote-attachment-too-big = The attachment «{ $name }» is past the { $limit } MB cap and was not saved. Copy it to the PC another way.
 remote-untitled-session = untitled
 remote-status-live = remote: live
 remote-status-offline = remote: offline
@@ -1103,6 +1114,9 @@ help-cmd-server-detail =
     `/server` is also the family of what needs the server: `/server login`,
     `/server link`, `/server sync` and `/server workspace` do the same as their
     shortcuts.
+    `/server access <client-id>` sets up the Cloudflare Access service token,
+    for a server behind the tunnel: the id is saved to the config and the
+    secret is typed into a private field. `/server access off` removes it.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Log in to blazer-server (saves the JWT).
@@ -1172,7 +1186,7 @@ help-cmd-lang-summary = Switch language between English and Spanish.
 help-cmd-lang-detail = Changes the UI language. Use /lang en for English or /lang es for Spanish.
 help-cmd-remote-title = /remote, /rem
 help-cmd-remote-summary = Follow this session from the web, without moving the work off the PC.
-help-cmd-remote-detail = /remote (or /remote live) offers this session while the TUI is open: the web sees it, and from there you can type, approve permissions, answer and stop. /remote off stops offering it. /remote all offers every session and every one you open, and is saved to the config; /remote all off clears it. «keep» (a copy on the server) is still to come.
+help-cmd-remote-detail = /remote (or /remote live) offers this session while the TUI is open: the web sees it, and from there you can type, approve permissions, answer and stop. /remote off stops offering it. /remote all offers every session and every one you open, and is saved to the config; /remote all off clears it. «/remote keep» does the same and also saves a copy of the session to the server at the end of every turn, next to the other sessions; when the TUI closes it stays there, greyed out, and can be read.
 
 help-cmd-help-title = /help, /h, /?
 help-cmd-help-summary = Show this help modal.

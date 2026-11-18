@@ -227,6 +227,9 @@ impl App {
                 Some(url) => self.connect_to_server(&url),
                 None => crate::tui::i18n::t_simple(&self.lang, "cmd-server-no-url").to_string(),
             },
+            // `access` is the Cloudflare Access service token: the id as an
+            // argument, the secret in the masked field it opens.
+            Some("access") => self.server_access_command(&args[1..]),
             Some("direct") | Some("off") | Some("disable") => {
                 match self.update_client_connection(|connection| {
                     connection.mode = Some("direct".into());

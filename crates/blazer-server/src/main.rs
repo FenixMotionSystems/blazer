@@ -4894,6 +4894,9 @@ mod project_root_tests {
 
         let mut config = crate::config::Config::default();
         config.storage.worktrees_dir = worktrees_dir.to_string_lossy().into_owned();
+        // Sessions too: a test that writes one (a remote copy, an import) must
+        // not land in `./data/sessions` under the crate, where the next test
+        // can see it.
         config.storage.sessions_dir = worktrees_dir
             .join("sessions")
             .to_string_lossy()
