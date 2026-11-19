@@ -33,6 +33,8 @@ to be promoted here later, not copies of the internal plans.
 
 ## Reference
 
+- `contributions-welcome.md` — ideas we would welcome as contributions but do not plan to build
+
 - `audit-2026-06-17.md` — security audit record
 
 ## Power users
