@@ -7,7 +7,7 @@ use axum::{
     Json,
 };
 use blazer_common::llm::{
-    create_provider, load_direct_provider_catalog, ChatInput, ChatMessage as LlmChatMessage,
+    create_provider, load_provider_catalog_templates, ChatInput, ChatMessage as LlmChatMessage,
     StreamEvent,
 };
 use blazer_common::ToolType;
@@ -490,7 +490,11 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
 
 pub(crate) async fn provider_catalog_handler() -> impl IntoResponse {
     let anchor = std::env::current_dir().ok();
-    let providers = load_direct_provider_catalog(anchor.as_deref());
+    // Templates, not the merged catalog: this endpoint feeds the "add provider"
+    // form, and a provider the user already configured belongs to "Mis
+    // providers". Serving the merge here listed an id they had typed as a
+    // second template next to the real one.
+    let providers = load_provider_catalog_templates(anchor.as_deref());
     axum::Json(serde_json::json!({ "providers": providers }))
 }
 

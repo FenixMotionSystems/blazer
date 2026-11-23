@@ -11,6 +11,7 @@
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import ChatGptLinkSection from './ChatGptLinkSection.svelte';
   import { filterProviders, type ProviderSearchEntry } from '$lib/providerSearch';
+  import { browseCatalog } from '$lib/providerCatalog';
   import type { BackendProvider } from '$lib/types';
 
   const copy = $derived(copyFor(app.locale));
@@ -48,7 +49,7 @@
     })),
   );
 
-  const catalogResult = $derived(filterProviders(catalogEntries, catalogFilter));
+  const catalogResult = $derived(browseCatalog(catalogEntries, configuredEntries, catalogFilter));
 
   function labelFor(entry: ProviderSearchEntry): string {
     return entry.label || entry.id;
@@ -319,17 +320,27 @@
         </div>
       {/if}
       <div class="catalog-list">
-        {#each catalogResult.matches as entry (entry.id)}
+        {#each catalogResult.rows as entry (entry.id)}
           <button class="catalog-row" type="button" onclick={() => applyNewProviderTemplate(entry.id)}>
             <ProviderLogo id={entry.id} size={16} />
             <span class="catalog-name">{labelFor(entry)}</span>
             <span class="catalog-id">{entry.id}</span>
           </button>
         {/each}
-        {#if catalogResult.matches.length === 0 && !catalogResult.error}
+        {#if catalogResult.rows.length === 0 && !catalogResult.error && catalogResult.alreadyAdded.length === 0}
           <div class="conn-status">{copy.noProviderMatches}</div>
         {/if}
       </div>
+      <!-- What the search found is already configured: say where it lives
+           instead of offering to add it a second time. -->
+      {#if catalogResult.alreadyAdded.length > 0}
+        <div class="hint-box">
+          {copy.catalogAlreadyAdded.replace(
+            '{ids}',
+            catalogResult.alreadyAdded.map((entry) => entry.id).join(', '),
+          )}
+        </div>
+      {/if}
     </div>
 
     <div class="field">

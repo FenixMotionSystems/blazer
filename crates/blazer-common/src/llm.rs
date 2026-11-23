@@ -1757,6 +1757,27 @@ fn entry_has_available_key(entry: &DirectProviderCatalogEntry) -> bool {
             .is_some_and(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()))
 }
 
+/// The catalogue a picker browses to *add* a provider: the templates Blazer
+/// knows (its own seeds and models.dev), minus every id the user already
+/// declared in a providers file.
+///
+/// `build_direct_provider_catalog` merges the user's own entries on purpose —
+/// resolving a configured provider by id needs them — but that merge must not
+/// feed a list whose job is offering *new* endpoints. It did: the web form
+/// listed the id somebody typed (`mistral-1`) as a second template next to the
+/// real `Mistral`, so clicking it offered to add what already existed. The
+/// configured provider keeps its row in "Mis providers"; here it is not a
+/// template.
+pub fn load_provider_catalog_templates(
+    anchor: Option<&Path>,
+) -> Vec<DirectProviderCatalogEntry> {
+    let declared = declared_provider_ids(anchor);
+    load_direct_provider_catalog(anchor)
+        .into_iter()
+        .filter(|entry| !declared.contains(&entry.id))
+        .collect()
+}
+
 /// The providers this machine can actually dial: those declared in its own
 /// providers files, plus any that already have a key available. models.dev
 /// describes the world — `morph` is in it whether or not the user has an
@@ -4895,6 +4916,75 @@ mod openai_compat_tests {
             .find(|entry| entry.id == "opencode-go")
             .unwrap();
         assert_eq!(entry.models, vec!["deepseek-v4.1-flash".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The "add provider" form listed the id someone had typed (`mistral-1`)
+    /// as a second template next to the real models.dev `Mistral`, because the
+    /// endpoint it reads served the merged catalog. Resolving a configured
+    /// provider by id still needs the merge; offering it as a *template* does
+    /// not — the provider already has its row in "Mis providers".
+    #[test]
+    fn the_template_catalog_does_not_offer_the_users_own_ids() {
+        let _env = lock_catalog_env();
+        let dir = std::env::temp_dir().join(format!(
+            "blazer-catalog-templates-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let blazer_dir = dir.join(".blazer");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        std::fs::write(
+            blazer_dir.join("providers.json"),
+            r#"{"providers": [{
+                "id": "mistral-1",
+                "label": "Mistral-1",
+                "baseUrl": "https://api.mistral.ai/v1",
+                "defaultModel": "mistral-large-latest"
+            }]}"#,
+        )
+        .unwrap();
+
+        // A temporary HOME, so the real ~/.blazer/providers.json (this
+        // developer's own providers) does not answer the question for the
+        // test. Restored even if an assertion below fails.
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("HOME", home),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let previous_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        let _guard = HomeGuard(previous_home);
+
+        let templates = load_provider_catalog_templates(Some(&dir));
+        let ids: Vec<&str> = templates.iter().map(|entry| entry.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"mistral-1"),
+            "a provider the user already configured is not a template: {ids:?}"
+        );
+        // The real template survives: what goes is the user's own id, not
+        // models.dev's entry.
+        assert!(
+            ids.contains(&"mistral"),
+            "models.dev's Mistral is still a template: {ids:?}"
+        );
+
+        // The merged catalog keeps the user's entry, because resolving a
+        // configured provider by id goes through it.
+        let merged = load_direct_provider_catalog(Some(&dir));
+        assert!(
+            merged.iter().any(|entry| entry.id == "mistral-1"),
+            "the merged catalog still resolves the provider the user configured"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
