@@ -4,9 +4,18 @@
   import {
     DIRECT_PROVIDER_PRESETS,
     addBackendProvider,
+    checkProviderModels,
     conn,
     removeProvider,
   } from '$lib/stores/connection.svelte';
+  import {
+    addProviderAndCheck,
+    cancelModelChecks,
+    removeProviderById,
+    type AddProviderFormState,
+    type ProviderActionLabels,
+    type RemoveProviderState,
+  } from '$lib/providerActions';
   import ProviderLogo from '../ProviderLogo.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import ChatGptLinkSection from './ChatGptLinkSection.svelte';
@@ -14,6 +23,27 @@
   import type { BackendProvider } from '$lib/types';
 
   const copy = $derived(copyFor(app.locale));
+
+  // Saving and checking live in `$lib/providerActions`: here we only hold the
+  // state it writes to and the buttons that start it.
+  const providerActions = {
+    addProvider: addBackendProvider,
+    removeProvider,
+    refreshModels: checkProviderModels,
+  };
+
+  const addForm = $state<AddProviderFormState>({
+    busy: false,
+    tone: 'idle',
+    message: '',
+    warnings: {},
+  });
+
+  const removal = $state<RemoveProviderState>({ busyId: null, tone: 'idle', message: '' });
+
+  // Closing the modal drops the model-list checks still in flight. The save is
+  // never cancelled, so a provider added just before the ✕ is still there.
+  $effect(() => () => cancelModelChecks());
 
   // Both provider lists are the same catalogue seen from two sides, so both are
   // filtered with the same rules the TUI picker uses (`providerSearch.ts`).
@@ -71,9 +101,6 @@
     return map;
   });
 
-  let newProviderBusy = $state(false);
-  let newProviderMsg = $state('');
-  let newProviderMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
   let newProviderId = $state('');
   let newProviderLabel = $state('');
   let newProviderBaseUrl = $state('http://localhost:11434/v1');
@@ -86,33 +113,25 @@
   let newProviderAudio = $state(false);
   let newProviderVideo = $state(false);
 
-  let removeBusy = $state(false);
-  let removeMsg = $state('');
-  let removeMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
+  function providerLabels(): ProviderActionLabels {
+    return {
+      saved: copy.providerAdded,
+      modelCheckFailed: copy.providerModelsCheckFailed,
+      disconnected: copy.providerDisconnected,
+    };
+  }
 
   function confirmRemove(id: string) {
     confirmModal(copy.disconnect + ' ' + id + '?', () => void executeRemove(id));
   }
 
   async function executeRemove(id: string) {
-    removeBusy = true;
-    removeMsg = '';
-    removeMsgKind = 'idle';
-    try {
-      await removeProvider(id);
-      removeMsg = `${copy.providerDisconnected}: '${id}'`;
-      removeMsgKind = 'ok';
-    } catch (error) {
-      removeMsg = (error as Error).message;
-      removeMsgKind = 'error';
-    } finally {
-      removeBusy = false;
-    }
+    await removeProviderById(providerActions, removal, id, providerLabels());
   }
 
   function applyNewProviderTemplate(template: 'blank-local' | 'blank-lan' | 'blank-cloud' | string) {
-    newProviderMsg = '';
-    newProviderMsgKind = 'idle';
+    addForm.message = '';
+    addForm.tone = 'idle';
     newProviderApiKey = '';
 
     if (template === 'blank-local') {
@@ -177,33 +196,34 @@
     const baseUrl = newProviderBaseUrl.trim();
     const model = newProviderModel.trim();
 
-    newProviderMsg = '';
-    newProviderMsgKind = 'idle';
+    addForm.message = '';
+    addForm.tone = 'idle';
 
     if (!providerId) {
-      newProviderMsg = 'El ID del provider es obligatorio';
-      newProviderMsgKind = 'error';
+      addForm.message = copy.providerIdRequired;
+      addForm.tone = 'error';
       return;
     }
     if (conn.backend?.providers.some((provider) => provider.id === providerId && provider.configured !== false)) {
-      newProviderMsg = `Ya existe un provider con ID '${providerId}'`;
-      newProviderMsgKind = 'error';
+      addForm.message = copy.providerIdExists;
+      addForm.tone = 'error';
       return;
     }
     if (!baseUrl) {
-      newProviderMsg = 'La URL base es obligatoria';
-      newProviderMsgKind = 'error';
+      addForm.message = copy.baseUrlRequired;
+      addForm.tone = 'error';
       return;
     }
     if (!model) {
-      newProviderMsg = 'El modelo inicial es obligatorio';
-      newProviderMsgKind = 'error';
+      addForm.message = copy.initialModelRequired;
+      addForm.tone = 'error';
       return;
     }
 
-    newProviderBusy = true;
-    try {
-      await addBackendProvider({
+    const { saved } = await addProviderAndCheck(
+      providerActions,
+      addForm,
+      {
         id: providerId,
         label: newProviderLabel.trim() || undefined,
         provider: newProviderEngine.trim() || (/anthropic|claude/i.test(baseUrl) ? 'anthropic_compat' : 'openai_compat'),
@@ -214,19 +234,15 @@
         visionSupported: newProviderVision,
         audioSupported: newProviderAudio,
         videoSupported: newProviderVideo,
-      });
-      newProviderMsg = 'Provider añadido y activado';
-      newProviderMsgKind = 'ok';
-      newProviderApiKey = '';
-      newProviderVision = false;
-      newProviderAudio = false;
-      newProviderVideo = false;
-    } catch (error) {
-      newProviderMsg = (error as Error).message;
-      newProviderMsgKind = 'error';
-    } finally {
-      newProviderBusy = false;
-    }
+      },
+      providerLabels(),
+    );
+
+    if (!saved) return;
+    newProviderApiKey = '';
+    newProviderVision = false;
+    newProviderAudio = false;
+    newProviderVideo = false;
   }
 </script>
 
@@ -261,10 +277,18 @@
                 {/if}
               </div>
               <div class="prov-endpoint">{entry.provider.baseUrl}</div>
+              {#if addForm.warnings[entry.id]}
+                <div class="prov-warning">{addForm.warnings[entry.id]}</div>
+              {/if}
             </div>
           </div>
-          <button class="btn-danger" type="button" onclick={() => confirmRemove(entry.id)}>
-            {copy.disconnect}
+          <button
+            class="btn-danger"
+            type="button"
+            disabled={removal.busyId !== null}
+            onclick={() => confirmRemove(entry.id)}
+          >
+            {removal.busyId === entry.id ? copy.removing : copy.disconnect}
           </button>
         </div>
       {/each}
@@ -272,9 +296,9 @@
         <div class="conn-status">{copy.noProviderMatches}</div>
       {/if}
     </div>
-    {#if removeMsg}
-      <div class="conn-status" class:s-ok={removeMsgKind === 'ok'} class:s-err={removeMsgKind === 'error'}>
-        {removeMsg}
+    {#if removal.message}
+      <div class="conn-status" class:s-ok={removal.tone === 'ok'} class:s-err={removal.tone === 'error'}>
+        {removal.message}
       </div>
     {/if}
   {:else}
@@ -450,15 +474,15 @@
         class="test-btn primary"
         type="button"
         onclick={createBackendProvider}
-        disabled={newProviderBusy}
+        disabled={addForm.busy}
       >
-        {newProviderBusy ? copy.adding : copy.addProvider}
+        {addForm.busy ? copy.adding : copy.addProvider}
       </button>
     </div>
 
-    {#if newProviderMsg}
-      <div class="conn-status" class:s-ok={newProviderMsgKind === 'ok'} class:s-err={newProviderMsgKind === 'error'}>
-        {newProviderMsg}
+    {#if addForm.message}
+      <div class="conn-status" class:s-ok={addForm.tone === 'ok'} class:s-err={addForm.tone === 'error'}>
+        {addForm.message}
       </div>
     {/if}
   {:else}
@@ -468,6 +492,15 @@
 
 <style>
   .prov-id-cell { display: flex; align-items: center; gap: 10px; }
+  /* The model list is a side check, not a blocker: it reads as a footnote of
+     that provider's row, and it wraps instead of pushing the row wide. */
+  .prov-warning {
+    margin-top: 3px;
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--yellow);
+    overflow-wrap: anywhere;
+  }
   .check-row {
     display: flex;
     align-items: center;
