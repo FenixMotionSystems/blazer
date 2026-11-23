@@ -696,6 +696,10 @@ export async function removeProvider(id: string): Promise<void> {
   // disappear. Removing a provider can drop roles (coder, fim, vision), so the
   // flags are refreshed behind the form, not in front of it.
   void refreshCapabilities();
+  // The catalog is served without the ids the user has configured, so a
+  // removal gives an id back to it. `probeServer` was the only caller of this,
+  // and without it the "Catálogo" would miss that template until a reload.
+  void refreshProviderCatalog().catch(() => {});
 }
 
 export async function removeBackendModel(providerId: string, model: string): Promise<void> {
