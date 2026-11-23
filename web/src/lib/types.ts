@@ -83,11 +83,20 @@ export interface BackendProvider {
   /** Per-model origin of the metadata when it was gap-filled from another provider's
    *  catalog entry (model id → "xiaomi/mimo-v2.6-pro"). Absent for own/no data. */
   modelMetadataSource?: Record<string, string>;
-  /** Per-model capabilities (model id → vision|tools|audio|reasoning). The server does
-   *  not send this yet; the model picker shows it as soon as it does. */
+  /** Per-model capabilities (model id → vision|audio|video|tools|reasoning), as the
+   *  server resolves them from the model's catalogue entry, its published
+   *  `/v1/model/info` or a hand-written override. Absent when nobody describes
+   *  the model. */
   modelCapabilities?: Record<string, string[]>;
-  /** Per-model price in USD per million tokens. Not sent by the server yet. */
+  /** Per-model price in USD per million tokens, the same one the spending ledger
+   *  charges with. Absent when nobody publishes one (local endpoints, a provider
+   *  models.dev does not know). */
   modelPricing?: Record<string, { input?: number; output?: number }>;
+  /** Every advertised model's resolved kind (`chat`, `image`, `video`, `speech`,
+   *  `embedding`) — catalogue entry, override or built-in default. Note that
+   *  `chat` is also what a model nobody describes resolves to, so the model
+   *  picker only trusts a non-chat value here. */
+  modelTypes?: Record<string, string>;
 }
 
 export interface BackendState {

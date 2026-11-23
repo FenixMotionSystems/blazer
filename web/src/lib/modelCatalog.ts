@@ -1,5 +1,6 @@
-// Lógica pura del modal de modelos: filas con sus datos, búsqueda por texto y
-// por capacidad, y formato de contexto y precio. Sin Svelte para poder probarla.
+// Lógica pura del modal de modelos: filas con sus datos, qué modelos pueden
+// charlar, búsqueda por texto y por capacidad, y formato de contexto y precio.
+// Sin Svelte para poder probarla.
 
 import type { ModelRef } from '$lib/modelFavorites';
 import { sameModel } from '$lib/modelFavorites';
@@ -36,12 +37,92 @@ export interface ModelRow {
   id: string;
   /** De dónde salen los datos del modelo; vacío si el servidor no lo dice. */
   source: string;
+  /** Qué es el modelo. Solo `chat` puede sostener una conversación. */
+  kind: ListedKind;
   capabilities: Capability[];
   context?: number;
   price?: ModelPrice;
 }
 
-/** Lo que el servidor manda por proveedor y que el modal puede usar. Todo opcional. */
+/**
+ * What a listed model is, as far as picking the model for a chat goes. The
+ * server's `ModelKind` (`chat`, `image`, `video`, `speech`, `embedding`) is the
+ * base; OCR, moderation and transcription are split out because they are what
+ * the picker must hide and the catalogue files them as `chat` (text in, text
+ * out), so a non-chat kind from the server would not catch them.
+ */
+export type ListedKind =
+  | 'chat'
+  | 'image'
+  | 'video'
+  | 'speech'
+  | 'embedding'
+  | 'ocr'
+  | 'moderation'
+  | 'transcription';
+
+/** The kinds the server can name. Everything else falls to the name. */
+const DECLARED_NON_CHAT: readonly string[] = ['image', 'video', 'speech', 'embedding'];
+
+/**
+ * Last resort: the model's own name, for the models nobody describes. Hiding a
+ * model that CAN chat is the mistake this list must never make, so it holds
+ * only families whose names cannot be anything else — no generic words like
+ * "audio", "code" or "image". Tokens are matched whole (the id is split on
+ * `-`, `_`, `.`, `/`, `:` and spaces) and a token may extend the pattern
+ * (`embed` covers `embeddings`); `fragments` catch families whose names carry a
+ * separator inside them (`dall-e-3`).
+ */
+const NON_CHAT_TOKENS: ReadonlyArray<readonly [ListedKind, readonly string[]]> = [
+  ['embedding', ['embed', 'embedding', 'bge', 'gte', 'voyage', 'e5']],
+  ['ocr', ['ocr']],
+  ['moderation', ['moderation']],
+  ['speech', ['tts', 'playht', 'speech']],
+  ['transcription', ['transcribe', 'transcription', 'whisper', 'stt']],
+  ['image', ['dalle', 'sdxl', 'flux', 'imagen', 'seedream']],
+  ['video', ['sora', 'veo', 'kling', 'runway', 'seedance', 'hailuo']],
+];
+
+const NON_CHAT_FRAGMENTS: ReadonlyArray<readonly [ListedKind, readonly string[]]> = [
+  ['image', ['dall-e', 'stable-diffusion', 'gpt-image']],
+];
+
+/** The kind a model's name points at, or `chat` when it names nothing. */
+function kindFromName(model: string): ListedKind {
+  const id = model.toLowerCase();
+  const tokens = id.split(/[^a-z0-9]+/).filter(Boolean);
+  for (const [kind, patterns] of NON_CHAT_TOKENS) {
+    if (patterns.some((pattern) => tokens.some((token) => token === pattern || token.startsWith(pattern)))) {
+      return kind;
+    }
+  }
+  for (const [kind, patterns] of NON_CHAT_FRAGMENTS) {
+    if (patterns.some((pattern) => id.includes(pattern))) return kind;
+  }
+  return 'chat';
+}
+
+/**
+ * What `model` is, trusting whoever knows it best: a non-chat kind the server
+ * resolved (a hand-written override or the catalogue) is authoritative, and so
+ * is a capability only a chat model has. `chat` from the server is NOT: it is
+ * also what a model nobody describes resolves to, which is exactly when the
+ * name has to answer.
+ */
+export function listedKind(
+  model: string,
+  options: { declared?: string | null; capabilities?: readonly string[] } = {},
+): ListedKind {
+  const declared = options.declared?.trim().toLowerCase();
+  if (declared && DECLARED_NON_CHAT.includes(declared)) return declared as ListedKind;
+  // No embedding, OCR, moderation or voice model calls tools or reasons.
+  const capabilities = options.capabilities ?? [];
+  if (capabilities.includes('tools') || capabilities.includes('reasoning')) return 'chat';
+  return kindFromName(model);
+}
+
+/** Lo que el servidor manda por proveedor y que el modal puede usar. Todo
+ *  opcional. */
 export interface ProviderModelData {
   id: string;
   label?: string;
@@ -51,6 +132,7 @@ export interface ProviderModelData {
   modelMetadataSource?: Record<string, string>;
   modelCapabilities?: Record<string, string[]>;
   modelPricing?: Record<string, ModelPrice>;
+  modelTypes?: Record<string, string>;
 }
 
 const KNOWN_CAPABILITIES = Object.keys(CAPABILITY_LABELS) as Capability[];
@@ -59,11 +141,18 @@ export function normalizeText(value: string): string {
   return value.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
 }
 
+/**
+ * One row per model. Every number comes from THIS provider and only this one:
+ * `source` may name another provider's catalogue entry (the server gap-fills
+ * from it), but borrowing that entry's capabilities or context when this
+ * provider has none would describe a different endpoint. No data is «—», which
+ * is honest, and a chat model stays pickable either way.
+ */
 export function buildRow(provider: ProviderModelData, model: string): ModelRow {
-  const declared = (provider.modelCapabilities?.[model] ?? []).filter((c): c is Capability =>
+  const declaredCapabilities = provider.modelCapabilities?.[model] ?? [];
+  const capabilities = declaredCapabilities.filter((c): c is Capability =>
     (KNOWN_CAPABILITIES as string[]).includes(c),
   );
-  const capabilities = [...declared];
   // El servidor solo dice si el modelo activo del proveedor ve imágenes.
   if (provider.visionSupported && provider.activeModel === model && !capabilities.includes('vision')) {
     capabilities.unshift('vision');
@@ -74,10 +163,24 @@ export function buildRow(provider: ProviderModelData, model: string): ModelRow {
     providerLabel: provider.label || provider.id,
     id: model,
     source: provider.modelMetadataSource?.[model] ?? '',
+    kind: listedKind(model, {
+      declared: provider.modelTypes?.[model],
+      capabilities: declaredCapabilities,
+    }),
     capabilities,
     context: typeof context === 'number' && context > 0 ? context : undefined,
     price: provider.modelPricing?.[model],
   };
+}
+
+/** Las filas con las que se puede charlar: las únicas que el modal enseña. */
+export function chatModelRows(rows: ModelRow[]): ModelRow[] {
+  return rows.filter((row) => row.kind === 'chat');
+}
+
+/** La lista que dibuja el modal: solo las de chat, o todas si se piden todas. */
+export function visibleModelRows(rows: ModelRow[], showAll: boolean): ModelRow[] {
+  return showAll ? rows : chatModelRows(rows);
 }
 
 /** Capacidad a la que apunta una palabra de búsqueda, si es una. */
