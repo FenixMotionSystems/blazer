@@ -1542,7 +1542,7 @@ impl App {
                         }
                         self.status = AppStatus::Ready;
                     }
-                    Ok(crate::agents_proto::Response::Error { message }) => {
+                    Ok(crate::agents_proto::Response::Error { message, .. }) => {
                         self.status = AppStatus::Error(message);
                     }
                     Ok(_) => {

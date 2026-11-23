@@ -75,7 +75,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
             );
             (name, session_id)
         }
-        Response::Error { message } => return Err(anyhow!(message)),
+        Response::Error { message, .. } => return Err(anyhow!(message)),
         other => return Err(anyhow!("respuesta inesperada del anfitrión: {other:?}")),
     };
     let _ = session_id;
@@ -112,7 +112,7 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
             Response::Trace { record } if options.output == "jsonl" && record.agent == name => {
                 println!("{}", serde_json::to_string(&record)?);
             }
-            Response::Error { message } => {
+            Response::Error { message, .. } => {
                 eprintln!("{message}");
                 return Ok(1);
             }
@@ -165,7 +165,7 @@ async fn maybe_answer(
                     reason: decision.1,
                     answer: decision.2,
                 };
-                if let Response::Error { message } = host::request(paths, &reply).await? {
+                if let Response::Error { message, .. } = host::request(paths, &reply).await? {
                     eprintln!("{message}");
                 }
             }
@@ -197,7 +197,7 @@ async fn maybe_answer(
                     reason: None,
                     answer: Some(answer),
                 };
-                if let Response::Error { message } = host::request(paths, &reply).await? {
+                if let Response::Error { message, .. } = host::request(paths, &reply).await? {
                     eprintln!("{message}");
                 }
             }
