@@ -1,5 +1,7 @@
 import type { BackendState, ServerCapabilities, ConnectionConfig } from '$lib/types';
 import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
+import { snapshotFromAddProviderBody } from '$lib/providerActions';
+import { refreshCapabilitiesQuietly } from '$lib/serverCapabilities';
 import { migrateLegacyServerUrl, pickServerUrl } from '$lib/serverUrl';
 import { streamLimitsFor, type StreamLimits } from '$lib/streamGuard';
 
@@ -601,11 +603,76 @@ export async function addBackendProvider(input: {
   });
 
   if (!res.ok) throw new Error(await httpErrorMessage(res));
+  const body = await res.json() as (Partial<BackendState> & { state?: BackendState | null; error?: string });
+  if (body.error) throw new Error(body.error);
+  const snapshot = snapshotFromAddProviderBody<BackendState>(body);
+  if (!snapshot) {
+    // An add always answers a snapshot; if it did not, read the real one
+    // rather than leave `conn.backend` half-built. Bounded by its own 5 s.
+    await fetchBackendState();
+    return;
+  }
+  conn.backend = snapshot;
+  persistServerSelectionFromBackend(snapshot);
+  // No `probeServer()` here: saving is not checking. It used to chain
+  // `/api/capabilities` + `/api/provider-catalog` + `/api/backend` (up to 15 s
+  // more) behind a save that had already succeeded, and the form sat on
+  // "Añadiendo…" for all of it. The model list is asked for separately, by
+  // `checkProviderModels`; the capability flags follow on their own, unawaited
+  // and only able to write `conn.caps`.
+  void refreshCapabilities();
+}
+
+/**
+ * The capability flags, on their own.
+ *
+ * Saving or removing a provider changes what the server can do, so `conn.caps`
+ * has to be asked for again — but it is asked for in the background, by a
+ * function that writes `conn.caps` and nothing else. It must not touch
+ * `conn.status` (a failed refresh would put the whole connection in error) nor
+ * `conn.backend` (it would wipe a provider list that is already correct).
+ */
+export async function refreshCapabilities(): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return;
+
+  await refreshCapabilitiesQuietly({
+    fetchCaps: async (signal) => {
+      const res = await serverFetch(`${baseUrl}/api/capabilities`, { signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    },
+    apply: (caps) => {
+      conn.caps = caps;
+    },
+  });
+}
+
+/**
+ * The model list of a provider, on demand and cancelable.
+ *
+ * Separate from the save on purpose: this is the request that can take long
+ * (the provider answers `/models` through the server's 15 s budget), so a
+ * failure here is a warning next to that provider, never a busy form. The
+ * signal lets the settings modal drop it when it closes.
+ */
+export async function checkProviderModels(providerId: string, signal?: AbortSignal): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return;
+
+  const res = await serverFetch(`${baseUrl}/api/backend/refresh-models`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ providerId }),
+    // The caller brings its own deadline; this is the backstop for a signal-less call.
+    signal: signal ?? AbortSignal.timeout(15000),
+  });
+
+  if (!res.ok) throw new Error(await httpErrorMessage(res));
   const data = await res.json() as BackendState & { error?: string };
   if (data.error) throw new Error(data.error);
   conn.backend = data;
   persistServerSelectionFromBackend(data);
-  await probeServer();
 }
 
 export async function removeProvider(id: string): Promise<void> {
@@ -619,12 +686,20 @@ export async function removeProvider(id: string): Promise<void> {
     signal: AbortSignal.timeout(10000),
   });
 
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await httpErrorMessage(res));
   const data = await res.json() as BackendState & { error?: string };
   if (data.error) throw new Error(data.error);
   conn.backend = data;
   persistServerSelectionFromBackend(data);
-  await probeServer();
+  // Same as the add path: no `await probeServer()`. The snapshot is already
+  // what the list renders, and the probe only made the row take seconds to
+  // disappear. Removing a provider can drop roles (coder, fim, vision), so the
+  // flags are refreshed behind the form, not in front of it.
+  void refreshCapabilities();
+  // The catalog is served without the ids the user has configured, so a
+  // removal gives an id back to it. `probeServer` was the only caller of this,
+  // and without it the "Catálogo" would miss that template until a reload.
+  void refreshProviderCatalog().catch(() => {});
 }
 
 export async function removeBackendModel(providerId: string, model: string): Promise<void> {
