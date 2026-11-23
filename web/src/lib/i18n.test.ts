@@ -1,0 +1,105 @@
+import { describe, expect, test } from 'bun:test';
+import { I18N } from './i18n';
+
+const ES = I18N.es as Record<string, string>;
+const EN = I18N.en as Record<string, string>;
+
+/**
+ * Keys whose Spanish value is legitimately the same as the English one.
+ *
+ * An entry here is a promise that the value cannot be translated, never a way
+ * to silence an untranslated string: when Spanish has a word for it, the fix
+ * is to translate the copy, not to add a line below.
+ *
+ * Entries pin the exact value on purpose. A key allowlisted as 'Chat' does not
+ * let that key drift later to another identical value, and an entry that stops
+ * being identical (because someone translated it, or English moved) is reported
+ * as stale so the list cannot grow by inertia.
+ */
+const IDENTICAL_BY_DESIGN: Record<string, string> = {
+  // Product names, the remote helper binary and model vendors: they are the
+  // reference, so they read the same in both languages.
+  blazer: 'Blazer',
+  blazerRemote: 'blazer-remote',
+  engineOllama: 'Ollama',
+  engineLlamacpp: 'llama.cpp',
+  engineLmStudio: 'LM Studio',
+  engineOpenRouter: 'OpenRouter',
+  // Network technology names, not words: LAN stays LAN and Tailscale is a brand.
+  lanTailscale: 'LAN / Tailscale',
+  sourceLan: 'LAN / Tailscale',
+  // A shell command the reader copies verbatim; translating it would break it.
+  permissionsPlaceholder: 'bash(git push*)',
+  // Spanish words the dictionary spells exactly the same way, plus the YOLO
+  // acronym the es block already uses for that permission mode.
+  chat: 'Chat',
+  remoteModeChat: 'Chat',
+  remoteModePlan: 'Plan',
+  remoteModeYolo: 'YOLO',
+  remoteModeAuto: 'Auto',
+  reasoningEffortAuto: 'Auto',
+  no: 'No',
+  modelDataNo: 'no',
+  modelDataAudio: 'Audio',
+  pipelineError: 'error',
+  toggleerror: 'error',
+  spendTotal: 'Total',
+  // Technical vocabulary the es block already uses in its own sentences, so
+  // translating it only here would contradict the copy around it.
+  coder: 'Coder', // "El coder no está disponible en este servidor."
+  apiKey: 'API key', // "El modo directo guarda la API key…"
+  apiKeys: 'API keys', // "…para gestionar API keys."
+  endpoint: 'Endpoint', // "Sin endpoint", "a qué endpoint apunta"
+  engine: 'Engine', // "Engine / protocolo"
+  providers: 'Providers', // "Mis providers", "No hay providers configurados"
+  spendTokens: 'Tokens', // "{before} → {after} tokens"
+  sourceCloud: 'Cloud', // "un modelo cloud potente", "local, LAN/Tailscale o cloud"
+  routing: 'Routing', // "Routing de Visión y OCR"
+  canvas: 'Canvas', // "Canvas — editor en vivo con preview"
+  canvasEmptyTitle: 'Canvas',
+};
+
+/** Keys whose Spanish value is still the English copy and are not justified. */
+function untranslatedKeys(): string[] {
+  return Object.keys(ES)
+    .filter((key) => key in EN && ES[key] === EN[key] && !(key in IDENTICAL_BY_DESIGN))
+    .map((key) => `${key}: ${JSON.stringify(ES[key])}`);
+}
+
+describe('i18n', () => {
+  test('es and en expose the same keys', () => {
+    const missingInEn = Object.keys(ES).filter((key) => !(key in EN));
+    const missingInEs = Object.keys(EN).filter((key) => !(key in ES));
+
+    expect(missingInEn).toEqual([]);
+    expect(missingInEs).toEqual([]);
+  });
+
+  test('every Spanish value is actually Spanish', () => {
+    const untranslated = untranslatedKeys();
+    if (untranslated.length > 0) {
+      throw new Error(
+        `${untranslated.length} Spanish value(s) are still the English copy. Translate them in the ` +
+          `es block, or add the key to IDENTICAL_BY_DESIGN if it genuinely cannot be translated:\n  ` +
+          untranslated.join('\n  '),
+      );
+    }
+  });
+
+  test('the allowlist holds no stale entries', () => {
+    const stale: string[] = [];
+    for (const [key, allowed] of Object.entries(IDENTICAL_BY_DESIGN)) {
+      if (!(key in ES) || !(key in EN)) {
+        stale.push(`${key}: no longer in both locales, drop the entry`);
+      } else if (ES[key] !== allowed) {
+        stale.push(`${key}: es is ${JSON.stringify(ES[key])}, allowlist pins ${JSON.stringify(allowed)}`);
+      } else if (ES[key] !== EN[key]) {
+        stale.push(`${key}: es and en differ now, drop the entry`);
+      }
+    }
+
+    if (stale.length > 0) {
+      throw new Error(`IDENTICAL_BY_DESIGN needs cleaning:\n  ${stale.join('\n  ')}`);
+    }
+  });
+});
