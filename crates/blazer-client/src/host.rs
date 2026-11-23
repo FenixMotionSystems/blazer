@@ -677,6 +677,8 @@ struct ProfileSettings {
     model: Option<String>,
     system_prompt: Option<String>,
     max_iterations: Option<usize>,
+    description: Option<String>,
+    reasoning_effort: Option<String>,
 }
 
 /// One `[agents.*]`, as the error for a missing profile and `agent_models`
@@ -746,6 +748,8 @@ fn profile_entries(cwd: &Path) -> Vec<(String, ProfileSettings)> {
                         .get("max_iterations")
                         .and_then(|value| value.as_integer())
                         .and_then(|value| usize::try_from(value).ok()),
+                    description: get("description"),
+                    reasoning_effort: get("reasoning_effort"),
                 },
             ));
         }
@@ -768,6 +772,27 @@ fn list_profiles(cwd: &Path) -> Vec<ProfileInfo> {
             provider: settings.provider,
             model: settings.model,
             base: settings.base,
+        })
+        .collect()
+}
+
+/// The `[agents.*]` profiles a launcher may name, read the way `agent_models`
+/// reads them: the project's own configs first, then the person's global one,
+/// the first declaration of a name winning. No key lives in a profile, and
+/// nothing from the connection is copied in, so this answer is safe to print.
+pub fn profile_summaries(cwd: Option<&Path>) -> Vec<ProfileSummary> {
+    let root = cwd
+        .map(Path::to_path_buf)
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(std::env::temp_dir);
+    profile_entries(&root)
+        .into_iter()
+        .map(|(name, settings)| ProfileSummary {
+            name,
+            provider: settings.provider,
+            model: settings.model,
+            description: settings.description,
+            reasoning_effort: settings.reasoning_effort,
         })
         .collect()
 }
@@ -4524,6 +4549,12 @@ async fn handle_connection(
             };
             write_json(&mut *stream, &response).await?;
         }
+        Request::Profiles { cwd } => {
+            let response = Response::Profiles {
+                profiles: profile_summaries(cwd.as_deref().map(Path::new)),
+            };
+            write_json(&mut *stream, &response).await?;
+        }
         Request::Show { name, since } => match host.show(&name, since) {
             Some((agent, events)) => {
                 write_json(&mut *stream, &Response::Agent { agent, events }).await?
@@ -7194,6 +7225,80 @@ mod tests {
             other => panic!("expected an error, got {other:?}"),
         }
         assert!(host.list().is_empty(), "nothing was started");
+
+        shutdown.cancel();
+        let _ = server.await;
+    }
+
+    /// A launcher asks what it can run before naming a profile. The answer is
+    /// the `[agents.*]` profiles of the project and of the person's global
+    /// config, with what the config says about each — and no key anywhere.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_host_answers_the_profiles_this_machine_can_run() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let global = home.path().join(".blazer");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(
+            global.join("config.toml"),
+            "[connection]\nprovider = \"prueba\"\napi_key = \"clave-que-no-sale\"\n\n[agents.global]\nbase = \"execute\"\nprovider = \"prueba\"\nmodel = \"m1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("blazer-config.toml"),
+            "[agents.proyecto]\nbase = \"plan\"\ndescription = \"el del repo\"\nreasoning_effort = \"high\"\n",
+        )
+        .unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let host = host_with(dir.path());
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let (paths, host, shutdown) = (paths.clone(), host.clone(), shutdown.clone());
+            async move { serve(paths, host, shutdown, false).await }
+        });
+        let mut ready = false;
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready);
+
+        // With the project's folder: the project's profiles first, then the
+        // person's own — the order `agent_models` lists them in.
+        let request_with_cwd = Request::Profiles {
+            cwd: Some(dir.path().to_string_lossy().to_string()),
+        };
+        let response = request(&paths, &request_with_cwd).await.unwrap();
+        let Response::Profiles { profiles } = response else {
+            panic!("expected profiles, got {response:?}");
+        };
+        let names: Vec<&str> = profiles.iter().map(|profile| profile.name.as_str()).collect();
+        assert_eq!(names, vec!["proyecto", "global"]);
+        assert_eq!(profiles[0].provider, None, "absent inherits the coordinator");
+        assert_eq!(profiles[0].description.as_deref(), Some("el del repo"));
+        assert_eq!(profiles[0].reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(profiles[1].provider.as_deref(), Some("prueba"));
+        assert_eq!(profiles[1].model.as_deref(), Some("m1"));
+        assert_eq!(profiles[1].description, None);
+
+        // Without one: only the global config, which is all `agent_models`
+        // without a `cwd` can see either.
+        let response = request(&paths, &Request::Profiles { cwd: None })
+            .await
+            .unwrap();
+        let Response::Profiles { profiles } = response else {
+            panic!("expected profiles, got {response:?}");
+        };
+        let names: Vec<&str> = profiles.iter().map(|profile| profile.name.as_str()).collect();
+        assert_eq!(names, vec!["global"]);
+
+        // A model reads this answer, and it is printed: no key, ever.
+        let answer = serde_json::to_string(&Response::Profiles { profiles }).unwrap();
+        assert!(!answer.contains("clave-que-no-sale"), "{answer}");
+        assert!(!answer.contains("api_key"), "{answer}");
 
         shutdown.cancel();
         let _ = server.await;

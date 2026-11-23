@@ -1,5 +1,6 @@
 pub mod access;
 pub mod accounts;
+pub mod agent_bus;
 pub mod agentsmd;
 pub mod auth;
 pub mod balance;
