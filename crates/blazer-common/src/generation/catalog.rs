@@ -269,13 +269,7 @@ impl GenerationCatalog {
         {
             return Some(std::path::PathBuf::from(path));
         }
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(|home| {
-                std::path::PathBuf::from(home)
-                    .join(".blazer")
-                    .join("generation-models.json")
-            })
+        crate::env::home_dir().map(|home| home.join(".blazer").join("generation-models.json"))
     }
 
     /// The baked families plus what the person's JSON adds or replaces. Read

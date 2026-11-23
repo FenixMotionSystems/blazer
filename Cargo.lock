@@ -788,6 +788,7 @@ dependencies = [
  "async-openai",
  "base64 0.22.1",
  "chrono",
+ "dirs",
  "dotenvy",
  "futures",
  "image",
