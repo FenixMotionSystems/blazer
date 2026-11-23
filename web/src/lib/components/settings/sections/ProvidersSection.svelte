@@ -53,8 +53,13 @@
   /** The filter needs plain fields; the row still needs the whole provider. */
   type ConfiguredEntry = ProviderSearchEntry & { provider: BackendProvider };
 
+  // `?.` guards `conn.backend`, not `providers` inside it: a body of the wrong
+  // shape made `.filter` throw during render and took the whole modal with it,
+  // so the list degrades to empty instead.
+  const backendProviders = $derived(conn.backend?.providers ?? []);
+
   const configuredProviders = $derived(
-    conn.backend?.providers.filter((p) => p.configured !== false) ?? [],
+    backendProviders.filter((p) => p.configured !== false),
   );
 
   const configuredEntries = $derived<ConfiguredEntry[]>(
@@ -204,7 +209,7 @@
       addForm.tone = 'error';
       return;
     }
-    if (conn.backend?.providers.some((provider) => provider.id === providerId && provider.configured !== false)) {
+    if (backendProviders.some((provider) => provider.id === providerId && provider.configured !== false)) {
       addForm.message = copy.providerIdExists;
       addForm.tone = 'error';
       return;

@@ -1,6 +1,7 @@
 import type { BackendState, ServerCapabilities, ConnectionConfig } from '$lib/types';
 import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
 import { snapshotFromAddProviderBody } from '$lib/providerActions';
+import { refreshCapabilitiesQuietly } from '$lib/serverCapabilities';
 import { migrateLegacyServerUrl, pickServerUrl } from '$lib/serverUrl';
 import { streamLimitsFor, type StreamLimits } from '$lib/streamGuard';
 
@@ -617,7 +618,34 @@ export async function addBackendProvider(input: {
   // `/api/capabilities` + `/api/provider-catalog` + `/api/backend` (up to 15 s
   // more) behind a save that had already succeeded, and the form sat on
   // "Añadiendo…" for all of it. The model list is asked for separately, by
-  // `checkProviderModels`.
+  // `checkProviderModels`; the capability flags follow on their own, unawaited
+  // and only able to write `conn.caps`.
+  void refreshCapabilities();
+}
+
+/**
+ * The capability flags, on their own.
+ *
+ * Saving or removing a provider changes what the server can do, so `conn.caps`
+ * has to be asked for again — but it is asked for in the background, by a
+ * function that writes `conn.caps` and nothing else. It must not touch
+ * `conn.status` (a failed refresh would put the whole connection in error) nor
+ * `conn.backend` (it would wipe a provider list that is already correct).
+ */
+export async function refreshCapabilities(): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return;
+
+  await refreshCapabilitiesQuietly({
+    fetchCaps: async (signal) => {
+      const res = await serverFetch(`${baseUrl}/api/capabilities`, { signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+    },
+    apply: (caps) => {
+      conn.caps = caps;
+    },
+  });
 }
 
 /**
@@ -665,7 +693,9 @@ export async function removeProvider(id: string): Promise<void> {
   persistServerSelectionFromBackend(data);
   // Same as the add path: no `await probeServer()`. The snapshot is already
   // what the list renders, and the probe only made the row take seconds to
-  // disappear.
+  // disappear. Removing a provider can drop roles (coder, fim, vision), so the
+  // flags are refreshed behind the form, not in front of it.
+  void refreshCapabilities();
 }
 
 export async function removeBackendModel(providerId: string, model: string): Promise<void> {
