@@ -120,13 +120,7 @@ impl ConnectorsConfig {
         if let Some(path) = std::env::var_os("BLAZER_CONNECTORS_FILE").filter(|p| !p.is_empty()) {
             return Some(std::path::PathBuf::from(path));
         }
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(|home| {
-                std::path::PathBuf::from(home)
-                    .join(".blazer")
-                    .join("connectors.json")
-            })
+        crate::env::home_dir().map(|home| home.join(".blazer").join("connectors.json"))
     }
 
     /// The switches in `path`; all off when there is no file or it does not parse.
@@ -334,11 +328,28 @@ mod tests {
     // which file it read cannot be told apart from one reading another host's.
     #[test]
     fn the_refusal_names_the_file_it_read_the_switches_from() {
+        let _lock = crate::env::test_env::home_lock();
         let path = ConnectorsConfig::home_path().expect("a HOME in tests");
         let refusal = disabled_tool_refusal(&ToolType::GithubRead).unwrap();
         assert!(
             refusal.contains(&path.display().to_string()),
             "the refusal must say which file it read: {refusal}"
+        );
+    }
+
+    /// Windows has no `HOME`; the person's folder is `USERPROFILE`, and
+    /// `/extras` could not save `connectors.json` without asking it (2026-11-23).
+    #[test]
+    fn the_switches_are_kept_in_the_windows_profile_when_home_is_unset() {
+        let _lock = crate::env::test_env::home_lock();
+        let profile = std::env::temp_dir().join(format!(
+            "blazer-connectors-userprofile-{}",
+            std::process::id()
+        ));
+        let _guard = crate::env::test_env::HomeGuard::with_userprofile(&profile);
+        assert_eq!(
+            ConnectorsConfig::home_path(),
+            Some(profile.join(".blazer").join("connectors.json"))
         );
     }
 }

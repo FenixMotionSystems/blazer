@@ -71,9 +71,7 @@ impl PermissionRules {
         if let Some(path) = std::env::var_os("BLAZER_PERMISSIONS_FILE").filter(|p| !p.is_empty()) {
             return Some(PathBuf::from(path));
         }
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(|home| PathBuf::from(home).join(".blazer").join("permissions.json"))
+        crate::env::home_dir().map(|home| home.join(".blazer").join("permissions.json"))
     }
 
     /// `<repo root>/.blazer/permissions.json` for the repo holding `workspace`
@@ -388,9 +386,9 @@ fn rule_matches_any(
 /// relative to the workspace. `secrets/**` therefore catches `./secrets/a`,
 /// `secrets/a` and `/home/me/proj/secrets/a` alike.
 fn path_matches(pattern: &str, path: &str, ctx: &RuleContext) -> bool {
-    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+    let home = crate::env::home_dir();
     let expand = |p: &str| match (p.strip_prefix("~/"), &home) {
-        (Some(rest), Some(h)) => format!("{h}/{rest}"),
+        (Some(rest), Some(home)) => format!("{}/{rest}", home.display()),
         _ => p.to_string(),
     };
     let pattern = expand(pattern);

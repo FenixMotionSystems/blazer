@@ -4482,13 +4482,10 @@ mod openai_compat_tests {
     /// HOME and the explicit-catalog env vars are process-global. A test that
     /// redirects them must not overlap with one that inspects the catalog
     /// cache's identity, or the cache legitimately sees a different set of
-    /// source files mid-test.
-    static CATALOG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// source files mid-test. The lock is shared with the rest of the crate
+    /// (see `env::test_env`), because they redirect the same variable.
     fn lock_catalog_env() -> std::sync::MutexGuard<'static, ()> {
-        CATALOG_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        crate::env::test_env::home_lock()
     }
 
     /// Measured 2026-10-08 with `strace` on a quiet TUI: the header asked for

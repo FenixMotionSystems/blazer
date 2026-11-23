@@ -162,8 +162,7 @@ async fn reachable(input: &str, base: &Path) -> Result<String> {
 
 fn expand(raw: &str, base: &Path) -> PathBuf {
     let path = match raw.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME")
-            .map(PathBuf::from)
+        Some(rest) => blazer_common::env::home_dir()
             .unwrap_or_default()
             .join(rest),
         None => PathBuf::from(raw),
