@@ -109,6 +109,23 @@ pub struct BlazerClientToml {
     /// [`BlazerClientTomlRemote`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<BlazerClientTomlRemote>,
+    /// The Fenix Deck's view of the sessions this client has open. See
+    /// [`BlazerClientTomlDeck`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deck: Option<BlazerClientTomlDeck>,
+}
+
+/// `[deck]` — whether this TUI offers its sessions to the agent host, where
+/// the Fenix Deck reads them.
+///
+/// Absent means on: the connection is a local socket, and a host that is not
+/// there costs one attempt every ten seconds. `enabled = false` is for the
+/// people who do not want their sessions announced at all; `/deck off` does
+/// the same for one run and remembers it here.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct BlazerClientTomlDeck {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 /// `[remote]` — the one part of remote control that is remembered.

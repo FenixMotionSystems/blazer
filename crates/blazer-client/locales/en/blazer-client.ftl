@@ -1217,6 +1217,9 @@ help-cmd-lang-detail = Changes the UI language. Use /lang en for English or /lan
 help-cmd-remote-title = /remote, /rem
 help-cmd-remote-summary = Follow this session from the web, without moving the work off the PC.
 help-cmd-remote-detail = /remote (or /remote live) offers this session while the TUI is open: the web sees it, and from there you can type, approve permissions, answer and stop. /remote off stops offering it. /remote all offers every session and every one you open, and is saved to the config; /remote all off clears it. «/remote keep» does the same and also saves a copy of the session to the server at the end of every turn, next to the other sessions; when the TUI closes it stays there, greyed out, and can be read.
+help-cmd-deck-title = /deck, /dk
+help-cmd-deck-summary = Publish this TUI's sessions for the Fenix Deck.
+help-cmd-deck-detail = /deck on announces this TUI's sessions to the agent host, so the Deck can see them and approve, deny, stop and steer them. /deck off stops announcing them and is saved to the config ([deck] enabled). With no argument it says where it stands.
 
 help-cmd-help-title = /help, /h, /?
 help-cmd-help-summary = Show this help modal.
@@ -1910,3 +1913,20 @@ perm-kind-subtitle = Which list this rule lives in.
 perm-deny-hint = always refused, YOLO included
 perm-ask-hint = asks before using it
 perm-allow-hint = never asks, barring critical cases
+
+# ==============================================================================
+# The Deck (deck.rs): this TUI's sessions on the host
+# ==============================================================================
+deck-approved = Approved from the Deck
+deck-denied = Denied from the Deck
+deck-answered = Answered from the Deck
+deck-stopped = Stopped from the Deck
+deck-message = Message from the Deck
+deck-untitled-session = Session { $id }
+cmddesc-deck = Publish this TUI's sessions for the Fenix Deck: /deck on | off
+cmd-deck-status-on = Deck: ON. This TUI announces its sessions to the host and the Deck can see and drive them.  Usage: /deck on | /deck off
+cmd-deck-status-off = Deck: OFF. This TUI announces nothing: the Deck sees nothing.  Usage: /deck on | /deck off
+cmd-deck-on = Deck ON. This TUI's sessions are published to the host. Saved to { $path }
+cmd-deck-off = Deck OFF. This TUI's sessions stop being published. Saved to { $path }
+cmd-deck-unknown-arg = Usage: /deck on | /deck off (no argument shows the current state)
+cmd-deck-save-failed = Could not save the Deck setting: { $error }

@@ -4419,7 +4419,7 @@ async fn read_request_line(stream: &mut dyn AsyncStream) -> Result<Option<String
     }
 }
 
-async fn write_json<W: AsyncWrite + Unpin + ?Sized>(
+pub(crate) async fn write_json<W: AsyncWrite + Unpin + ?Sized>(
     stream: &mut W,
     value: &impl Serialize,
 ) -> Result<()> {

@@ -110,6 +110,7 @@ pub enum SyncCommand {
     Matrix,
     Lang,
     Remote,
+    Deck,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -645,6 +646,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Theme),
+    },
+    CommandSpec {
+        name: "deck",
+        short: "dk",
+        aliases: &[],
+        desc: "cmddesc-deck",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Deck),
     },
     CommandSpec {
         name: "lang",
@@ -1819,6 +1830,7 @@ mod command_wiring_tests {
                             | SyncCommand::Matrix
                             | SyncCommand::Lang
                             | SyncCommand::Remote
+                            | SyncCommand::Deck
                     ));
                 }
                 CommandHandler::Async(_) => {

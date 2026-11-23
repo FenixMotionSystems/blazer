@@ -119,13 +119,32 @@ impl App {
         provider_id: Option<String>,
         model: Option<String>,
     ) -> std::result::Result<(), String> {
-        if self.active_session_is_read_only() {
+        let Some(key) = self.active_session_id.clone() else {
+            return Err("no focused session".to_string());
+        };
+        self.set_session_pair_in(&key, provider_id, model)
+    }
+
+    /// Put a pair on one session by key. The Deck's `set_model` names the
+    /// session it is for, which is not always the one on screen.
+    pub(super) fn set_session_pair_in(
+        &mut self,
+        key: &str,
+        provider_id: Option<String>,
+        model: Option<String>,
+    ) -> std::result::Result<(), String> {
+        let read_only = self
+            .sessions
+            .get(key)
+            .map(|session| session.read_only)
+            .ok_or_else(|| "no such session".to_string())?;
+        if read_only {
             return Err(i18n::t_simple(&self.lang, "session-read-only-send").to_string());
         }
         let provider_id = provider_id.filter(|value| !value.trim().is_empty());
         let model = model.filter(|value| !value.trim().is_empty());
-        let Some(session) = self.active_session_mut() else {
-            return Err("no focused session".to_string());
+        let Some(session) = self.sessions.get_mut(key) else {
+            return Err("no such session".to_string());
         };
         if let Some(provider) = provider_id.clone() {
             session.provider_id = Some(provider);

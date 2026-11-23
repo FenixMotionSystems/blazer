@@ -167,6 +167,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                 ui: None,
                 workloads: None,
                 remote: None,
+                deck: None,
             }
         };
         Ok((path.to_path_buf(), config))

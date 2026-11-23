@@ -640,6 +640,11 @@ where
         // the turn of one that another agent woke.
         app.peer_wake_pump().await;
 
+        // The Fenix Deck: it keeps the publisher connected when the switch is
+        // on, applies what the Deck asked, and announces what changed. Off, it
+        // is three comparisons.
+        app.deck_pump();
+
         let is_currently_image_preview = matches!(app.modal, Some(AppModal::ImagePreview(_)));
         if !is_currently_image_preview && last_modal_was_image_preview {
             let mut stdout = std::io::stdout();
