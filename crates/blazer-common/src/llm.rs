@@ -3571,6 +3571,7 @@ impl LlmProvider for OpenAiCompatClient {
             .or_else(|| self.reasoning_effort_for_model(&model));
         let catalog_lists_none = reasoning_effort.as_deref().map(str::trim) == Some("none")
             && catalog_lists_none_for_endpoint(&self.config.base_url, &model);
+        let endpoint_base = self.config.base_url.clone();
         let caps_cell = Arc::clone(&self.reasoning_caps);
         let caps_http = self.http.clone();
         let caps_props_url = self.props_url();
@@ -3690,6 +3691,7 @@ impl LlmProvider for OpenAiCompatClient {
                         reasoning_style,
                         catalog_lists_none,
                     );
+                    crate::reasoning::drop_fields_the_endpoint_rejects(&mut body, &endpoint_base);
                     body["stream_options"] = serde_json::json!({"include_usage": true});
                     if let Some(top_p) = top_p {
                         body["top_p"] = serde_json::Value::from(top_p);

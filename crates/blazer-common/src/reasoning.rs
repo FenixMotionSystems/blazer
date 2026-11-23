@@ -336,6 +336,19 @@ pub fn say_none_if_catalogue_vouches(body: &mut Value, style: ReasoningStyle, vo
     }
 }
 
+/// Some hosts validate the body strictly and answer an unknown field with a 422.
+/// Mistral is one: it serves DeepSeek models but refuses DeepSeek's own
+/// `thinking` switch, which `apply_reasoning` adds by model name. Called after
+/// it, with the endpoint the request goes to.
+pub fn drop_fields_the_endpoint_rejects(body: &mut Value, base_url: &str) {
+    let host = base_url.to_ascii_lowercase();
+    if host.contains("api.mistral.ai") {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("thinking");
+        }
+    }
+}
+
 /// True when `effort` means "disable reasoning".
 fn is_disabled(effort: Option<&str>) -> bool {
     matches!(effort.map(str::trim), None | Some("") | Some("none"))
@@ -934,6 +947,21 @@ mod tests {
         let body = turned_off("some-model", &ReasoningCaps::default());
         assert!(body.get("reasoning_effort").is_none());
         assert!(body.get("thinking").is_none());
+    }
+
+    /// Mistral serves DeepSeek too, but its API refuses any field it does not
+    /// know with a 422 (`extra_forbidden` on `body.thinking`). The DeepSeek way
+    /// of saying "off" is DeepSeek's API's, not every host's.
+    #[test]
+    fn mistral_hosting_deepseek_gets_no_thinking_field() {
+        let mut body = turned_off("deepseek-v4-1-flash-1017", &ReasoningCaps::default());
+        assert!(body.get("thinking").is_some(), "precondition: the DeepSeek rule fired");
+        drop_fields_the_endpoint_rejects(&mut body, "https://api.mistral.ai/v1");
+        assert!(body.get("thinking").is_none());
+
+        let mut native = turned_off("deepseek-v4-pro", &ReasoningCaps::default());
+        drop_fields_the_endpoint_rejects(&mut native, "https://api.deepseek.com/v1");
+        assert_eq!(native["thinking"], json!({"type": "disabled"}));
     }
 
     #[test]

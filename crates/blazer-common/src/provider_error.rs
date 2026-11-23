@@ -229,6 +229,13 @@ pub fn classify_with_attachments(
     if http_status == Some(403) {
         return ProviderErrorKind::RateLimit;
     }
+    // 400 and 422 are about the request's shape. Their bodies quote validator
+    // codes like Mistral's `extra_forbidden`, and the loose words below
+    // ("forbidden") then read a malformed request as a bad key. A body that
+    // names the key was already caught by AUTH_KEY_PATTERNS above.
+    if matches!(http_status, Some(400) | Some(422)) {
+        return ProviderErrorKind::Other;
+    }
 
     if matches_any(&lower, AUTH_PATTERNS) {
         return ProviderErrorKind::Auth;
@@ -300,6 +307,21 @@ pub fn is_retryable(kind: ProviderErrorKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mistral's 422 for a field it does not take says `extra_forbidden`. The
+    /// bare word "forbidden" made it "authentication failed", and the person
+    /// went looking at a key that was fine.
+    #[test]
+    fn a_request_validation_422_is_not_an_auth_failure() {
+        let body = r#"HTTP 422: {"object":"error","message":{"detail":[{"type":"extra_forbidden","loc":["body","thinking"],"msg":"Extra inputs are not permitted"}]},"type":"invalid_request_error"}"#;
+        assert_eq!(classify(Some(422), body), ProviderErrorKind::Other);
+        assert_eq!(classify(None, body), ProviderErrorKind::Other);
+        // A 422 that does name the key is still a key problem.
+        assert_eq!(
+            classify(Some(422), "invalid api key"),
+            ProviderErrorKind::Auth
+        );
+    }
 
     /// The loop has only the text. A gateway error without a telling word in
     /// its body was `Other`, so never retried.
