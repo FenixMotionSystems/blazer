@@ -79,11 +79,20 @@
 
     <div class="field">
       <label class="flabel" for="api-token">API token</label>
+      <!-- The token and the key below are the only masked fields here. They are
+           not logins, so every password manager is told to stay out (see
+           passwordManagers.test.ts): `new-password` because `off` is ignored on
+           a password field, plus the vendor-specific ignore attributes. -->
       <div class="input-row">
         <input
           id="api-token"
           class="finput"
           type={showApiToken ? 'text' : 'password'}
+          autocomplete="new-password"
+          data-1p-ignore="true"
+          data-lpignore="true"
+          data-bwignore="true"
+          data-protonpass-ignore="true"
           bind:value={conn.config.apiToken}
           placeholder="BLAZER_API_TOKEN"
         />
@@ -159,6 +168,11 @@
           id="api-key"
           class="finput"
           type={showKey ? 'text' : 'password'}
+          autocomplete="new-password"
+          data-1p-ignore="true"
+          data-lpignore="true"
+          data-bwignore="true"
+          data-protonpass-ignore="true"
           bind:value={conn.config.apiKey}
           placeholder="sk-…"
         />

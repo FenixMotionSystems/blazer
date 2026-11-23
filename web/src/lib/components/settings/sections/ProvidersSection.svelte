@@ -471,10 +471,19 @@
         </div>
       {/if}
       {#if newProviderSecretMode === 'inline'}
+        <!-- Not a login. The ID and display name fields above read like a
+             username, so every password manager offers to save this key as a
+             login; these attributes are how each one is told to stay out.
+             `new-password` because browsers ignore `off` on a password field. -->
         <input
           id="new-provider-api-key"
           class="finput"
           type="password"
+          autocomplete="new-password"
+          data-1p-ignore="true"
+          data-lpignore="true"
+          data-bwignore="true"
+          data-protonpass-ignore="true"
           bind:value={newProviderApiKey}
           placeholder="•••••"
         />

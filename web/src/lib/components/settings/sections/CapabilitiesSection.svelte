@@ -178,10 +178,17 @@
           {provider.id}
         </label>
         <div class="input-row">
+          <!-- A search API key, not a login: the provider id in the label above
+               is enough for a password manager to offer to save it. -->
           <input
             id="search-key-{provider.id}"
             class="finput"
             type="password"
+            autocomplete="new-password"
+            data-1p-ignore="true"
+            data-lpignore="true"
+            data-bwignore="true"
+            data-protonpass-ignore="true"
             bind:value={keyDrafts[provider.id]}
             placeholder={KEY_HINTS[provider.id] ?? '…'}
           />
