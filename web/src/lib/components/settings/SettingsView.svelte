@@ -693,8 +693,29 @@
             <input id="mcp-name" class="finput" bind:value={mcpName} placeholder="nombre" />
           </div>
           <div class="input-row">
-            <input class="finput" bind:value={mcpCommand} placeholder="comando (p.ej. npx)" />
-            <input class="finput" bind:value={mcpArgs} placeholder="argumentos" />
+            <!-- `--token …` rides here often enough: keep password managers and
+                 form autofill out of both, since neither is a credential input
+                 they should fill or remember. -->
+            <input
+              class="finput"
+              bind:value={mcpCommand}
+              placeholder="comando (p.ej. npx)"
+              autocomplete="off"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-protonpass-ignore="true"
+            />
+            <input
+              class="finput"
+              bind:value={mcpArgs}
+              placeholder="argumentos"
+              autocomplete="off"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-protonpass-ignore="true"
+            />
           </div>
           <div class="input-row">
             <button class="preset-btn" onclick={addMcpServer} disabled={mcpBusy !== null || !mcpName.trim()}>
