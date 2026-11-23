@@ -184,7 +184,7 @@ pub(super) fn deck_notice_text(lang: &LanguageIdentifier, notice: DeckNotice) ->
 
 /// The app's side of publishing: the switch, the channels, and what was sent.
 #[derive(Default)]
-pub(super) struct DeckState {
+pub(crate) struct DeckState {
     /// `/deck on|off` and `client.toml`'s `[deck] enabled`.
     pub(super) enabled: bool,
     updates: Option<mpsc::UnboundedSender<DeckUpdate>>,
@@ -346,7 +346,8 @@ impl App {
     /// What the Deck sees of this TUI right now, or `None` when the switch is
     /// off. Sessions only: a swarm member is a panel of its conversation, and
     /// publishing every panel would flood the Deck with rows the person never
-    /// opened.
+    /// opened. A read-only session belongs to another window, which is the
+    /// only one that could answer for it, so it is not announced either.
     pub(super) fn deck_snapshot(&self) -> Option<Vec<AgentSummary>> {
         if !self.deck.enabled {
             return None;
@@ -354,7 +355,7 @@ impl App {
         Some(
             self.sessions
                 .values()
-                .filter(|session| !session.is_subagent)
+                .filter(|session| !session.is_subagent && !session.read_only)
                 .map(|session| self.deck_summary_of(session))
                 .collect(),
         )

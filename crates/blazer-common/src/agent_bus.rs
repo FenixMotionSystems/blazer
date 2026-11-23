@@ -52,9 +52,12 @@
 //! Every line the host cannot answer as asked is an `error` with a message
 //! meant to be read by a person, not a dropped connection. The error may also
 //! carry a `code` a machine reads without translating anything:
-//! `already_answered` (the request was answered by someone else first) and
-//! `not_found` (no session by that name). A client that does not know a code
-//! shows the message, as it always did.
+//! `already_answered` (the request was answered by someone else first),
+//! `not_found` (no session by that name), `not_focusable` and `not_supported`
+//! (the host launched that agent, so it has no screen to bring forward and its
+//! model is fixed at launch), `unavailable` (the publisher's connection
+//! closed) and `timeout` (the publisher did not answer in time). A client that
+//! does not know a code shows the message, as it always did.
 //!
 //! # Publishers: a TUI's own sessions in the host
 //!
