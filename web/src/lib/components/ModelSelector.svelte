@@ -7,7 +7,8 @@
   import { applyModelSelection, applyEffortSelection, modelUi } from '$lib/stores/modelSelection.svelte';
   import { modelPrefs, toggleFavoriteModel } from '$lib/stores/modelFavorites.svelte';
   import { isFavorite } from '$lib/modelFavorites';
-  import { CAPABILITY_LABELS, buildRow, favoriteRows, filterRows, formatContext, formatPrice, type ProviderModelData } from '$lib/modelCatalog';
+  import { CAPABILITY_LABELS, buildRow, chatModelRows, favoriteRows, filterRows, formatContext, formatPrice, visibleModelRows, type ProviderModelData } from '$lib/modelCatalog';
+  import { createModelPicker, IDLE_PICKER_STATE, type PickerState, type RefreshTarget } from '$lib/modelPicker';
   import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, storedEffort, modelRefFor, DIRECT_PROVIDER_REF, refsForMode } from '$lib/modelSelection';
 
   // `showPill=false`: el modal vive aquí pero lo abre el chip del cuadro (modelUi.modalOpen).
@@ -24,13 +25,18 @@
       row.source ? `datos de ${row.source}` : '',
     ].filter(Boolean).join(' · ');
   }
-  let busy = $state(false);
+  // Las dos prisas del modal (recargar la lista, aplicar un modelo) y su nota
+  // viven en `$lib/modelPicker`, puro y probado: aquí solo se pinta su último
+  // estado. Compartir un único «busy» para las dos era el fallo: pulsar Aplicar
+  // ponía «Refrescando…» en el botón de al lado, y la lista se recargaba en
+  // mitad de todo.
+  let pickerState = $state<PickerState>({ ...IDLE_PICKER_STATE });
   let filter = $state('');
   let manualModel = $state('');
-  let note = $state('');
-  let noteKind = $state<'idle' | 'ok' | 'error'>('idle');
   let localProviderId = $state<string | null>(null);
   let showFavs = $state(false);
+  /** Ver también los embeddings, el OCR y los modelos de voz, que no charlan. */
+  let showAllModels = $state(false);
   let effortMenuOpen = $state(false);
   let effortBusy = $state(false);
 
@@ -82,6 +88,44 @@
     if (provider.label && !isGenericKindLabel(provider.label)) return provider.label;
     return provider.id || provider.label || copy.serverMode;
   }
+
+  /** How a direct endpoint is named in a failure message: the engine
+   *  (llama.cpp), never the URL, which the user does not need to read. */
+  function directProviderName(): string {
+    const kind = conn.config.providerKind?.trim();
+    return kind ? providerKindLabel(kind) : copy.directApi;
+  }
+
+  /** The provider this modal is listing, in the shape the controller wants. */
+  function refreshTarget(): RefreshTarget {
+    const server = isServerMode;
+    return {
+      providerId: localProviderId || conn.backend?.activeProviderId || null,
+      providerLabel: server ? providerLabel : directProviderName(),
+      mode: server ? 'server' : 'direct',
+    };
+  }
+
+  const picker = createModelPicker({
+    load: async (target) => {
+      if (target.mode === 'direct') return (await refreshDirectModels()).length;
+      if (!target.providerId && !conn.backend?.activeProviderId) await probeServer();
+      const providerId = target.providerId ?? conn.backend?.activeProviderId;
+      if (!providerId) throw new Error('No active backend provider');
+      await refreshBackendModels(providerId);
+      return conn.backend?.providers.find((provider) => provider.id === providerId)?.models?.length ?? 0;
+    },
+    apply: (model, providerId) => applyModelSelection(model, providerId || localProviderId),
+    loadedText: (count, mode) =>
+      `${count} ${mode === 'server' ? copy.modelsLoadedFromServer : copy.modelsLoadedFromDirect}`,
+    loadFailedText: (provider) => copy.modelsLoadFailed.replace('{provider}', provider),
+    get applyFailedText() {
+      return copy.modelApplyFailed;
+    },
+    onChange: (state) => {
+      pickerState = state;
+    },
+  });
 
 
   const currentModel = $derived.by(() => {
@@ -163,6 +207,7 @@
         modelMetadataSource: provider.modelMetadataSource,
         modelCapabilities: provider.modelCapabilities,
         modelPricing: provider.modelPricing,
+        modelTypes: provider.modelTypes,
       }));
     }
     return [{ id: DIRECT_PROVIDER_REF, label: endpointLabel, activeModel: conn.config.model }];
@@ -181,10 +226,13 @@
     const data = providerData.find((p) => p.id === currentTabId);
     return data ? availableModels.map((model) => buildRow(data, model)) : [];
   });
-  const visibleRows = $derived(filterRows(baseRows, filter));
+  const visibleRows = $derived(filterRows(visibleModelRows(baseRows, showAllModels), filter));
+  /** Cuántos modelos de esta lista no pueden charlar: los que el botón destapa. */
+  const hiddenCount = $derived(baseRows.length - chatModelRows(baseRows).length);
+  const hiddenCountLabel = $derived(copy.hiddenNonChatModels.replace('{count}', String(hiddenCount)));
 
   const statusTone = $derived.by(() => {
-    if (busy || conn.status === 'connecting') return 'dot-busy';
+    if (pickerState.refreshing || pickerState.applying || conn.status === 'connecting') return 'dot-busy';
     if (conn.status === 'error') return 'dot-error';
     return 'dot-ok';
   });
@@ -195,8 +243,7 @@
     showFavs = false;
     effortMenuOpen = false;
     filter = '';
-    note = '';
-    noteKind = 'idle';
+    picker.reset();
   }
 
   function onOverlayClick(event: MouseEvent) {
@@ -211,9 +258,8 @@
   function seedDrafts() {
     manualModel = currentModel === 'Select a model' ? '' : currentModel;
     filter = '';
-    note = '';
-    noteKind = 'idle';
     effortMenuOpen = false;
+    picker.reset();
   }
 
   function effortOptions() {
@@ -233,35 +279,7 @@
     // proveedor no debe viajar con la pestaña y aplicarse al equivocado.
     manualModel = conn.backend?.providers.find((p) => p.id === providerId)?.activeModel?.trim() || '';
     filter = '';
-    void refreshModels();
-  }
-
-  async function refreshModels() {
-    if (busy) return;
-    busy = true;
-    note = '';
-    noteKind = 'idle';
-
-    try {
-      if (isServerMode) {
-        if (!localProviderId && !conn.backend?.activeProviderId) {
-          await probeServer();
-        }
-        const providerId = localProviderId || conn.backend?.activeProviderId;
-        if (!providerId) throw new Error('No active backend provider');
-        await refreshBackendModels(providerId);
-        note = `${(conn.backend?.providers.find((provider) => provider.id === providerId)?.models?.length ?? availableModels.length)} ${copy.modelsLoadedFromServer}`;
-      } else {
-        const models = await refreshDirectModels();
-        note = `${models.length} ${copy.modelsLoadedFromDirect}`;
-      }
-      noteKind = 'ok';
-    } catch (error) {
-      note = (error as Error).message;
-      noteKind = 'error';
-    } finally {
-      busy = false;
-    }
+    void picker.refresh(refreshTarget());
   }
 
   // El chip del cuadro abre este modal desde fuera.
@@ -269,32 +287,21 @@
     if (!showPill && modelUi.modalOpen && !open) void openPanel();
   });
 
-  async function openPanel() {
+  function openPanel() {
     open = true;
     localProviderId = conn.backend?.activeProviderId ?? null;
     seedDrafts();
-    await refreshModels();
+    // Refrescar no bloquea la apertura: la lista que ya hay se puede usar, y si
+    // el proveedor está ocupado el aviso sale cuando toca, sin dejar el modal
+    // esperando con todo deshabilitado.
+    void picker.refresh(refreshTarget());
   }
 
   async function applyModel(modelId: string, providerId?: string) {
-    const trimmed = modelId.trim();
-    if (!trimmed || busy) return;
-
-    busy = true;
-    note = '';
-    noteKind = 'idle';
-
-    try {
-      await applyModelSelection(trimmed, providerId || localProviderId);
-
-      manualModel = trimmed;
-      closePanel();
-    } catch (error) {
-      note = (error as Error).message;
-      noteKind = 'error';
-    } finally {
-      busy = false;
-    }
+    const applied = await picker.apply(modelId, providerId || localProviderId);
+    if (!applied) return;
+    manualModel = modelId.trim();
+    closePanel();
   }
 
   async function applyReasoningEffort(value: string) {
@@ -303,17 +310,15 @@
     if (!providerId || !model || effortBusy) return;
 
     effortBusy = true;
-    note = '';
-    noteKind = 'idle';
+    picker.setNote('', 'idle');
 
     try {
       await applyEffortSelection(providerId, model, value);
-      note = `${copy.reasoningEffort}: ${effortLabelOf(copy, value)}`;
-      noteKind = 'ok';
+      picker.setNote(`${copy.reasoningEffort}: ${effortLabelOf(copy, value)}`, 'ok');
       effortMenuOpen = false;
-    } catch (error) {
-      note = (error as Error).message;
-      noteKind = 'error';
+    } catch {
+      // Same rule as the list: a failed save is a sentence, not an upstream dump.
+      picker.setNote(copy.effortApplyFailed, 'error');
     } finally {
       effortBusy = false;
     }
@@ -402,8 +407,24 @@
                 aria-label="Buscar modelos"
                 spellcheck="false"
               />
-              <button class="refresh-btn" type="button" onclick={() => void refreshModels()} disabled={busy}>
-                {busy ? copy.refreshing : copy.refresh}
+              <button
+                class="show-all-btn"
+                class:is-on={showAllModels}
+                type="button"
+                aria-pressed={showAllModels}
+                title={hiddenCount > 0 ? `${copy.showAllModelsHint} · ${hiddenCountLabel}` : copy.showAllModelsHint}
+                onclick={() => { showAllModels = !showAllModels; }}
+              >
+                {copy.showAllModels}
+                {#if hiddenCount > 0}<span class="show-all-count">{hiddenCount}</span>{/if}
+              </button>
+              <button
+                class="refresh-btn"
+                type="button"
+                onclick={() => void picker.refresh(refreshTarget())}
+                disabled={pickerState.refreshing || pickerState.applying}
+              >
+                {pickerState.refreshing ? copy.refreshing : copy.refresh}
               </button>
             </div>
 
@@ -423,12 +444,12 @@
                   <div
                     class="trow model-row"
                     class:is-active={row.id === currentModel && row.providerId === (conn.backend?.activeProviderId ?? row.providerId)}
-                    class:is-disabled={busy}
+                    class:is-disabled={pickerState.applying}
                    
                     onclick={() => void applyModel(row.id, row.providerId)}
                   >
                     <div class="cell-name">
-                      <button class="name-btn" type="button" disabled={busy} title={row.id} onclick={(e) => { e.stopPropagation(); void applyModel(row.id, row.providerId); }}>
+                      <button class="name-btn" type="button" disabled={pickerState.applying} title={row.id} onclick={(e) => { e.stopPropagation(); void applyModel(row.id, row.providerId); }}>
                         {formatModelLabel(row.id)}
                       </button>
                       {#if rowSubtitle(row)}<span class="cell-sub">{rowSubtitle(row)}</span>{/if}
@@ -467,6 +488,8 @@
                 {/each}
               {:else if showFavs && favRows.length === 0}
                 <div class="empty-state">Aún no hay favoritos. Marca la estrella de un modelo para tenerlo aquí.</div>
+              {:else if baseRows.length > 0 && hiddenCount > 0 && !showAllModels && !filter.trim()}
+                <div class="empty-state">{copy.noChatModels.replace('{count}', String(hiddenCount))}</div>
               {:else if baseRows.length > 0}
                 <div class="empty-state">{copy.noModelsMatch}</div>
               {:else}
@@ -526,7 +549,7 @@
                 spellcheck="false"
                 onkeydown={onManualKeydown}
               />
-              <button class="apply-btn" type="button" onclick={() => void applyModel(manualModel)} disabled={busy || !manualModel.trim()}>
+              <button class="apply-btn" type="button" onclick={() => void applyModel(manualModel)} disabled={pickerState.applying || !manualModel.trim()}>
                 {copy.apply}
               </button>
             </div>
@@ -535,11 +558,16 @@
         </div>
         <div
           class="selector-note"
-          class:is-visible={!!note}
-          class:note-ok={noteKind === 'ok'}
-          class:note-error={noteKind === 'error'}
+          class:is-visible={!!pickerState.note}
+          class:note-ok={pickerState.noteKind === 'ok'}
+          class:note-error={pickerState.noteKind === 'error'}
         >
-          {note}
+          <span class="note-text">{pickerState.note}</span>
+          {#if pickerState.retry}
+            <button class="note-retry" type="button" onclick={() => void picker.refresh(refreshTarget())}>
+              {copy.retryLoad}
+            </button>
+          {/if}
         </div>
       </div>
     </div>
@@ -853,7 +881,8 @@
    Aplicar is what the dialog is for. They used to share one tinted look, so
    nothing said which of the two was the point. */
 .refresh-btn,
-.apply-btn {
+.apply-btn,
+.show-all-btn {
   min-height: var(--ctl-h);
   border: 1px solid var(--border-2);
   background: var(--surface-2);
@@ -871,6 +900,30 @@
   background: var(--surface-3);
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border-2));
 }
+/* The "show all" switch: quiet while it hides the embeddings, tinted while it
+   does not, and carrying the count it is hiding so the list never looks short. */
+.show-all-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.show-all-btn:hover { background: var(--surface-3); color: var(--text); }
+.show-all-btn.is-on {
+  color: color-mix(in srgb, var(--accent) 76%, white 24%);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border-2));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.show-all-count {
+  min-width: 18px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(255,255,255,0.08);
+  color: var(--text-3);
+  font-size: 11px;
+  text-align: center;
+}
 .apply-btn {
   background: var(--accent);
   border-color: transparent;
@@ -884,7 +937,8 @@
 }
 
 .refresh-btn:disabled,
-.apply-btn:disabled {
+.apply-btn:disabled,
+.show-all-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -1102,20 +1156,39 @@
 }
 
 .selector-note.note-error {
-  display: block;
+  /* A failed load or apply is a sentence plus a way out, never the upstream
+     text (a URL, an HTML page, a stack): it stays on one readable line next to
+     its Retry button. */
+  justify-content: flex-start;
+  gap: 10px;
   text-align: left;
   border-color: rgba(248, 113, 113, 0.26);
   color: color-mix(in srgb, var(--red) 72%, white 28%);
   background: rgba(248, 113, 113, 0.08);
-  /* Surface raw upstream errors (HTML pages, long 451 bodies, …) readably. */
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 180px;
-  overflow: auto;
-  font-size: 12px;
   line-height: 1.45;
-  font-family: var(--mono, ui-monospace, monospace);
+  padding: 5px 10px;
 }
+
+.note-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.note-retry {
+  flex: none;
+  min-height: 24px;
+  padding: 0 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.note-retry:hover { background: rgba(248, 113, 113, 0.16); }
+.note-retry:focus-visible { outline: 2px solid var(--red); outline-offset: 1px; }
 
 @media (max-width: 840px) {
   .selector-overlay { padding: 14px; }
@@ -1145,6 +1218,8 @@
   .manual-label { display: none; }
   .refresh-btn,
   .apply-btn { min-height: 42px; }
+  .selector-toolbar { flex-wrap: wrap; }
+  .selector-search { flex-basis: 100%; }
   .pill-model { max-width: 48vw; }
   .effort-dropdown { left: 0; right: auto; }
 }

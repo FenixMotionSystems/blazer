@@ -3,12 +3,15 @@ import {
   buildRow,
   CAPABILITY_LABELS,
   capabilityForWord,
+  chatModelRows,
   favoriteRows,
   filterRows,
   formatContext,
   formatPrice,
+  listedKind,
   type ModelRow,
   type ProviderModelData,
+  visibleModelRows,
 } from './modelCatalog';
 
 const provider: ProviderModelData = {
@@ -108,5 +111,98 @@ describe('capacidades y precio que manda el servidor', () => {
     const row = buildRow({ id: 'x', modelCapabilities: { m: ['vision', 'audio', 'video', 'tools'] } }, 'm');
     expect(row.capabilities).toEqual(['vision', 'audio', 'video', 'tools']);
     expect(CAPABILITY_LABELS.video).toBe('Vídeo');
+  });
+});
+
+// What Mistral's /v1/models actually answers with, next to the ones that chat.
+const MISTRAL_MODELS = [
+  'mistral-large-latest',
+  'devstral-medium-latest',
+  'pixtral-large-latest',
+  'ministral-8b-latest',
+  'mistral-embed',
+  'mistral-ocr-latest',
+  'mistral-moderation-latest',
+  'voxtral-mini-tts-2603',
+  'voxtral-mini-transcribe-2507',
+];
+
+describe('qué modelos pueden charlar', () => {
+  test('el nombre delata a los que no, cuando nadie más lo dice', () => {
+    const kindOf = (model: string) => buildRow({ id: 'mistral' }, model).kind;
+    expect(kindOf('mistral-embed')).toBe('embedding');
+    expect(kindOf('mistral-ocr-latest')).toBe('ocr');
+    expect(kindOf('mistral-moderation-latest')).toBe('moderation');
+    expect(kindOf('voxtral-mini-tts-2603')).toBe('speech');
+    expect(kindOf('voxtral-mini-transcribe-2507')).toBe('transcription');
+  });
+
+  test('un modelo de chat lo es por defecto: el nombre no basta para esconderlo', () => {
+    for (const model of ['mistral-large-latest', 'devstral-medium-latest', 'pixtral-large-latest', 'ministral-8b-latest']) {
+      expect(listedKind(model)).toBe('chat');
+    }
+    // Palabras que suenan a otra cosa pero nombran modelos que charlan.
+    expect(listedKind('gpt-4o-audio-preview')).toBe('chat');
+    expect(listedKind('qwen2.5-coder-32b')).toBe('chat');
+  });
+
+  test('el tipo que resuelve el servidor manda sobre el nombre', () => {
+    expect(listedKind('text-mistral-latest', { declared: 'embedding' })).toBe('embedding');
+    // `chat` es también lo que resuelve un modelo que nadie describe, así que
+    // por sí solo no basta para enseñar un id que se delata a sí mismo.
+    expect(listedKind('mistral-embed', { declared: 'chat' })).toBe('embedding');
+  });
+
+  test('una capacidad que solo tiene un modelo de chat manda sobre todo lo demás', () => {
+    expect(listedKind('mistral-embed', { capabilities: ['tools'] })).toBe('chat');
+    expect(listedKind('whisper-1', { capabilities: ['reasoning'] })).toBe('chat');
+  });
+
+  test('por defecto se esconden los que no charlan, y «mostrar todos» los devuelve', () => {
+    const rows = MISTRAL_MODELS.map((model) => buildRow({ id: 'mistral' }, model));
+    expect(chatModelRows(rows).map((r) => r.id)).toEqual([
+      'mistral-large-latest',
+      'devstral-medium-latest',
+      'pixtral-large-latest',
+      'ministral-8b-latest',
+    ]);
+    expect(visibleModelRows(rows, false).map((r) => r.id)).toEqual(chatModelRows(rows).map((r) => r.id));
+    expect(visibleModelRows(rows, true).map((r) => r.id)).toEqual(MISTRAL_MODELS);
+  });
+});
+
+describe('de dónde salen las capacidades y el contexto de una fila', () => {
+  // El servidor rellena huecos desde la entrada de OTRO proveedor del catálogo y
+  // lo dice en `source`. Los números, entonces, siguen siendo los del proveedor
+  // de la fila: si no los tiene, la fila enseña «—», no los del vecino.
+  const mistral: ProviderModelData = {
+    id: 'mistral',
+    modelContextSizes: { 'codestral-latest': 256000 },
+    modelCapabilities: { 'codestral-latest': ['tools'] },
+    modelMetadataSource: { 'codestral-latest': 'nano-gpt/codestral-latest' },
+  };
+  const nanoGpt: ProviderModelData = {
+    id: 'nano-gpt',
+    modelContextSizes: { 'codestral-latest': 128000 },
+    modelCapabilities: { 'codestral-latest': ['vision'] },
+  };
+
+  test('la fuente se sigue enseñando, pero los números son del proveedor de la fila', () => {
+    const own = buildRow(mistral, 'codestral-latest');
+    expect(own.source).toBe('nano-gpt/codestral-latest');
+    expect(own.context).toBe(256000);
+    expect(own.capabilities).toEqual(['tools']);
+
+    const borrowed = buildRow(nanoGpt, 'codestral-latest');
+    expect(borrowed.source).toBe('');
+    expect(borrowed.context).toBe(128000);
+    expect(borrowed.capabilities).toEqual(['vision']);
+  });
+
+  test('un modelo sin datos propios no hereda los del otro proveedor', () => {
+    const bare: ProviderModelData = { id: 'prima', modelMetadataSource: { 'codestral-latest': 'nano-gpt/codestral-latest' } };
+    const row = buildRow(bare, 'codestral-latest');
+    expect(row.context).toBeUndefined();
+    expect(row.capabilities).toEqual([]);
   });
 });
