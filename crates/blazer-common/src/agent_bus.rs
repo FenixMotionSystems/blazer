@@ -39,15 +39,70 @@
 //! | `watch` | `ok`, then `event` per stop, `state` per agent change (only with `states`) and `trace` (only with `events`), until the client closes. The same connection carries the client's `ack_stop` lines. |
 //! | `next_stop` | `event` with the oldest queued stop, or `timed_out` after `timeout_ms`. The stop stays queued until `ack_stop`. |
 //! | `ack_stop` | `ack`. Without it the stop is delivered again. |
-//! | `reply` | `ack`, or `error` when the agent is not waiting on that id. |
+//! | `reply` | `ack`, or `error` when the agent is not waiting on that id. A published session's answer comes back as `ack` or an `error` with its `code`. |
 //! | `send` | `ack`: the message joins the agent's queue. |
 //! | `stop` | `ack`: the agent's turn is cancelled. |
+//! | `focus` | `ok`: the surface that owns the session brings it on screen. For a published session the host asks its publisher and answers when it says so. |
+//! | `set_model` | `ok`: the model and effort the next turn will use. Either field may be absent, and `null` means "leave that one". |
+//! | `publish` | `ok`, and then the connection becomes a publisher's (see below). |
 //! | `ping` | `ok`. |
 //! | `shutdown` | `ack`, and then the host stops every agent and closes. |
 //! | `profiles` | `profiles`: the `[agents.<name>]` profiles this machine can run, for `cwd` and the person's global config. |
 //!
 //! Every line the host cannot answer as asked is an `error` with a message
-//! meant to be read by a person, not a dropped connection.
+//! meant to be read by a person, not a dropped connection. The error may also
+//! carry a `code` a machine reads without translating anything:
+//! `already_answered` (the request was answered by someone else first),
+//! `not_found` (no session by that name), `not_focusable` and `not_supported`
+//! (the host launched that agent, so it has no screen to bring forward and its
+//! model is fixed at launch), `unavailable` (the publisher's connection
+//! closed) and `timeout` (the publisher did not answer in time). A client that
+//! does not know a code shows the message, as it always did.
+//!
+//! # Publishers: a TUI's own sessions in the host
+//!
+//! A surface that has sessions of its own — the TUI, with the ones a person
+//! opened in it — opens a long-lived connection with `publish` and keeps it
+//! open, like a `watch` in reverse. The host answers `ok` and from then on
+//! reads publisher lines and writes orders down the same connection:
+//!
+//! | Publisher line | Meaning |
+//! |---|---|
+//! | `session` | This session is here, or this is what it looks like now. It is the same summary `list` shows. |
+//! | `session_gone` | The session is over. It leaves `list` at once and a `state` with status `closed` goes out to every `watch` that asked for states. |
+//! | `command_result` | What became of one order, by its `cmd_id`: `ok`, or not, with a `code` and a sentence. |
+//!
+//! | Order (host → publisher) | Body |
+//! |---|---|
+//! | `command` `kind: reply` | `id`, `decision`, `reason`, `answer` — the same fields as `reply`. |
+//! | `command` `kind: stop` | Nothing more. |
+//! | `command` `kind: send` | `message`. |
+//! | `command` `kind: focus` | Nothing more: bring this session on screen. |
+//! | `command` `kind: set_model` | `model` and `reasoning_effort`, either of them `null`. |
+//!
+//! The host mixes published sessions with its own in `list` and in the
+//! `state` lines of `watch`, with `origin` naming the surface that published
+//! them (`tui`). Their names are the publishers', and a name another agent
+//! already holds gets a `-2`, `-3`… suffix; the summary the host answers with
+//! says the name it took, and that is the one orders must use.
+//!
+//! Three rules a publisher's sessions follow, and why:
+//!
+//! 1. **They do not use the stop queue.** That queue exists so a session
+//!    waiting behind an agent loses nothing; a TUI session is driven by the
+//!    person in front of it, and a Deck is an observer of its state. There is
+//!    nothing to confirm and nothing to take. The rule that an observer never
+//!    sends `ack_stop` is untouched.
+//! 2. **The first answer wins.** A permission answered on the TUI and on the
+//!    Deck at almost the same moment applies once; the other answer is told
+//!    `already_answered` and its key refreshes.
+//! 3. **A focus change is two lines.** The session that lost the focus and the
+//!    one that took it are both written as `state` at once, so a screen that
+//!    follows the focus never shows two of them or none.
+//!
+//! A publisher that closes its connection takes its sessions with it: the host
+//! writes `closed` for each of them and the next `list` no longer has them. A
+//! host keeps no copy of a published session on disk; the publisher owns it.
 //!
 //! # What is optional
 //!
@@ -64,6 +119,13 @@
 //! * `profile` — absent means the agent runs on its provider's own model.
 //! * `spend_today_usd` / `spend_today_unpriced` — absent means nothing is
 //!   known about today's spending; show nothing rather than zero.
+//! * `focused` — absent means this session is not the one on screen.
+//! * `ext` — absent means no product said anything extra. Unknown keys inside
+//!   it are ignored, not an error.
+//! * `quota_remaining` / `quota_resets_at` — absent means the allowance is not
+//!   known; show nothing rather than zero.
+//! * `code` in an `error` — absent means the failure has no name of its own,
+//!   and the message is all there is.
 //!
 //! The rest of the summary is required: a client that cannot read it should
 //! say so instead of drawing a half agent.
@@ -201,6 +263,27 @@ pub enum Request {
         #[serde(default)]
         cwd: Option<String>,
     },
+    /// Open a long-lived publisher connection: the sessions named on it are
+    /// this surface's own, and the host shows them as agents and forwards
+    /// orders for them back down this same connection. See the module docs.
+    Publish {
+        /// The surface's short name (`tui`), which every published session
+        /// carries as its `origin`.
+        publisher: String,
+    },
+    /// Bring a session on screen in the surface that owns it.
+    Focus {
+        name: String,
+    },
+    /// The model and reasoning effort the next turn uses. Either field may be
+    /// absent, and `null` means "leave that one as it is".
+    SetModel {
+        name: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
+    },
 }
 
 /// What the host answers.
@@ -242,10 +325,84 @@ pub enum Response {
     TimedOut,
     /// One live trace line (`watch --events`).
     Trace { record: TraceRecord },
-    Error { message: String },
+    Error {
+        /// What went wrong in a word the Deck can branch on
+        /// (`already_answered`, `not_found`, `timeout`), so a normal outcome
+        /// needs no red warning and nothing depends on the language of
+        /// `message`. `None` when the failure has no better name than its
+        /// sentence, and from every host that predates codes.
+        #[serde(default)]
+        code: Option<String>,
+        message: String,
+    },
     /// The `[agents.<name>]` profiles this machine can run. It carries no key
     /// and no token: whoever asks may print it.
     Profiles { profiles: Vec<ProfileSummary> },
+}
+
+/// Everything a publisher sends down the connection it opened with `publish`.
+///
+/// The summary is the very `AgentSummary` `list` shows, so a client that can
+/// read one needs no second shape. `session_gone` is a session that ended: the
+/// host drops it and tells every watch `closed`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PublisherLine {
+    /// This session is here, or this is what it looks like now.
+    Session { summary: AgentSummary },
+    /// The session is over.
+    SessionGone { session_id: String },
+    /// What became of one order, by the `cmd_id` it came with.
+    CommandResult {
+        cmd_id: String,
+        ok: bool,
+        /// The same codes an `error` answer carries (`already_answered`,
+        /// `not_found`), so a Deck branches on the word and not on the text.
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+    },
+}
+
+/// One order the host sends down a publisher connection.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PublisherCommand {
+    Command {
+        cmd_id: String,
+        session_id: String,
+        #[serde(flatten)]
+        body: CommandKind,
+    },
+}
+
+/// What the order asks for: the same fields the matching request carries.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommandKind {
+    Reply {
+        id: String,
+        /// `allow`, `deny` or `answer`.
+        decision: String,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        answer: Option<String>,
+    },
+    /// Cancel the turn, exactly as the surface's own interrupt does.
+    Stop,
+    /// Put this text in the session's queue.
+    Send { message: String },
+    /// Bring the session on screen.
+    Focus,
+    /// The model and effort the next turn uses; `null` leaves one as it is.
+    SetModel {
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
+    },
 }
 
 /// One `[agents.<name>]` profile as a launcher may pick it.
@@ -311,6 +468,23 @@ pub struct AgentSummary {
     /// their on-disk sidecar.
     #[serde(default)]
     pub children: Vec<ChildSummary>,
+    /// Whether this is the session its surface has on screen. A publisher sets
+    /// it; the host's own agents are never in focus.
+    #[serde(default)]
+    pub focused: bool,
+    /// Free extensions for one product (`fenixpad.…`), carried through for
+    /// whoever understands them. A client that does not reads past them; the
+    /// host stores and hands them on as they came.
+    #[serde(default)]
+    pub ext: Option<serde_json::Map<String, Value>>,
+    /// What is left of the provider's allowance, when the surface knows it
+    /// (`0.0`–`1.0`). Absent means nobody knows: show nothing, not zero.
+    #[serde(default)]
+    pub quota_remaining: Option<f64>,
+    /// When that allowance comes back, RFC 3339. Only meaningful with
+    /// `quota_remaining`.
+    #[serde(default)]
+    pub quota_resets_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -595,7 +769,7 @@ mod tests {
         );
     }
 
-    const AGREED_AGENT: &str = r#"{"name":"agente-1","session_id":"s-1","status":"waiting_permission","model":"gpt-5","provider":"openai","cwd":"/home/j/trabajo","mode":"auto","origin":"deck","started_at":"2026-11-23T10:00:00Z","updated_at":"2026-11-23T10:01:00Z","current":"leyendo src/main.rs","cost_usd":0.5,"input_tokens":1200,"output_tokens":300,"context_tokens":1500,"context_window":200000,"profile":"barato","connection":"direct","queued":false,"pending":{"id":"p1","kind":"permission","tool":"bash","args":{"command":"ls"},"question":null,"options":[],"risk_warning":null},"report":null,"children":[{"name":"hijo","session_id":"s-2","agent_type":"execute","objective":"arregla el build","status":"running","current":null}]}"#;
+    const AGREED_AGENT: &str = r#"{"name":"agente-1","session_id":"s-1","status":"waiting_permission","model":"gpt-5","provider":"openai","cwd":"/home/j/trabajo","mode":"auto","origin":"deck","started_at":"2026-11-23T10:00:00Z","updated_at":"2026-11-23T10:01:00Z","current":"leyendo src/main.rs","cost_usd":0.5,"input_tokens":1200,"output_tokens":300,"context_tokens":1500,"context_window":200000,"profile":"barato","connection":"direct","queued":false,"pending":{"id":"p1","kind":"permission","tool":"bash","args":{"command":"ls"},"question":null,"options":[],"risk_warning":null},"report":null,"children":[{"name":"hijo","session_id":"s-2","agent_type":"execute","objective":"arregla el build","status":"running","current":null}],"focused":true,"ext":{"fenixpad.pane":"A"},"quota_remaining":0.62,"quota_resets_at":"2026-11-23T18:00:00Z"}"#;
 
     const AGREED_TRACE: &str = r#"{"agent":"agente-1","seq":3,"ts":"2026-11-23T10:00:30Z","kind":"tool_started","tool":"bash","text":"ls"}"#;
 
@@ -740,9 +914,10 @@ mod tests {
             ),
             (
                 Response::Error {
+                    code: None,
                     message: "no hay un agente llamado «agente-1»".into(),
                 },
-                r#"{"type":"error","message":"no hay un agente llamado «agente-1»"}"#.into(),
+                r#"{"type":"error","code":null,"message":"no hay un agente llamado «agente-1»"}"#.into(),
             ),
             (
                 Response::Profiles {
@@ -910,5 +1085,204 @@ mod tests {
         for (event, line) in events {
             round_trip(event, line);
         }
+    }
+
+    /// The Deck's own orders (23-11), pinned to the byte: the plugin is written
+    /// against these strings, so a renamed key or a field that moves shows up
+    /// here before it reaches the Deck.
+    #[test]
+    fn the_deck_orders_round_trip_through_the_agreed_json() {
+        let requests: Vec<(Request, &str)> = vec![
+            (
+                Request::Publish {
+                    publisher: "tui".into(),
+                },
+                r#"{"type":"publish","publisher":"tui"}"#,
+            ),
+            (
+                Request::Focus {
+                    name: "agente-1".into(),
+                },
+                r#"{"type":"focus","name":"agente-1"}"#,
+            ),
+            (
+                Request::SetModel {
+                    name: "agente-1".into(),
+                    model: Some("gpt-5".into()),
+                    reasoning_effort: Some("high".into()),
+                },
+                r#"{"type":"set_model","name":"agente-1","model":"gpt-5","reasoning_effort":"high"}"#,
+            ),
+            // The dial that only turns one of them.
+            (
+                Request::SetModel {
+                    name: "agente-1".into(),
+                    model: None,
+                    reasoning_effort: Some("low".into()),
+                },
+                r#"{"type":"set_model","name":"agente-1","model":null,"reasoning_effort":"low"}"#,
+            ),
+        ];
+        for (request, line) in requests {
+            round_trip(request, line);
+        }
+    }
+
+    /// Everything a publisher sends down the connection it opened with
+    /// `publish`. The `session` line carries the same summary every other line
+    /// does, so a summary the Deck already understands needs no second shape.
+    #[test]
+    fn every_publisher_line_round_trips_through_the_agreed_json() {
+        let summary: AgentSummary = serde_json::from_str(AGREED_AGENT).unwrap();
+        let lines: Vec<(PublisherLine, String)> = vec![
+            (
+                PublisherLine::Session { summary },
+                format!(r#"{{"type":"session","summary":{AGREED_AGENT}}}"#),
+            ),
+            (
+                PublisherLine::SessionGone {
+                    session_id: "s-1".into(),
+                },
+                r#"{"type":"session_gone","session_id":"s-1"}"#.into(),
+            ),
+            (
+                PublisherLine::CommandResult {
+                    cmd_id: "c-1".into(),
+                    ok: true,
+                    code: None,
+                    message: None,
+                },
+                r#"{"type":"command_result","cmd_id":"c-1","ok":true,"code":null,"message":null}"#
+                    .into(),
+            ),
+            (
+                PublisherLine::CommandResult {
+                    cmd_id: "c-2".into(),
+                    ok: false,
+                    code: Some("already_answered".into()),
+                    message: Some("ya está contestada".into()),
+                },
+                r#"{"type":"command_result","cmd_id":"c-2","ok":false,"code":"already_answered","message":"ya está contestada"}"#
+                    .into(),
+            ),
+        ];
+        for (line, encoded) in lines {
+            round_trip(line, &encoded);
+        }
+    }
+
+    /// The orders the host sends down a publisher connection: one `command`
+    /// line per order, tagged by `kind` beside the envelope.
+    #[test]
+    fn every_publisher_command_round_trips_through_the_agreed_json() {
+        let commands: Vec<(PublisherCommand, &str)> = vec![
+            (
+                PublisherCommand::Command {
+                    cmd_id: "c-1".into(),
+                    session_id: "s-1".into(),
+                    body: CommandKind::Reply {
+                        id: "p1".into(),
+                        decision: "allow".into(),
+                        reason: Some("lo pediste".into()),
+                        answer: None,
+                    },
+                },
+                r#"{"type":"command","cmd_id":"c-1","session_id":"s-1","kind":"reply","id":"p1","decision":"allow","reason":"lo pediste","answer":null}"#,
+            ),
+            (
+                PublisherCommand::Command {
+                    cmd_id: "c-2".into(),
+                    session_id: "s-1".into(),
+                    body: CommandKind::Stop,
+                },
+                r#"{"type":"command","cmd_id":"c-2","session_id":"s-1","kind":"stop"}"#,
+            ),
+            (
+                PublisherCommand::Command {
+                    cmd_id: "c-3".into(),
+                    session_id: "s-1".into(),
+                    body: CommandKind::Send {
+                        message: "hola".into(),
+                    },
+                },
+                r#"{"type":"command","cmd_id":"c-3","session_id":"s-1","kind":"send","message":"hola"}"#,
+            ),
+            (
+                PublisherCommand::Command {
+                    cmd_id: "c-4".into(),
+                    session_id: "s-1".into(),
+                    body: CommandKind::Focus,
+                },
+                r#"{"type":"command","cmd_id":"c-4","session_id":"s-1","kind":"focus"}"#,
+            ),
+            (
+                PublisherCommand::Command {
+                    cmd_id: "c-5".into(),
+                    session_id: "s-1".into(),
+                    body: CommandKind::SetModel {
+                        model: Some("gpt-5".into()),
+                        reasoning_effort: Some("high".into()),
+                    },
+                },
+                r#"{"type":"command","cmd_id":"c-5","session_id":"s-1","kind":"set_model","model":"gpt-5","reasoning_effort":"high"}"#,
+            ),
+        ];
+        for (command, line) in commands {
+            round_trip(command, line);
+        }
+    }
+
+    /// An error may say in a word what it also says in a sentence, so the Deck
+    /// reads "already answered" without depending on the language of the text.
+    #[test]
+    fn an_error_carries_a_code_and_an_old_one_without_it_still_reads() {
+        round_trip(
+            Response::Error {
+                code: Some("already_answered".into()),
+                message: "«agente-1» ya no espera esa petición".into(),
+            },
+            r#"{"type":"error","code":"already_answered","message":"«agente-1» ya no espera esa petición"}"#,
+        );
+        // Written by a host that predates codes: it still parses, with none.
+        let old: Response =
+            serde_json::from_str(r#"{"type":"error","message":"no hay un agente"}"#).unwrap();
+        match old {
+            Response::Error { code, message } => {
+                assert_eq!(code, None);
+                assert_eq!(message, "no hay un agente");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A summary written before the Deck fields existed still parses, and the
+    /// new ones take their "nobody said" values rather than a guess.
+    #[test]
+    fn an_old_summary_without_the_deck_fields_still_parses() {
+        let old = serde_json::json!({
+            "name": "agente-1",
+            "session_id": "s",
+            "status": "finished",
+            "model": null,
+            "provider": null,
+            "cwd": "/tmp",
+            "mode": "auto",
+            "origin": "tui",
+            "started_at": "t",
+            "updated_at": "t",
+            "current": null,
+            "cost_usd": null,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "context_tokens": 0,
+            "queued": false,
+            "pending": null,
+            "report": null,
+        });
+        let parsed: AgentSummary = serde_json::from_value(old).unwrap();
+        assert!(!parsed.focused);
+        assert!(parsed.ext.is_none());
+        assert_eq!(parsed.quota_remaining, None);
+        assert_eq!(parsed.quota_resets_at, None);
     }
 }

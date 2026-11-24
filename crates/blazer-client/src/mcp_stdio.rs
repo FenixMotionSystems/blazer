@@ -382,7 +382,7 @@ async fn call_tool(
                     "queued": queued,
                 })
                 .to_string()),
-                Response::Error { message } => Err(anyhow::anyhow!(message)),
+                Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
                 other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
             }
         }
@@ -406,7 +406,7 @@ async fn call_tool(
                 spend_today_usd,
                 spend_today_unpriced,
             )),
-            Response::Error { message } => Err(anyhow::anyhow!(message)),
+            Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
             other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
         },
         "agent_read" => {
@@ -429,7 +429,7 @@ async fn call_tool(
                     })
                     .to_string())
                 }
-                Response::Error { message } => Err(anyhow::anyhow!(message)),
+                Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
                 other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
             }
         }
@@ -494,7 +494,7 @@ async fn call_tool(
                 Response::TimedOut => {
                     Ok(timed_out_answer(waiting_for(paths, &waited).await).to_string())
                 }
-                Response::Error { message } => Err(anyhow::anyhow!(message)),
+                Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
                 other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
             }
         }
@@ -528,7 +528,7 @@ async fn call_tool(
 async fn ack(paths: &RuntimePaths, request: Request) -> Result<String> {
     match host::request(paths, &request).await? {
         Response::Ack | Response::Ok => Ok("ok".into()),
-        Response::Error { message } => Err(anyhow::anyhow!(message)),
+        Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
         other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
     }
 }
@@ -1116,6 +1116,10 @@ mod tests {
                 ..Default::default()
             }),
             children: Vec::new(),
+            focused: false,
+            ext: None,
+            quota_remaining: None,
+            quota_resets_at: None,
         }
     }
 

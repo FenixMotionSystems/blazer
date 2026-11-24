@@ -20,6 +20,7 @@ mod animation;
 mod app_agents_modal;
 mod app_choices;
 mod app_chatgpt_direct;
+mod deck;
 mod app_chatgpt_modal;
 mod app_click;
 mod app_client_config;
@@ -730,6 +731,9 @@ pub struct App {
     /// `[remote] all` in `client.toml`: every session this client opens is
     /// offered from birth. Read at startup and written by `/remote all`.
     pub(crate) remote_all: bool,
+    /// The Fenix Deck's view of the sessions this process has open, and the
+    /// switch that decides whether it exists. See [`deck`].
+    pub(crate) deck: deck::DeckState,
     /// Copies of sessions that belong to another computer, as the server last
     /// listed them. The picker shows them next to the local ones, and opening
     /// one brings it here read-only until `/remote take` says otherwise.
@@ -814,6 +818,7 @@ impl Default for App {
             usage_windows: Vec::new(),
             remote: Default::default(),
             remote_all: Self::remote_all_enabled(),
+            deck: deck::DeckState::with_enabled(deck::preference()),
             remote_copies: Vec::new(),
             pending_remote_copy: None,
             pending_take: None,
@@ -1542,7 +1547,7 @@ impl App {
                         }
                         self.status = AppStatus::Ready;
                     }
-                    Ok(crate::agents_proto::Response::Error { message }) => {
+                    Ok(crate::agents_proto::Response::Error { message, .. }) => {
                         self.status = AppStatus::Error(message);
                     }
                     Ok(_) => {

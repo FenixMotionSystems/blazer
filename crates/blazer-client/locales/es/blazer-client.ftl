@@ -1216,6 +1216,9 @@ help-cmd-lang-detail = Cambia el idioma de la interfaz. Usa /lang en para inglé
 help-cmd-remote-title = /remote, /rem
 help-cmd-remote-summary = Seguir esta sesión desde la web, sin mover el trabajo del PC.
 help-cmd-remote-detail = /remote (o /remote live) ofrece esta sesión mientras la TUI esté abierta: la web la ve, y desde ella puedes escribir, aprobar permisos, responder y parar. /remote off deja de ofrecerla. /remote all ofrece todas las sesiones y las que abras, y se guarda en la configuración; /remote all off lo quita. «/remote keep» hace lo mismo y además guarda una copia de la sesión en el servidor al acabar cada turno, junto a las demás sesiones; al cerrar la TUI se queda ahí, en gris, y se puede leer.
+help-cmd-deck-title = /deck, /dk
+help-cmd-deck-summary = Publicar las sesiones de esta TUI para el Fenix Deck.
+help-cmd-deck-detail = /deck on anuncia las sesiones de esta TUI al anfitrión de agentes, para que el Deck las vea y pueda aprobar, denegar, parar y dar indicaciones. /deck off deja de anunciarlas y se guarda en la configuración ([deck] enabled). Sin argumento dice cómo está.
 
 help-cmd-help-title = /help, /h, /?
 help-cmd-help-summary = Mostrar este modal de ayuda.
@@ -1909,3 +1912,20 @@ perm-kind-subtitle = En qué lista vive esta regla.
 perm-deny-hint = se rechaza siempre, también en YOLO
 perm-ask-hint = pregunta antes de usarla
 perm-allow-hint = no pregunta, salvo casos críticos
+
+# ==============================================================================
+# El Deck (deck.rs): las sesiones de esta TUI en el anfitrión
+# ==============================================================================
+deck-approved = Aprobado desde el Deck
+deck-denied = Denegado desde el Deck
+deck-answered = Contestado desde el Deck
+deck-stopped = Parada desde el Deck
+deck-message = Mensaje desde el Deck
+deck-untitled-session = Sesión { $id }
+cmddesc-deck = Publicar las sesiones de esta TUI para el Fenix Deck: /deck on | off
+cmd-deck-status-on = Deck: ACTIVADO. Esta TUI anuncia sus sesiones al anfitrión y el Deck puede verlas y manejarlas.  Uso: /deck on | /deck off
+cmd-deck-status-off = Deck: DESACTIVADO. Esta TUI no anuncia sus sesiones: el Deck no ve nada.  Uso: /deck on | /deck off
+cmd-deck-on = Deck ACTIVADO. Las sesiones de esta TUI se publican en el anfitrión. Guardado en { $path }
+cmd-deck-off = Deck DESACTIVADO. Las sesiones de esta TUI dejan de publicarse. Guardado en { $path }
+cmd-deck-unknown-arg = Uso: /deck on | /deck off (sin argumento muestra el estado)
+cmd-deck-save-failed = No se pudo guardar el ajuste del Deck: { $error }

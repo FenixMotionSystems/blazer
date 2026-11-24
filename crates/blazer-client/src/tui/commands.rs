@@ -1643,6 +1643,10 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
+            SyncCommand::Deck => {
+                let msg = self.deck_command(&parts[1..]);
+                self.push_system_message(msg);
+            }
             // Easter egg: replay the startup Matrix rain for a couple of
             // seconds. Registered in COMMANDS (with /mx alias) so it never
             // leaks to the LLM as a plain user message.

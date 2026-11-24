@@ -303,9 +303,20 @@ impl App {
     }
 
     pub(super) fn approve_pending_tool(&mut self) {
-        let session_id = self.active_session_id.clone();
-        let (approval, has_agent_tx, server_session_id, pending_empty_after) = {
-            let s = match session_id.as_ref().and_then(|id| self.sessions.get_mut(id)) {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return;
+        };
+        self.approve_pending_tool_in(&session_id);
+    }
+
+    /// Approve the head of one session's approvals. The session that asked is
+    /// named here, not read from the screen: a permission answered from the
+    /// Deck belongs to the session that is waiting on it.
+    pub(super) fn approve_pending_tool_in(&mut self, session_id: &str) {
+        let session_id = session_id.to_string();
+        let (approval, has_agent_tx, server_session_id, pending_empty_after, focused) = {
+            let focused = self.active_session_id.as_deref() == Some(session_id.as_str());
+            let s = match self.sessions.get_mut(&session_id) {
                 Some(s) => s,
                 None => return,
             };
@@ -324,13 +335,14 @@ impl App {
                 .session
                 .as_ref()
                 .map(|session| session.id.clone())
-                .or_else(|| session_id.clone())
+                .or_else(|| Some(session_id.clone()))
                 .unwrap_or_default();
             (
                 approval,
                 s.agent_host_tx.clone(),
                 server_session_id,
                 s.pending_approvals.is_empty(),
+                focused,
             )
         };
 
@@ -360,18 +372,24 @@ impl App {
             }
         }
 
-        if pending_empty_after {
+        if pending_empty_after && focused {
             self.status = AppStatus::Generating;
         }
         self.save_history();
     }
 
     pub(super) async fn deny_pending_tool(&mut self) {
-        let s = match self
-            .active_session_id
-            .as_ref()
-            .and_then(|id| self.sessions.get_mut(id))
-        {
+        let Some(session_id) = self.active_session_id.clone() else {
+            return;
+        };
+        self.deny_pending_tool_in(&session_id);
+    }
+
+    /// Reject the head of one session's approvals, the same way the keypress
+    /// does, for the session that asked.
+    pub(super) fn deny_pending_tool_in(&mut self, session_id: &str) {
+        let focused = self.active_session_id.as_deref() == Some(session_id);
+        let s = match self.sessions.get_mut(session_id) {
             Some(s) => s,
             None => return,
         };
@@ -397,7 +415,7 @@ impl App {
                 tool.status = ToolStatus::Rejected;
             }
         }
-        if s.pending_approvals.is_empty() {
+        if s.pending_approvals.is_empty() && focused {
             self.status = AppStatus::Generating;
         }
         self.save_history();

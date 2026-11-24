@@ -38,7 +38,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                     print_list(&agents, max_concurrent);
                     Ok(0)
                 }
-                Response::Error { message } => Err(anyhow!(message)),
+                Response::Error { message, .. } => Err(anyhow!(message)),
                 other => Err(anyhow!("respuesta inesperada: {other:?}")),
             }
         }
@@ -52,7 +52,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                     }
                     Ok(0)
                 }
-                Response::Error { message } => Err(anyhow!(message)),
+                Response::Error { message, .. } => Err(anyhow!(message)),
                 other => Err(anyhow!("respuesta inesperada: {other:?}")),
             }
         }
@@ -108,7 +108,7 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
                             return Ok(0);
                         }
                     }
-                    Response::Error { message } => eprintln!("{message}"),
+                    Response::Error { message, .. } => eprintln!("{message}"),
                     _ => {}
                 }
             }
@@ -147,7 +147,7 @@ fn print_line(line: &str) -> bool {
 async fn one_ack(paths: &RuntimePaths, request: Request) -> Result<i32> {
     match host::request(paths, &request).await? {
         Response::Ack | Response::Ok => Ok(0),
-        Response::Error { message } => Err(anyhow!(message)),
+        Response::Error { message, .. } => Err(anyhow!(message)),
         other => Err(anyhow!("respuesta inesperada: {other:?}")),
     }
 }
@@ -477,6 +477,10 @@ mod tests {
             pending: None,
             report: None,
             children: Vec::new(),
+            focused: false,
+            ext: None,
+            quota_remaining: None,
+            quota_resets_at: None,
         };
         assert_eq!(agent.origin, "mcp");
     }

@@ -18,7 +18,7 @@ pub async fn attach_cli(name: &str) -> Result<i32> {
     .await?;
     let session_id = match response {
         Response::Agent { agent, .. } => agent.session_id,
-        Response::Error { message } => return Err(anyhow!(message)),
+        Response::Error { message, .. } => return Err(anyhow!(message)),
         other => return Err(anyhow!("respuesta inesperada: {other:?}")),
     };
 

@@ -1277,11 +1277,83 @@ impl PersistedAgent {
 
 pub struct HostState {
     agents: HashMap<String, AgentSlot>,
+    /// The sessions publishers own, by the publisher's session id. They are
+    /// agents to every client, but this host does not run them: it mirrors
+    /// what their surface says and forwards orders down the publisher's
+    /// connection.
+    published: HashMap<String, PublishedSession>,
+    /// The open publisher connections, by the id the host gave each one.
+    publishers: HashMap<u64, PublisherHandle>,
+    next_publisher: u64,
+    /// An order waiting for its publisher's answer, by `cmd_id`, with the
+    /// publisher that owes it.
+    command_results: HashMap<String, (u64, oneshot::Sender<CommandAnswer>)>,
+    next_command: u64,
     next_seq: u64,
     next_name: u64,
     live: usize,
     max_concurrent: usize,
     broadcast: broadcast::Sender<HostEvent>,
+}
+
+/// One session a publisher says it has, as the host shows it.
+struct PublishedSession {
+    publisher: u64,
+    summary: AgentSummary,
+}
+
+/// What the host can write down one open publisher connection.
+struct PublisherHandle {
+    publisher: String,
+    orders: mpsc::UnboundedSender<PublisherCommand>,
+}
+
+/// The answer a publisher sent for one order.
+type CommandAnswer = (bool, Option<String>, Option<String>);
+
+/// Why the host refused an order.
+///
+/// `message` is the sentence a person reads; `code` is the word the Deck
+/// branches on, so "already answered" refreshes a key instead of showing a
+/// red error in a language the plugin would have to guess.
+#[derive(Debug, Clone)]
+pub struct Refusal {
+    pub code: Option<String>,
+    pub message: String,
+}
+
+impl Refusal {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: Some(code.into()),
+            message: message.into(),
+        }
+    }
+
+    pub fn plain(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(name: &str) -> Self {
+        Self::new("not_found", format!("no hay un agente llamado «{name}»"))
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+impl From<anyhow::Error> for Refusal {
+    fn from(error: anyhow::Error) -> Self {
+        Self::plain(format!("{error:#}"))
+    }
 }
 
 impl HostState {
@@ -1292,6 +1364,21 @@ impl HostState {
         if let Some(slot) = self.agents.get(name) {
             let _ = self.broadcast.send(HostEvent::State(slot.summary.clone()));
         }
+    }
+
+    fn published_named(&self, name: &str) -> Option<&PublishedSession> {
+        self.published
+            .values()
+            .find(|session| session.summary.name == name)
+    }
+
+    fn announce_published(&self, summary: AgentSummary) {
+        let _ = self.broadcast.send(HostEvent::State(summary));
+    }
+
+    /// Whether any agent or published session already answers to this name.
+    fn name_taken(&self, name: &str) -> bool {
+        self.agents.contains_key(name) || self.published.values().any(|s| s.summary.name == name)
     }
 }
 
@@ -1323,6 +1410,11 @@ impl Host {
         Self {
             state: Arc::new(Mutex::new(HostState {
                 agents: HashMap::new(),
+                published: HashMap::new(),
+                publishers: HashMap::new(),
+                next_publisher: 1,
+                command_results: HashMap::new(),
+                next_command: 1,
                 next_seq: 1,
                 next_name: 1,
                 live: 0,
@@ -1487,6 +1579,10 @@ impl Host {
                     pending: None,
                     report: record.report.clone(),
                     children: Vec::new(),
+                    focused: false,
+                    ext: None,
+                    quota_remaining: None,
+                    quota_resets_at: None,
                 };
                 // Line numbers have to keep moving forward past the ones the
                 // record brought back, or `show {since}` would skip them.
@@ -1670,6 +1766,10 @@ impl Host {
             pending: None,
             report: None,
             children: Vec::new(),
+            focused: false,
+            ext: None,
+            quota_remaining: None,
+            quota_resets_at: None,
         };
         state.agents.insert(
             name.clone(),
@@ -1828,16 +1928,29 @@ impl Host {
 
     pub fn list(&self) -> Vec<AgentSummary> {
         let now = chrono::Utc::now();
-        let mut agents: Vec<_> = self
-            .lock()
-            .agents
-            .values()
-            .filter(|slot| listed(&slot.summary, !slot.stops.is_empty() || slot.crash_pending, now))
-            .map(summary_of)
-            .collect();
+        let (mut agents, published) = {
+            let state = self.lock();
+            let agents: Vec<AgentSummary> = state
+                .agents
+                .values()
+                .filter(|slot| {
+                    listed(&slot.summary, !slot.stops.is_empty() || slot.crash_pending, now)
+                })
+                .map(summary_of)
+                .collect();
+            // What a publisher said about its own sessions, exactly as it said
+            // it: the host did not launch them and has nothing to add.
+            let published: Vec<AgentSummary> = state
+                .published
+                .values()
+                .map(|session| session.summary.clone())
+                .collect();
+            (agents, published)
+        };
         for agent in &mut agents {
             self.enrich_children(agent);
         }
+        agents.extend(published);
         agents.sort_by(|a, b| a.started_at.cmp(&b.started_at));
         agents
     }
@@ -1863,13 +1976,22 @@ impl Host {
     /// no children — because one of these goes out on every step.
     fn state_summaries(&self, names: &[String]) -> Vec<AgentSummary> {
         let now = chrono::Utc::now();
-        self.lock()
+        let state = self.lock();
+        let mut summaries: Vec<AgentSummary> = state
             .agents
             .values()
             .filter(|slot| names.is_empty() || names.contains(&slot.summary.name))
             .filter(|slot| listed(&slot.summary, !slot.stops.is_empty() || slot.crash_pending, now))
             .map(summary_of)
-            .collect()
+            .collect();
+        summaries.extend(
+            state
+                .published
+                .values()
+                .filter(|session| names.is_empty() || names.contains(&session.summary.name))
+                .map(|session| session.summary.clone()),
+        );
+        summaries
     }
 
     /// Hang this agent's children under it, live ones first.
@@ -2075,20 +2197,26 @@ impl Host {
         decision: &str,
         reason: Option<String>,
         answer: Option<String>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), Refusal> {
         let mut state = self.lock();
         let slot = state
             .agents
             .get_mut(name)
-            .ok_or_else(|| anyhow!("no hay un agente llamado «{name}»"))?;
+            .ok_or_else(|| Refusal::not_found(name))?;
+        // An agent with nothing pending is not an error the person has to
+        // read: the Deck answered what someone else already answered.
         let Some(pending) = slot.pending.take() else {
-            return Err(anyhow!("«{name}» no tiene ninguna petición pendiente"));
+            return Err(Refusal::new(
+                "already_answered",
+                format!("«{name}» no tiene ninguna petición pendiente"),
+            ));
         };
         if pending.info.id != id {
             let wanted = pending.info.id.clone();
             slot.pending = Some(pending);
-            return Err(anyhow!(
-                "la petición pendiente de «{name}» es «{wanted}», no «{id}»"
+            return Err(Refusal::new(
+                "already_answered",
+                format!("la petición pendiente de «{name}» es «{wanted}», no «{id}»"),
             ));
         }
         let decision = match decision {
@@ -2106,11 +2234,11 @@ impl Host {
             }
             "deny" => ReplyDecision::Deny { reason },
             "answer" => ReplyDecision::Answer(
-                answer.ok_or_else(|| anyhow!("`--answer` necesita un texto"))?,
+                answer.ok_or_else(|| Refusal::plain("`--answer` necesita un texto"))?,
             ),
             other => {
                 slot.pending = Some(pending);
-                return Err(anyhow!("decisión desconocida «{other}»"));
+                return Err(Refusal::plain(format!("decisión desconocida «{other}»")));
             }
         };
         if let Some(tx) = pending.reply {
@@ -2134,15 +2262,21 @@ impl Host {
         Ok(())
     }
 
-    pub fn send(self: &Arc<Self>, name: &str, message: &str) -> Result<()> {
+    pub fn send(
+        self: &Arc<Self>,
+        name: &str,
+        message: &str,
+    ) -> std::result::Result<(), Refusal> {
         let host_tx = {
             let state = self.lock();
             let slot = state
                 .agents
                 .get(name)
-                .ok_or_else(|| anyhow!("no hay un agente llamado «{name}»"))?;
+                .ok_or_else(|| Refusal::not_found(name))?;
             if slot.summary.status == "queued" {
-                return Err(anyhow!("«{name}» está en cola; espera a que arranque"));
+                return Err(Refusal::plain(format!(
+                    "«{name}» está en cola; espera a que arranque"
+                )));
             }
             slot.host_tx.clone()
         };
@@ -2156,12 +2290,12 @@ impl Host {
                 })
                 .is_err()
             {
-                return self.resume(name, message);
+                return self.resume(name, message).map_err(Refusal::from);
             }
             return Ok(());
         }
         // It stopped: a fresh agent on the same session resumes the history.
-        self.resume(name, message)
+        self.resume(name, message).map_err(Refusal::from)
     }
 
     fn resume(self: &Arc<Self>, name: &str, message: &str) -> Result<()> {
@@ -2222,12 +2356,12 @@ impl Host {
         Ok(())
     }
 
-    pub fn stop(&self, name: &str) -> Result<()> {
+    pub fn stop(&self, name: &str) -> std::result::Result<(), Refusal> {
         let state = self.lock();
         let slot = state
             .agents
             .get(name)
-            .ok_or_else(|| anyhow!("no hay un agente llamado «{name}»"))?;
+            .ok_or_else(|| Refusal::not_found(name))?;
         // The turn and the command it is running stop on this message, the one
         // Esc sends in the TUI. Cancelling only the host's own token left a
         // `cargo test` running for minutes while the agent kept working
@@ -2243,6 +2377,238 @@ impl Host {
         let state = self.lock();
         for slot in state.agents.values() {
             slot.cancel.cancel();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Publishers: sessions another surface (the TUI) owns
+    // -------------------------------------------------------------------------
+
+    /// Open a publisher connection. The receiver carries the orders for the
+    /// sessions this publisher announces; it ends when the connection does.
+    pub fn open_publisher(
+        &self,
+        publisher: &str,
+    ) -> (u64, mpsc::UnboundedReceiver<PublisherCommand>) {
+        let (orders, incoming) = mpsc::unbounded_channel();
+        let mut state = self.lock();
+        let id = state.next_publisher;
+        state.next_publisher += 1;
+        state.publishers.insert(
+            id,
+            PublisherHandle {
+                publisher: publisher.to_string(),
+                orders,
+            },
+        );
+        (id, incoming)
+    }
+
+    /// The publisher's connection is over: every session it announced goes
+    /// `closed` at once, and leaves `list`, so a Deck key does not stay alive
+    /// for a session nobody can reach any more.
+    pub fn close_publisher(&self, publisher: u64) {
+        let mut state = self.lock();
+        state.publishers.remove(&publisher);
+        let gone: Vec<String> = state
+            .published
+            .iter()
+            .filter(|(_, session)| session.publisher == publisher)
+            .map(|(session_id, _)| session_id.clone())
+            .collect();
+        for session_id in gone {
+            if let Some(session) = state.published.remove(&session_id) {
+                let mut summary = session.summary;
+                summary.status = "closed".into();
+                summary.current = None;
+                summary.pending = None;
+                summary.focused = false;
+                state.announce_published(summary);
+            }
+        }
+        // Orders still waiting for this publisher will never be answered; the
+        // dropped sender is what tells whoever is waiting.
+        let waiting: Vec<String> = state
+            .command_results
+            .iter()
+            .filter(|(_, (owner, _))| *owner == publisher)
+            .map(|(cmd_id, _)| cmd_id.clone())
+            .collect();
+        for cmd_id in waiting {
+            state.command_results.remove(&cmd_id);
+        }
+    }
+
+    /// One line from a publisher. The answer, if any, is a summary the host
+    /// had to rename: the publisher learns the name `list` and orders use.
+    pub fn publisher_line(&self, publisher: u64, line: PublisherLine) -> Option<HostLine> {
+        match line {
+            PublisherLine::Session { summary } => self.publish_session(publisher, summary),
+            PublisherLine::SessionGone { session_id } => {
+                self.published_gone(publisher, &session_id);
+                None
+            }
+            PublisherLine::CommandResult {
+                cmd_id,
+                ok,
+                code,
+                message,
+            } => {
+                let answer = self.lock().command_results.remove(&cmd_id);
+                if let Some((_, sender)) = answer {
+                    let _ = sender.send((ok, code, message));
+                }
+                None
+            }
+        }
+    }
+
+    fn publish_session(&self, publisher: u64, mut summary: AgentSummary) -> Option<HostLine> {
+        let mut state = self.lock();
+        let origin = match state.publishers.get(&publisher) {
+            Some(handle) => handle.publisher.clone(),
+            None => return None,
+        };
+        summary.origin = origin;
+        summary.queued = false;
+        let requested = summary.name.clone();
+        // The name is the host's to give and to keep: a session whose title
+        // changes keeps the handle the Deck and the orders already know.
+        let name = match state.published.get(&summary.session_id) {
+            Some(existing) => existing.summary.name.clone(),
+            None => host_agent_name(&requested, |candidate| state.name_taken(candidate)),
+        };
+        summary.name = name.clone();
+
+        // One session on screen per publisher: whoever takes the focus takes
+        // it off the old one, and both are announced.
+        let mut lost_focus = Vec::new();
+        if summary.focused {
+            for session in state.published.values() {
+                if session.publisher == publisher
+                    && session.summary.focused
+                    && session.summary.session_id != summary.session_id
+                {
+                    lost_focus.push(session.summary.session_id.clone());
+                }
+            }
+        }
+        for session_id in lost_focus {
+            let lost = state.published.get_mut(&session_id).map(|session| {
+                session.summary.focused = false;
+                session.summary.clone()
+            });
+            if let Some(lost) = lost {
+                state.announce_published(lost);
+            }
+        }
+
+        state.published.insert(
+            summary.session_id.clone(),
+            PublishedSession {
+                publisher,
+                summary: summary.clone(),
+            },
+        );
+        state.announce_published(summary.clone());
+        // The summary is the answer: it says the name the host took, and the
+        // publisher adopts it before sending anything else about this session.
+        (name != requested).then_some(HostLine::Response(Response::State { agent: summary }))
+    }
+
+    fn published_gone(&self, publisher: u64, session_id: &str) {
+        let mut state = self.lock();
+        if state
+            .published
+            .get(session_id)
+            .is_none_or(|session| session.publisher != publisher)
+        {
+            return;
+        }
+        if let Some(session) = state.published.remove(session_id) {
+            let mut summary = session.summary;
+            summary.status = "closed".into();
+            summary.current = None;
+            summary.pending = None;
+            summary.focused = false;
+            state.announce_published(summary);
+        }
+    }
+
+    /// Whether this name belongs to a publisher's session.
+    pub fn has_published(&self, name: &str) -> bool {
+        self.lock().published_named(name).is_some()
+    }
+
+    /// Send one order down the publisher's connection and wait for its answer.
+    ///
+    /// The answer decides: a successful `reply`, `send` or `stop` is the same
+    /// `ack` an own agent gives, a successful `focus` or `set_model` is `ok`,
+    /// and a failure keeps the publisher's code so the Deck can tell a normal
+    /// outcome from a real error.
+    pub async fn published_command(
+        &self,
+        name: &str,
+        body: CommandKind,
+    ) -> std::result::Result<Response, Refusal> {
+        let answer = match body {
+            CommandKind::Reply { .. } | CommandKind::Send { .. } | CommandKind::Stop => {
+                Response::Ack
+            }
+            CommandKind::Focus | CommandKind::SetModel { .. } => Response::Ok,
+        };
+        let (publisher, session_id, cmd_id, rx) = {
+            let mut state = self.lock();
+            let (publisher, session_id) = {
+                let session = state
+                    .published_named(name)
+                    .ok_or_else(|| Refusal::not_found(name))?;
+                (session.publisher, session.summary.session_id.clone())
+            };
+            let cmd_id = format!("cmd-{}", state.next_command);
+            state.next_command += 1;
+            let (sender, rx) = oneshot::channel();
+            state.command_results.insert(cmd_id.clone(), (publisher, sender));
+            (publisher, session_id, cmd_id, rx)
+        };
+        let sent = {
+            let state = self.lock();
+            state.publishers.get(&publisher).map(|handle| {
+                handle.orders.send(PublisherCommand::Command {
+                    cmd_id: cmd_id.clone(),
+                    session_id,
+                    body,
+                })
+            })
+        };
+        if !matches!(sent, Some(Ok(()))) {
+            self.lock().command_results.remove(&cmd_id);
+            return Err(Refusal::new(
+                "unavailable",
+                format!("la conexión con el publicador de «{name}» ya no está abierta"),
+            ));
+        }
+        match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
+            Ok(Ok((true, _, _))) => Ok(answer),
+            Ok(Ok((false, code, message))) => Err(Refusal {
+                code,
+                message: message
+                    .unwrap_or_else(|| format!("el publicador de «{name}» rechazó la orden")),
+            }),
+            Ok(Err(_)) => {
+                self.lock().command_results.remove(&cmd_id);
+                Err(Refusal::new(
+                    "unavailable",
+                    format!("la conexión con el publicador de «{name}» se cerró"),
+                ))
+            }
+            Err(_) => {
+                self.lock().command_results.remove(&cmd_id);
+                Err(Refusal::new(
+                    "timeout",
+                    format!("el publicador de «{name}» no contestó"),
+                ))
+            }
         }
     }
 
@@ -4053,7 +4419,7 @@ async fn read_request_line(stream: &mut dyn AsyncStream) -> Result<Option<String
     }
 }
 
-async fn write_json<W: AsyncWrite + Unpin + ?Sized>(
+pub(crate) async fn write_json<W: AsyncWrite + Unpin + ?Sized>(
     stream: &mut W,
     value: &impl Serialize,
 ) -> Result<()> {
@@ -4064,10 +4430,20 @@ async fn write_json<W: AsyncWrite + Unpin + ?Sized>(
     Ok(())
 }
 
+/// The `error` line a refusal becomes: the sentence for the person and, when
+/// it has one, the word the Deck branches on.
+fn error_response(refusal: Refusal) -> Response {
+    Response::Error {
+        code: refusal.code,
+        message: refusal.message,
+    }
+}
+
 /// What a state line is about: the status, the step the agent is on, the
-/// request it waits for, and whether it is still queued. One of these changing
-/// is a line for the client; a report or a counter changing is not.
-type StateKey = (String, Option<String>, Option<String>, bool);
+/// request it waits for, whether it is still queued, and whether it is the
+/// session on screen. One of these changing is a line for the client; a report
+/// or a counter changing is not.
+type StateKey = (String, Option<String>, Option<String>, bool, bool);
 
 fn state_key(agent: &AgentSummary) -> StateKey {
     (
@@ -4078,6 +4454,7 @@ fn state_key(agent: &AgentSummary) -> StateKey {
             .as_ref()
             .map(|pending| format!("{} {}", pending.kind, pending.id)),
         agent.queued,
+        agent.focused,
     )
 }
 
@@ -4376,12 +4753,71 @@ pub async fn next_response(stream: &mut dyn AsyncStream) -> Result<Option<Respon
     }
 }
 
+/// Open a publisher connection to a host that is already there.
+///
+/// Never starts one: the TUI keeps its own processes to itself, and a host
+/// that is not running means only that no Deck is watching yet. Connect again
+/// later.
+pub async fn publish(paths: &RuntimePaths, publisher: &str) -> Result<Box<dyn AsyncStream>> {
+    let mut stream = connect(paths).await?;
+    write_json(
+        &mut *stream,
+        &Request::Publish {
+            publisher: publisher.to_string(),
+        },
+    )
+    .await?;
+    Ok(stream)
+}
+
+/// Write one line on a publisher connection.
+pub async fn send_publisher_line(
+    stream: &mut dyn AsyncStream,
+    line: &PublisherLine,
+) -> Result<()> {
+    write_json(stream, line).await
+}
+
+/// One line the host writes down a publisher connection.
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub enum HostLine {
+    /// An answer: the `ok` to `publish`, and a `state` whose summary carries
+    /// the name the host really gave a session it renamed.
+    Response(Response),
+    /// An order for one of the published sessions.
+    Command(PublisherCommand),
+}
+
+/// Read one line from a publisher connection, whichever of the two kinds the
+/// host wrote.
+pub async fn next_host_line(stream: &mut dyn AsyncStream) -> Result<Option<HostLine>> {
+    let Some(line) = read_request_line(stream).await? else {
+        return Ok(None);
+    };
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(&line)?;
+    if value.get("type").and_then(Value::as_str) == Some("command") {
+        Ok(Some(HostLine::Command(serde_json::from_value(value)?)))
+    } else {
+        Ok(Some(HostLine::Response(serde_json::from_value(value)?)))
+    }
+}
+
 // =============================================================================
 // Server
 // =============================================================================
 
 /// How long an idle host waits with no client before it closes.
 const IDLE_GRACE: Duration = Duration::from_secs(2);
+
+/// How long an order waits for the publisher that owns the session to say
+/// what became of it. The publisher applies orders on its own event loop, so
+/// this is generous on purpose: a slow answer is not the same as a lost one,
+/// and the Deck's key can wait a few seconds better than it can show a lie.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn serve(
     paths: RuntimePaths,
@@ -4531,6 +4967,7 @@ async fn handle_connection(
                     write_json(
                         &mut *stream,
                         &Response::Error {
+                            code: None,
                             message: format!("{error:#}"),
                         },
                     )
@@ -4563,6 +5000,7 @@ async fn handle_connection(
                 write_json(
                     &mut *stream,
                     &Response::Error {
+                        code: Some("not_found".into()),
                         message: format!("no hay un agente llamado «{name}»"),
                     },
                 )
@@ -4734,31 +5172,122 @@ async fn handle_connection(
             reason,
             answer,
         } => {
-            let response = match host.reply(&name, &id, &decision, reason, answer) {
-                Ok(()) => Response::Ack,
-                Err(error) => Response::Error {
-                    message: format!("{error:#}"),
-                },
+            // A published session's permission belongs to the surface that
+            // asked it: the host forwards the answer and reports what it did
+            // with it, which is how "already answered" comes back as a code.
+            let response = if host.has_published(&name) {
+                match host
+                    .published_command(
+                        &name,
+                        CommandKind::Reply {
+                            id,
+                            decision,
+                            reason,
+                            answer,
+                        },
+                    )
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(refusal) => error_response(refusal),
+                }
+            } else {
+                match host.reply(&name, &id, &decision, reason, answer) {
+                    Ok(()) => Response::Ack,
+                    Err(refusal) => error_response(refusal),
+                }
             };
             write_json(&mut *stream, &response).await?;
         }
         Request::Send { name, message } => {
-            let response = match host.send(&name, &message) {
-                Ok(()) => Response::Ack,
-                Err(error) => Response::Error {
-                    message: format!("{error:#}"),
-                },
+            let response = if host.has_published(&name) {
+                match host
+                    .published_command(&name, CommandKind::Send { message })
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(refusal) => error_response(refusal),
+                }
+            } else {
+                match host.send(&name, &message) {
+                    Ok(()) => Response::Ack,
+                    Err(refusal) => error_response(refusal),
+                }
             };
             write_json(&mut *stream, &response).await?;
         }
         Request::Stop { name } => {
-            let response = match host.stop(&name) {
-                Ok(()) => Response::Ack,
-                Err(error) => Response::Error {
-                    message: format!("{error:#}"),
-                },
+            let response = if host.has_published(&name) {
+                match host.published_command(&name, CommandKind::Stop).await {
+                    Ok(response) => response,
+                    Err(refusal) => error_response(refusal),
+                }
+            } else {
+                match host.stop(&name) {
+                    Ok(()) => Response::Ack,
+                    Err(refusal) => error_response(refusal),
+                }
             };
             write_json(&mut *stream, &response).await?;
+        }
+        Request::Focus { name } => {
+            let response = if host.has_published(&name) {
+                match host.published_command(&name, CommandKind::Focus).await {
+                    Ok(response) => response,
+                    Err(refusal) => error_response(refusal),
+                }
+            } else if host.lock().agents.contains_key(&name) {
+                // The host's own agents have no screen of their own: the Deck
+                // is what is looking at them.
+                error_response(Refusal::new(
+                    "not_focusable",
+                    format!("«{name}» lo lanzó el anfitrión y no tiene pantalla que traer al frente"),
+                ))
+            } else {
+                error_response(Refusal::not_found(&name))
+            };
+            write_json(&mut *stream, &response).await?;
+        }
+        Request::SetModel {
+            name,
+            model,
+            reasoning_effort,
+        } => {
+            let response = if host.has_published(&name) {
+                match host
+                    .published_command(
+                        &name,
+                        CommandKind::SetModel {
+                            model,
+                            reasoning_effort,
+                        },
+                    )
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(refusal) => error_response(refusal),
+                }
+            } else if host.lock().agents.contains_key(&name) {
+                // A hosted agent resolves its model when it starts. Changing
+                // it here would be a different agent under the same name.
+                error_response(Refusal::new(
+                    "not_supported",
+                    format!("«{name}» lo lanzó el anfitrión: su modelo se fija al arrancarlo"),
+                ))
+            } else {
+                error_response(Refusal::not_found(&name))
+            };
+            write_json(&mut *stream, &response).await?;
+        }
+        Request::Publish { publisher } => {
+            // A publisher is a `watch` in reverse: the connection stays open,
+            // orders go down it, and its sessions live only while it does.
+            let (id, mut orders) = host.open_publisher(&publisher);
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let outcome =
+                serve_publisher(&host, id, &mut reader, &mut writer, &mut orders, &shutdown).await;
+            host.close_publisher(id);
+            outcome?;
         }
         Request::NextStop { names, timeout_ms } => {
             // Without a timeout this waits for hours. A caller that went away
@@ -4792,6 +5321,61 @@ async fn handle_connection(
         }
     }
     Ok(())
+}
+
+/// The life of a publisher connection: `ok`, then its lines in and the orders
+/// for its sessions out, until either side goes.
+///
+/// Kept out of `handle_connection` so every way out of here — a closed socket,
+/// a refused write, the host shutting down — comes back through the one place
+/// that tells the rest of the host its sessions are gone.
+async fn serve_publisher<R, W>(
+    host: &Arc<Host>,
+    publisher: u64,
+    reader: &mut R,
+    writer: &mut W,
+    orders: &mut mpsc::UnboundedReceiver<PublisherCommand>,
+    shutdown: &CancellationToken,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    write_json(writer, &Response::Ok).await?;
+    // Half a line survives a loop turn: `read` is cancel-safe, a cut line is
+    // not, so lines are assembled here rather than inside the `select!`.
+    let mut incoming: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            read = reader.read(&mut chunk) => {
+                let read = match read {
+                    Ok(0) | Err(_) => return Ok(()),
+                    Ok(read) => read,
+                };
+                incoming.extend_from_slice(&chunk[..read]);
+                while let Some(end) = incoming.iter().position(|byte| *byte == b'\n') {
+                    let line: Vec<u8> = incoming.drain(..=end).collect();
+                    // A line the protocol does not have is not a reason to
+                    // drop the publisher and every session with it.
+                    let Ok(line) = serde_json::from_slice::<PublisherLine>(&line) else {
+                        continue;
+                    };
+                    if let Some(answer) = host.publisher_line(publisher, line) {
+                        write_json(writer, &answer).await?;
+                    }
+                }
+                if incoming.len() > 64 * 1024 {
+                    return Ok(());
+                }
+            }
+            order = orders.recv() => match order {
+                Some(order) => write_json(writer, &order).await?,
+                None => return Ok(()),
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4945,6 +5529,10 @@ mod tests {
             pending: None,
             report: None,
             children: Vec::new(),
+            focused: false,
+            ext: None,
+            quota_remaining: None,
+            quota_resets_at: None,
         };
         assert!(listed(&summary("finished", 2), false, now));
         assert!(!listed(&summary("finished", 30), false, now));
@@ -7219,7 +7807,7 @@ mod tests {
             *origin = "Deck".into();
         }
         match request(&paths, &start).await.unwrap() {
-            Response::Error { message } => {
+            Response::Error { message, .. } => {
                 assert!(message.contains("origen"), "the reason names it: {message}");
             }
             other => panic!("expected an error, got {other:?}"),
@@ -8818,5 +9406,537 @@ mod tests {
                 .is_empty()),
             "nobody's empty prompt became a user message"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Publishers: the sessions a TUI has open (23-11)
+    // ------------------------------------------------------------------
+
+    struct Served {
+        paths: RuntimePaths,
+        shutdown: CancellationToken,
+        server: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            self.shutdown.cancel();
+            self.server.abort();
+        }
+    }
+
+    async fn served(root: &Path) -> Served {
+        let paths = RuntimePaths::in_dir(root.join("runtime"));
+        let host = host_with(root);
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let (paths, host, shutdown) = (paths.clone(), host.clone(), shutdown.clone());
+            async move { serve(paths, host, shutdown, false).await }
+        });
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                return Served {
+                    paths,
+                    shutdown,
+                    server,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the host must listen on the local socket");
+    }
+
+    fn published(name: &str, session_id: &str) -> AgentSummary {
+        AgentSummary {
+            name: name.into(),
+            session_id: session_id.into(),
+            status: "running".into(),
+            model: Some("gpt-5".into()),
+            provider: Some("openai".into()),
+            cwd: "/home/j/trabajo".into(),
+            mode: "auto".into(),
+            origin: "tui".into(),
+            started_at: "2026-11-23T10:00:00Z".into(),
+            updated_at: "2026-11-23T10:00:00Z".into(),
+            current: Some("pensando".into()),
+            cost_usd: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            context_tokens: 0,
+            context_window: None,
+            profile: None,
+            connection: None,
+            queued: false,
+            pending: None,
+            report: None,
+            children: Vec::new(),
+            focused: false,
+            ext: None,
+            quota_remaining: None,
+            quota_resets_at: None,
+        }
+    }
+
+    async fn open_publisher(paths: &RuntimePaths) -> Box<dyn AsyncStream> {
+        let mut stream = publish(paths, "tui").await.unwrap();
+        match next_host_line(&mut *stream).await.unwrap() {
+            Some(HostLine::Response(Response::Ok)) => stream,
+            other => panic!("unexpected publish answer: {other:?}"),
+        }
+    }
+
+    async fn announce(stream: &mut dyn AsyncStream, summary: AgentSummary) {
+        send_publisher_line(stream, &PublisherLine::Session { summary })
+            .await
+            .unwrap();
+    }
+
+    /// Wait until `list` shows the name: the publisher writes its line and the
+    /// host reads it in its own task, so nothing orders the two but this.
+    async fn until_listed(served: &Served, name: &str) -> bool {
+        for _ in 0..100 {
+            if let Ok(Response::Agents { agents, .. }) =
+                request(&served.paths, &Request::List).await
+            {
+                if agents.iter().any(|agent| agent.name == name) {
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// The next order the host sends down a publisher connection.
+    async fn next_order(stream: &mut dyn AsyncStream) -> (String, String, CommandKind) {
+        match next_host_line(stream).await.unwrap() {
+            Some(HostLine::Command(PublisherCommand::Command {
+                cmd_id,
+                session_id,
+                body,
+            })) => (cmd_id, session_id, body),
+            other => panic!("expected an order, got {other:?}"),
+        }
+    }
+
+    /// The next `state` line a watch writes about this name.
+    async fn next_state(stream: &mut dyn AsyncStream, name: &str) -> AgentSummary {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match next_response(stream).await.unwrap() {
+                    Some(Response::State { agent }) if agent.name == name => return agent,
+                    Some(_) => continue,
+                    None => panic!("the watch closed before a state about {name}"),
+                }
+            }
+        })
+        .await
+        .expect("a state line arrives")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_published_session_shows_up_in_list_and_in_a_state_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = served(dir.path()).await;
+        let mut watch = stream_request(
+            &served.paths,
+            &Request::Watch {
+                names: Vec::new(),
+                events: false,
+                ack: true,
+                states: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            next_response(&mut *watch).await.unwrap(),
+            Some(Response::Ok)
+        ));
+
+        let mut publisher = open_publisher(&served.paths).await;
+        announce(&mut publisher, published("mi sesión", "s-1")).await;
+
+        let state = next_state(&mut *watch, "mi sesión").await;
+        assert_eq!(state.status, "running");
+        assert_eq!(state.origin, "tui", "the host badges it as the TUI's");
+        assert_eq!(state.session_id, "s-1");
+
+        match request(&served.paths, &Request::List).await.unwrap() {
+            Response::Agents { agents, .. } => {
+                let agent = agents
+                    .iter()
+                    .find(|agent| agent.name == "mi sesión")
+                    .expect("the published session is an agent in `list`");
+                assert_eq!(agent.origin, "tui");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_to_a_published_session_reaches_its_publisher_and_the_answer_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = served(dir.path()).await;
+        let mut publisher = open_publisher(&served.paths).await;
+        announce(&mut publisher, published("mi sesión", "s-1")).await;
+        assert!(until_listed(&served, "mi sesión").await);
+
+        let paths = served.paths.clone();
+        let asker = tokio::spawn(async move {
+            request(
+                &paths,
+                &Request::Reply {
+                    name: "mi sesión".into(),
+                    id: "p1".into(),
+                    decision: "allow".into(),
+                    reason: Some("lo pediste".into()),
+                    answer: None,
+                },
+            )
+            .await
+        });
+
+        let (cmd_id, session_id, body) = next_order(&mut *publisher).await;
+        assert_eq!(session_id, "s-1", "the publisher's own id, not the name");
+        match body {
+            CommandKind::Reply {
+                id,
+                decision,
+                reason,
+                ..
+            } => {
+                assert_eq!(id, "p1");
+                assert_eq!(decision, "allow");
+                assert_eq!(reason.as_deref(), Some("lo pediste"));
+            }
+            other => panic!("unexpected order {other:?}"),
+        }
+
+        send_publisher_line(
+            &mut *publisher,
+            &PublisherLine::CommandResult {
+                cmd_id,
+                ok: true,
+                code: None,
+                message: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // The asker gets the same answer an own agent's reply gives.
+        match asker.await.unwrap().unwrap() {
+            Response::Ack => {}
+            other => panic!("unexpected answer {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publisher_that_says_already_answered_gets_its_code_to_the_asker() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = served(dir.path()).await;
+        let mut publisher = open_publisher(&served.paths).await;
+        announce(&mut publisher, published("mi sesión", "s-1")).await;
+        assert!(until_listed(&served, "mi sesión").await);
+
+        let paths = served.paths.clone();
+        let asker = tokio::spawn(async move {
+            request(
+                &paths,
+                &Request::Reply {
+                    name: "mi sesión".into(),
+                    id: "p1".into(),
+                    decision: "deny".into(),
+                    reason: None,
+                    answer: None,
+                },
+            )
+            .await
+        });
+
+        let (cmd_id, _, _) = next_order(&mut *publisher).await;
+        send_publisher_line(
+            &mut *publisher,
+            &PublisherLine::CommandResult {
+                cmd_id,
+                ok: false,
+                code: Some("already_answered".into()),
+                message: Some("ya está contestada".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+        match asker.await.unwrap().unwrap() {
+            Response::Error { code, message } => {
+                assert_eq!(code.as_deref(), Some("already_answered"));
+                assert_eq!(message, "ya está contestada");
+            }
+            other => panic!("unexpected answer {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publisher_that_disconnects_leaves_its_sessions_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = served(dir.path()).await;
+        let mut watch = stream_request(
+            &served.paths,
+            &Request::Watch {
+                names: Vec::new(),
+                events: false,
+                ack: true,
+                states: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            next_response(&mut *watch).await.unwrap(),
+            Some(Response::Ok)
+        ));
+
+        let mut publisher = open_publisher(&served.paths).await;
+        announce(&mut *publisher, published("mi sesión", "s-1")).await;
+        assert!(until_listed(&served, "mi sesión").await);
+
+        drop(publisher);
+        // The watch may still have the `running` state in front of this one.
+        let closed = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let state = next_state(&mut *watch, "mi sesión").await;
+                if state.status == "closed" {
+                    return state;
+                }
+            }
+        })
+        .await
+        .expect("the closed state arrives at once");
+        assert_eq!(closed.status, "closed");
+
+        match request(&served.paths, &Request::List).await.unwrap() {
+            Response::Agents { agents, .. } => assert!(
+                !agents.iter().any(|agent| agent.name == "mi sesión"),
+                "a closed session is out of the next `list`"
+            ),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_focus_change_emits_a_state_for_the_one_that_left_and_the_one_that_came() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = served(dir.path()).await;
+        let mut watch = stream_request(
+            &served.paths,
+            &Request::Watch {
+                names: Vec::new(),
+                events: false,
+                ack: true,
+                states: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            next_response(&mut *watch).await.unwrap(),
+            Some(Response::Ok)
+        ));
+
+        let mut publisher = open_publisher(&served.paths).await;
+        let mut first = published("primera", "s-1");
+        first.focused = true;
+        announce(&mut publisher, first).await;
+        assert_eq!(next_state(&mut *watch, "primera").await.focused, true);
+        announce(&mut publisher, published("segunda", "s-2")).await;
+        assert_eq!(next_state(&mut *watch, "segunda").await.focused, false);
+
+        // The person moves to the second one: the TUI says which is focused,
+        // and the host takes the focus off the other by itself.
+        let mut second = published("segunda", "s-2");
+        second.focused = true;
+        announce(&mut publisher, second).await;
+
+        let mut lines = Vec::new();
+        for _ in 0..2 {
+            lines.push(
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        match next_response(&mut *watch).await.unwrap() {
+                            Some(Response::State { agent }) => return agent,
+                            Some(_) => continue,
+                            None => panic!("the watch closed"),
+                        }
+                    }
+                })
+                .await
+                .expect("two state lines"),
+            );
+        }
+        let focused: Vec<(String, bool)> = lines
+            .iter()
+            .map(|agent| (agent.name.clone(), agent.focused))
+            .collect();
+        assert!(
+            focused.contains(&("primera".to_string(), false))
+                && focused.contains(&("segunda".to_string(), true)),
+            "both halves of the focus change are announced: {focused:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_publishers_asking_for_one_name_get_a_suffix_and_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = served(dir.path()).await;
+        let mut publisher = open_publisher(&served.paths).await;
+        announce(&mut publisher, published("revisión", "s-1")).await;
+        assert!(until_listed(&served, "revisión").await);
+
+        announce(&mut publisher, published("revisión", "s-2")).await;
+        // The host answers the second summary with the name it really took.
+        match next_host_line(&mut *publisher).await.unwrap() {
+            Some(HostLine::Response(Response::State { agent })) => {
+                assert_eq!(agent.name, "revisión-2");
+                assert_eq!(agent.session_id, "s-2");
+            }
+            other => panic!("expected the renamed summary, got {other:?}"),
+        }
+        assert!(until_listed(&served, "revisión-2").await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_focus_and_a_model_order_reach_the_publisher() {
+        let dir = tempfile::tempdir().unwrap();
+        let served = served(dir.path()).await;
+        let mut publisher = open_publisher(&served.paths).await;
+        announce(&mut publisher, published("mi sesión", "s-1")).await;
+        assert!(until_listed(&served, "mi sesión").await);
+
+        let paths = served.paths.clone();
+        let asker = tokio::spawn(async move {
+            request(
+                &paths,
+                &Request::Focus {
+                    name: "mi sesión".into(),
+                },
+            )
+            .await
+        });
+        let (cmd_id, _, body) = next_order(&mut *publisher).await;
+        assert!(matches!(body, CommandKind::Focus));
+        send_publisher_line(
+            &mut *publisher,
+            &PublisherLine::CommandResult {
+                cmd_id,
+                ok: true,
+                code: None,
+                message: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            asker.await.unwrap().unwrap(),
+            Response::Ok
+        ));
+
+        let paths = served.paths.clone();
+        let asker = tokio::spawn(async move {
+            request(
+                &paths,
+                &Request::SetModel {
+                    name: "mi sesión".into(),
+                    model: Some("gpt-5".into()),
+                    reasoning_effort: Some("high".into()),
+                },
+            )
+            .await
+        });
+        let (cmd_id, _, body) = next_order(&mut *publisher).await;
+        match body {
+            CommandKind::SetModel {
+                model,
+                reasoning_effort,
+            } => {
+                assert_eq!(model.as_deref(), Some("gpt-5"));
+                assert_eq!(reasoning_effort.as_deref(), Some("high"));
+            }
+            other => panic!("unexpected order {other:?}"),
+        }
+        send_publisher_line(
+            &mut *publisher,
+            &PublisherLine::CommandResult {
+                cmd_id,
+                ok: true,
+                code: None,
+                message: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            asker.await.unwrap().unwrap(),
+            Response::Ok
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn focus_and_set_model_say_why_they_cannot_work_on_the_hosts_own_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::in_dir(dir.path().join("runtime"));
+        let host = host_with(dir.path());
+        let provider = ScriptedProvider::new(vec![text("hecho")]);
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn({
+            let (paths, host, shutdown) = (paths.clone(), host.clone(), shutdown.clone());
+            async move { serve(paths, host, shutdown, false).await }
+        });
+        for _ in 0..100 {
+            if connect(&paths).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        match request(&paths, &Request::Focus { name: name.clone() })
+            .await
+            .unwrap()
+        {
+            Response::Error { code, .. } => assert_eq!(code.as_deref(), Some("not_focusable")),
+            other => panic!("unexpected {other:?}"),
+        }
+        match request(
+            &paths,
+            &Request::SetModel {
+                name: name.clone(),
+                model: Some("otro".into()),
+                reasoning_effort: None,
+            },
+        )
+        .await
+        .unwrap()
+        {
+            Response::Error { code, .. } => assert_eq!(code.as_deref(), Some("not_supported")),
+            other => panic!("unexpected {other:?}"),
+        }
+        match request(
+            &paths,
+            &Request::Focus {
+                name: "no-existe".into(),
+            },
+        )
+        .await
+        .unwrap()
+        {
+            Response::Error { code, .. } => assert_eq!(code.as_deref(), Some("not_found")),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        shutdown.cancel();
+        let _ = server.await;
     }
 }
