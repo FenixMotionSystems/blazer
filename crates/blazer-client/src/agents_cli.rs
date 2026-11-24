@@ -481,6 +481,7 @@ mod tests {
             ext: None,
             quota_remaining: None,
             quota_resets_at: None,
+            title: None,
         };
         assert_eq!(agent.origin, "mcp");
     }

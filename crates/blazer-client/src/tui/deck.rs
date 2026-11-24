@@ -196,6 +196,38 @@ pub(crate) struct DeckState {
     /// The sessions the Deck currently knows about, so one that closes can
     /// say goodbye by name.
     announced: HashSet<String>,
+    /// The last window, model and cost seen for each session while it was on
+    /// screen. Only the focused session resolves them; a session that leaves
+    /// the screen keeps what it had instead of dropping to nothing.
+    last_known: std::collections::HashMap<String, KnownFigures>,
+}
+
+#[derive(Clone, Default)]
+struct KnownFigures {
+    context_window: Option<u64>,
+    model: Option<String>,
+    cost_usd: Option<f64>,
+}
+
+/// Fill what a summary does not know from what was known before, and remember
+/// what it does know. Applied to every summary before it is sent.
+fn carry_known_figures(
+    known: &mut std::collections::HashMap<String, KnownFigures>,
+    summary: &mut AgentSummary,
+) {
+    let entry = known.entry(summary.session_id.clone()).or_default();
+    match summary.context_window {
+        Some(window) => entry.context_window = Some(window),
+        None => summary.context_window = entry.context_window,
+    }
+    match &summary.model {
+        Some(model) => entry.model = Some(model.clone()),
+        None => summary.model = entry.model.clone(),
+    }
+    match summary.cost_usd {
+        Some(cost) => entry.cost_usd = Some(cost),
+        None => summary.cost_usd = entry.cost_usd,
+    }
 }
 
 impl DeckState {
@@ -239,6 +271,7 @@ fn fingerprint(summaries: &[AgentSummary]) -> u64 {
     for summary in summaries {
         summary.session_id.hash(&mut hasher);
         summary.name.hash(&mut hasher);
+        summary.title.hash(&mut hasher);
         summary.status.hash(&mut hasher);
         summary.current.hash(&mut hasher);
         summary.model.hash(&mut hasher);
@@ -397,19 +430,34 @@ impl App {
         } else if session.agent_errored {
             "error"
         } else {
-            "finished"
+            // An open conversation waiting for the person to write is not
+            // finished: it goes on as soon as they do.
+            "idle"
         };
         let entry = session.session.as_ref();
         let focused = self.active_session_id.as_deref() == Some(session.id.as_str());
         let now = chrono::Utc::now().to_rfc3339();
         let short: String = session.id.chars().take(8).collect();
-        let name = entry
+        let title = entry
             .and_then(|entry| entry.title.clone())
             .map(|title| title.trim().to_string())
-            .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| {
-                i18n::t(&self.lang, "deck-untitled-session", &[("id", &short)]).to_string()
-            });
+            .filter(|title| !title.is_empty());
+        // The host keeps the first name it gave a session, and the title often
+        // arrives a few turns later: the name is the handle, the title is what
+        // a screen shows, and it travels on its own.
+        let name = title.clone().unwrap_or_else(|| {
+            i18n::t(&self.lang, "deck-untitled-session", &[("id", &short)]).to_string()
+        });
+        // The header's own figures: the session's counts, or the app's while
+        // that session has not stored its own yet. The context is what the
+        // header's meter measures, the prompt of the last call; the response
+        // counter adds the prompt again and read twice the real size.
+        let (input_tokens, output_tokens) = if focused {
+            let (input, output, _) = self.displayed_token_counts();
+            (input, output)
+        } else {
+            (session.last_input_tokens, session.last_output_tokens)
+        };
         AgentSummary {
             name,
             session_id: session.id.clone(),
@@ -434,9 +482,9 @@ impl App {
             current: session.current_tool_activity.clone(),
             cost_usd: (focused && self.session_spend().calls > 0)
                 .then(|| self.session_spend().usd),
-            input_tokens: session.last_input_tokens,
-            output_tokens: session.last_output_tokens,
-            context_tokens: session.last_response_tokens_used as u64,
+            input_tokens,
+            output_tokens,
+            context_tokens: input_tokens,
             // The window is resolved for the model on screen; another
             // session's model has not been resolved, and a guess would draw a
             // ring that lies.
@@ -451,6 +499,7 @@ impl App {
             ext: None,
             quota_remaining: None,
             quota_resets_at: None,
+            title,
         }
     }
 
@@ -478,9 +527,15 @@ impl App {
             return;
         };
         let (summaries, gone) = self.deck_publishable();
-        let Some(summaries) = summaries else {
+        let Some(mut summaries) = summaries else {
             return;
         };
+        for summary in &mut summaries {
+            carry_known_figures(&mut self.deck.last_known, summary);
+        }
+        for session_id in &gone {
+            self.deck.last_known.remove(session_id);
+        }
         let stamp = fingerprint(&summaries);
         if gone.is_empty() && self.deck.last_sent == Some(stamp) {
             return;
@@ -974,6 +1029,68 @@ mod tests {
         }
     }
 
+    /// What the Deck reported on 24-11 against a real TUI: a quiet session
+    /// came out "finished" (the Deck blinked it as done), the key showed
+    /// "Sesión d9e7105a" while the conversation had a title, and the ring read
+    /// twice the context the header showed.
+    #[test]
+    fn a_quiet_titled_session_is_idle_with_its_title_and_the_headers_figures() {
+        let (mut app, _parent_rx, _child_rx) = app_with_two_sessions();
+        app.sessions.get_mut("child").unwrap().session = Some(blazer_core::SessionIndexEntry {
+            id: "child".to_string(),
+            title: Some("Prueba de permisos".to_string()),
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: None,
+            created_at: String::new(),
+            last_updated: String::new(),
+        });
+        // The header's counts live on the app until the session stores its own,
+        // and the response counter holds the prompt twice over.
+        app.last_input_tokens = 21_700;
+        app.last_output_tokens = 153;
+        app.last_response_tokens_used = 43_400;
+
+        let summary = app.deck_summary_of(&app.sessions["child"]);
+
+        assert_eq!(summary.status, "idle", "waiting for the person is not finished");
+        assert_eq!(summary.title.as_deref(), Some("Prueba de permisos"));
+        assert_eq!(summary.input_tokens, 21_700);
+        assert_eq!(summary.output_tokens, 153);
+        assert_eq!(
+            summary.context_tokens, 21_700,
+            "the ring measures the prompt, as the header's meter does"
+        );
+
+        let waiting = app.deck_summary_of(&app.sessions["parent"]);
+        assert_eq!(waiting.status, "waiting_permission");
+        assert_eq!(waiting.title, None, "no title: the screen shows the name");
+    }
+
+    /// A session that leaves the screen kept dropping its window, model and
+    /// cost to null, so the Deck flipped from "5 %" to a raw "56k".
+    #[test]
+    fn a_session_off_screen_keeps_its_last_known_window_model_and_cost() {
+        let mut known = std::collections::HashMap::new();
+        let mut on_screen = summary_of_a_session("a", "s-a");
+        on_screen.context_window = Some(1_000_000);
+        on_screen.model = Some("deepseek-v4.1-flash".into());
+        on_screen.cost_usd = Some(0.0139);
+        carry_known_figures(&mut known, &mut on_screen);
+
+        let mut off_screen = summary_of_a_session("a", "s-a");
+        off_screen.model = None;
+        carry_known_figures(&mut known, &mut off_screen);
+
+        assert_eq!(off_screen.context_window, Some(1_000_000));
+        assert_eq!(off_screen.model.as_deref(), Some("deepseek-v4.1-flash"));
+        assert_eq!(off_screen.cost_usd, Some(0.0139));
+    }
+
     /// The Deck answered a permission the session that asked is waiting on —
     /// and the screen is on another session. The approval reaches that one,
     /// exactly as a keypress there would, and the screen does not move: only
@@ -1251,6 +1368,7 @@ mod tests {
             ext: None,
             quota_remaining: None,
             quota_resets_at: None,
+            title: None,
         }
     }
 
