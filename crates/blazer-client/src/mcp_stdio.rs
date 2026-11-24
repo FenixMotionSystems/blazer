@@ -1120,6 +1120,7 @@ mod tests {
             ext: None,
             quota_remaining: None,
             quota_resets_at: None,
+            title: None,
         }
     }
 

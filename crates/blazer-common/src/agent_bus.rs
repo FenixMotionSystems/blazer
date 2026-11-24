@@ -124,6 +124,8 @@
 //!   it are ignored, not an error.
 //! * `quota_remaining` / `quota_resets_at` — absent means the allowance is not
 //!   known; show nothing rather than zero.
+//! * `title` — absent means there is no human title; show `name`. Present, a
+//!   screen shows it, but orders still address the agent by `name`.
 //! * `code` in an `error` — absent means the failure has no name of its own,
 //!   and the message is all there is.
 //!
@@ -431,7 +433,9 @@ pub struct AgentSummary {
     pub name: String,
     pub session_id: String,
     /// `queued`, `running`, `waiting_permission`, `waiting_question`,
-    /// `finished`, `budget`, `context_full`, `error`, `stopped`, `crashed`.
+    /// `finished`, `budget`, `context_full`, `error`, `stopped`, `crashed`,
+    /// and, for a published conversation that is open and waiting for the
+    /// person to write, `idle` (it is not finished: it goes on when they do).
     pub status: String,
     pub model: Option<String>,
     pub provider: Option<String>,
@@ -485,6 +489,12 @@ pub struct AgentSummary {
     /// `quota_remaining`.
     #[serde(default)]
     pub quota_resets_at: Option<String>,
+    /// What a person calls this session (a TUI conversation's title), for a
+    /// screen to show instead of `name`. `name` stays the handle orders use
+    /// and never changes; the title can change at any time. Absent means
+    /// there is nothing better than `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

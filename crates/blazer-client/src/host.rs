@@ -1583,6 +1583,7 @@ impl Host {
                     ext: None,
                     quota_remaining: None,
                     quota_resets_at: None,
+                    title: None,
                 };
                 // Line numbers have to keep moving forward past the ones the
                 // record brought back, or `show {since}` would skip them.
@@ -1770,6 +1771,7 @@ impl Host {
             ext: None,
             quota_remaining: None,
             quota_resets_at: None,
+            title: None,
         };
         state.agents.insert(
             name.clone(),
@@ -5533,6 +5535,7 @@ mod tests {
             ext: None,
             quota_remaining: None,
             quota_resets_at: None,
+            title: None,
         };
         assert!(listed(&summary("finished", 2), false, now));
         assert!(!listed(&summary("finished", 30), false, now));
@@ -9474,6 +9477,7 @@ mod tests {
             ext: None,
             quota_remaining: None,
             quota_resets_at: None,
+            title: None,
         }
     }
 
