@@ -100,6 +100,11 @@ const CONNECTION_DROP_PATTERNS: &[&str] = &[
     "incomplete message",
     "unexpected eof",
     "broken pipe",
+    // A stream the provider ended with nothing, or with finish_reason
+    // "error" (Mistral, 2026-11-26): a passing failure, retried like a drop.
+    "the stream closed with nothing",
+    "finish reason: error",
+    "finish_reason: error",
 ];
 
 const AUTH_PATTERNS: &[&str] = &[
@@ -358,6 +363,24 @@ mod tests {
             "the provider sent an error inside the stream: APIConnectionError: OpenAIException - Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'>",
             "stream chunk error: error decoding response body",
             "connection reset by peer",
+        ] {
+            assert_eq!(classify(None, body), ProviderErrorKind::ServerError, "{body}");
+            assert!(is_retryable(classify(None, body)));
+        }
+    }
+
+    /// 2026-11-26: Mistral now and then ends a stream with nothing in it and
+    /// `finish_reason: "error"` — a passing failure on its side; the same
+    /// request a few seconds later works. It carried no status and no known
+    /// phrase, came out as `Other`, and stopped the agent until someone
+    /// resumed it by hand. opencode retries the same case (an unclassified
+    /// provider failure is retryable there). Exact text from the agent log.
+    #[test]
+    fn an_empty_stream_the_provider_ended_with_an_error_is_retried() {
+        for body in [
+            "the provider sent an error inside the stream: the stream closed with nothing: no text, no reasoning, no tool calls (finish reason: error): {\"id\":\"f6c61d28c59a4f\"}",
+            "the stream closed with nothing: no text, no reasoning, no tool calls",
+            "Provider reported an error (finish_reason: error)",
         ] {
             assert_eq!(classify(None, body), ProviderErrorKind::ServerError, "{body}");
             assert!(is_retryable(classify(None, body)));
