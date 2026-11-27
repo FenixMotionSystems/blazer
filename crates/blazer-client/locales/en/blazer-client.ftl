@@ -1107,12 +1107,12 @@ help-cmd-mode-summary = Change mode or open the mode picker.
 help-cmd-mode-detail = Switches the agent's permission mode: chat, ask, edit, auto, or plan. Without arguments opens the mode picker. Current mode affects what tools require approval.
 
 help-cmd-model-title = /model, /lm
-help-cmd-model-summary = Change the LLM model on the fly.
+help-cmd-model-summary = Change this session's model on the fly (other sessions keep theirs).
 help-cmd-model-detail = Opens a filterable model picker to switch the active LLM model without restarting.\n`/model` is also the family of everything that touches the model's window: `/model models`, `/model effort`, `/model context`, `/model maxoutput`, `/model toolmode` and `/model generation` do exactly the same as their standalone shortcuts (`/models`, `/effort`, `/context`, `/maxoutput`, `/toolmode`, `/gen`).
 
 help-cmd-effort-title = /effort, /e
 help-cmd-effort-summary = View/change thinking effort level.
-help-cmd-effort-detail = Controls reasoning depth: auto, minimal, low, medium, high, max. Higher effort uses more tokens but produces better reasoning.
+help-cmd-effort-detail = Controls reasoning depth. The picker only shows the levels this session's model accepts (the full scale is none, minimal, low, medium, high, xhigh, max; «Default» keeps the provider's). Higher effort uses more tokens and takes longer, but reasons better.
 
 help-cmd-generation-title = /generation, /gen
 help-cmd-generation-summary = Image and video generation tiers (Ember, Bolt, Blaze).
@@ -1123,7 +1123,7 @@ help-cmd-search-summary = List the web search providers and choose their tier.
 help-cmd-search-detail = With no arguments it shows the chain in the order it gets spent, which provider holds a key, and which tier it buys. `/search <provider> <tier>` changes it — for example `/search parallel turbo`. The tier is money: on Parallel, turbo costs a fifth of advanced. Server mode only, because there the search runs on the server and the server's setting is the one that decides.
 
 help-cmd-provider-title = /provider, /p
-help-cmd-provider-summary = Open the provider selector.
+help-cmd-provider-summary = Open the provider selector; the one you pick is this session's.
 help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments. For one that is not listed (PrimaLabs, a local llama.cpp, any OpenAI-compatible endpoint), pick "Custom provider…" at the end of the picker and fill in id, base URL (e.g. https://api.primalabs.ai/v1), model and key. In direct mode it is saved to ~/.blazer/providers.json with the key kept apart in the credential store; in server mode it is added to the server.\n`/provider` is also the family: `/provider apiformat`, `/provider key`, `/provider search`, `/provider exa` and `/provider probe` do the same as their shortcuts.
 
 help-filter-hint = type to filter (regex)

@@ -1107,12 +1107,12 @@ help-cmd-mode-summary = Cambiar modo o abrir el picker de modos.
 help-cmd-mode-detail = Cambia el modo de permisos del agente: chat, ask, edit, auto o plan. Sin argumentos abre el selector de modos. El modo actual afecta qué tools requieren aprobación.
 
 help-cmd-model-title = /model, /lm
-help-cmd-model-summary = Cambiar el modelo LLM en caliente.
+help-cmd-model-summary = Cambiar el modelo de esta sesión en caliente (las demás sesiones no cambian).
 help-cmd-model-detail = Abre un selector filtrable de modelos para cambiar el modelo LLM activo sin reiniciar.\n`/model` es además la familia de todo lo que toca a la ventana del modelo: `/model models`, `/model effort`, `/model context`, `/model maxoutput`, `/model toolmode` y `/model generation` hacen exactamente lo mismo que sus atajos sueltos (`/models`, `/effort`, `/context`, `/maxoutput`, `/toolmode`, `/gen`).
 
 help-cmd-effort-title = /effort, /e
 help-cmd-effort-summary = Ver/cambiar nivel de esfuerzo de razonamiento.
-help-cmd-effort-detail = Controla la profundidad del razonamiento: auto, minimal, low, medium, high, max. Mayor esfuerzo usa más tokens pero produce mejor razonamiento.
+help-cmd-effort-detail = Controla la profundidad del razonamiento. El selector enseña solo los niveles que admite el modelo de esta sesión (la escala completa es none, minimal, low, medium, high, xhigh, max; «Default» deja el del proveedor). Mayor esfuerzo usa más tokens y tarda más, pero razona mejor.
 
 help-cmd-generation-title = /generation, /gen
 help-cmd-generation-summary = Niveles de generación de imagen y vídeo (Ember, Bolt, Blaze).
@@ -1123,7 +1123,7 @@ help-cmd-search-summary = Ver los proveedores de búsqueda web y elegir su nivel
 help-cmd-search-detail = Sin argumentos muestra la cadena en el orden en que se gasta, con qué proveedor tiene clave y qué nivel usa. `/search <proveedor> <nivel>` lo cambia — por ejemplo `/search parallel turbo`. El nivel es dinero: en Parallel, turbo cuesta la quinta parte que advanced. Requiere modo servidor, porque en ese modo la búsqueda la ejecuta el servidor y su ajuste es el que manda.
 
 help-cmd-provider-title = /provider, /p
-help-cmd-provider-summary = Abrir el selector de providers.
+help-cmd-provider-summary = Abrir el selector de providers; el que elijas es el de esta sesión.
 help-cmd-provider-detail = Gestiona providers LLM. Subcomandos: models (listar), api-key (establecer/limpiar), disconnect, oracle. Sin argumentos abre el selector de providers. Para uno que no está en la lista (PrimaLabs, un llama.cpp local, cualquier endpoint compatible con OpenAI), elige «Proveedor personalizado…» al final del selector y rellena id, URL base (p. ej. https://api.primalabs.ai/v1), modelo y clave. En modo directo se guarda en ~/.blazer/providers.json y la clave aparte, en el almacén de credenciales; en modo server se añade al server.\n`/provider` es además la familia: `/provider apiformat`, `/provider key`, `/provider search`, `/provider exa` y `/provider probe` hacen lo mismo que sus atajos.
 
 help-filter-hint = escribe para filtrar (regex)
