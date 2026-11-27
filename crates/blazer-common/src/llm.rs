@@ -2562,8 +2562,25 @@ pub struct OpenAiCompatModelsResponse {
     /// `data[].id`. Same endpoint role, different vocabulary — so with only
     /// `data` the list parsed cleanly into nothing and reported "provider
     /// returned no models" on an account serving seven.
-    #[serde(default)]
+    ///
+    /// Lenient per entry: llama-server ALSO sends a `models` list, Ollama
+    /// style (`name`, no `slug`), next to its OpenAI `data`. Read strictly,
+    /// that one foreign list failed the whole body and the model list of every
+    /// local llama.cpp never loaded. Entries that are not the ChatGPT shape are
+    /// skipped; `data` still carries the ids.
+    #[serde(default, deserialize_with = "chatgpt_entries_only")]
     pub models: Vec<ChatGptModelEntry>,
+}
+
+fn chatgpt_entries_only<'de, D>(deserializer: D) -> std::result::Result<Vec<ChatGptModelEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<ChatGptModelEntry>(entry).ok())
+        .collect())
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -8264,6 +8281,35 @@ mod native_tool_tests {
 
         assert_eq!(entry.context_window, Some(272_000));
         assert_eq!(entry.max_context_window, Some(872_000));
+    }
+
+    #[test]
+    fn llama_cpps_list_parses_despite_its_ollama_style_models_array() {
+        // Exact shape of llama-server's /v1/models (aura, 2026-11-27): the
+        // OpenAI `data` list AND an Ollama-style `models` list with `name`, no
+        // `slug`. Reading `models` as the ChatGPT shape failed the whole body
+        // ("missing field slug"), so the web's model list for a local
+        // llama.cpp always said «No se pudo cargar la lista de modelos».
+        let body = r#"{"models":[{"name":"ornith-1.5-35b","model":"ornith-1.5-35b","modified_at":"","size":"","digest":"","type":"model","description":"","tags":[""],"capabilities":["completion","multimodal"],"parameters":"","details":{"parent_model":"","format":"gguf","family":"","families":[""],"parameter_size":"","quantization_level":""}}],"object":"list","data":[{"id":"ornith-1.5-35b","aliases":["ornith-1.5-35b"],"tags":[],"object":"model","created":1795743419,"owned_by":"llamacpp","meta":{"vocab_type":2,"n_vocab":248320,"n_ctx":262144,"n_ctx_train":262144,"n_embd":2048,"n_params":35505251456,"size":21702472192}}]}"#;
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(body).unwrap();
+
+        assert_eq!(parsed.data.len(), 1);
+        assert_eq!(parsed.data[0].id, "ornith-1.5-35b");
+        assert!(parsed.models.is_empty(), "entries without a slug are skipped, not fatal");
+    }
+
+    #[test]
+    fn a_models_list_mixing_shapes_keeps_only_the_chatgpt_entries() {
+        let body = serde_json::json!({"models": [
+            {"slug": "gpt-5.5", "visibility": "list"},
+            {"name": "not-chatgpt"},
+            "a bare string",
+        ]})
+        .to_string();
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let slugs: Vec<&str> = parsed.models.iter().map(|e| e.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["gpt-5.5"]);
     }
 
     #[test]
