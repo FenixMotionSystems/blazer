@@ -3863,6 +3863,7 @@ impl Agent {
             // Slot positions are the server's business: this call is relayed
             // or made directly, and whatever reserves slots decides there.
             id_slot: None,
+            slot_call_kind: blazer_common::llm::CallKind::Session,
         }
     }
 

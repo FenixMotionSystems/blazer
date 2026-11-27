@@ -743,6 +743,7 @@ impl Agent {
                     // A llama-server slot is pinned by whoever reserved it (the
                     // server's scheduler), never from inside the agent loop.
                     id_slot: None,
+                    slot_call_kind: blazer_common::llm::CallKind::Session,
                 };
                 last_image_report = input.apply_image_request_limits();
                 let text_bytes: u64 = input.system.len() as u64

@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use blazer_common::llm::{ChatInput, ChatMessage, ImageAttachment, StreamEvent};
+use blazer_common::llm::{CallKind, ChatInput, ChatMessage, ImageAttachment, StreamEvent};
 use blazer_common::provider_error::{classify, is_retryable};
 use blazer_common::retry::{backoff_delay, RetryConfig};
 use blazer_common::stream_guard::{guard_events, StreamLimits};
@@ -34,6 +34,18 @@ pub(crate) struct OpenAiChatRequest {
     /// bare model only has to be unambiguous against this provider.
     #[serde(default)]
     provider_id: Option<String>,
+    /// The conversation this request belongs to, and what kind of call it is.
+    ///
+    /// Blazer's own fields: their whole purpose is to name the llama-server
+    /// slot a request should ride in, so they are typed here and REMOVED
+    /// before anything goes upstream (see `strip_blazer_fields`). They would
+    /// otherwise land in `extra` and travel to the provider as unknown keys.
+    #[serde(default)]
+    blazer_session_id: Option<String>,
+    /// `"session"` (a conversation, worth a slot's KV cache) or `"aux"` (a
+    /// title, a recap, the web filter). Absent means a conversation.
+    #[serde(default)]
+    blazer_call_kind: Option<String>,
     /// OpenAI tool definitions: [{"type":"function","function":{…}}]
     /// (the flat {name,description,parameters} shape is tolerated too).
     #[serde(default)]
@@ -190,7 +202,7 @@ pub async fn relay_chat_completions(
         return (StatusCode::BAD_REQUEST, "no messages").into_response();
     }
 
-    let (provider, request_options, limits) =
+    let (provider, request_options, limits, slot_handle) =
         match resolve_relay_provider(
             &state,
             request.provider_id.as_deref(),
@@ -226,6 +238,15 @@ pub async fn relay_chat_completions(
         // through, so the effort a caller asked for was dropped on this path.
         // It is a typed field; lift it.
         reasoning_effort: effort_from_request_extra(&request.extra),
+        // The conversation and its kind travel to whatever pins llama-server
+        // slots, and nowhere else: they are Blazer's, not the provider's.
+        session_id: request
+            .blazer_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+        slot_call_kind: CallKind::parse(request.blazer_call_kind.as_deref()),
         ..Default::default()
     };
     // TOML `request_options` form the BASE layer under the request params:
@@ -237,6 +258,14 @@ pub async fn relay_chat_completions(
     // keys are superimposed over the provider's TOML layer — the TUI wins
     // key by key. Managed keys are filtered downstream (merge_extra_body).
     input.extra_body = compose_extra_body(&request_options, request.extra);
+    let provider = match slot_handle {
+        // Reserved slots exist for this provider: every request goes through
+        // the scheduler, which decides its `id_slot` (or makes it wait for
+        // one). With no slots declared this is skipped entirely and the
+        // request is byte-for-byte what it was before.
+        Some(handle) => slot_pinned(provider, &handle),
+        None => provider,
+    };
     let rx = stream_with_retry(provider, input, relay_backstop(limits)).await;
 
     if aggregate {
@@ -306,6 +335,7 @@ async fn resolve_relay_provider(
         Arc<dyn blazer_common::llm::LlmProvider>,
         blazer_common::provider_options::JsonMap,
         StreamLimits,
+        Option<SlotHandle>,
     ),
     String,
 > {
@@ -319,11 +349,65 @@ async fn resolve_relay_provider(
     // client per request and throw away the cached one, on the hottest path
     // there is.
     let request_options = lowered_request_options(&handle.config);
+    let slot_handle = SlotHandle::from_config(&handle.id, &handle.config);
     Ok((
         handle.client,
         request_options,
         handle.config.stream_limits(),
+        slot_handle,
     ))
+}
+
+/// What the relay needs to know to pin a request to a slot: the provider's id,
+/// the slots it reserved, and where its server answers.
+#[derive(Debug, Clone)]
+struct SlotHandle {
+    provider_id: String,
+    base_url: String,
+    api_key: Option<String>,
+    slots: crate::slots::SlotConfig,
+}
+
+impl SlotHandle {
+    /// `None` when this provider declared no slots — the case for every
+    /// provider but a llama.cpp one that was set up on purpose.
+    fn from_config(provider_id: &str, config: &crate::config::LlmConfig) -> Option<Self> {
+        let slots = crate::slots::SlotConfig::new(
+            config.agent_slots.clone(),
+            config.aux_slot,
+        )
+        .with_disk_cache(config.slot_cache_to_disk, config.slot_cache_max_gb);
+        if slots.is_empty() {
+            return None;
+        }
+        Some(Self {
+            provider_id: provider_id.to_string(),
+            base_url: config.base_url.clone(),
+            api_key: config.resolved_api_key(),
+            slots,
+        })
+    }
+}
+
+/// Wrap a provider so every one of its requests rides in a reserved slot.
+///
+/// The scheduler is the provider's, not the request's: two turns of one
+/// conversation come through different relay calls and must still meet in the
+/// same slot.
+fn slot_pinned(
+    provider: Arc<dyn blazer_common::llm::LlmProvider>,
+    handle: &SlotHandle,
+) -> Arc<dyn blazer_common::llm::LlmProvider> {
+    match crate::slots::pinned_provider(
+        Arc::clone(&provider),
+        &handle.provider_id,
+        &handle.base_url,
+        &handle.slots,
+        handle.api_key.clone(),
+    ) {
+        Some(pinned) => pinned as Arc<dyn blazer_common::llm::LlmProvider>,
+        None => provider,
+    }
 }
 
 /// The relay's own deadlines: double the provider's.

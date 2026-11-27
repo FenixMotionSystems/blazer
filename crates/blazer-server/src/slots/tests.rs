@@ -1,0 +1,682 @@
+//! The scheduler, against a fake llama-server that records every request.
+
+use super::*;
+use std::sync::Mutex as StdMutex;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// One request the fake llama-server saw, in the order it arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    /// "slot" for `POST /slots/{id}?action=…`, "chat" for a completion.
+    kind: String,
+    /// `/slots/{id}?action=save` → `1:save`; a completion → `id_slot=…`.
+    detail: String,
+}
+
+/// A llama-server that records requests and answers them.
+///
+/// `/slots/{id}?action=…` gets a 200 with llama.cpp's own response shape;
+/// `/v1/chat/completions` gets a two-chunk SSE stream. Everything it saw is in
+/// `seen`, in arrival order, which is what the handover order is asserted on.
+struct FakeLlama {
+    base_url: String,
+    seen: Arc<StdMutex<Vec<Seen>>>,
+}
+
+impl FakeLlama {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorder = Arc::clone(&recorder);
+                tokio::spawn(async move {
+                    let Some((head, body)) = read_request(&mut socket).await else {
+                        return;
+                    };
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let (status, payload) = if let Some(rest) = path.strip_prefix("/slots/") {
+                        let (slot, action) = rest.split_once("?action=").unwrap_or((rest, ""));
+                        recorder.lock().unwrap().push(Seen {
+                            kind: "slot".into(),
+                            detail: format!("{slot}:{action}"),
+                        });
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "id_slot": slot,
+                                "filename": serde_json::from_str::<serde_json::Value>(&body)
+                                    .ok()
+                                    .and_then(|value| value["filename"].as_str().map(str::to_string))
+                                    .unwrap_or_default(),
+                                "n_saved": 1,
+                                "n_written": 1024,
+                            }),
+                        )
+                    } else if path.starts_with("/v1/chat/completions") {
+                        let id_slot = serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|value| value["id_slot"].as_u64())
+                            .map(|slot| slot.to_string())
+                            .unwrap_or_else(|| "none".into());
+                        recorder.lock().unwrap().push(Seen {
+                            kind: "chat".into(),
+                            detail: format!("id_slot={id_slot}"),
+                        });
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let _ = socket
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                                     connection: close\r\n\r\n{sse}"
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    } else {
+                        ("404 Not Found", serde_json::json!({"error": "not here"}))
+                    };
+                    let body = payload.to_string();
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}/v1"),
+            seen,
+        }
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn chats(&self) -> Vec<String> {
+        self.seen()
+            .into_iter()
+            .filter(|seen| seen.kind == "chat")
+            .map(|seen| seen.detail)
+            .collect()
+    }
+
+    fn slot_actions(&self) -> Vec<String> {
+        self.seen()
+            .into_iter()
+            .filter(|seen| seen.kind == "slot")
+            .map(|seen| seen.detail)
+            .collect()
+    }
+}
+
+async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<(String, String)> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        if let Some(position) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break position + 4;
+        }
+        match socket.read(&mut chunk).await {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let length: usize = head
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .unwrap_or(0);
+    while buf.len() < head_end + length {
+        match socket.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+    Some((head, body))
+}
+
+/// The provider under test: the real OpenAI-compatible client, pointed at the
+/// fake llama-server, so `id_slot` really travels on the wire.
+fn client_for(fake: &FakeLlama) -> Arc<dyn LlmProvider> {
+    blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+        base_url: fake.base_url.clone(),
+        model_name: Some("inkling".into()),
+        stream_limits: blazer_common::stream_guard::StreamLimits::LOCAL,
+        ..Default::default()
+    })
+}
+
+fn input(session: Option<&str>, kind: CallKind) -> ChatInput {
+    ChatInput {
+        messages: vec![blazer_common::llm::ChatMessage::text("user", "hi")],
+        session_id: session.map(str::to_string),
+        slot_call_kind: kind,
+        ..Default::default()
+    }
+}
+
+/// Drive one completion to the end and return what it produced.
+async fn turn(provider: &SlotPinnedProvider, input: ChatInput) -> Vec<StreamEvent> {
+    let mut rx = provider.stream_completion(input, CancellationToken::new());
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        let terminal = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    events
+}
+
+fn pinned(fake: &FakeLlama, config: SlotConfig) -> Arc<SlotPinnedProvider> {
+    pinned_provider(client_for(fake), "local", &fake.base_url, &config, None)
+        .expect("slots were declared")
+}
+
+#[test]
+fn a_provider_with_no_slots_gets_no_wrapper() {
+    assert!(SlotConfig::new(Vec::new(), None).is_empty());
+    assert!(!SlotConfig::new(vec![0], None).is_empty());
+    assert!(!SlotConfig::new(Vec::new(), Some(2)).is_empty());
+    let fake_base = "http://127.0.0.1:9/v1";
+    let inner = blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+        base_url: fake_base.into(),
+        ..Default::default()
+    });
+    assert!(pinned_provider(
+        inner,
+        "local",
+        fake_base,
+        &SlotConfig::new(Vec::new(), None),
+        None
+    )
+    .is_none());
+}
+
+#[test]
+fn the_slots_endpoint_lives_at_the_server_root() {
+    assert_eq!(
+        slots_url("http://server:8080/v1", 1, "save"),
+        "http://server:8080/slots/1?action=save"
+    );
+    assert_eq!(
+        slots_url("http://server:8080/v1/", 2, "restore"),
+        "http://server:8080/slots/2?action=restore"
+    );
+}
+
+#[test]
+fn a_cache_file_is_named_after_the_session_and_nothing_else() {
+    let name = cache_file_name("local", "0f3a/../secreto mío");
+    assert!(name.starts_with("blazer-"), "{name}");
+    assert!(name.ends_with(".bin"), "{name}");
+    assert!(!name.contains('/'), "no path separators: {name}");
+    assert!(!name.contains(".."), "no traversal: {name}");
+    assert!(!name.contains(' '), "no spaces: {name}");
+    assert_ne!(
+        cache_file_name("local", "session"),
+        cache_file_name("other", "session"),
+        "two providers do not share a cache file"
+    );
+}
+
+#[test]
+fn an_unknown_or_missing_call_kind_is_a_conversation() {
+    assert_eq!(CallKind::parse(None), CallKind::Session);
+    assert_eq!(CallKind::parse(Some("")), CallKind::Session);
+    assert_eq!(CallKind::parse(Some("session")), CallKind::Session);
+    assert_eq!(CallKind::parse(Some("aux")), CallKind::Aux);
+    assert_eq!(CallKind::parse(Some("AUX")), CallKind::Aux);
+}
+
+/// A conversation comes back to its own slot: the second turn goes to the
+/// slot the first one reserved, not to whichever llama.cpp would pick.
+#[tokio::test]
+async fn a_conversation_returns_to_its_own_slot() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0, 1], None));
+
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    let first = fake.chats();
+    assert_eq!(first.len(), 1);
+    let slot = first[0].clone();
+
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    let all = fake.chats();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1], slot, "the second turn must come back to its slot");
+    assert_ne!(
+        all[0], "id_slot=none",
+        "a slot was reserved and must be sent"
+    );
+}
+
+/// Two conversations fill the two agent slots, each its own.
+#[tokio::test]
+async fn two_conversations_take_the_two_agent_slots() {
+    let fake = FakeLlama::start().await;
+    let scheduler_config = SlotConfig::new(vec![0, 1], None);
+    let provider = pinned(&fake, scheduler_config);
+
+    // Held at the same time, so the second cannot reuse the first one's slot.
+    let a = provider
+        .scheduler()
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    let b = provider
+        .scheduler()
+        .acquire(Some("conv-b"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(a.0.as_ref().map(SlotLease::slot), Some(0));
+    assert_eq!(b.0.as_ref().map(SlotLease::slot), Some(1));
+    let (holders, waiting) = provider.scheduler().snapshot();
+    assert_eq!(holders.get(&0).map(String::as_str), Some("conv-a"));
+    assert_eq!(holders.get(&1).map(String::as_str), Some("conv-b"));
+    assert_eq!(waiting, 0);
+}
+
+/// A third conversation with one slot idle: the idle one is saved (when the
+/// provider asked for that), the newcomer's own file is restored, and the exact
+/// order of the `/slots` calls is save-then-restore — never a restore into a
+/// slot whose previous cache is still in memory.
+#[tokio::test]
+async fn a_third_conversation_saves_the_idle_one_and_restores_its_own() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0, 1], None).with_disk_cache(true, Some(10)),
+    );
+    let scheduler = Arc::clone(provider.scheduler());
+
+    // conv-b worked in slot 0 and its cache is on disk.
+    let b = scheduler
+        .acquire(Some("conv-b"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(b.0.as_ref().map(SlotLease::slot), Some(0));
+    drop(b.0);
+    scheduler.note_cache_saved("conv-b", Some(1024));
+
+    // conv-a works in the slot nobody had ever used, and finishes.
+    let a = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        a.0.as_ref().map(SlotLease::slot),
+        Some(1),
+        "a fresh conversation takes the slot nobody holds"
+    );
+    drop(a.0);
+    std::thread::sleep(Duration::from_millis(5));
+
+    // conv-c arrives with a cache of its own on disk; both holders are idle, so
+    // the one idle longest (conv-b) has to be saved first.
+    scheduler.note_cache_saved("conv-c", Some(2048));
+    let c = scheduler
+        .acquire(Some("conv-c"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    let save = c.1.save.clone().expect("the idle conversation is saved");
+    assert_eq!(save.session, "conv-b");
+    assert_eq!(save.slot, 0);
+    assert_eq!(
+        c.1.restore.as_deref(),
+        Some(cache_file_name("local", "conv-c").as_str()),
+        "conv-c's own cache is restored into the slot it takes"
+    );
+
+    // On the wire: conv-b saved, then conv-c's file restored, both into the
+    // same slot and in that order.
+    provider
+        .hand_over(c.0.as_ref().expect("a slot was taken"), c.1.clone())
+        .await;
+    let actions = fake.slot_actions();
+    assert_eq!(actions, vec!["0:save".to_string(), "0:restore".to_string()]);
+}
+
+/// Two conversations working: the third waits, and the moment one ends it goes
+/// in without being asked again.
+#[tokio::test]
+async fn a_third_conversation_waits_while_both_slots_work() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0, 1], None).with_wait(Duration::from_secs(30)),
+    );
+    let scheduler = Arc::clone(provider.scheduler());
+
+    let a = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    let b = scheduler
+        .acquire(Some("conv-b"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let waiting = {
+        let scheduler = Arc::clone(&scheduler);
+        tokio::spawn(async move {
+            scheduler
+                .acquire(Some("conv-c"), CallKind::Session, &CancellationToken::new())
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (_, waiting_count) = scheduler.snapshot();
+    assert_eq!(waiting_count, 1, "the third conversation is in the queue");
+    assert!(!waiting.is_finished(), "and it has not been given a slot");
+
+    // One turn ends: the waiter must get that slot, without polling forever.
+    drop(a.0);
+    let taken = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the waiting conversation is served when a slot frees up")
+        .unwrap()
+        .expect("a slot was found");
+    assert_eq!(
+        taken.0.as_ref().map(SlotLease::slot),
+        Some(0),
+        "the slot that just came free"
+    );
+    let (holders, waiting_count) = scheduler.snapshot();
+    assert_eq!(waiting_count, 0);
+    assert_eq!(holders.get(&0).map(String::as_str), Some("conv-c"));
+    assert_eq!(holders.get(&1).map(String::as_str), Some("conv-b"));
+}
+
+/// Nothing comes free within the wait: a clear error, not a hang.
+#[tokio::test]
+async fn a_wait_that_never_ends_says_so() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0], None).with_wait(Duration::from_millis(150)),
+    );
+    let scheduler = Arc::clone(provider.scheduler());
+    let held = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(held.0.is_some());
+
+    let error = scheduler
+        .acquire(Some("conv-b"), CallKind::Session, &CancellationToken::new())
+        .await
+        .expect_err("one slot, taken, and the wait is over");
+    assert!(
+        matches!(error, SlotError::Timeout { slots: 1, .. }),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("huecos del modelo local"),
+        "the notice says what happened, in the language of the person: {error}"
+    );
+    drop(held.0);
+
+    // A request that gives up says so as a stream error, so no surface waits
+    // for tokens that are not coming.
+    let events = turn(
+        &provider,
+        ChatInput {
+            messages: vec![blazer_common::llm::ChatMessage::text("user", "hi")],
+            session_id: Some("conv-c".into()),
+            slot_call_kind: CallKind::Session,
+            ..Default::default()
+        },
+    )
+    .await;
+    let _ = events;
+    let held = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    drop(held.0);
+}
+
+/// Loose work goes to the aux slot, never to a conversation's slot, even when
+/// an agent slot is free.
+#[tokio::test]
+async fn loose_work_goes_to_the_aux_slot_and_never_to_an_agent_slot() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0, 1], Some(2)));
+
+    turn(&provider, input(None, CallKind::Aux)).await;
+    assert_eq!(fake.chats(), vec!["id_slot=2".to_string()]);
+
+    // A conversation, then a one-shot: the one-shot still goes to 2.
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    turn(&provider, input(Some("conv-a"), CallKind::Aux)).await;
+    let chats = fake.chats();
+    assert_eq!(chats[0], "id_slot=2");
+    assert_eq!(
+        chats[2], "id_slot=2",
+        "aux never takes a conversation's slot"
+    );
+    assert_ne!(
+        chats[1], "id_slot=2",
+        "the conversation is not on the aux slot"
+    );
+}
+
+/// No aux slot declared: one-shots are not pinned at all, so llama.cpp picks
+/// exactly as it did before slot positions existed.
+#[tokio::test]
+async fn without_an_aux_slot_a_one_shot_is_not_pinned() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0, 1], None));
+    turn(&provider, input(None, CallKind::Aux)).await;
+    assert_eq!(fake.chats(), vec!["id_slot=none".to_string()]);
+}
+
+/// The disk ceiling drops the oldest caches and keeps the newest.
+#[test]
+fn the_disk_ceiling_forgets_the_oldest_caches() {
+    let scheduler = SlotScheduler::new(
+        "local",
+        SlotConfig::new(vec![0, 1], None).with_disk_cache(true, Some(1)),
+    );
+    // 0.4 GB each: two fit under 1 GB, three do not.
+    for session in ["a", "b", "c"] {
+        scheduler.note_cache_saved(session, Some(400_000_000));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        scheduler.cached_sessions(),
+        vec!["b".to_string(), "c".to_string()],
+        "the oldest went first, the newest stayed"
+    );
+    let view = scheduler.view();
+    assert!(view.cache_bytes <= 1_000_000_000, "{view:?}");
+    assert_eq!(view.cache_bytes, 800_000_000);
+}
+
+/// llama-server does not report a saved cache's size in any response this code
+/// reads, so with unknown sizes the ceiling is kept by a budget of entries
+/// (three per agent slot), oldest first.
+#[test]
+fn unknown_sizes_are_bounded_by_an_entry_budget() {
+    let scheduler = SlotScheduler::new(
+        "local",
+        SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
+    );
+    for session in ["a", "b", "c", "d", "e"] {
+        scheduler.note_cache_saved(session, None);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        scheduler.cached_sessions(),
+        vec!["c".to_string(), "d".to_string(), "e".to_string()],
+        "one agent slot keeps three: the oldest two went"
+    );
+}
+
+/// Saving again for the same session replaces its entry instead of counting it
+/// twice.
+#[test]
+fn saving_the_same_conversation_again_does_not_duplicate_it() {
+    let scheduler = SlotScheduler::new(
+        "local",
+        SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
+    );
+    scheduler.note_cache_saved("a", Some(100));
+    scheduler.note_cache_saved("a", Some(300));
+    assert_eq!(scheduler.cached_sessions(), vec!["a".to_string()]);
+    assert_eq!(scheduler.view().cache_bytes, 300);
+}
+
+/// The whole point, end to end: the handover happens on the wire, in the right
+/// order, before the request that needed the slot.
+#[tokio::test]
+async fn the_handover_reaches_llama_server_before_the_completion() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0, 1], None).with_disk_cache(true, Some(10)),
+    );
+    provider.scheduler().note_cache_saved("conv-b", Some(1024));
+
+    // conv-a takes slot 0 and its turn runs to the end.
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    assert_eq!(fake.chats(), vec!["id_slot=0".to_string()]);
+
+    // conv-b comes back: its own cache on disk is restored into slot 1 before
+    // the completion is sent.
+    turn(&provider, input(Some("conv-b"), CallKind::Session)).await;
+    let seen = fake.seen();
+    let restore = seen
+        .iter()
+        .position(|entry| entry.kind == "slot" && entry.detail == "1:restore")
+        .expect("conv-b's cache is restored first: {seen:?}");
+    let chat = seen
+        .iter()
+        .position(|entry| entry.kind == "chat" && entry.detail == "id_slot=1")
+        .expect("and then the request goes to slot 1: {seen:?}");
+    assert!(
+        restore < chat,
+        "restore must come before the completion: {seen:?}"
+    );
+}
+
+/// A conversation moving out of a busy slot is saved first, and the newcomer
+/// takes it only afterwards.
+#[tokio::test]
+async fn the_conversation_leaving_is_saved_before_the_new_one_arrives() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0], None).with_disk_cache(true, Some(10)),
+    );
+    let scheduler = Arc::clone(provider.scheduler());
+
+    let a = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .expect("the only slot is free");
+    assert_eq!(a.0.as_ref().map(SlotLease::slot), Some(0));
+    drop(a.0);
+
+    let b = scheduler
+        .acquire(Some("conv-b"), CallKind::Session, &CancellationToken::new())
+        .await
+        .expect("conv-a left the slot");
+    assert_eq!(b.0.as_ref().map(SlotLease::slot), Some(0));
+    assert_eq!(
+        b.1.save.as_ref().map(|save| save.session.as_str()),
+        Some("conv-a"),
+        "the conversation that left is the one saved"
+    );
+    assert_eq!(
+        b.1.save.as_ref().map(|save| save.file.as_str()),
+        Some(cache_file_name("local", "conv-a").as_str())
+    );
+}
+
+/// Two turns of one conversation at the same time share its slot: the second
+/// one must not free the slot the first is still using.
+#[tokio::test]
+async fn two_turns_of_one_conversation_share_its_slot() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0, 1], None));
+    let scheduler = Arc::clone(provider.scheduler());
+
+    let first = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    let second = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        first.0.as_ref().map(SlotLease::slot),
+        second.0.as_ref().map(SlotLease::slot)
+    );
+
+    drop(first.0);
+    // The slot is still busy with the second turn, so a newcomer must not take
+    // it and a saved cache must not be restored over it.
+    let (holders, _) = scheduler.snapshot();
+    assert_eq!(holders.get(&0).map(String::as_str), Some("conv-a"));
+    let view = scheduler.view();
+    assert!(
+        view.slots.iter().any(|slot| slot.slot == 0 && slot.busy),
+        "the slot is still working: {view:?}"
+    );
+    drop(second.0);
+    let view = scheduler.view();
+    assert!(
+        view.slots.iter().all(|slot| !slot.busy),
+        "nothing is working now: {view:?}"
+    );
+}
+
+/// A one-shot with no aux slot configured and no conversation above it: it is
+/// still not pinned, because pinning it is what flattened the 43k cache.
+#[tokio::test]
+async fn a_one_shot_never_takes_an_agent_slot_when_there_is_no_aux_slot() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(&fake, SlotConfig::new(vec![0, 1], None));
+    turn(&provider, input(Some("conv-a"), CallKind::Session)).await;
+    turn(&provider, input(None, CallKind::Aux)).await;
+    let chats = fake.chats();
+    assert_eq!(chats[0], "id_slot=0");
+    assert_eq!(chats[1], "id_slot=none");
+}

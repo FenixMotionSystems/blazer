@@ -75,6 +75,7 @@ mod runner;
 mod session_manager;
 mod sessions;
 mod skills_api;
+mod slots;
 mod sync;
 mod util;
 

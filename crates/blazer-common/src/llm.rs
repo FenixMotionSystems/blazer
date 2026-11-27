@@ -395,6 +395,33 @@ pub struct NativeToolCall {
     pub arguments: serde_json::Value,
 }
 
+/// What a request is for, as far as a local model's slots go.
+///
+/// llama-server's slots are few and their KV caches expensive, so a title or a
+/// recap must not take a conversation's slot. The caller knows which it is —
+/// only it knows whether the conversation will be resumed — so it says so and
+/// the scheduler acts on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallKind {
+    /// A turn of a conversation: the main agent or one of its sub-agents.
+    #[default]
+    Session,
+    /// A one-shot: a title, a recap, the web filter, anything never resumed.
+    Aux,
+}
+
+impl CallKind {
+    /// Parse the relay's `blazer_call_kind`. Anything unrecognised is a
+    /// conversation: a caller that says nothing must not be quietly demoted to
+    /// the aux slot, where its cache would be thrown away.
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("aux") => Self::Aux,
+            _ => Self::Session,
+        }
+    }
+}
+
 /// Conversation input — provider-independent.
 #[derive(Clone, Debug, Default)]
 pub struct ChatInput {
@@ -461,6 +488,10 @@ pub struct ChatInput {
     /// every provider that has no slots (and every local endpoint with none
     /// configured) sees the exact body it saw before.
     pub id_slot: Option<u32>,
+    /// Whether this request is a conversation (worth a slot's cache) or a
+    /// one-shot (worth nothing). Read by whatever pins slots; harmless to every
+    /// provider that has none.
+    pub slot_call_kind: CallKind,
     /// How much image data this REQUEST may carry. `None` uses the defaults
     /// (8 images, 8 MB). Per-request by nature: the agent loop lowers it while
     /// retrying a 413 and may remember a smaller effective ceiling for the
