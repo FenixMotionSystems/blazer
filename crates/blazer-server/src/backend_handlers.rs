@@ -717,7 +717,12 @@ pub(crate) async fn refresh_models_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<backend::RefreshModelsRequest>,
 ) -> impl IntoResponse {
-    let _ = blazer_common::models_dev::refresh_cache().await;
+    // The web asks for this every time the model picker opens and every time
+    // a provider is clicked in it. Re-downloading the whole models.dev
+    // catalogue (~6 MB) on each of those made the picker sit on «Refrescando»
+    // for seconds; the catalogue barely changes, so a day-old copy is fine.
+    // The provider's own model list below is still fetched live.
+    let _ = blazer_common::models_dev::refresh_cache_if_stale().await;
     match state.backend.refresh_models(request).await {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
