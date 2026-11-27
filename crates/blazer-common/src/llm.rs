@@ -1057,6 +1057,22 @@ pub struct DirectProviderCatalogEntry {
     /// as `maxRequestImageBytes` in providers.json.
     #[serde(default)]
     pub max_request_image_bytes: Option<u64>,
+    /// llama-server slots reserved for conversations, and the slot that takes
+    /// everything else. Empty / `None` means "nothing reserved": requests
+    /// leave `id_slot` out and llama.cpp chooses a slot, exactly as before.
+    /// Names go in camelCase (`agentSlots`, `auxSlot`) because providers.json
+    /// is hand-written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_slots: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_slot: Option<u32>,
+    /// Keep the KV cache of a conversation that leaves its slot on disk.
+    /// Absent means off, and absence is what every other provider writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_cache_to_disk: Option<bool>,
+    /// Ceiling, in GB, for those files. Absent takes the built-in 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_cache_max_gb: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1428,6 +1444,10 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             model_tool_call: BTreeMap::new(),
             model_costs: BTreeMap::new(),
             max_request_image_bytes: None,
+            agent_slots: Vec::new(),
+            aux_slot: None,
+            slot_cache_to_disk: None,
+            slot_cache_max_gb: None,
         })
         .collect()
 }

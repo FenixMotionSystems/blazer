@@ -2227,6 +2227,10 @@ impl BackendManager {
                 top_p: None,
                 stop_sequences: Vec::new(),
                 max_request_image_bytes: None,
+                agent_slots: Vec::new(),
+                aux_slot: None,
+                slot_cache_to_disk: false,
+                slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
@@ -2279,6 +2283,10 @@ impl BackendManager {
                 top_p: None,
                 stop_sequences: Vec::new(),
                 max_request_image_bytes: None,
+                agent_slots: Vec::new(),
+                aux_slot: None,
+                slot_cache_to_disk: false,
+                slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
@@ -2859,6 +2867,10 @@ fn catalog_entry_from_config(id: &str, config: &LlmConfig) -> DirectProviderCata
         // is exactly what silently wiped `model_context_sizes` et al. here
         // before (see `set_model_context_persists_sibling_fields_and_survives_restart`).
         max_request_image_bytes: config.max_request_image_bytes,
+        agent_slots: config.agent_slots.clone(),
+        aux_slot: config.aux_slot,
+        slot_cache_to_disk: Some(config.slot_cache_to_disk),
+        slot_cache_max_gb: config.slot_cache_max_gb,
         model_temperatures: config.model_temperatures.clone(),
         model_top_p: config.model_top_p.clone(),
         model_stop_sequences: config.model_stop_sequences.clone(),
@@ -4710,6 +4722,66 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(handle.config.max_request_image_bytes, Some(1_048_576));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn the_local_slot_settings_persist_and_survive_restart() {
+        // Slot positions are a property of the provider, like its endpoint:
+        // the machine that runs llama-server knows which slots exist, and the
+        // server must keep that knowledge across restarts (routes.json and
+        // providers.json are rewritten by unrelated saves all the time).
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-slots.json");
+        let auth_path = unique_temp_path("auth-slots.json");
+        let routes_path = unique_temp_path("routes-slots.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = local_provider("Local model", "ornith-1.0-35b");
+        provider.agent_slots = vec![0, 1];
+        provider.aux_slot = Some(2);
+        provider.slot_cache_to_disk = true;
+        provider.slot_cache_max_gb = Some(4);
+        config.providers.insert("local".into(), provider);
+
+        let manager = BackendManager::new(&config).unwrap();
+        // Any write path goes through persist_provider_config.
+        manager
+            .set_model_context("local", "ornith-1.0-35b", Some(262_144))
+            .await
+            .unwrap();
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(entry.agent_slots, vec![0, 1]);
+        assert_eq!(entry.aux_slot, Some(2));
+        assert_eq!(entry.slot_cache_to_disk, Some(true));
+        assert_eq!(entry.slot_cache_max_gb, Some(4));
+
+        // Restart from a config that does NOT carry the values: only the file
+        // can supply them.
+        let mut restarted_config = Config::default();
+        restarted_config.backend.active_provider = Some("local".into());
+        restarted_config.providers.insert(
+            "local".into(),
+            local_provider("Local model", "ornith-1.0-35b"),
+        );
+        let restarted = BackendManager::new(&restarted_config).unwrap();
+        let handle = restarted
+            .provider_handle_for("local", Some("ornith-1.0-35b"))
+            .await
+            .unwrap();
+        assert_eq!(handle.config.agent_slots, vec![0, 1]);
+        assert_eq!(handle.config.aux_slot, Some(2));
+        assert!(handle.config.slot_cache_to_disk);
+        assert_eq!(handle.config.slot_cache_max_gb, Some(4));
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
