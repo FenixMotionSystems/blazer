@@ -76,11 +76,7 @@ impl App {
                     }
                     ContextCommand::Set(v) => {
                         let res = if Self::resolved_connection_mode() == "server" {
-                            let pid = self
-                                .server_backend_state
-                                .as_ref()
-                                .map(|s| s.active_provider_id.clone())
-                                .unwrap_or_default();
+                            let pid = self.session_server_provider_id();
                             self.set_server_model_context(&pid, &model, Some(v)).await
                         } else {
                             Self::set_direct_model_context(&model, Some(v))
@@ -101,11 +97,7 @@ impl App {
                     }
                     ContextCommand::Clear => {
                         let res = if Self::resolved_connection_mode() == "server" {
-                            let pid = self
-                                .server_backend_state
-                                .as_ref()
-                                .map(|s| s.active_provider_id.clone())
-                                .unwrap_or_default();
+                            let pid = self.session_server_provider_id();
                             self.set_server_model_context(&pid, &model, None).await
                         } else {
                             Self::set_direct_model_context(&model, None)
@@ -152,11 +144,7 @@ impl App {
                     }
                     MaxOutputCommand::Set(v) => {
                         let res = if Self::resolved_connection_mode() == "server" {
-                            let pid = self
-                                .server_backend_state
-                                .as_ref()
-                                .map(|s| s.active_provider_id.clone())
-                                .unwrap_or_default();
+                            let pid = self.session_server_provider_id();
                             self.set_server_model_output_tokens(&pid, &model, Some(v))
                                 .await
                         } else {
@@ -177,11 +165,7 @@ impl App {
                     }
                     MaxOutputCommand::Clear => {
                         let res = if Self::resolved_connection_mode() == "server" {
-                            let pid = self
-                                .server_backend_state
-                                .as_ref()
-                                .map(|s| s.active_provider_id.clone())
-                                .unwrap_or_default();
+                            let pid = self.session_server_provider_id();
                             self.set_server_model_output_tokens(&pid, &model, None)
                                 .await
                         } else {
@@ -798,7 +782,10 @@ impl App {
                 i18n::t(
                     &self.lang,
                     "supershell-waiting",
-                    &[("id", shell_id), ("prompt", &clean_notice_line(prompt_hint))],
+                    &[
+                        ("id", shell_id),
+                        ("prompt", &clean_notice_line(prompt_hint)),
+                    ],
                 )
                 .to_string(),
                 true,
@@ -851,7 +838,8 @@ impl App {
             .get(&owner)
             .is_some_and(|session| session.is_agent_running);
         if wakes && !owner_running {
-            if let (Some(note), Some(session)) = (event.agent_note(), self.sessions.get_mut(&owner)) {
+            if let (Some(note), Some(session)) = (event.agent_note(), self.sessions.get_mut(&owner))
+            {
                 session.pending_runtime_notes.push(note);
             }
         }
@@ -1458,8 +1446,9 @@ impl App {
         let (text, images) = match command {
             QueuedCommand::UserTurn { text, images }
             | QueuedCommand::Reminder { text, images, .. } => (text, images),
-            QueuedCommand::UserMessage(text)
-            | QueuedCommand::SlashCommand(text) => (text, Vec::new()),
+            QueuedCommand::UserMessage(text) | QueuedCommand::SlashCommand(text) => {
+                (text, Vec::new())
+            }
         };
         if let Some(s) = self.active_session_mut() {
             s.input = if s.input.trim().is_empty() {
@@ -2013,7 +2002,10 @@ mod queued_message_origin_tests {
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    fn state_with_canonical_id(key: &str, session_id: &blazer_core::AgentSessionId) -> TuiSessionState {
+    fn state_with_canonical_id(
+        key: &str,
+        session_id: &blazer_core::AgentSessionId,
+    ) -> TuiSessionState {
         let mut state = TuiSessionState::new(key.to_string());
         let now = chrono::Utc::now().to_rfc3339();
         state.session = Some(blazer_core::SessionIndexEntry {
@@ -2154,7 +2146,10 @@ mod queued_message_origin_tests {
 
         app.process_next_queued_command().await;
 
-        let direct = hub.claim_next(&member_id).unwrap().expect("the member's mailbox");
+        let direct = hub
+            .claim_next(&member_id)
+            .unwrap()
+            .expect("the member's mailbox");
         assert_eq!(direct.event().body, "hazlo así");
         assert!(app.command_queue.is_empty());
         // Painted the moment it is sent: it is the person's message in the
@@ -2219,10 +2214,7 @@ mod queued_message_origin_tests {
             .into_iter()
             .next()
             .expect("something is queued");
-        assert!(
-            preview.contains("esperando al chat principal"),
-            "{preview}"
-        );
+        assert!(preview.contains("esperando al chat principal"), "{preview}");
     }
 
     /// The mailbox wake the app composes itself has no origin, so it drains the
@@ -2303,7 +2295,8 @@ mod supershell_notice_tests {
             app.sessions.insert(key.clone(), session);
         }
 
-        let wake = app.note_supershell_event(&blocking("shell-4", "Continue? [Y/n]"), Some(canonical));
+        let wake =
+            app.note_supershell_event(&blocking("shell-4", "Continue? [Y/n]"), Some(canonical));
 
         assert!(wake, "the shell's owner is this panel's agent");
         assert_eq!(
@@ -2332,7 +2325,8 @@ mod supershell_notice_tests {
         app.sessions
             .insert("sub-a".into(), child_session("sub-a", &coordinator));
 
-        let wake = app.note_supershell_event(&blocking("shell-7", "Stage this hunk?"), Some("sub-a"));
+        let wake =
+            app.note_supershell_event(&blocking("shell-7", "Stage this hunk?"), Some("sub-a"));
 
         assert!(
             !wake,
@@ -2363,8 +2357,10 @@ mod supershell_notice_tests {
             .clone()
             .expect("default active session");
 
-        let wake =
-            app.note_supershell_event(&blocking("shell-1", "[sudo] password: "), Some(&coordinator));
+        let wake = app.note_supershell_event(
+            &blocking("shell-1", "[sudo] password: "),
+            Some(&coordinator),
+        );
 
         assert!(wake, "the owner's own shell must still wake it");
         let messages = &app.sessions[&coordinator].messages;
@@ -2425,9 +2421,7 @@ mod supershell_notice_tests {
         );
 
         assert!(wake);
-        let notes = app.sessions[&coordinator]
-            .pending_runtime_notes
-            .clone();
+        let notes = app.sessions[&coordinator].pending_runtime_notes.clone();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("shell-7"), "{:?}", notes[0]);
         assert!(notes[0].contains("Stage this hunk"), "{:?}", notes[0]);
@@ -2485,7 +2479,11 @@ mod supershell_notice_tests {
             "a notice is the system's, not the person's: {:?}",
             messages[0].role
         );
-        assert!(!messages[0].content.contains('\x1b'), "{:?}", messages[0].content);
+        assert!(
+            !messages[0].content.contains('\x1b'),
+            "{:?}",
+            messages[0].content
+        );
         assert!(messages[0].content.contains("compile failed"));
     }
 }
@@ -2539,7 +2537,13 @@ mod session_switch_tests {
 
     /// A session already on disk with a short conversation, the way the picker
     /// and `--resume` find one.
-    fn seed_session(dir: &Path, id: &str, title: &str, ask: &str, answer: &str) -> SessionIndexEntry {
+    fn seed_session(
+        dir: &Path,
+        id: &str,
+        title: &str,
+        ask: &str,
+        answer: &str,
+    ) -> SessionIndexEntry {
         let mut store = SessionStore::new_in_dir(dir, id).expect("session store");
         store.ensure_open().expect("open the session");
         store
@@ -2658,22 +2662,38 @@ mod session_switch_tests {
         let answer = running
             .messages
             .iter()
-            .find(|m| matches!(m.role, MessageRole::Assistant) && m.content.contains("sigo trabajando"))
+            .find(|m| {
+                matches!(m.role, MessageRole::Assistant) && m.content.contains("sigo trabajando")
+            })
             .unwrap_or_else(|| {
                 panic!(
                     "the answer did not stay in the session that wrote it: {:?}",
-                    running.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>()
+                    running
+                        .messages
+                        .iter()
+                        .map(|m| m.content.as_str())
+                        .collect::<Vec<_>>()
                 )
             });
         assert!(
             answer.tools.iter().any(|tool| {
                 tool.tool_name == "read_file"
-                    && matches!(tool.status, blazer_common::protocol::ToolStatus::Success { .. })
+                    && matches!(
+                        tool.status,
+                        blazer_common::protocol::ToolStatus::Success { .. }
+                    )
             }),
             "the tool that finished with the turn is missing from it: {:?}",
-            answer.tools.iter().map(|t| &t.tool_name).collect::<Vec<_>>()
+            answer
+                .tools
+                .iter()
+                .map(|t| &t.tool_name)
+                .collect::<Vec<_>>()
         );
-        assert!(!running.is_agent_running, "the turn did not close on its own session");
+        assert!(
+            !running.is_agent_running,
+            "the turn did not close on its own session"
+        );
         assert!(
             !app.active_session()
                 .unwrap()
@@ -2705,15 +2725,23 @@ mod session_switch_tests {
         app.load_session_from_picker_entry_in_dir(&old, &dir)
             .expect("come back to the old session");
         let back = app.active_session().unwrap();
-        assert_eq!(back.session.as_ref().map(|e| e.id.as_str()), Some("sesion-vieja"));
+        assert_eq!(
+            back.session.as_ref().map(|e| e.id.as_str()),
+            Some("sesion-vieja")
+        );
         assert!(back.messages.iter().any(|m| m.content == "hola"));
-        assert!(back.messages.iter().any(|m| m.content.contains("sigo trabajando")));
+        assert!(back
+            .messages
+            .iter()
+            .any(|m| m.content.contains("sigo trabajando")));
 
         // …and a window that never saw it reads the same thing off the file.
         let reopened = app_with_open_session(&old, &dir);
         let disk = &reopened.active_session().unwrap().messages;
         assert!(disk.iter().any(|m| m.content == "hola"));
-        assert!(disk.iter().any(|m| m.content.contains("sigo trabajando desde A")));
+        assert!(disk
+            .iter()
+            .any(|m| m.content.contains("sigo trabajando desde A")));
         assert!(
             disk.iter()
                 .any(|m| m.tools.iter().any(|t| t.tool_name == "read_file")),
@@ -2779,7 +2807,10 @@ mod session_switch_tests {
             .sessions
             .get("con-anfitrion")
             .expect("the session with a live agent channel is gone");
-        assert!(kept.agent_host_tx.is_some(), "its agent channel was dropped");
+        assert!(
+            kept.agent_host_tx.is_some(),
+            "its agent channel was dropped"
+        );
         assert_eq!(
             kept.session.as_ref().map(|e| e.id.as_str()),
             Some("con-anfitrion"),
@@ -2872,7 +2903,12 @@ mod session_switch_tests {
             ));
         }
         let before = blazer_core::load_session_index_in_dir(&dir).expect("index");
-        assert_eq!(before.len(), 5, "{:?}", before.iter().map(|e| &e.id).collect::<Vec<_>>());
+        assert_eq!(
+            before.len(),
+            5,
+            "{:?}",
+            before.iter().map(|e| &e.id).collect::<Vec<_>>()
+        );
 
         // The fifth is the one that is working when the person opens a new one.
         let mut app = app_with_open_session(&seeded[4], &dir);
@@ -2911,7 +2947,8 @@ mod session_switch_tests {
             assert_eq!(kept.title, entry.title, "{} lost its title", entry.id);
             assert_eq!(
                 kept.created_at, entry.created_at,
-                "{}'s entry was replaced", entry.id
+                "{}'s entry was replaced",
+                entry.id
             );
         }
         assert!(

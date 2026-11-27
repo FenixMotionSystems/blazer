@@ -8,12 +8,30 @@ impl App {
             return (None, None);
         };
         (
-            session.model.clone().filter(|value| !value.trim().is_empty()),
+            session
+                .model
+                .clone()
+                .filter(|value| !value.trim().is_empty()),
             session
                 .provider_id
                 .clone()
                 .filter(|value| !value.trim().is_empty()),
         )
+    }
+
+    /// The server provider this session talks to: its own when it picked one,
+    /// else the server's default. Per-model settings (`/context`,
+    /// `/maxoutput`) belong to that provider; writing them under the server's
+    /// default put a `local` model's window on OpenCode (live, 2026-11-27).
+    pub(super) fn session_server_provider_id(&self) -> String {
+        let (_, provider) = self.session_model_pair();
+        provider
+            .or_else(|| {
+                self.server_backend_state
+                    .as_ref()
+                    .map(|state| state.active_provider_id.clone())
+            })
+            .unwrap_or_default()
     }
 
     /// The pair a session born without one inherits: this installation's
@@ -61,7 +79,11 @@ impl App {
     /// how a session's model ends up sent to the wrong upstream.
     pub(super) fn session_connection_snapshot(&self) -> BlazerClientTomlConnection {
         let (model, provider) = self.session_model_pair();
-        Self::connection_for_pair(&self.connection_snapshot, provider.as_deref(), model.as_deref())
+        Self::connection_for_pair(
+            &self.connection_snapshot,
+            provider.as_deref(),
+            model.as_deref(),
+        )
     }
 
     /// Pure core of [`session_connection_snapshot`], so tests and detached
@@ -325,7 +347,10 @@ mod tests {
         let connection_before = app.connection_snapshot.clone();
 
         app.set_model_for_current_connection("modelo-de-sesion");
-        assert_eq!(app.session_model_pair().0.as_deref(), Some("modelo-de-sesion"));
+        assert_eq!(
+            app.session_model_pair().0.as_deref(),
+            Some("modelo-de-sesion")
+        );
         assert_eq!(
             app.connection_snapshot.model, connection_before.model,
             "the process default must not move with the session"
@@ -455,7 +480,10 @@ mod tests {
         assert_eq!(app.session_model_pair().1.as_deref(), Some("cloud"));
         assert_eq!(app.session_model_pair().0.as_deref(), Some("cloud-model"));
         assert_eq!(
-            app.server_backend_state.as_ref().unwrap().active_provider_id,
+            app.server_backend_state
+                .as_ref()
+                .unwrap()
+                .active_provider_id,
             "local",
             "changing a session must not move the server's active provider"
         );
@@ -514,11 +542,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join(".blazer/client.toml");
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        let original = "[connection]\nmode = \"direct\"\nprovider = \"custom\"\nmodel = \"modelo-real\"\n";
+        let original =
+            "[connection]\nmode = \"direct\"\nprovider = \"custom\"\nmodel = \"modelo-real\"\n";
         std::fs::write(&config_path, original).unwrap();
         let before = std::fs::read_to_string(&config_path).unwrap();
-        let _config_path =
-            crate::tui::config_paths::test_override::override_client_config_path(config_path.clone());
+        let _config_path = crate::tui::config_paths::test_override::override_client_config_path(
+            config_path.clone(),
+        );
 
         let mut app = direct_app_with_connection();
         app.set_model_for_current_connection("modelo-de-sesion");
