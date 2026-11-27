@@ -450,6 +450,17 @@ pub struct ChatInput {
     /// so a caller that does not know its session still sends a well-formed
     /// header instead of none at all.
     pub session_id: Option<String>,
+    /// The llama-server slot this request must run in, when the caller knows.
+    ///
+    /// llama.cpp serves `-np N` slots and picks one per request by *least
+    /// recently used*, which is not the same as cheapest: on 2026-11-27 a
+    /// stray 735-token request picked the slot holding an agent's 43k-token
+    /// cache and flattened it, while the other slot held 893 tokens. A caller
+    /// that has reserved a slot for a conversation passes it here and the
+    /// request goes there; `None` leaves llama.cpp's own choice alone, so
+    /// every provider that has no slots (and every local endpoint with none
+    /// configured) sees the exact body it saw before.
+    pub id_slot: Option<u32>,
     /// How much image data this REQUEST may carry. `None` uses the defaults
     /// (8 images, 8 MB). Per-request by nature: the agent loop lowers it while
     /// retrying a 413 and may remember a smaller effective ceiling for the
@@ -3823,6 +3834,12 @@ impl LlmProvider for OpenAiCompatClient {
                     // over provider-level on raw-key collisions.
                     merge_extra_body(&mut body, input_extra_body.as_ref());
                     merge_extra_body(&mut body, config_extra_body.as_ref());
+                    // The reserved llama-server slot goes AFTER the raw layer so
+                    // neither a TOML request_option nor a relayed key can move a
+                    // conversation out of the slot its KV cache lives in.
+                    if let Some(id_slot) = input.id_slot {
+                        body["id_slot"] = serde_json::json!(id_slot);
+                    }
                     Ok(body)
                 };
 
@@ -8577,6 +8594,47 @@ mod native_tool_tests {
         // traffic by user agent), so every request says it comes from Blazer.
         let expected_agent = format!("user-agent: {}", LLM_USER_AGENT.to_ascii_lowercase());
         assert!(head.contains(&expected_agent), "head: {head}");
+    }
+
+    // ── llama-server slot pinning ─────────────────────────────────────────────
+
+    /// A caller that has reserved one of llama-server's slots says so per
+    /// request: `id_slot` in the body is what makes a conversation come back
+    /// to its own KV cache instead of riding whichever slot llama.cpp picked
+    /// as least recently used.
+    #[tokio::test]
+    async fn a_pinned_slot_travels_as_id_slot() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            id_slot: Some(2),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["id_slot"], 2, "body: {body}");
+    }
+
+    /// Nothing reserved a slot: the body must be byte-for-byte the same as
+    /// before slot pinning existed, so every other provider (and every local
+    /// endpoint with no slots configured) sees exactly what it saw before.
+    #[tokio::test]
+    async fn no_pinned_slot_leaves_the_body_without_id_slot() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert!(
+            body.get("id_slot").is_none(),
+            "no slot was asked for, so nothing may be pinned: {body}"
+        );
     }
 }
 
