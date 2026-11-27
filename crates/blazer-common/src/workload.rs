@@ -16,16 +16,18 @@ pub enum Workload {
     Ocr,
     Vision,
     Embeddings,
+    Decision,
 }
 
 impl Workload {
-    pub const ALL: [Workload; 6] = [
+    pub const ALL: [Workload; 7] = [
         Workload::Llm,
         Workload::Fim,
         Workload::Title,
         Workload::Ocr,
         Workload::Vision,
         Workload::Embeddings,
+        Workload::Decision,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -36,6 +38,7 @@ impl Workload {
             Workload::Ocr => "ocr",
             Workload::Vision => "vision",
             Workload::Embeddings => "embeddings",
+            Workload::Decision => "decision",
         }
     }
 
@@ -57,6 +60,7 @@ impl Workload {
             Workload::Ocr => "/api/ocr",
             Workload::Vision => "/api/vision",
             Workload::Embeddings => "/v1/embeddings",
+            Workload::Decision => "/api/decision",
         }
     }
 }
@@ -122,6 +126,7 @@ mod tests {
         assert_eq!(Workload::Fim.server_path(), "/api/fim");
         assert_eq!(Workload::Vision.server_path(), "/api/vision");
         assert_eq!(Workload::Embeddings.server_path(), "/v1/embeddings");
+        assert_eq!(Workload::Decision.server_path(), "/api/decision");
     }
 
     #[test]

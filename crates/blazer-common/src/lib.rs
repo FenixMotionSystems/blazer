@@ -9,6 +9,7 @@ pub mod chatgpt_oauth;
 pub mod client_identity;
 pub mod connectors;
 pub mod cost;
+pub mod decision;
 pub mod env;
 pub mod generation;
 pub mod image_limits;
