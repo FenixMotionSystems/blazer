@@ -27,10 +27,8 @@ impl App {
                 // Copies of another computer's sessions come from the server,
                 // next to the local ones: same picker, one row per session.
                 self.refresh_remote_copies();
-                let entries = with_remote_copies(
-                    order_picker_entries(entries),
-                    &self.remote_copies,
-                );
+                let entries =
+                    with_remote_copies(order_picker_entries(entries), &self.remote_copies);
 
                 if entries.is_empty() {
                     return i18n::t_simple(&self.lang, "no-saved-sessions").to_string();
@@ -244,11 +242,7 @@ impl App {
         // A copy of another computer's session is not this computer's to
         // delete: the row is here to be brought, and deleting it here would
         // leave the server's copy untouched behind a row that says otherwise.
-        if self
-            .remote_copies
-            .iter()
-            .any(|row| row.id == highlighted)
-        {
+        if self.remote_copies.iter().any(|row| row.id == highlighted) {
             modal.pending_delete = None;
             return Some((
                 ToastKind::Warning,
@@ -599,9 +593,12 @@ impl App {
                 stored
             };
             let from_default = stored.is_empty();
-            let (default_model, default_provider) = self.default_session_pair();
-            let model = stored.model.clone().or(default_model);
-            let provider_id = stored.provider_id.clone().or(default_provider);
+            let (model, provider_id) = super::app_session_model::complete_session_pair(
+                stored.model.as_deref(),
+                stored.provider_id.as_deref(),
+                self.server_backend_state.as_ref(),
+                self.default_session_pair(),
+            );
             state.model = model.clone();
             state.provider_id = provider_id.clone();
             state.model_pair_pending = from_default;
@@ -766,8 +763,16 @@ mod listing_tests {
     #[test]
     fn sessions_with_the_same_title_are_all_listed() {
         let rows = order_picker_entries(vec![
-            entry("ade04fa0", "En E:fenixDeckapp crea la worktree", "2026-11-09T21:20:00Z"),
-            entry("8a690756", "En E:fenixDeckapp crea la worktree", "2026-11-09T21:31:00Z"),
+            entry(
+                "ade04fa0",
+                "En E:fenixDeckapp crea la worktree",
+                "2026-11-09T21:20:00Z",
+            ),
+            entry(
+                "8a690756",
+                "En E:fenixDeckapp crea la worktree",
+                "2026-11-09T21:31:00Z",
+            ),
             entry("2c496be4", "Otra sesion", "2026-11-09T20:00:00Z"),
             entry("493b8fef", "Tercera", "2026-11-09T19:00:00Z"),
         ]);

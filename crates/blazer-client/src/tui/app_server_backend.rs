@@ -303,23 +303,7 @@ impl App {
         Self::resolved_server_url_for(&self.connection_snapshot)
     }
 
-    pub(super) fn preferred_server_provider_id() -> Option<String> {
-        Self::current_client_connection()
-            .ok()
-            .and_then(|connection| connection.server_provider)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    }
-
-    pub(super) fn preferred_server_model() -> Option<String> {
-        Self::current_client_connection()
-            .ok()
-            .and_then(|connection| connection.server_model)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    }
-
-    /// `preferred_server_model`, snapshot-backed — the omen-alpha fix. Used
+    /// `server_model` from client.toml, snapshot-backed — the omen-alpha fix. Used
     /// by `llm_for_server_relay` as the fallback when this process has not
     /// yet fetched `server_backend_state.active_model`.
     /// `preferred_server_model`, against an explicit `[connection]` snapshot
@@ -469,7 +453,9 @@ impl App {
         let token = self.server_api_token_snapshot();
         let mut lookup = |provider_id: &str, model: &str| {
             self.cached_server_tool_mode(Some(provider_id), model)
-                .or_else(|| Self::fetch_server_model_tool_mode(&server_url, provider_id, model).ok())
+                .or_else(|| {
+                    Self::fetch_server_model_tool_mode(&server_url, provider_id, model).ok()
+                })
         };
         crate::server_agent::child_catalog(&state, &server_url, token.as_deref(), &mut lookup)
     }
@@ -484,8 +470,7 @@ impl App {
     /// what the person waits on with the keyboard blocked, so it is short. A
     /// LAN round trip is single-digit milliseconds; three seconds leaves room
     /// for a slow name lookup and still feels like an answer.
-    pub(super) const SERVER_PROBE_TIMEOUT: std::time::Duration =
-        std::time::Duration::from_secs(3);
+    pub(super) const SERVER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
     /// One blocking read of `/api/backend` with a deadline — what `/server on`
     /// uses to decide whether the address it was given is worth switching to.
@@ -736,7 +721,8 @@ impl App {
         // With a deadline: this runs with the keyboard blocked, and the plain
         // fetch has none — a server that accepts and never answers froze the
         // TUI on Enter (review 14-11).
-        match Self::fetch_server_backend_state_within(&server_url, Some(Self::SERVER_PROBE_TIMEOUT)) {
+        match Self::fetch_server_backend_state_within(&server_url, Some(Self::SERVER_PROBE_TIMEOUT))
+        {
             Ok(state) => self.update_server_backend_cache(state),
             Err(_) => {
                 self.server_backend_fetched_at = Some(std::time::Instant::now());
@@ -838,7 +824,9 @@ impl App {
         provider_id: Option<&str>,
         model: &str,
     ) -> Option<blazer_common::llm::ToolMode> {
-        let provider_id = provider_id.map(str::trim).filter(|value| !value.is_empty())?;
+        let provider_id = provider_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
         self.server_model_tool_modes
             .borrow()
             .get(&(provider_id.to_string(), model.trim().to_string()))
@@ -859,39 +847,19 @@ impl App {
                 self.refreshing_backend = true;
                 let tx = tx.clone();
                 let server_url = Self::resolved_server_url();
-                let preferred_provider_id = Self::preferred_server_provider_id();
-                let preferred_model = Self::preferred_server_model();
                 let lang = self.lang.clone();
 
+                // Read only. This used to POST /api/backend/select whenever the
+                // server's active provider differed from this machine's
+                // `server_provider` in client.toml: every refresh of every TUI
+                // moved the whole server's default (web and other clients
+                // included) back to that TUI's preference. A session's model
+                // belongs to the session pair; the server default is changed
+                // only by an explicit choice (live, 2026-11-27: a Windows TUI
+                // kept putting OpenCode back while aura was meant to run local).
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
-                        let mut state = Self::fetch_server_backend_state(&server_url)?;
-                        if let Some(preferred_provider_id) = preferred_provider_id {
-                            let provider_exists = state
-                                .providers
-                                .iter()
-                                .any(|provider| provider.id == preferred_provider_id);
-                            let current_model = state
-                                .providers
-                                .iter()
-                                .find(|provider| provider.id == state.active_provider_id)
-                                .and_then(|provider| provider.active_model.clone())
-                                .or_else(|| state.active_model.clone());
-                            let provider_differs =
-                                state.active_provider_id != preferred_provider_id;
-                            let model_differs = preferred_model
-                                .as_deref()
-                                .is_some_and(|model| current_model.as_deref() != Some(model));
-
-                            if provider_exists && (provider_differs || model_differs) {
-                                state = Self::select_server_backend(
-                                    &server_url,
-                                    &preferred_provider_id,
-                                    preferred_model.as_deref(),
-                                )?;
-                            }
-                        }
-                        Ok(state)
+                        Self::fetch_server_backend_state(&server_url)
                     })
                     .await;
 
@@ -1105,7 +1073,10 @@ impl App {
                     None => crate::tui::i18n::t(
                         &self.lang,
                         "search-tier-set",
-                        &[("provider", &provider.to_string()), ("tier", &tier.to_string())],
+                        &[
+                            ("provider", &provider.to_string()),
+                            ("tier", &tier.to_string()),
+                        ],
                     )
                     .to_string(),
                 },
@@ -1142,10 +1113,7 @@ impl App {
                         .get("configured")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let tier = entry
-                        .get("tier")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("—");
+                    let tier = entry.get("tier").and_then(|v| v.as_str()).unwrap_or("—");
                     let tiers = entry
                         .get("tiers")
                         .and_then(|v| v.as_array())
@@ -1187,9 +1155,7 @@ impl App {
                     );
                     out.push('\n');
                 }
-                out.push_str(
-                    &crate::tui::i18n::t_simple(&self.lang, "search-change").to_string(),
-                );
+                out.push_str(&crate::tui::i18n::t_simple(&self.lang, "search-change").to_string());
                 out
             }
         }
@@ -1440,7 +1406,9 @@ mod server_tool_mode_tests {
         }"#;
         let url = pretend_server(vec![METADATA_NATIVE, METADATA_TEXT]);
         let mut app = server_mode_app(&url);
-        app.update_server_backend_cache(serde_json::from_str::<ServerBackendStateView>(NATIVE_STATE).unwrap());
+        app.update_server_backend_cache(
+            serde_json::from_str::<ServerBackendStateView>(NATIVE_STATE).unwrap(),
+        );
         app.active_session_mut().unwrap().provider_id = Some("other".into());
         app.active_session_mut().unwrap().model = Some("session-model".into());
 

@@ -39,24 +39,10 @@ impl App {
     /// server mode.
     pub(super) fn default_session_pair(&self) -> (Option<String>, Option<String>) {
         if self.resolved_connection_mode_snapshot() == "server" {
-            let provider = self
-                .server_backend_state
-                .as_ref()
-                .map(|state| state.active_provider_id.clone())
-                .or_else(|| {
-                    self.connection_snapshot
-                        .server_provider
-                        .clone()
-                        .filter(|value| !value.trim().is_empty())
-                });
-            let model = self
-                .server_backend_state
-                .as_ref()
-                .and_then(|state| state.active_model.clone())
-                .or_else(|| self.preferred_server_model_snapshot());
-            return (
-                model.filter(|value| !value.trim().is_empty()),
-                provider.filter(|value| !value.trim().is_empty()),
+            return server_default_pair(
+                self.server_backend_state.as_ref(),
+                self.connection_snapshot.server_provider.as_deref(),
+                self.connection_snapshot.server_model.as_deref(),
             );
         }
         (
@@ -245,6 +231,197 @@ impl App {
             }
             Err(error) => error,
         }
+    }
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// The model a server provider is on: its own active model, else the server's
+/// active model when that provider is the server's default.
+fn server_provider_model(state: &ServerBackendStateView, provider_id: &str) -> Option<String> {
+    let provider = state.providers.iter().find(|p| p.id == provider_id)?;
+    non_empty(provider.active_model.as_deref()).or_else(|| {
+        (provider.id == state.active_provider_id)
+            .then(|| non_empty(state.active_model.as_deref()))
+            .flatten()
+    })
+}
+
+/// The server-mode pair a session with none of its own inherits — always one
+/// provider and a model of THAT provider.
+///
+/// With the server's state in hand, both halves come from it. Without it, both
+/// come from client.toml (`server_provider` + `server_model`, which the TUI
+/// writes together). Mixing the two sources is how a new session got
+/// client.toml's `inkling-2-mini` with the server's OpenCode: the header said
+/// inkling and the turn went to DeepSeek (live, 2026-11-27).
+pub(super) fn server_default_pair(
+    state: Option<&ServerBackendStateView>,
+    client_provider: Option<&str>,
+    client_model: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    match state {
+        Some(state) => {
+            let provider = non_empty(Some(state.active_provider_id.as_str()));
+            let model = provider
+                .as_deref()
+                .and_then(|id| server_provider_model(state, id));
+            (model, provider)
+        }
+        None => (non_empty(client_model), non_empty(client_provider)),
+    }
+}
+
+/// Fill a half-recorded session pair without crossing providers.
+///
+/// A session stored with only its model gets the provider that serves that
+/// model; one stored with only its provider gets that provider's model. Only
+/// when the server's state cannot answer does a half fall back to the
+/// installation default — and then only if the default is the same provider
+/// (for a lone provider) or the same model (for a lone model).
+pub(super) fn complete_session_pair(
+    model: Option<&str>,
+    provider: Option<&str>,
+    state: Option<&ServerBackendStateView>,
+    default: (Option<String>, Option<String>),
+) -> (Option<String>, Option<String>) {
+    let (model, provider) = (non_empty(model), non_empty(provider));
+    let (default_model, default_provider) = default;
+    match (model, provider) {
+        (Some(model), Some(provider)) => (Some(model), Some(provider)),
+        (None, None) => (default_model, default_provider),
+        (Some(model), None) => {
+            let serving = state.and_then(|state| {
+                state
+                    .providers
+                    .iter()
+                    .find(|p| {
+                        p.models.iter().any(|m| m.trim() == model)
+                            || p.active_model.as_deref().map(str::trim) == Some(model.as_str())
+                    })
+                    .map(|p| p.id.clone())
+            });
+            let provider = serving.or_else(|| {
+                (default_model.as_deref() == Some(model.as_str()))
+                    .then_some(default_provider)
+                    .flatten()
+            });
+            (Some(model), provider)
+        }
+        (None, Some(provider)) => {
+            let model = state
+                .and_then(|state| server_provider_model(state, &provider))
+                .or_else(|| {
+                    (default_provider.as_deref() == Some(provider.as_str()))
+                        .then_some(default_model)
+                        .flatten()
+                });
+            (model, Some(provider))
+        }
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::{complete_session_pair, server_default_pair};
+    use crate::tui::models::ServerBackendStateView;
+
+    /// aura on 2026-11-27: server default `local`/inkling; OpenCode also there.
+    fn aura(active: &str, active_model: &str) -> ServerBackendStateView {
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": active,
+            "activeProviderLabel": active,
+            "activeModel": active_model,
+            "providers": [
+                {"id": "opencode-go", "label": "OpenCode Go", "provider": "openai", "baseUrl": "u",
+                 "activeModel": "deepseek-v4.1-flash", "models": ["deepseek-v4.1-flash", "glm-5.2"],
+                 "contextSize": 1048576},
+                {"id": "local", "label": "Local model", "provider": "openai", "baseUrl": "u",
+                 "activeModel": "inkling-2-mini", "models": ["inkling-2-mini"],
+                 "contextSize": 350000}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn pair(model: &str, provider: &str) -> (Option<String>, Option<String>) {
+        (Some(model.to_string()), Some(provider.to_string()))
+    }
+
+    #[test]
+    fn the_default_pair_never_mixes_client_toml_with_the_server_state() {
+        // client.toml remembers inkling, the server says OpenCode: the pair is
+        // OpenCode's own model, not inkling on OpenCode.
+        let state = aura("opencode-go", "deepseek-v4.1-flash");
+        assert_eq!(
+            server_default_pair(Some(&state), Some("opencode-go"), Some("inkling-2-mini")),
+            pair("deepseek-v4.1-flash", "opencode-go")
+        );
+    }
+
+    #[test]
+    fn without_server_state_the_default_pair_is_client_toml_whole() {
+        assert_eq!(
+            server_default_pair(None, Some("local"), Some("inkling-2-mini")),
+            pair("inkling-2-mini", "local")
+        );
+    }
+
+    #[test]
+    fn a_stored_model_without_provider_gets_the_provider_that_serves_it() {
+        let state = aura("opencode-go", "deepseek-v4.1-flash");
+        let default = pair("deepseek-v4.1-flash", "opencode-go");
+        assert_eq!(
+            complete_session_pair(Some("inkling-2-mini"), None, Some(&state), default),
+            pair("inkling-2-mini", "local")
+        );
+    }
+
+    #[test]
+    fn a_stored_provider_without_model_gets_that_providers_model() {
+        let state = aura("opencode-go", "deepseek-v4.1-flash");
+        let default = pair("deepseek-v4.1-flash", "opencode-go");
+        assert_eq!(
+            complete_session_pair(None, Some("local"), Some(&state), default),
+            pair("inkling-2-mini", "local")
+        );
+    }
+
+    #[test]
+    fn an_unknown_half_is_not_filled_from_another_provider() {
+        let default = pair("deepseek-v4.1-flash", "opencode-go");
+        assert_eq!(
+            complete_session_pair(Some("inkling-2-mini"), None, None, default.clone()),
+            (Some("inkling-2-mini".to_string()), None)
+        );
+        assert_eq!(
+            complete_session_pair(None, Some("local"), None, default),
+            (None, Some("local".to_string()))
+        );
+    }
+
+    #[test]
+    fn whole_and_empty_pairs_behave_as_before() {
+        let state = aura("local", "inkling-2-mini");
+        let default = pair("inkling-2-mini", "local");
+        assert_eq!(
+            complete_session_pair(
+                Some("glm-5.2"),
+                Some("opencode-go"),
+                Some(&state),
+                default.clone()
+            ),
+            pair("glm-5.2", "opencode-go")
+        );
+        assert_eq!(
+            complete_session_pair(None, Some(" "), Some(&state), default.clone()),
+            default
+        );
     }
 }
 

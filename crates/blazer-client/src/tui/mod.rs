@@ -1076,11 +1076,14 @@ impl App {
         // was born from; only a session with none of its own falls to the
         // installation default.
         let has_pair = focused_pair.0.is_some() || focused_pair.1.is_some();
-        let (model, provider_id) = if has_pair {
-            focused_pair
-        } else {
-            default_pair
-        };
+        // A half pair is completed without crossing providers (see
+        // `complete_session_pair`); a whole one passes through untouched.
+        let (model, provider_id) = app_session_model::complete_session_pair(
+            focused_pair.0.as_deref(),
+            focused_pair.1.as_deref(),
+            self.server_backend_state.as_ref(),
+            default_pair,
+        );
         state.mode = focused_mode;
         state.model = model;
         state.provider_id = provider_id;
