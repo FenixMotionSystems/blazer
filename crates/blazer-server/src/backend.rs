@@ -511,6 +511,9 @@ pub struct BackendRoutesView {
     /// Dedicated embeddings (RAG) route. `None` when no embeddings provider is
     /// configured — embeddings has no chat fallback, so it can be absent.
     pub embeddings: Option<BackendRouteView>,
+    /// Dedicated decision (P4 auto-mode reviewer) route. `None` when no
+    /// decision provider is configured — the reviewer has no chat fallback.
+    pub decision: Option<BackendRouteView>,
 }
 
 pub fn chat_selectable_providers(
@@ -524,13 +527,20 @@ pub fn chat_selectable_providers(
             .embeddings
             .as_ref()
             .is_some_and(|e| p.id == e.provider_id);
+        let is_decision_only = routes
+            .decision
+            .as_ref()
+            .is_some_and(|d| p.id == d.provider_id);
         let is_used_elsewhere = p.id == routes.agent.provider_id
             || p.id == routes.fim.provider_id
             || p.id == routes.vision.provider_id
             || p.id == routes.oracle.provider_id;
 
-        p.chat_selectable =
-            !((is_ocr_only || is_title_only || is_embeddings_only) && !is_used_elsewhere);
+        p.chat_selectable = !((is_ocr_only
+            || is_title_only
+            || is_embeddings_only
+            || is_decision_only)
+            && !is_used_elsewhere);
     }
     providers
 }
@@ -554,12 +564,19 @@ pub struct BackendStateView {
     pub configured_ocr_provider_id: Option<String>,
     pub configured_title_provider_id: Option<String>,
     pub configured_web_filter_provider_id: Option<String>,
+    pub configured_decision_provider_id: Option<String>,
+    /// The reviewer's block threshold in force (`None` = the core default), so
+    /// a client judging with the server's route uses the same bar the server
+    /// does instead of its own fallback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_threshold: Option<f64>,
     pub configured_fim_model: Option<String>,
     pub configured_vision_model: Option<String>,
     pub configured_oracle_model: Option<String>,
     pub configured_ocr_model: Option<String>,
     pub configured_title_model: Option<String>,
     pub configured_web_filter_model: Option<String>,
+    pub configured_decision_model: Option<String>,
     pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
 }
@@ -704,6 +721,8 @@ pub struct UpdateBackendRoutesRequest {
     #[serde(default)]
     pub web_filter_provider_id: Option<String>,
     #[serde(default)]
+    pub decision_provider_id: Option<String>,
+    #[serde(default)]
     pub fim_model: Option<String>,
     #[serde(default)]
     pub vision_model: Option<String>,
@@ -715,6 +734,13 @@ pub struct UpdateBackendRoutesRequest {
     pub title_model: Option<String>,
     #[serde(default)]
     pub web_filter_model: Option<String>,
+    #[serde(default)]
+    pub decision_model: Option<String>,
+    /// Block threshold for the `auto`-mode reviewer (P4): a `noul` answer above
+    /// this blocks the action. `None` leaves the current one; `Some(x)` sets it,
+    /// and it is persisted in `routes.json` like the route it belongs to.
+    #[serde(default)]
+    pub decision_threshold: Option<f64>,
 }
 
 pub struct BackendManager {
@@ -730,12 +756,15 @@ pub struct BackendManager {
     ocr_provider_id: RwLock<Option<String>>,
     title_provider_id: RwLock<Option<String>>,
     web_filter_provider_id: RwLock<Option<String>>,
+    decision_provider_id: RwLock<Option<String>>,
     fim_model: RwLock<Option<String>>,
     vision_model: RwLock<Option<String>>,
     oracle_model: RwLock<Option<String>>,
     ocr_model: RwLock<Option<String>>,
     title_model: RwLock<Option<String>>,
     web_filter_model: RwLock<Option<String>>,
+    decision_model: RwLock<Option<String>>,
+    decision_threshold: RwLock<Option<f64>>,
     embeddings_provider_id: RwLock<Option<String>>,
     embeddings_model: RwLock<Option<String>>,
     configured_provider_ids: RwLock<HashSet<String>>,
@@ -776,6 +805,7 @@ impl BackendManager {
         configured_provider_ids.extend(config.ocr_provider_id());
         configured_provider_ids.extend(config.title_provider_id());
         configured_provider_ids.extend(config.web_filter_provider_id());
+        configured_provider_ids.extend(config.decision_provider_id());
         let auth_namespaces = config.auth_namespaces();
         let auth_primary_namespace = config
             .backend
@@ -846,6 +876,12 @@ impl BackendManager {
                     .clone()
                     .or_else(|| config.web_filter_provider_id()),
             ),
+            decision_provider_id: RwLock::new(
+                stored_routes
+                    .decision_provider_id
+                    .clone()
+                    .or_else(|| config.decision_provider_id()),
+            ),
             fim_model: RwLock::new(
                 stored_routes
                     .fim_model
@@ -881,6 +917,17 @@ impl BackendManager {
                     .web_filter_model
                     .clone()
                     .or_else(|| config.web_filter_model()),
+            ),
+            decision_model: RwLock::new(
+                stored_routes
+                    .decision_model
+                    .clone()
+                    .or_else(|| config.decision_model()),
+            ),
+            decision_threshold: RwLock::new(
+                stored_routes
+                    .decision_threshold
+                    .or_else(|| config.decision_threshold()),
             ),
             // Embeddings (RAG) route comes from the writable routes store only —
             // an embeddings endpoint is a distinct service from the chat LLM and
@@ -1429,6 +1476,37 @@ impl BackendManager {
         self.web_filter_provider_id.read().await.is_some()
     }
 
+    /// Resolve the provider used by the `auto`-mode decision model (P4).
+    /// Unlike title/OCR this has NO fallback to the active provider: the
+    /// reviewer must be a cheap dedicated model, and judging risk with the chat
+    /// model would silently change the cost and latency the design assumes.
+    /// No route configured means "no reviewer", not "review with what is up".
+    pub async fn decision_provider_handle(&self) -> Result<BackendProviderHandle> {
+        let configured = self.decision_provider_id.read().await.clone();
+        let resolved = configured.ok_or_else(|| anyhow!("no decision provider configured"))?;
+        let model = self.decision_model.read().await.clone();
+        let providers = self.providers.read().await;
+        let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
+        if let Some(model) = model.filter(|m| !m.is_empty()) {
+            handle.config.model_name = Some(model);
+        }
+        Ok(handle)
+    }
+
+    /// True when a decision route is configured (as opposed to there being no
+    /// reviewer at all). Embeddings-like: no fallback, so this doubles as
+    /// "the workload exists".
+    pub async fn has_decision_provider(&self) -> bool {
+        self.decision_provider_id.read().await.is_some()
+    }
+
+    /// The reviewer's block threshold as currently configured (the last routes
+    /// update, else `decision_threshold` from the config/`routes.json`). `None`
+    /// means the caller falls back to `DEFAULT_BLOCK_THRESHOLD`.
+    pub async fn decision_threshold(&self) -> Option<f64> {
+        *self.decision_threshold.read().await
+    }
+
     /// True when a dedicated OCR provider is configured (as opposed to OCR
     /// falling back to the vision/active provider). Read-only configuration
     /// access for health reporting — resolution is unchanged.
@@ -1457,12 +1535,14 @@ impl BackendManager {
         let configured_ocr_provider_id = self.ocr_provider_id.read().await.clone();
         let configured_title_provider_id = self.title_provider_id.read().await.clone();
         let configured_web_filter_provider_id = self.web_filter_provider_id.read().await.clone();
+        let configured_decision_provider_id = self.decision_provider_id.read().await.clone();
         let configured_fim_model = self.fim_model.read().await.clone();
         let configured_vision_model = self.vision_model.read().await.clone();
         let configured_oracle_model = self.oracle_model.read().await.clone();
         let configured_ocr_model = self.ocr_model.read().await.clone();
         let configured_title_model = self.title_model.read().await.clone();
         let configured_web_filter_model = self.web_filter_model.read().await.clone();
+        let configured_decision_model = self.decision_model.read().await.clone();
 
         let views = providers
             .iter()
@@ -1538,6 +1618,10 @@ impl BackendManager {
         // Embeddings has no chat fallback: absent when unconfigured.
         let configured_embeddings_provider_id = self.embeddings_provider_id.read().await.clone();
         let embeddings_handle = self.embeddings_provider_handle().await.ok();
+        // The decision route (P4 reviewer) has no fallback either: absent when
+        // unconfigured, and a broken one leaves the row out while the
+        // capabilities view reports the error on its own.
+        let decision_handle = self.decision_provider_handle().await.ok();
 
         let routes_view = BackendRoutesView {
             agent: Self::route_view("agent", None, &routes.agent),
@@ -1561,6 +1645,9 @@ impl BackendManager {
             embeddings: embeddings_handle.as_ref().map(|h| {
                 Self::route_view("embeddings", configured_embeddings_provider_id.clone(), h)
             }),
+            decision: decision_handle.as_ref().map(|h| {
+                Self::route_view("decision", configured_decision_provider_id.clone(), h)
+            }),
         };
         let views = chat_selectable_providers(views, &routes_view);
 
@@ -1579,12 +1666,15 @@ impl BackendManager {
             configured_ocr_provider_id,
             configured_title_provider_id,
             configured_web_filter_provider_id,
+            configured_decision_provider_id,
             configured_fim_model,
             configured_vision_model,
             configured_oracle_model,
             configured_ocr_model,
             configured_title_model,
             configured_web_filter_model,
+            configured_decision_model,
+            decision_threshold: *self.decision_threshold.read().await,
             routes: routes_view,
             providers: views,
         })
@@ -1851,6 +1941,7 @@ impl BackendManager {
         let current_ocr_provider_id = self.ocr_provider_id.read().await.clone();
         let current_title_provider_id = self.title_provider_id.read().await.clone();
         let current_web_filter_provider_id = self.web_filter_provider_id.read().await.clone();
+        let current_decision_provider_id = self.decision_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
         let next_active_provider_id = match request.active_provider_id {
@@ -1957,6 +2048,21 @@ impl BackendManager {
             None => current_web_filter_provider_id,
         };
 
+        let next_decision_provider_id = match request.decision_provider_id {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if !providers.contains_key(&trimmed) {
+                        return Err(anyhow!("provider '{}' is not configured", trimmed));
+                    }
+                    Some(trimmed)
+                }
+            }
+            None => current_decision_provider_id,
+        };
+
         drop(providers);
 
         if let Some(active_provider_id) = next_active_provider_id {
@@ -1968,6 +2074,7 @@ impl BackendManager {
         *self.ocr_provider_id.write().await = next_ocr_provider_id;
         *self.title_provider_id.write().await = next_title_provider_id;
         *self.web_filter_provider_id.write().await = next_web_filter_provider_id;
+        *self.decision_provider_id.write().await = next_decision_provider_id;
 
         // Apply per-workload model overrides.
         // Some("") means clear (None), Some("value") means set, None means leave unchanged.
@@ -1995,6 +2102,16 @@ impl BackendManager {
             let trimmed = value.trim().to_string();
             *self.web_filter_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
         }
+        if let Some(value) = request.decision_model {
+            let trimmed = value.trim().to_string();
+            *self.decision_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        // Some(x) sets the reviewer's block threshold; None leaves it. Unlike
+        // the routes there is no "clear" shape for a float, and clearing would
+        // mean the same as setting the default. Persisted with the route below.
+        if let Some(value) = request.decision_threshold {
+            *self.decision_threshold.write().await = Some(value);
+        }
 
         // Persist the updated routes to the writable store so they survive restarts.
         self.persist_routes().await;
@@ -2013,12 +2130,15 @@ impl BackendManager {
                 ocr_provider_id: self.ocr_provider_id.read().await.clone(),
                 title_provider_id: self.title_provider_id.read().await.clone(),
                 web_filter_provider_id: self.web_filter_provider_id.read().await.clone(),
+                decision_provider_id: self.decision_provider_id.read().await.clone(),
                 fim_model: self.fim_model.read().await.clone(),
                 vision_model: self.vision_model.read().await.clone(),
                 oracle_model: self.oracle_model.read().await.clone(),
                 ocr_model: self.ocr_model.read().await.clone(),
                 title_model: self.title_model.read().await.clone(),
                 web_filter_model: self.web_filter_model.read().await.clone(),
+                decision_model: self.decision_model.read().await.clone(),
+                decision_threshold: *self.decision_threshold.read().await,
                 embeddings_provider_id: self.embeddings_provider_id.read().await.clone(),
                 embeddings_model: self.embeddings_model.read().await.clone(),
             };
@@ -2428,6 +2548,7 @@ impl BackendManager {
                 (&self.ocr_provider_id, &self.ocr_model),
                 (&self.title_provider_id, &self.title_model),
                 (&self.web_filter_provider_id, &self.web_filter_model),
+                (&self.decision_provider_id, &self.decision_model),
                 (&self.embeddings_provider_id, &self.embeddings_model),
             ] {
                 let mut r = role.write().await;
@@ -5211,6 +5332,9 @@ pub(crate) mod tests {
                 ocr_model: None,
                 title_model: None,
                 web_filter_model: None,
+                decision_provider_id: None,
+                decision_model: None,
+                decision_threshold: None,
             })
             .await
             .unwrap();
@@ -5233,6 +5357,9 @@ pub(crate) mod tests {
                 ocr_model: None,
                 title_model: None,
                 web_filter_model: None,
+                decision_provider_id: None,
+                decision_model: None,
+                decision_threshold: None,
             })
             .await
             .unwrap();
@@ -5255,6 +5382,9 @@ pub(crate) mod tests {
                 ocr_model: None,
                 title_model: None,
                 web_filter_model: None,
+                decision_provider_id: None,
+                decision_model: None,
+                decision_threshold: None,
             })
             .await
             .is_err());
@@ -5336,6 +5466,9 @@ pub(crate) mod tests {
                 ocr_model: Some("glm-ocr".to_string()),
                 title_model: None,
                 web_filter_model: None,
+                decision_provider_id: None,
+                decision_model: None,
+                decision_threshold: None,
             })
             .await
             .unwrap();
@@ -5362,6 +5495,9 @@ pub(crate) mod tests {
                 ocr_model: Some("".to_string()),
                 title_model: None,
                 web_filter_model: None,
+                decision_provider_id: None,
+                decision_model: None,
+                decision_threshold: None,
             })
             .await
             .unwrap();
@@ -5398,7 +5534,8 @@ pub(crate) mod tests {
 
         let manager = BackendManager::new(&config).unwrap();
 
-        // Set vision, ocr, and title routes (title is the regression guard).
+        // Set vision, ocr, and title routes (title is the regression guard),
+        // plus the decision row of the P4 reviewer.
         manager
             .update_routes(UpdateBackendRoutesRequest {
                 active_provider_id: None,
@@ -5408,12 +5545,15 @@ pub(crate) mod tests {
                 ocr_provider_id: Some("beta".into()),
                 title_provider_id: Some("alpha".into()),
                 web_filter_provider_id: None,
+                decision_provider_id: Some("beta".into()),
                 fim_model: None,
                 vision_model: Some("glm-4.6v".into()),
                 oracle_model: None,
                 ocr_model: Some("glm-ocr".into()),
                 title_model: Some("gemma-title".into()),
                 web_filter_model: None,
+                decision_model: Some("d1-2B".into()),
+                decision_threshold: Some(0.6),
             })
             .await
             .unwrap();
@@ -5433,6 +5573,148 @@ pub(crate) mod tests {
         assert_eq!(view.configured_vision_model.as_deref(), Some("glm-4.6v"));
         assert_eq!(view.configured_ocr_model.as_deref(), Some("glm-ocr"));
         assert_eq!(view.configured_title_model.as_deref(), Some("gemma-title"));
+        assert_eq!(
+            view.configured_decision_provider_id.as_deref(),
+            Some("beta"),
+            "the decision row survives the restart"
+        );
+        assert_eq!(view.configured_decision_model.as_deref(), Some("d1-2B"));
+        let decision_row = view
+            .routes
+            .decision
+            .as_ref()
+            .expect("a configured decision route shows in the routes view");
+        assert_eq!(decision_row.provider_id, "beta");
+        assert_eq!(decision_row.model.as_deref(), Some("d1-2B"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The decision route (P4's auto-mode reviewer) has NO fallback to the
+    /// active provider: the reviewer must stay a cheap dedicated model, and an
+    /// absent route means "no reviewer", never "judge risk with the chat model".
+    #[tokio::test]
+    async fn decision_route_resolves_only_when_configured_and_has_no_fallback() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-decision-route.json");
+        let auth_path = unique_temp_path("auth-decision-route.json");
+        let routes_path = unique_temp_path("routes-decision-route.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("d1".into(), local_provider("D1", "d1-2B"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        assert!(!manager.has_decision_provider().await);
+        assert!(
+            manager.decision_provider_handle().await.is_err(),
+            "an unconfigured decision route must not fall back to the chat provider"
+        );
+        assert_eq!(manager.decision_threshold().await, None);
+
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                decision_provider_id: Some("d1".into()),
+                decision_model: Some("d1-2B-tuned".into()),
+                decision_threshold: Some(0.7),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(manager.has_decision_provider().await);
+        let handle = manager.decision_provider_handle().await.unwrap();
+        assert_eq!(handle.id, "d1");
+        assert_eq!(handle.config.model_name.as_deref(), Some("d1-2B-tuned"));
+        assert_eq!(manager.decision_threshold().await, Some(0.7));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The threshold is configuration the person can change from any surface, so
+    /// it must survive a restart like the route it belongs to — a value that
+    /// silently snapped back to the default would change what blocks the next
+    /// morning.
+    #[tokio::test]
+    async fn the_decision_threshold_survives_a_restart() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-decision-threshold.json");
+        let auth_path = unique_temp_path("auth-decision-threshold.json");
+        let routes_path = unique_temp_path("routes-decision-threshold.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("d1".into(), local_provider("D1", "d1-2B"));
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                decision_provider_id: Some("d1".into()),
+                decision_model: Some("d1-2B".into()),
+                decision_threshold: Some(0.65),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+
+        // A fresh manager reads the writable store, exactly as after a restart.
+        let restarted = BackendManager::new(&config).unwrap();
+        assert_eq!(restarted.decision_threshold().await, Some(0.65));
+        assert!(restarted.has_decision_provider().await);
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// A decision route naming a provider that does not exist is refused with
+    /// the same clear error as every other route — not silently accepted and
+    /// discovered later, per review, as a reviewer that fails closed.
+    #[tokio::test]
+    async fn update_routes_rejects_an_unknown_decision_provider() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-decision-ghost.json");
+        let auth_path = unique_temp_path("auth-decision-ghost.json");
+        let routes_path = unique_temp_path("routes-decision-ghost.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        let error = manager
+            .update_routes(UpdateBackendRoutesRequest {
+                decision_provider_id: Some("ghost".into()),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("ghost"),
+            "the error names the missing provider: {error}"
+        );
+        assert!(!manager.has_decision_provider().await);
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
@@ -5460,6 +5742,7 @@ pub(crate) mod tests {
             ocr: route_view("ocr-only-model"),
             title: route_view("title-only-model"),
             embeddings: Some(route_view("embeddings-only-model")),
+            decision: Some(route_view("decision-only-model")),
         };
 
         let make_provider = |id: &str| BackendProviderView {
@@ -5494,6 +5777,7 @@ pub(crate) mod tests {
             make_provider("ocr-only-model"),
             make_provider("title-only-model"),
             make_provider("embeddings-only-model"),
+            make_provider("decision-only-model"),
             make_provider("unused-model"),
         ];
 
@@ -5513,6 +5797,13 @@ pub(crate) mod tests {
             .find(|p| p.id == "embeddings-only-model")
             .unwrap();
         assert!(!embeddings_only.chat_selectable);
+
+        // A decision (reviewer) model is not a chat model either.
+        let decision_only = result
+            .iter()
+            .find(|p| p.id == "decision-only-model")
+            .unwrap();
+        assert!(!decision_only.chat_selectable);
 
         let unused = result.iter().find(|p| p.id == "unused-model").unwrap();
         assert!(unused.chat_selectable);

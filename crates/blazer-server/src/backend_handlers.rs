@@ -325,6 +325,15 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
             Ok(handle) => (Some(handle), None),
             Err(e) => (None, Some(e.to_string())),
         };
+    // The decision route (the `auto`-mode reviewer, P4) has no fallback:
+    // absent when unconfigured (not an error), an error when configured but
+    // the provider no longer resolves.
+    let decision_configured = state.backend.has_decision_provider().await;
+    let (decision_handle, decision_error) = match state.backend.decision_provider_handle().await {
+        Ok(handle) => (Some(handle), None),
+        Err(e) if decision_configured => (None, Some(e.to_string())),
+        Err(_) => (None, None),
+    };
     let ocr_model = ocr_handle
         .as_ref()
         .and_then(|h| h.config.model_name.clone());
@@ -332,6 +341,9 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         .as_ref()
         .and_then(|h| h.config.model_name.clone());
     let web_filter_model = web_filter_handle
+        .as_ref()
+        .and_then(|h| h.config.model_name.clone());
+    let decision_model = decision_handle
         .as_ref()
         .and_then(|h| h.config.model_name.clone());
 
@@ -429,6 +441,29 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         }
         (None, None) => {}
     }
+    // The `auto`-mode reviewer's route (P4). Like embeddings it has no chat
+    // fallback, so an unconfigured server simply has no `decision` workload —
+    // which the web's Routing reads as "no reviewer".
+    match (decision_handle.as_ref(), decision_error.as_ref()) {
+        (Some(handle), _) => {
+            workloads.insert(
+                "decision".into(),
+                serde_json::to_value(
+                    WorkloadCapability::from_handle(handle).with_candidate_models(
+                        build_candidate_models(&handle.id, &handle.config.base_url, false),
+                    ),
+                )
+                .unwrap(),
+            );
+        }
+        (None, Some(error)) => {
+            workloads.insert(
+                "decision".into(),
+                serde_json::to_value(WorkloadCapability::from_error(error)).unwrap(),
+            );
+        }
+        (None, None) => {}
+    }
 
     axum::Json(serde_json::json!({
         "chat":        true,
@@ -454,6 +489,18 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         "webFilterProviderLabel": web_filter_handle.as_ref().map(|h| h.config.display_name(&h.id)),
         "webFilterModel": web_filter_model,
         "webFilterError": web_filter_error,
+        "decisionProviderId": decision_handle.as_ref().map(|h| h.id.clone()),
+        "decisionProviderLabel": decision_handle.as_ref().map(|h| h.config.display_name(&h.id)),
+        "decisionModel": decision_model,
+        "decisionError": decision_error,
+        "decisionConfigured": decision_configured,
+        // True when a reviewer is actually wired into the agents — the
+        // decision route resolves. Mirrors `decisionConfigured`, which only
+        // says the route was set (it may name a provider that is gone).
+        "decisionReviewer": decision_handle.is_some(),
+        // The bar in force, so a client that judges with this route blocks at
+        // the same probability the server does.
+        "decisionThreshold": state.backend.decision_threshold().await,
         "providerId":  active.id,
         "providerLabel": active.config.display_name(&active.id),
         "fimProviderId": fim.id,
@@ -1342,7 +1389,7 @@ pub(crate) async fn diagnostics_handler(State(state): State<Arc<AppState>>) -> i
     let backend = state.backend.as_ref();
     // All five probes run concurrently so a wedged endpoint costs one timeout,
     // not five, and every failure stays a per-workload result.
-    let (title, ocr, vision, embeddings, web_filter) = tokio::join!(
+    let (title, ocr, vision, embeddings, web_filter, decision) = tokio::join!(
         workload_health_report(
             backend.has_title_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
@@ -1368,6 +1415,11 @@ pub(crate) async fn diagnostics_handler(State(state): State<Arc<AppState>>) -> i
             WORKLOAD_PROBE_TIMEOUT,
             || backend.web_filter_provider_handle(),
         ),
+        workload_health_report(
+            backend.has_decision_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || backend.decision_provider_handle(),
+        ),
     );
     axum::Json(serde_json::json!({
         "workloads": {
@@ -1376,6 +1428,7 @@ pub(crate) async fn diagnostics_handler(State(state): State<Arc<AppState>>) -> i
             "vision":     vision,
             "embeddings": embeddings,
             "webFilter":  web_filter,
+            "decision":   decision,
         },
         "version": env!("CARGO_PKG_VERSION"),
     }))
@@ -1502,7 +1555,6 @@ mod request_model_tests {
 mod diagnostics_tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
     use crate::backend::{BackendManager, UpdateBackendRoutesRequest};
@@ -1510,13 +1562,10 @@ mod diagnostics_tests {
 
     use super::*;
 
-    // Serializes env-var mutation across the diagnostics tests in THIS test
-    // binary. (backend.rs's tests are a separate test executable — process
-    // env never crosses binaries, so no shared lock is needed.)
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
+    // ONE lock for the whole test binary (`crate::test_env`): these tests
+    // redirect BLAZER_ROUTES_FILE / BLAZER_AUTH_FILE, and a lock per module
+    // would leave them racing over the same process-global path.
+    use crate::test_env::env_lock;
 
     struct EnvOverride {
         name: &'static str,
@@ -1584,12 +1633,15 @@ mod diagnostics_tests {
             ocr_provider_id: ocr.map(ToOwned::to_owned),
             title_provider_id: title.map(ToOwned::to_owned),
             web_filter_provider_id: None,
+            decision_provider_id: None,
             fim_model: None,
             vision_model: None,
             oracle_model: None,
             ocr_model: None,
             title_model: None,
             web_filter_model: None,
+            decision_model: None,
+            decision_threshold: None,
         }
     }
 
@@ -1755,6 +1807,18 @@ mod diagnostics_tests {
         assert!(embeddings.provider_id.is_none());
         assert!(embeddings.error.is_none());
 
+        // The auto-mode reviewer (P4) is the same family: no decision route
+        // means no reviewer, and saying "not configured" is not saying "broken".
+        let decision = workload_health_report(
+            manager.has_decision_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.decision_provider_handle(),
+        )
+        .await;
+        assert_eq!(decision.status, WorkloadStatus::NotConfigured);
+        assert!(decision.provider_id.is_none());
+        assert!(decision.error.is_none());
+
         cleanup(&fixture);
     }
 
@@ -1916,6 +1980,44 @@ mod diagnostics_tests {
         cleanup(&fixture);
     }
 
+    /// The `decision` row (P4's auto-mode reviewer route) resolves like every
+    /// other dedicated route: configured + reachable reads `Ok`, and the
+    /// request carries the decision row of the routing view. The reviewer
+    /// injection and `/api/decision` both lean on this handle.
+    #[tokio::test]
+    async fn decision_route_reports_ok_when_configured_and_reachable() {
+        let _guard = env_lock().lock().unwrap();
+        let mut decision_provider = local_provider("D1", "d1-2B");
+        decision_provider.base_url = spawn_ok_server().await;
+        let fixture = manager_with(vec![("decision", decision_provider)]).await;
+        let manager = &fixture.manager;
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                decision_provider_id: Some("decision".to_string()),
+                decision_model: Some("d1-2B".to_string()),
+                decision_threshold: Some(0.5),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+
+        let handle = manager.decision_provider_handle().await.unwrap();
+        assert_eq!(handle.id, "decision");
+
+        let report = workload_health_report(
+            manager.has_decision_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.decision_provider_handle(),
+        )
+        .await;
+
+        assert_eq!(report.status, WorkloadStatus::Ok);
+        assert_eq!(report.provider_id.as_deref(), Some("decision"));
+        assert!(report.error.is_none());
+
+        cleanup(&fixture);
+    }
+
     /// An endpoint that accepts connections but never answers must not hang
     /// the diagnostic — the probe timeout turns it into a `Failing` result.
     #[tokio::test]
@@ -2015,5 +2117,70 @@ mod diagnostics_tests {
         let _ = std::fs::remove_file(&providers_path);
         let _ = std::fs::remove_file(&auth_path);
         let _ = std::fs::remove_file(&routes_path);
+    }
+
+    async fn capabilities_body(state: &crate::AppState) -> serde_json::Value {
+        use axum::response::IntoResponse;
+        let response = capabilities_handler(axum::extract::State(std::sync::Arc::new(
+            state.clone(),
+        )))
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The backend view carried by `/api/capabilities` names the decision row
+    /// (the P4 auto-mode reviewer's route) with the same keys as title's, and
+    /// both this view and the capabilities flag say whether a reviewer is
+    /// actually wired in. Unconfigured: absent row, no reviewer.
+    #[tokio::test]
+    async fn the_backend_view_carries_the_decision_row_and_the_reviewer() {
+        let _guard = env_lock().lock().unwrap();
+        let worktrees = unique_temp_path("capabilities-decision");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        let providers_path = unique_temp_path("providers-capabilities-decision.json");
+        let auth_path = unique_temp_path("auth-capabilities-decision.json");
+        let routes_path = unique_temp_path("routes-capabilities-decision.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(&worktrees);
+        let body = capabilities_body(&state).await;
+        assert!(body["decisionProviderId"].is_null(), "{body}");
+        assert!(body["decisionProviderLabel"].is_null(), "{body}");
+        assert!(body["decisionModel"].is_null(), "{body}");
+        assert!(body["decisionError"].is_null(), "{body}");
+        assert_eq!(body["decisionConfigured"], serde_json::json!(false), "{body}");
+        assert_eq!(body["decisionReviewer"], serde_json::json!(false), "{body}");
+
+        state
+            .backend
+            .update_routes(UpdateBackendRoutesRequest {
+                decision_provider_id: Some("default".into()),
+                decision_model: Some("d1-2B".into()),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+        let body = capabilities_body(&state).await;
+        assert_eq!(
+            body["decisionProviderId"],
+            serde_json::json!("default"),
+            "{body}"
+        );
+        assert!(body["decisionProviderLabel"].is_string(), "{body}");
+        assert_eq!(body["decisionModel"], serde_json::json!("d1-2B"), "{body}");
+        assert!(body["decisionError"].is_null(), "{body}");
+        assert_eq!(body["decisionConfigured"], serde_json::json!(true), "{body}");
+        assert_eq!(body["decisionReviewer"], serde_json::json!(true), "{body}");
+
+        let _ = std::fs::remove_file(&providers_path);
+        let _ = std::fs::remove_file(&auth_path);
+        let _ = std::fs::remove_file(&routes_path);
+        let _ = std::fs::remove_dir_all(&worktrees);
     }
 }

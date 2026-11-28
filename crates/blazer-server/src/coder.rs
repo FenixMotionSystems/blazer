@@ -586,6 +586,15 @@ async fn run_coder_job_pipeline(
     let agent_branch_c2 = agent_branch.clone();
     let prompt_c2 = prompt.clone();
 
+    // P4: a coder job is an agent like any other, so in `auto` its High-risk
+    // actions are judged by the decision model behind the `decision` route.
+    // No route configured means no injection at all.
+    if let Some(reviewer) =
+        crate::decision_handlers::DecisionReviewer::for_backend(&state.backend).await
+    {
+        builder = builder.action_reviewer(reviewer);
+    }
+
     // The pipeline must not finish while the agent can still be woken by a
     // child, so the agent task says when it is truly done.
     let (agent_done_tx, mut agent_done_rx) = tokio::sync::oneshot::channel::<()>();
