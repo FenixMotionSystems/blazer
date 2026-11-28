@@ -17,7 +17,7 @@
   import { app, ensureCanvasState, requestChatSearchFocus, awaitingUserGate, confirmModal } from '$lib/stores/app.svelte';
   import { askToSaveTemporaryChat } from '$lib/saveTemporaryChat';
   import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration, toggleIncognitoSessionPersistence } from '$lib/stores/ws.svelte';
-  import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
+  import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl, effectiveServerUrl, fetchLocalSlotQueue } from '$lib/stores/connection.svelte';
   import 'katex/dist/katex.min.css';
   import ChatPane            from './ChatPane.svelte';
   import { createSessionController } from '$lib/chat/sessionController.svelte';
@@ -49,6 +49,42 @@
   });
   const costText = $derived(sessionCost.id === (app.activeChatId ?? '') ? formatSessionCost(sessionCost.cost) : '');
   const costTip = $derived(describeSessionCost(sessionCost.cost));
+
+  // A turn queued for the local model is NOT working: it is waiting for one of
+  // llama-server's slots. While a reply is being written, ask the server who
+  // is queued (it is one cheap GET) so the indicator can say so instead of the
+  // typing dots. Nothing polls when no turn is running.
+  $effect(() => {
+    const generating = app.isGenerating;
+    const id = app.activeChatId ?? '';
+    if (!generating || !id) {
+      if (app.queuedSessions.size > 0) app.queuedSessions = new Set();
+      return;
+    }
+    let cancelled = false;
+    const tick = async () => {
+      if (cancelled) return;
+      const queued = await fetchLocalSlotQueue();
+      if (cancelled) return;
+      if (queued) {
+        const same =
+          queued.size === app.queuedSessions.size &&
+          [...queued].every((id) => app.queuedSessions.has(id));
+        // Only touch the store when it changed: a fresh Set every 3 s
+        // re-rendered the header for nothing.
+        if (!same) app.queuedSessions = queued;
+      }
+      setTimeout(tick, 3000);
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const isQueued = $derived(
+    !!app.activeChatId && app.queuedSessions.has(app.activeChatId)
+  );
 
   // Auto-probe server for capabilities once WS connects (populates model pill)
   $effect(() => {
@@ -448,6 +484,7 @@
   <ChatPane
     controller={session}
     compacting={isActiveCompacting}
+    queued={isQueued}
     onapprove={approveTool}
     onreject={rejectTool}
     oncanvasopen={openCanvasFromChatMessage}

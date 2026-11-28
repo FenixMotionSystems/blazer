@@ -834,6 +834,53 @@ impl App {
             .map(|(_, mode)| *mode)
     }
 
+    /// Ask the server which conversations are WAITING for a llama-server slot,
+    /// and keep that in the cached state the footer reads.
+    ///
+    /// Only the queue is refreshed here, not the whole provider view: this runs
+    /// while a turn is in flight, and rebuilding everything every three seconds
+    /// would be a lot of work to learn one list. Returns whether anything
+    /// changed, so the caller redraws only then.
+    pub(super) fn refresh_server_slot_queue(&mut self) -> bool {
+        if Self::resolved_connection_mode() != "server" {
+            return false;
+        }
+        let base = Self::server_http_base_url(&Self::resolved_server_url());
+        let client = Self::server_http_client();
+        let fetched = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let res = client
+                    .get(format!("{}/api/backend", base))
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                    .ok()?;
+                if !res.status().is_success() {
+                    return None;
+                }
+                res.json::<ServerBackendStateView>().await.ok()
+            })
+        });
+        let Some(fetched) = fetched else {
+            return false;
+        };
+        let Some(state) = self.server_backend_state.as_mut() else {
+            return false;
+        };
+        let before: Vec<String> = state
+            .local_slots
+            .iter()
+            .flat_map(|slots| slots.waiting_sessions.clone())
+            .collect();
+        let after: Vec<String> = fetched
+            .local_slots
+            .iter()
+            .flat_map(|slots| slots.waiting_sessions.clone())
+            .collect();
+        state.local_slots = fetched.local_slots;
+        before != after
+    }
+
     pub(super) fn refresh_server_backend_state(
         &mut self,
     ) -> std::result::Result<ServerBackendStateView, String> {

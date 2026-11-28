@@ -1419,6 +1419,7 @@ impl BackendManager {
                             })
                             .collect(),
                         waiting: 0,
+                        waiting_sessions: Vec::new(),
                         cache_to_disk: slots.cache_to_disk,
                         cache_bytes: 0,
                     },

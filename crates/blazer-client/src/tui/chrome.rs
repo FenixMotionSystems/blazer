@@ -620,7 +620,12 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
                 // the user sees "Preparando swarm_spawn…" long
                 // before the matching ToolRequest arrives (the
                 // block can take seconds to stream in full).
-                if let Some(tool_name) = stream.partial_tool.as_deref() {
+                // Waiting for one of the local model's slots is NOT working:
+                // the turn is queued behind two conversations whose KV caches
+                // are worth more than the minute it waits (2026-11-27).
+                if app.active_session_is_queued_for_local_model() {
+                    tr!(app, "status-queued-local").to_string()
+                } else if let Some(tool_name) = stream.partial_tool.as_deref() {
                     let name: &dyn std::fmt::Display = &tool_name;
                     i18n::t(&app.lang, "tool-preparing", &[("tool", name)]).into_owned()
                 } else if let Some(last_tool) = stream.tool_results.last() {

@@ -21,6 +21,7 @@ status-starting = Starting
 status-ready = Ready
 status-connected = Connected
 status-generating = Generating…
+status-queued-local = Queued for the local model
 status-reasoning = Reasoning…
 status-subagent-done = Sub-agent done
 status-subagent-failed = Sub-agent crashed

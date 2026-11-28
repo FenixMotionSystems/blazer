@@ -424,6 +424,46 @@ async fn a_third_conversation_waits_while_both_slots_work() {
     assert_eq!(holders.get(&1).map(String::as_str), Some("conv-b"));
 }
 
+/// The queue says WHICH conversations wait, so a surface can tell a person
+/// that their session is queued rather than working.
+#[tokio::test]
+async fn the_queue_names_the_conversations_that_wait() {
+    let fake = FakeLlama::start().await;
+    let provider = pinned(
+        &fake,
+        SlotConfig::new(vec![0], None).with_wait(Duration::from_secs(30)),
+    );
+    let scheduler = Arc::clone(provider.scheduler());
+    let held = scheduler
+        .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
+        .await
+        .unwrap();
+
+    let waiting = {
+        let scheduler = Arc::clone(&scheduler);
+        tokio::spawn(async move {
+            scheduler
+                .acquire(Some("conv-b"), CallKind::Session, &CancellationToken::new())
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let view = scheduler.view();
+    assert_eq!(view.waiting, 1, "{view:?}");
+    assert_eq!(view.waiting_sessions, vec!["conv-b".to_string()]);
+
+    drop(held.0);
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the waiter is served")
+        .unwrap()
+        .unwrap();
+    assert!(
+        scheduler.view().waiting_sessions.is_empty(),
+        "nobody is queued once the slot was given"
+    );
+}
+
 /// Nothing comes free within the wait: a clear error, not a hang.
 #[tokio::test]
 async fn a_wait_that_never_ends_says_so() {

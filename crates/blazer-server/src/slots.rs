@@ -142,7 +142,9 @@ struct SlotState {
     /// Conversations that moved out of a slot: the slot they came from, so
     /// coming back prefers it.
     anchor: HashMap<String, u32>,
-    waiting: usize,
+    /// The conversations queued right now, oldest request first. Kept by id
+    /// because the surfaces say "this one is queued", not "one is queued".
+    waiting: Vec<String>,
     /// Saved caches, oldest first.
     disk: Vec<DiskEntry>,
 }
@@ -300,7 +302,7 @@ impl SlotScheduler {
         }
 
         let started = Instant::now();
-        self.bump_waiting(1);
+        self.join_queue(session.as_deref());
         let taken = loop {
             if let Some(taken) = self.take_agent_slot(session.as_deref()) {
                 break Some(taken);
@@ -318,7 +320,7 @@ impl SlotScheduler {
                 _ = cancel.cancelled() => {}
             }
         };
-        self.bump_waiting(-1);
+        self.leave_queue(session.as_deref());
 
         match taken {
             Some((slot, handover)) => Ok((
@@ -343,9 +345,17 @@ impl SlotScheduler {
         }
     }
 
-    fn bump_waiting(&self, delta: isize) {
-        if let Ok(mut state) = self.state.lock() {
-            state.waiting = state.waiting.saturating_add_signed(delta);
+    fn join_queue(&self, session: Option<&str>) {
+        if let (Ok(mut state), Some(session)) = (self.state.lock(), session) {
+            state.waiting.push(session.to_string());
+        }
+    }
+
+    fn leave_queue(&self, session: Option<&str>) {
+        if let (Ok(mut state), Some(session)) = (self.state.lock(), session) {
+            if let Some(position) = state.waiting.iter().position(|id| id == session) {
+                state.waiting.remove(position);
+            }
         }
     }
 
@@ -498,7 +508,7 @@ impl SlotScheduler {
         let Ok(state) = self.state.lock() else {
             return (HashMap::new(), 0);
         };
-        (state.holders.clone(), state.waiting)
+        (state.holders.clone(), state.waiting.len())
     }
 
     /// The sessions whose caches are on disk, oldest first.
@@ -532,7 +542,8 @@ impl SlotScheduler {
                     busy: state.busy.contains_key(slot),
                 })
                 .collect(),
-            waiting: state.waiting,
+            waiting: state.waiting.len(),
+            waiting_sessions: state.waiting.clone(),
             cache_to_disk: self.config.cache_to_disk,
             cache_bytes: state.disk.iter().filter_map(|entry| entry.bytes).sum(),
         }
@@ -545,7 +556,10 @@ pub struct SlotSchedulerView {
     pub agent_slots: Vec<u32>,
     pub aux_slot: Option<u32>,
     pub slots: Vec<SlotView>,
+    /// How many wait, and which conversations they are.
     pub waiting: usize,
+    #[serde(default)]
+    pub waiting_sessions: Vec<String>,
     pub cache_to_disk: bool,
     pub cache_bytes: u64,
 }
