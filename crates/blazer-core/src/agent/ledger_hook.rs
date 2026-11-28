@@ -100,7 +100,11 @@ impl Agent {
             ),
         }
 
-        if ledger::active().is_some() {
+        // A call that went through a Blazer relay is already in the server's
+        // book. Writing it here too is the double count this whole design
+        // exists to avoid: one call, one line, and the line lives where the
+        // call was made.
+        if ledger::active().is_some() && !self.billed_by_relay {
             let provider = self.provider_id.clone().unwrap_or_else(|| "unknown".into());
             let model = self.model_name.clone().unwrap_or_else(|| "unknown".into());
             let usage = TokenUsage {
@@ -155,9 +159,6 @@ mod tests {
     use crate::agent::run_loop::native_loop_tests::ScriptedProvider;
     use blazer_common::ledger::Ledger;
 
-    /// The ledger switch is process-wide; two tests turning it on and off at
-    /// once would write into each other's directories.
-    static LEDGER_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn input(system: &str, messages: &[(&str, &str)]) -> ChatInput {
         ChatInput {
@@ -211,7 +212,7 @@ mod tests {
             .expect("agent builds");
         let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
 
-        let _switch = LEDGER_SWITCH.lock().await;
+        let _switch = ledger::activation_lock().lock().await;
         ledger::activate(ledger_dir.path());
         agent
             .run_with_images("go".into(), vec![])
@@ -276,7 +277,7 @@ mod tests {
             .expect("agent builds");
         let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
 
-        let _switch = LEDGER_SWITCH.lock().await;
+        let _switch = ledger::activation_lock().lock().await;
         ledger::activate(ledger_dir.path());
         agent
             .run_with_images("first".into(), vec![])
@@ -346,7 +347,7 @@ mod tests {
             .expect("agent builds");
         let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
 
-        let _switch = LEDGER_SWITCH.lock().await;
+        let _switch = ledger::activation_lock().lock().await;
         ledger::activate(ledger_dir.path());
         agent
             .run_with_images("go".into(), vec![])
@@ -367,6 +368,53 @@ mod tests {
             entries[0].parent_session.as_deref(),
             Some("parent-conversation"),
             "the parent travels on the line"
+        );
+    }
+
+    /// A call that went through a Blazer relay is booked by the relay, and this
+    /// process must not book it again: one call, one line. This is the rule the
+    /// whole single-book design rests on, so it is checked on a real turn.
+    #[tokio::test]
+    async fn a_relayed_call_is_not_booked_again_by_the_caller() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ledger_dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "done".into(),
+            },
+            StreamEvent::Done {
+                tokens_predicted: 10,
+                tokens_evaluated: 1000,
+                duration_ms: 1,
+                finish_reason: None,
+            },
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("relayed-session".into())
+            // This is the relay's own bookkeeping: it already wrote the line.
+            .billed_by_relay(true)
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        let _switch = ledger::activation_lock().lock().await;
+        ledger::activate(ledger_dir.path());
+        agent
+            .run_with_images("go".into(), vec![])
+            .await
+            .expect("turn completes");
+        ledger::deactivate();
+        drop(agent);
+        let _ = collector.await;
+
+        let entries = Ledger::new(ledger_dir.path()).read_all();
+        assert!(
+            entries.is_empty(),
+            "the relay's line is the only one: {entries:?}"
         );
     }
 }

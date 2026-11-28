@@ -582,6 +582,17 @@ fn read_files(files: &[PathBuf]) -> Vec<LedgerEntry> {
 
 static ACTIVE: RwLock<Option<Ledger>> = RwLock::new(None);
 
+/// Serializes tests that switch the process-wide ledger on and off. The switch
+/// is one global, so two tests merging their own locks still write into each
+/// other's directory (and one's `deactivate` silently stops the other).
+///
+/// Always present, not `#[cfg(test)]`: the tests that need it live in other
+/// crates, which cannot see this crate's test-only items.
+pub fn activation_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::const_new(()))
+}
+
 /// Turn the ledger on for this process.
 pub fn activate(dir: impl Into<PathBuf>) {
     if let Ok(mut active) = ACTIVE.write() {

@@ -46,6 +46,12 @@ pub(crate) struct OpenAiChatRequest {
     /// title, a recap, the web filter). Absent means a conversation.
     #[serde(default)]
     blazer_call_kind: Option<String>,
+    /// The conversation a sub-agent was launched from, when the caller is one.
+    /// The relay is the one that books this call, and it has none of the
+    /// caller's session files, so the parent travels with the request or not at
+    /// all. Blazer's own field: removed before anything goes upstream.
+    #[serde(default)]
+    blazer_session_parent: Option<String>,
     /// OpenAI tool definitions: [{"type":"function","function":{…}}]
     /// (the flat {name,description,parameters} shape is tolerated too).
     #[serde(default)]
@@ -186,6 +192,125 @@ struct OpenAiImageUrl {
     url: String,
 }
 
+/// What one relayed call ended with, gathered as the events go by.
+///
+/// The relay drains the provider stream down two different paths (the SSE one
+/// and the `stream: false` one), and both must book the call. Watching the
+/// channel itself — rather than either drain — is what makes this happen
+/// exactly once, whichever path the request took.
+#[derive(Default)]
+struct CallMeter {
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    latency_ms: Option<u64>,
+    /// Set when the provider said how long it took; otherwise the wall clock
+    /// from the first event to the last is used.
+    saw_done: bool,
+}
+
+impl CallMeter {
+    /// Fold one event in. `Done` carries the provider's own counts and ends
+    /// the billable part of the stream.
+    fn observe(&mut self, event: &StreamEvent) {
+        match event {
+            StreamEvent::CacheUsage { read, written } => {
+                // Absent stays absent: `None` is "the provider said nothing",
+                // which prices as a maximum rather than as a free call.
+                self.cached_input_tokens = *read;
+                self.cache_write_tokens = *written;
+            }
+            StreamEvent::Done {
+                tokens_predicted,
+                tokens_evaluated,
+                duration_ms,
+                ..
+            } => {
+                self.input_tokens = *tokens_evaluated as u64;
+                self.output_tokens = *tokens_predicted as u64;
+                if *duration_ms > 0 {
+                    self.latency_ms = Some(*duration_ms);
+                }
+                self.saw_done = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// The line for this call, or `None` when the provider never said what it
+    /// spent (an error before `Done`): a call with no numbers is not billed,
+    /// and a zero would be a lie in the book.
+    fn into_line(
+        self,
+        session_id: String,
+        parent_session: Option<String>,
+        provider: String,
+        model: String,
+        elapsed: std::time::Duration,
+    ) -> Option<crate::ledger_handler::RelayedCall> {
+        if !self.saw_done {
+            return None;
+        }
+        Some(crate::ledger_handler::RelayedCall {
+            session_id,
+            parent_session,
+            provider,
+            model,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            latency_ms: self.latency_ms.or_else(|| Some(elapsed.as_millis() as u64)),
+        })
+    }
+}
+
+/// Wrap a provider receiver so the call is booked once, as its stream ends.
+///
+/// The receiver is forwarded untouched — every event reaches the drain exactly
+/// as before — and the accounting happens on the last one. Without a session id
+/// nothing is booked: a request that does not say which conversation it belongs
+/// to is not one the book can attribute.
+fn booked_stream(
+    rx: mpsc::Receiver<StreamEvent>,
+    session_id: Option<String>,
+    parent_session: Option<String>,
+    provider: String,
+    model: String,
+) -> mpsc::Receiver<StreamEvent> {
+    let (tx, out) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let mut rx = rx;
+        let mut meter = CallMeter::default();
+        while let Some(event) = rx.recv().await {
+            let ended = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+            meter.observe(&event);
+            if tx.send(event).await.is_err() {
+                // The drain went away (the client hung up). Nothing left to
+                // deliver, but the call still happened and is still billed.
+                break;
+            }
+            if ended {
+                break;
+            }
+        }
+        if let Some(session_id) = session_id {
+            if let Some(line) = meter.into_line(
+                session_id,
+                parent_session,
+                provider,
+                model,
+                started.elapsed(),
+            ) {
+                crate::ledger_handler::book_relayed_call(line);
+            }
+        }
+    });
+    out
+}
+
 pub async fn relay_chat_completions(
     State(state): State<Arc<AppState>>,
     Json(request): Json<OpenAiChatRequest>,
@@ -205,23 +330,22 @@ pub async fn relay_chat_completions(
         return (StatusCode::BAD_REQUEST, "no messages").into_response();
     }
 
-    let (provider, request_options, limits, slot_handle) =
-        match resolve_relay_provider(
-            &state,
-            request.provider_id.as_deref(),
-            request.model.as_deref(),
-        )
-        .await
-        {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("backend unavailable: {error}"),
-                )
-                    .into_response();
-            }
-        };
+    let (provider, request_options, limits, slot_handle, resolved) = match resolve_relay_provider(
+        &state,
+        request.provider_id.as_deref(),
+        request.model.as_deref(),
+    )
+    .await
+    {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("backend unavailable: {error}"),
+            )
+                .into_response();
+        }
+    };
 
     let mut input = ChatInput {
         system,
@@ -265,6 +389,26 @@ pub async fn relay_chat_completions(
         None => provider,
     };
     let rx = stream_with_retry(provider, input, relay_backstop(limits)).await;
+    // Book this call in the server's ledger as it ends. The wrap is invisible
+    // downstream: every event reaches the drain untouched, and the accounting
+    // happens once, on the last one, whichever path drains it.
+    let rx = booked_stream(
+        rx,
+        request
+            .blazer_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+        request
+            .blazer_session_parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+        resolved.provider,
+        resolved.model,
+    );
 
     if aggregate {
         return aggregate_completion(rx).await;
@@ -334,6 +478,7 @@ async fn resolve_relay_provider(
         blazer_common::provider_options::JsonMap,
         StreamLimits,
         Option<SlotHandle>,
+        ResolvedPair,
     ),
     String,
 > {
@@ -364,7 +509,26 @@ async fn resolve_relay_provider(
         request_options,
         handle.config.stream_limits(),
         slot_handle,
+        // What the book needs to say WHO spent the money. The provider's id is
+        // the one a person configured; the model is the one the upstream call
+        // actually names (the config may carry a `provider/model` pair).
+        ResolvedPair {
+            provider: handle.id.clone(),
+            model: handle
+                .config
+                .api_model_name(&handle.id)
+                .or_else(|| handle.config.model_name.clone())
+                .unwrap_or_default(),
+        },
     ))
+}
+
+/// The `(provider, model)` a relayed call is really made against, used to price
+/// it in the book.
+#[derive(Clone, Debug)]
+struct ResolvedPair {
+    provider: String,
+    model: String,
 }
 
 /// What the relay needs to know to pin a request to a slot: the provider's id,
@@ -441,7 +605,10 @@ fn blazer_slot_fields(request: &OpenAiChatRequest) -> (Option<String>, CallKind)
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string);
-    (session, CallKind::parse(request.blazer_call_kind.as_deref()))
+    (
+        session,
+        CallKind::parse(request.blazer_call_kind.as_deref()),
+    )
 }
 
 /// The reasoning effort a relay request asked for.
@@ -1977,6 +2144,40 @@ mod tests {
         assert_eq!(kind, CallKind::Aux);
     }
 
+    /// The parent a sub-agent names is Blazer's field too: typed, so it never
+    /// falls into `extra` and never reaches the provider.
+    #[test]
+    fn the_parent_session_is_a_typed_blazer_field_and_not_an_upstream_key() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hola"}],
+            "provider_id": "local",
+            "blazer_session_id": "sub-1",
+            "blazer_session_parent": "parent-1",
+        }))
+        .expect("a Blazer client's request parses");
+        assert_eq!(
+            request.blazer_session_parent.as_deref(),
+            Some("parent-1"),
+            "typed, so the provider never sees it"
+        );
+        assert!(
+            !request.extra.contains_key("blazer_session_parent"),
+            "the parent must not travel upstream: {:?}",
+            request.extra
+        );
+    }
+
+    /// A request from anything that is not Blazer's own client carries no
+    /// parent, and that is not an error.
+    #[test]
+    fn a_request_without_a_parent_is_a_top_level_conversation() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hola"}],
+        }))
+        .expect("parses");
+        assert_eq!(request.blazer_session_parent, None);
+    }
+
     /// A request from anything that is not Blazer's own client: no session, and
     /// treated as a conversation — never demoted to the aux slot, where its
     /// cache would be thrown away.
@@ -2206,6 +2407,175 @@ mod tests {
         let backstop = relay_backstop(limits);
         assert!(backstop.first_byte > limits.first_byte);
         assert!(backstop.silence > limits.silence);
+    }
+
+    // ── What the relay books ────────────────────────────────────────────────
+
+    fn done(predicted: usize, evaluated: usize) -> StreamEvent {
+        StreamEvent::Done {
+            tokens_predicted: predicted,
+            tokens_evaluated: evaluated,
+            duration_ms: 900,
+            finish_reason: None,
+        }
+    }
+
+    #[test]
+    fn the_meter_takes_the_providers_own_numbers() {
+        let mut meter = CallMeter::default();
+        meter.observe(&StreamEvent::Token {
+            content: "hola".into(),
+        });
+        meter.observe(&StreamEvent::CacheUsage {
+            read: Some(2_000),
+            written: Some(10),
+        });
+        meter.observe(&done(200, 27_391));
+        let line = meter
+            .into_line(
+                "sess-7".into(),
+                None,
+                "prima".into(),
+                "mimo".into(),
+                std::time::Duration::from_millis(5),
+            )
+            .expect("a finished call is booked");
+        assert_eq!((line.input_tokens, line.output_tokens), (27_391, 200));
+        assert_eq!(line.cached_input_tokens, Some(2_000));
+        assert_eq!(line.cache_write_tokens, Some(10));
+        assert_eq!(
+            line.latency_ms,
+            Some(900),
+            "the provider's duration wins over the wall clock"
+        );
+    }
+
+    /// No `Done` means nobody said what the call spent (it failed first). A
+    /// zero in the book would read as a free call, so nothing is written.
+    #[test]
+    fn a_call_that_never_finished_is_not_booked() {
+        let mut meter = CallMeter::default();
+        meter.observe(&StreamEvent::Token {
+            content: "hola".into(),
+        });
+        meter.observe(&StreamEvent::Error {
+            message: "upstream died".into(),
+        });
+        assert!(meter
+            .into_line(
+                "sess-7".into(),
+                None,
+                "p".into(),
+                "m".into(),
+                std::time::Duration::from_millis(5)
+            )
+            .is_none());
+    }
+
+    /// A provider that says nothing about the cache leaves it unknown: absent
+    /// prices as a maximum, zero would price as free.
+    #[test]
+    fn a_provider_that_says_nothing_about_the_cache_leaves_it_unknown() {
+        let mut meter = CallMeter::default();
+        meter.observe(&done(10, 1000));
+        let line = meter
+            .into_line(
+                "sess-7".into(),
+                None,
+                "local".into(),
+                "ornith".into(),
+                std::time::Duration::from_millis(5),
+            )
+            .expect("booked");
+        assert_eq!(line.cached_input_tokens, None);
+        assert_eq!(line.cache_write_tokens, None);
+    }
+
+    /// The whole path with a real drain in the middle: a provider stream goes in
+    /// one end and comes out the other unchanged, and the call lands in the
+    /// ledger once with its parent.
+    #[tokio::test]
+    async fn a_streamed_call_is_booked_once_with_the_parent_it_named() {
+        // The ledger switch is process-wide, and so is this lock: another
+        // module's test must not deactivate it mid-write.
+        let _guard = blazer_common::ledger::activation_lock().lock().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        blazer_common::ledger::activate(dir.path());
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(StreamEvent::Token {
+            content: "hola".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(StreamEvent::CacheUsage {
+            read: Some(2_000),
+            written: None,
+        })
+        .await
+        .unwrap();
+        tx.send(done(200, 27_391)).await.unwrap();
+        drop(tx);
+
+        let mut booked = booked_stream(
+            rx,
+            Some("sub-1".into()),
+            Some("parent-1".into()),
+            "prima".into(),
+            "mimo".into(),
+        );
+        // What the drain sees: exactly the same events, in order.
+        let mut seen = Vec::new();
+        while let Some(event) = booked.recv().await {
+            seen.push(match event {
+                StreamEvent::Token { content } => format!("token:{content}"),
+                StreamEvent::CacheUsage { .. } => "cache".to_string(),
+                StreamEvent::Done { .. } => "done".to_string(),
+                other => format!("{other:?}"),
+            });
+        }
+        assert_eq!(seen, vec!["token:hola", "cache", "done"]);
+
+        // The book gets it once, when the stream has been drained.
+        let mut entries = Vec::new();
+        for _ in 0..50 {
+            entries = blazer_common::ledger::Ledger::new(dir.path()).read_all();
+            if !entries.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        blazer_common::ledger::deactivate();
+        assert_eq!(entries.len(), 1, "one call, one line: {entries:?}");
+        let entry = &entries[0];
+        assert_eq!(entry.surface, "tui");
+        assert_eq!(entry.session_id, "sub-1");
+        assert_eq!(entry.parent_session.as_deref(), Some("parent-1"));
+        assert!(entry.subagent);
+        assert_eq!((entry.input_tokens, entry.output_tokens), (27_391, 200));
+    }
+
+    /// A request that names no conversation cannot be attributed, so it is not
+    /// booked — and the events still flow, exactly as before.
+    #[tokio::test]
+    async fn a_stream_without_a_session_is_passed_through_and_not_booked() {
+        let _guard = blazer_common::ledger::activation_lock().lock().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        blazer_common::ledger::activate(dir.path());
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(done(10, 100)).await.unwrap();
+        drop(tx);
+
+        let mut passed = booked_stream(rx, None, None, "p".into(), "m".into());
+        while passed.recv().await.is_some() {}
+        // Give the task the same chance as above before looking.
+        for _ in 0..20 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let entries = blazer_common::ledger::Ledger::new(dir.path()).read_all();
+        blazer_common::ledger::deactivate();
+        assert!(entries.is_empty(), "{entries:?}");
     }
 
     /// `provider_id` is a typed routing field, not an opaque key that would

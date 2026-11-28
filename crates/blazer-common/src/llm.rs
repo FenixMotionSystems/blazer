@@ -492,6 +492,12 @@ pub struct ChatInput {
     /// one-shot (worth nothing). Read by whatever pins slots; harmless to every
     /// provider that has none.
     pub slot_call_kind: CallKind,
+    /// The conversation a sub-agent was launched from, when this request is a
+    /// sub-agent's. Travels with the request because the relay that books the
+    /// call has none of this machine's session files: without it, «what did this
+    /// task cost» cannot add the child's calls to its parent. Only ever sent to
+    /// a Blazer relay (see `ProviderConfig::blazer_relay`).
+    pub session_parent: Option<String>,
     /// How much image data this REQUEST may carry. `None` uses the defaults
     /// (8 images, 8 MB). Per-request by nature: the agent loop lowers it while
     /// retrying a 413 and may remember a smaller effective ceiling for the
@@ -714,6 +720,20 @@ pub struct ProviderConfig {
     /// child agent running on a provider this host cannot describe itself.
     /// `None` lets the local catalog resolve it as before.
     pub context_window_tokens: Option<usize>,
+    /// This client talks to a `blazer-server` relay rather than to a provider.
+    ///
+    /// Two things follow, and both are about who owns a model call:
+    ///
+    /// * The relay books every call it makes, so a caller here must NOT write
+    ///   its own ledger line: the same call in two books is the double count
+    ///   this flag exists to prevent.
+    /// * The request may carry Blazer's own fields (`blazer_session_id`,
+    ///   `blazer_session_parent`). Sent to a real provider they would be
+    ///   unknown keys, and a strict one refuses the turn.
+    ///
+    /// `false` for every provider a person configures: a direct call is booked
+    /// by whoever made it, as it always was.
+    pub blazer_relay: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -2313,6 +2333,9 @@ impl Default for ProviderConfig {
             stream_limits: crate::stream_guard::StreamLimits::default(),
             max_request_image_bytes: None,
             context_window_tokens: None,
+            // A provider someone configured is a real one: its calls are booked
+            // by whoever made them, and no Blazer-only field goes on the wire.
+            blazer_relay: false,
         }
     }
 }
@@ -2558,6 +2581,8 @@ pub fn server_relay_provider_config(
         // The relay enforces the real provider's limits and says which one
         // tripped; this client only bounds a relay that is itself dead.
         stream_limits: crate::stream_guard::StreamLimits::BEHIND_RELAY,
+        // The relay books this call, so this process must not book it too.
+        blazer_relay: true,
         ..ProviderConfig::default()
     })
 }
@@ -3689,6 +3714,9 @@ impl LlmProvider for OpenAiCompatClient {
         // out of `self` before the spawn: the task must not borrow the client.
         let preserve_reasoning = self.config.preserve_reasoning;
         let stream_limits = self.config.stream_limits;
+        // Whether this endpoint is Blazer's own relay, which books the call and
+        // is the only peer that understands Blazer's own request fields.
+        let blazer_relay = self.config.blazer_relay;
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -3890,6 +3918,20 @@ impl LlmProvider for OpenAiCompatClient {
                     // conversation out of the slot its KV cache lives in.
                     if let Some(id_slot) = input.id_slot {
                         body["id_slot"] = serde_json::json!(id_slot);
+                    }
+                    // Blazer's own fields go to a Blazer relay and nowhere else:
+                    // a real provider would see unknown keys, and a strict one
+                    // refuses the whole turn. The relay books this call and is
+                    // the only thing that needs the parent conversation.
+                    if blazer_relay {
+                        if let Some(parent) = input
+                            .session_parent
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            body["blazer_session_parent"] = serde_json::json!(parent);
+                        }
                     }
                     Ok(body)
                 };

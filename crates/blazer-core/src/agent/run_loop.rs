@@ -744,6 +744,14 @@ impl Agent {
                     // server's scheduler), never from inside the agent loop.
                     id_slot: None,
                     slot_call_kind: blazer_common::llm::CallKind::Session,
+                    // A sub-agent's turn names the conversation it was launched
+                    // from: a relay books the call and has none of this
+                    // machine's session files. Sent only to a relay (see
+                    // `ProviderConfig::blazer_relay`).
+                    session_parent: self
+                        .is_subagent
+                        .then(|| self.coordinator_session_id.clone())
+                        .flatten(),
                 };
                 last_image_report = input.apply_image_request_limits();
                 let text_bytes: u64 = input.system.len() as u64

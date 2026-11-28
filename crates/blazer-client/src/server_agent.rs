@@ -303,7 +303,7 @@ pub(crate) fn relay_client(
     provider_id: Option<&str>,
     model: &str,
 ) -> Result<ProviderConfig, String> {
-    relay_client_for(server_url, token, provider_id, model, None)
+    relay_client_for(server_url, token, provider_id, model, None, None)
 }
 
 /// The relay client for a CONVERSATION: it also names the session, which is how
@@ -319,6 +319,7 @@ pub(crate) fn relay_client_for(
     provider_id: Option<&str>,
     model: &str,
     session_id: Option<&str>,
+    parent_session: Option<&str>,
 ) -> Result<ProviderConfig, String> {
     let mut config =
         llm::server_relay_provider_config(server_url, model).map_err(|error| error.to_string())?;
@@ -338,6 +339,16 @@ pub(crate) fn relay_client_for(
         extra.insert(
             "blazer_call_kind".into(),
             serde_json::Value::String("session".into()),
+        );
+    }
+    // A sub-agent's calls are booked by the relay under this session; the
+    // conversation it was launched from travels too, because the relay has none
+    // of this machine's session files and «what did this task cost» needs the
+    // parent to add them up.
+    if let Some(parent) = parent_session.map(str::trim).filter(|id| !id.is_empty()) {
+        extra.insert(
+            "blazer_session_parent".into(),
+            serde_json::Value::String(parent.to_string()),
         );
     }
     if !extra.is_empty() {
@@ -531,24 +542,54 @@ mod tests {
             Some("local"),
             "inkling",
             Some("sess-7"),
+            None,
         )
         .unwrap();
         let extra = config.extra_body.as_ref().expect("a body with the session");
         assert_eq!(extra["blazer_session_id"], "sess-7");
         assert_eq!(extra["blazer_call_kind"], "session");
         assert_eq!(extra["provider_id"], "local", "the provider still travels");
+        assert!(
+            extra.get("blazer_session_parent").is_none(),
+            "a top-level conversation has no parent to name"
+        );
+    }
+
+    /// A sub-agent's turn names the conversation it was launched from: the
+    /// relay books the call, and it has none of this machine's session files.
+    #[test]
+    fn a_subagents_relay_client_names_the_conversation_that_launched_it() {
+        let config = relay_client_for(
+            "http://127.0.0.1:1",
+            Some("t0k"),
+            Some("local"),
+            "inkling",
+            Some("sub-1"),
+            Some("parent-1"),
+        )
+        .unwrap();
+        let extra = config.extra_body.as_ref().expect("a body with the session");
+        assert_eq!(extra["blazer_session_id"], "sub-1");
+        assert_eq!(extra["blazer_session_parent"], "parent-1");
     }
 
     /// A caller with no session (a child without one, an older path) sends what
     /// it always sent: the provider and nothing about slots.
     #[test]
     fn a_relay_client_without_a_session_says_nothing_about_slots() {
-        let config =
-            relay_client_for("http://127.0.0.1:1", Some("t0k"), Some("local"), "inkling", None)
-                .unwrap();
+        let config = relay_client_for(
+            "http://127.0.0.1:1",
+            Some("t0k"),
+            Some("local"),
+            "inkling",
+            None,
+            None,
+        )
+        .unwrap();
         let extra = config.extra_body.as_ref().expect("the provider is still named");
         assert!(extra.get("blazer_session_id").is_none());
         assert!(extra.get("blazer_call_kind").is_none());
+        assert!(extra.get("blazer_session_parent").is_none());
     }
 
     #[test]

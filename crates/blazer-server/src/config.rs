@@ -1000,6 +1000,9 @@ impl LlmConfig {
                         .with_overrides(self.first_byte_timeout_secs, self.silence_timeout_secs),
                     max_request_image_bytes: self.max_request_image_bytes,
                     context_window_tokens: Some(self.context_size_for_active_model() as usize),
+                    // A provider this server was configured with is a real one:
+                    // it books nothing, and no Blazer-only field goes upstream.
+                    blazer_relay: false,
                 };
             }
         }
@@ -1025,6 +1028,8 @@ impl LlmConfig {
             stream_limits: self.stream_limits(),
             max_request_image_bytes: self.max_request_image_bytes,
             context_window_tokens: Some(self.context_size_for_active_model() as usize),
+            // This server calls the provider itself; it is not behind a relay.
+            blazer_relay: false,
         }
     }
 

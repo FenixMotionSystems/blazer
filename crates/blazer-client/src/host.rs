@@ -2436,7 +2436,11 @@ impl Host {
         // direct mode both are `None` and nothing changes.
         builder = builder
             .server_tool_base_url(resolved.server_tool_base_url.clone())
-            .server_auth_token(resolved.server_auth_token.clone());
+            .server_auth_token(resolved.server_auth_token.clone())
+            // Server mode models its calls through the relay, and the relay is
+            // what books them: this process must not write its own line for the
+            // same call. Direct mode books locally, as always.
+            .billed_by_relay(resolved.connection == "server");
         // A profile is a base agent plus prompt/limit overrides, applied with
         // the same builder calls the TUI uses. The explicit mode wins after
         // it, exactly like `/mode`.

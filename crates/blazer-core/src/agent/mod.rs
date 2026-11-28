@@ -329,6 +329,9 @@ pub struct Agent {
     // Model/provider metadata for JSONL persistence
     model_name: Option<String>,
     provider_id: Option<String>,
+    /// The provider is a `blazer-server` relay, which books every call it
+    /// makes: this agent must not book it again (see `record_call`).
+    billed_by_relay: bool,
     /// What the loop remembers between calls to explain a lost cache.
     cache_trace: ledger_hook::CacheTrace,
     native_vision_supported: Option<bool>,
@@ -3947,6 +3950,12 @@ impl Agent {
             // or made directly, and whatever reserves slots decides there.
             id_slot: None,
             slot_call_kind: blazer_common::llm::CallKind::Session,
+            // A compaction run from a sub-agent belongs to the conversation
+            // that launched it, and a relay books it with that parent.
+            session_parent: self
+                .is_subagent
+                .then(|| self.coordinator_session_id.clone())
+                .flatten(),
         }
     }
 
@@ -4930,6 +4939,9 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // The child reaches the model through the same door the parent
+            // does: if that door books the call, the child must not.
+            .billed_by_relay(self.billed_by_relay)
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .resolved_runtime(&runtime)
@@ -5482,6 +5494,9 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // The child reaches the model through the same door the parent
+            // does: if that door books the call, the child must not.
+            .billed_by_relay(self.billed_by_relay)
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(&agent_type)
             .resolved_runtime(&runtime)
@@ -6531,6 +6546,9 @@ impl Agent {
             .workspace_dir(workspace.clone())
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // The child reaches the model through the same door the parent
+            // does: if that door books the call, the child must not.
+            .billed_by_relay(self.billed_by_relay)
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .resolved_runtime(&runtime)

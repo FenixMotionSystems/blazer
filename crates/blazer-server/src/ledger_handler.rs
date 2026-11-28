@@ -13,7 +13,8 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use blazer_common::ledger::{self, Ledger, LedgerEntry};
+use blazer_common::cost::TokenUsage;
+use blazer_common::ledger::{self, CostSource, Ledger, LedgerEntry, Modality};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -136,6 +137,77 @@ pub(crate) async fn ledger_handler(
             .await
             .unwrap_or_else(|_| json!({ "enabled": false, "entries": [], "truncated": false }));
     Json(body)
+}
+
+/// What one relayed call finished with: the numbers a ledger line needs. The
+/// relay builds it as the stream ends and hands it to [`book_relayed_call`].
+pub(crate) struct RelayedCall {
+    pub session_id: String,
+    pub parent_session: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub latency_ms: Option<u64>,
+}
+
+impl RelayedCall {
+    /// The ledger line for this call, priced at this moment. Pure but for the
+    /// price lookup, so the shape can be checked without a server.
+    pub(crate) fn entry(
+        &self,
+        price: impl Fn(&str, &str, &TokenUsage) -> (Option<f64>, CostSource),
+    ) -> LedgerEntry {
+        let usage = TokenUsage {
+            input: self.input_tokens,
+            output: self.output_tokens,
+            cached_input: self.cached_input_tokens,
+            cache_write_input: self.cache_write_tokens,
+        };
+        let (cost_usd, cost_source) = price(&self.provider, &self.model, &usage);
+        LedgerEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            ts: chrono::Utc::now().to_rfc3339(),
+            // The call came from a local surface through this server's relay.
+            // Every surface that models its own calls server-side (the web, the
+            // coder) books from its own loop, so `tui` here is exact: it is the
+            // one that arrives through this door.
+            surface: "tui".into(),
+            session_id: self.session_id.clone(),
+            subagent: self.parent_session.is_some(),
+            parent_session: self.parent_session.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            modality: Modality::Llm,
+            units: None,
+            unit: None,
+            endpoint: None,
+            input_tokens: self.input_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            output_tokens: self.output_tokens,
+            latency_ms: self.latency_ms,
+            cost_usd,
+            cost_source,
+            cache: None,
+        }
+    }
+}
+
+/// Book one call the relay just made. Does nothing when this server has no
+/// ledger: the same rule as everywhere else, so a test or a bare server writes
+/// nothing.
+pub(crate) fn book_relayed_call(call: RelayedCall) {
+    let Some(ledger) = ledger::active() else {
+        return;
+    };
+    let entry =
+        call.entry(|provider, model, usage| ledger::price_call_in(None, provider, model, usage));
+    if let Err(error) = ledger.append(&entry) {
+        tracing::warn!(target: "blazer::ledger", %error, "could not book a relayed call");
+    }
 }
 
 /// What one session has cost so far: the web shows it next to the model.
@@ -350,5 +422,83 @@ mod tests {
         assert_eq!(answer["enabled"], true);
         assert_eq!(answer["entries"].as_array().unwrap().len(), 3);
         assert_eq!(answer["truncated"], false);
+    }
+
+    // ---- what the relay books -------------------------------------------
+
+    fn relayed(parent: Option<&str>) -> RelayedCall {
+        RelayedCall {
+            session_id: "sess-7".into(),
+            parent_session: parent.map(str::to_string),
+            provider: "prima".into(),
+            model: "mimo".into(),
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cached_input_tokens: Some(900),
+            cache_write_tokens: None,
+            latency_ms: Some(1_200),
+        }
+    }
+
+    /// The exact rate card the test prices with: a known split, so the figure
+    /// is the bill and not a maximum.
+    fn flat_rates(_provider: &str, _model: &str, _usage: &TokenUsage) -> (Option<f64>, CostSource) {
+        (Some(0.25), CostSource::Computed)
+    }
+
+    /// A call that goes through the relay is a line in this server's book, with
+    /// the surface the ledger expects and the session the caller named.
+    #[test]
+    fn a_relayed_call_becomes_a_line_in_the_servers_book() {
+        let entry = relayed(None).entry(flat_rates);
+        assert_eq!(entry.surface, "tui");
+        assert_eq!(entry.session_id, "sess-7");
+        assert_eq!(entry.modality, Modality::Llm);
+        assert_eq!(entry.cost_usd, Some(0.25));
+        assert_eq!(entry.cost_source, CostSource::Computed);
+        assert_eq!(
+            (entry.input_tokens, entry.output_tokens),
+            (1_000, 100),
+            "the provider's own numbers, not a count of the chunks"
+        );
+        assert_eq!(entry.cached_input_tokens, Some(900));
+        assert!(!entry.subagent);
+        assert_eq!(entry.parent_session, None);
+    }
+
+    /// A sub-agent's relayed call keeps the parent the caller sent: the server
+    /// has none of that machine's session files.
+    #[test]
+    fn a_relayed_subagent_call_keeps_the_parent_the_caller_named() {
+        let entry = relayed(Some("parent-1")).entry(flat_rates);
+        assert!(entry.subagent);
+        assert_eq!(entry.parent_session.as_deref(), Some("parent-1"));
+        assert_eq!(
+            entry.session_id, "sess-7",
+            "its own session, not the parent's"
+        );
+    }
+
+    /// Two different calls through the relay are two lines. (The same call
+    /// cannot arrive twice: each request is booked once, where it ends.)
+    #[test]
+    fn two_relayed_calls_are_two_different_lines() {
+        let first = relayed(None).entry(flat_rates);
+        let second = relayed(None).entry(flat_rates);
+        assert_ne!(first.id, second.id, "each call gets its own id");
+    }
+
+    /// Booking with no ledger on writes nothing at all — the rule every other
+    /// surface follows, so a test or a bare server touches no disk.
+    #[test]
+    fn booking_with_no_ledger_active_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // The switch is process-wide: hold the shared lock, or another module's
+        // test turns the ledger on under us.
+        let _switch = futures::executor::block_on(ledger::activation_lock().lock());
+        ledger::deactivate();
+        book_relayed_call(relayed(None));
+        assert!(Ledger::new(dir.path()).read_all().is_empty());
+        assert!(ledger::active().is_none());
     }
 }

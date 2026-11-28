@@ -1785,13 +1785,22 @@ impl App {
             // The session travels too, so the server keeps this turn in the
             // llama-server slot that holds the conversation's KV cache. It is
             // Blazer's own field: the server reads it and never forwards it to
-            // the provider.
+            // the provider. A sub-agent panel also names the conversation it was
+            // launched from, because the server books those calls and has none
+            // of this machine's session files.
+            let parent_session = self
+                .active_session_id
+                .as_deref()
+                .and_then(|key| self.sessions.get(key))
+                .and_then(|state| state.launched_in_conversation.clone())
+                .filter(|parent| parent != &session_id);
             match crate::server_agent::relay_client_for(
                 &llm.endpoint,
                 llm.api_key.as_deref(),
                 provider_id.as_deref(),
                 &llm.model,
                 Some(session_id.as_str()),
+                parent_session.as_deref(),
             ) {
                 Ok(config) => config,
                 Err(err) => {
@@ -1998,6 +2007,10 @@ impl App {
             } else {
                 self.direct_provider_catalog_snapshot()
             })
+            // In server mode the call goes through the relay, and the relay is
+            // what books it. This process writing its own line for the same
+            // call is precisely the double count to avoid.
+            .billed_by_relay(connection_mode == "server")
             .native_vision_supported(native_vision_supported)
             .tool_mode(tool_mode)
             // The commit co-author line: this session's own answer (encargo

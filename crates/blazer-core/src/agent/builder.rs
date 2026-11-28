@@ -85,6 +85,9 @@ pub struct AgentBuilder {
     cancel_token: Option<CancellationToken>,
     model_name: Option<String>,
     provider_id: Option<String>,
+    /// True when the provider is a `blazer-server` relay: it books the call, so
+    /// this agent must not.
+    billed_by_relay: bool,
     native_vision_supported: Option<bool>,
     user_generation: Option<UserAgentGenerationConfig>,
     search_keys: crate::tools::web::SearchKeys,
@@ -138,6 +141,7 @@ impl AgentBuilder {
             cancel_token: None,
             model_name: None,
             provider_id: None,
+            billed_by_relay: false,
             native_vision_supported: None,
             user_generation: None,
             search_keys: crate::tools::web::SearchKeys::new(),
@@ -160,6 +164,14 @@ impl AgentBuilder {
 
     pub fn provider_id(mut self, id: String) -> Self {
         self.provider_id = Some(id);
+        self
+    }
+
+    /// Set when this agent's provider is a `blazer-server` relay, which books
+    /// every call it makes. The agent then keeps its own ledger line out, so
+    /// the same call is not counted twice.
+    pub fn billed_by_relay(mut self, yes: bool) -> Self {
+        self.billed_by_relay = yes;
         self
     }
 
@@ -598,6 +610,7 @@ impl AgentBuilder {
             cancel_token,
             model_name,
             provider_id,
+            billed_by_relay,
             native_vision_supported,
             user_generation,
             search_keys,
@@ -1306,6 +1319,7 @@ impl AgentBuilder {
             swarm_context: None,
             model_name,
             provider_id,
+            billed_by_relay,
             native_vision_supported,
             history_len_at_turn_start: 0,
             native_turn_tail: Vec::new(),
