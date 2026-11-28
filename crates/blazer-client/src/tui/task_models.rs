@@ -21,6 +21,10 @@ pub enum TaskSlot {
     /// "Where you left off" cards. A background task: runs on the model the
     /// person picked here, or on a safe default, or not at all.
     Recap,
+    /// The `auto`-mode reviewer (P4): which model judges High-risk actions.
+    /// Direct mode dials its provider's `/v1/systemone`; server mode posts to
+    /// the server's `decision` route (`/api/decision`).
+    Decision,
     /// Not a task: the pair a NEW session inherits. In direct mode this is the
     /// `[connection]` default; in server mode the row is prepared locally and
     /// reported as not yet written to the server.
@@ -28,11 +32,12 @@ pub enum TaskSlot {
 }
 
 impl TaskSlot {
-    pub const ALL: [TaskSlot; 5] = [
+    pub const ALL: [TaskSlot; 6] = [
         TaskSlot::Title,
         TaskSlot::WebFilter,
         TaskSlot::Vision,
         TaskSlot::Recap,
+        TaskSlot::Decision,
         TaskSlot::Default,
     ];
 
@@ -42,6 +47,7 @@ impl TaskSlot {
             TaskSlot::WebFilter => "web_filter",
             TaskSlot::Vision => "vision",
             TaskSlot::Recap => "recap",
+            TaskSlot::Decision => "decision",
             TaskSlot::Default => "default",
         }
     }
@@ -519,6 +525,17 @@ mod tests {
             assert_eq!(TaskSlot::from_str(slot.as_str()), Some(slot));
         }
         assert_eq!(TaskSlot::from_str("compaction"), None);
+    }
+
+    #[test]
+    fn the_decision_task_resolves_by_its_key() {
+        // The auto-mode reviewer is one more task row («Revisor del modo
+        // auto»), stored under the same key the server's decision route goes
+        // by. Without the slot there is no row and no `[workloads] decision`.
+        assert_eq!(
+            TaskSlot::from_str("decision").map(|slot| slot.as_str()),
+            Some("decision")
+        );
     }
 
     #[test]

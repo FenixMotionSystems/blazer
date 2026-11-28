@@ -589,9 +589,38 @@ impl App {
         server_url: &str,
         oracle_provider_id: Option<&str>,
     ) -> std::result::Result<ServerBackendStateView, String> {
+        Self::post_server_routes(
+            server_url,
+            Some(oracle_provider_id.unwrap_or("")),
+            None,
+            None,
+        )
+    }
+
+    /// Set the `auto`-mode reviewer's route on the server (`/models`' decision
+    /// row, server mode). An empty provider clears it — the same shape as the
+    /// oracle route — and the server then has no reviewer.
+    pub(super) fn update_server_decision_route(
+        provider_id: &str,
+        model: Option<&str>,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        Self::post_server_routes(&Self::resolved_server_url(), None, Some(provider_id), model)
+    }
+
+    /// The one `POST /api/backend/routes` behind both route setters. Each
+    /// argument that is `Some` goes on the wire; a cleared route is the empty
+    /// string, which is what the server reads as "no route".
+    fn post_server_routes(
+        server_url: &str,
+        oracle_provider_id: Option<&str>,
+        decision_provider_id: Option<&str>,
+        decision_model: Option<&str>,
+    ) -> std::result::Result<ServerBackendStateView, String> {
         let lang = i18n::resolve_lang();
         let base = Self::server_http_base_url(server_url);
         let oracle = oracle_provider_id.map(str::to_string);
+        let decision = decision_provider_id.map(str::to_string);
+        let decision_model = decision_model.map(str::to_string);
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
                 let mut payload = serde_json::Map::new();
@@ -600,10 +629,21 @@ impl App {
                         "oracleProviderId".to_string(),
                         serde_json::Value::String(id),
                     );
-                } else {
+                }
+                if let Some(id) = decision {
                     payload.insert(
-                        "oracleProviderId".to_string(),
-                        serde_json::Value::String(String::new()),
+                        "decisionProviderId".to_string(),
+                        serde_json::Value::String(id.clone()),
+                    );
+                    // A cleared route clears the model with it: a model with no
+                    // provider is a route nobody can resolve.
+                    payload.insert(
+                        "decisionModel".to_string(),
+                        serde_json::Value::String(
+                            decision_model
+                                .filter(|model| !model.trim().is_empty())
+                                .unwrap_or_default(),
+                        ),
                     );
                 }
                 let res = Self::server_http_client()
@@ -1159,6 +1199,57 @@ impl App {
                 out
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod decision_route_tests {
+    use super::*;
+
+    /// The backend view of a server that has a decision route carries it with
+    /// its own keys, and the reviewer row of `/models` reads exactly those. A
+    /// server without one leaves both absent — and that absence is what keeps
+    /// `auto` at its pre-P4 behaviour.
+    #[test]
+    fn the_servers_decision_route_arrives_with_its_own_keys() {
+        let without: ServerBackendStateView = serde_json::from_str(
+            r#"{"activeProviderId": "alpha", "activeProviderLabel": "Alpha", "providers": []}"#,
+        )
+        .unwrap();
+        assert!(without.configured_decision_provider_id.is_none());
+        assert!(without.configured_decision_model.is_none());
+
+        let with: ServerBackendStateView = serde_json::from_str(
+            r#"{
+                "activeProviderId": "alpha",
+                "activeProviderLabel": "Alpha",
+                "configuredDecisionProviderId": "d1-decision",
+                "configuredDecisionModel": "d1-2B",
+                "routes": { "decision": { "route": "decision", "providerId": "d1-decision", "providerLabel": "D1", "model": "d1-2B" } },
+                "providers": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with.configured_decision_provider_id.as_deref(),
+            Some("d1-decision")
+        );
+        assert_eq!(with.configured_decision_model.as_deref(), Some("d1-2B"));
+        let route = with.routes.and_then(|routes| routes.decision).unwrap();
+        assert_eq!(route.provider_id, "d1-decision");
+        assert_eq!(route.model.as_deref(), Some("d1-2B"));
+    }
+
+    /// A server that predates P4 keeps deserializing: every field of the
+    /// decision row is optional, so an older payload is not an error.
+    #[test]
+    fn an_older_server_payload_still_parses() {
+        let state: ServerBackendStateView = serde_json::from_str(
+            r#"{"activeProviderId": "a", "activeProviderLabel": "A", "providers": []}"#,
+        )
+        .unwrap();
+        assert!(state.routes.is_none());
+        assert!(state.configured_decision_provider_id.is_none());
     }
 }
 

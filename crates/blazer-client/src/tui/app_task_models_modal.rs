@@ -144,6 +144,29 @@ impl App {
                 }
             }
         }
+        // Server mode: the decision row (the `auto`-mode reviewer) is the
+        // SERVER's route, so it opens on what the server reports rather than
+        // on a local `[workloads]` entry — that is where it is saved too, and
+        // the web's Routing edits the same row. A server with none shows
+        // «(heredado)», which means "no reviewer" and is written as such.
+        if is_server {
+            if let Some(row) = modal
+                .rows
+                .iter()
+                .position(|slot| *slot == TaskSlot::Decision)
+            {
+                if let Some(state) = self.server_backend_state.as_ref() {
+                    // Unconditionally: the server is the truth for this row, so
+                    // a stale local entry cannot be shown as if it were in
+                    // force — and then re-applied on save.
+                    modal.set_row(
+                        row,
+                        state.configured_decision_provider_id.as_deref(),
+                        state.configured_decision_model.as_deref(),
+                    );
+                }
+            }
+        }
         // The "Por defecto" row starts on the pair new sessions inherit now:
         // `[connection]` in direct mode, the server's current pair in server
         // mode (prepared locally, not written to the server).
@@ -361,6 +384,11 @@ impl App {
 
     /// Persist the modal's rows into `[workloads]`, replacing only the current
     /// mode's sub-table — the other mode's preferences are left untouched.
+    ///
+    /// In SERVER mode the decision row (the `auto`-mode reviewer) is not only a
+    /// local preference: the decision model runs on the server, so the choice
+    /// is written through to its route (the same route the web's Routing edits)
+    /// and a failure is reported instead of being hidden behind a saved file.
     fn save_task_models(&mut self) -> std::result::Result<String, String> {
         let (path, mut config) = Self::load_client_toml_for_write()?;
         let Some(AppModal::TaskModels(modal)) = self.modal.as_ref() else {
@@ -373,6 +401,11 @@ impl App {
         } else {
             all.direct = rows.direct;
         }
+        let decision_route = if modal.is_server {
+            Some(Self::decision_route_from_modal(modal))
+        } else {
+            None
+        };
         config.workloads = Some(all);
         apply_default_row(modal, &mut config);
         Self::save_client_toml(&path, &config)?;
@@ -380,7 +413,33 @@ impl App {
             self.connection_snapshot = connection;
             self.reset_session_model_caches();
         }
+        if let Some((provider, model)) = decision_route {
+            let updated = Self::update_server_decision_route(
+                provider.as_deref().unwrap_or(""),
+                model.as_deref(),
+            )?;
+            self.update_server_backend_cache(updated);
+        }
         Ok(path.display().to_string())
+    }
+
+    /// The decision row of the modal as `(provider, model)`, with `(heredado)`
+    /// and an empty model collapsed to "nothing chosen". The server reads an
+    /// empty provider as "no reviewer", which is exactly what the row means
+    /// when it inherits.
+    fn decision_route_from_modal(modal: &TaskModelsModal) -> (Option<String>, Option<String>) {
+        let Some(row) = modal
+            .rows
+            .iter()
+            .position(|slot| *slot == TaskSlot::Decision)
+        else {
+            return (None, None);
+        };
+        let provider = modal.provider_for(row);
+        match provider {
+            Some(provider) => (Some(provider), modal.selected_model_for(row)),
+            None => (None, None),
+        }
     }
 
     /// Type into the free-text model cell (only reachable for a provider with
@@ -395,15 +454,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::App;
 
     fn fixture_options() -> Vec<(Vec<String>, Vec<(String, Vec<String>)>)> {
         // Providers with NO cached model lists, so the model cell is free text
-        // in every row — the simplest state for these save/clear tests.
+        // in every row — the simplest state for these save/clear tests. One
+        // entry per row of the modal: título, filtro web, visión, recap, el
+        // revisor del modo auto y «Por defecto».
         vec![
             (vec!["(heredado)".to_string(), "local".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),
             (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string(), "local".to_string()], vec![]),
             (vec!["(heredado)".to_string(), "local".to_string()], vec![]),
         ]
     }
@@ -615,6 +678,114 @@ mod tests {
         assert_eq!(
             workloads.direct["web_filter"].model.as_deref(),
             Some("small-chat")
+        );
+    }
+
+    #[test]
+    fn the_decision_row_saves_under_the_decision_key() {
+        // The auto-mode reviewer is a task row like the title and the web
+        // filter: what it saves is `[workloads] decision`, the same key the
+        // server's decision route goes by.
+        let mut modal = TaskModelsModal::new(
+            false,
+            "configuración local de esta TUI".into(),
+            fixture_options(),
+        );
+        let row = modal
+            .rows
+            .iter()
+            .position(|slot| slot.as_str() == "decision")
+            .expect("the decision row exists");
+        modal.provider_index[row] = 1;
+        modal.model_text[row] = "d1-2B".into();
+
+        let workloads = workloads_from_modal(&modal);
+        assert_eq!(workloads.direct["decision"].model.as_deref(), Some("d1-2B"));
+    }
+
+    fn task_models_screen(app: &mut App) -> String {
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+        terminal
+            .draw(|frame| crate::tui::modals::render_task_models_modal(frame, app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn app_with_decision_row() -> App {
+        let mut app = App::default();
+        app.modal = Some(AppModal::TaskModels(TaskModelsModal::new(
+            false,
+            "configuración local de esta TUI".into(),
+            fixture_options(),
+        )));
+        if let Some(AppModal::TaskModels(modal)) = app.modal.as_mut() {
+            modal.selected = modal
+                .rows
+                .iter()
+                .position(|slot| slot.as_str() == "decision")
+                .expect("the decision row exists");
+        }
+        app
+    }
+
+    #[tokio::test]
+    async fn the_decision_row_says_revisor_del_modo_auto_in_spanish() {
+        let mut app = app_with_decision_row();
+        app.lang = crate::tui::i18n::lang_es();
+
+        let screen = task_models_screen(&mut app);
+        assert!(
+            screen.contains("Revisor del modo auto"),
+            "the row's Spanish name is on screen: {screen:?}"
+        );
+    }
+
+    /// The row collapses to "nothing chosen" exactly when it inherits: the
+    /// server reads an empty provider as "no reviewer", which is what
+    /// `(heredado)` means here.
+    #[test]
+    fn the_decision_row_clears_the_route_when_it_inherits() {
+        let mut modal = TaskModelsModal::new(true, "pidiendo a Aura".into(), fixture_options());
+        assert_eq!(App::decision_route_from_modal(&modal), (None, None));
+
+        let row = modal
+            .rows
+            .iter()
+            .position(|slot| *slot == TaskSlot::Decision)
+            .expect("the decision row exists");
+        modal.provider_index[row] = 1;
+        modal.model_text[row] = "d1-2B".into();
+        assert_eq!(
+            App::decision_route_from_modal(&modal),
+            (Some("local".to_string()), Some("d1-2B".to_string()))
+        );
+
+        modal.selected = row;
+        modal.clear_selected_row();
+        assert_eq!(
+            App::decision_route_from_modal(&modal),
+            (None, None),
+            "back to (heredado) clears the server's route too"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_decision_row_says_auto_mode_reviewer_in_english() {
+        let mut app = app_with_decision_row();
+        app.lang = crate::tui::i18n::lang_en();
+
+        let screen = task_models_screen(&mut app);
+        assert!(
+            screen.contains("auto-mode reviewer"),
+            "the row's English name is on screen: {screen:?}"
         );
     }
 }

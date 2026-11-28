@@ -398,6 +398,10 @@ pub struct ServerBackendRoutesView {
     /// Dedicated embeddings (RAG) route — absent when not configured.
     #[serde(default)]
     pub embeddings: Option<ServerBackendRouteView>,
+    /// Dedicated decision route (P4's auto-mode reviewer) — absent when not
+    /// configured; no chat fallback, exactly like embeddings.
+    #[serde(default)]
+    pub decision: Option<ServerBackendRouteView>,
 }
 
 #[derive(Clone, Deserialize, Debug)]
@@ -433,6 +437,17 @@ pub struct ServerBackendStateView {
     pub configured_ocr_model: Option<String>,
     #[serde(default)]
     pub configured_title_model: Option<String>,
+    /// The `auto`-mode reviewer's route (P4). `None` on a server with no
+    /// decision provider — which is also "no reviewer", the pre-P4 behaviour.
+    #[serde(default)]
+    pub configured_decision_provider_id: Option<String>,
+    #[serde(default)]
+    pub configured_decision_model: Option<String>,
+    /// The reviewer's block threshold in force on the server (`None` = the core
+    /// default). Server mode judges with this, so the TUI cannot apply a
+    /// different bar than the server it is talking to.
+    #[serde(default)]
+    pub decision_threshold: Option<f64>,
     #[serde(default)]
     pub routes: Option<ServerBackendRoutesView>,
     pub providers: Vec<ServerBackendProviderView>,

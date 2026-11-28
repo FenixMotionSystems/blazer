@@ -30,20 +30,25 @@ pub enum RiskLevel {
 }
 
 /// What a permission mode does with a risk level. `Reject` is a hard refusal;
-/// `Ask` needs a person; `Pass` runs without asking.
+/// `Ask` needs a person; `Pass` runs without asking; `Review` hands the call
+/// to the `auto`-mode reviewer (P4), whose verdict decides — with no reviewer
+/// configured it behaves exactly like `Pass`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Pass,
     Ask,
     Reject,
+    Review,
 }
 
 /// The matrix in `2026-11-13-tabla-de-permisos-y-modos.md`, one row per level.
 ///
-/// `auto` (BypassPermissions) has no reviewer yet: that is P4. Until it exists,
-/// `High` passes in `auto` as it does today and `Critical` asks the person.
-/// Do not relax that into "Critical passes": the reviewer is what will decide
-/// High, and Critical always goes to the person.
+/// `auto` (BypassPermissions) sends `High` to the reviewer (P4): the matrix
+/// answers `Review` and the run loop asks the injected decision model,
+/// falling back to `Pass` (today's behaviour) when no reviewer is configured.
+/// `Critical` always asks the person and `Forbidden` is refused — the reviewer
+/// never decides those. Do not fold `Review` into `Pass` here: the reviewer is
+/// what decides High, and the decision has to stay observable in the matrix.
 pub fn decision_for(level: RiskLevel, mode: &PermissionMode) -> Decision {
     if level == RiskLevel::Forbidden {
         return Decision::Reject;
@@ -59,6 +64,7 @@ pub fn decision_for(level: RiskLevel, mode: &PermissionMode) -> Decision {
         },
         PermissionMode::BypassPermissions => match level {
             RiskLevel::Critical => Decision::Ask,
+            RiskLevel::High => Decision::Review,
             _ => Decision::Pass,
         },
         PermissionMode::AcceptEdits => {
@@ -1869,8 +1875,9 @@ mod tests {
             "sudo rm -rf /tmp/x",
             &PermissionMode::BypassPermissions
         ));
-        // High passes in auto today.
-        assert!(is_auto_approvable(
+        // High goes to the auto-mode reviewer (P4): not unconditional anymore,
+        // so it is not "auto-approvable" until the reviewer's verdict lands.
+        assert!(!is_auto_approvable(
             "git push origin main",
             &PermissionMode::BypassPermissions
         ));
@@ -2050,7 +2057,7 @@ mod tests {
                 [
                     Decision::Ask,
                     Decision::Ask,
-                    Decision::Pass,
+                    Decision::Review,
                     Decision::Pass,
                     Decision::Reject,
                 ],

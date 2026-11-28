@@ -54,6 +54,7 @@ mod backend_handlers;
 mod chatgpt_auth;
 mod coder;
 mod connectors_handlers;
+mod decision_handlers;
 mod doc_convert;
 mod events;
 mod file_handlers;
@@ -1514,6 +1515,9 @@ async fn main() -> Result<()> {
             "/api/ocr",
             post(ocr_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
+        // The decision workload (`Workload::Decision`): the `auto`-mode
+        // reviewer's `/v1/systemone` proxy, small JSON both ways.
+        .route("/api/decision", post(decision_handlers::decision_handler))
         .route("/api/tools/execute", post(remote_tool_execute_handler))
         .route("/api/provider-catalog", get(provider_catalog_handler))
         .route("/v1/chat/completions", post(relay::relay_chat_completions))
@@ -4147,7 +4151,16 @@ async fn handle_client_message(
                     .to_string();
                 builder = builder.project_slug(slug);
             }
-            let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
+            // P4: in `auto`, High-risk actions are judged by the cheap decision
+            // model behind the `decision` route. No route configured means no
+            // injection at all — the person is asked exactly as before.
+            let mut builder = builder.cancel_token(agent_cancel);
+            if let Some(reviewer) =
+                decision_handlers::DecisionReviewer::for_backend(&state.backend).await
+            {
+                builder = builder.action_reviewer(reviewer);
+            }
+            let agent = builder.build(agent_tx)?;
             // The host's own mid-turn notes (Deep Research's reviewer, its stop
             // notice, its query plan) go on the RUNTIME's channel, not on the
             // one the human's mid-turn messages use. Same delivery; what
@@ -4840,6 +4853,24 @@ fn coder_agent_messages_from_session(
         }
     }
     messages
+}
+
+/// ONE env-var lock for this binary's tests.
+///
+/// The binary and the library are separate test executables, so they cannot
+/// share a lock (process env never crosses processes) — but every module of
+/// THIS binary can, and must: `BLAZER_ROUTES_FILE`, `BLAZER_AUTH_FILE` and
+/// `BLAZER_PROVIDERS_FILE` are process-global, and a lock per module looks like
+/// serialization while serializing nothing. `lib.rs`'s `backend::tests` own the
+/// equivalent for the library's own tests.
+#[cfg(test)]
+pub(crate) mod test_env {
+    use std::sync::{Mutex, OnceLock};
+
+    pub(crate) fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
 }
 
 #[cfg(test)]

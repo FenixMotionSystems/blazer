@@ -69,6 +69,8 @@ pub struct AgentBuilder {
     mcp_tools: Vec<McpToolEntry>,
     mcp_summary_hint: Option<String>,
     is_subagent: bool,
+    /// The `auto`-mode reviewer (P4), injected by the surface.
+    action_reviewer: Option<Arc<dyn crate::reviewer::ActionReviewer>>,
     coordinator_session_id: Option<String>,
     peer_registry: Option<std::sync::Arc<crate::swarm_registry::SwarmRegistry>>,
     /// The other sessions of this instance and the channel they write this
@@ -123,6 +125,7 @@ impl AgentBuilder {
             mcp_tools: Vec::new(),
             mcp_summary_hint: None,
             is_subagent: false,
+            action_reviewer: None,
             coordinator_session_id: None,
             peer_registry: None,
             session_peers: None,
@@ -469,6 +472,13 @@ impl AgentBuilder {
         self
     }
 
+    /// The `auto`-mode reviewer (P4), injected by the surface. Unset keeps the
+    /// pre-P4 behaviour: a High action in `auto` passes without a review.
+    pub fn action_reviewer(mut self, reviewer: Arc<dyn crate::reviewer::ActionReviewer>) -> Self {
+        self.action_reviewer = Some(reviewer);
+        self
+    }
+
     /// Session id of the coordinator that spawned this agent. `swarm_message`
     /// uses it to recognise "talk to my parent" — the coordinator is not a
     /// registry member, so member resolution alone can never reach it.
@@ -575,6 +585,7 @@ impl AgentBuilder {
             mcp_tools,
             mcp_summary_hint,
             is_subagent,
+            action_reviewer,
             coordinator_session_id,
             peer_registry,
             session_peers,
@@ -814,6 +825,7 @@ impl AgentBuilder {
                 | SessionEntry::SessionMeta { .. }
                 | SessionEntry::Migration { .. }
                 | SessionEntry::LlmCallUsage { .. }
+                | SessionEntry::ReviewDecision { .. }
                 | SessionEntry::CompactionLink { .. }
                 | SessionEntry::CompactionUndo { .. } => {}
             }
@@ -1223,6 +1235,14 @@ impl AgentBuilder {
             permission_mode,
             agent_definition,
             is_subagent,
+            action_reviewer,
+            reviewer_state: crate::reviewer::ReviewerStore::in_state_dir(
+                &crate::session::session_state_dir(&base_dir, &sid),
+            )
+            .load(),
+            reviewer_store: crate::reviewer::ReviewerStore::in_state_dir(
+                &crate::session::session_state_dir(&base_dir, &sid),
+            ),
             todo_list,
             todo_reminder: TodoReminder::new(),
             todo_store,

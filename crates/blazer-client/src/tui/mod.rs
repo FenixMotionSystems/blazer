@@ -75,6 +75,7 @@ mod app_history;
 mod app_input;
 mod app_key_entry;
 mod app_llm_config;
+mod app_reviewer;
 #[cfg(test)]
 pub(crate) mod test_env {
     //! Process-global environment changes are serialized here. A test that
@@ -2054,6 +2055,14 @@ impl App {
                     provider_label: model_name.clone().unwrap_or_else(|| "vision".to_string()),
                     model_name,
                 });
+        }
+        // P4 — the `auto`-mode reviewer. In `auto` a High-risk action is judged
+        // by the cheap decision model this session is configured with (the
+        // `/models` decision row in direct mode, the server's route in server
+        // mode). No reviewer configured injects nothing, which is exactly the
+        // behaviour before P4: High passes.
+        if let Some(reviewer) = self.auto_reviewer() {
+            builder = builder.action_reviewer(reviewer);
         }
         if let Some(url) = server_tool_base_url {
             builder = builder.tool_runtime_hint(format!(

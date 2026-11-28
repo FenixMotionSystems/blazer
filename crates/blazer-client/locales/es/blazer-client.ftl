@@ -26,6 +26,10 @@ status-subagent-done = Subagente terminado
 status-subagent-failed = Subagente caído
 status-error = Error
 status-offline = Modo offline activo
+
+# /status: ¿lleva revisor el modo auto y cuántos bloqueos acumula la sesión?
+status-auto-reviewer = Revisor del modo auto: sí ({ $model }) · bloqueos de la sesión: { $blocks }
+status-auto-reviewer-none = Revisor del modo auto: no · bloqueos de la sesión: { $blocks }
 # P11 — anuncio temprano del nombre de la tool: el modelo está
 # escribiendo un tool_call pero la petición completa aún no llega. La
 # status bar muestra "Preparando swarm_spawn…" para que el usuario
@@ -1234,7 +1238,7 @@ help-cmd-exa-detail = Subcomandos: set <key> (guarda la key), clear (elimina la 
 
 help-cmd-status-title = /status, /st
 help-cmd-status-summary = Detalle de la sesión: contexto, ventanas y caché.
-help-cmd-status-detail = Abre un modal con el retrato de la sesión actual: modelo y proveedor, carpeta e id, cuánto contexto se está usando (la cifra real de la API o una estimación) y su desglose por categorías, cuánto falta hasta la compactación, las ventanas de suscripción con lo que queda en cada una, y el estado de la caché de esta sesión. A diferencia de /usage, no habla de dinero.\n`/status` es además la familia del estado y el gasto: `/status usage`, `/status cost` y `/status recap` hacen lo mismo que sus atajos.
+help-cmd-status-detail = Abre un modal con el retrato de la sesión actual: modelo y proveedor, carpeta e id, cuánto contexto se está usando (la cifra real de la API o una estimación) y su desglose por categorías, cuánto falta hasta la compactación, las ventanas de suscripción con lo que queda en cada una, y el estado de la caché de esta sesión. A diferencia de /usage, no habla de dinero. También dice si el modo auto lleva revisor, con qué modelo y cuántos bloqueos acumula la sesión.\n`/status` es además la familia del estado y el gasto: `/status usage`, `/status cost` y `/status recap` hacen lo mismo que sus atajos.
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Resumen de dónde lo dejaste.
 help-cmd-recap-detail = Pone en el chat una tarjeta corta con la meta de la conversación, lo que ya se ha avanzado, lo que está atascado y el siguiente paso. La escribe un modelo barato en una llamada aparte, así que no gasta contexto del agente ni aparece en lo que el modelo principal lee. El modelo es el que fijes en /models (hueco «Recap»); si no hay ninguno, el más barato de pago de tu proveedor, o el activo con un transcript corto. Con OpenRouter u OpenCode, que mezclan modelos gratuitos y de calidad desigual, no elige por ti: te avisa y espera a que fijes uno. Sale sola al reabrir una sesión tras cerrar la TUI (con un «Generando recap…» mientras llega, y reutilizando el último guardado si la conversación no ha avanzado); con la TUI abierta no salta nunca sola.
@@ -1259,7 +1263,10 @@ help-cmd-maxoutput-detail = Sin argumentos muestra el tope de salida declarado p
 
 help-cmd-models-title = /models, /mods
 help-cmd-models-summary = Elegir modelo por tarea (agente principal, subagentes, títulos…).
-help-cmd-models-detail = Abre el modal de modelos por tarea: qué modelo usa el agente principal, los subagentes, la generación de títulos, el filtro web y la visión. Funciona en modo server y en modo directo, con su propio bloque de configuración en cada uno. El título de la sesión es el ejemplo: antes solo existía en server, ahora cada tarea puede tener el suyo.
+help-cmd-models-detail = Abre el modal de modelos por tarea: qué modelo usa el agente principal, los subagentes, la generación de títulos, el filtro web, la visión y el revisor del modo auto. Funciona en modo server y en modo directo, con su propio bloque de configuración en cada uno. El título de la sesión es el ejemplo: antes solo existía en server, ahora cada tarea puede tener el suyo.
+
+# El nombre de la fila del revisor del modo auto en el modal de /models.
+task-slot-decision = Revisor del modo auto
 
 help-cmd-agents-title = /agents, /ag
 help-cmd-agents-summary = Perfiles de agente: listar, crear, editar y borrar.

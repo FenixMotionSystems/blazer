@@ -1344,6 +1344,11 @@ pub struct BackendConfig {
     /// `web_filter` workload). Falls back to the active provider when unset.
     #[serde(default)]
     pub web_filter_provider: Option<String>,
+    /// Dedicated provider for the `auto`-mode decision model (P4): the cheap
+    /// `/v1/systemone` service that judges High-risk actions. No fallback —
+    /// unset means no reviewer at all.
+    #[serde(default)]
+    pub decision_provider_id: Option<String>,
     /// Per-workload model overrides — when set, the workload targets this
     /// specific model on the routed provider instead of the provider's default.
     #[serde(default)]
@@ -1358,6 +1363,13 @@ pub struct BackendConfig {
     pub title_model: Option<String>,
     #[serde(default)]
     pub web_filter_model: Option<String>,
+    #[serde(default)]
+    pub decision_model: Option<String>,
+    /// Block threshold for the `auto`-mode reviewer: a `noul` answer above this
+    /// blocks the action. Unset means `blazer_core::reviewer::DEFAULT_BLOCK_THRESHOLD`.
+    /// A value set at runtime is persisted in `routes.json` and wins over this.
+    #[serde(default)]
+    pub decision_threshold: Option<f64>,
     /// Credential namespace used in `~/.blazer/auth.json`.
     #[serde(default)]
     pub auth_namespace: Option<String>,
@@ -1381,12 +1393,15 @@ impl Default for BackendConfig {
             ocr_provider: None,
             title_provider: None,
             web_filter_provider: None,
+            decision_provider_id: None,
             fim_model: None,
             vision_model: None,
             oracle_model: None,
             ocr_model: None,
             title_model: None,
             web_filter_model: None,
+            decision_model: None,
+            decision_threshold: None,
             auth_namespace: Some("server".into()),
             allow_outbound_api: false,
             price_refresh_hours: None,
@@ -1747,6 +1762,10 @@ impl Config {
         self.resolve_provider_id(self.backend.web_filter_provider.as_deref())
     }
 
+    pub fn decision_provider_id(&self) -> Option<String> {
+        self.resolve_provider_id(self.backend.decision_provider_id.as_deref())
+    }
+
     pub fn vision_model(&self) -> Option<String> {
         self.backend.vision_model.clone()
     }
@@ -1764,6 +1783,15 @@ impl Config {
     }
     pub fn web_filter_model(&self) -> Option<String> {
         self.backend.web_filter_model.clone()
+    }
+    pub fn decision_model(&self) -> Option<String> {
+        self.backend.decision_model.clone()
+    }
+    /// Block threshold for the `auto`-mode reviewer, as configured (no
+    /// default substitution here — the reviewer falls back to
+    /// `DEFAULT_BLOCK_THRESHOLD` itself).
+    pub fn decision_threshold(&self) -> Option<f64> {
+        self.backend.decision_threshold
     }
 
     pub fn auth_namespaces(&self) -> Vec<String> {
@@ -2917,6 +2945,9 @@ fetch_mode = "file"
 [backend]
 web_filter_provider = "cheap"
 web_filter_model = "qwen3-4b"
+decision_provider_id = "cheap"
+decision_model = "d1-2B"
+decision_threshold = 0.4
 
 [providers.cheap]
 provider = "openai_compat"
@@ -2932,6 +2963,9 @@ stop_sequences = []
         assert_eq!(config.web_filter_provider_id().as_deref(), Some("cheap"));
         assert_eq!(config.web_filter_model().as_deref(), Some("qwen3-4b"));
         assert!(config.title_provider_id().is_none());
+        assert_eq!(config.decision_provider_id().as_deref(), Some("cheap"));
+        assert_eq!(config.decision_model().as_deref(), Some("d1-2B"));
+        assert_eq!(config.decision_threshold(), Some(0.4));
     }
 
     #[test]
@@ -2945,6 +2979,9 @@ active_provider = "main"
         .unwrap();
         assert!(config.web_filter_provider_id().is_none());
         assert!(config.web_filter_model().is_none());
+        assert!(config.decision_provider_id().is_none());
+        assert!(config.decision_model().is_none());
+        assert!(config.decision_threshold().is_none());
     }
 }
 

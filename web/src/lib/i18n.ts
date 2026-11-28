@@ -529,6 +529,15 @@ export const I18N = {
     saveVision: 'Guardar visión',
     saveOcr: 'Guardar OCR',
     saveTitle: 'Guardar título',
+    // P4 — the `auto`-mode reviewer's route (decision workload).
+    autoReviewerRouting: 'Revisor del modo auto',
+    autoReviewerDesc: 'En el modo auto, las acciones de riesgo alto las juzga este modelo de decisión (/v1/systemone). Sin ruta configurada, el riesgo alto pasa como antes.',
+    pickModelForDecision: 'Elige un modelo de decisión',
+    saveDecision: 'Guardar revisor',
+    decisionThresholdLabel: 'Umbral de bloqueo (0 a 1)',
+    decisionThresholdHint: 'Si cualquiera de las tres preguntas supera esta probabilidad, la acción se bloquea. 0,5 por defecto.',
+    decisionThresholdRange: 'El umbral tiene que estar entre 0 y 1 (sin incluirlos).',
+    autoReviewerUpdated: 'Revisor del modo auto actualizado',
     // CapabilitiesSection
     autocomplete: 'Autocompletado',
     webSearchCap: 'Búsqueda web (Exa)',
@@ -1227,6 +1236,15 @@ export const I18N = {
     saveVision: 'Save vision',
     saveOcr: 'Save OCR',
     saveTitle: 'Save title',
+    // P4 — the auto-mode reviewer's route (decision workload).
+    autoReviewerRouting: 'Auto-mode reviewer',
+    autoReviewerDesc: 'In auto mode, high-risk actions are judged by this decision model (/v1/systemone). With no route configured, high risk passes as before.',
+    pickModelForDecision: 'Pick a decision model',
+    saveDecision: 'Save reviewer',
+    decisionThresholdLabel: 'Block threshold (0 to 1)',
+    decisionThresholdHint: 'If any of the three questions goes above this probability, the action is blocked. 0.5 by default.',
+    decisionThresholdRange: 'The threshold must be between 0 and 1 (exclusive).',
+    autoReviewerUpdated: 'Auto-mode reviewer updated',
     // CapabilitiesSection
     autocomplete: 'Autocomplete',
     webSearchCap: 'Web search (Exa)',

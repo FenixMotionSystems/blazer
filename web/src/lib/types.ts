@@ -111,12 +111,18 @@ export interface BackendState {
   configuredOcrProviderId?:  string;
   configuredTitleProviderId?: string;
   configuredWebFilterProviderId?: string;
+  /** The `auto`-mode reviewer's route (P4). Absent when no decision provider is
+   *  configured, which is also "no reviewer": High actions pass as before P4. */
+  configuredDecisionProviderId?: string;
   configuredFimModel?:       string;
   configuredVisionModel?:    string;
   configuredOracleModel?:    string;
   configuredOcrModel?:       string;
   configuredTitleModel?:     string;
   configuredWebFilterModel?: string;
+  configuredDecisionModel?:  string;
+  /** The reviewer's block threshold in force (`null`/absent = the core default). */
+  decisionThreshold?:       number | null;
   providers:                 BackendProvider[];
 }
 
