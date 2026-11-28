@@ -32,6 +32,15 @@
   let ocrModelDraft = $state('');
   let titleProviderDraft = $state('');
   let titleModelDraft = $state('');
+  let decisionProviderDraft = $state('');
+  let decisionModelDraft = $state('');
+  // Its own busy/message pair, like the oracle card: one shared `routeMsg`
+  // printed the save of another workload under this card too.
+  let decisionRouteBusy = $state(false);
+  let decisionRouteMsg = $state('');
+  let decisionRouteMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
+  // The reviewer's bar, as text so an empty box means "the shared default".
+  let decisionThresholdDraft = $state('');
   let routeBusy = $state(false);
   let routeMsg = $state('');
   let routeMsgKind = $state<'idle' | 'ok' | 'error'>('idle');
@@ -96,6 +105,9 @@
     ocrModelDraft = conn.backend?.configuredOcrModel ?? '';
     titleProviderDraft = conn.backend?.configuredTitleProviderId ?? '';
     titleModelDraft = conn.backend?.configuredTitleModel ?? '';
+    decisionProviderDraft = conn.backend?.configuredDecisionProviderId ?? '';
+    decisionModelDraft = conn.backend?.configuredDecisionModel ?? '';
+    decisionThresholdDraft = conn.backend?.decisionThreshold?.toString() ?? '';
   });
 
   async function selectActiveProviderAndModel() {
@@ -226,6 +238,41 @@
       routeMsgKind = 'error';
     } finally {
       routeBusy = false;
+    }
+  }
+
+  async function applyDecisionRoute() {
+    if (decisionProviderDraft && !decisionModelDraft) {
+      decisionRouteMsg = copy.pickModelForDecision;
+      decisionRouteMsgKind = 'error';
+      return;
+    }
+    // An unparseable or out-of-range bar would silently turn every review into
+    // a coin toss, so it is refused before the request goes out.
+    const threshold = decisionThresholdDraft.trim() === ''
+      ? undefined
+      : Number(decisionThresholdDraft.replace(',', '.'));
+    if (threshold !== undefined && (!Number.isFinite(threshold) || threshold <= 0 || threshold >= 1)) {
+      decisionRouteMsg = copy.decisionThresholdRange;
+      decisionRouteMsgKind = 'error';
+      return;
+    }
+    decisionRouteBusy = true;
+    decisionRouteMsg = '';
+    decisionRouteMsgKind = 'idle';
+    try {
+      await updateBackendRoutes({
+        decisionProviderId: decisionProviderDraft,
+        decisionModel: decisionProviderDraft ? decisionModelDraft : '',
+        ...(threshold === undefined ? {} : { decisionThreshold: threshold }),
+      });
+      decisionRouteMsg = copy.autoReviewerUpdated;
+      decisionRouteMsgKind = 'ok';
+    } catch (error) {
+      decisionRouteMsg = (error as Error).message;
+      decisionRouteMsgKind = 'error';
+    } finally {
+      decisionRouteBusy = false;
     }
   }
 
@@ -404,6 +451,67 @@
     {#if oracleRouteMsg}
       <div class="conn-status" class:s-ok={oracleRouteMsgKind === 'ok'} class:s-err={oracleRouteMsgKind === 'error'}>
         {oracleRouteMsg}
+      </div>
+    {/if}
+  </section>
+{/if}
+
+{#if conn.backend}
+  <!-- P4 — the `auto`-mode reviewer: a decision model, not a chat model. It
+       has no fallback to the active provider (judging risk with the chat
+       model would change cost and latency), so an empty provider is a real
+       value: no reviewer, and High actions pass as before. -->
+  <section class="card">
+    <div class="card-label">{copy.autoReviewerRouting}</div>
+    <p class="hint-box" style="margin:0">{copy.autoReviewerDesc}</p>
+    <div class="field">
+      <label class="flabel" for="decision-provider-select">{copy.pickModelForDecision}</label>
+      <div class="select-wrap">
+        <Dropdown
+          options={[
+            { value: '', label: copy.disabled },
+            ...configuredBackendProviders.map(p => ({
+              value: p.id,
+              label: `${p.label} (${p.id})`
+            }))
+          ]}
+          value={decisionProviderDraft}
+          onchange={(v) => decisionProviderDraft = v}
+        />
+      </div>
+    </div>
+    {#if decisionProviderDraft}
+      <div class="field">
+        <label class="flabel">'Decision model'</label>
+        <ModelPicker
+          bind:provider={decisionProviderDraft}
+          workload="decision"
+          bind:value={decisionModelDraft}
+          candidateModels={conn.caps?.workloads?.decision?.candidateModels ?? []}
+        />
+      </div>
+    {/if}
+    {#if decisionProviderDraft}
+      <div class="field">
+        <label class="flabel" for="decision-threshold">{copy.decisionThresholdLabel}</label>
+        <input
+          id="decision-threshold"
+          class="finput"
+          bind:value={decisionThresholdDraft}
+          placeholder="0.5"
+          inputmode="decimal"
+        />
+        <div class="hint-box">{copy.decisionThresholdHint}</div>
+      </div>
+    {/if}
+    <div class="input-row">
+      <button class="test-btn" onclick={applyDecisionRoute} disabled={decisionRouteBusy}>
+        {decisionRouteBusy ? copy.saving : copy.saveDecision}
+      </button>
+    </div>
+    {#if decisionRouteMsg}
+      <div class="conn-status" class:s-ok={decisionRouteMsgKind === 'ok'} class:s-err={decisionRouteMsgKind === 'error'}>
+        {decisionRouteMsg}
       </div>
     {/if}
   </section>
