@@ -66,12 +66,8 @@ pub(crate) struct BackendTitleRequest {
     /// The provider the session belongs to, paired with `model`.
     #[serde(default)]
     provider_id: Option<String>,
-    /// Loose work: a title is exactly what must not land on a conversation's
-    /// llama-server slot.
-    #[serde(default)]
-    blazer_session_id: Option<String>,
-    #[serde(default)]
-    blazer_call_kind: Option<String>,
+    // No slot fields here on purpose: a title is ALWAYS loose work, so the
+    // generation path marks it `aux` itself instead of trusting the caller to.
 }
 
 /// A requested model, or `None` when the caller did not really ask for one.

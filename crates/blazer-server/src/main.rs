@@ -749,16 +749,39 @@ pub(crate) async fn complete_with_handle(
     max_tokens: u32,
     temperature: f32,
 ) -> Result<String> {
+    complete_with_handle_in_slot(handle, None, system, prompt, max_tokens, temperature).await
+}
+
+/// The same one-shot helper, with the provider's slot scheduler when the
+/// caller has one.
+///
+/// Loose work still says so (`slot_call_kind` below) and still goes nowhere
+/// when the provider reserved no slots; with slots it goes to the aux one, so a
+/// title never lands on a conversation's KV cache.
+pub(crate) async fn complete_with_handle_in_slot(
+    handle: backend::BackendProviderHandle,
+    scheduler: Option<std::sync::Arc<blazer_server::slots::SlotScheduler>>,
+    system: String,
+    prompt: String,
+    max_tokens: u32,
+    temperature: f32,
+) -> Result<String> {
     let mut config = handle.config.to_provider_config_for(&handle.id);
     // Explicit per-call cap (title/summary) — a declared value.
     config.max_tokens = Some(max_tokens);
     config.temperature = Some(temperature);
     let plain: Arc<dyn blazer_common::llm::LlmProvider> = create_provider(config);
-    // No `state` here: this helper is handed a handle, not the manager, so it
-    // cannot ask for the provider's scheduler. The request still says it is
-    // loose work (`slot_call_kind` below), which is what keeps it off a
-    // conversation's slot wherever a scheduler is in the path.
-    let provider = plain;
+    let provider = match scheduler {
+        Some(scheduler) => slots::pinned_provider(
+            Arc::clone(&plain),
+            scheduler,
+            &handle.config.base_url,
+            handle.config.resolved_api_key(),
+        )
+        .map(|pinned| pinned as Arc<dyn blazer_common::llm::LlmProvider>)
+        .unwrap_or(plain),
+        None => plain,
+    };
     let mut rx = provider.stream_completion(
         ChatInput {
             system,
@@ -895,8 +918,13 @@ pub(crate) async fn generate_title(
     };
     let provider_id = handle.id.clone();
     let model = handle.config.model_name.clone();
-    let raw = complete_with_handle(
+    let scheduler = state
+        .backend
+        .slot_scheduler(&handle.id, &handle.config)
+        .await;
+    let raw = complete_with_handle_in_slot(
         handle,
+        scheduler,
         OPENCODE_TITLE_PROMPT.to_string(),
         truncate_inline(user_message, 500),
         32,

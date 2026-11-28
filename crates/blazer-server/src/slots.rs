@@ -125,7 +125,6 @@ struct DiskEntry {
     /// cache's size outside the `n_written` of the save response, so these are
     /// usually unknown and the entry budget below is what bounds the disk.
     bytes: Option<u64>,
-    written_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -145,7 +144,8 @@ struct SlotState {
     /// The conversations queued right now, oldest request first. Kept by id
     /// because the surfaces say "this one is queued", not "one is queued".
     waiting: Vec<String>,
-    /// Saved caches, oldest first.
+    /// Saved caches, oldest first (that is the order they were written in:
+    /// the newest is the one about to be restored).
     disk: Vec<DiskEntry>,
 }
 
@@ -478,7 +478,6 @@ impl SlotScheduler {
         state.disk.push(DiskEntry {
             session: session.to_string(),
             bytes,
-            written_at: Instant::now(),
         });
         let total =
             |state: &SlotState| -> u64 { state.disk.iter().filter_map(|entry| entry.bytes).sum() };
