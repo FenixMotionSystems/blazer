@@ -379,9 +379,12 @@ pub fn cost_for_model_using(
     // first catalogue entry that lists the id: for MiMo that is a reseller
     // ("above"), about 20% dearer than xiaomi. No origin means no price; a
     // guessed reseller price is not an honest one.
-    let entries = models_dev_entries();
-    let origin = crate::models_dev::find_model_origin(model, &entries)?;
-    let entry = entries.iter().find(|e| e.id == origin.provider_id)?;
+    let catalog = models_dev_catalog();
+    let origin = catalog.find_origin(model)?;
+    let entry = catalog
+        .entries()
+        .iter()
+        .find(|e| e.id == origin.provider_id)?;
     cost_in_entry(entry, &origin.model_key)
 }
 
@@ -449,6 +452,38 @@ pub fn models_dev_entries() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
         *memo = Some((stamp, entries.clone()));
     }
     entries
+}
+
+/// The models.dev catalogue with its origin index, both memoized together.
+///
+/// [`models_dev_entries`] answers "what does the catalogue say"; this answers
+/// "where does this model come from" without rebuilding the lookup table on
+/// every call. The index is built once per parse of the catalogue — the same
+/// stamp that invalidates the entries invalidates it too — and the entries
+/// inside are the very same `Arc`, so nothing is parsed twice.
+pub fn models_dev_catalog() -> std::sync::Arc<crate::models_dev::IndexedCatalog> {
+    type Memo = Option<(
+        Option<std::time::SystemTime>,
+        std::sync::Arc<crate::models_dev::IndexedCatalog>,
+    )>;
+    static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(None);
+    let stamp = crate::models_dev::cache_path()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|meta| meta.modified().ok());
+    if let Ok(memo) = MEMO.lock() {
+        if let Some((seen, catalog)) = memo.as_ref() {
+            if *seen == stamp {
+                return catalog.clone();
+            }
+        }
+    }
+    let catalog = std::sync::Arc::new(crate::models_dev::IndexedCatalog::new(
+        models_dev_entries(),
+    ));
+    if let Ok(mut memo) = MEMO.lock() {
+        *memo = Some((stamp, catalog.clone()));
+    }
+    catalog
 }
 
 /// [`costs_for_models_using`] with the default price book.
