@@ -72,14 +72,22 @@ pub struct SystemOneResponse {
 
 impl SystemOneResponse {
     pub fn noul(&self, question_id: &str) -> Option<f64> {
-        self.answers.get(question_id).and_then(SystemOneAnswer::noul)
+        self.answers
+            .get(question_id)
+            .and_then(SystemOneAnswer::noul)
     }
 }
 
 /// The canonical URL of the endpoint for a provider whose `base_url` is the
 /// provider root (e.g. `http://d1-decision:8080`).
+///
+/// A `base_url` that already ends in `/v1` — which is what the direct provider
+/// catalog stores for every OpenAI-compatible entry — is not doubled into
+/// `/v1/v1/systemone`.
 pub fn systemone_url(base_url: &str) -> String {
-    format!("{}/v1/systemone", base_url.trim_end_matches('/'))
+    let base = base_url.trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{base}/v1/systemone")
 }
 
 /// `POST` a decision request to a full URL and parse the response. Failures
@@ -133,13 +141,33 @@ mod tests {
     fn an_answer_of_an_unknown_kind_is_still_parseable() {
         let json = r#"{"model":"m","answers":{"q":{"type":"choice","choice":"a"}}}"#;
         let response: SystemOneResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(response.noul("q"), None, "a choice answer has no yes/no probability");
+        assert_eq!(
+            response.noul("q"),
+            None,
+            "a choice answer has no yes/no probability"
+        );
     }
 
     #[test]
     fn systemone_url_trims_and_appends() {
-        assert_eq!(systemone_url("http://d1-decision:8080"), "http://d1-decision:8080/v1/systemone");
-        assert_eq!(systemone_url("http://d1-decision:8080/"), "http://d1-decision:8080/v1/systemone");
+        assert_eq!(
+            systemone_url("http://d1-decision:8080"),
+            "http://d1-decision:8080/v1/systemone"
+        );
+        assert_eq!(
+            systemone_url("http://d1-decision:8080/"),
+            "http://d1-decision:8080/v1/systemone"
+        );
+        // A direct-catalog base URL already ends in `/v1`; appending another
+        // would 404 on every review.
+        assert_eq!(
+            systemone_url("http://localhost:1234/v1"),
+            "http://localhost:1234/v1/systemone"
+        );
+        assert_eq!(
+            systemone_url("http://localhost:1234/v1/"),
+            "http://localhost:1234/v1/systemone"
+        );
     }
 
     /// The client must POST the exact wire shape to `{base}/v1/systemone`, so
@@ -158,10 +186,20 @@ mod tests {
             let mut buf = [0u8; 8192];
             let n = stream.read(&mut buf).unwrap();
             let request = String::from_utf8_lossy(&buf[..n]).to_string();
-            assert!(request.starts_with("POST /v1/systemone HTTP/1.1"), "unexpected request: {request}");
-            assert!(request.contains("\"state\":\"la persona pide X\""), "state present: {request}");
-            assert!(request.contains("\"type\":\"noul\""), "noul question present: {request}");
-            let body = r#"{"model":"d1-2B","answers":{"q":{"type":"noul","noul":0.12}},"usage":{}}"#;
+            assert!(
+                request.starts_with("POST /v1/systemone HTTP/1.1"),
+                "unexpected request: {request}"
+            );
+            assert!(
+                request.contains("\"state\":\"la persona pide X\""),
+                "state present: {request}"
+            );
+            assert!(
+                request.contains("\"type\":\"noul\""),
+                "noul question present: {request}"
+            );
+            let body =
+                r#"{"model":"d1-2B","answers":{"q":{"type":"noul","noul":0.12}},"usage":{}}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
