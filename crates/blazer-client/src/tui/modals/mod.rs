@@ -826,7 +826,19 @@ pub fn task_slot_label(slot: crate::tui::task_models::TaskSlot) -> &'static str 
         crate::tui::task_models::TaskSlot::WebFilter => "Filtro web",
         crate::tui::task_models::TaskSlot::Vision => "Visión",
         crate::tui::task_models::TaskSlot::Recap => "Recap",
+        crate::tui::task_models::TaskSlot::Decision => "Revisor del modo auto",
         crate::tui::task_models::TaskSlot::Default => "Por defecto",
+    }
+}
+
+/// The row name in the interface language. The rows that predate the i18n
+/// migration keep their canonical names; the auto-mode reviewer row — new — is
+/// localized like every new text, «Revisor del modo auto» / "auto-mode
+/// reviewer".
+pub fn task_slot_display(app: &App, slot: crate::tui::task_models::TaskSlot) -> String {
+    match slot {
+        crate::tui::task_models::TaskSlot::Decision => tr!(app, "task-slot-decision").into_owned(),
+        other => task_slot_label(other).to_string(),
     }
 }
 
@@ -4847,6 +4859,16 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         Some(AppModal::TaskModels(m)) => m.rows.len(),
         _ => return,
     };
+    // Row labels in the interface language, computed before `modal` takes its
+    // mutable borrow of `app` below.
+    let row_labels: Vec<String> = match app.modal.as_ref() {
+        Some(AppModal::TaskModels(m)) => m
+            .rows
+            .iter()
+            .map(|slot| task_slot_display(app, *slot))
+            .collect(),
+        _ => return,
+    };
     // Row count grew with the "Por defecto" row; ask for the height the
     // content needs instead of a fixed 40% that clipped smaller terminals.
     let needed_height = 3 * rows_len as u16 + 8;
@@ -4903,9 +4925,14 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         chunks[0],
     );
 
-    fn row_label(slot: crate::tui::task_models::TaskSlot) -> &'static str {
-        task_slot_label(slot)
-    }
+    // The label column grows with the longest row name, so a localized label
+    // ("Revisor del modo auto") is not cut into the provider column.
+    let label_width = row_labels
+        .iter()
+        .map(|label| label.chars().count())
+        .max()
+        .unwrap_or(12)
+        .max(12);
 
     for (i, slot) in modal.rows.iter().enumerate() {
         let selected = i == modal.selected;
@@ -4930,11 +4957,12 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             model
         };
         let text = format!(
-            "{}{:<12} {:<16} {}",
+            "{}{:<width$} {:<16} {}",
             marker,
-            row_label(*slot),
+            row_labels[i],
             provider,
             model,
+            width = label_width + 1,
         );
         f.render_widget(Paragraph::new(text).style(style), chunks[2 + i]);
     }
