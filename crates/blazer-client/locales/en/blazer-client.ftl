@@ -26,6 +26,10 @@ status-subagent-done = Sub-agent done
 status-subagent-failed = Sub-agent crashed
 status-error = Error
 status-offline = Offline mode active
+
+# /status: does auto carry a reviewer, and how many blocks has this session seen?
+status-auto-reviewer = Auto-mode reviewer: yes ({ $model }) · session blocks: { $blocks }
+status-auto-reviewer-none = Auto-mode reviewer: no · session blocks: { $blocks }
 # P11 — early tool name announcement: the model has started streaming a
 # tool call but the request hasn't fully arrived yet. The status bar
 # shows "Preparando swarm_spawn…" so the user knows the agent isn't
@@ -1235,7 +1239,7 @@ help-cmd-exa-detail = Subcommands: set <key> (saves key), clear (deletes key), s
 
 help-cmd-status-title = /status, /st
 help-cmd-status-summary = Session detail: context, windows and cache.
-help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money.\n`/status` is also the family of state and spend: `/status usage`, `/status cost` and `/status recap` do the same as their shortcuts.
+help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money. It also says whether auto mode carries a reviewer, which model judges and how many blocks the session has accumulated.\n`/status` is also the family of state and spend: `/status usage`, `/status cost` and `/status recap` do the same as their shortcuts.
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Recap of where you left off.
 help-cmd-recap-detail = Drops a short card into the chat with the conversation's goal, what has been done, what is stuck and the next step. A cheap model writes it in a separate call, so it spends none of the agent's context and never shows up in what the main model reads. The model is the one you set in /models (the "Recap" slot); with none set, the cheapest paid one of your provider, or the active one on a short transcript. With OpenRouter or OpenCode, which mix free and uneven models, it does not choose for you: it tells you and waits until you set one. It appears by itself when you reopen a session after closing the TUI (with a "Generating recap…" notice while it arrives, reusing the last saved one if the conversation has not moved); with the TUI open it never fires on its own.
@@ -1260,7 +1264,10 @@ help-cmd-maxoutput-detail = With no arguments it shows the output cap declared f
 
 help-cmd-models-title = /models, /mods
 help-cmd-models-summary = Pick a model per workload (main agent, subagents, titles…).
-help-cmd-models-detail = Opens the per-workload model modal: which model the main agent, subagents, title generation, web filter and vision each use. Works in server and direct mode, with its own configuration block for each. The session title is the example: it used to exist only in server mode, now every workload can have its own.
+help-cmd-models-detail = Opens the per-workload model modal: which model the main agent, subagents, title generation, web filter, vision and the auto-mode reviewer each use. Works in server and direct mode, with its own configuration block for each. The session title is the example: it used to exist only in server mode, now every workload can have its own.
+
+# The /models row name for the auto-mode reviewer.
+task-slot-decision = auto-mode reviewer
 
 help-cmd-agents-title = /agents, /ag
 help-cmd-agents-summary = Agent profiles: list, create, edit and delete.

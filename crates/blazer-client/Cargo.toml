@@ -42,6 +42,9 @@ toml_edit = "0.25"
 # HTTP client (LLM streaming)
 reqwest.workspace = true
 tokio-util.workspace = true
+# The `auto`-mode reviewer implements `blazer_core::reviewer::ActionReviewer`,
+# whose method is an `async fn` in a dyn trait.
+async-trait = "0.1"
 
 # Session sync bundles (.tar.zst) — pull/push of sessions to/from the server remote
 tar = "0.4"

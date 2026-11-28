@@ -5,8 +5,10 @@
 //! §"El modal de /status". The modal presents what the header and
 //! `context_metrics` already measure; it measures nothing of its own.
 
+use super::i18n;
 use super::modals::hints;
 use super::modals::{centered_rect, shrink_to_content, AppModal};
+use super::task_models::TaskSlot;
 use super::theme::Theme;
 use super::App;
 use crate::tui::text_utils::compact_token_count;
@@ -66,6 +68,12 @@ pub struct StatusReport {
     // line each (a dropped cache gets a second line saying why). Empty when
     // no ledger is running or nothing has been recorded yet.
     pub calls: Vec<String>,
+    // P4 — the `auto`-mode reviewer: the model that judges High actions (None
+    // when no reviewer is configured) and how many blocks this session has
+    // accumulated, which is what drives the 3-consecutive / 20-session
+    // escalation to the person.
+    pub reviewer: Option<String>,
+    pub review_blocks: u32,
 }
 
 #[derive(Clone)]
@@ -84,6 +92,14 @@ impl App {
     /// name THIS process's provider/model, not whatever a sibling TUI wrote
     /// to `client.toml`.
     pub(super) fn build_status_report(&self) -> StatusReport {
+        let sessions = Self::sessions_dir_for_workspace(&Self::current_workspace_dir());
+        self.build_status_report_in(&sessions)
+    }
+
+    /// [`build_status_report`] over an explicit sessions dir, so a test can
+    /// point the reviewer counters at a tempdir instead of the person's real
+    /// one — the same seam `/goal` uses.
+    pub(super) fn build_status_report_in(&self, sessions_dir: &std::path::Path) -> StatusReport {
         let provider = self
             .current_client_direct_provider_id_snapshot()
             .unwrap_or_else(|| self.resolved_connection_mode_snapshot());
@@ -133,6 +149,25 @@ impl App {
             .map(|window| super::app_usage::format_window(window, now))
             .collect();
 
+        // P4: what `auto` would do with a High action right now, and how many
+        // blocks this session has already seen (the counters that escalate to
+        // the person).
+        let reviewer = super::app_reviewer::reviewer_model_label(
+            &self.resolved_connection_mode_snapshot(),
+            Self::task_binding(&self.connection_snapshot, TaskSlot::Decision).as_ref(),
+            self.server_backend_state.as_ref(),
+        );
+        let review_blocks =
+            self.active_disk_session_id()
+                .map(|session| {
+                    blazer_core::reviewer::ReviewerStore::in_state_dir(
+                        &blazer_core::session_state_dir(sessions_dir, &session),
+                    )
+                    .load()
+                    .session_blocks
+                })
+                .unwrap_or(0);
+
         StatusReport {
             provider,
             model,
@@ -171,6 +206,8 @@ impl App {
             cache_write: self.spent_tokens.cache_write_input,
             cache_write_complete: self.spent_cache_write_complete,
             calls: self.recent_call_lines(6),
+            reviewer,
+            review_blocks,
         }
     }
 }
@@ -240,6 +277,7 @@ fn bar_line(report: &StatusReport, inner_width: u16, theme: &Theme) -> Line<'sta
 fn build_status_lines(
     report: &StatusReport,
     inner_width: u16,
+    lang: &unic_langid::LanguageIdentifier,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
     let dim = Style::default().fg(theme.fg_dim);
@@ -262,6 +300,29 @@ fn build_status_lines(
         key("Modo"),
         Span::raw(report.mode.clone()),
     ]));
+    // P4: the reviewer takes High actions in `auto`, so `/status` says whether
+    // there is one, which model judges them, and how many blocks the session
+    // carries — the figure that sends the next High action to the person.
+    let reviewer_line = match &report.reviewer {
+        Some(model) => i18n::t(
+            lang,
+            "status-auto-reviewer",
+            &[
+                ("model", model),
+                ("blocks", &report.review_blocks.to_string()),
+            ],
+        )
+        .into_owned(),
+        None => i18n::t(
+            lang,
+            "status-auto-reviewer-none",
+            &[("blocks", &report.review_blocks.to_string())],
+        )
+        .into_owned(),
+    };
+    // The whole sentence comes from the locale: the row is new, so unlike the
+    // older hard-coded Spanish labels above it speaks both languages.
+    lines.push(Line::from(Span::styled(reviewer_line, dim)));
     lines.push(Line::from(vec![
         key("WS chat"),
         Span::styled(report.ws_chat.clone(), dim),
@@ -375,7 +436,7 @@ pub fn render_status_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     };
     let outer = centered_rect(80, 85, f.area());
     let inner_width = outer.width.saturating_sub(2); // the two borders
-    let lines = build_status_lines(&modal.report, inner_width, theme);
+    let lines = build_status_lines(&modal.report, inner_width, &app.lang, theme);
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     // Rows after wrapping, not lines: a long path takes several.
     let rows = paragraph.line_count(inner_width);
@@ -469,6 +530,78 @@ mod tests {
         assert!(screen.contains("/status"), "title missing: {screen:?}");
         assert!(screen.contains("Esc"), "legend missing: {screen:?}");
         assert!(area.height >= 3, "a modal must keep a frame");
+    }
+
+    /// P4 — `/status` says whether `auto` carries a reviewer, which model
+    /// judges the High actions, and how many blocks the session has already
+    /// seen. Without one it says so plainly instead of staying silent (which
+    /// would read as "auto reviews", the thing this task exists to make true).
+    #[test]
+    fn the_status_row_says_whether_auto_carries_a_reviewer_and_its_blocks() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.open_status_modal();
+        let (screen, _) = render_status(&mut app, 110, 44);
+        assert!(
+            screen.contains("Revisor del modo auto: no"),
+            "no reviewer must be stated, not omitted: {screen:?}"
+        );
+
+        if let Some(AppModal::Status(modal)) = app.modal.as_mut() {
+            modal.report.reviewer = Some("d1-2B".to_string());
+            modal.report.review_blocks = 4;
+        }
+        let (screen, _) = render_status(&mut app, 110, 44);
+        assert!(
+            screen.contains("Revisor del modo auto: sí (d1-2B)"),
+            "the model that reviews is named: {screen:?}"
+        );
+        assert!(
+            screen.contains("bloqueos de la sesión: 4"),
+            "the session's block count is shown: {screen:?}"
+        );
+
+        app.lang = crate::tui::i18n::lang_en();
+        let (screen, _) = render_status(&mut app, 110, 44);
+        assert!(
+            screen.contains("Auto-mode reviewer: yes (d1-2B)"),
+            "the same row in English: {screen:?}"
+        );
+        assert!(screen.contains("session blocks: 4"), "{screen:?}");
+    }
+
+    /// The report reads the counters the agent persists, so `/status` and the
+    /// escalation cannot disagree about how many blocks the session has.
+    #[test]
+    fn the_report_reads_the_sessions_recorded_block_count() {
+        let sessions = tempfile::tempdir().unwrap();
+        let mut state = crate::tui::session_state::TuiSessionState::new("panel-key".to_string());
+        state.session = Some(blazer_core::SessionIndexEntry {
+            id: "abcdef12-3456-7890".to_string(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: None,
+            provider_id: None,
+            parent_session_id: None,
+            origin: None,
+            created_at: "2026-11-11T00:00:00Z".into(),
+            last_updated: "2026-11-11T00:00:00Z".into(),
+        });
+        let mut reviewer = blazer_core::reviewer::ReviewerState::default();
+        reviewer.session_blocks = 7;
+        blazer_core::reviewer::ReviewerStore::in_state_dir(&blazer_core::session_state_dir(
+            sessions.path(),
+            "abcdef12-3456-7890",
+        ))
+        .save(&reviewer);
+
+        let mut app = App::default();
+        app.sessions.insert("panel-key".to_string(), state);
+        app.active_session_id = Some("panel-key".to_string());
+        let report = app.build_status_report_in(&sessions.path().to_path_buf());
+        assert_eq!(report.review_blocks, 7);
     }
 
     #[test]
