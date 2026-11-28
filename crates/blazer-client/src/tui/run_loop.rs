@@ -611,6 +611,7 @@ where
     #[cfg(windows)]
     let mut last_windows_raw_check = Instant::now();
     let mut last_backend_retry = Instant::now();
+    let mut last_slot_queue_refresh = Instant::now();
 
     loop {
         // Windows: ENABLE_PROCESSED_INPUT is a console-global flag, not per-process.
@@ -826,6 +827,20 @@ where
         {
             last_attach_refresh = Instant::now();
             if app.refresh_attached_session() {
+                needs_redraw = true;
+            }
+        }
+
+        // While a turn runs in server mode, ask who is queued for a
+        // llama-server slot: a queued turn is NOT working, and the footer says
+        // so instead of the typing dots. Only while a turn runs, and never for
+        // a provider with no slots (the answer is then an empty list).
+        if matches!(app.status, AppStatus::Generating)
+            && app.resolved_connection_mode_snapshot() == "server"
+            && last_slot_queue_refresh.elapsed() >= Duration::from_secs(3)
+        {
+            last_slot_queue_refresh = Instant::now();
+            if app.refresh_server_slot_queue() {
                 needs_redraw = true;
             }
         }

@@ -740,6 +740,10 @@ impl Agent {
                     // well as in the client so the agent knows the measured
                     // image bytes and can halve them on a 413.
                     image_request_limits: Some(request_image_limits),
+                    // A llama-server slot is pinned by whoever reserved it (the
+                    // server's scheduler), never from inside the agent loop.
+                    id_slot: None,
+                    slot_call_kind: blazer_common::llm::CallKind::Session,
                 };
                 last_image_report = input.apply_image_request_limits();
                 let text_bytes: u64 = input.system.len() as u64

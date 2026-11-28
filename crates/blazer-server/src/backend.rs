@@ -478,6 +478,17 @@ pub struct BackendProviderView {
     #[serde(default)]
     pub context_is_default: bool,
     pub chat_selectable: bool,
+    /// llama-server slots reserved for conversations, and the one for loose
+    /// work. Absent on every provider that reserved nothing, which is all of
+    /// them but a local endpoint set up on purpose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_slots: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_slot: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_cache_to_disk: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_cache_max_gb: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -579,6 +590,35 @@ pub struct BackendStateView {
     pub configured_decision_model: Option<String>,
     pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
+    /// For every provider that reserved llama-server slots: who holds each one,
+    /// how many wait and what the disk cache takes. Empty for everything else,
+    /// so a server with no local slots reports exactly what it did before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_slots: Vec<LocalSlotsView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSlotsView {
+    pub provider_id: String,
+    #[serde(flatten)]
+    pub slots: crate::slots::SlotSchedulerView,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetLocalSlotsRequest {
+    pub provider_id: String,
+    /// The slots reserved for conversations. Absent or empty → none, which is
+    /// "behave as before".
+    #[serde(default)]
+    pub agent_slots: Option<Vec<u32>>,
+    #[serde(default)]
+    pub aux_slot: Option<u32>,
+    #[serde(default)]
+    pub slot_cache_to_disk: Option<bool>,
+    #[serde(default)]
+    pub slot_cache_max_gb: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -745,6 +785,11 @@ pub struct UpdateBackendRoutesRequest {
 
 pub struct BackendManager {
     providers: RwLock<BTreeMap<String, RuntimeProvider>>,
+    /// One slot scheduler per provider that reserved llama-server slots, kept
+    /// for the LIFE of the manager and not rebuilt per request: the whole
+    /// point is that a conversation's next turn finds the slot its cache is
+    /// in, and a scheduler created per request would forget everything.
+    slot_schedulers: RwLock<BTreeMap<String, Arc<crate::slots::SlotScheduler>>>,
     /// Clients built for a (provider, model) pair other than the provider's
     /// configured one. Kept so a per-request model does not pay for a fresh
     /// connection pool on every turn.
@@ -942,6 +987,7 @@ impl BackendManager {
             source_config: config.clone(),
             providers_stamp: RwLock::new(providers_file_stamp()),
             reload_gate: tokio::sync::Mutex::new(()),
+            slot_schedulers: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -1343,6 +1389,95 @@ impl BackendManager {
     /// back to the active provider used to send a session's turn to a
     /// different upstream, silently. The fallback is only for a request that
     /// names nothing.
+    /// A copy of every provider's configuration, for the read-only questions
+    /// (which endpoint to probe, what its slots look like) that are not about a
+    /// handle.
+    pub async fn providers_snapshot(&self) -> BTreeMap<String, LlmConfig> {
+        self.providers
+            .read()
+            .await
+            .iter()
+            .map(|(id, runtime)| (id.clone(), runtime.config.clone()))
+            .collect()
+    }
+
+    /// The slot scheduler for a provider, created on first use and kept for the
+    /// life of the manager.
+    ///
+    /// It has to be the SAME scheduler across requests and across surfaces (the
+    /// relay, the web chat, the coder): the only thing it holds is which
+    /// conversation is in which slot, and a fresh one per request would forget
+    /// exactly that. `None` when the provider reserved no slots.
+    pub async fn slot_scheduler(
+        &self,
+        provider_id: &str,
+        config: &LlmConfig,
+    ) -> Option<Arc<crate::slots::SlotScheduler>> {
+        let slots = crate::slots::SlotConfig::new(config.agent_slots.clone(), config.aux_slot)
+            .with_disk_cache(config.slot_cache_to_disk, config.slot_cache_max_gb);
+        if slots.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self.slot_schedulers.read().await.get(provider_id) {
+            return Some(Arc::clone(existing));
+        }
+        let mut schedulers = self.slot_schedulers.write().await;
+        let scheduler = schedulers
+            .entry(provider_id.to_string())
+            .or_insert_with(|| crate::slots::SlotScheduler::new(provider_id, slots));
+        Some(Arc::clone(scheduler))
+    }
+
+    /// Every provider that reserved slots, with who holds each one: what
+    /// `GET /api/backend` reports so a person can see the model's slots.
+    ///
+    /// Read from the CONFIGURATION, not from the scheduler map: a provider
+    /// whose slots were just declared must show up before its first request
+    /// creates a scheduler, and one whose slots were removed must disappear
+    /// even though its old scheduler is still known.
+    pub async fn slot_views(&self) -> Vec<(String, crate::slots::SlotSchedulerView)> {
+        let schedulers = self.slot_schedulers.read().await;
+        let mut views: Vec<(String, crate::slots::SlotSchedulerView)> = self
+            .providers_snapshot()
+            .await
+            .into_iter()
+            .filter_map(|(id, config)| {
+                let slots =
+                    crate::slots::SlotConfig::new(config.agent_slots.clone(), config.aux_slot)
+                        .with_disk_cache(config.slot_cache_to_disk, config.slot_cache_max_gb);
+                if slots.is_empty() {
+                    return None;
+                }
+                // Holding a conversation in a slot exists only after a request
+                // went through: with no scheduler yet, every slot is free and
+                // nothing waits, which is exactly the truth.
+                let view = match schedulers.get(&id) {
+                    Some(scheduler) => scheduler.view(),
+                    None => crate::slots::SlotSchedulerView {
+                        agent_slots: slots.agent_slots.clone(),
+                        aux_slot: slots.aux_slot,
+                        slots: slots
+                            .agent_slots
+                            .iter()
+                            .map(|slot| crate::slots::SlotView {
+                                slot: *slot,
+                                session: None,
+                                busy: false,
+                            })
+                            .collect(),
+                        waiting: 0,
+                        waiting_sessions: Vec::new(),
+                        cache_to_disk: slots.cache_to_disk,
+                        cache_bytes: 0,
+                    },
+                };
+                Some((id, view))
+            })
+            .collect();
+        views.sort_by(|a, b| a.0.cmp(&b.0));
+        views
+    }
+
     pub async fn provider_handle_for_request(
         &self,
         provider_id: Option<&str>,
@@ -1594,6 +1729,14 @@ impl BackendManager {
                         .is_none()
                 },
                 chat_selectable: true,
+                agent_slots: runtime.config.agent_slots.clone(),
+                aux_slot: runtime.config.aux_slot,
+                // Only a provider that reserved slots has a cache policy to
+                // show; for the rest, absent keeps the field out of the JSON.
+                slot_cache_to_disk: (!runtime.config.agent_slots.is_empty()
+                    || runtime.config.aux_slot.is_some())
+                    .then_some(runtime.config.slot_cache_to_disk),
+                slot_cache_max_gb: runtime.config.slot_cache_max_gb,
             })
             .collect();
 
@@ -1677,6 +1820,12 @@ impl BackendManager {
             decision_threshold: *self.decision_threshold.read().await,
             routes: routes_view,
             providers: views,
+            local_slots: self
+                .slot_views()
+                .await
+                .into_iter()
+                .map(|(provider_id, slots)| LocalSlotsView { provider_id, slots })
+                .collect(),
         })
     }
 
@@ -2347,6 +2496,10 @@ impl BackendManager {
                 top_p: None,
                 stop_sequences: Vec::new(),
                 max_request_image_bytes: None,
+                agent_slots: Vec::new(),
+                aux_slot: None,
+                slot_cache_to_disk: false,
+                slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
@@ -2399,6 +2552,10 @@ impl BackendManager {
                 top_p: None,
                 stop_sequences: Vec::new(),
                 max_request_image_bytes: None,
+                agent_slots: Vec::new(),
+                aux_slot: None,
+                slot_cache_to_disk: false,
+                slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
@@ -2635,6 +2792,55 @@ impl BackendManager {
         {
             let mut providers = self.providers.write().await;
             providers.insert(provider_id.to_string(), runtime);
+        }
+        self.note_providers_file_written().await;
+
+        self.snapshot().await
+    }
+
+    /// Save a provider's llama-server slot settings (which slots exist, what
+    /// goes on the aux one, whether caches are kept on disk and how much).
+    ///
+    /// Persisted like any other provider field, and the runtime is rebuilt so
+    /// the scheduler is created (or dropped) on the next request instead of on
+    /// the next restart. The scheduler of a provider whose slots changed is
+    /// FORGOTTEN on purpose: it holds which conversation sat in which slot, and
+    /// after the slot layout changes those holdings describe a server that no
+    /// longer exists.
+    pub async fn set_local_slots(
+        &self,
+        request: SetLocalSlotsRequest,
+    ) -> Result<BackendStateView> {
+        let provider_id = request.provider_id.trim().to_string();
+        if provider_id.is_empty() {
+            return Err(anyhow!("providerId is required"));
+        }
+        let mut config = {
+            let providers = self.providers.read().await;
+            providers
+                .get(&provider_id)
+                .map(|runtime| runtime.config.clone())
+                .ok_or_else(|| anyhow!("provider '{provider_id}' is not found"))?
+        };
+        let slots = request.agent_slots.unwrap_or_default();
+        if let (Some(aux), true) = (request.aux_slot, !slots.is_empty()) {
+            if slots.contains(&aux) {
+                return Err(anyhow!(
+                    "slot {aux} cannot be both an agent slot and the aux slot"
+                ));
+            }
+        }
+        config.agent_slots = slots;
+        config.aux_slot = request.aux_slot;
+        config.slot_cache_to_disk = request.slot_cache_to_disk.unwrap_or(false);
+        config.slot_cache_max_gb = request.slot_cache_max_gb.filter(|gb| *gb > 0);
+
+        persist_provider_config(&provider_id, &config)?;
+        self.slot_schedulers.write().await.remove(&provider_id);
+        let runtime = Self::build_runtime_provider(&provider_id, config, &self.auth_namespaces)?;
+        {
+            let mut providers = self.providers.write().await;
+            providers.insert(provider_id.clone(), runtime);
         }
         self.note_providers_file_written().await;
 
@@ -2980,6 +3186,10 @@ fn catalog_entry_from_config(id: &str, config: &LlmConfig) -> DirectProviderCata
         // is exactly what silently wiped `model_context_sizes` et al. here
         // before (see `set_model_context_persists_sibling_fields_and_survives_restart`).
         max_request_image_bytes: config.max_request_image_bytes,
+        agent_slots: config.agent_slots.clone(),
+        aux_slot: config.aux_slot,
+        slot_cache_to_disk: Some(config.slot_cache_to_disk),
+        slot_cache_max_gb: config.slot_cache_max_gb,
         model_temperatures: config.model_temperatures.clone(),
         model_top_p: config.model_top_p.clone(),
         model_stop_sequences: config.model_stop_sequences.clone(),
@@ -4837,6 +5047,202 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(routes_path);
     }
 
+    /// The two files spell it differently and that is fine, as long as each is
+    /// consistent with itself: `providers.json` is camelCase (it is edited by
+    /// hand next to `baseUrl`), the server's TOML provider table is snake_case
+    /// like the rest of its keys (`first_byte_timeout_secs` next to it).
+    #[test]
+    fn the_provider_table_keeps_the_snake_case_spelling() {
+        let parsed: crate::config::LlmConfig = serde_json::from_value(serde_json::json!({
+            "base_url": "http://server:8080/v1",
+            "context_size": 350000,
+            "agent_slots": [0, 1],
+            "aux_slot": 2,
+            "slot_cache_to_disk": true,
+            "slot_cache_max_gb": 10,
+        }))
+        .expect("a hand-written provider table parses");
+        assert_eq!(parsed.agent_slots, vec![0, 1]);
+        assert_eq!(parsed.aux_slot, Some(2));
+        assert!(parsed.slot_cache_to_disk);
+        assert_eq!(parsed.slot_cache_max_gb, Some(10));
+    }
+
+    /// The exact JSON a person writes for aura's `local` provider, parsed the
+    /// way the server parses providers.json. The names are camelCase because
+    /// that file is edited by hand.
+    #[test]
+    fn the_slot_settings_are_written_in_camel_case_and_read_back() {
+        let path = unique_temp_path("providers-slots-json.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":[{"id":"local","baseUrl":"http://server:8080/v1","provider":"llamacpp",
+                "defaultModel":"inkling","contextSize":350000,
+                "agentSlots":[0,1],"auxSlot":2,"slotCacheToDisk":true,"slotCacheMaxGb":10}]}"#,
+        )
+        .unwrap();
+        let entries = blazer_common::providers_store::load_at(&path);
+        let local = entries.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(local.agent_slots, vec![0, 1]);
+        assert_eq!(local.aux_slot, Some(2));
+        assert_eq!(local.slot_cache_to_disk, Some(true));
+        assert_eq!(local.slot_cache_max_gb, Some(10));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn the_local_slot_settings_persist_and_survive_restart() {
+        // Slot positions are a property of the provider, like its endpoint:
+        // the machine that runs llama-server knows which slots exist, and the
+        // server must keep that knowledge across restarts (routes.json and
+        // providers.json are rewritten by unrelated saves all the time).
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-slots.json");
+        let auth_path = unique_temp_path("auth-slots.json");
+        let routes_path = unique_temp_path("routes-slots.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = local_provider("Local model", "ornith-1.0-35b");
+        provider.agent_slots = vec![0, 1];
+        provider.aux_slot = Some(2);
+        provider.slot_cache_to_disk = true;
+        provider.slot_cache_max_gb = Some(4);
+        config.providers.insert("local".into(), provider);
+
+        let manager = BackendManager::new(&config).unwrap();
+        // Any write path goes through persist_provider_config.
+        manager
+            .set_model_context("local", "ornith-1.0-35b", Some(262_144))
+            .await
+            .unwrap();
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(entry.agent_slots, vec![0, 1]);
+        assert_eq!(entry.aux_slot, Some(2));
+        assert_eq!(entry.slot_cache_to_disk, Some(true));
+        assert_eq!(entry.slot_cache_max_gb, Some(4));
+
+        // Restart from a config that does NOT carry the values: only the file
+        // can supply them.
+        let mut restarted_config = Config::default();
+        restarted_config.backend.active_provider = Some("local".into());
+        restarted_config.providers.insert(
+            "local".into(),
+            local_provider("Local model", "ornith-1.0-35b"),
+        );
+        let restarted = BackendManager::new(&restarted_config).unwrap();
+        let handle = restarted
+            .provider_handle_for("local", Some("ornith-1.0-35b"))
+            .await
+            .unwrap();
+        assert_eq!(handle.config.agent_slots, vec![0, 1]);
+        assert_eq!(handle.config.aux_slot, Some(2));
+        assert!(handle.config.slot_cache_to_disk);
+        assert_eq!(handle.config.slot_cache_max_gb, Some(4));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn slot_settings_are_saved_refused_when_nonsensical_and_dropped_on_change() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-set-slots.json");
+        let auth_path = unique_temp_path("auth-set-slots.json");
+        let routes_path = unique_temp_path("routes-set-slots.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local model", "ornith-1.0-35b"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        // The same number cannot be an agent slot and the aux slot: the request
+        // would have two meanings and llama.cpp one answer.
+        let refused = manager
+            .set_local_slots(SetLocalSlotsRequest {
+                provider_id: "local".into(),
+                agent_slots: Some(vec![0, 2]),
+                aux_slot: Some(2),
+                slot_cache_to_disk: Some(true),
+                slot_cache_max_gb: Some(4),
+            })
+            .await;
+        assert!(refused.is_err(), "an overlapping aux slot is refused");
+
+        let snapshot = manager
+            .set_local_slots(SetLocalSlotsRequest {
+                provider_id: "local".into(),
+                agent_slots: Some(vec![0, 1]),
+                aux_slot: Some(2),
+                slot_cache_to_disk: Some(true),
+                slot_cache_max_gb: Some(4),
+            })
+            .await
+            .unwrap();
+
+        // The view reports the slots that exist, so a person can see them.
+        let local = snapshot
+            .local_slots
+            .iter()
+            .find(|view| view.provider_id == "local")
+            .expect("the provider that reserved slots is reported");
+        assert_eq!(local.slots.agent_slots, vec![0, 1]);
+        assert_eq!(local.slots.aux_slot, Some(2));
+        assert!(local.slots.cache_to_disk);
+        assert_eq!(local.slots.slots.len(), 2, "one row per agent slot");
+
+        // Persisted like any other provider field.
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(entry.agent_slots, vec![0, 1]);
+        assert_eq!(entry.aux_slot, Some(2));
+        assert_eq!(entry.slot_cache_to_disk, Some(true));
+        assert_eq!(entry.slot_cache_max_gb, Some(4));
+
+        // Changing the layout forgets the old bookkeeping: which conversation
+        // sat in slot 0 says nothing about a server with different slots.
+        let before = manager
+            .slot_scheduler("local", &manager.providers_snapshot().await["local"])
+            .await
+            .expect("slots are declared");
+        let _ = before.acquire(Some("conv-a"), blazer_common::llm::CallKind::Session, &tokio_util::sync::CancellationToken::new()).await;
+        manager
+            .set_local_slots(SetLocalSlotsRequest {
+                provider_id: "local".into(),
+                agent_slots: Some(vec![0, 1, 2]),
+                aux_slot: None,
+                slot_cache_to_disk: Some(false),
+                slot_cache_max_gb: None,
+            })
+            .await
+            .unwrap();
+        let after = manager
+            .slot_scheduler("local", &manager.providers_snapshot().await["local"])
+            .await
+            .expect("slots are still declared");
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "a new layout starts with an empty bookkeeping"
+        );
+        let (holders, _) = after.snapshot();
+        assert!(holders.is_empty(), "nothing carried over: {holders:?}");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
     #[tokio::test]
     async fn remove_model_persists_the_suppression_across_restart() {
         let _guard = env_lock().lock().unwrap();
@@ -5770,6 +6176,10 @@ pub(crate) mod tests {
             configured: true,
             context_is_default: true,
             chat_selectable: true,
+            agent_slots: Vec::new(),
+            aux_slot: None,
+            slot_cache_to_disk: None,
+            slot_cache_max_gb: None,
         };
 
         let providers = vec![

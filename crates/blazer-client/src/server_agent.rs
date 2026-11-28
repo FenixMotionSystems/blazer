@@ -303,13 +303,45 @@ pub(crate) fn relay_client(
     provider_id: Option<&str>,
     model: &str,
 ) -> Result<ProviderConfig, String> {
+    relay_client_for(server_url, token, provider_id, model, None)
+}
+
+/// The relay client for a CONVERSATION: it also names the session, which is how
+/// the server keeps the turn in the llama-server slot that holds that
+/// conversation's KV cache instead of letting llama.cpp pick by least recently
+/// used (2026-11-27: a stray 735-token request flattened a 43k cache).
+///
+/// The session id is Blazer's own field: the server reads it and never forwards
+/// it to the provider.
+pub(crate) fn relay_client_for(
+    server_url: &str,
+    token: Option<&str>,
+    provider_id: Option<&str>,
+    model: &str,
+    session_id: Option<&str>,
+) -> Result<ProviderConfig, String> {
     let mut config =
         llm::server_relay_provider_config(server_url, model).map_err(|error| error.to_string())?;
     config.api_key = token.map(str::to_string);
+    let mut extra = serde_json::Map::new();
     if let Some(provider_id) = provider_id.map(str::trim).filter(|id| !id.is_empty()) {
-        config.extra_body = Some(serde_json::json!({
-            "provider_id": provider_id,
-        }));
+        extra.insert(
+            "provider_id".into(),
+            serde_json::Value::String(provider_id.to_string()),
+        );
+    }
+    if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        extra.insert(
+            "blazer_session_id".into(),
+            serde_json::Value::String(session_id.to_string()),
+        );
+        extra.insert(
+            "blazer_call_kind".into(),
+            serde_json::Value::String("session".into()),
+        );
+    }
+    if !extra.is_empty() {
+        config.extra_body = Some(serde_json::Value::Object(extra));
     }
     // The relay is reached through the same public hostname as everything
     // else: the service token rides along, and only along (a direct provider
@@ -487,6 +519,36 @@ mod tests {
             "deepseek"
         );
         assert_eq!(config.model_name.as_deref(), Some("deepseek-v4.1-flash"));
+    }
+
+    /// A conversation's turn names its session, so the server can keep it in
+    /// the llama-server slot that holds its KV cache.
+    #[test]
+    fn a_conversations_relay_client_names_its_session() {
+        let config = relay_client_for(
+            "http://127.0.0.1:1",
+            Some("t0k"),
+            Some("local"),
+            "inkling",
+            Some("sess-7"),
+        )
+        .unwrap();
+        let extra = config.extra_body.as_ref().expect("a body with the session");
+        assert_eq!(extra["blazer_session_id"], "sess-7");
+        assert_eq!(extra["blazer_call_kind"], "session");
+        assert_eq!(extra["provider_id"], "local", "the provider still travels");
+    }
+
+    /// A caller with no session (a child without one, an older path) sends what
+    /// it always sent: the provider and nothing about slots.
+    #[test]
+    fn a_relay_client_without_a_session_says_nothing_about_slots() {
+        let config =
+            relay_client_for("http://127.0.0.1:1", Some("t0k"), Some("local"), "inkling", None)
+                .unwrap();
+        let extra = config.extra_body.as_ref().expect("the provider is still named");
+        assert!(extra.get("blazer_session_id").is_none());
+        assert!(extra.get("blazer_call_kind").is_none());
     }
 
     #[test]

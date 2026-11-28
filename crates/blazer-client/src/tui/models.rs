@@ -451,6 +451,43 @@ pub struct ServerBackendStateView {
     #[serde(default)]
     pub routes: Option<ServerBackendRoutesView>,
     pub providers: Vec<ServerBackendProviderView>,
+    /// Providers that reserved llama-server slots, and who holds each one.
+    /// Absent on a server older than this, which is the same as none.
+    #[serde(default)]
+    pub local_slots: Vec<ServerLocalSlotsView>,
+}
+
+/// One provider's llama-server slots: who is where, and who waits.
+#[derive(Clone, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerLocalSlotsView {
+    pub provider_id: String,
+    #[serde(default)]
+    pub agent_slots: Vec<u32>,
+    #[serde(default)]
+    pub aux_slot: Option<u32>,
+    #[serde(default)]
+    pub slots: Vec<ServerLocalSlotView>,
+    #[serde(default)]
+    pub waiting: usize,
+    /// The conversations queued for a slot, so the footer can say THIS session
+    /// is waiting instead of working.
+    #[serde(default)]
+    pub waiting_sessions: Vec<String>,
+    #[serde(default)]
+    pub cache_to_disk: bool,
+    #[serde(default)]
+    pub cache_bytes: u64,
+}
+
+#[derive(Clone, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerLocalSlotView {
+    pub slot: u32,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub busy: bool,
 }
 
 #[derive(Clone, Deserialize, Debug)]

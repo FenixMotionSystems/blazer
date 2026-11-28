@@ -22,6 +22,7 @@
     messages,
     generating = false,
     compacting = false,
+    queued = false,
     onapprove,
     onreject,
     oncanvasopen
@@ -29,6 +30,8 @@
     messages: ChatMessage[];
     generating?: boolean;
     compacting?: boolean;
+    /** Waiting for a llama-server slot: not working, queued. */
+    queued?: boolean;
     onapprove?: (id: string) => void;
     onreject?: (id: string) => void;
     oncanvasopen?: (m: ChatMessage) => void;
@@ -557,7 +560,12 @@
   <div class="msg-wrap typing-indicator-wrap">
     <div class="msg-ava ai"><img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;padding:4px" /></div>
     <div class="msg-body">
-      {#if compacting}
+      {#if queued}
+        <div class="compacting-note">
+          <span class="compacting-spinner"></span>
+          <span>{copy.localSlotsQueued}</span>
+        </div>
+      {:else if compacting}
         <div class="compacting-note">
           <span class="compacting-spinner"></span>
           <span>{copy.compactingNote}</span>

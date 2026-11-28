@@ -17,6 +17,7 @@
   } from '$lib/stores/connection.svelte';
   import ConnectionSection from './sections/ConnectionSection.svelte';
   import ProvidersSection from './sections/ProvidersSection.svelte';
+  import LocalSlotsSection from './sections/LocalSlotsSection.svelte';
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import RoutingSection from './sections/RoutingSection.svelte';
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
@@ -367,6 +368,12 @@
 
     {#if activeSection === 'providers' && isServerMode}
       <ProvidersSection />
+      <!-- One panel per llama.cpp provider. A provider that is not llama.cpp
+           has no slots to place, and the form there would only invite someone
+           to invent slot numbers. -->
+      {#each (conn.backend?.providers ?? []).filter((p) => p.provider === 'llamacpp' || (p.agentSlots?.length ?? 0) > 0 || p.auxSlot !== undefined) as provider (provider.id)}
+        <LocalSlotsSection {provider} />
+      {/each}
     {/if}
 
     {#if activeSection === 'routing' && isServerMode}

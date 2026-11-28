@@ -414,6 +414,33 @@ pub struct LlmConfig {
     /// `maxRequestImageBytes`.
     #[serde(default)]
     pub max_request_image_bytes: Option<u64>,
+    /// llama-server slot positions reserved for CONVERSATIONS (`id_slot`).
+    ///
+    /// llama.cpp serves `-np N` slots and hands each request the least
+    /// recently used one, which is what flattened an agent's 43k cache with a
+    /// stray 735-token request on 2026-11-27. Listing slots here makes a
+    /// conversation come back to its own KV cache instead.
+    ///
+    /// Empty (the default) means "nothing reserved": every request leaves
+    /// `id_slot` out and llama.cpp chooses, exactly as before. A provider that
+    /// is not llama.cpp ignores this.
+    #[serde(default)]
+    pub agent_slots: Vec<u32>,
+    /// The slot that takes everything which is NOT a conversation: titles,
+    /// recaps, the web filter, any one-shot call. Optional; without it those
+    /// requests compete with the conversations for a slot, as they did before.
+    #[serde(default)]
+    pub aux_slot: Option<u32>,
+    /// Write the KV cache of a conversation that leaves its slot to disk, so
+    /// coming back does not re-read 100k tokens (~61 s measured, against ~3 s
+    /// to save and ~3 s to restore).
+    #[serde(default)]
+    pub slot_cache_to_disk: bool,
+    /// Ceiling for those files on disk, in GB. Oldest go first. `None` takes
+    /// [`DEFAULT_SLOT_CACHE_MAX_GB`] (10): a 100k-token cache is roughly
+    /// 2.8 GB, so ten is disk for a handful of conversations.
+    #[serde(default)]
+    pub slot_cache_max_gb: Option<u32>,
     /// Per-model temperature override, keyed by model id. Beats the
     /// provider-wide `temperature` above — same per-model pattern as
     /// `model_output_tokens`.
@@ -1136,6 +1163,10 @@ impl LlmConfig {
         config.max_tokens = entry.max_tokens.or(defaults.max_tokens);
         config.top_p = entry.top_p.or(defaults.top_p);
         config.max_request_image_bytes = entry.max_request_image_bytes;
+        config.agent_slots = entry.agent_slots;
+        config.aux_slot = entry.aux_slot;
+        config.slot_cache_to_disk = entry.slot_cache_to_disk.unwrap_or(false);
+        config.slot_cache_max_gb = entry.slot_cache_max_gb;
         config.model_temperatures = entry.model_temperatures;
         config.model_top_p = entry.model_top_p;
         config.model_stop_sequences = entry.model_stop_sequences;
@@ -1250,6 +1281,10 @@ impl Default for LlmConfig {
             top_p: None,
             stop_sequences: Vec::new(),
             max_request_image_bytes: None,
+            agent_slots: Vec::new(),
+            aux_slot: None,
+            slot_cache_to_disk: false,
+            slot_cache_max_gb: None,
             model_temperatures: BTreeMap::new(),
             model_top_p: BTreeMap::new(),
             model_stop_sequences: BTreeMap::new(),

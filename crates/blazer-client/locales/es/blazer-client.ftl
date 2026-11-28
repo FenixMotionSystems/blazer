@@ -21,6 +21,7 @@ status-starting = Starting
 status-ready = Listo
 status-connected = Conectado
 status-generating = Generando…
+status-queued-local = En cola por el modelo local
 status-reasoning = Razonando…
 status-subagent-done = Subagente terminado
 status-subagent-failed = Subagente caído

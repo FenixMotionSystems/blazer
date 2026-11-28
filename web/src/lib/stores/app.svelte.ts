@@ -146,6 +146,8 @@ export const app = $state({
   isGenerating:  false,
   generatingSessions: new Set<string>(),
   compactingSessions: new Set<string>(),
+  /** Conversations waiting for a llama-server slot right now. */
+  queuedSessions: new Set<string>(),
   // Messages sent while the agent works, per chat, pinned above the composer
   // until the model reads them (see $lib/messageQueue).
   queuedMessages: {} as Record<string, import('$lib/messageQueue').QueuedMessage[]>,

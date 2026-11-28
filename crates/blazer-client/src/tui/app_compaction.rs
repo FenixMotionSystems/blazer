@@ -103,6 +103,12 @@ impl App {
                 if let Some(model) = requested_model {
                     body["model"] = serde_json::Value::String(model);
                 }
+                // A one-shot never resumes, so it must not take a conversation's
+                // llama-server slot: it goes to the aux one, or nowhere.
+                body["blazerCallKind"] = serde_json::Value::String("aux".into());
+                if let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) {
+                    body["blazerSessionId"] = serde_json::Value::String(session_id);
+                }
                 // /api/backend/complete is behind the API-token middleware; this
                 // path builds its own client (for the 45s timeout) so it must add
                 // the bearer token itself or it 401s once BLAZER_API_TOKEN is set
@@ -143,6 +149,10 @@ impl App {
                     system,
                     messages: vec![LlmChatMessage::text("user", prompt)],
                     session_id,
+                    // Loose work, in direct mode too: if this endpoint is a
+                    // local llama-server with reserved slots, it must not land
+                    // on a conversation's.
+                    slot_call_kind: blazer_common::llm::CallKind::Aux,
                     ..Default::default()
                 };
                 let cancel = CancellationToken::new();
@@ -182,7 +192,13 @@ impl App {
                     .timeout(std::time::Duration::from_secs(45))
                     .build()
                     .map_err(|error| error.to_string())?;
-                let body = title_request_body(&message, binding.as_ref());
+                let mut body = title_request_body(&message, binding.as_ref());
+                // Titles are the stray requests that flattened a 43k cache on
+                // 27-11: they are loose work and say so.
+                body["blazerCallKind"] = serde_json::Value::String("aux".into());
+                if let Some(session_id) = session_id.filter(|id| !id.trim().is_empty()) {
+                    body["blazerSessionId"] = serde_json::Value::String(session_id);
+                }
                 let url = format!("{}/api/backend/title", base);
                 let response = backend_post_with_retry(
                     &client,

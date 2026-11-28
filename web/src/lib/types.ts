@@ -97,6 +97,28 @@ export interface BackendProvider {
    *  `chat` is also what a model nobody describes resolves to, so the model
    *  picker only trusts a non-chat value here. */
   modelTypes?: Record<string, string>;
+  /** llama-server slots reserved for conversations, as configured on the
+   *  server. Empty means "nothing reserved" (the historical behaviour). */
+  agentSlots?: number[];
+  /** llama-server slot for loose work (titles, recaps, the web filter). */
+  auxSlot?: number;
+  /** Whether a conversation leaving its slot keeps its KV cache on disk. */
+  slotCacheToDisk?: boolean;
+  /** Ceiling, in GB, for those caches. Unset means the built-in 10. */
+  slotCacheMaxGb?: number;
+}
+
+/** Who holds each llama-server slot of one provider, and who waits. */
+export interface LocalSlotsState {
+  providerId: string;
+  agentSlots: number[];
+  auxSlot?: number;
+  slots: Array<{ slot: number; session?: string; busy: boolean }>;
+  waiting: number;
+  /** The conversations queued for a slot, so a surface can say which. */
+  waitingSessions?: string[];
+  cacheToDisk: boolean;
+  cacheBytes: number;
 }
 
 export interface BackendState {
@@ -124,6 +146,8 @@ export interface BackendState {
   /** The reviewer's block threshold in force (`null`/absent = the core default). */
   decisionThreshold?:       number | null;
   providers:                 BackendProvider[];
+  /** Providers that reserved llama-server slots. Absent when none did. */
+  localSlots?:              LocalSlotsState[];
 }
 
 export type CoderJobStatus =

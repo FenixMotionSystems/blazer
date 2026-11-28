@@ -19,6 +19,7 @@
     showAttachments = true,
     showTools = true,
     compacting = false,
+    queued = false,
     onapprove,
     onreject,
     oncanvasopen,
@@ -31,6 +32,8 @@
     /** Canvas / Deep Research buttons in the composer; they act on this window. */
     showTools?: boolean;
     compacting?: boolean;
+    /** Waiting for a llama-server slot: queued, not working. */
+    queued?: boolean;
     onapprove?: (id: string) => void;
     onreject?: (id: string) => void;
     oncanvasopen?: (m: ChatMessage) => void;
@@ -146,6 +149,7 @@
         messages={controller.messages}
         generating={controller.status === 'running'}
         compacting={compacting}
+        queued={queued}
         onapprove={onapprove}
         onreject={onreject}
         oncanvasopen={oncanvasopen}
