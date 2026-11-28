@@ -14,6 +14,7 @@ pub mod env;
 pub mod generation;
 pub mod image_limits;
 pub mod ledger;
+pub mod ledger_upload;
 pub mod llm;
 pub mod models_dev;
 pub mod permission_rules;
