@@ -660,18 +660,21 @@ impl SlotPinnedProvider {
     }
 }
 
-/// Build the wrapper for a provider, or `None` when it declared no slots.
+/// Build the wrapper for a provider around a scheduler the CALLER owns.
+///
+/// The scheduler is never created here: it has to outlive one request (that is
+/// the whole point of a slot), so it belongs to whoever resolves the provider
+/// — `BackendManager` — and is handed in. `None` when nothing is reserved, so
+/// a provider with no slots keeps its untouched client.
 pub fn pinned_provider(
     inner: Arc<dyn LlmProvider>,
-    provider_id: &str,
+    scheduler: Arc<SlotScheduler>,
     base_url: &str,
-    config: &SlotConfig,
     api_key: Option<String>,
 ) -> Option<Arc<SlotPinnedProvider>> {
-    if config.is_empty() {
+    if scheduler.config().is_empty() {
         return None;
     }
-    let scheduler = SlotScheduler::new(provider_id, config.clone());
     Some(Arc::new(SlotPinnedProvider::new(
         inner, scheduler, base_url, api_key,
     )))

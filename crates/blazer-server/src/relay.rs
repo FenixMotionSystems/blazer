@@ -196,6 +196,9 @@ pub async fn relay_chat_completions(
         .as_deref()
         .map(openai_tools_to_native)
         .filter(|tools| !tools.is_empty());
+    // Read before anything moves out of the request: the slot fields are the
+    // reason a llama-server conversation comes back to its own cache.
+    let (slot_session, slot_kind) = blazer_slot_fields(&request);
     let tool_choice = request.tool_choice;
     let (system, messages) = split_messages(request.messages);
     if system.trim().is_empty() && messages.is_empty() {
@@ -240,13 +243,8 @@ pub async fn relay_chat_completions(
         reasoning_effort: effort_from_request_extra(&request.extra),
         // The conversation and its kind travel to whatever pins llama-server
         // slots, and nowhere else: they are Blazer's, not the provider's.
-        session_id: request
-            .blazer_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string),
-        slot_call_kind: CallKind::parse(request.blazer_call_kind.as_deref()),
+        session_id: slot_session,
+        slot_call_kind: slot_kind,
         ..Default::default()
     };
     // TOML `request_options` form the BASE layer under the request params:
@@ -349,7 +347,18 @@ async fn resolve_relay_provider(
     // client per request and throw away the cached one, on the hottest path
     // there is.
     let request_options = lowered_request_options(&handle.config);
-    let slot_handle = SlotHandle::from_config(&handle.id, &handle.config);
+    let slot_handle = match state
+        .backend
+        .slot_scheduler(&handle.id, &handle.config)
+        .await
+    {
+        Some(scheduler) => Some(SlotHandle {
+            scheduler,
+            base_url: handle.config.base_url.clone(),
+            api_key: handle.config.resolved_api_key(),
+        }),
+        None => None,
+    };
     Ok((
         handle.client,
         request_options,
@@ -360,49 +369,26 @@ async fn resolve_relay_provider(
 
 /// What the relay needs to know to pin a request to a slot: the provider's id,
 /// the slots it reserved, and where its server answers.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct SlotHandle {
-    provider_id: String,
+    scheduler: Arc<crate::slots::SlotScheduler>,
     base_url: String,
     api_key: Option<String>,
-    slots: crate::slots::SlotConfig,
-}
-
-impl SlotHandle {
-    /// `None` when this provider declared no slots — the case for every
-    /// provider but a llama.cpp one that was set up on purpose.
-    fn from_config(provider_id: &str, config: &crate::config::LlmConfig) -> Option<Self> {
-        let slots = crate::slots::SlotConfig::new(
-            config.agent_slots.clone(),
-            config.aux_slot,
-        )
-        .with_disk_cache(config.slot_cache_to_disk, config.slot_cache_max_gb);
-        if slots.is_empty() {
-            return None;
-        }
-        Some(Self {
-            provider_id: provider_id.to_string(),
-            base_url: config.base_url.clone(),
-            api_key: config.resolved_api_key(),
-            slots,
-        })
-    }
 }
 
 /// Wrap a provider so every one of its requests rides in a reserved slot.
 ///
-/// The scheduler is the provider's, not the request's: two turns of one
-/// conversation come through different relay calls and must still meet in the
-/// same slot.
+/// The scheduler comes from the manager and is NOT built here: it has to
+/// survive the request, because the next turn of the same conversation finds
+/// its slot only if the same scheduler still remembers it.
 fn slot_pinned(
     provider: Arc<dyn blazer_common::llm::LlmProvider>,
     handle: &SlotHandle,
 ) -> Arc<dyn blazer_common::llm::LlmProvider> {
     match crate::slots::pinned_provider(
         Arc::clone(&provider),
-        &handle.provider_id,
+        Arc::clone(&handle.scheduler),
         &handle.base_url,
-        &handle.slots,
         handle.api_key.clone(),
     ) {
         Some(pinned) => pinned as Arc<dyn blazer_common::llm::LlmProvider>,
@@ -439,6 +425,24 @@ fn lowered_request_options(
 /// (flatten-captured) keys superimposed — the TUI wins key by key. `None`
 /// when both layers are empty, so a plain request produces the exact same
 /// body as before passthrough existed. Keys that collide with blazer-managed
+
+/// The two fields Blazer adds to a Chat Completions request so its own server
+/// can pin the request to a llama-server slot: which conversation it belongs
+/// to, and whether it is a conversation or a one-shot.
+///
+/// They are TYPED on `OpenAiChatRequest` on purpose. A key the struct does not
+/// name lands in `extra`, and `extra` is superimposed on the provider's body —
+/// so an untyped `blazer_session_id` would be sent upstream as an unknown
+/// parameter, and a strict provider would refuse the whole turn.
+fn blazer_slot_fields(request: &OpenAiChatRequest) -> (Option<String>, CallKind) {
+    let session = request
+        .blazer_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    (session, CallKind::parse(request.blazer_call_kind.as_deref()))
+}
 
 /// The reasoning effort a relay request asked for.
 ///
@@ -1940,6 +1944,134 @@ mod tests {
             request.extra.get("vendor"),
             Some(&serde_json::json!({"nested": true}))
         );
+    }
+
+    /// The whole path of the two Blazer fields: they arrive typed, they reach
+    /// the slot scheduler as a session and a call kind, and they do NOT travel
+    /// upstream. If they fell into `extra` the provider would receive
+    /// `blazer_session_id` as an unknown parameter.
+    #[test]
+    fn the_blazer_slot_fields_never_become_part_of_the_upstream_body() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hola"}],
+            "provider_id": "local",
+            "blazer_session_id": "sess-42",
+            "blazer_call_kind": "aux",
+        }))
+        .expect("a Blazer client's request parses");
+        assert_eq!(
+            request.blazer_session_id.as_deref(),
+            Some("sess-42"),
+            "the session id is typed, so it never falls into `extra`"
+        );
+        for key in ["blazer_session_id", "blazer_call_kind"] {
+            assert!(
+                !request.extra.contains_key(key),
+                "'{key}' must never reach the provider's body: {:?}",
+                request.extra
+            );
+        }
+
+        let (session, kind) = blazer_slot_fields(&request);
+        assert_eq!(session.as_deref(), Some("sess-42"));
+        assert_eq!(kind, CallKind::Aux);
+    }
+
+    /// A request from anything that is not Blazer's own client: no session, and
+    /// treated as a conversation — never demoted to the aux slot, where its
+    /// cache would be thrown away.
+    #[test]
+    fn a_request_without_blazer_fields_is_a_conversation() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hola"}],
+        }))
+        .expect("a plain OpenAI request parses");
+        let (session, kind) = blazer_slot_fields(&request);
+        assert_eq!(session, None);
+        assert_eq!(kind, CallKind::Session);
+    }
+
+    /// A blank session and an unknown kind degrade rather than error: an older
+    /// or buggier caller must still get its answer.
+    #[test]
+    fn blank_blazer_slot_fields_degrade_quietly() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hola"}],
+            "blazer_session_id": "   ",
+            "blazer_call_kind": "something-else",
+        }))
+        .unwrap();
+        let (session, kind) = blazer_slot_fields(&request);
+        assert_eq!(session, None);
+        assert_eq!(kind, CallKind::Session);
+    }
+
+    /// A provider with no agent slots and no aux slot reserves nothing, so its
+    /// requests must stay exactly what they were: the wiring that builds the
+    /// wrapper answers "nothing to pin" in that case.
+    #[test]
+    fn a_provider_without_slots_reserves_nothing() {
+        let bare = crate::slots::SlotConfig::new(Vec::new(), None);
+        assert!(bare.is_empty(), "an unconfigured provider pins nothing");
+        let declared = crate::slots::SlotConfig::new(vec![0, 1], Some(2));
+        assert!(!declared.is_empty());
+    }
+
+    /// The scheduler the relay uses is the MANAGER's, so a conversation's next
+    /// turn meets the same bookkeeping. A scheduler built inside this function
+    /// would be brand new on every request and remember nothing.
+    #[tokio::test]
+    async fn the_relay_asks_the_manager_for_one_scheduler_per_provider() {
+        use std::sync::Mutex;
+        static ENV: Mutex<()> = Mutex::new(());
+        let _guard = ENV.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let providers_path = std::env::temp_dir().join(format!(
+            "blazer-relay-slots-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let previous = std::env::var("BLAZER_PROVIDERS_FILE").ok();
+        std::env::set_var("BLAZER_PROVIDERS_FILE", &providers_path);
+
+        let mut config = crate::config::Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = crate::config::LlmConfig {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model_name: Some("inkling".into()),
+            agent_slots: vec![0, 1],
+            aux_slot: Some(2),
+            ..Default::default()
+        };
+        provider.label = Some("Local".into());
+        config.providers.insert("local".into(), provider);
+
+        let manager = crate::backend::BackendManager::new(&config).unwrap();
+        let first = manager
+            .slot_scheduler("local", &config.providers["local"])
+            .await
+            .expect("slots were declared");
+        let second = manager
+            .slot_scheduler("local", &config.providers["local"])
+            .await
+            .expect("the same provider, the same slots");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "one scheduler per provider, kept across requests"
+        );
+
+        // A provider that reserved nothing gets none, and the relay then sends
+        // the request untouched.
+        let bare = crate::config::LlmConfig::default();
+        assert!(manager.slot_scheduler("bare", &bare).await.is_none());
+
+        match previous {
+            Some(value) => std::env::set_var("BLAZER_PROVIDERS_FILE", value),
+            None => std::env::remove_var("BLAZER_PROVIDERS_FILE"),
+        }
+        let _ = std::fs::remove_file(providers_path);
     }
 
     #[test]

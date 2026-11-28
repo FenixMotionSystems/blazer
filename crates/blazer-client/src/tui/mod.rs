@@ -1781,11 +1781,16 @@ impl App {
             // it. `server_agent::relay_client` is the one place that does both,
             // shared with the headless host.
             let provider_id = self.session_model_pair().1;
-            match crate::server_agent::relay_client(
+            // The session travels too, so the server keeps this turn in the
+            // llama-server slot that holds the conversation's KV cache. It is
+            // Blazer's own field: the server reads it and never forwards it to
+            // the provider.
+            match crate::server_agent::relay_client_for(
                 &llm.endpoint,
                 llm.api_key.as_deref(),
                 provider_id.as_deref(),
                 &llm.model,
+                Some(session_id.as_str()),
             ) {
                 Ok(config) => config,
                 Err(err) => {

@@ -37,6 +37,13 @@ pub(crate) struct BackendCompleteRequest {
     /// pair that does not resolve is an error, not a silent fallback.
     #[serde(default)]
     provider_id: Option<String>,
+    /// The conversation, and whether this is loose work. A `complete` call is
+    /// one-shot by nature — a title, a summary — so the TUI says `aux` and it
+    /// never takes a conversation's llama-server slot.
+    #[serde(default)]
+    blazer_session_id: Option<String>,
+    #[serde(default)]
+    blazer_call_kind: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -59,6 +66,12 @@ pub(crate) struct BackendTitleRequest {
     /// The provider the session belongs to, paired with `model`.
     #[serde(default)]
     provider_id: Option<String>,
+    /// Loose work: a title is exactly what must not land on a conversation's
+    /// llama-server slot.
+    #[serde(default)]
+    blazer_session_id: Option<String>,
+    #[serde(default)]
+    blazer_call_kind: Option<String>,
 }
 
 /// A requested model, or `None` when the caller did not really ask for one.
@@ -749,6 +762,86 @@ pub(crate) async fn remove_provider_handler(
     }
 }
 
+pub(crate) async fn set_local_slots_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::SetLocalSlotsRequest>,
+) -> impl IntoResponse {
+    match state.backend.set_local_slots(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+/// What llama-server says about its own slots: `slots_n_ctx` per slot and how
+/// many it serves. Asked live, because the answer is the server's
+/// configuration, not something to keep a copy of.
+pub(crate) async fn local_slots_props_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<LocalSlotsQuery>,
+) -> impl IntoResponse {
+    let provider_id = query.provider_id.trim().to_string();
+    let config = {
+        let providers = state.backend.providers_snapshot().await;
+        match providers.get(&provider_id) {
+            Some(config) => config.clone(),
+            None => {
+                return axum::Json(
+                    serde_json::json!({ "error": format!("provider '{provider_id}' is not found") }),
+                );
+            }
+        }
+    };
+    let url = blazer_common::reasoning::props_url_for_base(&config.base_url);
+    let mut request = reqwest::Client::new().get(&url).timeout(std::time::Duration::from_secs(5));
+    if let Some(key) = config.resolved_api_key().filter(|key| !key.trim().is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    match request.send().await {
+        Ok(response) if response.status().is_success() => {
+            let body: serde_json::Value =
+                response.json().await.unwrap_or(serde_json::Value::Null);
+            let slots_n_ctx: Vec<u64> = body
+                .get("slots_n_ctx")
+                .and_then(|value| value.as_array())
+                .map(|slots| slots.iter().filter_map(serde_json::Value::as_u64).collect())
+                .unwrap_or_default();
+            let total_slots = body
+                .get("total_slots")
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    // A single-slot build reports one context and no array.
+                    body.get("default_generation_settings")
+                        .and_then(|settings| settings.get("n_ctx"))
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|n_ctx| *n_ctx > 0)
+                        .map(|_| 1)
+                });
+            axum::Json(serde_json::json!({
+                "providerId": provider_id,
+                "reachable": true,
+                "slotsNctx": slots_n_ctx,
+                "totalSlots": total_slots,
+            }))
+        }
+        Ok(response) => axum::Json(serde_json::json!({
+            "providerId": provider_id,
+            "reachable": false,
+            "error": format!("HTTP {}", response.status().as_u16()),
+        })),
+        Err(error) => axum::Json(serde_json::json!({
+            "providerId": provider_id,
+            "reachable": false,
+            "error": error.to_string(),
+        })),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalSlotsQuery {
+    provider_id: String,
+}
+
 pub(crate) async fn set_model_context_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SetModelContextRequest>,
@@ -1130,7 +1223,34 @@ pub(crate) async fn backend_complete_handler(
     let input = ChatInput {
         system: request.system,
         messages: vec![LlmChatMessage::text("user", request.prompt)],
+        // Loose work: a title or a summary is never resumed, so it must not
+        // take a conversation's llama-server slot. With no aux slot configured
+        // the scheduler leaves it unpinned, as before.
+        session_id: request
+            .blazer_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+        slot_call_kind: blazer_common::llm::CallKind::parse(request.blazer_call_kind.as_deref()),
         ..Default::default()
+    };
+    // Through the manager's scheduler, so this one-shot goes to the aux slot
+    // when the provider declared one (and nowhere otherwise).
+    let scheduler = state
+        .backend
+        .slot_scheduler(&active.id, &active.config)
+        .await;
+    let provider: Arc<dyn blazer_common::llm::LlmProvider> = match scheduler {
+        Some(scheduler) => crate::slots::pinned_provider(
+            Arc::clone(&provider),
+            scheduler,
+            &active.config.base_url,
+            active.config.resolved_api_key(),
+        )
+        .map(|pinned| pinned as Arc<dyn blazer_common::llm::LlmProvider>)
+        .unwrap_or(provider),
+        None => provider,
     };
     let cancel = CancellationToken::new();
     let mut rx = provider.stream_completion(input, cancel);

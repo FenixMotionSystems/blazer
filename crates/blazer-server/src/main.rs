@@ -75,11 +75,10 @@ mod runner;
 mod session_manager;
 mod sessions;
 mod skills_api;
-mod slots;
 mod sync;
 mod util;
 
-use blazer_server::{backend, config, run_snippets};
+use blazer_server::{backend, config, run_snippets, slots};
 
 use auth_handlers::{
     auth_login_handler, auth_me_handler, auth_refresh_handler, auth_setup_handler,
@@ -92,6 +91,7 @@ use backend_handlers::{
     get_exa_key_handler, get_search_keys_handler, health_handler, model_metadata_handler,
     provider_catalog_handler, provider_models_handler, refresh_models_handler, remove_model_handler,
     remove_provider_handler, research_settings_get_handler, research_settings_update_handler,
+    local_slots_props_handler, set_local_slots_handler,
     select_backend_handler, set_exa_key_handler, set_model_context_handler,
     set_model_metadata_handler, set_model_output_tokens_handler, set_model_reasoning_effort_handler,
     set_model_tool_mode_handler, set_search_key_handler, set_search_tier_handler, tool_schema_handler,
@@ -753,11 +753,21 @@ pub(crate) async fn complete_with_handle(
     // Explicit per-call cap (title/summary) — a declared value.
     config.max_tokens = Some(max_tokens);
     config.temperature = Some(temperature);
-    let provider = create_provider(config);
+    let plain: Arc<dyn blazer_common::llm::LlmProvider> = create_provider(config);
+    // No `state` here: this helper is handed a handle, not the manager, so it
+    // cannot ask for the provider's scheduler. The request still says it is
+    // loose work (`slot_call_kind` below), which is what keeps it off a
+    // conversation's slot wherever a scheduler is in the path.
+    let provider = plain;
     let mut rx = provider.stream_completion(
         ChatInput {
             system,
             messages: vec![LlmChatMessage::text("user", prompt)],
+            // LOOSE WORK. A title, a recap, the web filter: never resumed, so
+            // it must not take a conversation's llama-server slot. With an aux
+            // slot configured it goes there; with none, the scheduler leaves it
+            // unpinned and llama.cpp chooses, as before.
+            slot_call_kind: blazer_common::llm::CallKind::Aux,
             // These are one-shot helpers with small caps, and reasoning here is
             // pure loss: there is no next turn to replay it into (the Reasoning
             // event below is already discarded), and a thinking model spends the
@@ -1442,6 +1452,13 @@ async fn main() -> Result<()> {
             get(research_settings_get_handler).post(research_settings_update_handler),
         )
         .route("/api/backend/refresh-models", post(refresh_models_handler))
+        // llama-server slot positions for a local provider: which slots exist,
+        // the aux slot, and whether caches are kept on disk.
+        .route("/api/backend/local-slots", post(set_local_slots_handler))
+        .route(
+            "/api/backend/local-slots/props",
+            get(local_slots_props_handler),
+        )
         .route("/api/backend/add-provider", post(add_provider_handler))
         .route(
             "/api/backend/remove-provider",
@@ -3482,7 +3499,26 @@ async fn handle_client_message(
             } else {
                 backend_routes.agent.clone()
             };
-            let provider = Arc::clone(&active_backend.client);
+            // A provider that reserved llama-server slots pins each request to
+            // one, through the manager's scheduler: a conversation comes back
+            // to the slot its KV cache is in, and a busy pair of slots makes the
+            // next turn wait instead of evicting it. With no slots declared this
+            // is the same client, untouched.
+            let provider = match state
+                .backend
+                .slot_scheduler(&active_backend.id, &active_backend.config)
+                .await
+            {
+                Some(scheduler) => crate::slots::pinned_provider(
+                    Arc::clone(&active_backend.client),
+                    scheduler,
+                    &active_backend.config.base_url,
+                    active_backend.config.resolved_api_key(),
+                )
+                .map(|pinned| pinned as Arc<dyn blazer_common::llm::LlmProvider>)
+                .unwrap_or_else(|| Arc::clone(&active_backend.client)),
+                None => Arc::clone(&active_backend.client),
+            };
             let session_store_dir = sessions_dir_for_surface(&state.config, Some(resolved_surface));
             let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
 

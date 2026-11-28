@@ -203,8 +203,13 @@ async fn turn(provider: &SlotPinnedProvider, input: ChatInput) -> Vec<StreamEven
 }
 
 fn pinned(fake: &FakeLlama, config: SlotConfig) -> Arc<SlotPinnedProvider> {
-    pinned_provider(client_for(fake), "local", &fake.base_url, &config, None)
-        .expect("slots were declared")
+    pinned_provider(
+        client_for(fake),
+        SlotScheduler::new("local", config),
+        &fake.base_url,
+        None,
+    )
+    .expect("slots were declared")
 }
 
 #[test]
@@ -217,14 +222,11 @@ fn a_provider_with_no_slots_gets_no_wrapper() {
         base_url: fake_base.into(),
         ..Default::default()
     });
-    assert!(pinned_provider(
-        inner,
+    let empty = SlotScheduler::new(
         "local",
-        fake_base,
-        &SlotConfig::new(Vec::new(), None),
-        None
-    )
-    .is_none());
+        SlotConfig::new(Vec::new(), None).with_disk_cache(false, None),
+    );
+    assert!(pinned_provider(inner, empty, fake_base, None).is_none());
 }
 
 #[test]
