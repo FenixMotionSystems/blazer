@@ -1692,8 +1692,9 @@ costm-key-close = close
 costm-server-loading = Server: asking…
 costm-server-ready = Server: { $calls } added.
 costm-server-truncated = (only the newest are shown)
-costm-server-off = Server: its ledger is off, so its model calls are not counted. Set BLAZER_LEDGER_DIR on the server to turn it on.
+costm-server-off = Server: its ledger is off, so its model calls are not counted. The server's ledger is on by default; `BLAZER_LEDGER=off` turns it off.
 costm-server-failed = Server: could not ask — { $why }
+costm-pending = Not uploaded yet: { $calls } calls ({ $amount }), still only on this computer.
 genapp-slot = Slot
 genapp-key-slot = slot
 

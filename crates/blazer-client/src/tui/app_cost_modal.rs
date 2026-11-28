@@ -311,6 +311,44 @@ impl CostModal {
         self.entries = merged;
     }
 
+    /// How many of the period's calls this screen shows are still ONLY in this
+    /// machine's book — money spent, not yet in the one book.
+    ///
+    /// Only meaningful when the server answered; with no server every call is
+    /// local and the figure means nothing, so it is `None` there.
+    pub fn pending_uploads(&self) -> Option<usize> {
+        let guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(guard.status, ServerStatus::Ready { .. } | ServerStatus::Off) {
+            return None;
+        }
+        let known: std::collections::HashSet<&str> =
+            guard.entries.iter().map(|e| e.id.as_str()).collect();
+        Some(
+            self.local
+                .iter()
+                .filter(|entry| !known.contains(entry.id.as_str()))
+                .count(),
+        )
+    }
+
+    /// The cost of just those calls: what the period will grow by once they
+    /// reach the server.
+    pub fn pending_cost(&self) -> Option<f64> {
+        let guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(guard.status, ServerStatus::Ready { .. } | ServerStatus::Off) {
+            return None;
+        }
+        let known: std::collections::HashSet<&str> =
+            guard.entries.iter().map(|e| e.id.as_str()).collect();
+        Some(
+            self.local
+                .iter()
+                .filter(|entry| !known.contains(entry.id.as_str()))
+                .filter_map(|entry| entry.cost_usd)
+                .sum(),
+        )
+    }
+
     pub fn server_status(&self) -> ServerStatus {
         self.server
             .lock()
@@ -796,6 +834,25 @@ fn header_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static
         lines.push(Line::from(Span::styled(
             format!(" {text}"),
             Style::default().fg(color),
+        )));
+    }
+    // What the total includes that the server's book does not have yet. Saying
+    // it is the difference between a figure the person can trust and one that
+    // silently depends on which of two books answered faster.
+    if let Some(pending) = modal.pending_uploads().filter(|n| *n > 0) {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {}",
+                i18n::t(
+                    &app.lang,
+                    "costm-pending",
+                    &[
+                        ("calls", &pending.to_string()),
+                        ("amount", &dollars(modal.pending_cost().unwrap_or(0.0))),
+                    ],
+                )
+            ),
+            Style::default().fg(theme.fg_dim),
         )));
     }
     for note in notes {
@@ -1354,6 +1411,56 @@ mod tests {
             screen.contains("ledger") || screen.contains("libro"),
             "{screen}"
         );
+    }
+
+    /// What `/cost` must say while a call has not reached the server yet: the
+    /// figure it shows is the book plus what is still only here, and it says
+    /// which part is which. Counting only what the server has would show a
+    /// total that shrinks every time this machine had just spent something.
+    #[test]
+    fn calls_still_only_in_this_machines_book_are_named_as_pending() {
+        let mut modal = sample();
+        // The server knows two of this machine's four calls.
+        let known: Vec<LedgerEntry> = modal.local[..2].to_vec();
+        {
+            let mut guard = modal.server.lock().unwrap();
+            guard.status = ServerStatus::Ready {
+                calls: known.len(),
+                truncated: false,
+            };
+            guard.entries = known;
+        }
+        modal.sync_server();
+
+        assert_eq!(modal.pending_uploads(), Some(2), "two calls are still here");
+        // Calls 3 and 4: $0.04 and one with no price (which adds nothing).
+        assert!((modal.pending_cost().unwrap() - 0.04).abs() < 1e-9);
+        assert_eq!(
+            modal.total().calls,
+            4,
+            "the total still shows everything: book plus what is pending"
+        );
+    }
+
+    /// With no server there is no "pending" to speak of: every call is local,
+    /// and the screen must not claim two books.
+    #[test]
+    fn without_a_server_nothing_is_reported_as_pending() {
+        let modal = CostModal::from_entries(
+            vec![entry(
+                "1",
+                "2026-10-03",
+                "p",
+                "m",
+                ledger::Modality::Llm,
+                Some(0.1),
+            )],
+            vec![],
+            Period::Month,
+            true,
+        );
+        assert_eq!(modal.pending_uploads(), None);
+        assert_eq!(modal.pending_cost(), None);
     }
 
     #[test]

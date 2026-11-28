@@ -1691,8 +1691,9 @@ costm-key-close = cerrar
 costm-server-loading = Servidor: preguntando…
 costm-server-ready = Servidor: se han sumado { $calls }.
 costm-server-truncated = (solo se muestran las más recientes)
-costm-server-off = Servidor: su libro está apagado, así que sus llamadas a modelos no se cuentan. Pon BLAZER_LEDGER_DIR en el servidor para encenderlo.
+costm-server-off = Servidor: su libro está apagado, así que sus llamadas a modelos no se cuentan. El libro del servidor va encendido por defecto; un `BLAZER_LEDGER=off` lo apaga.
 costm-server-failed = Servidor: no se pudo preguntar — { $why }
+costm-pending = Aún sin subir: { $calls } llamadas ({ $amount }), todavía solo en este ordenador.
 genapp-slot = Hueco
 genapp-key-slot = hueco
 
