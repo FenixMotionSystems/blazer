@@ -20,8 +20,8 @@ use crate::AppState;
 
 /// The `auto`-mode reviewer (P4) wired to the server's `decision` route: the
 /// three fixed `noul` questions go to the cheap decision model at
-/// `{base_url}/v1/systemone`, and any answer over `threshold` blocks the
-/// action.
+/// `{base_url}/v1/systemone`, and a mean of the answers over `threshold`
+/// blocks the action.
 pub(crate) struct DecisionReviewer {
     client: reqwest::Client,
     url: String,

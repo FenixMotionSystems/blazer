@@ -560,7 +560,7 @@ export const I18N = {
     pickModelForDecision: 'Elige un modelo de decisión',
     saveDecision: 'Guardar revisor',
     decisionThresholdLabel: 'Umbral de bloqueo (0 a 1)',
-    decisionThresholdHint: 'Si cualquiera de las tres preguntas supera esta probabilidad, la acción se bloquea. 0,5 por defecto.',
+    decisionThresholdHint: 'Si la media de las tres preguntas supera esta probabilidad, la acción se bloquea. 0,5 por defecto.',
     decisionThresholdRange: 'El umbral tiene que estar entre 0 y 1 (sin incluirlos).',
     autoReviewerUpdated: 'Revisor del modo auto actualizado',
     // CapabilitiesSection
@@ -1292,7 +1292,7 @@ export const I18N = {
     pickModelForDecision: 'Pick a decision model',
     saveDecision: 'Save reviewer',
     decisionThresholdLabel: 'Block threshold (0 to 1)',
-    decisionThresholdHint: 'If any of the three questions goes above this probability, the action is blocked. 0.5 by default.',
+    decisionThresholdHint: 'If the mean of the three questions goes above this probability, the action is blocked. 0.5 by default.',
     decisionThresholdRange: 'The threshold must be between 0 and 1 (exclusive).',
     autoReviewerUpdated: 'Auto-mode reviewer updated',
     // CapabilitiesSection
