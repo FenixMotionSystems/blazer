@@ -592,9 +592,30 @@ impl ModelOrigin {
 /// lowercase, so a re-selling provider's served id compares against
 /// models.dev's own (already bare) spelling.
 fn normalize_model_id(model_id: &str) -> String {
+    bare_model_id(model_id).to_ascii_lowercase()
+}
+
+/// `normalize_model_id` without the lowercase copy: the prefix-free slice.
+fn bare_model_id(model_id: &str) -> &str {
     let trimmed = model_id.trim();
-    let bare = trimmed.rsplit_once('/').map(|(_, m)| m).unwrap_or(trimmed);
-    bare.to_ascii_lowercase()
+    trimmed.rsplit_once('/').map(|(_, m)| m).unwrap_or(trimmed)
+}
+
+/// `normalize_model_id(model_id) == needle` for a `needle` that is already
+/// normalized (lowercase), without allocating. The origin lookups compare one
+/// id against every model of the whole models.dev catalogue, per model, per
+/// refresh: the per-comparison `String` was most of a web picker refresh
+/// (27-11).
+fn normalized_eq(model_id: &str, needle: &str) -> bool {
+    bare_model_id(model_id).eq_ignore_ascii_case(needle)
+}
+
+/// `normalize_model_id(model_id).starts_with(stem)` for a lowercase `stem`,
+/// without allocating.
+fn normalized_starts_with(model_id: &str, stem: &str) -> bool {
+    bare_model_id(model_id)
+        .get(..stem.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(stem))
 }
 
 /// One pass of suffix stripping: a re-selling provider's id often carries a
@@ -653,7 +674,7 @@ fn family_share(entry: &DirectProviderCatalogEntry, stem: &str) -> f64 {
     let hits = entry
         .models
         .iter()
-        .filter(|m| normalize_model_id(m).starts_with(stem))
+        .filter(|m| normalized_starts_with(m, stem))
         .count();
     hits as f64 / entry.models.len() as f64
 }
@@ -709,7 +730,7 @@ pub fn find_model_origin(
         let mut out = Vec::new();
         for entry in catalog {
             for model in &entry.models {
-                if normalize_model_id(model) == needle {
+                if normalized_eq(model, needle) {
                     out.push((entry, model));
                 }
             }
@@ -741,7 +762,15 @@ pub fn find_model_origin(
     }
 
     let stem = family_stem(&matched_query);
-    candidates.sort_by(|(entry_a, model_a), (entry_b, model_b)| {
+    // `family_share` walks the entry's whole model list. Computed inside the
+    // comparator it ran O(n log n) times per lookup: a model that dozens of
+    // providers re-list (DeepSeek) took minutes per refresh in a debug build
+    // (27-11). Once per candidate, same order.
+    let mut ranked: Vec<_> = candidates
+        .into_iter()
+        .map(|(entry, model)| (family_share(entry, &stem), entry, model))
+        .collect();
+    ranked.sort_by(|(share_a, entry_a, model_a), (share_b, entry_b, model_b)| {
         let bare_a = !model_a.contains('/');
         let bare_b = !model_b.contains('/');
         let maker_a = MODEL_MAKERS.contains(&entry_a.id.as_str());
@@ -750,14 +779,14 @@ pub fn find_model_origin(
             .cmp(&maker_a) // the model's own lab (true) sorts first
             .then(bare_b.cmp(&bare_a)) // bare (true) before prefixed (false)
             .then_with(|| {
-                family_share(entry_b, &stem)
-                    .partial_cmp(&family_share(entry_a, &stem))
+                share_b
+                    .partial_cmp(share_a)
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .then_with(|| entry_a.id.cmp(&entry_b.id))
     });
 
-    let (entry, model) = candidates.into_iter().next()?;
+    let (_, entry, model) = ranked.into_iter().next()?;
     Some(ModelOrigin {
         provider_id: entry.id.clone(),
         model_key: model.clone(),

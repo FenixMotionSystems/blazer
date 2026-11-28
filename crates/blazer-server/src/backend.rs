@@ -1674,6 +1674,34 @@ impl BackendManager {
         all
     }
 
+    /// Ask every configured provider for its live model list, one at a time.
+    ///
+    /// `refresh_models` keeps what it fetches in memory only; `providers.json`
+    /// holds just the configured models. So after every restart a provider
+    /// showed only those (Mistral: `codestral-2508`, without the DeepSeek it
+    /// also serves) until someone opened the web picker — and agents started
+    /// through the MCP could not pick the rest (Javiju, 27-11). This runs once
+    /// at startup, off the startup path. A provider that is down or slow costs
+    /// at most `per_provider` and does not hold up the others.
+    /// Returns how many providers answered.
+    pub async fn refresh_all_models(&self, per_provider: std::time::Duration) -> usize {
+        let ids: Vec<String> = self.providers.read().await.keys().cloned().collect();
+        let mut refreshed = 0;
+        for provider_id in ids {
+            let request = RefreshModelsRequest {
+                provider_id: provider_id.clone(),
+            };
+            match tokio::time::timeout(per_provider, self.refresh_models(request)).await {
+                Ok(Ok(_)) => refreshed += 1,
+                Ok(Err(error)) => {
+                    tracing::warn!(provider = %provider_id, %error, "startup model refresh failed")
+                }
+                Err(_) => tracing::warn!(provider = %provider_id, "startup model refresh timed out"),
+            }
+        }
+        refreshed
+    }
+
     pub async fn refresh_models(&self, request: RefreshModelsRequest) -> Result<BackendStateView> {
         let provider_id = request.provider_id.trim().to_string();
         if provider_id.is_empty() {
@@ -3742,6 +3770,80 @@ pub(crate) mod tests {
             cfg.tool_mode_for_active_model(),
             blazer_common::llm::ToolMode::Native
         );
+    }
+
+    /// After a restart only the configured models were known until someone
+    /// refreshed from the web (27-11). The startup refresh must bring the live
+    /// list of every provider that answers, and a dead one must not stop it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_startup_refresh_brings_every_live_model_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Ids no catalogue knows: the test is about the live list arriving, not
+        // about origin lookups (which walk the real models.dev cache).
+        let body = r#"{"object":"list","data":[{"id":"blazer-test-configured","object":"model"},{"id":"blazer-test-live-only","object":"model"}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                // One request per connection: a kept-alive socket would carry
+                // the next request (the price lookup) to a loop that no longer
+                // reads it.
+                let reply = if asked.starts_with("GET /v1/models") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-startup-refresh.json");
+        let auth_path = unique_temp_path("auth-startup-refresh.json");
+        let routes_path = unique_temp_path("routes-startup-refresh.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("test-live".into());
+        let mut live = local_provider("Live", "blazer-test-configured");
+        live.base_url = format!("http://{addr}/v1");
+        config.providers.insert("test-live".into(), live);
+        // Nothing listens on port 9: this one fails, the other still refreshes.
+        config
+            .providers
+            .insert("dead".into(), local_provider("Dead", "x"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let answered = manager
+            .refresh_all_models(std::time::Duration::from_secs(5))
+            .await;
+
+        assert_eq!(answered, 1);
+        let view = manager.snapshot().await.unwrap();
+        let models = &view
+            .providers
+            .iter()
+            .find(|p| p.id == "test-live")
+            .unwrap()
+            .models;
+        assert!(
+            models.iter().any(|m| m == "blazer-test-live-only"),
+            "the live list reached the provider: {models:?}"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
     }
 
     #[tokio::test]
