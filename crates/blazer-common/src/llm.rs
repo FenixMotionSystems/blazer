@@ -2003,12 +2003,13 @@ pub fn model_tool_call_flag(
     if let Some(flag) = entry.model_tool_call.get(model) {
         return Some(*flag);
     }
-    let others: Vec<DirectProviderCatalogEntry> = catalog
-        .iter()
-        .filter(|candidate| candidate.id != entry.id)
-        .cloned()
-        .collect();
-    crate::models_dev::origin_model_metadata(model, &others).and_then(|meta| meta.tool_call)
+    // Excluded by the index rather than by copying the catalogue without this
+    // entry: that copy was six megabytes of entries per model, on a path every
+    // tool-mode resolution walks.
+    let index = crate::models_dev::CatalogIndex::build(catalog);
+    index
+        .origin_metadata(model, catalog, Some(&entry.id))
+        .and_then(|meta| meta.tool_call)
 }
 
 /// Resolve the effective tool-calling mode for `(provider, model)`.

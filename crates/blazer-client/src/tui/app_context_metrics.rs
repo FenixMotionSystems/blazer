@@ -397,14 +397,10 @@ pub(crate) fn model_context_from_catalog(
         // Not in the provider's own table: where does this model come from?
         // `find_model_origin` strips the org prefix and known suffixes
         // (-rl, dates) and prefers the lab that publishes the bare id. The
-        // provider itself is left out, or its own listing would match.
-        let others: Vec<_> = catalog
-            .iter()
-            .filter(|other| other.id != entry.id)
-            .cloned()
-            .collect();
-        if let Some(origin) = blazer_common::models_dev::find_model_origin(model, &others) {
-            let size = others
+        // provider itself is excluded, or its own listing would match.
+        let index = blazer_common::models_dev::CatalogIndex::build(catalog);
+        if let Some(origin) = index.find_origin(model, catalog, Some(&entry.id)) {
+            let size = catalog
                 .iter()
                 .find(|other| other.id == origin.provider_id)
                 .and_then(|other| other.model_context_sizes.get(&origin.model_key))

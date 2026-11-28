@@ -1192,6 +1192,20 @@ async fn main() -> Result<()> {
         let _ = blazer_common::models_dev::refresh_cache_if_stale().await;
     });
 
+    // Live model lists are kept in memory only, so after every restart each
+    // provider knew just its configured models until someone refreshed from
+    // the web (27-11: Mistral showed only codestral to MCP agents). Ask them
+    // all once, in the background.
+    {
+        let backend = Arc::clone(&backend);
+        tokio::spawn(async move {
+            let answered = backend
+                .refresh_all_models(std::time::Duration::from_secs(20))
+                .await;
+            info!(answered, "startup model refresh done");
+        });
+    }
+
     // Prices and model data go stale (MiMo-V2.6-Pro went from $0.43 to $3.50
     // while the book kept the old one): re-read each provider's own table now
     // and then. Off the startup path, with a random head start.

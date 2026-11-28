@@ -87,9 +87,25 @@ fn fill_metadata_gaps(
     config: &mut LlmConfig,
     candidates: &[DirectProviderCatalogEntry],
 ) {
-    let entry = select_catalog_enrichment(provider_id, &config.base_url, candidates).cloned();
+    fill_metadata_gaps_indexed(
+        provider_id,
+        config,
+        &blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(candidates.to_vec())),
+    );
+}
+
+/// [`fill_metadata_gaps`] with a catalogue whose origin index is already built.
+/// The refresh path runs this once per provider per refresh, and rebuilding
+/// the index inside it multiplied that by the catalogue size.
+fn fill_metadata_gaps_indexed(
+    provider_id: &str,
+    config: &mut LlmConfig,
+    catalog: &blazer_common::models_dev::IndexedCatalog,
+) {
+    let entry =
+        select_catalog_enrichment(provider_id, &config.base_url, catalog.entries()).cloned();
     enrich_provider_metadata(config, entry);
-    enrich_provider_metadata_from_origins(config, candidates);
+    enrich_provider_metadata_from_origins(config, catalog);
     apply_model_overrides(config);
 }
 
@@ -146,8 +162,8 @@ fn apply_model_overrides(config: &mut LlmConfig) {
 /// asks). Not the merged `load_direct_provider_catalog`: a cloud/user
 /// provider of the same id has already shadowed the models.dev entry with its
 /// empty maps, so a merged lookup returns our own gap.
-fn models_dev_candidates() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
-    blazer_common::cost::models_dev_entries()
+fn models_dev_candidates() -> std::sync::Arc<blazer_common::models_dev::IndexedCatalog> {
+    blazer_common::cost::models_dev_catalog()
 }
 
 /// Fill per-model metadata gaps using each model's ORIGIN elsewhere in the
@@ -165,7 +181,7 @@ fn models_dev_candidates() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
 /// charge whatever it wants for weights it did not train.
 fn enrich_provider_metadata_from_origins(
     config: &mut LlmConfig,
-    catalog: &[DirectProviderCatalogEntry],
+    catalog: &blazer_common::models_dev::IndexedCatalog,
 ) {
     let mut models = config.models.clone();
     if let Some(active) = config.model_name.as_deref() {
@@ -185,7 +201,7 @@ fn enrich_provider_metadata_from_origins(
         {
             continue;
         }
-        let Some(meta) = blazer_common::models_dev::origin_model_metadata(&model, catalog) else {
+        let Some(meta) = catalog.origin_metadata(&model) else {
             continue;
         };
         if !config.model_context_sizes.contains_key(&model) {
@@ -1096,7 +1112,7 @@ impl BackendManager {
         // 16k default. PrimaLabs and friends have no models.dev entry for the
         // PROVIDER, but its MODELS usually are catalogued elsewhere; the origin
         // pass covers that. Gap-fill only — never overrides values the user set.
-        fill_metadata_gaps(provider_id, &mut config, &models_dev_candidates());
+        fill_metadata_gaps_indexed(provider_id, &mut config, &models_dev_candidates());
         if config.resolved_api_key().is_none() {
             if let Some(key) = resolve_provider_api_key(auth_namespaces, provider_id) {
                 config.api_key = Some(key);
@@ -1681,62 +1697,65 @@ impl BackendManager {
 
         let views = providers
             .iter()
-            .map(|(id, runtime)| BackendProviderView {
-                id: id.clone(),
-                label: runtime.config.display_name(id),
-                provider: runtime.config.provider.clone(),
-                source: runtime.config.source.clone(),
-                base_url: runtime.config.base_url.clone(),
-                active_model: runtime.config.model_name.clone(),
-                models: runtime.config.advertised_models(),
-                chat_models: runtime.config.chat_models(id),
-                model_types: runtime.config.model_types(id),
-                context_size: runtime.config.context_size_for_active_model(),
-                model_context_sizes: runtime.config.model_context_sizes.clone(),
-                model_output_tokens: runtime.config.model_output_tokens.clone(),
-                model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
-                model_effort_values: runtime.config.model_effort_values(),
-                vision_supported: runtime.config.vision_supported_for_active_model(),
-                vision_capable: runtime.config.any_model_supports_vision(),
-                model_metadata_source: runtime.config.model_metadata_source.clone(),
-                model_capabilities: runtime.config.model_capabilities(),
-                model_pricing: blazer_common::ledger::model_costs(
-                    id,
-                    &runtime.config.advertised_models(),
-                )
-                .into_iter()
-                .map(|(model, cost)| {
-                    (
-                        model,
-                        ModelPriceView {
-                            input: cost.input,
-                            output: cost.output,
-                        },
+            .map(|(id, runtime)| {
+                let (model_types, chat_models) = runtime.config.model_types_and_chat_models(id);
+                BackendProviderView {
+                    id: id.clone(),
+                    label: runtime.config.display_name(id),
+                    provider: runtime.config.provider.clone(),
+                    source: runtime.config.source.clone(),
+                    base_url: runtime.config.base_url.clone(),
+                    active_model: runtime.config.model_name.clone(),
+                    models: runtime.config.advertised_models(),
+                    chat_models,
+                    model_types,
+                    context_size: runtime.config.context_size_for_active_model(),
+                    model_context_sizes: runtime.config.model_context_sizes.clone(),
+                    model_output_tokens: runtime.config.model_output_tokens.clone(),
+                    model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
+                    model_effort_values: runtime.config.model_effort_values(),
+                    vision_supported: runtime.config.vision_supported_for_active_model(),
+                    vision_capable: runtime.config.any_model_supports_vision(),
+                    model_metadata_source: runtime.config.model_metadata_source.clone(),
+                    model_capabilities: runtime.config.model_capabilities(),
+                    model_pricing: blazer_common::ledger::model_costs(
+                        id,
+                        &runtime.config.advertised_models(),
                     )
-                })
-                .collect(),
-                api_key_configured: runtime.config.resolved_api_key().is_some(),
-                api_key_env: runtime.config.api_key_env.clone(),
-                configured: configured_ids.contains(id),
-                context_is_default: {
-                    let model = runtime.config.model_name.clone().unwrap_or_default();
-                    runtime
-                        .config
-                        .model_context_sizes
-                        .get(&model)
-                        .copied()
-                        .filter(|v| *v > 0)
-                        .is_none()
-                },
-                chat_selectable: true,
-                agent_slots: runtime.config.agent_slots.clone(),
-                aux_slot: runtime.config.aux_slot,
-                // Only a provider that reserved slots has a cache policy to
-                // show; for the rest, absent keeps the field out of the JSON.
-                slot_cache_to_disk: (!runtime.config.agent_slots.is_empty()
-                    || runtime.config.aux_slot.is_some())
+                    .into_iter()
+                    .map(|(model, cost)| {
+                        (
+                            model,
+                            ModelPriceView {
+                                input: cost.input,
+                                output: cost.output,
+                            },
+                        )
+                    })
+                    .collect(),
+                    api_key_configured: runtime.config.resolved_api_key().is_some(),
+                    api_key_env: runtime.config.api_key_env.clone(),
+                    configured: configured_ids.contains(id),
+                    context_is_default: {
+                        let model = runtime.config.model_name.clone().unwrap_or_default();
+                        runtime
+                            .config
+                            .model_context_sizes
+                            .get(&model)
+                            .copied()
+                            .filter(|v| *v > 0)
+                            .is_none()
+                    },
+                    chat_selectable: true,
+                    agent_slots: runtime.config.agent_slots.clone(),
+                    aux_slot: runtime.config.aux_slot,
+                    // Only a provider that reserved slots has a cache policy to
+                    // show; for the rest, absent keeps the field out of the JSON.
+                    slot_cache_to_disk: (!runtime.config.agent_slots.is_empty()
+                        || runtime.config.aux_slot.is_some())
                     .then_some(runtime.config.slot_cache_to_disk),
-                slot_cache_max_gb: runtime.config.slot_cache_max_gb,
+                    slot_cache_max_gb: runtime.config.slot_cache_max_gb,
+                }
             })
             .collect();
 
@@ -1913,6 +1932,49 @@ impl BackendManager {
         all
     }
 
+    /// Ask every CONFIGURED provider for its live model list, one at a time.
+    ///
+    /// `refresh_models` keeps what it fetches in memory only; `providers.json`
+    /// holds just the configured models. So after every restart a provider
+    /// showed only those (Mistral: `codestral-2508`, without the DeepSeek it
+    /// also serves) until someone opened the web picker — and agents started
+    /// through the MCP could not pick the rest (Javiju, 27-11). This runs once
+    /// at startup, off the startup path. A provider that is down or slow costs
+    /// at most `per_provider` and does not hold up the others.
+    ///
+    /// "Configured" is `configured_provider_ids`, not the keys of `providers`:
+    /// that map also carries every models.dev entry the catalogue knows, and
+    /// asking all ~300 of them costs about a second each over the network —
+    /// with no key for most, and nothing to learn for the ones the catalogue
+    /// already describes in full. That fan-out is what left this step running
+    /// for half an hour (28-11).
+    /// Returns how many providers answered.
+    pub async fn refresh_all_models(&self, per_provider: std::time::Duration) -> usize {
+        let configured = self.configured_provider_ids.read().await.clone();
+        let ids: Vec<String> = self
+            .providers
+            .read()
+            .await
+            .keys()
+            .filter(|id| configured.contains(*id))
+            .cloned()
+            .collect();
+        let mut refreshed = 0;
+        for provider_id in ids {
+            let request = RefreshModelsRequest {
+                provider_id: provider_id.clone(),
+            };
+            match tokio::time::timeout(per_provider, self.refresh_models(request)).await {
+                Ok(Ok(_)) => refreshed += 1,
+                Ok(Err(error)) => {
+                    tracing::warn!(provider = %provider_id, %error, "startup model refresh failed")
+                }
+                Err(_) => tracing::warn!(provider = %provider_id, "startup model refresh timed out"),
+            }
+        }
+        refreshed
+    }
+
     pub async fn refresh_models(&self, request: RefreshModelsRequest) -> Result<BackendStateView> {
         let provider_id = request.provider_id.trim().to_string();
         if provider_id.is_empty() {
@@ -1943,7 +2005,7 @@ impl BackendManager {
                 fetched_models,
                 &runtime.config.removed_models,
             );
-            fill_metadata_gaps(&provider_id, &mut runtime.config, &models_dev_candidates());
+            fill_metadata_gaps_indexed(&provider_id, &mut runtime.config, &models_dev_candidates());
             apply_published_metadata(&mut runtime.config, &published);
         }
 
@@ -3374,6 +3436,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// A slice catalogue with its origin index built, for the tests that hand a
+    /// catalogue straight to the enrichment passes.
+    fn indexed(
+        catalog: &[DirectProviderCatalogEntry],
+    ) -> blazer_common::models_dev::IndexedCatalog {
+        blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(catalog.to_vec()))
+    }
+
     /// The relay resolves a provider on every single request. When several
     /// requests name the same model — one swarm, five workers, one model —
     /// they must share a client rather than each opening its own connection
@@ -4075,6 +4145,80 @@ pub(crate) mod tests {
         );
     }
 
+    /// After a restart only the configured models were known until someone
+    /// refreshed from the web (27-11). The startup refresh must bring the live
+    /// list of every provider that answers, and a dead one must not stop it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_startup_refresh_brings_every_live_model_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Ids no catalogue knows: the test is about the live list arriving, not
+        // about origin lookups (which walk the real models.dev cache).
+        let body = r#"{"object":"list","data":[{"id":"blazer-test-configured","object":"model"},{"id":"blazer-test-live-only","object":"model"}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                // One request per connection: a kept-alive socket would carry
+                // the next request (the price lookup) to a loop that no longer
+                // reads it.
+                let reply = if asked.starts_with("GET /v1/models") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-startup-refresh.json");
+        let auth_path = unique_temp_path("auth-startup-refresh.json");
+        let routes_path = unique_temp_path("routes-startup-refresh.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("test-live".into());
+        let mut live = local_provider("Live", "blazer-test-configured");
+        live.base_url = format!("http://{addr}/v1");
+        config.providers.insert("test-live".into(), live);
+        // Nothing listens on port 9: this one fails, the other still refreshes.
+        config
+            .providers
+            .insert("dead".into(), local_provider("Dead", "x"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let answered = manager
+            .refresh_all_models(std::time::Duration::from_secs(5))
+            .await;
+
+        assert_eq!(answered, 1);
+        let view = manager.snapshot().await.unwrap();
+        let models = &view
+            .providers
+            .iter()
+            .find(|p| p.id == "test-live")
+            .unwrap()
+            .models;
+        assert!(
+            models.iter().any(|m| m == "blazer-test-live-only"),
+            "the live list reached the provider: {models:?}"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
     #[tokio::test]
     async fn a_refresh_keeps_the_prices_the_provider_publishes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4237,7 +4381,7 @@ pub(crate) mod tests {
         assert!(cfg.model_context_sizes.is_empty());
 
         let catalog = blazer_common::models_dev::baked_snapshot();
-        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+        enrich_provider_metadata_from_origins(&mut cfg, &indexed(&catalog));
 
         let context = cfg
             .model_context_sizes
@@ -4280,7 +4424,7 @@ pub(crate) mod tests {
         cfg.vision_supported = true;
 
         let catalog = blazer_common::models_dev::baked_snapshot();
-        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+        enrich_provider_metadata_from_origins(&mut cfg, &indexed(&catalog));
 
         assert_eq!(
             cfg.model_vision_support
@@ -4305,7 +4449,7 @@ pub(crate) mod tests {
             .insert("primalabs-ai/MiMo-V2.6-Pro-RL".to_string(), 42);
 
         let catalog = blazer_common::models_dev::baked_snapshot();
-        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+        enrich_provider_metadata_from_origins(&mut cfg, &indexed(&catalog));
 
         assert_eq!(
             cfg.model_context_sizes.get("primalabs-ai/MiMo-V2.6-Pro-RL"),
@@ -4740,7 +4884,7 @@ pub(crate) mod tests {
         {
             let mut providers = manager.providers.write().await;
             let runtime = providers.get_mut(&entry.id).unwrap();
-            fill_metadata_gaps(&entry.id, &mut runtime.config, &models_dev_candidates());
+            fill_metadata_gaps_indexed(&entry.id, &mut runtime.config, &models_dev_candidates());
         }
         let after_refresh = manager.model_metadata(&entry.id, &model).await.unwrap();
         assert_eq!(after_refresh.metadata.context_size.value, Some(123_456));
