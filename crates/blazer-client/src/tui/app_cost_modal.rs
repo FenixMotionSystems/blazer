@@ -404,6 +404,9 @@ fn human_bytes(bytes: u64) -> String {
 impl App {
     /// `/cost`: open the screen, on `view` and the month.
     pub(super) fn open_cost_modal(&mut self, view: CostView) {
+        // Same reason as `/status`: whatever is pending goes up before the
+        // screen reads, so what it shows is the one book.
+        self.start_ledger_upload();
         let today = chrono::Utc::now().date_naive();
         let period = Period::Month;
         let (entries, on, disk) = match ledger::active() {

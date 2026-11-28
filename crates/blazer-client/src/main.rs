@@ -135,7 +135,24 @@ async fn main() -> Result<()> {
         // were born) not one headless call reached `/cost` (found 28-11).
         Ok(cli::Cli::Run(options)) => {
             activate_spending_ledger();
+            // What this run was told to use. A `--connection` flag wins; with
+            // none, the file decides, exactly as the agent itself resolves it.
+            let requested = options.connection.clone();
             let code = run::run_cli(options).await?;
+            // A headless run may never show a screen, so this is the one moment
+            // it can hand what it booked to the server's book. Best effort: the
+            // exit code is the run's, not the sync's, and nothing pending is
+            // lost — the cursor did not move, so the next start sends it.
+            let connection = tui::App::connection_on_disk();
+            let mode = requested
+                .or_else(|| connection.mode.clone())
+                .unwrap_or_else(|| "direct".into());
+            server_agent::upload_pending_spend(
+                &mode,
+                connection.server_url.as_deref(),
+                connection.auth_namespace.as_deref(),
+            )
+            .await;
             std::process::exit(code);
         }
         Ok(cli::Cli::Agents(command)) => {

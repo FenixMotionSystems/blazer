@@ -616,6 +616,16 @@ impl App {
             }))
     }
 
+    /// The `[connection]` this process is on, for callers outside the TUI
+    /// screens — the headless host, which hands its spending over on the way
+    /// out. Missing config reads as direct mode: nothing to hand over.
+    pub(crate) fn connection_on_disk() -> BlazerClientTomlConnection {
+        Self::current_client_connection().unwrap_or_else(|_| BlazerClientTomlConnection {
+            mode: Some("direct".into()),
+            ..BlazerClientTomlConnection::default()
+        })
+    }
+
     /// Every direct provider this host has configured, as configs a child
     /// agent can be built from — keyed by provider id.
     ///

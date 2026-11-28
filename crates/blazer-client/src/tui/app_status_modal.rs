@@ -83,6 +83,10 @@ pub struct StatusModal {
 
 impl App {
     pub(super) fn open_status_modal(&mut self) {
+        // Opening the screen is a reason to believe something may be waiting to
+        // reach the server: hand it over first, so the figures below are the
+        // book, not one machine's half of it.
+        self.start_ledger_upload();
         let report = self.build_status_report();
         self.modal = Some(AppModal::Status(StatusModal { report }));
         self.modal_scroll = 0;

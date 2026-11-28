@@ -397,6 +397,48 @@ pub(crate) fn child_catalog(
     catalog
 }
 
+/// Hand this machine's spending to the server's book, when this installation
+/// has one configured. Used by the headless host, which may never show a screen.
+///
+/// `connection` is the `[connection]` this process is running on: with no
+/// server URL — or a direct-mode setup that names one only as a fallback —
+/// there is nothing to hand over, and the local book stays the whole story.
+pub(crate) async fn upload_pending_spend(
+    connection_mode: &str,
+    server_url: Option<&str>,
+    auth_namespace: Option<&str>,
+) -> blazer_common::ledger_upload::UploadOutcome {
+    use blazer_common::ledger_upload::{self, UploadOutcome};
+    // Only a process that runs in server mode has a book to hand over to: in
+    // direct mode the server URL names a place this run never talks to.
+    if connection_mode != "server" {
+        return UploadOutcome::NoServer;
+    }
+    let Some(url) = server_url.map(str::trim).filter(|url| !url.is_empty()) else {
+        return UploadOutcome::NoServer;
+    };
+    let Some(dir) = blazer_common::ledger::default_dir() else {
+        return UploadOutcome::NoServer;
+    };
+    let token = token(auth_namespace);
+    let outcome =
+        ledger_upload::upload_pending(url, token.as_deref(), &dir, ledger_upload::BATCH).await;
+    match &outcome {
+        UploadOutcome::Uploaded { entries, .. } if *entries > 0 => {
+            tracing::info!(
+                target: "blazer::ledger",
+                entries,
+                "handed this machine's spending to the server"
+            );
+        }
+        UploadOutcome::Failed { why, .. } => {
+            tracing::warn!(target: "blazer::ledger", %why, "could not hand the spending over");
+        }
+        _ => {}
+    }
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,7 +485,10 @@ mod tests {
 
         let head = head_rx.recv().expect("the request head");
         let lower = head.to_ascii_lowercase();
-        assert!(lower.contains("cf-access-client-id: abc123.access"), "{head}");
+        assert!(
+            lower.contains("cf-access-client-id: abc123.access"),
+            "{head}"
+        );
         assert!(lower.contains("cf-access-client-secret: s3cr3t"), "{head}");
         assert!(lower.contains("authorization: bearer t0k"), "{head}");
 
@@ -586,7 +631,10 @@ mod tests {
             None,
         )
         .unwrap();
-        let extra = config.extra_body.as_ref().expect("the provider is still named");
+        let extra = config
+            .extra_body
+            .as_ref()
+            .expect("the provider is still named");
         assert!(extra.get("blazer_session_id").is_none());
         assert!(extra.get("blazer_call_kind").is_none());
         assert!(extra.get("blazer_session_parent").is_none());
@@ -651,6 +699,28 @@ mod tests {
         assert_eq!(
             session_tool_mode(None, None, "m", &mut lookup),
             ToolMode::Text
+        );
+    }
+
+    /// A direct-mode run talks to no server, so there is nothing to hand over
+    /// and no request is made: the local book is the whole story, as before.
+    #[tokio::test]
+    async fn a_direct_run_hands_nothing_over() {
+        let outcome = upload_pending_spend("direct", Some("http://127.0.0.1:1"), Some("tui")).await;
+        assert_eq!(
+            outcome,
+            blazer_common::ledger_upload::UploadOutcome::NoServer
+        );
+    }
+
+    /// A server run with no URL configured has nothing to hand over either:
+    /// the fallback address is not a place this process ever used.
+    #[tokio::test]
+    async fn a_server_run_without_an_address_hands_nothing_over() {
+        let outcome = upload_pending_spend("server", None, Some("tui")).await;
+        assert_eq!(
+            outcome,
+            blazer_common::ledger_upload::UploadOutcome::NoServer
         );
     }
 }

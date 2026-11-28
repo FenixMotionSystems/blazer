@@ -66,6 +66,7 @@ mod app_context_metrics;
 pub(crate) use app_context_metrics::{model_context_from_catalog, resolve_context_from_map};
 mod app_cost_modal;
 mod app_extras;
+mod app_ledger_sync;
 mod app_fork;
 mod app_generation_approval;
 mod app_generation_tiers_modal;
@@ -375,6 +376,9 @@ pub struct App {
     pub(crate) spent_tokens: blazer_common::cost::TokenUsage,
     /// What this conversation has cost, for the header; see `app_session_spend`.
     spend_cache: app_session_spend::SpendCache,
+    /// The last answer from handing this machine's spending to the server, and
+    /// whether a trip is in flight (see `app_ledger_sync`).
+    ledger_sync: app_ledger_sync::LedgerSyncHandle,
     /// Whether every counted turn so far said how much of its input came from
     /// cache. One turn that says nothing flips this, and then
     /// `spent_tokens.cached_input` is dropped to `None` instead of being left
@@ -820,6 +824,7 @@ impl Default for App {
             pending_take: None,
             spent_tokens: Default::default(),
             spend_cache: Default::default(),
+            ledger_sync: Default::default(),
             // Nothing has failed to report yet, so the totals start whole.
             spent_cache_read_complete: true,
             spent_cache_write_complete: true,
