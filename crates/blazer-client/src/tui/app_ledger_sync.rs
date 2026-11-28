@@ -69,10 +69,19 @@ impl App {
         if ledger_upload::pending(&ledger, cursor.as_deref(), 1).is_empty() {
             return;
         }
-        let url = self.resolved_server_url_snapshot();
-        if url.trim().is_empty() {
+        let url = self
+            .connection_snapshot
+            .server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string);
+        // Only an address this installation actually names: `resolved_server_url`
+        // would invent `http://localhost:8080`, and uploading spending to a
+        // server nobody configured is worse than keeping it here.
+        let Some(url) = url else {
             return;
-        }
+        };
         let token = self.server_api_token_snapshot();
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
