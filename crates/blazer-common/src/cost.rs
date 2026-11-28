@@ -477,9 +477,7 @@ pub fn models_dev_catalog() -> std::sync::Arc<crate::models_dev::IndexedCatalog>
             }
         }
     }
-    let catalog = std::sync::Arc::new(crate::models_dev::IndexedCatalog::new(
-        models_dev_entries(),
-    ));
+    let catalog = std::sync::Arc::new(crate::models_dev::IndexedCatalog::new(models_dev_entries()));
     if let Ok(mut memo) = MEMO.lock() {
         *memo = Some((stamp, catalog.clone()));
     }

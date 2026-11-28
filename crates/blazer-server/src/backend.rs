@@ -90,9 +90,7 @@ fn fill_metadata_gaps(
     fill_metadata_gaps_indexed(
         provider_id,
         config,
-        &blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(
-            candidates.to_vec(),
-        )),
+        &blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(candidates.to_vec())),
     );
 }
 
@@ -1487,53 +1485,53 @@ impl BackendManager {
             .map(|(id, runtime)| {
                 let (model_types, chat_models) = runtime.config.model_types_and_chat_models(id);
                 BackendProviderView {
-                id: id.clone(),
-                label: runtime.config.display_name(id),
-                provider: runtime.config.provider.clone(),
-                source: runtime.config.source.clone(),
-                base_url: runtime.config.base_url.clone(),
-                active_model: runtime.config.model_name.clone(),
-                models: runtime.config.advertised_models(),
-                chat_models,
-                model_types,
-                context_size: runtime.config.context_size_for_active_model(),
-                model_context_sizes: runtime.config.model_context_sizes.clone(),
-                model_output_tokens: runtime.config.model_output_tokens.clone(),
-                model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
-                model_effort_values: runtime.config.model_effort_values(),
-                vision_supported: runtime.config.vision_supported_for_active_model(),
-                vision_capable: runtime.config.any_model_supports_vision(),
-                model_metadata_source: runtime.config.model_metadata_source.clone(),
-                model_capabilities: runtime.config.model_capabilities(),
-                model_pricing: blazer_common::ledger::model_costs(
-                    id,
-                    &runtime.config.advertised_models(),
-                )
-                .into_iter()
-                .map(|(model, cost)| {
-                    (
-                        model,
-                        ModelPriceView {
-                            input: cost.input,
-                            output: cost.output,
-                        },
+                    id: id.clone(),
+                    label: runtime.config.display_name(id),
+                    provider: runtime.config.provider.clone(),
+                    source: runtime.config.source.clone(),
+                    base_url: runtime.config.base_url.clone(),
+                    active_model: runtime.config.model_name.clone(),
+                    models: runtime.config.advertised_models(),
+                    chat_models,
+                    model_types,
+                    context_size: runtime.config.context_size_for_active_model(),
+                    model_context_sizes: runtime.config.model_context_sizes.clone(),
+                    model_output_tokens: runtime.config.model_output_tokens.clone(),
+                    model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
+                    model_effort_values: runtime.config.model_effort_values(),
+                    vision_supported: runtime.config.vision_supported_for_active_model(),
+                    vision_capable: runtime.config.any_model_supports_vision(),
+                    model_metadata_source: runtime.config.model_metadata_source.clone(),
+                    model_capabilities: runtime.config.model_capabilities(),
+                    model_pricing: blazer_common::ledger::model_costs(
+                        id,
+                        &runtime.config.advertised_models(),
                     )
-                })
-                .collect(),
-                api_key_configured: runtime.config.resolved_api_key().is_some(),
-                api_key_env: runtime.config.api_key_env.clone(),
-                configured: configured_ids.contains(id),
-                context_is_default: {
-                    let model = runtime.config.model_name.clone().unwrap_or_default();
-                    runtime
-                        .config
-                        .model_context_sizes
-                        .get(&model)
-                        .copied()
-                        .filter(|v| *v > 0)
-                        .is_none()
-                },
-                chat_selectable: true,
+                    .into_iter()
+                    .map(|(model, cost)| {
+                        (
+                            model,
+                            ModelPriceView {
+                                input: cost.input,
+                                output: cost.output,
+                            },
+                        )
+                    })
+                    .collect(),
+                    api_key_configured: runtime.config.resolved_api_key().is_some(),
+                    api_key_env: runtime.config.api_key_env.clone(),
+                    configured: configured_ids.contains(id),
+                    context_is_default: {
+                        let model = runtime.config.model_name.clone().unwrap_or_default();
+                        runtime
+                            .config
+                            .model_context_sizes
+                            .get(&model)
+                            .copied()
+                            .filter(|v| *v > 0)
+                            .is_none()
+                    },
+                    chat_selectable: true,
                 }
             })
             .collect();

@@ -540,11 +540,7 @@ impl LlmConfig {
 
     /// Effective kind of one model: user override > catalogue output
     /// modalities > chat. Never inferred from the model id.
-    pub fn model_kind(
-        &self,
-        provider_id: &str,
-        model: &str,
-    ) -> blazer_common::llm::ModelKind {
+    pub fn model_kind(&self, provider_id: &str, model: &str) -> blazer_common::llm::ModelKind {
         let catalog = blazer_common::cost::models_dev_catalog();
         self.model_kind_with_catalog(provider_id, model, &catalog)
     }
@@ -584,10 +580,7 @@ impl LlmConfig {
     pub fn model_types_and_chat_models(
         &self,
         provider_id: &str,
-    ) -> (
-        BTreeMap<String, blazer_common::llm::ModelKind>,
-        Vec<String>,
-    ) {
+    ) -> (BTreeMap<String, blazer_common::llm::ModelKind>, Vec<String>) {
         let catalog = blazer_common::cost::models_dev_catalog();
         let mut types = BTreeMap::new();
         let mut chat = Vec::new();

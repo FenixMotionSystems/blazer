@@ -781,9 +781,7 @@ impl CatalogIndex {
             .get(needle)
             .map(|hits| {
                 hits.iter()
-                    .filter(|(position, _)| {
-                        exclude.is_none_or(|id| catalog[*position].id != id)
-                    })
+                    .filter(|(position, _)| exclude.is_none_or(|id| catalog[*position].id != id))
                     .map(|(position, model)| (&catalog[*position], model))
                     .collect()
             })
@@ -2317,9 +2315,11 @@ mod tests {
         let ids: Vec<String> = catalog
             .iter()
             .flat_map(|entry| {
-                entry.models.iter().take(2).map(|model| {
-                    format!("reseller-ai/{model}")
-                })
+                entry
+                    .models
+                    .iter()
+                    .take(2)
+                    .map(|model| format!("reseller-ai/{model}"))
             })
             .take(60)
             .collect();
