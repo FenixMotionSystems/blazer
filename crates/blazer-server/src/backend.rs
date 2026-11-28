@@ -87,9 +87,27 @@ fn fill_metadata_gaps(
     config: &mut LlmConfig,
     candidates: &[DirectProviderCatalogEntry],
 ) {
-    let entry = select_catalog_enrichment(provider_id, &config.base_url, candidates).cloned();
+    fill_metadata_gaps_indexed(
+        provider_id,
+        config,
+        &blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(
+            candidates.to_vec(),
+        )),
+    );
+}
+
+/// [`fill_metadata_gaps`] with a catalogue whose origin index is already built.
+/// The refresh path runs this once per provider per refresh, and rebuilding
+/// the index inside it multiplied that by the catalogue size.
+fn fill_metadata_gaps_indexed(
+    provider_id: &str,
+    config: &mut LlmConfig,
+    catalog: &blazer_common::models_dev::IndexedCatalog,
+) {
+    let entry =
+        select_catalog_enrichment(provider_id, &config.base_url, catalog.entries()).cloned();
     enrich_provider_metadata(config, entry);
-    enrich_provider_metadata_from_origins(config, candidates);
+    enrich_provider_metadata_from_origins(config, catalog);
     apply_model_overrides(config);
 }
 
@@ -146,8 +164,8 @@ fn apply_model_overrides(config: &mut LlmConfig) {
 /// asks). Not the merged `load_direct_provider_catalog`: a cloud/user
 /// provider of the same id has already shadowed the models.dev entry with its
 /// empty maps, so a merged lookup returns our own gap.
-fn models_dev_candidates() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
-    blazer_common::cost::models_dev_entries()
+fn models_dev_candidates() -> std::sync::Arc<blazer_common::models_dev::IndexedCatalog> {
+    blazer_common::cost::models_dev_catalog()
 }
 
 /// Fill per-model metadata gaps using each model's ORIGIN elsewhere in the
@@ -165,7 +183,7 @@ fn models_dev_candidates() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
 /// charge whatever it wants for weights it did not train.
 fn enrich_provider_metadata_from_origins(
     config: &mut LlmConfig,
-    catalog: &[DirectProviderCatalogEntry],
+    catalog: &blazer_common::models_dev::IndexedCatalog,
 ) {
     let mut models = config.models.clone();
     if let Some(active) = config.model_name.as_deref() {
@@ -185,7 +203,7 @@ fn enrich_provider_metadata_from_origins(
         {
             continue;
         }
-        let Some(meta) = blazer_common::models_dev::origin_model_metadata(&model, catalog) else {
+        let Some(meta) = catalog.origin_metadata(&model) else {
             continue;
         };
         if !config.model_context_sizes.contains_key(&model) {
@@ -1003,7 +1021,7 @@ impl BackendManager {
         // 16k default. PrimaLabs and friends have no models.dev entry for the
         // PROVIDER, but its MODELS usually are catalogued elsewhere; the origin
         // pass covers that. Gap-fill only — never overrides values the user set.
-        fill_metadata_gaps(provider_id, &mut config, &models_dev_candidates());
+        fill_metadata_gaps_indexed(provider_id, &mut config, &models_dev_candidates());
         if config.resolved_api_key().is_none() {
             if let Some(key) = resolve_provider_api_key(auth_namespaces, provider_id) {
                 config.api_key = Some(key);
@@ -1466,7 +1484,9 @@ impl BackendManager {
 
         let views = providers
             .iter()
-            .map(|(id, runtime)| BackendProviderView {
+            .map(|(id, runtime)| {
+                let (model_types, chat_models) = runtime.config.model_types_and_chat_models(id);
+                BackendProviderView {
                 id: id.clone(),
                 label: runtime.config.display_name(id),
                 provider: runtime.config.provider.clone(),
@@ -1474,8 +1494,8 @@ impl BackendManager {
                 base_url: runtime.config.base_url.clone(),
                 active_model: runtime.config.model_name.clone(),
                 models: runtime.config.advertised_models(),
-                chat_models: runtime.config.chat_models(id),
-                model_types: runtime.config.model_types(id),
+                chat_models,
+                model_types,
                 context_size: runtime.config.context_size_for_active_model(),
                 model_context_sizes: runtime.config.model_context_sizes.clone(),
                 model_output_tokens: runtime.config.model_output_tokens.clone(),
@@ -1514,6 +1534,7 @@ impl BackendManager {
                         .is_none()
                 },
                 chat_selectable: true,
+                }
             })
             .collect();
 
@@ -1674,7 +1695,7 @@ impl BackendManager {
         all
     }
 
-    /// Ask every configured provider for its live model list, one at a time.
+    /// Ask every CONFIGURED provider for its live model list, one at a time.
     ///
     /// `refresh_models` keeps what it fetches in memory only; `providers.json`
     /// holds just the configured models. So after every restart a provider
@@ -1683,9 +1704,24 @@ impl BackendManager {
     /// through the MCP could not pick the rest (Javiju, 27-11). This runs once
     /// at startup, off the startup path. A provider that is down or slow costs
     /// at most `per_provider` and does not hold up the others.
+    ///
+    /// "Configured" is `configured_provider_ids`, not the keys of `providers`:
+    /// that map also carries every models.dev entry the catalogue knows, and
+    /// asking all ~300 of them costs about a second each over the network —
+    /// with no key for most, and nothing to learn for the ones the catalogue
+    /// already describes in full. That fan-out is what left this step running
+    /// for half an hour (28-11).
     /// Returns how many providers answered.
     pub async fn refresh_all_models(&self, per_provider: std::time::Duration) -> usize {
-        let ids: Vec<String> = self.providers.read().await.keys().cloned().collect();
+        let configured = self.configured_provider_ids.read().await.clone();
+        let ids: Vec<String> = self
+            .providers
+            .read()
+            .await
+            .keys()
+            .filter(|id| configured.contains(*id))
+            .cloned()
+            .collect();
         let mut refreshed = 0;
         for provider_id in ids {
             let request = RefreshModelsRequest {
@@ -1732,7 +1768,7 @@ impl BackendManager {
                 fetched_models,
                 &runtime.config.removed_models,
             );
-            fill_metadata_gaps(&provider_id, &mut runtime.config, &models_dev_candidates());
+            fill_metadata_gaps_indexed(&provider_id, &mut runtime.config, &models_dev_candidates());
             apply_published_metadata(&mut runtime.config, &published);
         }
 
@@ -3071,6 +3107,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// A slice catalogue with its origin index built, for the tests that hand a
+    /// catalogue straight to the enrichment passes.
+    fn indexed(
+        catalog: &[DirectProviderCatalogEntry],
+    ) -> blazer_common::models_dev::IndexedCatalog {
+        blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(catalog.to_vec()))
+    }
+
     /// The relay resolves a provider on every single request. When several
     /// requests name the same model — one swarm, five workers, one model —
     /// they must share a client rather than each opening its own connection
@@ -4008,7 +4052,7 @@ pub(crate) mod tests {
         assert!(cfg.model_context_sizes.is_empty());
 
         let catalog = blazer_common::models_dev::baked_snapshot();
-        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+        enrich_provider_metadata_from_origins(&mut cfg, &indexed(&catalog));
 
         let context = cfg
             .model_context_sizes
@@ -4051,7 +4095,7 @@ pub(crate) mod tests {
         cfg.vision_supported = true;
 
         let catalog = blazer_common::models_dev::baked_snapshot();
-        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+        enrich_provider_metadata_from_origins(&mut cfg, &indexed(&catalog));
 
         assert_eq!(
             cfg.model_vision_support
@@ -4076,7 +4120,7 @@ pub(crate) mod tests {
             .insert("primalabs-ai/MiMo-V2.6-Pro-RL".to_string(), 42);
 
         let catalog = blazer_common::models_dev::baked_snapshot();
-        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+        enrich_provider_metadata_from_origins(&mut cfg, &indexed(&catalog));
 
         assert_eq!(
             cfg.model_context_sizes.get("primalabs-ai/MiMo-V2.6-Pro-RL"),
@@ -4511,7 +4555,7 @@ pub(crate) mod tests {
         {
             let mut providers = manager.providers.write().await;
             let runtime = providers.get_mut(&entry.id).unwrap();
-            fill_metadata_gaps(&entry.id, &mut runtime.config, &models_dev_candidates());
+            fill_metadata_gaps_indexed(&entry.id, &mut runtime.config, &models_dev_candidates());
         }
         let after_refresh = manager.model_metadata(&entry.id, &model).await.unwrap();
         assert_eq!(after_refresh.metadata.context_size.value, Some(123_456));

@@ -545,7 +545,7 @@ impl LlmConfig {
         provider_id: &str,
         model: &str,
     ) -> blazer_common::llm::ModelKind {
-        let catalog = blazer_common::cost::models_dev_entries();
+        let catalog = blazer_common::cost::models_dev_catalog();
         self.model_kind_with_catalog(provider_id, model, &catalog)
     }
 
@@ -553,14 +553,15 @@ impl LlmConfig {
         &self,
         provider_id: &str,
         model: &str,
-        catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+        catalog: &blazer_common::models_dev::IndexedCatalog,
     ) -> blazer_common::llm::ModelKind {
-        blazer_common::models_dev::resolve_model_kind(
+        blazer_common::models_dev::resolve_model_kind_indexed(
             provider_id,
             &self.base_url,
             model,
             &self.model_overrides,
-            catalog,
+            catalog.entries(),
+            catalog.index(),
         )
         .value
         .unwrap_or(blazer_common::llm::ModelKind::Chat)
@@ -571,14 +572,39 @@ impl LlmConfig {
         &self,
         provider_id: &str,
     ) -> BTreeMap<String, blazer_common::llm::ModelKind> {
-        let catalog = blazer_common::cost::models_dev_entries();
+        let catalog = blazer_common::cost::models_dev_catalog();
         self.model_types_with_catalog(provider_id, &catalog)
+    }
+
+    /// `model_types` and `chat_models` for one provider, in a single pass.
+    ///
+    /// Both walk the same advertised models and ask the same question of each,
+    /// so answering them separately resolved every model twice — with two
+    /// catalog lookups, on every `/api/backend`, for every provider.
+    pub fn model_types_and_chat_models(
+        &self,
+        provider_id: &str,
+    ) -> (
+        BTreeMap<String, blazer_common::llm::ModelKind>,
+        Vec<String>,
+    ) {
+        let catalog = blazer_common::cost::models_dev_catalog();
+        let mut types = BTreeMap::new();
+        let mut chat = Vec::new();
+        for model in self.advertised_models() {
+            let kind = self.model_kind_with_catalog(provider_id, &model, &catalog);
+            if kind == blazer_common::llm::ModelKind::Chat {
+                chat.push(model.clone());
+            }
+            types.insert(model, kind);
+        }
+        (types, chat)
     }
 
     fn model_types_with_catalog(
         &self,
         provider_id: &str,
-        catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+        catalog: &blazer_common::models_dev::IndexedCatalog,
     ) -> BTreeMap<String, blazer_common::llm::ModelKind> {
         self.advertised_models()
             .into_iter()
@@ -593,14 +619,14 @@ impl LlmConfig {
     /// itself keeps every id because other routes (vision, embeddings) need
     /// them; chat surfaces read this one.
     pub fn chat_models(&self, provider_id: &str) -> Vec<String> {
-        let catalog = blazer_common::cost::models_dev_entries();
+        let catalog = blazer_common::cost::models_dev_catalog();
         self.chat_models_with_catalog(provider_id, &catalog)
     }
 
     fn chat_models_with_catalog(
         &self,
         provider_id: &str,
-        catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+        catalog: &blazer_common::models_dev::IndexedCatalog,
     ) -> Vec<String> {
         self.advertised_models()
             .into_iter()
@@ -617,13 +643,14 @@ impl LlmConfig {
         provider_id: &str,
         model: &str,
     ) -> blazer_common::llm::ResolvedModelMetadata {
-        let catalog = blazer_common::cost::models_dev_entries();
-        blazer_common::models_dev::resolve_model_metadata(
+        let catalog = blazer_common::cost::models_dev_catalog();
+        blazer_common::models_dev::resolve_model_metadata_indexed(
             provider_id,
             &self.base_url,
             model,
             &self.model_overrides,
-            &catalog,
+            catalog.entries(),
+            catalog.index(),
         )
     }
 
@@ -1923,14 +1950,15 @@ mod tests {
             ..LlmConfig::default()
         };
 
-        let types = config.model_types_with_catalog("acme", &catalog);
+        let indexed = blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(catalog.clone()));
+        let types = config.model_types_with_catalog("acme", &indexed);
         assert_eq!(types.get("talker"), Some(&blazer_common::llm::ModelKind::Chat));
         assert_eq!(types.get("painter"), Some(&blazer_common::llm::ModelKind::Image));
         assert_eq!(types.get("filmmaker"), Some(&blazer_common::llm::ModelKind::Video));
         assert_eq!(types.get("speaker"), Some(&blazer_common::llm::ModelKind::Speech));
 
         assert_eq!(
-            config.chat_models_with_catalog("acme", &catalog),
+            config.chat_models_with_catalog("acme", &indexed),
             vec!["talker".to_string()]
         );
     }
