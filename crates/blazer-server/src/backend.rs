@@ -4926,6 +4926,49 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(routes_path);
     }
 
+    /// The two files spell it differently and that is fine, as long as each is
+    /// consistent with itself: `providers.json` is camelCase (it is edited by
+    /// hand next to `baseUrl`), the server's TOML provider table is snake_case
+    /// like the rest of its keys (`first_byte_timeout_secs` next to it).
+    #[test]
+    fn the_provider_table_keeps_the_snake_case_spelling() {
+        let parsed: crate::config::LlmConfig = serde_json::from_value(serde_json::json!({
+            "base_url": "http://server:8080/v1",
+            "context_size": 350000,
+            "agent_slots": [0, 1],
+            "aux_slot": 2,
+            "slot_cache_to_disk": true,
+            "slot_cache_max_gb": 10,
+        }))
+        .expect("a hand-written provider table parses");
+        assert_eq!(parsed.agent_slots, vec![0, 1]);
+        assert_eq!(parsed.aux_slot, Some(2));
+        assert!(parsed.slot_cache_to_disk);
+        assert_eq!(parsed.slot_cache_max_gb, Some(10));
+    }
+
+    /// The exact JSON a person writes for aura's `local` provider, parsed the
+    /// way the server parses providers.json. The names are camelCase because
+    /// that file is edited by hand.
+    #[test]
+    fn the_slot_settings_are_written_in_camel_case_and_read_back() {
+        let path = unique_temp_path("providers-slots-json.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":[{"id":"local","baseUrl":"http://server:8080/v1","provider":"llamacpp",
+                "defaultModel":"inkling","contextSize":350000,
+                "agentSlots":[0,1],"auxSlot":2,"slotCacheToDisk":true,"slotCacheMaxGb":10}]}"#,
+        )
+        .unwrap();
+        let entries = blazer_common::providers_store::load_at(&path);
+        let local = entries.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(local.agent_slots, vec![0, 1]);
+        assert_eq!(local.aux_slot, Some(2));
+        assert_eq!(local.slot_cache_to_disk, Some(true));
+        assert_eq!(local.slot_cache_max_gb, Some(10));
+        let _ = std::fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn the_local_slot_settings_persist_and_survive_restart() {
         // Slot positions are a property of the provider, like its endpoint:

@@ -424,22 +424,22 @@ pub struct LlmConfig {
     /// Empty (the default) means "nothing reserved": every request leaves
     /// `id_slot` out and llama.cpp chooses, exactly as before. A provider that
     /// is not llama.cpp ignores this.
-    #[serde(default, alias = "agentSlots")]
+    #[serde(default)]
     pub agent_slots: Vec<u32>,
     /// The slot that takes everything which is NOT a conversation: titles,
     /// recaps, the web filter, any one-shot call. Optional; without it those
     /// requests compete with the conversations for a slot, as they did before.
-    #[serde(default, alias = "auxSlot")]
+    #[serde(default)]
     pub aux_slot: Option<u32>,
     /// Write the KV cache of a conversation that leaves its slot to disk, so
     /// coming back does not re-read 100k tokens (~61 s measured, against ~3 s
     /// to save and ~3 s to restore).
-    #[serde(default, alias = "slotCacheToDisk")]
+    #[serde(default)]
     pub slot_cache_to_disk: bool,
     /// Ceiling for those files on disk, in GB. Oldest go first. `None` takes
     /// [`DEFAULT_SLOT_CACHE_MAX_GB`] (10): a 100k-token cache is roughly
     /// 2.8 GB, so ten is disk for a handful of conversations.
-    #[serde(default, alias = "slotCacheMaxGb")]
+    #[serde(default)]
     pub slot_cache_max_gb: Option<u32>,
     /// Per-model temperature override, keyed by model id. Beats the
     /// provider-wide `temperature` above — same per-model pattern as
