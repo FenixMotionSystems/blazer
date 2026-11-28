@@ -335,6 +335,27 @@ pub fn default_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".blazer").join("ledger"))
 }
 
+/// Where a `blazer-server` keeps its book. Same rules as [`default_dir`]: the
+/// server is the one book every surface's spend ends up in, so it must be on
+/// without anyone remembering to configure it.
+pub fn server_dir() -> Option<PathBuf> {
+    default_dir()
+}
+
+/// Whether the spending ledger should be on in this process. Off only when
+/// `BLAZER_LEDGER` says so; anything else (unset, `on`, `1`) leaves it on.
+///
+/// Tests and library use never call this: they simply never activate a ledger,
+/// which is the rule that keeps a test out of `~/.blazer`.
+pub fn ledger_enabled() -> bool {
+    !matches!(
+        std::env::var("BLAZER_LEDGER")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("off") | Ok("0") | Ok("false") | Ok("no")
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct Ledger {
     dir: PathBuf,
@@ -1489,5 +1510,28 @@ mod tests {
         let e: LedgerEntry = serde_json::from_str(old).unwrap();
         assert_eq!(e.modality, Modality::Llm);
         assert_eq!(e.units, None);
+    }
+
+    /// The ledger is on unless someone says otherwise: a server that quietly
+    /// kept no book is how a whole surface's spend went unrecorded.
+    #[test]
+    fn the_ledger_is_on_unless_the_process_says_off() {
+        // Read through the same helper the server uses, with the variable the
+        // helper reads. Restored afterwards: this is the process environment.
+        let previous = std::env::var("BLAZER_LEDGER").ok();
+        std::env::remove_var("BLAZER_LEDGER");
+        assert!(ledger_enabled(), "unset means on");
+        for on in ["on", "1", "true", "yes", ""] {
+            std::env::set_var("BLAZER_LEDGER", on);
+            assert!(ledger_enabled(), "{on:?} is not an opt-out");
+        }
+        for off in ["off", "OFF", "0", "false", "no", " off "] {
+            std::env::set_var("BLAZER_LEDGER", off);
+            assert!(!ledger_enabled(), "{off:?} turns it off");
+        }
+        match previous {
+            Some(value) => std::env::set_var("BLAZER_LEDGER", value),
+            None => std::env::remove_var("BLAZER_LEDGER"),
+        }
     }
 }

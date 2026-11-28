@@ -1060,14 +1060,18 @@ async fn main() -> Result<()> {
     });
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    // The spending ledger is opt-in on the server: a default directory inside a
-    // container may not survive a redeploy, so it only turns on when someone
-    // names a place that does (`BLAZER_LEDGER_DIR`).
-    if let Ok(dir) = std::env::var("BLAZER_LEDGER_DIR") {
-        if !dir.trim().is_empty() {
-            info!("Spending ledger: {}", dir);
+    // The spending ledger is ON by default: this server is the one book every
+    // surface's spend ends up in, and a server that silently keeps none is how
+    // the TUI's calls went unrecorded for months. `BLAZER_LEDGER_DIR` says
+    // where; `BLAZER_LEDGER=off` turns it off (a container whose disk does not
+    // survive a redeploy, or a machine that must not write).
+    match blazer_common::ledger::server_dir() {
+        Some(dir) if blazer_common::ledger::ledger_enabled() => {
+            info!("Spending ledger: {}", dir.display());
             blazer_common::ledger::activate(dir);
         }
+        Some(_) => info!("Spending ledger: off (BLAZER_LEDGER=off)"),
+        None => tracing::warn!("Spending ledger: no home directory, not writing"),
     }
 
     // Internal server-to-server token: generated once at startup and exported
@@ -1464,6 +1468,13 @@ async fn main() -> Result<()> {
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/diagnostics", get(diagnostics_handler))
         .route("/api/ledger", get(ledger_handler::ledger_handler))
+        // A machine that books its own calls hands over what this server does
+        // not have yet. The union is by id, so a retry is harmless.
+        .route(
+            "/api/ledger/entries",
+            post(ledger_handler::upload_entries_handler)
+                .layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route(
             "/api/ledger/session/{id}",
             get(ledger_handler::session_cost_handler),

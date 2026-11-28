@@ -23,6 +23,12 @@ use std::sync::{Mutex, OnceLock};
 /// response that grows with the years is a response that one day times out.
 const MAX_ENTRIES: usize = 100_000;
 
+/// How many entries one upload may carry. A sync sends what is pending, and a
+/// machine that has been in direct mode for months has a lot pending; this is
+/// the ceiling that keeps a single body from holding a lock on the book for
+/// long, and the sender simply sends another batch.
+const MAX_UPLOAD: usize = 20_000;
+
 fn valid_day(day: &str) -> bool {
     let bytes = day.as_bytes();
     bytes.len() == 10
@@ -57,18 +63,29 @@ fn parent_on_disk_cached(id: &str) -> Option<String> {
 /// child -> parent for every sub-agent session in `entries`, including the
 /// hops above it (a sub-agent's parent may itself be a sub-agent). A sub-agent
 /// whose parent cannot be read is simply absent: it stays on its own.
+///
+/// An entry that carries its own `parent_session` is believed first. That is
+/// how a call uploaded from another machine is attributed: this server has none
+/// of that machine's `sessions/subagent/*/agent.json`, so the sidecar is not an
+/// answer here — the line itself is.
 fn subagent_parents(
     entries: &[LedgerEntry],
     parent_of: impl Fn(&str) -> Option<String>,
 ) -> HashMap<String, String> {
     let mut parents: HashMap<String, String> = HashMap::new();
+    let stated = |id: &str| {
+        entries
+            .iter()
+            .find(|e| e.session_id == id && e.parent_session.is_some())
+            .and_then(|e| e.parent_session.clone())
+    };
     for entry in entries.iter().filter(|e| e.subagent) {
         let mut current = entry.session_id.clone();
         for _ in 0..MAX_PARENT_HOPS {
             if parents.contains_key(&current) {
                 break;
             }
-            match parent_of(&current) {
+            match stated(&current).or_else(|| parent_of(&current)) {
                 Some(parent) if parent != current => {
                     parents.insert(current, parent.clone());
                     current = parent;
@@ -207,6 +224,57 @@ pub(crate) fn book_relayed_call(call: RelayedCall) {
         call.entry(|provider, model, usage| ledger::price_call_in(None, provider, model, usage));
     if let Err(error) = ledger.append(&entry) {
         tracing::warn!(target: "blazer::ledger", %error, "could not book a relayed call");
+    }
+}
+
+/// `POST /api/ledger/entries`: a machine that books its own calls (a TUI in
+/// direct mode, a headless host) hands over the ones this server does not have
+/// yet.
+///
+/// The union is by id, so a sender that never saw its answer may retry the
+/// same batch for as long as it likes: a call already in the book is skipped
+/// and reported in `duplicates`, never added twice. The answer says what was
+/// taken, so the sender can move its cursor forward by exactly that much.
+pub(crate) async fn upload_entries_handler(
+    Json(batch): Json<Vec<LedgerEntry>>,
+) -> impl IntoResponse {
+    let answer = tokio::task::spawn_blocking(move || upload_entries(ledger::active(), &batch))
+        .await
+        .unwrap_or_else(|_| json!({ "enabled": false }));
+    Json(answer)
+}
+
+/// The body of that answer, given a ledger and a batch. Split out so the union
+/// can be checked without a running server.
+pub(crate) fn upload_entries(ledger: Option<Ledger>, batch: &[LedgerEntry]) -> serde_json::Value {
+    let Some(ledger) = ledger else {
+        return json!({ "enabled": false, "accepted": 0, "duplicates": 0 });
+    };
+    // A batch this large is a client bug, not history: month files are read
+    // whole above, and a refusal here is clearer than a long silent wait.
+    if batch.len() > MAX_UPLOAD {
+        return json!({
+            "enabled": true,
+            "accepted": 0,
+            "duplicates": 0,
+            "error": format!("batch of {} is over the {MAX_UPLOAD} limit", batch.len()),
+        });
+    }
+    match ledger.append_new(batch) {
+        Ok(accepted) => json!({
+            "enabled": true,
+            "accepted": accepted,
+            "duplicates": batch.len().saturating_sub(accepted),
+        }),
+        Err(error) => {
+            tracing::warn!(target: "blazer::ledger", %error, "could not take an uploaded batch");
+            json!({
+                "enabled": true,
+                "accepted": 0,
+                "duplicates": 0,
+                "error": error.to_string(),
+            })
+        }
     }
 }
 
@@ -500,5 +568,60 @@ mod tests {
         book_relayed_call(relayed(None));
         assert!(Ledger::new(dir.path()).read_all().is_empty());
         assert!(ledger::active().is_none());
+    }
+
+    // ---- taking an uploaded batch ---------------------------------------
+
+    /// The same batch twice leaves each call once: a sender that never saw its
+    /// answer retries, and the union is by id.
+    #[test]
+    fn uploading_the_same_batch_twice_adds_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let batch = vec![entry("a", "2026-10-01"), entry("b", "2026-10-02")];
+
+        let first = upload_entries(Some(ledger.clone()), &batch);
+        assert_eq!(first["accepted"], 2);
+        assert_eq!(first["duplicates"], 0);
+
+        let again = upload_entries(Some(ledger.clone()), &batch);
+        assert_eq!(again["accepted"], 0, "the second upload takes nothing");
+        assert_eq!(again["duplicates"], 2);
+        assert_eq!(ledger.read_all().len(), 2, "one line per call, once");
+
+        // A retry that overlaps what is already known takes only the new part.
+        let mixed = vec![entry("b", "2026-10-02"), entry("c", "2026-10-03")];
+        let answer = upload_entries(Some(ledger.clone()), &mixed);
+        assert_eq!(answer["accepted"], 1);
+        assert_eq!(answer["duplicates"], 1);
+        assert_eq!(ledger.read_all().len(), 3);
+    }
+
+    /// An uploaded sub-agent call keeps the parent it brought: that parent is
+    /// what makes «what did this task cost» add up on a server that never saw
+    /// the launching machine's session files.
+    #[test]
+    fn an_uploaded_subagent_call_keeps_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let mut child = entry("child", "2026-10-01");
+        child.subagent = true;
+        child.session_id = "sub-1".into();
+        child.parent_session = Some("parent-1".into());
+        upload_entries(Some(ledger.clone()), &[child]);
+
+        let answer = session_cost_response(Some(ledger), "parent-1");
+        assert_eq!(
+            answer["calls"], 1,
+            "the parent's total includes the child that arrived by upload"
+        );
+    }
+
+    /// A server with no ledger says so instead of pretending to have taken it.
+    #[test]
+    fn uploading_to_a_server_without_a_ledger_says_it_is_off() {
+        let answer = upload_entries(None, &[entry("a", "2026-10-01")]);
+        assert_eq!(answer["enabled"], false);
+        assert_eq!(answer["accepted"], 0);
     }
 }
