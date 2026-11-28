@@ -69,6 +69,13 @@ pub struct LedgerEntry {
     pub session_id: String,
     #[serde(default)]
     pub subagent: bool,
+    /// The conversation a sub-agent was launched from, when the writer knows
+    /// it. A sub-agent's calls carry its own session id, so without this a
+    /// reader that has no access to the launching machine's session files (the
+    /// server, for a TUI's sub-agents) cannot tell whose money it was. Absent
+    /// on ordinary calls and on old lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
     pub provider: String,
     pub model: String,
     /// Language model call, image or video. Older lines have none: they are LLM.
@@ -169,7 +176,9 @@ pub fn price_call_in(
 /// The hand-written override for one model, read from providers.json. The
 /// ledger consults this before the price book and the catalogue, so a price
 /// typed in the UI (or `plan: true`) takes effect immediately.
-fn provider_overrides(provider: &str) -> std::collections::BTreeMap<String, crate::llm::ModelOverride> {
+fn provider_overrides(
+    provider: &str,
+) -> std::collections::BTreeMap<String, crate::llm::ModelOverride> {
     let Some(path) = crate::llm::writable_providers_path() else {
         return Default::default();
     };
@@ -204,9 +213,7 @@ fn override_for<'a>(
 /// `Some(Some(cost))` = a complete manual rate card; `Some(None)` = covered by
 /// a plan, deliberately unpriced; `None` = this override says nothing about
 /// price, so the ordinary lookup continues.
-fn cost_from_override(
-    over: &crate::llm::ModelOverride,
-) -> Option<Option<ModelCost>> {
+fn cost_from_override(over: &crate::llm::ModelOverride) -> Option<Option<ModelCost>> {
     if over.plan == Some(true) {
         return Some(None);
     }
@@ -364,6 +371,31 @@ impl Ledger {
             .append(true)
             .open(self.file_for(&entry.ts))?;
         file.write_all(line.as_bytes())
+    }
+
+    /// Append the entries of `batch` whose id is not in the book yet, and say
+    /// how many were new. This is what an upload from another machine lands
+    /// on: the sender may retry a batch it never saw answered, and the union is
+    /// by id, so a second copy of a call is not a second call.
+    ///
+    /// One `read_all` for the whole batch rather than one lookup per entry: the
+    /// book is small (a line per model call) but a retried batch can be large.
+    pub fn append_new(&self, batch: &[LedgerEntry]) -> std::io::Result<usize> {
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let known: std::collections::HashSet<String> =
+            self.read_all().into_iter().map(|entry| entry.id).collect();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut written = 0;
+        for entry in batch {
+            if known.contains(&entry.id) || !seen.insert(entry.id.as_str()) {
+                continue;
+            }
+            self.append(entry)?;
+            written += 1;
+        }
+        Ok(written)
     }
 
     /// Everything on disk, oldest first, each id once. Lines that do not parse
@@ -815,6 +847,7 @@ mod tests {
             surface: "tui".into(),
             session_id: "s1".into(),
             subagent: false,
+            parent_session: None,
             provider: provider.into(),
             model: model.into(),
             modality: Modality::Llm,
@@ -1216,6 +1249,121 @@ mod tests {
         assert_eq!(e.cost_source, CostSource::Unknown);
         assert_eq!(e.cached_input_tokens, None);
         assert!(!e.subagent);
+        assert_eq!(e.parent_session, None);
+    }
+
+    /// A sub-agent's call carries its own session; the conversation it was
+    /// launched from travels with it, because the other end of a sync is a
+    /// server that has none of this machine's session files.
+    #[test]
+    fn a_subagents_parent_session_is_written_and_read_back() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        let mut child = entry(
+            "child",
+            "2026-10-03T10:00:00Z",
+            "p",
+            "m",
+            10,
+            None,
+            1,
+            Some(0.5),
+        );
+        child.subagent = true;
+        child.session_id = "sub-1".into();
+        child.parent_session = Some("parent-1".into());
+        ledger.append(&child).unwrap();
+
+        let read = ledger.read_all();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].parent_session.as_deref(), Some("parent-1"));
+
+        let line = std::fs::read_to_string(dir.path().join("2026-10.jsonl")).unwrap();
+        assert!(
+            line.contains("\"parent_session\":\"parent-1\""),
+            "the parent must be in the line itself, not inferred later: {line}"
+        );
+    }
+
+    /// Uploading the same batch twice — a retry after a timeout the server had
+    /// already answered — must leave each call in the book once.
+    #[test]
+    fn a_batch_of_entries_counts_each_call_once_even_if_sent_twice() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        let batch = vec![
+            entry(
+                "a",
+                "2026-10-03T10:00:00Z",
+                "p",
+                "m",
+                10,
+                None,
+                1,
+                Some(0.5),
+            ),
+            entry(
+                "b",
+                "2026-10-03T10:01:00Z",
+                "p",
+                "m",
+                10,
+                None,
+                1,
+                Some(0.5),
+            ),
+        ];
+        assert_eq!(ledger.append_new(&batch).unwrap(), 2, "both are new");
+        assert_eq!(
+            ledger.append_new(&batch).unwrap(),
+            0,
+            "the second upload adds nothing"
+        );
+        assert_eq!(ledger.read_all().len(), 2);
+
+        // A batch that mixes new and known calls adds only the new ones.
+        let mut third = entry(
+            "c",
+            "2026-10-03T10:02:00Z",
+            "p",
+            "m",
+            10,
+            None,
+            1,
+            Some(0.5),
+        );
+        third.session_id = "otra".into();
+        let mixed = vec![
+            entry(
+                "b",
+                "2026-10-03T10:01:00Z",
+                "p",
+                "m",
+                10,
+                None,
+                1,
+                Some(0.5),
+            ),
+            third,
+        ];
+        assert_eq!(ledger.append_new(&mixed).unwrap(), 1);
+        let ids: Vec<String> = ledger.read_all().into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+    }
+
+    /// A batch is written into as few month files as it belongs to, and the
+    /// count it answers is what the uploader reports as accepted.
+    #[test]
+    fn a_batch_spanning_two_months_lands_in_both_files() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        let batch = vec![
+            entry("sep", "2026-09-30T23:00:00Z", "p", "m", 1, None, 1, None),
+            entry("oct", "2026-10-01T01:00:00Z", "p", "m", 1, None, 1, None),
+        ];
+        assert_eq!(ledger.append_new(&batch).unwrap(), 2);
+        assert_eq!(ledger.read_month("2026-09").len(), 1);
+        assert_eq!(ledger.read_month("2026-10").len(), 1);
     }
 
     // ---- pricing ------------------------------------------------------

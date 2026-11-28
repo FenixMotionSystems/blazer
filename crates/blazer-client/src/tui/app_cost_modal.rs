@@ -1116,6 +1116,7 @@ mod tests {
             surface: "tui".into(),
             session_id: "mine".into(),
             subagent: false,
+            parent_session: None,
             provider: provider.into(),
             model: model.into(),
             modality,

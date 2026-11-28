@@ -225,8 +225,8 @@ pub struct ToolExecutor {
     /// then describe THIS list instead of saying nothing / everything.
     offered_tools: Option<Vec<ToolType>>,
     /// Whose spend a paid tool (image, video) belongs to in the ledger:
-    /// the session id and whether a sub-agent is calling.
-    ledger_context: std::sync::Mutex<Option<(String, bool)>>,
+    /// `(session, is a sub-agent, the conversation it was launched from)`.
+    ledger_context: std::sync::Mutex<Option<(String, bool, Option<String>)>>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
     /// Gates the read-only Claude Code fallback inside skill_read
     /// (`~/.claude/skills/<name>`). Default true; the agent builder sets it
@@ -756,12 +756,19 @@ fn canvas_type_arg(args: &serde_json::Value) -> anyhow::Result<&'static str> {
 }
 
 impl ToolExecutor {
-    /// Tell the executor whose spend paid tools should be filed under.
-    pub fn set_ledger_context(&self, session_id: String, subagent: bool) {
+    /// Tell the executor whose spend paid tools should be filed under, and the
+    /// conversation a sub-agent was launched from (so a reader that has none of
+    /// this machine's session files can still answer «what did this task cost»).
+    pub fn set_ledger_context(
+        &self,
+        session_id: String,
+        subagent: bool,
+        parent_session: Option<String>,
+    ) {
         *self
             .ledger_context
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((session_id, subagent));
+            .unwrap_or_else(|e| e.into_inner()) = Some((session_id, subagent, parent_session));
     }
 
     /// The session this executor works for. Shells it spawns are owned by it,
@@ -771,7 +778,7 @@ impl ToolExecutor {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|(session_id, _)| session_id.clone())
+            .map(|(session_id, _, _)| session_id.clone())
     }
 
     /// The folder a connector (storage, GitHub) resolves its workspace paths
@@ -808,12 +815,12 @@ impl ToolExecutor {
         if ledger::active().is_none() {
             return;
         }
-        let (session_id, subagent) = self
+        let (session_id, subagent, parent_session) = self
             .ledger_context
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .unwrap_or_else(|| ("unknown".to_string(), false));
+            .unwrap_or_else(|| ("unknown".to_string(), false, None));
         let (cost_usd, cost_source) = match &receipt.cost {
             Some(cost) => (
                 Some(cost.usd),
@@ -837,6 +844,7 @@ impl ToolExecutor {
             surface: self.surface_label(),
             session_id,
             subagent,
+            parent_session,
             provider: receipt.provider.clone(),
             model: receipt.model.clone(),
             modality: match receipt.kind {

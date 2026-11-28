@@ -22,8 +22,8 @@ use crate::tools::ToolType;
 use crate::{AgentDefinition, GenerationConfig, UserAgentGenerationConfig};
 
 use super::helpers::build_profile_listing;
-use super::types::*;
 use super::todo_reminder::TodoReminder;
+use super::types::*;
 use super::{Agent, BackgroundAgentEvent};
 
 /// Where an agent's plans and todo list live.
@@ -1196,7 +1196,18 @@ impl AgentBuilder {
                 te.set_offered_tools(&offered_tools);
                 te.set_workspace_dir(workspace_dir.clone());
                 te.set_coauthor(coauthor);
-                te.set_ledger_context(sid.clone(), is_subagent);
+                te.set_ledger_context(
+                    sid.clone(),
+                    is_subagent,
+                    // The conversation a sub-agent was launched from, written
+                    // onto every line it files: the server that ends up holding
+                    // those lines has none of this machine's session files.
+                    is_subagent.then(|| {
+                        coordinator_session_id
+                            .clone()
+                            .unwrap_or_else(|| sid.clone())
+                    }),
+                );
                 te.set_search_keys(search_keys);
                 te.set_notice_tx(event_tx.clone());
                 te.set_claude_code_skills(claude_code_skills_enabled);

@@ -847,6 +847,7 @@ mod tests {
             surface: "tui".into(),
             session_id: sid.clone(),
             subagent: false,
+            parent_session: None,
             provider: "prima".into(),
             model: "mimo".into(),
             modality: blazer_common::ledger::Modality::Llm,

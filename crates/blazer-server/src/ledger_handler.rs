@@ -197,6 +197,7 @@ mod tests {
             surface: "web".into(),
             session_id: "s".into(),
             subagent: false,
+            parent_session: None,
             provider: "p".into(),
             model: "m".into(),
             modality: Modality::Llm,

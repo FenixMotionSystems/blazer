@@ -6287,6 +6287,7 @@ mod tests {
             surface: "tui".into(),
             session_id: "s1".into(),
             subagent: false,
+            parent_session: None,
             provider: "opencode-go".into(),
             model: "deepseek-v4.1-flash".into(),
             modality: blazer_common::ledger::Modality::Llm,
