@@ -93,7 +93,10 @@ fn chatgpt_browser_toast(opened: bool) -> (crate::tui::toast::ToastKind, &'stati
 /// Parse the server's `LinkState` JSON. Unknown shapes become an error rather
 /// than `None`: "I could not understand the server" and "nothing is linked" are
 /// different answers and must not look the same.
-pub fn parse_link_state(value: &serde_json::Value) -> ChatGptLink {
+pub fn parse_link_state(
+    value: &serde_json::Value,
+    lang: &unic_langid::LanguageIdentifier,
+) -> ChatGptLink {
     match value.get("state").and_then(|s| s.as_str()) {
         Some("linked") => ChatGptLink::Linked,
         Some("none") => ChatGptLink::None,
@@ -117,11 +120,11 @@ pub fn parse_link_state(value: &serde_json::Value) -> ChatGptLink {
             message: value
                 .get("message")
                 .and_then(|v| v.as_str())
-                .unwrap_or("error desconocido")
-                .to_string(),
+                .map(str::to_string)
+                .unwrap_or_else(|| i18n::t_simple(lang, "chatgpt-error-unknown").to_string()),
         },
         _ => ChatGptLink::Error {
-            message: "respuesta del servidor no reconocida".to_string(),
+            message: i18n::t_simple(lang, "chatgpt-response-unrecognized").to_string(),
         },
     }
 }
@@ -205,7 +208,7 @@ impl App {
         let pending_to_assist = if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
             modal.busy = false;
             modal.link = match result {
-                Ok(value) => parse_link_state(&value),
+                Ok(value) => parse_link_state(&value, &self.lang),
                 Err(message) => ChatGptLink::Error { message },
             };
             match &modal.link {
@@ -295,6 +298,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::i18n::lang_es;
 
     #[test]
     fn a_pending_state_carries_the_code_to_type() {
@@ -305,7 +309,7 @@ mod tests {
             "interval_secs": 5
         });
         assert_eq!(
-            parse_link_state(&value),
+            parse_link_state(&value, &lang_es()),
             ChatGptLink::Pending {
                 user_code: "FJKT-Q9W2".into(),
                 verification_uri: "https://auth.openai.com/codex/device".into(),
@@ -319,11 +323,11 @@ mod tests {
         // different answers. Showing the second for the first would have the
         // user starting a login that is already running.
         assert!(matches!(
-            parse_link_state(&serde_json::json!({ "unexpected": true })),
+            parse_link_state(&serde_json::json!({ "unexpected": true }), &lang_es()),
             ChatGptLink::Error { .. }
         ));
         assert!(matches!(
-            parse_link_state(&serde_json::json!({ "state": "sideways" })),
+            parse_link_state(&serde_json::json!({ "state": "sideways" }), &lang_es()),
             ChatGptLink::Error { .. }
         ));
     }
@@ -331,15 +335,15 @@ mod tests {
     #[test]
     fn the_states_that_matter_round_trip() {
         assert_eq!(
-            parse_link_state(&serde_json::json!({"state": "linked"})),
+            parse_link_state(&serde_json::json!({"state": "linked"}), &lang_es()),
             ChatGptLink::Linked
         );
         assert_eq!(
-            parse_link_state(&serde_json::json!({"state": "none"})),
+            parse_link_state(&serde_json::json!({"state": "none"}), &lang_es()),
             ChatGptLink::None
         );
         assert_eq!(
-            parse_link_state(&serde_json::json!({"state": "expired"})),
+            parse_link_state(&serde_json::json!({"state": "expired"}), &lang_es()),
             ChatGptLink::Expired
         );
     }

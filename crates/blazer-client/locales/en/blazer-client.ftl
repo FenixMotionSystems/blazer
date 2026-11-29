@@ -123,6 +123,8 @@ chatgpt-code-copied = Code copied.
 chatgpt-code-copy-failed = Could not copy the code.
 chatgpt-browser-opened = Browser opened.
 chatgpt-browser-failed = Could not open the browser.
+chatgpt-error-unknown = unknown error
+chatgpt-response-unrecognized = unrecognised server response
 
 # ==============================================================================
 # Prompt history (app_input.rs)
