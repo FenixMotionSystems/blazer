@@ -143,15 +143,17 @@ The agent should **never** claim "it looks great" without visual verification. T
 ## Memory & Storage System
 
 ### Local Storage (ScalePad & Blazer TUI)
-All local app sessions are stored in `~/.blazer/`.
+All local app sessions are stored in `~/.blazer/` (`BLAZER_HOME` moves that root).
 - **Global Service Memory**: Lives directly in `~/.blazer/` and is shared around all local apps (TUI, ScalePad).
-- **Workspace Data**: Lives in `~/.blazer/workspaces/<workspace_id>/`. This folder contains project-specific memory and config.
-- **Sessions**: Inside the workspace folder, there are UUID subfolders for each session (`~/.blazer/workspaces/<workspace_id>/<uuid>/`).
-  - Contains `conversation.jsonl` (raw session data).
+- **Workspace Data**: Lives in `~/.blazer/workspaces/<workspace_id>/`. This folder contains project-specific memory and config. `<workspace_id>` is the project directory with everything but letters and digits turned into dashes — `/home/user/my_app` → `home-user-my_app` (`workspace_id_from_path` in `crates/blazer-core/src/session.rs`).
+- **Sessions**: `~/.blazer/workspaces/<workspace_id>/sessions/<uuid>/` — one folder per session, inside the workspace's `sessions/` folder, not directly under the workspace root (`blazer_sessions_dir_for_project`, same file).
+  - Contains `conversation.jsonl` (raw session data, append-only).
   - Contains an `assets/` subfolder where raw images/assets are stored (base64 embeddings are strictly avoided to save space).
 
 ### Server Storage (Web & Blazer Remote)
 The server maintains its own storage for web and remote sessions, along with a **general shared memory** accessible by all surfaces.
+- **Sessions**: `<sessions_dir>/<surface>/<uuid>/`, built by `sessions_dir_for_surface` in `crates/blazer-server/src/main.rs`. `[storage] sessions_dir` is `./data/sessions` in `examples/server.example.toml`; `<surface>` is the run's own surface — `web` unless `agent.default_surface` says otherwise. There is **no workspace level** on the server, and each session folder holds the same `conversation.jsonl` and `assets/` as the local ones.
+- **Everything else** — projects, coder jobs, shadow git — lives under `[storage] worktrees_dir` and `[storage] shadow_git_dir`, not inside the session folders.
 
 ### Session Linking (Cross-Device/Cross-Surface)
 A major feature is the ability to share sessions between local and remote.
