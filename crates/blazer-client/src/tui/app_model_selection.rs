@@ -136,23 +136,14 @@ impl App {
     /// Read from the snapshot/state, not disk, so a mid-turn comparison is
     /// about this process's own settings.
     fn current_reasoning_effort_value(&self) -> String {
-        if self.resolved_connection_mode_snapshot() == "server" {
-            self.server_backend_state
-                .as_ref()
-                .and_then(|state| {
-                    state
-                        .providers
-                        .iter()
-                        .find(|provider| provider.id == state.active_provider_id)
-                        .and_then(|provider| provider.reasoning_effort_for_active_model())
-                })
-                .unwrap_or_else(|| "auto".into())
-        } else {
-            self.connection_snapshot
-                .reasoning_effort
-                .clone()
-                .unwrap_or_else(|| "auto".into())
-        }
+        // The effort is this client's, in every mode: it rides each request
+        // from `connection_snapshot` (server mode included, through the relay
+        // body). The server's model-wide value belongs to the other surfaces,
+        // so reading it here would report a number this TUI is not sending.
+        self.connection_snapshot
+            .reasoning_effort
+            .clone()
+            .unwrap_or_else(|| "auto".into())
     }
 
     /// Resolves (provider_id, model) for reasoning-effort capability lookups
@@ -240,62 +231,28 @@ impl App {
         };
 
         match self.resolved_connection_mode_snapshot().as_str() {
-            "server" => {
-                let server_url = self.resolved_server_url_snapshot();
-                let state_for_lookup = self
-                    .server_backend_state
-                    .clone()
-                    .or_else(|| self.refresh_server_backend_state().ok());
-                let active_provider_id = state_for_lookup
-                    .as_ref()
-                    .map(|state| state.active_provider_id.clone());
-                let active_model = state_for_lookup.as_ref().and_then(|state| {
-                    state
-                        .providers
-                        .iter()
-                        .find(|provider| provider.id == state.active_provider_id)
-                        .and_then(|provider| provider.active_model.clone())
-                        .or_else(|| state.active_model.clone())
-                });
-
-                match (active_provider_id, active_model) {
-                    (Some(provider_id), Some(model)) if !model.trim().is_empty() => {
-                        match Self::update_server_backend_reasoning_effort(
-                            &server_url,
-                            &provider_id,
-                            &model,
-                            effort.as_deref(),
-                        ) {
-                            Ok(updated) => {
-                                self.update_server_backend_cache(updated.clone());
-                                let base = format!(
-                                    "Reasoning effort activo: {}  ·  provider: {}  ·  modelo: {}",
-                                    label,
-                                    Self::server_provider_display_name(&updated),
-                                    model
-                                );
-                                let mut message = if let Some(warn) = provider_warning {
-                                    format!("{}{}", base, warn)
-                                } else {
-                                    base
-                                };
-                                message.push_str(&next_turn);
-                                message
-                            }
-                            Err(error) => {
-                                format!(
-                                    "No se pudo cambiar el reasoning effort en el server: {}",
-                                    error
-                                )
-                            }
-                        }
-                    }
-                    (Some(_), _) => {
-                        "No hay un modelo activo en el server para este provider.".into()
-                    }
-                    (None, _) => "No se pudo resolver el provider activo del server.".into(),
+            // Server mode: the effort is saved on THIS connection and sent
+            // with every request the relay forwards. It used to be pushed into
+            // the server's model config, which changed the web's and every
+            // sub-agent's effort because the model is shared there.
+            "server" => match self.update_client_connection(|connection| {
+                connection.reasoning_effort = effort.clone();
+            }) {
+                Ok(path) => {
+                    let base = format!(
+                        "Reasoning effort activo: {}  —  se manda con cada petición; guardado en {}",
+                        label, path
+                    );
+                    let mut message = if let Some(warn) = provider_warning {
+                        format!("{}{}", base, warn)
+                    } else {
+                        base
+                    };
+                    message.push_str(&next_turn);
+                    message
                 }
-            }
+                Err(error) => format!("No se pudo guardar el reasoning effort: {}", error),
+            },
             _ => match self.update_client_connection(|connection| {
                 connection.mode = Some("direct".into());
                 connection.reasoning_effort = effort.clone();
@@ -874,6 +831,86 @@ mod effort_picker_filter_tests {
             values,
             vec![None, Some("none"), Some("high"), Some("max")],
             "deepseek-v4-flash's own ladder, from the catalogue this machine has"
+        );
+    }
+}
+
+/// El esfuerzo es de este cliente y viaja en cada petición: en modo servidor
+/// el relay lo reenvía y NO se toca la configuración del modelo en el servidor
+/// (que es compartida con la web y con los subagentes).
+#[cfg(test)]
+mod effort_rides_each_request_tests {
+    use super::*;
+
+    fn server_mode_app(dir: &std::path::Path) -> App {
+        let path = dir.join("blazer-client.toml");
+        std::fs::write(
+            &path,
+            "[connection]\nmode = \"server\"\nserver_url = \"http://localhost:9000\"\nserver_model = \"gpt-5\"\n",
+        )
+        .unwrap();
+        let mut app = App::default();
+        app.connection_snapshot = App::connection_snapshot_at(&path);
+        app
+    }
+
+    /// Servidor: el esfuerzo sale en el cuerpo de la petición al relay.
+    #[test]
+    fn the_relayed_turn_carries_this_clients_effort() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = server_mode_app(dir.path());
+        assert_eq!(app.resolved_connection_mode_snapshot(), "server");
+        app.connection_snapshot.reasoning_effort = Some("  high  ".into());
+
+        let relay = app
+            .llm_for_server_relay()
+            .expect("the relay target resolves");
+        assert_eq!(
+            relay.reasoning_effort.as_deref(),
+            Some("high"),
+            "the effort must ride the request, trimmed"
+        );
+    }
+
+    /// Sin esfuerzo elegido no se manda nada: el modelo del servidor conserva
+    /// su valor, que es como se comportaba antes.
+    #[test]
+    fn without_a_chosen_effort_nothing_is_sent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let app = server_mode_app(dir.path());
+        assert_eq!(app.llm_for_server_relay().unwrap().reasoning_effort, None);
+
+        let mut blank = server_mode_app(dir.path());
+        blank.connection_snapshot.reasoning_effort = Some("   ".into());
+        assert_eq!(blank.llm_for_server_relay().unwrap().reasoning_effort, None);
+    }
+
+    /// El valor que la TUI dice tener es el suyo, no el del servidor: leer el
+    /// del servidor enseñaba un número que esta TUI no estaba mandando.
+    #[test]
+    fn the_reported_effort_is_this_clients_own_in_server_mode() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = server_mode_app(dir.path());
+        assert_eq!(app.current_reasoning_effort_value(), "auto");
+        app.connection_snapshot.reasoning_effort = Some("max".into());
+        assert_eq!(app.current_reasoning_effort_value(), "max");
+    }
+
+    /// `/effort` ya no reconfigura el modelo del servidor: esa llamada pisaba
+    /// el esfuerzo de la web y de todos los subagentes.
+    #[test]
+    fn setting_the_effort_never_pushes_it_into_the_servers_model_config() {
+        let source = include_str!("app_model_selection.rs");
+        // Built at runtime so this assertion's own words are not the match.
+        let setter = ["update_server_backend", "reasoning_effort"].concat();
+        let route = ["/api/backend/set-model", "-reasoning-effort"].concat();
+        assert!(
+            !source.contains(&setter),
+            "/effort must save the value on this connection, not on the server's model"
+        );
+        assert!(
+            !source.contains(&route),
+            "the TUI must not PUT the effort into the server's per-model setting"
         );
     }
 }

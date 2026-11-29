@@ -1,5 +1,19 @@
 use super::*;
 
+/// The effort a relayed turn carries, taken from this process's own
+/// connection. `None` (unset or blank) leaves the server's model-wide setting
+/// untouched, which is the pre-existing behaviour; a value rides the request
+/// so the surface decides how hard to think without reconfiguring the model
+/// for everybody else.
+fn relay_reasoning_effort(connection: &BlazerClientTomlConnection) -> Option<String> {
+    connection
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 impl App {
     /// The single lowering from "what the TUI resolved about the user's
     /// provider" to a `blazer_common::llm::ProviderConfig`, for DIRECT mode.
@@ -572,7 +586,8 @@ impl App {
         Self::llm_from_env_with_file_cfg(file_cfg)
     }
 
-    /// Server-mode relay target. Already `&self`, and now fully
+
+/// Server-mode relay target. Already `&self`, and now fully
     /// snapshot-backed (`resolved_server_url_snapshot`,
     /// `preferred_server_model_snapshot`, `server_api_token_snapshot` — all
     /// in `app_server_backend.rs`, next to their live-disk counterparts): the
@@ -597,7 +612,11 @@ impl App {
             endpoint,
             model,
             api_key: self.server_api_token_snapshot(),
-            reasoning_effort: None,
+            // The effort is this client's, and it travels in the request body
+            // the relay already reads (`reasoning_effort`). Leaving it `None`
+            // is what made `/effort` have to reconfigure the server's model —
+            // and with it the web and every sub-agent.
+            reasoning_effort: relay_reasoning_effort(&self.connection_snapshot),
             preserve_reasoning: None,
         })
     }
