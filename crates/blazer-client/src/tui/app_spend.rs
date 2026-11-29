@@ -400,6 +400,7 @@ mod tests {
         source: CostSource,
     ) -> LedgerEntry {
         LedgerEntry {
+            user: None,
             id: id.into(),
             ts: ts.into(),
             surface: "tui".into(),

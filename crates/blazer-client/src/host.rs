@@ -6880,6 +6880,7 @@ mod tests {
         cost: Option<f64>,
     ) -> blazer_common::ledger::LedgerEntry {
         blazer_common::ledger::LedgerEntry {
+            user: None,
             id: id.into(),
             ts: ts.into(),
             surface: "tui".into(),

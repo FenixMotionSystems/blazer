@@ -116,6 +116,10 @@ impl Agent {
             let (cost_usd, cost_source) =
                 ledger::price_call_in(self.workspace_dir.as_deref(), &provider, &model, &usage);
             ledger::record(&LedgerEntry {
+                // Whose money it was. The server's own work (and a direct-mode
+                // TUI with no accounts) leaves it empty, which the book reads
+                // as the administrator's.
+                user: self.tool_executor.ledger_user(),
                 id: uuid::Uuid::new_v4().to_string(),
                 ts: chrono::Utc::now().to_rfc3339(),
                 surface: self.tool_executor.surface_label(),
@@ -314,6 +318,54 @@ mod tests {
             "{note:?}"
         );
         assert!(note.gap_ms.is_some());
+    }
+
+    /// The line names the account that paid for the call: on a server with
+    /// several accounts, a book without it could only be shown to everybody or
+    /// to nobody.
+    #[tokio::test]
+    async fn a_call_carries_the_account_that_pays_for_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ledger_dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "done".into(),
+            },
+            StreamEvent::Done {
+                tokens_predicted: 10,
+                tokens_evaluated: 1000,
+                duration_ms: 1,
+                finish_reason: None,
+            },
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("paid-by-ana".into())
+            .account(Some("ana".into()))
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        let _switch = ledger::activation_lock().lock().await;
+        ledger::activate(ledger_dir.path());
+        agent
+            .run_with_images("go".into(), vec![])
+            .await
+            .expect("turn completes");
+        ledger::deactivate();
+        drop(agent);
+        let _ = collector.await;
+
+        let entries: Vec<_> = Ledger::new(ledger_dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|e| e.session_id == "paid-by-ana")
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].user.as_deref(), Some("ana"));
     }
 
     /// A sub-agent's calls belong to the conversation that launched it, and the

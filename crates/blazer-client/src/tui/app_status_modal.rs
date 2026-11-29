@@ -846,6 +846,7 @@ mod tests {
         let sid = app.active_session_id.clone().unwrap();
         let month = chrono::Utc::now().format("%Y-%m").to_string();
         let call = |id: &str, secs: u32| LedgerEntry {
+            user: None,
             id: id.into(),
             ts: format!("{month}-03T10:00:{secs:02}Z"),
             surface: "tui".into(),

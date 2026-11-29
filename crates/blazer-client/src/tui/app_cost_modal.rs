@@ -1171,6 +1171,7 @@ mod tests {
         cost: Option<f64>,
     ) -> LedgerEntry {
         LedgerEntry {
+            user: None,
             id: id.into(),
             ts: format!("{day}T10:00:00Z"),
             surface: "tui".into(),

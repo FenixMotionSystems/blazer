@@ -6,10 +6,15 @@
 //! it to its own. Entries only: ids, times, models, token counts, costs. No
 //! prompt or answer text is ever in the ledger.
 //!
+//! **One book, read per account.** Every line carries the account that paid
+//! (`LedgerEntry::user`); a reader gets their own lines and the administrator
+//! gets all of them, including the lines written before the field existed,
+//! which are the administrator's by definition.
+//!
 //! Off unless `BLAZER_LEDGER_DIR` names a directory (see `main`).
 
 use axum::{
-    extract::{Path, Query},
+    extract::{Path, Query, State},
     response::IntoResponse,
     Json,
 };
@@ -17,7 +22,7 @@ use blazer_common::cost::TokenUsage;
 use blazer_common::ledger::{self, CostSource, Ledger, LedgerEntry, Modality};
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// More than this and the oldest are left out (and `truncated` says so): a
 /// response that grows with the years is a response that one day times out.
@@ -28,6 +33,38 @@ const MAX_ENTRIES: usize = 100_000;
 /// the ceiling that keeps a single body from holding a lock on the book for
 /// long, and the sender simply sends another batch.
 const MAX_UPLOAD: usize = 20_000;
+
+/// What a reader of the book may see. Explicit on purpose: there is no "no
+/// filter" default that a caller can fall into by forgetting a parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// The administrator: every line, whoever paid for it.
+    Everything,
+    /// One account: its own lines only. Lines written before the book kept a
+    /// user count as the administrator's, so they are not shown here.
+    Only(String),
+}
+
+impl Scope {
+    /// The scope of the account behind a request. `None` when the request has
+    /// no resolvable account (a handler called directly in a test), which is
+    /// nobody's view and shows nothing.
+    pub(crate) async fn of(accounts: &crate::api_auth::Accounts, headers: &axum::http::HeaderMap) -> Option<Self> {
+        let account = crate::api_auth::account_of(accounts, headers).await?;
+        Some(if account.role == "admin" {
+            Self::Everything
+        } else {
+            Self::Only(account.username)
+        })
+    }
+
+    fn allows(&self, entry: &LedgerEntry) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::Only(name) => entry.user.as_deref() == Some(name.as_str()),
+        }
+    }
+}
 
 fn valid_day(day: &str) -> bool {
     let bytes = day.as_bytes();
@@ -113,13 +150,18 @@ fn descends_from(parents: &HashMap<String, String>, id: &str, ancestor: &str) ->
 }
 
 /// The answer for `since`, from `ledger` (or "off" when there is none).
-pub(crate) fn ledger_response(ledger: Option<Ledger>, since: Option<&str>) -> serde_json::Value {
-    ledger_response_with(ledger, since, parent_on_disk_cached)
+pub(crate) fn ledger_response(
+    ledger: Option<Ledger>,
+    since: Option<&str>,
+    scope: &Scope,
+) -> serde_json::Value {
+    ledger_response_with(ledger, since, scope, parent_on_disk_cached)
 }
 
 fn ledger_response_with(
     ledger: Option<Ledger>,
     since: Option<&str>,
+    scope: &Scope,
     parent_of: impl Fn(&str) -> Option<String>,
 ) -> serde_json::Value {
     let Some(ledger) = ledger else {
@@ -129,6 +171,8 @@ fn ledger_response_with(
         Some(day) if valid_day(day) => ledger.read_since(day),
         _ => ledger.read_all(),
     };
+    // Before the cap, so `truncated` counts what this reader may see.
+    entries.retain(|entry| scope.allows(entry));
     let truncated = entries.len() > MAX_ENTRIES;
     if truncated {
         let skip = entries.len() - MAX_ENTRIES;
@@ -146,13 +190,20 @@ fn ledger_response_with(
 }
 
 pub(crate) async fn ledger_handler(
+    State(state): State<Arc<crate::AppState>>,
+    headers: axum::http::HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let since = query.get("since").cloned();
-    let body =
-        tokio::task::spawn_blocking(move || ledger_response(ledger::active(), since.as_deref()))
-            .await
-            .unwrap_or_else(|_| json!({ "enabled": false, "entries": [], "truncated": false }));
+    let scope = Scope::of(&state.accounts, &headers).await;
+    let body = tokio::task::spawn_blocking(move || match scope {
+        Some(scope) => ledger_response(ledger::active(), since.as_deref(), &scope),
+        // No account, no view: the middleware already refused this request,
+        // and a handler that somehow got here shows nothing rather than all.
+        None => json!({ "enabled": true, "entries": [], "truncated": false }),
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "enabled": false, "entries": [], "truncated": false }));
     Json(body)
 }
 
@@ -160,6 +211,9 @@ pub(crate) async fn ledger_handler(
 /// relay builds it as the stream ends and hands it to [`book_relayed_call`].
 pub(crate) struct RelayedCall {
     pub session_id: String,
+    /// The account whose token made the request: the person whose money this
+    /// call cost. `None` only when the relay could not tell.
+    pub user: Option<String>,
     pub parent_session: Option<String>,
     pub provider: String,
     pub model: String,
@@ -185,6 +239,7 @@ impl RelayedCall {
         };
         let (cost_usd, cost_source) = price(&self.provider, &self.model, &usage);
         LedgerEntry {
+            user: self.user.clone(),
             id: uuid::Uuid::new_v4().to_string(),
             ts: chrono::Utc::now().to_rfc3339(),
             // The call came from a local surface through this server's relay.
@@ -236,20 +291,47 @@ pub(crate) fn book_relayed_call(call: RelayedCall) {
 /// and reported in `duplicates`, never added twice. The answer says what was
 /// taken, so the sender can move its cursor forward by exactly that much.
 pub(crate) async fn upload_entries_handler(
+    State(state): State<Arc<crate::AppState>>,
+    headers: axum::http::HeaderMap,
     Json(batch): Json<Vec<LedgerEntry>>,
 ) -> impl IntoResponse {
-    let answer = tokio::task::spawn_blocking(move || upload_entries(ledger::active(), &batch))
-        .await
-        .unwrap_or_else(|_| json!({ "enabled": false }));
+    let uploader = crate::api_auth::account_of(&state.accounts, &headers).await;
+    let answer =
+        tokio::task::spawn_blocking(move || upload_entries(ledger::active(), &batch, uploader.as_ref()))
+            .await
+            .unwrap_or_else(|_| json!({ "enabled": false }));
     Json(answer)
 }
 
 /// The body of that answer, given a ledger and a batch. Split out so the union
 /// can be checked without a running server.
-pub(crate) fn upload_entries(ledger: Option<Ledger>, batch: &[LedgerEntry]) -> serde_json::Value {
+///
+/// Whoever uploads pays for what it uploads: a line that arrives without a user
+/// is stamped with the uploader's name, because that is the account whose
+/// machine made the call. An administrator may hand over lines that already
+/// name someone (a book moved from another machine keeps its owners); anybody
+/// else cannot, or they could file their spend on another account.
+pub(crate) fn upload_entries(
+    ledger: Option<Ledger>,
+    batch: &[LedgerEntry],
+    uploader: Option<&blazer_common::accounts::Authenticated>,
+) -> serde_json::Value {
     let Some(ledger) = ledger else {
         return json!({ "enabled": false, "accepted": 0, "duplicates": 0 });
     };
+    let batch: Vec<LedgerEntry> = batch
+        .iter()
+        .map(|entry| {
+            let mut entry = entry.clone();
+            match uploader {
+                Some(account) if account.role == "admin" && entry.user.is_some() => {}
+                Some(account) => entry.user = Some(account.username.clone()),
+                None => {}
+            }
+            entry
+        })
+        .collect();
+    let batch = batch.as_slice();
     // A batch this large is a client bug, not history: month files are read
     // whole above, and a refusal here is clearer than a long silent wait.
     if batch.len() > MAX_UPLOAD {
@@ -282,19 +364,28 @@ pub(crate) fn upload_entries(ledger: Option<Ledger>, batch: &[LedgerEntry]) -> s
 /// `unpricedCalls` > 0 means the real figure is higher than `costUsd`.
 ///
 /// The sub-agents launched from the session count as part of it, however deep.
-pub(crate) fn session_cost_response(ledger: Option<Ledger>, session_id: &str) -> serde_json::Value {
-    session_cost_response_with(ledger, session_id, parent_on_disk_cached)
+pub(crate) fn session_cost_response(
+    ledger: Option<Ledger>,
+    session_id: &str,
+    scope: &Scope,
+) -> serde_json::Value {
+    session_cost_response_with(ledger, session_id, scope, parent_on_disk_cached)
 }
 
 fn session_cost_response_with(
     ledger: Option<Ledger>,
     session_id: &str,
+    scope: &Scope,
     parent_of: impl Fn(&str) -> Option<String>,
 ) -> serde_json::Value {
     let Some(ledger) = ledger else {
         return json!({ "enabled": false });
     };
-    let all = ledger.read_all();
+    let all: Vec<_> = ledger
+        .read_all()
+        .into_iter()
+        .filter(|entry| scope.allows(entry))
+        .collect();
     let parents = subagent_parents(&all, parent_of);
     let entries: Vec<_> = all
         .into_iter()
@@ -317,11 +408,18 @@ fn session_cost_response_with(
 }
 
 /// `GET /api/ledger/session/{id}`.
-pub(crate) async fn session_cost_handler(Path(session_id): Path<String>) -> impl IntoResponse {
-    let body =
-        tokio::task::spawn_blocking(move || session_cost_response(ledger::active(), &session_id))
-            .await
-            .unwrap_or_else(|_| json!({ "enabled": false }));
+pub(crate) async fn session_cost_handler(
+    State(state): State<Arc<crate::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    let scope = Scope::of(&state.accounts, &headers).await;
+    let body = tokio::task::spawn_blocking(move || match scope {
+        Some(scope) => session_cost_response(ledger::active(), &session_id, &scope),
+        None => json!({ "enabled": true }),
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "enabled": false }));
     Json(body)
 }
 
@@ -330,8 +428,26 @@ mod tests {
     use super::*;
     use blazer_common::ledger::{CostSource, LedgerEntry, Modality};
 
+    /// The administrator's view: the whole book.
+    fn admin() -> Scope {
+        Scope::Everything
+    }
+
+    /// One account's view.
+    fn only(name: &str) -> Scope {
+        Scope::Only(name.to_string())
+    }
+
+    fn account(name: &str, role: &str) -> blazer_common::accounts::Authenticated {
+        blazer_common::accounts::Authenticated {
+            username: name.to_string(),
+            role: role.to_string(),
+        }
+    }
+
     fn entry(id: &str, day: &str) -> LedgerEntry {
         LedgerEntry {
+            user: None,
             id: id.into(),
             ts: format!("{day}T10:00:00Z"),
             surface: "web".into(),
@@ -368,7 +484,7 @@ mod tests {
         unpriced.cost_usd = None;
         ledger.append(&unpriced).unwrap();
 
-        let answer = session_cost_response(Some(ledger), "s");
+        let answer = session_cost_response(Some(ledger), "s", &admin());
         assert_eq!(answer["enabled"], true);
         assert_eq!(answer["calls"], 3);
         assert!((answer["costUsd"].as_f64().unwrap() - 0.02).abs() < 1e-9);
@@ -377,12 +493,12 @@ mod tests {
 
     #[test]
     fn a_session_total_without_a_ledger_says_it_is_off() {
-        assert_eq!(session_cost_response(None, "s")["enabled"], false);
+        assert_eq!(session_cost_response(None, "s", &admin())["enabled"], false);
     }
 
     #[test]
     fn a_server_without_a_ledger_says_it_is_off() {
-        let answer = ledger_response(None, Some("2026-10-01"));
+        let answer = ledger_response(None, Some("2026-10-01"), &admin());
         assert_eq!(answer["enabled"], false);
         assert_eq!(answer["entries"].as_array().unwrap().len(), 0);
     }
@@ -393,7 +509,7 @@ mod tests {
         let ledger = Ledger::new(dir.path());
         ledger.append(&entry("old", "2026-09-30")).unwrap();
         ledger.append(&entry("new", "2026-10-02")).unwrap();
-        let answer = ledger_response(Some(ledger), Some("2026-10-01"));
+        let answer = ledger_response(Some(ledger), Some("2026-10-01"), &admin());
         let ids: Vec<&str> = answer["entries"]
             .as_array()
             .unwrap()
@@ -409,7 +525,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ledger = Ledger::new(dir.path());
         ledger.append(&entry("a", "2026-09-30")).unwrap();
-        let answer = ledger_response(Some(ledger), Some("../../etc"));
+        let answer = ledger_response(Some(ledger), Some("../../etc"), &admin());
         assert_eq!(answer["entries"].as_array().unwrap().len(), 1);
     }
 
@@ -441,7 +557,7 @@ mod tests {
         ledger.append(&sub_entry("orphan", "sub-4")).unwrap();
 
         let parent_of = parents_table(&[("sub-1", "s"), ("sub-2", "sub-1"), ("sub-3", "otra")]);
-        let answer = session_cost_response_with(Some(ledger), "s", parent_of);
+        let answer = session_cost_response_with(Some(ledger), "s", &admin(), parent_of);
         assert_eq!(answer["calls"], 3);
         assert!((answer["costUsd"].as_f64().unwrap() - 0.03).abs() < 1e-9);
     }
@@ -454,7 +570,7 @@ mod tests {
         ledger.append(&sub_entry("child", "sub-1")).unwrap();
         ledger.append(&sub_entry("grandchild", "sub-2")).unwrap();
         let parent_of = parents_table(&[("sub-1", "s"), ("sub-2", "sub-1")]);
-        let answer = session_cost_response_with(Some(ledger), "sub-1", parent_of);
+        let answer = session_cost_response_with(Some(ledger), "sub-1", &admin(), parent_of);
         assert_eq!(answer["calls"], 2);
     }
 
@@ -464,7 +580,7 @@ mod tests {
         let ledger = Ledger::new(dir.path());
         ledger.append(&sub_entry("a", "sub-1")).unwrap();
         let parent_of = parents_table(&[("sub-1", "sub-2"), ("sub-2", "sub-1")]);
-        let answer = session_cost_response_with(Some(ledger), "s", parent_of);
+        let answer = session_cost_response_with(Some(ledger), "s", &admin(), parent_of);
         assert_eq!(answer["calls"], 0);
     }
 
@@ -477,7 +593,7 @@ mod tests {
         ledger.append(&sub_entry("orphan", "sub-9")).unwrap();
         // The intermediate sub-agent made no call of its own.
         let parent_of = parents_table(&[("sub-2", "sub-1"), ("sub-1", "s")]);
-        let answer = ledger_response_with(Some(ledger), None, parent_of);
+        let answer = ledger_response_with(Some(ledger), None, &admin(), parent_of);
         let parents = answer["subagentParents"].as_object().unwrap();
         assert_eq!(parents["sub-2"], "sub-1");
         assert_eq!(parents["sub-1"], "s");
@@ -497,6 +613,7 @@ mod tests {
     fn relayed(parent: Option<&str>) -> RelayedCall {
         RelayedCall {
             session_id: "sess-7".into(),
+            user: Some("ana".into()),
             parent_session: parent.map(str::to_string),
             provider: "prima".into(),
             model: "mimo".into(),
@@ -580,18 +697,18 @@ mod tests {
         let ledger = Ledger::new(dir.path());
         let batch = vec![entry("a", "2026-10-01"), entry("b", "2026-10-02")];
 
-        let first = upload_entries(Some(ledger.clone()), &batch);
+        let first = upload_entries(Some(ledger.clone()), &batch, Some(&account("ana", "admin")));
         assert_eq!(first["accepted"], 2);
         assert_eq!(first["duplicates"], 0);
 
-        let again = upload_entries(Some(ledger.clone()), &batch);
+        let again = upload_entries(Some(ledger.clone()), &batch, Some(&account("ana", "admin")));
         assert_eq!(again["accepted"], 0, "the second upload takes nothing");
         assert_eq!(again["duplicates"], 2);
         assert_eq!(ledger.read_all().len(), 2, "one line per call, once");
 
         // A retry that overlaps what is already known takes only the new part.
         let mixed = vec![entry("b", "2026-10-02"), entry("c", "2026-10-03")];
-        let answer = upload_entries(Some(ledger.clone()), &mixed);
+        let answer = upload_entries(Some(ledger.clone()), &mixed, Some(&account("ana", "admin")));
         assert_eq!(answer["accepted"], 1);
         assert_eq!(answer["duplicates"], 1);
         assert_eq!(ledger.read_all().len(), 3);
@@ -608,9 +725,9 @@ mod tests {
         child.subagent = true;
         child.session_id = "sub-1".into();
         child.parent_session = Some("parent-1".into());
-        upload_entries(Some(ledger.clone()), &[child]);
+        upload_entries(Some(ledger.clone()), &[child], Some(&account("ana", "admin")));
 
-        let answer = session_cost_response(Some(ledger), "parent-1");
+        let answer = session_cost_response(Some(ledger), "parent-1", &admin());
         assert_eq!(
             answer["calls"], 1,
             "the parent's total includes the child that arrived by upload"
@@ -620,8 +737,130 @@ mod tests {
     /// A server with no ledger says so instead of pretending to have taken it.
     #[test]
     fn uploading_to_a_server_without_a_ledger_says_it_is_off() {
-        let answer = upload_entries(None, &[entry("a", "2026-10-01")]);
+        let answer = upload_entries(None, &[entry("a", "2026-10-01")], None);
         assert_eq!(answer["enabled"], false);
         assert_eq!(answer["accepted"], 0);
+    }
+    /// Each person's spend is theirs to see: a reader gets the lines that name
+    /// them and nothing else, and a line written before the book kept a user
+    /// stays with the administrator instead of leaking to whoever asks.
+    #[test]
+    fn a_non_administrator_sees_only_its_own_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let mut ana = entry("ana-1", "2026-10-01");
+        ana.user = Some("ana".into());
+        let mut bob = entry("bob-1", "2026-10-01");
+        bob.user = Some("bob".into());
+        let legacy = entry("legacy", "2026-09-01");
+        for line in [&ana, &bob, &legacy] {
+            ledger.append(line).unwrap();
+        }
+
+        let answer = ledger_response(Some(ledger), None, &only("ana"));
+        let ids: Vec<&str> = answer["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["ana-1"], "only what ana paid for: {answer}");
+    }
+
+    /// The administrator keeps the whole book, old anonymous lines included.
+    #[test]
+    fn the_administrator_sees_the_whole_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let mut ana = entry("ana-1", "2026-10-01");
+        ana.user = Some("ana".into());
+        let mut bob = entry("bob-1", "2026-10-01");
+        bob.user = Some("bob".into());
+        let legacy = entry("legacy", "2026-09-01");
+        for line in [&ana, &bob, &legacy] {
+            ledger.append(line).unwrap();
+        }
+
+        let answer = ledger_response(Some(ledger), None, &admin());
+        assert_eq!(answer["entries"].as_array().unwrap().len(), 3);
+    }
+
+    /// A session total is also a spend figure: another account's calls inside
+    /// the same conversation must not be added up for a reader who did not pay.
+    #[test]
+    fn a_session_total_hides_another_accounts_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let mut mine = entry("mine", "2026-10-01");
+        mine.user = Some("ana".into());
+        let mut theirs = entry("theirs", "2026-10-01");
+        theirs.user = Some("bob".into());
+        for line in [&mine, &theirs] {
+            ledger.append(line).unwrap();
+        }
+
+        let answer = session_cost_response(Some(ledger.clone()), "s", &only("ana"));
+        assert_eq!(answer["calls"], 1);
+        let all = session_cost_response(Some(ledger), "s", &admin());
+        assert_eq!(all["calls"], 2);
+    }
+
+    /// What a machine uploads, its account pays for: a line that arrives
+    /// without a user is stamped with the uploader's name.
+    #[test]
+    fn the_uploader_pays_for_what_it_uploads() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        upload_entries(
+            Some(ledger.clone()),
+            &[entry("a", "2026-10-01")],
+            Some(&account("bob", "user")),
+        );
+
+        let answer = ledger_response(Some(ledger), None, &only("bob"));
+        assert_eq!(answer["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(answer["entries"][0]["user"], "bob");
+    }
+
+    /// Anybody could file their spending on someone else's page by naming them
+    /// in the batch. Only the administrator may name; everyone else is stamped.
+    #[test]
+    fn a_non_administrator_cannot_file_spend_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let mut claimed = entry("a", "2026-10-01");
+        claimed.user = Some("ana".into());
+        upload_entries(
+            Some(ledger.clone()),
+            &[claimed],
+            Some(&account("bob", "user")),
+        );
+
+        let ana = ledger_response(Some(ledger.clone()), None, &only("ana"));
+        assert_eq!(
+            ana["entries"].as_array().unwrap().len(),
+            0,
+            "bob's call must not appear on ana's page: {ana}"
+        );
+        let bob = ledger_response(Some(ledger), None, &only("bob"));
+        assert_eq!(bob["entries"].as_array().unwrap().len(), 1);
+    }
+
+    /// A book moved from another machine keeps its owners when the
+    /// administrator is the one carrying it over.
+    #[test]
+    fn an_administrator_can_upload_lines_that_name_their_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let mut bob = entry("b", "2026-10-01");
+        bob.user = Some("bob".into());
+        upload_entries(
+            Some(ledger.clone()),
+            &[bob],
+            Some(&account("ana", "admin")),
+        );
+
+        let bob_view = ledger_response(Some(ledger), None, &only("bob"));
+        assert_eq!(bob_view["entries"][0]["user"], "bob");
     }
 }
