@@ -201,6 +201,8 @@ supershell-waiting = [SuperShell '{ $id }' is waiting for input. Prompt: '{ $pro
 # Startup / Connection
 # ==============================================================================
 client-ready = Blazer listo.  { $hint }
+client-offline-badge = sin conexión
+client-server-no-backend = sin backend: { $error }
 
 # ==============================================================================
 # Sync modal
