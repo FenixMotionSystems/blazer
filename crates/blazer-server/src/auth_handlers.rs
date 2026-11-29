@@ -81,19 +81,57 @@ pub(crate) async fn auth_setup_handler(
 
 pub(crate) async fn auth_login_handler(
     State(state): State<Arc<AppState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<CredentialsBody>,
 ) -> impl IntoResponse {
+    let client = crate::login_limit::client_address(
+        peer,
+        headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok()),
+    );
+    // Checked before the password is even looked at: while an address is shut
+    // out, a correct password must not be a way around the wait.
+    if let Some(wait) = state.login_limit.retry_after(client) {
+        tracing::warn!(%client, "login refused: too many failures from this address");
+        return too_many_attempts(wait);
+    }
     let store = state.accounts.read().await;
     match store.login(&body.username, &body.password) {
-        Some((token, exp)) => (
-            StatusCode::OK,
-            axum::Json(serde_json::json!({ "token": token, "expiresAt": exp })),
-        ),
-        None => (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({ "error": "invalid username or password" })),
-        ),
+        Some((token, exp)) => {
+            state.login_limit.record_success(client);
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({ "token": token, "expiresAt": exp })),
+            )
+                .into_response()
+        }
+        None => {
+            state.login_limit.record_failure(client);
+            (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({ "error": "invalid username or password" })),
+            )
+                .into_response()
+        }
     }
+}
+
+/// 429 plus how long to wait. `Retry-After` is what a well-behaved client
+/// honours; the body carries the same number so our own web UI can say it in
+/// the visitor's language instead of guessing.
+fn too_many_attempts(wait: std::time::Duration) -> axum::response::Response {
+    let secs = (wait.as_millis() as u64).div_ceil(1000).max(1);
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(axum::http::header::RETRY_AFTER, secs.to_string())],
+        axum::Json(serde_json::json!({
+            "error": "too many failed logins; wait before trying again",
+            "retryAfterSecs": secs,
+        })),
+    )
+        .into_response()
 }
 
 pub(crate) async fn auth_me_handler(
@@ -238,5 +276,117 @@ pub(crate) async fn delete_api_key_handler(
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({ "error": e.to_string() })),
         ),
+    }
+}
+
+#[cfg(test)]
+mod login_limit_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{header, Request},
+        routing::post,
+        Router,
+    };
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    const PASSWORD: &str = "secreta-de-verdad";
+
+    /// A state whose only interesting part is an admin account, with the
+    /// throttle window shrunk so a test can out-wait it instead of sleeping
+    /// five minutes.
+    fn state(worktrees: &std::path::Path, window: std::time::Duration) -> Arc<AppState> {
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(worktrees);
+        let mut store = blazer_common::accounts::AccountStore::default();
+        store.create_admin("ana", PASSWORD).unwrap();
+        let state = AppState {
+            accounts: Arc::new(tokio::sync::RwLock::new(store)),
+            login_limit: Arc::new(crate::login_limit::LoginLimiter::with_limits(5, window)),
+            ..state
+        };
+        Arc::new(state)
+    }
+
+    fn app(state: Arc<AppState>) -> Router {
+        Router::new()
+            .route("/api/auth/login", post(auth_login_handler))
+            .with_state(state)
+    }
+
+    async fn login(app: &Router, ip: &str, password: &str) -> (StatusCode, Option<u64>) {
+        let body = serde_json::json!({ "username": "ana", "password": password }).to_string();
+        let mut request = Request::post("/api/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(format!("{ip}:40404").parse::<SocketAddr>().unwrap()));
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let retry = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        (status, retry)
+    }
+
+    /// The sixth failure in a row is turned away, and the answer says how long
+    /// to wait. Five wrong passwords in five minutes was the whole dictionary.
+    #[tokio::test]
+    async fn the_sixth_failure_in_a_row_gets_429_with_a_wait() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let app = app(state(worktrees.path(), std::time::Duration::from_secs(60)));
+        for attempt in 1..=5 {
+            let (status, _) = login(&app, "203.0.113.7", "wrong").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        }
+        let (status, retry) = login(&app, "203.0.113.7", "wrong").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            retry.is_some_and(|secs| (1..=60).contains(&secs)),
+            "429 must say how long to wait: {retry:?}"
+        );
+    }
+
+    /// While an address is shut out the password is not even looked at, so a
+    /// correct one is not a way around the wait.
+    #[tokio::test]
+    async fn a_correct_password_waits_out_the_lockout_and_then_gets_in() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let window = std::time::Duration::from_millis(300);
+        let state = state(worktrees.path(), window);
+        // The five failures are seeded rather than typed out: five round trips
+        // through the account store take longer than the shrunken window, so
+        // the last one would age out before the check.
+        let client = "203.0.113.7".parse().unwrap();
+        for _ in 0..5 {
+            state.login_limit.record_failure(client);
+        }
+        let app = app(Arc::clone(&state));
+        let (locked, _) = login(&app, "203.0.113.7", PASSWORD).await;
+        assert_eq!(
+            locked,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the right password must not skip the wait"
+        );
+        tokio::time::sleep(window + std::time::Duration::from_millis(200)).await;
+        let (status, _) = login(&app, "203.0.113.7", PASSWORD).await;
+        assert_eq!(status, StatusCode::OK, "after waiting, the door opens");
+    }
+
+    /// One noisy address must not lock the door for everybody else.
+    #[tokio::test]
+    async fn another_address_can_still_log_in() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let app = app(state(worktrees.path(), std::time::Duration::from_secs(60)));
+        for _ in 0..6 {
+            let _ = login(&app, "203.0.113.7", "wrong").await;
+        }
+        let (status, _) = login(&app, "198.51.100.2", PASSWORD).await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

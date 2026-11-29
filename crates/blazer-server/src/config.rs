@@ -299,6 +299,13 @@ pub struct ServerConfig {
     /// Set to empty string or omit to disable static file serving.
     #[serde(default)]
     pub web_dir: Option<String>,
+    /// Origins allowed to call the API from a browser other than this one.
+    /// Empty by default, and that is the right value in production: the web UI
+    /// is served from the same origin and needs no CORS. Fill it with the
+    /// origin of the Vite dev server (`http://localhost:5173`) while working on
+    /// `web/`. A wrong entry costs a broken dev session, not an open door.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -307,6 +314,7 @@ impl Default for ServerConfig {
             host: "0.0.0.0".into(),
             port: 8080,
             web_dir: None, // defaults to "web/build" in main.rs
+            cors_allowed_origins: Vec::new(),
         }
     }
 }

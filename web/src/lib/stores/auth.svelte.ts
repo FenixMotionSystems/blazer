@@ -15,6 +15,8 @@ import {
   setUnauthorizedHandler,
   effectiveServerUrl,
 } from './connection.svelte';
+import { app } from './app.svelte';
+import { copyFor } from '$lib/i18n';
 
 export type AuthGate = 'unknown' | 'setup' | 'login' | 'authed';
 
@@ -110,7 +112,13 @@ export async function refreshAuthGate(): Promise<void> {
 
 async function errorText(res: Response): Promise<string> {
   try {
-    const body = (await res.json()) as { error?: string };
+    const body = (await res.json()) as { error?: string; retryAfterSecs?: number };
+    // 429 is the login throttle: say it in the reader's language, with the
+    // wait the server asked for, instead of showing the server's English.
+    if (res.status === 429) {
+      const secs = body?.retryAfterSecs ?? Number(res.headers.get('retry-after') ?? 0);
+      return copyFor(app.locale).loginTooManyAttempts.replace('{secs}', String(secs));
+    }
     if (body?.error) return body.error;
   } catch { /* not JSON */ }
   return `HTTP ${res.status}`;

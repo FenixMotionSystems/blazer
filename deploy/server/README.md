@@ -93,6 +93,34 @@ and runner: Compose refuses to start without it, and a runner without the token
 now refuses to start on its own (`BLAZER_RUNNER_ALLOW_NO_TOKEN=1` is the only
 way to open it, and it belongs on a laptop, never here).
 
+### CORS: closed unless you say otherwise
+
+`[server] cors_allowed_origins` is an empty list by default and that is the
+right value here: `web/build` is served from this same origin, so a browser
+never asks for CORS headers and any origin that receives them is a page nobody
+on your server wrote. Add an origin only for the Vite dev server while working
+on `web/`:
+
+```toml
+[server]
+cors_allowed_origins = ["http://localhost:5173"]
+```
+
+Every origin in that list may read the API with the token the browser already
+holds, so remove the line when you are done. Nothing else needs it: API clients
+and the TUI send `Authorization` directly and are not affected by CORS.
+
+### Failed logins are throttled
+
+Five wrong passwords from one address inside five minutes close the door for
+that address until the oldest failure ages out: the next attempt gets `429`
+with a `Retry-After` header saying how many seconds to wait. The count is in
+memory and a restart forgets it, which is deliberate — a disk write per login
+attempt is not worth it. Behind the reverse proxy the address is the one the
+proxy reports in `X-Forwarded-For`, which is why the proxy has to set that
+header; the header is ignored for connections that arrive from anywhere but
+loopback, so a client on the internet cannot pick its own bucket.
+
 ## Logs and diagnostics
 
 ```bash

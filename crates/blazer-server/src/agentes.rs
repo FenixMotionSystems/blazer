@@ -1913,6 +1913,7 @@ mod tests {
             )),
             remote: crate::remote::RemoteSessions::new(),
             push: crate::push::PushService::open(&config),
+            login_limit: Default::default(),
         }
     }
 
