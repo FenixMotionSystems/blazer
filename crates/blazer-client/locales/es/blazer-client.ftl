@@ -323,6 +323,35 @@ provider-custom-description = Configurar endpoint, modelo y autenticacion
 provider-server-subtitle = Server { $url }
 provider-server-backend-read-error = No se pudo leer el backend del server: { $error }
 provider-no-default-model = sin modelo por defecto
+# El selector de providers (modals/mod.rs): las insignias de cada fila, el
+# formulario de provider personalizado y el paso de la API key.
+provider-badge-custom = PERSONALIZADO
+provider-badge-add = AÑADIR
+provider-badge-active = ACTIVO
+provider-badge-connected = CONECTADO
+provider-badge-no-key = SIN CLAVE
+provider-custom-auth-none = sin clave
+provider-custom-auth-inline = clave inline
+provider-custom-auth-env = variable de entorno
+provider-custom-format-openai = Compatible con OpenAI (Chat Completions)
+provider-custom-format-responses = OpenAI Responses
+provider-custom-format-anthropic = SDK de Anthropic
+provider-custom-field-id = ID del proveedor (obligatorio)
+provider-custom-field-label = Nombre visible (opcional)
+provider-custom-field-base-url = URL base del endpoint (obligatoria)
+provider-custom-field-model = Modelo inicial (obligatorio)
+provider-custom-field-format = Formato - <-/-> para cambiar
+provider-custom-field-auth = Autenticación - <-/-> para cambiar
+provider-custom-field-api-key = API key inline
+provider-custom-field-api-key-inactive = API key inline (inactiva)
+provider-custom-field-api-key-env = API key (variable de entorno)
+provider-custom-field-api-key-env-inactive = API key (variable de entorno, inactiva)
+provider-custom-keys = [Tab] siguiente  [Shift+Tab] anterior  [<-] [->] cambiar  [Ctrl+K] ver clave  [Enter] guardar  [Esc] cancelar
+provider-api-key-prompt = Provider: { $label }  ({ $id })\nPega tu API key y pulsa Enter{ $env }
+provider-api-key-env-alt = o bien: export { $var }=<tu-key>
+provider-api-key-title = API Key
+provider-api-key-title-visible = API Key (visible)
+provider-api-key-keys = [Enter] Guardar y activar  [Tab] Mostrar/ocultar  [Esc] Cancelar
 
 # ==============================================================================
 # Server backend (app_server_backend.rs)
@@ -601,6 +630,7 @@ agent-status-force-closed = Alguien detuvo este agente
 # Session picker
 # ==============================================================================
 session-picker-subtitle = { $count } guardadas para este proyecto
+session-picker-no-preview = Sin resumen
 session-picker-read-error = No se pudieron leer las sesiones: { $error }
 
 # ==============================================================================
@@ -895,6 +925,7 @@ mcp-picker-subtitle-add = Elige cómo quieres dar de alta el servidor
 mcp-registry-empty = El registry MCP no devolvió servidores.
 mcp-registry-title = Registry MCP
 mcp-registry-subtitle = { $count } entradas oficiales
+mcp-registry-filter = Buscar en registry (regex)
 
 # ==============================================================================
 # Model / reasoning-effort selection
@@ -1085,6 +1116,10 @@ mcp-prompts-fetch-error = No se pudieron leer los prompts MCP: { $error }
 # ==============================================================================
 # Help Modal
 # ==============================================================================
+# El título y el filtro del modal de ayuda.
+help-filter-invalid = /help — filtro inválido: { $error }
+help-title-filter-empty = /help — { $hint } · { $total }
+help-title-filter-active = /help — { $filter } · { $shown }/{ $total }
 help-cat-comando = Comando
 help-cat-modo = Modo
 help-cat-atajo = Atajo
@@ -1290,6 +1325,12 @@ help-cmd-models-title = /models, /mods
 help-cmd-models-summary = Elegir modelo por tarea (agente principal, subagentes, títulos…).
 help-cmd-models-detail = Abre el modal de modelos por tarea: qué modelo usa el agente principal, los subagentes, la generación de títulos, el filtro web, la visión y el revisor del modo auto. Funciona en modo server y en modo directo, con su propio bloque de configuración en cada uno. El título de la sesión es el ejemplo: antes solo existía en server, ahora cada tarea puede tener el suyo.
 
+# El nombre de cada fila del modal de /models.
+task-slot-title = Título
+task-slot-web-filter = Filtro web
+task-slot-vision = Visión
+task-slot-recap = Recap
+task-slot-default = Por defecto
 # El nombre de la fila del revisor del modo auto en el modal de /models.
 task-slot-decision = Revisor del modo auto
 
@@ -1919,6 +1960,9 @@ picker-hint-filter = filtrar
 picker-hint-move = mover
 picker-hint-choose = elegir
 picker-hint-close = cerrar
+# El título de la caja de filtro de los selectores y del registry de MCP.
+picker-filter = Filtrar
+picker-filter-regex = Filtrar (regex)
 choice-current = en uso
 choice-none-match-filter = Nada coincide con el filtro.
 toolmode-picker-title = Modo de herramientas

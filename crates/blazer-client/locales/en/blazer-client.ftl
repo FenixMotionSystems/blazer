@@ -323,6 +323,35 @@ provider-custom-description = Configure endpoint, model and authentication
 provider-server-subtitle = Server { $url }
 provider-server-backend-read-error = Could not read server backend: { $error }
 provider-no-default-model = no default model
+# The provider picker (modals/mod.rs): the badge a row wears, the custom
+# provider form and the API key step.
+provider-badge-custom = CUSTOM
+provider-badge-add = ADD
+provider-badge-active = ACTIVE
+provider-badge-connected = CONNECTED
+provider-badge-no-key = NO KEY!
+provider-custom-auth-none = no key
+provider-custom-auth-inline = inline key
+provider-custom-auth-env = environment variable
+provider-custom-format-openai = OpenAI-compatible (Chat Completions)
+provider-custom-format-responses = OpenAI Responses
+provider-custom-format-anthropic = Anthropic SDK
+provider-custom-field-id = Provider ID (required)
+provider-custom-field-label = Display name (optional)
+provider-custom-field-base-url = Endpoint base URL (required)
+provider-custom-field-model = Initial model (required)
+provider-custom-field-format = Format - <-/-> to cycle
+provider-custom-field-auth = Auth - <-/-> to cycle
+provider-custom-field-api-key = API key inline
+provider-custom-field-api-key-inactive = API key inline (inactive)
+provider-custom-field-api-key-env = API key env var
+provider-custom-field-api-key-env-inactive = API key env var (inactive)
+provider-custom-keys = [Tab] next  [Shift+Tab] prev  [<-] [->] cycle  [Ctrl+K] show key  [Enter] save  [Esc] cancel
+provider-api-key-prompt = Provider: { $label }  ({ $id })\nPaste your API key and press Enter{ $env }
+provider-api-key-env-alt = or else: export { $var }=<your-key>
+provider-api-key-title = API Key
+provider-api-key-title-visible = API Key (visible)
+provider-api-key-keys = [Enter] Save and activate  [Tab] Show/hide  [Esc] Cancel
 
 # ==============================================================================
 # Server backend (app_server_backend.rs)
@@ -601,6 +630,7 @@ agent-status-force-closed = Someone stopped this agent
 # Session picker
 # ==============================================================================
 session-picker-subtitle = { $count } saved for this project
+session-picker-no-preview = No preview
 session-picker-read-error = Could not read sessions: { $error }
 
 # ==============================================================================
@@ -895,6 +925,7 @@ mcp-picker-subtitle-add = Choose how to register the server
 mcp-registry-empty = The MCP registry returned no servers.
 mcp-registry-title = MCP Registry
 mcp-registry-subtitle = { $count } official entries
+mcp-registry-filter = Search the registry (regex)
 
 # ==============================================================================
 # Model / reasoning-effort selection
@@ -1085,6 +1116,10 @@ mcp-prompts-fetch-error = Could not read MCP prompts: { $error }
 # ==============================================================================
 # Help Modal
 # ==============================================================================
+# The help modal's title and filter.
+help-filter-invalid = /help — invalid filter: { $error }
+help-title-filter-empty = /help — { $hint } · { $total }
+help-title-filter-active = /help — { $filter } · { $shown }/{ $total }
 help-cat-comando = Command
 help-cat-modo = Mode
 help-cat-atajo = Shortcut
@@ -1291,6 +1326,12 @@ help-cmd-models-title = /models, /mods
 help-cmd-models-summary = Pick a model per workload (main agent, subagents, titles…).
 help-cmd-models-detail = Opens the per-workload model modal: which model the main agent, subagents, title generation, web filter, vision and the auto-mode reviewer each use. Works in server and direct mode, with its own configuration block for each. The session title is the example: it used to exist only in server mode, now every workload can have its own.
 
+# The name of each row in the /models modal.
+task-slot-title = Title
+task-slot-web-filter = Web filter
+task-slot-vision = Vision
+task-slot-recap = Recap
+task-slot-default = Default
 # The /models row name for the auto-mode reviewer.
 task-slot-decision = auto-mode reviewer
 
@@ -1920,6 +1961,9 @@ picker-hint-filter = to filter
 picker-hint-move = move
 picker-hint-choose = choose
 picker-hint-close = close
+# The title of a picker's filter box.
+picker-filter = Filter
+picker-filter-regex = Filter (regex)
 choice-current = in use
 choice-none-match-filter = Nothing matches the filter.
 toolmode-picker-title = Tool mode

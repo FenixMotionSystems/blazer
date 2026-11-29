@@ -1,7 +1,7 @@
 //! App-level handlers for the `/models` per-task model modal.
 
 use super::modals::{
-    task_slot_label, AppModal, ModelPickerModal, PickerTarget, ProviderPickerEntry,
+    task_slot_display, AppModal, ModelPickerModal, PickerTarget, ProviderPickerEntry,
     ProviderPickerModal, ProviderPickerSource, TaskModelsModal,
 };
 use super::models::TaskModelPref;
@@ -270,7 +270,7 @@ impl App {
             .collect();
         let selected = entries.iter().position(|entry| entry.current).unwrap_or(0);
         self.modal = Some(AppModal::ProviderPicker(ProviderPickerModal {
-            title: format!("Proveedor · {}", task_slot_label(modal.rows[row])),
+            title: format!("Proveedor · {}", task_slot_display(self, modal.rows[row])),
             subtitle: modal.header.clone(),
             filtered_indices: (0..entries.len()).collect(),
             entries,
@@ -302,7 +302,7 @@ impl App {
             return self.finish_task_row(row, chosen, None);
         }
         self.modal = Some(AppModal::ModelPicker(ModelPickerModal {
-            title: format!("Modelo · {}", task_slot_label(modal.rows[row])),
+            title: format!("Modelo · {}", task_slot_display(self, modal.rows[row])),
             subtitle: modal.header.clone(),
             model_labels: Self::catalog_model_labels(&models),
             filtered_indices: (0..models.len()).collect(),
