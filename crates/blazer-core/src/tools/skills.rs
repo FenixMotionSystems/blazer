@@ -757,7 +757,7 @@ pub const SWARM_COORDINATOR_SKILL_NAME: &str = "swarm-coordinator";
 /// Bumped only when the contract changes in a way a coordinator that read the
 /// previous version would get wrong. A session that recorded an older version
 /// is asked to read it again; a session that recorded this one is not.
-pub const SWARM_COORDINATOR_SKILL_VERSION: u32 = 2;
+pub const SWARM_COORDINATOR_SKILL_VERSION: u32 = 3;
 
 /// One line, because it competes for attention with every other skill in the
 /// index and its whole job is to be read before the first swarm call.
@@ -770,6 +770,15 @@ pub fn swarm_coordinator_skill_body() -> String {
         r#"# Running a swarm
 
 Version {SWARM_COORDINATOR_SKILL_VERSION}. Read this before spawning a team.
+
+## The first call is held, not refused
+
+The first swarm call of a session does not run on the spot: it is kept as a
+draft, and this contract comes back with it. Confirm the draft to launch it
+unchanged — `swarm_spawn` with `{{"confirm_draft": true}}` and nothing else —
+or send the call again with the changes, because a new call replaces the
+draft. A draft does not survive a compaction: a confirmation that answers
+there is none means the call has to be sent again.
 
 ## A member's final response IS the delivery
 

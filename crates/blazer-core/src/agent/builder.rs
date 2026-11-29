@@ -1271,6 +1271,7 @@ impl AgentBuilder {
             current_call_arguments: serde_json::Value::Null,
             history,
             loaded_skills,
+            swarm_draft: None,
             system_prompt,
             tool_runtime_hint,
             prompt_date,

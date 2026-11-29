@@ -3294,11 +3294,8 @@ impl Agent {
                     } else if tool_type == ToolType::SwarmSpawn {
                         // The gate: a coordinator meets the contract before it
                         // has a team, not after its first mistake with one.
-                        if self.swarm_contract_loaded() {
-                            self.handle_swarm_spawn(&call.arguments).await
-                        } else {
-                            Self::swarm_contract_refusal("swarm_spawn")
-                        }
+                        // The call is held as a draft, not refused.
+                        self.swarm_gate(ToolType::SwarmSpawn, &call.arguments).await
                     } else if tool_type == ToolType::SwarmAdd {
                         self.handle_swarm_add(&call.arguments).await
                     } else if tool_type == ToolType::SwarmMessage {
@@ -3327,9 +3324,11 @@ impl Agent {
                             .get("mode")
                             .and_then(|v| v.as_str())
                             .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("swarm"))
-                        && !self.swarm_contract_loaded()
                     {
-                        Self::swarm_contract_refusal("switch_mode")
+                        // Entering swarm mode opens a team, so it passes the
+                        // same gate and shares its draft with `swarm_spawn`.
+                        self.swarm_gate(ToolType::SwitchMode, &call.arguments)
+                            .await
                     } else if tool_type == ToolType::SwitchMode {
                         self.handle_switch_mode(&call.arguments).await
                     } else if tool_type == ToolType::ActivateGoal {
@@ -13516,25 +13515,141 @@ mod swarm_skill_gate_tests {
     /// announce it finished. Learning those from its own mistakes costs a real
     /// swarm's worth of tokens.
     ///
-    /// The refusal has to be instructional and change nothing: the model is
-    /// one tool call away from proceeding.
+    /// It used to refuse the call, and the model answered by reading the
+    /// contract and sending the WHOLE spawn again: the same large call twice,
+    /// which is the cost this gate was paying. Now the call is kept and the
+    /// contract arrives with it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spawning_without_the_contract_is_refused_with_the_way_forward() {
+    async fn a_call_without_the_contract_is_held_as_a_draft_not_refused() {
         let sessions = tempfile::TempDir::new().unwrap();
         let _blazer_home = blazer_home_guard();
-        let agent = coordinator_with(sessions.path(), "gate-refuses", vec![]);
+        let mut agent = coordinator_with(sessions.path(), "gate-draft", vec![]);
+        // Members that would fail loudly in the handler, so "nothing ran" is
+        // something this test can see.
+        let args = serde_json::json!({ "members": [] });
 
-        assert!(!agent.swarm_contract_loaded());
-        let refusal = Agent::swarm_contract_refusal("swarm_spawn");
-        assert!(refusal.contains(SWARM_COORDINATOR_SKILL_NAME), "{refusal}");
+        let answer = agent.swarm_gate(ToolType::SwarmSpawn, &args).await;
+
+        assert!(answer.contains(SWARM_COORDINATOR_SKILL_NAME), "{answer}");
+        assert!(answer.contains("draft"), "it is a draft: {answer}");
         assert!(
-            refusal.contains("skill_read"),
-            "names the way to fix it: {refusal}"
+            answer.contains("confirm_draft"),
+            "it says how to launch it: {answer}"
         );
         assert!(
-            refusal.contains("Nothing was spawned"),
-            "says nothing happened: {refusal}"
+            !answer.contains("must contain at least one member"),
+            "nothing was spawned: {answer}"
         );
+        assert_eq!(
+            agent.swarm_draft.as_ref().map(|d| d.arguments.clone()),
+            Some(args),
+            "the call is kept, arguments and all"
+        );
+        assert!(
+            agent.swarm_contract_loaded(),
+            "the answer carries the contract, so it counts as read"
+        );
+    }
+
+    /// Confirming launches the held call once, with the held arguments — not
+    /// with `{"confirm_draft": true}`, and not a second time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirming_launches_the_held_call_once_with_its_own_arguments() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let mut agent = coordinator_with(sessions.path(), "gate-confirm", vec![]);
+        let draft = serde_json::json!({ "members": [] });
+        let held = agent.swarm_gate(ToolType::SwarmSpawn, &draft).await;
+        assert!(held.contains("draft"), "{held}");
+
+        let confirm = serde_json::json!({ "confirm_draft": true });
+        let launched = agent.swarm_gate(ToolType::SwarmSpawn, &confirm).await;
+
+        assert!(
+            launched.contains("must contain at least one member"),
+            "the draft's own arguments reached the handler: {launched}"
+        );
+        assert!(agent.swarm_draft.is_none(), "the draft is spent");
+        let again = agent.swarm_gate(ToolType::SwarmSpawn, &confirm).await;
+        assert!(again.contains("no draft"), "launched once: {again}");
+        assert!(
+            !again.contains("must contain at least one member"),
+            "not twice: {again}"
+        );
+    }
+
+    /// A draft can be gone — the turn ended, or a compaction replaced the
+    /// conversation that quoted it. Confirming then has to say so, because the
+    /// alternative is running something the model cannot see any more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn confirming_with_no_draft_says_there_is_none() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let mut agent = coordinator_with(sessions.path(), "gate-no-draft", vec![]);
+
+        let confirm = serde_json::json!({ "confirm_draft": true });
+        let answer = agent.swarm_gate(ToolType::SwarmSpawn, &confirm).await;
+
+        assert!(answer.contains("no draft to confirm"), "{answer}");
+        assert!(
+            answer.contains("send the call again") || answer.contains("send the call"),
+            "names the way forward: {answer}"
+        );
+    }
+
+    /// A second, different call is the model changing its mind: the newer call
+    /// wins and the draft goes with it, so a late confirmation cannot launch
+    /// the call it replaced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_call_replaces_the_draft() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let mut agent = coordinator_with(sessions.path(), "gate-replaced", vec![]);
+        let first = serde_json::json!({ "members": [] });
+        agent.swarm_gate(ToolType::SwarmSpawn, &first).await;
+
+        let changed = serde_json::json!({ "members": "not a list" });
+        let ran = agent.swarm_gate(ToolType::SwarmSpawn, &changed).await;
+
+        assert!(
+            ran.contains("'members' must be an array"),
+            "the new call runs as it is: {ran}"
+        );
+        assert!(agent.swarm_draft.is_none(), "the draft went with it");
+
+        let confirm = serde_json::json!({ "confirm_draft": true });
+        let answer = agent.swarm_gate(ToolType::SwarmSpawn, &confirm).await;
+        assert!(answer.contains("no draft to confirm"), "{answer}");
+        assert!(
+            !answer.contains("must contain at least one member"),
+            "the replaced draft was not launched: {answer}"
+        );
+    }
+
+    /// A draft is a call quoted into a conversation. A compaction replaces that
+    /// conversation, so the draft goes with it, and the model finds out by
+    /// confirming and being told there is none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_draft_does_not_survive_a_compaction() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let mut agent = coordinator_with(sessions.path(), "gate-compacted", vec![]);
+        let draft = serde_json::json!({ "members": [] });
+        agent.swarm_gate(ToolType::SwarmSpawn, &draft).await;
+        assert!(agent.swarm_draft.is_some());
+
+        agent
+            .check_and_trigger_compaction_on_overflow()
+            .await
+            .expect("the ladder runs");
+
+        assert!(
+            agent.swarm_draft.is_none(),
+            "the conversation it belonged to is gone"
+        );
+        let confirm = serde_json::json!({ "confirm_draft": true });
+        let answer = agent.swarm_gate(ToolType::SwarmSpawn, &confirm).await;
+        assert!(answer.contains("no draft to confirm"), "{answer}");
     }
 
     /// Reading it opens the gate, and the fact survives the `Agent` being
