@@ -94,7 +94,6 @@ services:
     environment:
       # Fail closed: this service executes model-authored commands.
       BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:?Set BLAZER_RUNNER_TOKEN in .env.local or the shell}
-      BLAZER_RUNNER_REQUIRE_TOKEN: "1"
       # The runner's tools (artifact_publish, workspace_manage, …) call back into
       # the server API. In compose the server is reachable as "blazer" on the
       # internal network; the container port is 8080 (mapped to 8181 on the host).
@@ -152,7 +151,6 @@ services:
     cpus: 1.0
     environment:
       BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:?Set BLAZER_RUNNER_TOKEN in .env.local or the shell}
-      BLAZER_RUNNER_REQUIRE_TOKEN: "1"
       # ON here, and now also on the agent's runner below. The filter denies mount/ptrace/
       # unshare/bpf and friends; it silently never applied until the memfd
       # offset fix, and this is the surface it was written for.

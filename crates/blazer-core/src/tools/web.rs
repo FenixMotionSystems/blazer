@@ -47,16 +47,29 @@ fn is_blocked_host_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// The guard's switch. On unless an operator says `BLAZER_BLOCK_PRIVATE_FETCH=0`
+/// (or `false`) on purpose: a fetch that can reach loopback, the LAN or the
+/// cloud metadata service is an SSRF hole, and a missing variable must not be
+/// the thing that opens it.
+fn ssrf_blocking_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim),
+        Some(value) if value == "0" || value.eq_ignore_ascii_case("false")
+    )
+}
+
 fn ssrf_protection_enabled() -> bool {
-    std::env::var("BLAZER_BLOCK_PRIVATE_FETCH")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    ssrf_blocking_from(std::env::var("BLAZER_BLOCK_PRIVATE_FETCH").ok().as_deref())
 }
 
 /// Check whether a URL targets a blocked host (SSRF guard).
-/// Only active when `BLAZER_BLOCK_PRIVATE_FETCH=1`.
+/// Active by default; `BLAZER_BLOCK_PRIVATE_FETCH=0` turns it off.
 fn check_ssrf(url: &reqwest::Url) -> anyhow::Result<()> {
-    if ssrf_protection_enabled() {
+    check_ssrf_with(url, ssrf_protection_enabled())
+}
+
+fn check_ssrf_with(url: &reqwest::Url, blocking: bool) -> anyhow::Result<()> {
+    if blocking {
         let host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("URL has no host"))?;
@@ -2042,6 +2055,45 @@ mod tests {
     #[test]
     fn allowed_ip_public_v6() {
         assert!(!is_blocked_host_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    /// El bloqueo de direcciones internas viene ENCENDIDO: sin variable, o con
+    /// cualquier valor que no sea un «no» explícito, `web_fetch` se niega a
+    /// tocar loopback, rangos privados ni el servicio de metadatos. Apagarlo
+    /// cuesta decirlo: `BLAZER_BLOCK_PRIVATE_FETCH=0`.
+    #[test]
+    fn private_fetch_blocking_is_on_by_default() {
+        assert!(ssrf_blocking_from(None));
+        assert!(!ssrf_blocking_from(Some("0")));
+        assert!(!ssrf_blocking_from(Some("false")));
+        assert!(!ssrf_blocking_from(Some("FALSE")));
+        assert!(ssrf_blocking_from(Some("1")));
+        assert!(ssrf_blocking_from(Some("true")));
+        // Una errata no es un interruptor: solo las palabras explícitas apagan.
+        assert!(ssrf_blocking_from(Some("")));
+        assert!(ssrf_blocking_from(Some("yes")));
+        assert!(ssrf_blocking_from(Some("off")));
+    }
+
+    #[test]
+    fn the_guard_refuses_internal_hosts_by_default() {
+        let blocking = ssrf_blocking_from(None);
+        let loopback = reqwest::Url::parse("http://127.0.0.1:8080/x").unwrap();
+        let private = reqwest::Url::parse("http://10.1.2.3/").unwrap();
+        let metadata = reqwest::Url::parse("http://169.254.169.254/latest/meta-data").unwrap();
+        for url in [&loopback, &private, &metadata] {
+            let error = check_ssrf_with(url, blocking)
+                .expect_err("an internal address must be refused by default");
+            assert!(
+                error.to_string().contains("SSRF blocked"),
+                "{url}: {error}"
+            );
+        }
+        // Por nombre también, antes de resolver.
+        let named = reqwest::Url::parse("http://localhost/admin").unwrap();
+        assert!(check_ssrf_with(&named, blocking).is_err());
+        // Apagado a propósito: pasa.
+        assert!(check_ssrf_with(&loopback, false).is_ok());
     }
 
     #[test]

@@ -16,16 +16,39 @@ mod recipes;
 mod snippets;
 mod workspace;
 
+/// What the runner does at startup about authentication.
+#[derive(Debug, PartialEq, Eq)]
+enum StartupAuth {
+    /// The token is set: every non-health request must carry it.
+    Token,
+    /// No token, and the operator said so on purpose.
+    OpenOnPurpose,
+}
+
 /// If BLAZER_RUNNER_TOKEN is set, every non-health request must carry
-/// `Authorization: Bearer <token>`. Unset = open, which is a deliberate but
-/// uncomfortable default: this process executes model-authored commands, so the
-/// token is the only application-level boundary in front of that besides the
-/// docker network. Set `BLAZER_RUNNER_REQUIRE_TOKEN=1` to refuse to start
-/// without one.
+/// `Authorization: Bearer <token>`. Without one the runner **refuses to
+/// start**: this process executes model-authored commands, so the token is the
+/// only application-level boundary in front of that besides the docker
+/// network, and a missing secret must not be what opens the door.
+///
+/// `BLAZER_RUNNER_ALLOW_NO_TOKEN=1` is the one way to say "open, on purpose" —
+/// a laptop trying the runner out, never a deployment.
 ///
 /// Comparison goes through `blazer_common::runner_auth` so the server and the
 /// runner cannot drift on what the secret *is* — see that module for the
 /// asymmetry that used to exist.
+fn token_policy(token: Option<&str>, allow_no_token: bool) -> anyhow::Result<StartupAuth> {
+    match token {
+        Some(_) => Ok(StartupAuth::Token),
+        None if allow_no_token => Ok(StartupAuth::OpenOnPurpose),
+        None => anyhow::bail!(
+            "BLAZER_RUNNER_TOKEN is empty or missing — refusing to start an \
+             unauthenticated runner. Set the same token on the server and the runner; \
+             to run without one anyway (a laptop trying it out), set \
+             BLAZER_RUNNER_ALLOW_NO_TOKEN=1."
+        ),
+    }
+}
 async fn require_token(
     expected: Option<String>,
     req: Request,
@@ -60,26 +83,21 @@ async fn main() -> anyhow::Result<()> {
     spawn_reaper(state.clone());
 
     let token = blazer_common::runner_auth::token_from_env();
-    let require = std::env::var("BLAZER_RUNNER_REQUIRE_TOKEN")
+    let allow_no_token = std::env::var("BLAZER_RUNNER_ALLOW_NO_TOKEN")
         .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
         .unwrap_or(false);
-    if token.is_none() {
-        if require {
-            // Refusing to start is the point: a runner that silently came up
-            // open would be indistinguishable from a working one.
-            anyhow::bail!(
-                "BLAZER_RUNNER_REQUIRE_TOKEN is set but BLAZER_RUNNER_TOKEN is empty or missing — \
-                 refusing to start an unauthenticated runner"
-            );
-        }
-        // `error`, not `warn`: this process executes model-authored commands,
-        // and an operator scanning for problems should not have to know that a
-        // warning here means "anything on this network can run code".
+    // Refusing to start is the point: a runner that silently came up open would
+    // be indistinguishable from a working one.
+    let auth = token_policy(token.as_deref(), allow_no_token)?;
+    if auth == StartupAuth::OpenOnPurpose {
+        // `error`, not `warn`: an operator scanning for problems should not
+        // have to know that a warning here means "anything on this network can
+        // run code".
         tracing::error!(
-            "BLAZER_RUNNER_TOKEN is empty or unset — every request is accepted without \
-             authentication. Anything able to reach this port can execute commands in a \
-             workspace. Set the token on the server and the runner, and set \
-             BLAZER_RUNNER_REQUIRE_TOKEN=1 to make this state fatal."
+            "BLAZER_RUNNER_TOKEN is empty or unset and BLAZER_RUNNER_ALLOW_NO_TOKEN is set — \
+             every request is accepted without authentication. Anything able to reach this \
+             port can execute commands in a workspace. Unset BLAZER_RUNNER_ALLOW_NO_TOKEN and \
+             set the token on the server and the runner."
         );
     }
     let app = build_app(state, token);
@@ -301,4 +319,40 @@ fn spawn_reaper(store: workspace::Store) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Con token, el runner exige el token. No hay bandera que lo desarme.
+    #[test]
+    fn a_configured_token_is_always_required() {
+        assert_eq!(
+            token_policy(Some("s3cret"), false).unwrap(),
+            StartupAuth::Token
+        );
+        assert_eq!(
+            token_policy(Some("s3cret"), true).unwrap(),
+            StartupAuth::Token
+        );
+    }
+
+    /// Sin token no arranca: el valor por defecto es negarse.
+    #[test]
+    fn without_a_token_the_runner_refuses_to_start() {
+        let error = token_policy(None, false).expect_err("a missing token must be fatal");
+        let text = error.to_string();
+        assert!(text.contains("BLAZER_RUNNER_TOKEN"), "{text}");
+        assert!(text.contains("BLAZER_RUNNER_ALLOW_NO_TOKEN"), "{text}");
+    }
+
+    /// Solo la variable que lo dice a propósito deja el runner abierto.
+    #[test]
+    fn an_explicit_allow_no_token_is_the_only_way_to_start_open() {
+        assert_eq!(
+            token_policy(None, true).unwrap(),
+            StartupAuth::OpenOnPurpose
+        );
+    }
 }
