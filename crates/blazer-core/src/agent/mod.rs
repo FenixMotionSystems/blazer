@@ -4946,6 +4946,9 @@ impl Agent {
             // The child reaches the model through the same door the parent
             // does: if that door books the call, the child must not.
             .billed_by_relay(self.billed_by_relay)
+            // The child's spend is the parent's: the book must bill it to
+            // the same account, or a sub-agent's calls land on the server.
+            .account(self.tool_executor.ledger_user())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .resolved_runtime(&runtime)
@@ -5504,6 +5507,9 @@ impl Agent {
             // The child reaches the model through the same door the parent
             // does: if that door books the call, the child must not.
             .billed_by_relay(self.billed_by_relay)
+            // The child's spend is the parent's: the book must bill it to
+            // the same account, or a sub-agent's calls land on the server.
+            .account(self.tool_executor.ledger_user())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(&agent_type)
             .resolved_runtime(&runtime)
@@ -6559,6 +6565,9 @@ impl Agent {
             // The child reaches the model through the same door the parent
             // does: if that door books the call, the child must not.
             .billed_by_relay(self.billed_by_relay)
+            // The child's spend is the parent's: the book must bill it to
+            // the same account, or a sub-agent's calls land on the server.
+            .account(self.tool_executor.ledger_user())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .resolved_runtime(&runtime)

@@ -237,6 +237,7 @@ mod tests {
 
     fn entry(session: &str, modality: Modality, cost: Option<f64>) -> LedgerEntry {
         LedgerEntry {
+            user: None,
             id: format!("{session}-{modality:?}-{cost:?}"),
             ts: "2026-10-03T10:00:00Z".into(),
             surface: "tui".into(),

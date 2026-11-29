@@ -132,6 +132,18 @@ pub async fn user_name(accounts: &Accounts, headers: &HeaderMap) -> Option<Strin
         .map(|account| account.username)
 }
 
+/// The whole account behind a request, role included, for a handler that has to
+/// decide what this reader may see (the spending ledger: everybody sees their
+/// own, the administrator sees the book).
+pub async fn account_of(
+    accounts: &Accounts,
+    headers: &HeaderMap,
+) -> Option<blazer_common::accounts::Authenticated> {
+    let token = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let token = blazer_common::accounts::bearer_token(token)?;
+    accounts.read().await.authenticate(token.trim())
+}
+
 /// Validate a WebSocket `?token=` (no header available on the WS handshake).
 /// In setup mode the WS is refused (returns false).
 pub async fn ws_token_is_valid(accounts: &Accounts, supplied: Option<&str>) -> bool {

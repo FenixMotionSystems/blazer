@@ -227,6 +227,9 @@ pub struct ToolExecutor {
     /// Whose spend a paid tool (image, video) belongs to in the ledger:
     /// `(session, is a sub-agent, the conversation it was launched from)`.
     ledger_context: std::sync::Mutex<Option<(String, bool, Option<String>)>>,
+    /// The account paying for this session's calls. Stamped on every ledger
+    /// line this executor's tools file, exactly as the agent loop does.
+    ledger_user: std::sync::Mutex<Option<String>>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
     /// Gates the read-only Claude Code fallback inside skill_read
     /// (`~/.claude/skills/<name>`). Default true; the agent builder sets it
@@ -771,6 +774,23 @@ impl ToolExecutor {
             .unwrap_or_else(|e| e.into_inner()) = Some((session_id, subagent, parent_session));
     }
 
+    /// The account whose money this session spends. `None` means the bare
+    /// server, which the book counts as the administrator's.
+    pub fn set_ledger_user(&self, user: Option<String>) {
+        *self
+            .ledger_user
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = user;
+    }
+
+    /// Whose money this session spends, as the builder was told.
+    pub fn ledger_user(&self) -> Option<String> {
+        self.ledger_user
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// The session this executor works for. Shells it spawns are owned by it,
     /// and only that session's agent may be told to write to them.
     pub fn owner_session_id(&self) -> Option<String> {
@@ -833,6 +853,7 @@ impl ToolExecutor {
             None => (None, CostSource::Unknown),
         };
         ledger::record(&LedgerEntry {
+            user: self.ledger_user(),
             // With the provider's job id as the entry's id, fal's billing
             // events (matched by `request_id`) line up with the ledger call by
             // call, and the same job can never be counted twice.
@@ -928,6 +949,7 @@ impl ToolExecutor {
             coauthor: std::sync::Mutex::new(None),
             offered_tools: None,
             ledger_context: std::sync::Mutex::new(None),
+            ledger_user: std::sync::Mutex::new(None),
             image_analysis_runtime: None,
             claude_code_skills: true,
             builtin_customize_skill: false,
@@ -959,6 +981,7 @@ impl ToolExecutor {
             coauthor: std::sync::Mutex::new(None),
             offered_tools: None,
             ledger_context: std::sync::Mutex::new(None),
+            ledger_user: std::sync::Mutex::new(None),
             image_analysis_runtime,
             claude_code_skills: true,
             builtin_customize_skill: false,

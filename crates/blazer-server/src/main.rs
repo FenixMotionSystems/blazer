@@ -1880,7 +1880,13 @@ async fn ws_chat_handler(
     if !api_auth::ws_token_is_valid(&state.accounts, auth.token.as_deref()).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    // The account behind the handshake's token. It travels with the connection
+    // because every call this tab makes is that person's spend, in the book.
+    let account = match auth.token.as_deref() {
+        Some(token) => state.accounts.read().await.authenticate(token.trim()),
+        None => None,
+    };
+    ws.on_upgrade(move |socket| handle_socket(socket, state, account))
         .into_response()
 }
 
@@ -1943,7 +1949,11 @@ fn forward_mcp_status(
     });
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    account: Option<blazer_common::accounts::Authenticated>,
+) {
     let (mut sender, mut receiver) = socket.split();
     info!("New WebSocket connection on /ws/chat");
 
@@ -2011,6 +2021,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         &tx,
                         &mut client_executes_tools,
                         &forward_tool_tx,
+                        account.as_ref(),
                     )
                     .await
                     {
@@ -2399,6 +2410,7 @@ async fn handle_client_message(
     tx: &tokio::sync::mpsc::UnboundedSender<WsMessage>,
     client_executes_tools: &mut bool,
     forward_tool_tx: &tokio::sync::mpsc::UnboundedSender<String>,
+    account: Option<&blazer_common::accounts::Authenticated>,
 ) -> Result<()> {
     match msg {
         ClientMessage::Hello { capabilities } => {
@@ -3233,6 +3245,7 @@ async fn handle_client_message(
                 enriched_prompt,
                 token,
                 provider_override,
+                account.map(|a| a.username.clone()),
             )
             .await
             {
@@ -4021,6 +4034,9 @@ async fn handle_client_message(
 
             let mut builder = AgentBuilder::new()
                 .main_provider(provider)
+                // Every call this turn makes is the account's spend, so the book
+                // can show each person their own.
+                .account(account.map(|a| a.username.clone()))
                 .context_window_tokens(
                     active_backend.config.context_size_for_active_model() as usize
                 )

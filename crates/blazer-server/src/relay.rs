@@ -245,6 +245,7 @@ impl CallMeter {
         self,
         session_id: String,
         parent_session: Option<String>,
+        user: Option<String>,
         provider: String,
         model: String,
         elapsed: std::time::Duration,
@@ -255,6 +256,7 @@ impl CallMeter {
         Some(crate::ledger_handler::RelayedCall {
             session_id,
             parent_session,
+            user,
             provider,
             model,
             input_tokens: self.input_tokens,
@@ -276,6 +278,7 @@ fn booked_stream(
     rx: mpsc::Receiver<StreamEvent>,
     session_id: Option<String>,
     parent_session: Option<String>,
+    user: Option<String>,
     provider: String,
     model: String,
 ) -> mpsc::Receiver<StreamEvent> {
@@ -300,6 +303,7 @@ fn booked_stream(
             if let Some(line) = meter.into_line(
                 session_id,
                 parent_session,
+                user,
                 provider,
                 model,
                 started.elapsed(),
@@ -313,6 +317,7 @@ fn booked_stream(
 
 pub async fn relay_chat_completions(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<OpenAiChatRequest>,
 ) -> Response {
     let aggregate = request.stream == Some(false);
@@ -392,6 +397,10 @@ pub async fn relay_chat_completions(
     // Book this call in the server's ledger as it ends. The wrap is invisible
     // downstream: every event reaches the drain untouched, and the accounting
     // happens once, on the last one, whichever path drains it.
+    // Who pays. The relay is the one door a TUI in server mode comes through
+    // with its own account, so the token on the request names the person whose
+    // money this call costs; the book keeps the line under that name.
+    let payer = crate::api_auth::user_name(&state.accounts, &headers).await;
     let rx = booked_stream(
         rx,
         request
@@ -406,6 +415,7 @@ pub async fn relay_chat_completions(
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(str::to_string),
+        payer,
         resolved.provider,
         resolved.model,
     );
@@ -2435,11 +2445,17 @@ mod tests {
             .into_line(
                 "sess-7".into(),
                 None,
+                Some("ana".into()),
                 "prima".into(),
                 "mimo".into(),
                 std::time::Duration::from_millis(5),
             )
             .expect("a finished call is booked");
+        assert_eq!(
+            line.user.as_deref(),
+            Some("ana"),
+            "the line names the account whose token made the request"
+        );
         assert_eq!((line.input_tokens, line.output_tokens), (27_391, 200));
         assert_eq!(line.cached_input_tokens, Some(2_000));
         assert_eq!(line.cache_write_tokens, Some(10));
@@ -2465,6 +2481,7 @@ mod tests {
             .into_line(
                 "sess-7".into(),
                 None,
+                None,
                 "p".into(),
                 "m".into(),
                 std::time::Duration::from_millis(5)
@@ -2481,6 +2498,7 @@ mod tests {
         let line = meter
             .into_line(
                 "sess-7".into(),
+                None,
                 None,
                 "local".into(),
                 "ornith".into(),
@@ -2521,6 +2539,7 @@ mod tests {
             rx,
             Some("sub-1".into()),
             Some("parent-1".into()),
+            Some("ana".into()),
             "prima".into(),
             "mimo".into(),
         );
@@ -2567,7 +2586,7 @@ mod tests {
         tx.send(done(10, 100)).await.unwrap();
         drop(tx);
 
-        let mut passed = booked_stream(rx, None, None, "p".into(), "m".into());
+        let mut passed = booked_stream(rx, None, None, None, "p".into(), "m".into());
         while passed.recv().await.is_some() {}
         // Give the task the same chance as above before looking.
         for _ in 0..20 {

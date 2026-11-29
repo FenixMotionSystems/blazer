@@ -88,6 +88,10 @@ pub struct AgentBuilder {
     /// True when the provider is a `blazer-server` relay: it books the call, so
     /// this agent must not.
     billed_by_relay: bool,
+    /// The account this agent works for. It rides on every ledger line the
+    /// agent files, so the book can answer who paid; `None` means the bare
+    /// server, whose spend counts as the administrator's.
+    account: Option<String>,
     native_vision_supported: Option<bool>,
     user_generation: Option<UserAgentGenerationConfig>,
     search_keys: crate::tools::web::SearchKeys,
@@ -142,6 +146,7 @@ impl AgentBuilder {
             model_name: None,
             provider_id: None,
             billed_by_relay: false,
+            account: None,
             native_vision_supported: None,
             user_generation: None,
             search_keys: crate::tools::web::SearchKeys::new(),
@@ -172,6 +177,14 @@ impl AgentBuilder {
     /// the same call is not counted twice.
     pub fn billed_by_relay(mut self, yes: bool) -> Self {
         self.billed_by_relay = yes;
+        self
+    }
+
+    /// Who is paying for this session. The ledger stamps it on every line the
+    /// agent writes, and a server with several accounts reads the book back
+    /// through it: each person sees their own spend, the administrator sees all.
+    pub fn account(mut self, account: Option<String>) -> Self {
+        self.account = account;
         self
     }
 
@@ -622,6 +635,7 @@ impl AgentBuilder {
             model_name,
             provider_id,
             billed_by_relay,
+            account,
             native_vision_supported,
             user_generation,
             search_keys,
@@ -1220,6 +1234,7 @@ impl AgentBuilder {
                 te.set_offered_tools(&offered_tools);
                 te.set_workspace_dir(workspace_dir.clone());
                 te.set_coauthor(coauthor);
+                te.set_ledger_user(account.clone());
                 te.set_ledger_context(
                     sid.clone(),
                     is_subagent,

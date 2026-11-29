@@ -241,6 +241,7 @@ mod tests {
 
     fn entry(id: &str, ts: &str) -> LedgerEntry {
         LedgerEntry {
+            user: None,
             id: id.into(),
             ts: ts.into(),
             surface: "tui".into(),

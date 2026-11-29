@@ -76,6 +76,12 @@ pub struct LedgerEntry {
     /// on ordinary calls and on old lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
+    /// The account that paid: the person whose session made the call. `None`
+    /// on lines written before this field existed, and on work the bare server
+    /// did on its own; both count as the administrator's, which is what keeps
+    /// an older book readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     pub provider: String,
     pub model: String,
     /// Language model call, image or video. Older lines have none: they are LLM.
@@ -874,6 +880,7 @@ mod tests {
         cost: Option<f64>,
     ) -> LedgerEntry {
         LedgerEntry {
+            user: None,
             id: id.into(),
             ts: ts.into(),
             surface: "tui".into(),

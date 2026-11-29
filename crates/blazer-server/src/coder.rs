@@ -235,6 +235,9 @@ pub async fn launch_coder_job(
     prompt: String,
     token: String,
     provider_override: Option<ProviderConfig>,
+    // The account that asked for the job: its spend lands on its own page of
+    // the ledger, exactly like a chat turn's.
+    account: Option<String>,
 ) -> Result<(String, broadcast::Receiver<String>)> {
     let job_id = uuid::Uuid::new_v4().to_string();
     let project_slug = crate::runner::project_scope_for_session(&state.config, &session_id);
@@ -311,6 +314,7 @@ pub async fn launch_coder_job(
             injection_rx,
             host_rx,
             coauthor,
+            account,
         )
         .await
         {
@@ -357,6 +361,8 @@ async fn run_coder_job_pipeline(
     injection_rx: mpsc::UnboundedReceiver<String>,
     host_rx: mpsc::UnboundedReceiver<HostMessage>,
     coauthor: Option<Coauthor>,
+    // The account that asked for the job, for the ledger lines it will write.
+    account: Option<String>,
 ) -> Result<()> {
     info!("Starting Coder Job: {} -> {}", repo, agent_branch);
 
@@ -554,6 +560,7 @@ async fn run_coder_job_pipeline(
         .with_ask_user_tool_enabled(true)
         .use_builtin_agent("build")
         .session_id(session_id.clone())
+        .account(account.clone())
         .search_keys(
             state
                 .backend
