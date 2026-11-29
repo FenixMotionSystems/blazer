@@ -3914,7 +3914,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 .filter(|t| !t.trim().is_empty())
                 .or(entry.preview.as_deref().filter(|p| !p.trim().is_empty()))
                 .unwrap_or(&no_title);
-            let age = humanize_age(&entry.last_updated);
+            let age = humanize_age(&entry.last_updated, &lang);
 
             // In-progress → animated rotating circle (accent); finished → a
             // clear static green ✓ so the two states are unmistakable.

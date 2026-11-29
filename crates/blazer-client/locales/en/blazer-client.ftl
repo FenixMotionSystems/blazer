@@ -636,10 +636,13 @@ session-picker-read-error = Could not read sessions: { $error }
 # ==============================================================================
 # Duration formatting
 # ==============================================================================
-duration-seconds-ago = { $seconds }s ago
-duration-minutes-ago = { $minutes }min ago
-duration-hours-ago = { $hours }h ago
-duration-days-ago = { $days }d ago
+# `humanize_age` (utils.rs): how old a session in the picker is.
+duration-now = just now
+duration-unknown = unknown
+duration-seconds-ago = { $seconds } s ago
+duration-minutes-ago = { $minutes } min ago
+duration-hours-ago = { $hours } h ago
+duration-days-ago = { $days } d ago
 
 # ==============================================================================
 # LLM config hints
@@ -1946,6 +1949,7 @@ apiformat-unknown = Unknown format '{ $format }'. Options: openai | anthropic
 apiformat-current = Current format: { $format }  —  Use /apiformat openai or /apiformat anthropic
 goal-replacing = Replacing the previous active objective.
 goal-usage = Usage: /goal <objective>
+ask-usage = Usage: /ask <profile> <question>
 exa-status = Exa: { $state }.  Usage: /exa <api-key>  |  /exa clear
 exa-configured = configured
 exa-not-configured = not configured
