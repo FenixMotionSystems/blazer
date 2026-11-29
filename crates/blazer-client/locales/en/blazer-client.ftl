@@ -588,6 +588,7 @@ welcome-hint = Write what you need in natural language.\nType / to see available
 subagent-swarm-member-result = Swarm member result
 subagent-async-result = Async sub-agent result
 subagent-failed = sub-agent failed
+subagent-tool-failed = Sub-agent failed
 subagent-finished-without-tools = finished without using any tool
 provider-wait = waiting for the provider: { $secs } s
 provider-stall-retry = The provider did not answer within { $waited }; retry { $attempt } of { $of }…
@@ -912,6 +913,23 @@ model-save-failed = Could not save the model: { $error }
 model-context-unknown = { $msg }\n\nThe context of '{ $model }' is unknown. Declare it with: /context <tokens>
 context-command-usage = Usage: /context <tokens>  |  /context clear
 maxoutput-command-usage = Usage: /maxoutput <tokens>  |  /maxoutput clear
+# /context and /maxoutput (app_session_state.rs): the status line tells a value
+# declared by hand apart from the one taken from the catalogue.
+context-status-line = Context of '{ $model }': { $value } ({ $state }). Usage: /context <tokens> | /context clear
+context-state-declared = declared
+context-state-undeclared = not declared
+context-set-ok = Context of '{ $model }' = { $tokens } tokens.
+context-save-failed = Could not save the context: { $error }
+context-cleared = Context of '{ $model }' cleared (falls back to auto).
+context-clear-failed = Could not clear the context: { $error }
+maxoutput-status-line = Max output for '{ $model }': { $value } ({ $state }). Usage: /maxoutput <tokens> | /maxoutput clear
+maxoutput-status-line-auto = Max output for '{ $model }': auto (no cap). Usage: /maxoutput <tokens> | /maxoutput clear
+maxoutput-state-declared = declared
+maxoutput-state-auto = auto
+maxoutput-set-ok = Max output for '{ $model }' = { $tokens } tokens.
+maxoutput-save-failed = Could not save the max output: { $error }
+maxoutput-cleared = Max output for '{ $model }' cleared (falls back to auto).
+maxoutput-clear-failed = Could not clear the max output: { $error }
 effort-none-match-filter = No efforts match the current filter.
 mode-changed-to = Mode changed to: { $mode }
 goal-activated = 🎯 Goal set: { $objective }

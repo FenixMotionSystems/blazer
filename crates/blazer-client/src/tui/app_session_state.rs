@@ -63,16 +63,21 @@ impl App {
                     ContextCommand::Status => {
                         let declared = self.context_is_declared();
                         let val = self.resolved_max_context_tokens();
-                        self.push_system_message(format!(
-                            "Contexto de '{}': {} ({}). Uso: /context <tokens> | /context clear",
-                            model,
-                            crate::tui::text_utils::compact_token_count(val as u64),
-                            if declared {
-                                "declarado"
-                            } else {
-                                "sin declarar"
-                            }
-                        ));
+                        let value = crate::tui::text_utils::compact_token_count(val as u64);
+                        let state = if declared {
+                            tr!(self, "context-state-declared")
+                        } else {
+                            tr!(self, "context-state-undeclared")
+                        };
+                        let msg = tr!(
+                            self,
+                            "context-status-line",
+                            model = model,
+                            value = value,
+                            state = state
+                        )
+                        .into_owned();
+                        self.push_system_message(msg);
                     }
                     ContextCommand::Set(v) => {
                         let res = if Self::resolved_connection_mode() == "server" {
@@ -84,15 +89,14 @@ impl App {
                         match res {
                             Ok(_) => {
                                 self.invalidate_max_context_cache();
-                                self.push_system_message(format!(
-                                    "Contexto de '{}' = {} tokens.",
-                                    model, v
-                                ));
+                                let msg = tr!(self, "context-set-ok", model = model, tokens = v)
+                                    .into_owned();
+                                self.push_system_message(msg);
                             }
-                            Err(e) => self.push_system_message(format!(
-                                "No se pudo guardar el contexto: {}",
-                                e
-                            )),
+                            Err(e) => {
+                                let msg = tr!(self, "context-save-failed", error = e).into_owned();
+                                self.push_system_message(msg);
+                            }
                         }
                     }
                     ContextCommand::Clear => {
@@ -105,15 +109,13 @@ impl App {
                         match res {
                             Ok(_) => {
                                 self.invalidate_max_context_cache();
-                                self.push_system_message(format!(
-                                    "Contexto de '{}' borrado (vuelve a auto).",
-                                    model
-                                ));
+                                let msg = tr!(self, "context-cleared", model = model).into_owned();
+                                self.push_system_message(msg);
                             }
-                            Err(e) => self.push_system_message(format!(
-                                "No se pudo borrar el contexto: {}",
-                                e
-                            )),
+                            Err(e) => {
+                                let msg = tr!(self, "context-clear-failed", error = e).into_owned();
+                                self.push_system_message(msg);
+                            }
                         }
                     }
                     ContextCommand::Invalid => {
@@ -129,16 +131,25 @@ impl App {
                     MaxOutputCommand::Status => {
                         let (val, declared) = self.max_output_status(&model);
                         let line = match val {
-                            Some(v) => format!(
-                                "Max output de '{}': {} ({}). Uso: /maxoutput <tokens> | /maxoutput clear",
-                                model,
-                                crate::tui::text_utils::compact_token_count(v as u64),
-                                if declared { "declarado" } else { "auto" }
-                            ),
-                            None => format!(
-                                "Max output de '{}': auto (sin tope). Uso: /maxoutput <tokens> | /maxoutput clear",
-                                model
-                            ),
+                            Some(v) => {
+                                let value = crate::tui::text_utils::compact_token_count(v as u64);
+                                let state = if declared {
+                                    tr!(self, "maxoutput-state-declared")
+                                } else {
+                                    tr!(self, "maxoutput-state-auto")
+                                };
+                                tr!(
+                                    self,
+                                    "maxoutput-status-line",
+                                    model = model,
+                                    value = value,
+                                    state = state
+                                )
+                                .into_owned()
+                            }
+                            None => {
+                                tr!(self, "maxoutput-status-line-auto", model = model).into_owned()
+                            }
                         };
                         self.push_system_message(line);
                     }
@@ -152,15 +163,15 @@ impl App {
                         };
                         match res {
                             Ok(_) => {
-                                self.push_system_message(format!(
-                                    "Max output de '{}' = {} tokens.",
-                                    model, v
-                                ));
+                                let msg = tr!(self, "maxoutput-set-ok", model = model, tokens = v)
+                                    .into_owned();
+                                self.push_system_message(msg);
                             }
-                            Err(e) => self.push_system_message(format!(
-                                "No se pudo guardar el max output: {}",
-                                e
-                            )),
+                            Err(e) => {
+                                let msg =
+                                    tr!(self, "maxoutput-save-failed", error = e).into_owned();
+                                self.push_system_message(msg);
+                            }
                         }
                     }
                     MaxOutputCommand::Clear => {
@@ -173,15 +184,15 @@ impl App {
                         };
                         match res {
                             Ok(_) => {
-                                self.push_system_message(format!(
-                                    "Max output de '{}' borrado (vuelve a auto).",
-                                    model
-                                ));
+                                let msg =
+                                    tr!(self, "maxoutput-cleared", model = model).into_owned();
+                                self.push_system_message(msg);
                             }
-                            Err(e) => self.push_system_message(format!(
-                                "No se pudo borrar el max output: {}",
-                                e
-                            )),
+                            Err(e) => {
+                                let msg =
+                                    tr!(self, "maxoutput-clear-failed", error = e).into_owned();
+                                self.push_system_message(msg);
+                            }
                         }
                     }
                     MaxOutputCommand::Invalid => {
@@ -1095,6 +1106,8 @@ impl App {
                             || (args.get("status").and_then(|value| value.as_str())
                                 != Some("error")
                                 && !result.trim_start().starts_with("sub_agent error:")));
+                    let failure =
+                        crate::tui::i18n::t_simple(lang, "subagent-tool-failed").to_string();
                     let tool = ToolExecution {
                         id: uuid::Uuid::new_v4().to_string(),
                         tool_name: name.clone(),
@@ -1103,17 +1116,13 @@ impl App {
                             ToolStatus::Success { duration_ms: 0 }
                         } else {
                             ToolStatus::Error {
-                                message: "sub-agent failed".to_string(),
+                                message: failure.clone(),
                             }
                         },
                         result: Some(ToolExecutionResult {
                             success: tool_success,
                             output: result.clone(),
-                            error: if tool_success {
-                                None
-                            } else {
-                                Some("sub-agent failed".to_string())
-                            },
+                            error: if tool_success { None } else { Some(failure) },
                             metadata: ToolMetadata {
                                 duration_ms: 0,
                                 bytes_read: None,

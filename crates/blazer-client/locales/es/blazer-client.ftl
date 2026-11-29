@@ -588,6 +588,7 @@ welcome-hint = Escribe lo que necesitas en lenguaje natural.\nEscribe / para ver
 subagent-swarm-member-result = Resultado de un miembro del swarm
 subagent-async-result = Resultado de un sub-agente asíncrono
 subagent-failed = el sub-agente falló
+subagent-tool-failed = Subagente caído
 subagent-finished-without-tools = terminó sin usar herramientas
 provider-wait = esperando al proveedor: { $secs } s
 provider-stall-retry = El proveedor no respondió en { $waited }; reintento { $attempt } de { $of }…
@@ -912,6 +913,23 @@ model-save-failed = No se pudo guardar el modelo: { $error }
 model-context-unknown = { $msg }\n\nEl contexto de '{ $model }' es desconocido. Decláralo con: /context <tokens>
 context-command-usage = Uso: /context <tokens>  |  /context clear
 maxoutput-command-usage = Uso: /maxoutput <tokens>  |  /maxoutput clear
+# /context y /maxoutput (app_session_state.rs): la línea de estado distingue
+# el valor declarado a mano del que se toma del catálogo.
+context-status-line = Contexto de '{ $model }': { $value } ({ $state }). Uso: /context <tokens> | /context clear
+context-state-declared = declarado
+context-state-undeclared = sin declarar
+context-set-ok = Contexto de '{ $model }' = { $tokens } tokens.
+context-save-failed = No se pudo guardar el contexto: { $error }
+context-cleared = Contexto de '{ $model }' borrado (vuelve a auto).
+context-clear-failed = No se pudo borrar el contexto: { $error }
+maxoutput-status-line = Max output de '{ $model }': { $value } ({ $state }). Uso: /maxoutput <tokens> | /maxoutput clear
+maxoutput-status-line-auto = Max output de '{ $model }': auto (sin tope). Uso: /maxoutput <tokens> | /maxoutput clear
+maxoutput-state-declared = declarado
+maxoutput-state-auto = auto
+maxoutput-set-ok = Max output de '{ $model }' = { $tokens } tokens.
+maxoutput-save-failed = No se pudo guardar el max output: { $error }
+maxoutput-cleared = Max output de '{ $model }' borrado (vuelve a auto).
+maxoutput-clear-failed = No se pudo borrar el max output: { $error }
 effort-none-match-filter = No hay efforts que coincidan con el filtro actual.
 mode-changed-to = Modo cambiado a: { $mode }
 goal-activated = 🎯 Goal activado: { $objective }
