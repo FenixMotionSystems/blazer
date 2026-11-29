@@ -150,7 +150,7 @@ impl App {
         window_refs.sort_by_key(|window| window.window_minutes);
         let windows = window_refs
             .into_iter()
-            .map(|window| super::app_usage::format_window(window, now))
+            .map(|window| super::app_usage::format_window(window, now, &self.lang))
             .collect();
 
         // P4: what `auto` would do with a High action right now, and how many

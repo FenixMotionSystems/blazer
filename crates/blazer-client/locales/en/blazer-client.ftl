@@ -1812,6 +1812,19 @@ usage-video = video { $cost }
 usage-all = All conversations: today { $today } · this week { $week } · this month { $month }
 usage-more = /cost opens the full breakdown (per model, per day, per period).
 usage-tokens = Tokens this session: { $input } in · { $output } out
+# Spend when the catalogue cannot price it, and the quota windows.
+usage-spend-header = Spend
+usage-spend-tokens = { $input } in tok · { $output } out tok
+usage-spend-no-price = no published rate for this model
+usage-spend-no-rate = no published rate
+usage-caveat-upper-bound = Upper bound: how many tokens came from cache is not recorded, and those are billed cheaper.
+usage-caveat-approximate = Approximate: the cache split is not recorded, and on this model writing the cache costs more than reading fresh input.
+usage-window-line = { $mark }{ $label } { $percent }% left   ({ $window } window){ $reset }
+usage-window-resets = resets in { $time }
+usage-window-unknown = unknown
+usage-window-days = { $days } days
+usage-window-hours = { $hours } h
+usage-window-minutes = { $minutes } min
 
 # /cost screen
 costm-title = Cost · { $period }

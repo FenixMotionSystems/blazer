@@ -1811,6 +1811,19 @@ usage-video = vídeo { $cost }
 usage-all = Todas las conversaciones: hoy { $today } · esta semana { $week } · este mes { $month }
 usage-more = /cost abre el desglose completo (por modelo, por día, por periodo).
 usage-tokens = Tokens de esta sesión: { $input } entrada · { $output } salida
+# Gasto cuando el catálogo no sabe ponerle precio, y las ventanas de cuota.
+usage-spend-header = Gasto
+usage-spend-tokens = { $input } tok entrada · { $output } tok salida
+usage-spend-no-price = sin tarifa publicada para este modelo
+usage-spend-no-rate = sin tarifa publicada
+usage-caveat-upper-bound = Estimación máxima: no se guarda cuántos tokens vinieron de caché, y esos se cobran más baratos.
+usage-caveat-approximate = Estimación aproximada: no se guarda el reparto de caché, y en este modelo escribir la caché cuesta más que leer entrada nueva.
+usage-window-line = { $mark }{ $label } queda { $percent }%   (ventana de { $window }){ $reset }
+usage-window-resets = vuelve en { $time }
+usage-window-unknown = desconocida
+usage-window-days = { $days } días
+usage-window-hours = { $hours } h
+usage-window-minutes = { $minutes } min
 
 # Pantalla /cost
 costm-title = Coste · { $period }
