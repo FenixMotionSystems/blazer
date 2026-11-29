@@ -86,6 +86,12 @@ export function settleBackgroundToolCall(
  * Thinking goes into `thinkingContent` on that same reply, so returning to the
  * session shows the thinking box the way the open chat does. Before, background
  * thinking was dropped outright and the thinking box was lost.
+ *
+ * A reply that already carries a tool call is closed to more text: the call ends
+ * the generation that made it, so what streams next is a new one. Growing it
+ * anyway welded two generations into one bubble («…lote 4.Bien el resultado…»)
+ * with both reasonings in one box, seen on 2026-11-29 in a chat that was in the
+ * background when the tool result arrived.
  */
 export function appendBackgroundDelta(
   buf: ChatMessage[],
@@ -93,8 +99,10 @@ export function appendBackgroundDelta(
   text: string,
   create: () => ChatMessage,
 ): ChatMessage {
+  const tail = buf.at(-1);
+  const carriesACall = (tail?.toolCalls?.length ?? 0) > 0;
   let target = buf.at(-1);
-  if (!target || target.role !== 'assistant' || target.done) {
+  if (!target || target.role !== 'assistant' || target.done || carriesACall) {
     target = create();
     buf.push(target);
   }
