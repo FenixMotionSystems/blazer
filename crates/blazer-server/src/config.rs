@@ -805,6 +805,17 @@ impl LlmConfig {
         out
     }
 
+    /// The effort ladder the person wrote by hand for one model, if any.
+    ///
+    /// It beats what the endpoint announces about itself and what the
+    /// catalogue lists: a hand-written `effortValues` in `providers.json` is a
+    /// statement about a model the endpoint may describe wrong. An empty list
+    /// is not a ladder, so it lets the automatic answers speak.
+    pub fn manual_effort_values_for(&self, model: &str) -> Option<Vec<String>> {
+        Self::lookup_model_value(&self.model_effort_values(), model)
+            .filter(|values| !values.is_empty())
+    }
+
     pub fn any_model_supports_vision(&self) -> bool {
         if self.vision_supported_for_active_model() {
             return true;
