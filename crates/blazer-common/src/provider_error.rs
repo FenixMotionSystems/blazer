@@ -21,6 +21,11 @@ pub enum ProviderErrorKind {
     RateLimit,
     Auth,
     ServerError,
+    /// The account behind the key has no money left (HTTP 402). Its own case
+    /// because it is neither a rate limit (waiting does not help) nor a bad
+    /// key (the credential is fine): what the person has to do is top up or
+    /// change provider, and the message has to say so.
+    InsufficientBalance,
     Other,
 }
 
@@ -260,6 +265,7 @@ pub fn classify_with_attachments(
         // retried up to MAX_RATE_LIMIT_RETRIES times (~30s of backoff) before
         // failing, instead of failing at once. Bounded, and much cheaper than
         // the alternative of killing a turn that would have worked.
+        Some(402) => ProviderErrorKind::InsufficientBalance,
         Some(401) => ProviderErrorKind::Auth,
         Some(403) => ProviderErrorKind::RateLimit,
         Some(429) => ProviderErrorKind::RateLimit,
@@ -286,9 +292,23 @@ pub fn describe(kind: ProviderErrorKind) -> &'static str {
         ProviderErrorKind::RequestTooLarge => "request body too large",
         ProviderErrorKind::FirstByteStall => "no first byte from the provider",
         ProviderErrorKind::RateLimit => "rate limit / quota",
+        ProviderErrorKind::InsufficientBalance => "provider balance exhausted",
         ProviderErrorKind::Auth => "authentication failed",
         ProviderErrorKind::ServerError => "provider server error",
         ProviderErrorKind::Other => "provider error",
+    }
+}
+
+/// What the person can do about a class their prompt cannot fix. `None` when
+/// the provider's own words already say everything (`describe` is the label,
+/// this is the instruction).
+pub fn advice(kind: ProviderErrorKind) -> Option<&'static str> {
+    match kind {
+        ProviderErrorKind::InsufficientBalance => Some(
+            "El saldo de la cuenta del proveedor está agotado: recárgala, o elige otro \
+             proveedor o modelo con /model. Reintentar no lo arregla.",
+        ),
+        _ => None,
     }
 }
 
@@ -312,6 +332,34 @@ pub fn is_retryable(kind: ProviderErrorKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Un 402 es saldo agotado, no un límite de ritmo ni una clave mala: esperar
+    /// no lo arregla, y el mensaje que llega a la persona tiene que decir qué
+    /// hacer. El 413 fue el modelo: su propio caso, su propio texto.
+    #[test]
+    fn a_402_is_a_balance_error_that_says_what_to_do() {
+        assert_eq!(
+            classify(Some(402), "HTTP 402: payment required"),
+            ProviderErrorKind::InsufficientBalance
+        );
+        // El estado también se lee del texto: el bucle sólo tiene las palabras.
+        assert_eq!(
+            classify(None, "HTTP 402 (insufficient credits): add funds"),
+            ProviderErrorKind::InsufficientBalance
+        );
+        assert_eq!(
+            describe(ProviderErrorKind::InsufficientBalance),
+            "provider balance exhausted"
+        );
+        // No reintentar: el saldo no vuelve solo.
+        assert!(!is_retryable(ProviderErrorKind::InsufficientBalance));
+        let instruction =
+            advice(ProviderErrorKind::InsufficientBalance).expect("an instruction");
+        assert!(instruction.contains("saldo"), "{instruction}");
+        assert!(instruction.contains("/model"), "{instruction}");
+        // Las clases que ya se explican solas no llevan sermón.
+        assert_eq!(advice(ProviderErrorKind::RateLimit), None);
+    }
 
     /// Mistral's 422 for a field it does not take says `extra_forbidden`. The
     /// bare word "forbidden" made it "authentication failed", and the person

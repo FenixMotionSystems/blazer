@@ -103,6 +103,11 @@ pub enum HostMessage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMessage {
+    /// The turn is waiting out a provider told-us-to-wait window (a 429 with
+    /// `Retry-After`) before asking again. Surfaced on the status bar: a turn
+    /// that goes quiet for half a minute reads as hung otherwise.
+    ProviderWait { waited_secs: u64 },
+
     /// Chunk of response being generated
     ResponseChunk(String),
 

@@ -113,6 +113,9 @@ pub struct TuiSessionState {
     pub agent_errored: bool,
     /// When compaction started — the render loop shows a spinner while this is Some.
     pub compacting_since: Option<std::time::Instant>,
+    /// Until when the turn is waiting out a provider's `Retry-After`. The bar
+    /// counts it down; it expires on its own, so nothing has to clear it.
+    pub provider_wait_until: Option<std::time::Instant>,
     /// The session's todo list, as last reported by the agent.
     ///
     /// The tools have written this to disk since May and no screen ever showed
@@ -203,6 +206,7 @@ impl TuiSessionState {
             agent_type_name: None,
             agent_errored: false,
             compacting_since: None,
+            provider_wait_until: None,
             todos: Vec::new(),
             sub_agent_turn_active: false,
             mailbox_wake_pending: false,

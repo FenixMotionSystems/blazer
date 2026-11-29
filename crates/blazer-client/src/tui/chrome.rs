@@ -533,6 +533,25 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
         );
     }
 
+    // "esperando al proveedor: N s": a retry after a 429 with `Retry-After`
+    // used to say nothing on screen. The deadline expires on its own, so this
+    // only reads what the session already holds.
+    if let Some(until) = app
+        .active_session()
+        .and_then(|s| s.provider_wait_until)
+        .filter(|until| *until > std::time::Instant::now())
+    {
+        let secs = until
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs()
+            .max(1);
+        return (
+            "",
+            tr!(app, "provider-wait", secs = secs).to_string(),
+            theme.warning,
+        );
+    }
+
     // Another window runs this session. Its status belongs to that window, so
     // this one says so instead of showing "Listo" for a session it cannot run.
     if app.active_session_is_read_only() {
@@ -884,6 +903,42 @@ mod compacting_status_tests {
             text.contains("2s") || text.contains("3s"),
             "status text must show elapsed seconds: {text:?}"
         );
+    }
+
+    /// Tras un 429 con `Retry-After` la barra dice cuánto queda de espera, y
+    /// deja de decirlo sola cuando el plazo pasa.
+    #[test]
+    fn a_provider_wait_drives_the_status_bar_until_its_deadline() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let theme = Theme::default();
+        if let Some(s) = app.active_session_mut() {
+            s.provider_wait_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(12));
+        }
+        let (_, text, _) = status_summary(&app, &theme);
+        assert!(
+            text.starts_with("esperando al proveedor:"),
+            "the bar must say what it is waiting for: {text:?}"
+        );
+        assert!(text.ends_with("s"), "{text:?}");
+
+        // English reads the same fact in English.
+        app.lang = crate::tui::i18n::lang_en();
+        let (_, english, _) = status_summary(&app, &theme);
+        assert!(
+            english.starts_with("waiting for the provider:"),
+            "{english:?}"
+        );
+
+        // Expired: nothing to say.
+        app.lang = crate::tui::i18n::lang_es();
+        if let Some(s) = app.active_session_mut() {
+            s.provider_wait_until =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        }
+        let (_, after, _) = status_summary(&app, &theme);
+        assert!(!after.contains("esperando al proveedor"), "{after:?}");
     }
 
     #[test]

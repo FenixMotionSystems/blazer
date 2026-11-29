@@ -4045,6 +4045,9 @@ fn notice_line(message: &AgentMessage) -> Option<String> {
             ),
             None => format!("el proveedor no respondió; reintento {attempt} de {of}"),
         }),
+        AgentMessage::ProviderWait { waited_secs } => {
+            Some(format!("esperando al proveedor: {waited_secs} s"))
+        }
         AgentMessage::UsageWindows(_) => None,
         _ => None,
     }

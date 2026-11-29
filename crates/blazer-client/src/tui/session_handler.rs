@@ -1281,6 +1281,16 @@ impl App {
             AgentMessage::SkillNotice { text } => {
                 self.push_system_message_to(session_id, text);
             }
+            // The turn is waiting out a provider's `Retry-After`. The bar
+            // counts it down (`provider-wait`), so a quiet agent does not read
+            // as a hung one.
+            AgentMessage::ProviderWait { waited_secs } => {
+                let until = std::time::Instant::now()
+                    + std::time::Duration::from_secs(waited_secs);
+                if let Some(session) = self.sessions.get_mut(session_id) {
+                    session.provider_wait_until = Some(until);
+                }
+            }
             // The provider took the request and never began answering, so the
             // turn is asking again by itself. Said out loud, in the person's
             // language: an agent that goes quiet for another five minutes
