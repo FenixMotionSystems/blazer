@@ -7,6 +7,7 @@
 //! a conversation already running hears about the change as a note on its
 //! next turn (see `Agent::note_generation_tier_changes`).
 
+use super::i18n;
 use super::modals::hints;
 use super::modals::{centered_rect, AppModal};
 use super::theme::Theme;
@@ -22,6 +23,9 @@ use ratatui::{
     Frame,
 };
 
+/// The first entry of every effort list: the value that means "no effort".
+/// It is an internal token, compared by identity; what the reader sees for it
+/// is the `generation-no-effort` label.
 const NO_EFFORT: &str = "(ninguno)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,7 +282,9 @@ impl App {
         modal.commit_typing();
         let tiers = modal.tiers.clone();
         let saved = GenerationTiersConfig::home_path()
-            .ok_or_else(|| "no se encuentra ~/.blazer".to_string())
+            .ok_or_else(|| {
+                i18n::t_simple(&self.lang, "provider-custom-error-no-home").into_owned()
+            })
             .and_then(|path| {
                 tiers
                     .save_to(&path)
@@ -288,10 +294,14 @@ impl App {
         match saved {
             Ok(path) => {
                 self.modal = None;
-                self.push_system_message(format!(
-                    "Niveles de generación guardados en {}. Las conversaciones abiertas reciben un aviso del cambio en su siguiente turno.",
-                    path.display()
-                ));
+                self.push_system_message(
+                    i18n::t(
+                        &self.lang,
+                        "generation-tiers-saved",
+                        &[("path", &path.display().to_string())],
+                    )
+                    .into_owned(),
+                );
             }
             Err(error) => {
                 if let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() {
@@ -311,7 +321,7 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
     };
     f.render_widget(Clear, area);
     let block = hints::picker_block(
-        "Generación · niveles",
+        i18n::t_simple(&app.lang, "generation-tiers-title").to_string(),
         &[
             ("↑↓", "nivel"),
             ("←→", "cambiar"),
@@ -344,7 +354,7 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
         .split(inner);
 
     f.render_widget(
-        Paragraph::new("Lo que usa el agente al generar desde esta TUI · el esfuerzo es calidad (imagen) o resolución (vídeo)")
+        Paragraph::new(i18n::t_simple(&app.lang, "generation-tiers-subtitle").to_string())
             .style(Style::default().fg(theme.fg_dim)),
         chunks[0],
     );
@@ -357,18 +367,18 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
         let options = tier_options(tier, kind);
         let selected = row == modal.selected;
         let kind_label = if kind == GenerationKind::Image {
-            "Imagen"
+            i18n::t_simple(&app.lang, "generation-kind-image")
         } else {
-            "Vídeo "
+            i18n::t_simple(&app.lang, "generation-kind-video")
         };
         let model_cell = match (&modal.typing, selected) {
             (Some(text), true) => format!("{text}▏"),
             _ => options.display_name.clone(),
         };
-        let effort_cell = tier
-            .default_effort
-            .clone()
-            .unwrap_or_else(|| NO_EFFORT.to_string());
+        let effort_cell = match tier.default_effort.clone() {
+            Some(effort) => effort,
+            None => i18n::t_simple(&app.lang, "generation-no-effort").to_string(),
+        };
         let focus = |column: TierColumn, text: String| {
             if selected && modal.column == column {
                 format!("[{text}]")
@@ -377,12 +387,21 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
             }
         };
         let line = format!(
-            "{}{} · {:<16} {:<34} esfuerzo {}",
+            "{}{}",
             if selected { "> " } else { "  " },
-            kind_label,
-            tier.display_label(),
-            focus(TierColumn::Model, model_cell),
-            focus(TierColumn::Effort, effort_cell),
+            i18n::t(
+                &app.lang,
+                "generation-tier-line",
+                &[
+                    ("kind", &format!("{:<6}", kind_label)),
+                    ("family", &format!("{:<16}", tier.display_label())),
+                    (
+                        "model",
+                        &format!("{:<34}", focus(TierColumn::Model, model_cell))
+                    ),
+                    ("effort", &focus(TierColumn::Effort, effort_cell)),
+                ]
+            )
         );
         let style = if selected {
             Style::default()
@@ -393,15 +412,21 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
         };
         let detail = if options.known {
             let efforts = if options.efforts.is_empty() {
-                "sin ajuste de esfuerzo".to_string()
+                i18n::t_simple(&app.lang, "generation-no-effort-adjust").to_string()
             } else {
-                format!("admite {}", options.efforts.join(" · "))
+                i18n::t(
+                    &app.lang,
+                    "generation-accepts",
+                    &[("efforts", &options.efforts.join(" · "))],
+                )
+                .to_string()
             };
             format!("    {} · {}", options.provider, efforts)
         } else {
             format!(
-                "    {} · opciones las comprueba el proveedor al llamar",
-                options.provider
+                "    {} · {}",
+                options.provider,
+                i18n::t_simple(&app.lang, "generation-options-at-call")
             )
         };
         let text = ratatui::text::Text::from(vec![
@@ -413,7 +438,7 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
 
     let foot = 2 + modal.rows();
     f.render_widget(
-        Paragraph::new("Escribe un endpoint de fal (con «/») u «openrouter:<modelo>» para usar uno que no está en la lista.")
+        Paragraph::new(i18n::t_simple(&app.lang, "generation-typing-hint").to_string())
             .style(Style::default().fg(theme.fg_dim)),
         chunks[foot],
     );

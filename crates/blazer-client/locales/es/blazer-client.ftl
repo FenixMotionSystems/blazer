@@ -1776,6 +1776,21 @@ genapp-key-cancel = cancelar
 genapp-key-next = siguiente campo
 genapp-key-change = cambiar
 
+# ==============================================================================
+# /generacion — los niveles de generación de esta TUI (app_generation_tiers_modal.rs)
+# ==============================================================================
+generation-tiers-title = Generación · niveles
+generation-tiers-subtitle = Lo que usa el agente al generar desde esta TUI · el esfuerzo es calidad (imagen) o resolución (vídeo)
+generation-kind-image = Imagen
+generation-kind-video = Vídeo
+generation-tier-line = { $kind } · { $family } { $model } esfuerzo { $effort }
+generation-no-effort = (ninguno)
+generation-no-effort-adjust = sin ajuste de esfuerzo
+generation-accepts = admite { $efforts }
+generation-options-at-call = opciones las comprueba el proveedor al llamar
+generation-typing-hint = Escribe un endpoint de fal (con «/») u «openrouter:<modelo>» para usar uno que no está en la lista.
+generation-tiers-saved = Niveles de generación guardados en { $path }. Las conversaciones abiertas reciben un aviso del cambio en su siguiente turno.
+
 # /usage
 usage-title = Uso — { $provider } · { $model }
 usage-no-windows = Este proveedor no publica consumo de suscripción, así que no hay ventanas de cuota que mostrar. No es un fallo: es que no lo dice.

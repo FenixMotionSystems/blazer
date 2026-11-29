@@ -1777,6 +1777,21 @@ genapp-key-cancel = cancel
 genapp-key-next = next field
 genapp-key-change = change
 
+# ==============================================================================
+# /generacion — this TUI's generation tiers (app_generation_tiers_modal.rs)
+# ==============================================================================
+generation-tiers-title = Generation · tiers
+generation-tiers-subtitle = What the agent uses when generating from this TUI · effort means quality (image) or resolution (video)
+generation-kind-image = Image
+generation-kind-video = Video
+generation-tier-line = { $kind } · { $family } { $model } effort { $effort }
+generation-no-effort = (none)
+generation-no-effort-adjust = no effort setting
+generation-accepts = accepts { $efforts }
+generation-options-at-call = options are checked by the provider on the call
+generation-typing-hint = Type a fal endpoint (with «/») or «openrouter:<model>» to use one that is not in the list.
+generation-tiers-saved = Generation tiers saved to { $path }. Open conversations get a note about the change on their next turn.
+
 # /usage
 usage-title = Usage — { $provider } · { $model }
 usage-no-windows = This provider does not publish subscription usage, so there are no allowance windows to show. That is not a fault: it just does not say.
