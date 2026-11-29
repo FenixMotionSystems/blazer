@@ -500,9 +500,8 @@ pub fn context_window_for_model(model: &str) -> Option<u32> {
     }
     let suffix = |s: &str| s.rsplit_once('/').map(|(_, x)| x).unwrap_or(s).to_string();
     let q = suffix(model);
-    cached_entries()
-        .into_iter()
-        .chain(baked_snapshot())
+    entries_shared()
+        .iter()
         .find_map(|entry| {
             entry.model_context_sizes.get(model).copied().or_else(|| {
                 entry
@@ -1399,9 +1398,84 @@ pub fn fill_model_metadata_from_origins(
     }
 }
 
+/// The two layers the catalogue is read from — the refreshed cache first, the
+/// baked snapshot second — parsed once and shared until the cache file changes.
+///
+/// Each parse walks ~10 MB of JSON. Callers that ask per model, per workload or
+/// per request (the server's capabilities view wants them seven times per
+/// call) used to pay for a fresh parse every time: seconds of CPU per request,
+/// spent inside the health-check tests' one global lock, which is why a suite
+/// with eight of those tests sat for minutes.
+pub fn entries_shared() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
+    // What the cache looked like when the list was built: its path (a different
+    // HOME is a different list) and, when it exists, its length and mtime.
+    type Seen = Option<(PathBuf, Option<(u64, std::time::SystemTime)>)>;
+    type Memo = Option<(Seen, std::sync::Arc<Vec<DirectProviderCatalogEntry>>)>;
+    static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(None);
+
+    let seen: Seen = cache_path().map(|path| {
+        let stat = std::fs::metadata(&path)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| {
+                (
+                    meta.len(),
+                    meta.modified().unwrap_or(std::time::UNIX_EPOCH),
+                )
+            });
+        (path, stat)
+    });
+    {
+        let memo = MEMO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((built, entries)) = memo.as_ref() {
+            if *built == seen {
+                return std::sync::Arc::clone(entries);
+            }
+        }
+    }
+    // Built outside the lock: two threads racing on a cold cache both parse,
+    // and the second insert simply replaces the first.
+    let entries = std::sync::Arc::new(
+        cached_entries()
+            .into_iter()
+            .chain(baked_snapshot())
+            .collect(),
+    );
+    let mut memo = MEMO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *memo = Some((seen, std::sync::Arc::clone(&entries)));
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `entries_shared` is what keeps the capabilities view from re-reading
+    /// ~10 MB per workload: one parse, the same list for every caller.
+    #[test]
+    fn the_models_dev_layers_are_parsed_once_and_shared() {
+        // A home of its own, so the answer does not depend on whose machine
+        // this runs on (no `~/.blazer/models.json` to find).
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(home) => std::env::set_var("HOME", home),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = HomeGuard(std::env::var_os("HOME"));
+        std::env::set_var("HOME", dir.path());
+
+        let first = entries_shared();
+        let second = entries_shared();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "the same parse, not a second one of ~10 MB of JSON"
+        );
+    }
 
     #[test]
     fn context_window_for_model_resolves_and_handles_edges() {

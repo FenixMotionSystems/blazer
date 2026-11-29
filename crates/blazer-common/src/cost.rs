@@ -431,35 +431,11 @@ pub fn costs_for_models_using(
 }
 
 /// models.dev as parsed entries, refreshed cache first and baked snapshot
-/// second, parsed once and kept until the refreshed cache file changes. Both
-/// are megabytes of JSON; parsing them per lookup made every priced call and
-/// every model-picker refresh pay for it again.
+/// second. The parse and its memo live in
+/// [`crate::models_dev::entries_shared`], so the price lookups here and the
+/// server's capabilities view share one list.
 pub fn models_dev_entries() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
-    type Memo = Option<(
-        Option<std::time::SystemTime>,
-        std::sync::Arc<Vec<DirectProviderCatalogEntry>>,
-    )>;
-    static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(None);
-    let stamp = crate::models_dev::cache_path()
-        .and_then(|path| std::fs::metadata(path).ok())
-        .and_then(|meta| meta.modified().ok());
-    if let Ok(memo) = MEMO.lock() {
-        if let Some((seen, entries)) = memo.as_ref() {
-            if *seen == stamp {
-                return entries.clone();
-            }
-        }
-    }
-    let entries: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
-        crate::models_dev::cached_entries()
-            .into_iter()
-            .chain(crate::models_dev::baked_snapshot())
-            .collect(),
-    );
-    if let Ok(mut memo) = MEMO.lock() {
-        *memo = Some((stamp, entries.clone()));
-    }
-    entries
+    crate::models_dev::entries_shared()
 }
 
 /// The models.dev catalogue with its origin index, both memoized together.
