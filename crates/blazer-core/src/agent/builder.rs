@@ -491,6 +491,17 @@ impl AgentBuilder {
         self
     }
 
+    /// [`AgentBuilder::action_reviewer`] for a caller that holds the host's
+    /// reviewer as an `Option`. Children are built with this: the reviewer is
+    /// the host's, and a host without one keeps building children without one.
+    pub fn action_reviewer_opt(
+        mut self,
+        reviewer: Option<Arc<dyn crate::reviewer::ActionReviewer>>,
+    ) -> Self {
+        self.action_reviewer = reviewer;
+        self
+    }
+
     /// Session id of the coordinator that spawned this agent. `swarm_message`
     /// uses it to recognise "talk to my parent" — the coordinator is not a
     /// registry member, so member resolution alone can never reach it.

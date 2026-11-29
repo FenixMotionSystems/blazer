@@ -31,8 +31,8 @@ pub enum RiskLevel {
 
 /// What a permission mode does with a risk level. `Reject` is a hard refusal;
 /// `Ask` needs a person; `Pass` runs without asking; `Review` hands the call
-/// to the `auto`-mode reviewer (P4), whose verdict decides — with no reviewer
-/// configured it behaves exactly like `Pass`.
+/// to the `auto`-mode reviewer (P4), whose verdict decides — the reviewer is
+/// injected by every surface and inherited by the children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Pass,
@@ -44,8 +44,11 @@ pub enum Decision {
 /// The matrix in `2026-11-13-tabla-de-permisos-y-modos.md`, one row per level.
 ///
 /// `auto` (BypassPermissions) sends `High` to the reviewer (P4): the matrix
-/// answers `Review` and the run loop asks the injected decision model,
-/// falling back to `Pass` (today's behaviour) when no reviewer is configured.
+/// answers `Review` and the run loop asks the injected decision model. Every
+/// surface injects one (`AgentBuilder::action_reviewer`), and children inherit
+/// it from their host, so a `High` action below the main thread is judged too;
+/// only a host built without a reviewer (tests, headless runs) falls back to
+/// `Pass`.
 /// `Critical` always asks the person and `Forbidden` is refused — the reviewer
 /// never decides those. Do not fold `Review` into `Pass` here: the reviewer is
 /// what decides High, and the decision has to stay observable in the matrix.
@@ -1870,7 +1873,7 @@ mod tests {
     #[test]
     fn auto_approvable_bypass() {
         assert!(is_auto_approvable("ls", &PermissionMode::BypassPermissions));
-        // Critical asks in auto until P4's reviewer exists.
+        // Critical asks the person even in auto: the reviewer never decides it.
         assert!(!is_auto_approvable(
             "sudo rm -rf /tmp/x",
             &PermissionMode::BypassPermissions
