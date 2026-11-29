@@ -125,6 +125,23 @@ chatgpt-browser-opened = Browser opened.
 chatgpt-browser-failed = Could not open the browser.
 chatgpt-error-unknown = unknown error
 chatgpt-response-unrecognized = unrecognised server response
+# /chatgpt in direct mode (app_chatgpt_direct.rs): browser and loopback callback.
+chatgpt-direct-callback-title = Account linked
+chatgpt-direct-callback-body = You can go back to the terminal.
+chatgpt-direct-callback-timeout = the browser wait timed out
+chatgpt-direct-callback-no-code = the browser sent no code
+chatgpt-direct-bind-failed = Could not listen on localhost:{ $port }: { $error }. If a sign-in is already half done, close it and try again.
+chatgpt-direct-open-failed-copied = Could not open the browser. The URL was copied to the clipboard, but this attempt is already closed so it does not leave port { $port } busy. Run /chatgpt again; if it does not open, paste the copied URL right away.
+chatgpt-direct-open-failed = Could not open or copy the URL. Run /chatgpt again and open this address while the attempt is still live:
+chatgpt-direct-cancelled = Linking cancelled: { $error }
+chatgpt-direct-callback-invalid = Invalid browser response: { $error }
+chatgpt-direct-state-mismatch = The response does not belong to this request; nothing has been saved.
+chatgpt-direct-exchange-failed = Could not redeem the code: { $error }
+chatgpt-direct-rejected = The provider rejected the code (HTTP { $status }): { $body }
+chatgpt-direct-token-unreadable = Unreadable token response: { $error }
+chatgpt-direct-store-open-failed = Linked, but the store could not be opened: { $error }
+chatgpt-direct-linked = ChatGPT account linked on this machine.
+chatgpt-direct-save-failed = Linked, but it could not be saved: { $error }
 
 # ==============================================================================
 # Prompt history (app_input.rs)

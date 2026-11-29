@@ -125,6 +125,23 @@ chatgpt-browser-opened = Navegador abierto.
 chatgpt-browser-failed = No se pudo abrir el navegador.
 chatgpt-error-unknown = error desconocido
 chatgpt-response-unrecognized = respuesta del servidor no reconocida
+# /chatgpt en modo directo (app_chatgpt_direct.rs): navegador y callback local.
+chatgpt-direct-callback-title = Cuenta vinculada
+chatgpt-direct-callback-body = Ya puedes volver a la terminal.
+chatgpt-direct-callback-timeout = se agotó la espera del navegador
+chatgpt-direct-callback-no-code = el navegador no devolvió ningún código
+chatgpt-direct-bind-failed = No se pudo escuchar en localhost:{ $port }: { $error }. Si ya hay un inicio de sesión a medias, ciérralo y reinténtalo.
+chatgpt-direct-open-failed-copied = No se pudo abrir el navegador. La URL se copió al portapapeles, pero este intento ya se cerró para no dejar el puerto { $port } ocupado. Ejecuta /chatgpt otra vez; si no se abre, pega enseguida la URL copiada.
+chatgpt-direct-open-failed = No se pudo abrir ni copiar la URL. Ejecuta /chatgpt otra vez y abre esta dirección mientras el intento siga activo:
+chatgpt-direct-cancelled = Vinculación cancelada: { $error }
+chatgpt-direct-callback-invalid = Respuesta del navegador no válida: { $error }
+chatgpt-direct-state-mismatch = La respuesta no corresponde a esta petición; no se ha guardado nada.
+chatgpt-direct-exchange-failed = No se pudo canjear el código: { $error }
+chatgpt-direct-rejected = El proveedor rechazó el código (HTTP { $status }): { $body }
+chatgpt-direct-token-unreadable = Respuesta de token ilegible: { $error }
+chatgpt-direct-store-open-failed = Vinculada, pero no se pudo abrir el almacén: { $error }
+chatgpt-direct-linked = Cuenta de ChatGPT vinculada en esta máquina.
+chatgpt-direct-save-failed = Vinculada, pero no se pudo guardar: { $error }
 
 # ==============================================================================
 # Historial de la caja de texto (app_input.rs)
