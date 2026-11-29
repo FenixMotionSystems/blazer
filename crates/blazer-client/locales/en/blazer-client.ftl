@@ -592,6 +592,11 @@ user-input-hint = ↑↓ options · Enter respond · 1..9 · Esc cancel
 # Compaction
 # ==============================================================================
 compact-busy = Cannot compact while a response is in progress.
+# /compact undo: undoes the last emergency compaction without deleting anything from the file.
+compact-undo-no-session = There is no active session to recover.
+compact-undo-done = Emergency compaction undone (part(s) { $parts }). Nothing has been deleted from the file: the session goes back to the full history the next time you load it.
+compact-undo-none = There is no pending emergency compaction to undo.
+compact-undo-failed = Could not undo the emergency compaction: { $error }
 compact-manual-summary = Manual compaction complete.\nSource session: { $source }\n\n{ $summary }
 compact-session-title = Blazer Session { $time }
 # Collapsed one-liner shown on the "--- compacted ---" marker, one per rung.
