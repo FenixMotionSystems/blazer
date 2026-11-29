@@ -1,0 +1,46 @@
+Blazer
+Copyright © 2025 the Blazer authors
+
+Blazer is licensed under the GNU Affero General Public License, version 3 only
+(AGPL-3.0-only). The full text is in `LICENSE`.
+
+This product includes work derived from the projects below. Their licences
+apply to those parts, and this file records what was taken and where it lives.
+
+--------------------------------------------------------------------------------
+OpenAI Codex CLI — https://github.com/openai/codex — Apache License 2.0
+--------------------------------------------------------------------------------
+
+`crates/blazer-common/src/chatgpt_oauth.rs` carries the OAuth 2.0 + PKCE
+constants and flow of `codex-rs/login` (the ChatGPT subscription sign-in that
+OpenAI publishes in that repository), adapted for this codebase. The endpoint
+URLs, the client id and the token exchange shape are theirs.
+
+`crates/blazer-core/src/swarm_registry.rs` adapts the agent lifecycle model of
+`core/src/agent/{control,registry}.rs`: a member that completes, pauses for
+room, or dies is three different states, and a closed handle is not a crash.
+
+The file headers that name those sources carry the attribution at the point of
+use; this notice is the summary.
+
+Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+A copy of the licence ships with the upstream project. Modified files: Blazer's
+adaptation is a port into this codebase, not a copy of the original tree.
+
+--------------------------------------------------------------------------------
+opencode — https://github.com/sst/opencode — MIT License
+--------------------------------------------------------------------------------
+
+`crates/blazer-common/src/provider_options.rs` lowers raw provider options the
+way opencode's `ConfigProviderOptionsV1` does, ported so a configuration written
+for that tool means the same thing here.
+
+MIT License: https://opensource.org/licenses/MIT
+Copyright (c) the opencode authors.
+
+--------------------------------------------------------------------------------
+
+Anything else in this repository is Blazer's own work under the AGPL-3.0-only
+terms above. Dependencies pulled from crates.io, npm and the Go module proxy
+keep their own licences, listed by `cargo metadata`, `bun pm ls` and the
+lockfiles.
