@@ -672,60 +672,6 @@ impl App {
         })
     }
 
-    /// Set (or clear, when `reasoning_effort` is `None`) the reasoning effort for
-    /// one model of a provider. Reasoning effort is stored per-model on the
-    /// server (a provider like OpenRouter hosts many models with wildly
-    /// different reasoning-effort support), so this hits the dedicated
-    /// `/api/backend/set-model-reasoning-effort` endpoint scoped by `model` —
-    /// NOT the flat `/api/backend/update` route, which has no reasoning-effort
-    /// field at all since tonight's per-model migration.
-    pub(super) fn update_server_backend_reasoning_effort(
-        server_url: &str,
-        provider_id: &str,
-        model: &str,
-        reasoning_effort: Option<&str>,
-    ) -> std::result::Result<ServerBackendStateView, String> {
-        let lang = i18n::resolve_lang();
-        let base = Self::server_http_base_url(server_url);
-        let provider_id = provider_id.trim().to_string();
-        let model = model.trim().to_string();
-        let reasoning_effort = reasoning_effort
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async move {
-                let payload = serde_json::json!({
-                    "providerId": provider_id,
-                    "model": model,
-                    "reasoningEffort": reasoning_effort,
-                });
-                let res = Self::server_http_client()
-                    .post(format!("{}/api/backend/set-model-reasoning-effort", base))
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !res.status().is_success() {
-                    let status_code = res.status().as_u16();
-                    return Err(server_http_status_error(
-                        &lang,
-                        status_code,
-                        Self::server_api_token().is_some(),
-                    ));
-                }
-                let value = res
-                    .json::<serde_json::Value>()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-                    return Err(error.to_string());
-                }
-                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
-            })
-        })
-    }
-
     pub(super) fn update_server_backend_cache(&mut self, state: ServerBackendStateView) {
         self.server_backend_state = Some(state);
         self.invalidate_max_context_cache();
