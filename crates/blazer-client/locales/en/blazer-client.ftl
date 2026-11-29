@@ -1343,6 +1343,13 @@ task-slot-recap = Recap
 task-slot-default = Default
 # The /models row name for the auto-mode reviewer.
 task-slot-decision = auto-mode reviewer
+# The /models modal (app_task_models_modal.rs): its header, the titles of the
+# pickers it borrows and the saved notice.
+task-models-header-server = asking Aura · { $url }
+task-models-header-direct = local configuration of this TUI
+task-models-picker-provider = Provider · { $row }
+task-models-picker-model = Model · { $row }
+task-models-saved = Per-task models saved to { $path }
 
 help-cmd-agents-title = /agents, /ag
 help-cmd-agents-summary = Agent profiles: list, create, edit and delete.

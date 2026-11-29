@@ -8,6 +8,7 @@ use super::models::TaskModelPref;
 use super::models::{BlazerClientToml, BlazerClientTomlConnection};
 use super::task_models::{task_model_options, TaskSlot};
 use super::App;
+use crate::tui::i18n;
 
 /// The stored form of what the modal currently shows, for the modal's mode
 /// only. Rows that inherit (provider index 0) or carry no model are absent —
@@ -117,9 +118,14 @@ impl App {
             .map(|slot| task_model_options(*slot, is_server, &server_providers, &direct_catalog))
             .collect();
         let header = if is_server {
-            format!("pidiendo a Aura · {}", self.resolved_server_url_snapshot())
+            i18n::t(
+                &self.lang,
+                "task-models-header-server",
+                &[("url", &self.resolved_server_url_snapshot())],
+            )
+            .to_string()
         } else {
-            "configuración local de esta TUI".to_string()
+            i18n::t_simple(&self.lang, "task-models-header-direct").to_string()
         };
         let mut modal = TaskModelsModal::new(is_server, header, options);
         if let Ok((_, config)) = Self::load_client_toml_for_write() {
@@ -270,7 +276,12 @@ impl App {
             .collect();
         let selected = entries.iter().position(|entry| entry.current).unwrap_or(0);
         self.modal = Some(AppModal::ProviderPicker(ProviderPickerModal {
-            title: format!("Proveedor · {}", task_slot_display(self, modal.rows[row])),
+            title: i18n::t(
+                &self.lang,
+                "task-models-picker-provider",
+                &[("row", &task_slot_display(self, modal.rows[row]))],
+            )
+            .to_string(),
             subtitle: modal.header.clone(),
             filtered_indices: (0..entries.len()).collect(),
             entries,
@@ -302,7 +313,12 @@ impl App {
             return self.finish_task_row(row, chosen, None);
         }
         self.modal = Some(AppModal::ModelPicker(ModelPickerModal {
-            title: format!("Modelo · {}", task_slot_display(self, modal.rows[row])),
+            title: i18n::t(
+                &self.lang,
+                "task-models-picker-model",
+                &[("row", &task_slot_display(self, modal.rows[row]))],
+            )
+            .to_string(),
             subtitle: modal.header.clone(),
             model_labels: Self::catalog_model_labels(&models),
             filtered_indices: (0..models.len()).collect(),
@@ -371,7 +387,8 @@ impl App {
         match self.save_task_models() {
             Ok(path) => {
                 self.modal = None;
-                self.push_system_message(format!("Modelos por tarea guardados en {}", path));
+                let message = i18n::t(&self.lang, "task-models-saved", &[("path", &path)]);
+                self.push_system_message(message);
             }
             Err(error) => {
                 if let Some(AppModal::TaskModels(modal)) = self.modal.as_mut() {

@@ -1342,6 +1342,13 @@ task-slot-recap = Recap
 task-slot-default = Por defecto
 # El nombre de la fila del revisor del modo auto en el modal de /models.
 task-slot-decision = Revisor del modo auto
+# El modal de /models (app_task_models_modal.rs): la cabecera, los títulos de
+# los selectores que presta y el aviso de guardado.
+task-models-header-server = pidiendo a Aura · { $url }
+task-models-header-direct = configuración local de esta TUI
+task-models-picker-provider = Proveedor · { $row }
+task-models-picker-model = Modelo · { $row }
+task-models-saved = Modelos por tarea guardados en { $path }
 
 help-cmd-agents-title = /agents, /ag
 help-cmd-agents-summary = Perfiles de agente: listar, crear, editar y borrar.
