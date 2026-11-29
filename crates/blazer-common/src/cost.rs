@@ -379,6 +379,14 @@ pub fn cost_for_model_using(
     // first catalogue entry that lists the id: for MiMo that is a reseller
     // ("above"), about 20% dearer than xiaomi. No origin means no price; a
     // guessed reseller price is not an honest one.
+    //
+    // Only for a call with no provider. A provider that has a name but no
+    // price for the model is a real answer: the server's "local" llama.cpp
+    // serving inkling-2-mini was billed at edenai's rate (29-11).
+    let unnamed = matches!(provider.trim(), "" | "unknown");
+    if !unnamed {
+        return None;
+    }
     let entries = models_dev_entries();
     let origin = crate::models_dev::find_model_origin(model, &entries)?;
     let entry = entries.iter().find(|e| e.id == origin.provider_id)?;
@@ -945,6 +953,32 @@ mod tests {
             cost_for_model_using(None, "unknown", "mimo-v2.6-flash", None),
             Some(xiaomi),
             "priced like xiaomi's own entry, not the reseller's"
+        );
+    }
+
+    /// A named provider that does not price the model (the server's "local"
+    /// llama.cpp serving inkling-2-mini, 29-11) stays unpriced: it must not
+    /// borrow the price of whoever sells the same model on the internet. Only
+    /// a call filed with no provider at all prices at the origin.
+    #[test]
+    fn a_named_provider_without_a_price_never_borrows_the_origins() {
+        assert_eq!(
+            cost_for_model_using(None, "local", "mimo-v2.6-flash", None),
+            None
+        );
+        assert_eq!(
+            cost_for_model_using(None, "Local model", "mimo-v2.6-flash", None),
+            None
+        );
+    }
+
+    /// A call that reached the ledger with an empty provider is as unresolved
+    /// as one filed under "unknown".
+    #[test]
+    fn an_empty_provider_prices_at_the_origin_like_unknown() {
+        assert_eq!(
+            cost_for_model_using(None, "", "mimo-v2.6-flash", None),
+            cost_for_model_using(None, "unknown", "mimo-v2.6-flash", None),
         );
     }
 

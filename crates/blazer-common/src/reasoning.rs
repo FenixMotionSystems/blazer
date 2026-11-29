@@ -268,6 +268,38 @@ impl ReasoningCaps {
 /// A template that takes an effort without validating it leaves nothing to
 /// read, and we return empty: better to offer on/off only than to guess names
 /// and have the request fail on a model that does check.
+/// The tiers llama.cpp itself announces in `/props`
+/// (`chat_template_caps.reasoning_effort_levels`, minus the ones it lists as
+/// rejected), cheapest first and without "none", which is the off switch and
+/// not a rung. `None` when the server announces nothing, so the template is
+/// read instead.
+fn announced_effort_ladder(props: &Value) -> Option<Vec<String>> {
+    let caps = props.get("chat_template_caps")?;
+    let names = |key: &str| -> Vec<String> {
+        caps.get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let rejected = names("reasoning_effort_rejected");
+    let mut tiers: Vec<String> = names("reasoning_effort_levels")
+        .into_iter()
+        .filter(|tier| tier != "none" && !rejected.contains(tier))
+        .collect();
+    if tiers.is_empty() {
+        return None;
+    }
+    tiers.sort_by_key(|tier| effort_rank(tier));
+    Some(tiers)
+}
+
 fn parse_effort_ladder(template: &str) -> Vec<String> {
     let Some(rest) = template.split("reasoning_effort not in").nth(1) else {
         return Vec::new();
@@ -648,11 +680,12 @@ pub fn parse_props_caps(props_json: &str) -> ReasoningCaps {
     // have worked. Reading the template is still ASKING rather than guessing;
     // it arrives in the same response, and `supports_enable_thinking` right
     // above has always been derived this way.
-    let effort_ladder = v
-        .get("chat_template")
-        .and_then(Value::as_str)
-        .map(parse_effort_ladder)
-        .unwrap_or_default();
+    let effort_ladder = announced_effort_ladder(&v).unwrap_or_else(|| {
+        v.get("chat_template")
+            .and_then(Value::as_str)
+            .map(parse_effort_ladder)
+            .unwrap_or_default()
+    });
     let template_uses_reasoning_content = v
         .get("chat_template")
         .and_then(Value::as_str)
@@ -1556,6 +1589,23 @@ mod tests {
             vec!["low", "medium", "xhigh"],
             "cheapest first, whatever order the template wrote them in"
         );
+        assert!(caps.supports_reasoning_effort());
+    }
+
+    /// Inkling 2 Mini on the MI50 (29-11): its template checks the tier against
+    /// a dict (`key not in effort_map`), so there is no list to read in it, but
+    /// llama.cpp itself announces the levels in `chat_template_caps`. That
+    /// announcement is the server answering, so it wins over reading the
+    /// template, and a level it rejects is left out.
+    #[test]
+    fn the_ladder_the_server_announces_beats_the_template() {
+        let props = r#"{"chat_template": "{%- if key not in effort_map -%}{{ raise_exception('x') }}{%- endif -%}",
+            "chat_template_caps": {"supports_reasoning_effort": true,
+                "reasoning_effort_levels": ["none", "minimal", "low", "medium", "high", "max"],
+                "reasoning_effort_rejected": ["minimal"]}}"#;
+        let caps = parse_props_caps(props);
+        // "none" is the off switch, not a rung: callers add it in front.
+        assert_eq!(caps.effort_ladder, vec!["low", "medium", "high", "max"]);
         assert!(caps.supports_reasoning_effort());
     }
 
