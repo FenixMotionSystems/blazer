@@ -117,6 +117,22 @@ pub(crate) struct RealInputTokenBaseline {
     pub(crate) history_len: usize,
 }
 
+/// The field that confirms a held swarm call, and nothing else.
+const SWARM_DRAFT_CONFIRM_FIELD: &str = "confirm_draft";
+
+/// A swarm call the contract gate held back, waiting for one short
+/// confirmation.
+///
+/// In memory and for this turn only: the `Agent` is rebuilt per turn, so a
+/// draft cannot outlive the context that produced it, and a compaction drops
+/// it explicitly. Losing one is safe and said out loud — confirming with no
+/// draft answers that there is none, instead of running something the model
+/// cannot see any more.
+struct SwarmDraft {
+    tool: ToolType,
+    arguments: serde_json::Value,
+}
+
 /// Core agent: manages conversation state, tool execution, and session persistence.
 pub struct Agent {
     // Behaviour config
@@ -146,6 +162,9 @@ pub struct Agent {
     /// `Agent` is reconstructed for every turn, so this cannot live only in
     /// memory or a coordinator would re-read the swarm contract forever.
     loaded_skills: std::collections::HashMap<String, u32>,
+    /// A gated swarm call held back until its coordinator has the contract.
+    /// See [`Agent::swarm_gate`].
+    swarm_draft: Option<SwarmDraft>,
     pending_user_response: Option<String>,
     /// Deep Research step order, enforced in [`Agent::research_step_out_of_order`]:
     /// the plan is written, then the user approves it, and only then may the
@@ -3825,6 +3844,11 @@ impl Agent {
                 }
             };
             any_ran = true;
+            // A draft is a call quoted into the conversation this rung just
+            // replaced or pruned. Keeping it would let a later confirmation
+            // launch a call whose reasons are no longer in view; dropping it
+            // makes that confirmation answer that there is no draft.
+            self.swarm_draft = None;
             tracing::info!(
                 target: "blazer::compaction",
                 %climb,
@@ -4464,22 +4488,6 @@ impl Agent {
             })
     }
 
-    /// The refusal a gated swarm call gets when the contract has not been read.
-    ///
-    /// Instructional and non-destructive on purpose: the model is one tool call
-    /// away from being able to proceed, and the point of the gate is that it
-    /// arrives at the swarm knowing what a completion is, what closing does and
-    /// why a member should not announce it is finished. A coordinator that
-    /// learns those from its own mistakes learns them expensively.
-    fn swarm_contract_refusal(tool: &str) -> String {
-        format!(
-            "{tool}: read the `{name}` skill first — `skill_read` with name \"{name}\". \
-             It is short, and it covers how members are woken, what counts as delivery, \
-             and what pause and close each do. Nothing was spawned or changed.",
-            name = crate::tools::skills::SWARM_COORDINATOR_SKILL_NAME
-        )
-    }
-
     /// Record a contract this session has read, in memory and in its log.
     pub(crate) fn record_skill_loaded(&mut self, name: &str, version: u32) {
         let recorded = self
@@ -4492,6 +4500,93 @@ impl Agent {
             version,
             ts: now_ts(),
         });
+    }
+
+    /// The gate in front of the swarm tools, and the draft it keeps.
+    ///
+    /// A coordinator must meet the contract before it has a team, but refusing
+    /// the call outright cost the call twice: the model read the skill and then
+    /// sent the same large call again. The call is held instead — the answer
+    /// carries the contract and the way to launch it — so an unchanged swarm
+    /// costs one short confirmation and a changed one costs what it always did.
+    async fn swarm_gate(&mut self, tool: ToolType, args: &serde_json::Value) -> String {
+        if Self::draft_confirmed(args) {
+            return match self.swarm_draft.take() {
+                Some(draft) => self.run_swarm_tool(draft.tool, &draft.arguments).await,
+                None => Self::no_swarm_draft(&tool),
+            };
+        }
+        if self.swarm_contract_loaded() {
+            // A new call while a draft is held is the model changing its mind:
+            // the newer call wins and the draft goes with it, so a late
+            // confirmation cannot launch what it already replaced.
+            self.swarm_draft = None;
+            return self.run_swarm_tool(tool, args).await;
+        }
+        let answer = Self::swarm_draft_answer(&tool);
+        self.swarm_draft = Some(SwarmDraft {
+            tool: tool.clone(),
+            arguments: args.clone(),
+        });
+        // Handing the contract over IS reading it: the answer carries all of
+        // it, so the next call is a plain confirmation instead of a third one.
+        self.record_skill_loaded(
+            crate::tools::skills::SWARM_COORDINATOR_SKILL_NAME,
+            crate::tools::skills::SWARM_COORDINATOR_SKILL_VERSION,
+        );
+        answer
+    }
+
+    /// `{"confirm_draft": true}` and nothing else — the one short call that
+    /// launches a held swarm.
+    fn draft_confirmed(args: &serde_json::Value) -> bool {
+        args.as_object().is_some_and(|object| {
+            object.len() == 1
+                && object
+                    .get(SWARM_DRAFT_CONFIRM_FIELD)
+                    .and_then(|value| value.as_bool())
+                    == Some(true)
+        })
+    }
+
+    /// Run a gated tool with the arguments it was going to run with anyway.
+    async fn run_swarm_tool(&mut self, tool: ToolType, args: &serde_json::Value) -> String {
+        match tool {
+            ToolType::SwarmSpawn => self.handle_swarm_spawn(args).await,
+            ToolType::SwitchMode => self.handle_switch_mode(args).await,
+            other => format!("{}: this call does not open a swarm.", other.name()),
+        }
+    }
+
+    /// Nothing ran, and the contract travels with the answer so the model does
+    /// not have to ask for it in a second call.
+    fn swarm_draft_answer(tool: &ToolType) -> String {
+        format!(
+            "{tool}: nothing was run. Your call is saved as a draft, because a \
+             coordinator reads the `{name}` contract before it has a team.\n\n\
+             - To launch it exactly as it is, confirm the draft: call `{tool}` \
+             with {{\"{confirm}\": true}} as its ONLY argument.\n\
+             - To change anything, send the call again with the changes; a new \
+             call replaces the draft.\n\n\
+             --- {name}, version {version} (now counted as read) ---\n\n{body}",
+            tool = tool.name(),
+            name = crate::tools::skills::SWARM_COORDINATOR_SKILL_NAME,
+            confirm = SWARM_DRAFT_CONFIRM_FIELD,
+            version = crate::tools::skills::SWARM_COORDINATOR_SKILL_VERSION,
+            body = crate::tools::skills::swarm_coordinator_skill_body(),
+        )
+    }
+
+    /// A draft is spent by being confirmed, replaced by a newer call, and
+    /// dropped by a compaction — all of which are said out loud rather than
+    /// guessed at.
+    fn no_swarm_draft(tool: &ToolType) -> String {
+        format!(
+            "{tool}: there is no draft to confirm. No swarm call is held in this \
+             turn — a draft does not survive a compaction, and it is not carried \
+             into the next turn — so send the call again with its full arguments.",
+            tool = tool.name()
+        )
     }
 
     /// The permission mode a spawned child runs under, given its agent type
