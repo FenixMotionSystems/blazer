@@ -974,6 +974,13 @@ mcp-picker-registry-detail = Explorar MCPs conocidos y preparar el alta
 mcp-picker-reload-detail = Recargar ~/.blazer/mcp.json sin reiniciar el server
 mcp-picker-configfile-detail = Ver la ruta del JSON persistente
 mcp-picker-add-stdio-detail = Configurar un MCP local basado en comando
+# La etiqueta de cada fila del selector y su subtítulo.
+mcp-picker-item-status = Estado
+mcp-picker-item-registry = Registry
+mcp-picker-item-reload = Recargar
+mcp-picker-item-config-file = Archivo de configuración
+mcp-picker-item-add-stdio = Añadir stdio
+mcp-picker-subtitle-server = Servidor { $url }
 mcp-picker-title-add = Añadir MCP
 mcp-picker-title = MCP
 mcp-picker-subtitle-add = Elige cómo quieres dar de alta el servidor
@@ -981,6 +988,10 @@ mcp-registry-empty = El registry MCP no devolvió servidores.
 mcp-registry-title = Registry MCP
 mcp-registry-subtitle = { $count } entradas oficiales
 mcp-registry-filter = Buscar en registry (regex)
+mcp-registry-read-failed = No se pudo leer el registry MCP: { $error }
+mcp-template-ready = Plantilla MCP preparada. Completa nombre/comando/url y pulsa Enter.
+mcp-template-ready-for = Plantilla MCP preparada para '{ $name }'. Ajusta args/env si hace falta y pulsa Enter.
+mcp-template-no-command = El registry no trae un comando instalable para '{ $name }'. Usa /mcp add manualmente.
 
 # ==============================================================================
 # Model / reasoning-effort selection

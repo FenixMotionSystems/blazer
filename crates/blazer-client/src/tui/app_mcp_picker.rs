@@ -8,35 +8,35 @@ impl App {
         let mut items = Vec::new();
         if add_only {
             items.push(McpActionPickerItem {
-                label: "Registry".into(),
+                label: tr!(self, "mcp-picker-item-registry").to_string(),
                 detail: tr!(self, "mcp-picker-registry-detail-add").into(),
                 action: McpActionPickerKind::OpenRegistry,
             });
         } else {
             items.push(McpActionPickerItem {
-                label: "Status".into(),
+                label: tr!(self, "mcp-picker-item-status").to_string(),
                 detail: tr!(self, "mcp-picker-status-detail").into(),
                 action: McpActionPickerKind::ShowStatus,
             });
             items.push(McpActionPickerItem {
-                label: "Registry".into(),
+                label: tr!(self, "mcp-picker-item-registry").to_string(),
                 detail: tr!(self, "mcp-picker-registry-detail").into(),
                 action: McpActionPickerKind::OpenRegistry,
             });
             items.push(McpActionPickerItem {
-                label: "Reload".into(),
+                label: tr!(self, "mcp-picker-item-reload").to_string(),
                 detail: tr!(self, "mcp-picker-reload-detail").into(),
                 action: McpActionPickerKind::Reload,
             });
             items.push(McpActionPickerItem {
-                label: "Config file".into(),
+                label: tr!(self, "mcp-picker-item-config-file").to_string(),
                 detail: tr!(self, "mcp-picker-configfile-detail").into(),
                 action: McpActionPickerKind::ShowConfigFile,
             });
         }
 
         items.push(McpActionPickerItem {
-            label: "Add stdio".into(),
+            label: tr!(self, "mcp-picker-item-add-stdio").to_string(),
             detail: tr!(self, "mcp-picker-add-stdio-detail").into(),
             action: McpActionPickerKind::PrefillCommand("/mcp add stdio ".into()),
         });
@@ -49,7 +49,12 @@ impl App {
         let subtitle = if add_only {
             tr!(self, "mcp-picker-subtitle-add").to_string()
         } else {
-            format!("Server {}", Self::resolved_server_url())
+            i18n::t(
+                &self.lang,
+                "mcp-picker-subtitle-server",
+                &[("url", &Self::resolved_server_url())],
+            )
+            .to_string()
         };
         self.modal = Some(AppModal::McpActionPicker(McpActionPickerModal {
             title,
@@ -223,7 +228,12 @@ impl App {
                 self.modal_scroll = 0;
                 String::new()
             }
-            Err(error) => format!("No se pudo leer el registry MCP: {}", error),
+            Err(error) => i18n::t(
+                &self.lang,
+                "mcp-registry-read-failed",
+                &[("error", &error)],
+            )
+            .to_string(),
         }
     }
 
@@ -271,9 +281,7 @@ impl App {
             McpActionPickerKind::PrefillCommand(template) => {
                 self.close_modal();
                 self.prefill_input(template);
-                self.push_system_message(
-                    "Plantilla MCP preparada. Completa nombre/comando/url y pulsa Enter.",
-                );
+                self.push_system_message(tr!(self, "mcp-template-ready").to_string());
             }
         }
 
@@ -295,15 +303,23 @@ impl App {
         self.close_modal();
         if let Some(command) = Self::suggested_command_for_registry_entry(&entry) {
             self.prefill_input(command);
-            self.push_system_message(format!(
-                "Plantilla MCP preparada para '{}'. Ajusta args/env si hace falta y pulsa Enter.",
-                entry.name
-            ));
+            self.push_system_message(
+                i18n::t(
+                    &self.lang,
+                    "mcp-template-ready-for",
+                    &[("name", &entry.name)],
+                )
+                .to_string(),
+            );
         } else {
-            self.push_system_message(format!(
-                "El registry no trae un comando instalable para '{}'. Usa /mcp add manualmente.",
-                entry.name
-            ));
+            self.push_system_message(
+                i18n::t(
+                    &self.lang,
+                    "mcp-template-no-command",
+                    &[("name", &entry.name)],
+                )
+                .to_string(),
+            );
         }
         true
     }
