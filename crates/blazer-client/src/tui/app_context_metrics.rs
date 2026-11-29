@@ -139,7 +139,7 @@ impl App {
             _ => self
                 .llm_from_env_snapshot()
                 .map(|cfg| cfg.model)
-                .unwrap_or_else(|_| "sin modelo".into()),
+                .unwrap_or_else(|_| i18n::t_simple(&self.lang, "provider-no-model").to_string()),
         }
     }
 
