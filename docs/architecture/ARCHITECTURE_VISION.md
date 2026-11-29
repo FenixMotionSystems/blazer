@@ -10,12 +10,15 @@ The platform is organized in three layers of increasing agency:
 
 | Surface | Role | Host | Agency Level |
 |---|---|---|---|
-| **Web (Blazer chat)** | Chatbot with sandboxed artifacts | `blazer-server` | Conversational — no direct FS mutation |
+| **Web (Blazer chat)** | Chatbot with a sandboxed runner for artifacts and quick analyses — **not a coding agent** | `blazer-server` + `blazer-runner` | Conversational — writes stay inside the session workspace; no shell of its own |
 | **Coder (blazer-remote)** | Autonomous coding agent | `blazer-server` | Full coding — creates branches, PRs |
 | **Desktop (Tauri app)** | Full agent with PC/browser control | Tauri + embedded core | Full autonomy — filesystem, browser, multi-agent |
 
 ### Web (Blazer Chat)
-- **Not an agent**. A high-quality chatbot that can reason, search the web, and create artifacts in a sandbox.
+- **Not an agent, and not a coding agent.** A high-quality chatbot that can reason, search the web, and create artifacts in a sandbox.
+- **What the isolated runner is for:** artifacts, quick analyses, and anything that is born out of a conversation — a script that has to run, a file that has to be inspected, a chart that has to be produced. Those commands run in `blazer-runner`'s bubblewrap jail over HTTP (`workspace_exec`), not on the server's own filesystem.
+- **No shell and no git of its own.** The web-chat tool list is an allowlist — `available_host_tools_json` in `crates/blazer-server/src/host_capabilities.rs` — and it carries no `bash` and no `git`; file tools are confined to the session's `repo/`, `artifacts/`, `scratch/` and `logs/`. A coder job is not restricted that way because it runs with the `autonomous` workload, not `chat`.
+- **For programming, the TUI and the coder.** The TUI runs its own tools on the person's machine (see `AGENTS.md`); the coder is the autonomous coding job with branches and PRs. The web chat does not take that work.
 - Features a **scratching system** with independent temporary directories per session to work and deliver artifacts.
 - Sessions are stored directly on the server.
 - The experience should rival commercial chatbots (ChatGPT, Claude) but running fully local.
