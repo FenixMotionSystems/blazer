@@ -2007,6 +2007,12 @@ deck-answered = Answered from the Deck
 deck-stopped = Stopped from the Deck
 deck-message = Message from the Deck
 deck-untitled-session = Session { $id }
+# The answers the Deck gets when an order cannot be carried out.
+deck-session-not-found = there is no session «{ $session }» in this TUI
+deck-not-waiting-question = «{ $session }» is no longer waiting for that question
+deck-not-waiting-request = «{ $session }» is no longer waiting for that request
+deck-unknown-decision = unknown decision «{ $other }»
+deck-answer-needs-text = `answer` needs a text
 cmddesc-deck = Publish this TUI's sessions for the Fenix Deck: /deck on | off
 cmd-deck-status-on = Deck: ON. This TUI announces its sessions to the host and the Deck can see and drive them.  Usage: /deck on | /deck off
 cmd-deck-status-off = Deck: OFF. This TUI announces nothing: the Deck sees nothing.  Usage: /deck on | /deck off

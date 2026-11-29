@@ -592,6 +592,19 @@ impl App {
     }
 
     /// One order from the Deck, applied where it belongs.
+    /// The refusal every order gives for a session this TUI does not hold.
+    fn deck_session_missing(&self, session_id: &str) -> DeckAnswer {
+        DeckAnswer::refused(
+            "not_found",
+            i18n::t(
+                &self.lang,
+                "deck-session-not-found",
+                &[("session", &session_id)],
+            )
+            .to_string(),
+        )
+    }
+
     pub(super) fn deck_apply_order(&mut self, order: DeckOrder) -> DeckAnswer {
         match order {
             DeckOrder::Reply {
@@ -603,10 +616,7 @@ impl App {
             } => self.deck_reply(&session_id, &id, &decision, reason, answer),
             DeckOrder::Stop { session_id } => {
                 if !self.sessions.contains_key(&session_id) {
-                    return DeckAnswer::refused(
-                        "not_found",
-                        format!("no hay una sesión «{session_id}» en esta TUI"),
-                    );
+                    return self.deck_session_missing(&session_id);
                 }
                 self.deck_stop_session(&session_id);
                 self.deck_note(&session_id, DeckNotice::Stopped);
@@ -614,10 +624,7 @@ impl App {
             }
             DeckOrder::Send { session_id, message } => {
                 let Some(session) = self.sessions.get(&session_id) else {
-                    return DeckAnswer::refused(
-                        "not_found",
-                        format!("no hay una sesión «{session_id}» en esta TUI"),
-                    );
+                    return self.deck_session_missing(&session_id);
                 };
                 if session.read_only {
                     return DeckAnswer::plain(
@@ -637,10 +644,7 @@ impl App {
             }
             DeckOrder::Focus { session_id } => {
                 if !self.sessions.contains_key(&session_id) {
-                    return DeckAnswer::refused(
-                        "not_found",
-                        format!("no hay una sesión «{session_id}» en esta TUI"),
-                    );
+                    return self.deck_session_missing(&session_id);
                 }
                 self.switch_to_session_key(&session_id);
                 DeckAnswer::ok()
@@ -662,10 +666,7 @@ impl App {
         answer: Option<String>,
     ) -> DeckAnswer {
         if !self.sessions.contains_key(session_id) {
-            return DeckAnswer::refused(
-                "not_found",
-                format!("no hay una sesión «{session_id}» en esta TUI"),
-            );
+            return self.deck_session_missing(session_id);
         }
         let pending_permission = self
             .sessions
@@ -704,7 +705,9 @@ impl App {
             }
             "answer" if pending_question => {
                 let Some(text) = answer else {
-                    return DeckAnswer::plain("`answer` necesita un texto");
+                    return DeckAnswer::plain(
+                        i18n::t_simple(&self.lang, "deck-answer-needs-text").to_string(),
+                    );
                 };
                 if self.deck_answer_question(session_id, text) {
                     self.deck_note(session_id, DeckNotice::Answered);
@@ -712,15 +715,27 @@ impl App {
                 } else {
                     DeckAnswer::refused(
                         "already_answered",
-                        format!("«{session_id}» ya no espera esa pregunta"),
+                        i18n::t(
+                            &self.lang,
+                            "deck-not-waiting-question",
+                            &[("session", &session_id)],
+                        )
+                        .to_string(),
                     )
                 }
             }
             "allow" | "deny" | "answer" => DeckAnswer::refused(
                 "already_answered",
-                format!("«{session_id}» ya no espera esa petición"),
+                i18n::t(
+                    &self.lang,
+                    "deck-not-waiting-request",
+                    &[("session", &session_id)],
+                )
+                .to_string(),
             ),
-            other => DeckAnswer::plain(format!("decisión desconocida «{other}»")),
+            other => DeckAnswer::plain(
+                i18n::t(&self.lang, "deck-unknown-decision", &[("other", &other)]).to_string(),
+            ),
         }
     }
 
@@ -819,10 +834,7 @@ impl App {
         reasoning_effort: Option<String>,
     ) -> DeckAnswer {
         if !self.sessions.contains_key(session_id) {
-            return DeckAnswer::refused(
-                "not_found",
-                format!("no hay una sesión «{session_id}» en esta TUI"),
-            );
+            return self.deck_session_missing(session_id);
         }
         if let Some(effort) = reasoning_effort.as_deref() {
             if let Err(error) = Self::normalize_reasoning_effort_arg(effort) {

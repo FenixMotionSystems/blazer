@@ -2006,6 +2006,12 @@ deck-answered = Contestado desde el Deck
 deck-stopped = Parada desde el Deck
 deck-message = Mensaje desde el Deck
 deck-untitled-session = Sesión { $id }
+# Las respuestas que el Deck recibe cuando una orden no se puede cumplir.
+deck-session-not-found = no hay una sesión «{ $session }» en esta TUI
+deck-not-waiting-question = «{ $session }» ya no espera esa pregunta
+deck-not-waiting-request = «{ $session }» ya no espera esa petición
+deck-unknown-decision = decisión desconocida «{ $other }»
+deck-answer-needs-text = `answer` necesita un texto
 cmddesc-deck = Publicar las sesiones de esta TUI para el Fenix Deck: /deck on | off
 cmd-deck-status-on = Deck: ACTIVADO. Esta TUI anuncia sus sesiones al anfitrión y el Deck puede verlas y manejarlas.  Uso: /deck on | /deck off
 cmd-deck-status-off = Deck: DESACTIVADO. Esta TUI no anuncia sus sesiones: el Deck no ve nada.  Uso: /deck on | /deck off
