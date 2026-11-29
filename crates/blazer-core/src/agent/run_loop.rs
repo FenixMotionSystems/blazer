@@ -60,6 +60,11 @@ struct CallRecord {
     dropped_names: Vec<String>,
     visible_chars: usize,
     reasoning_chars: usize,
+    /// Did visible text arrive after the last reasoning chunk? That is the
+    /// shape P17 is about: a model that reasons and then says "ahora voy a…"
+    /// without calling a tool looks, from `visible_chars` alone, exactly like
+    /// one that reasoned and then answered.
+    text_after_reasoning: bool,
     /// The turn goes on to another call instead of closing on this one.
     continues: bool,
     /// Set once the decision point has filled in everything and written.
@@ -78,6 +83,7 @@ impl CallRecord {
             dropped_names: Vec::new(),
             visible_chars: 0,
             reasoning_chars: 0,
+            text_after_reasoning: false,
             continues: false,
             written: false,
         }
@@ -110,7 +116,7 @@ impl CallRecord {
             format!("{}({names})", self.dropped_names.len())
         };
         format!(
-            "model call {}: mode={mode} finish_reason={} deltas={} calls={} kept={} dropped={} visible_chars={} reasoning_chars={} continues={}",
+            "model call {}: mode={mode} finish_reason={} deltas={} calls={} kept={} dropped={} visible_chars={} reasoning_chars={} text_after_reasoning={} continues={}",
             self.index,
             self.finish_reason.as_deref().unwrap_or("none"),
             self.deltas,
@@ -119,8 +125,32 @@ impl CallRecord {
             dropped,
             self.visible_chars,
             self.reasoning_chars,
+            if self.text_after_reasoning { "yes" } else { "no" },
             if self.continues { "yes" } else { "no" },
         )
+    }
+}
+
+/// Fold one parsed stream message into the call's diagnostic: accumulate the
+/// reasoning and note whether visible text came after it.
+///
+/// P17 is a model that reasons and then announces ("ahora voy a…") without
+/// calling a tool. `visible_chars` and `reasoning_chars` alone cannot tell that
+/// apart from a model that answered first and then kept reasoning — the
+/// counters are the same either way; the order is what differs. Reasoning
+/// resets the flag, so an answer that follows it is "after" again.
+fn note_stream_message(msg: &AgentMessage, full_thinking: &mut String, after_reasoning: &mut bool) {
+    match msg {
+        AgentMessage::ThinkingChunk(chunk) => {
+            full_thinking.push_str(chunk);
+            *after_reasoning = false;
+        }
+        AgentMessage::ResponseChunk(chunk) => {
+            if !chunk.trim().is_empty() && !full_thinking.is_empty() {
+                *after_reasoning = true;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -846,6 +876,9 @@ impl Agent {
                 let mut record = CallRecord::new(call_index, native);
                 let mut full_response = String::new();
                 let mut full_thinking = String::new();
+                // Order matters for the diagnostic: "reasoned, then wrote" is a
+                // different story from "wrote, then went back to reasoning".
+                let mut saw_text_after_reasoning = false;
                 let mut native_calls: Vec<blazer_common::llm::NativeToolCall> = Vec::new();
                 // Set when the reply degenerated into one line over and over and
                 // the call was cut. Read after the stream loop: that reply is
@@ -1053,9 +1086,11 @@ impl Agent {
                         StreamEvent::Token { content } => {
                             full_response.push_str(&content);
                             for msg in parser.feed(&content) {
-                                if let AgentMessage::ThinkingChunk(ref chunk) = msg {
-                                    full_thinking.push_str(chunk);
-                                }
+                                note_stream_message(
+                                    &msg,
+                                    &mut full_thinking,
+                                    &mut saw_text_after_reasoning,
+                                );
                                 if self.event_tx.send(msg).await.is_err() {
                                     self.host_rx = host_rx;
                                     return Ok(());
@@ -1083,9 +1118,11 @@ impl Agent {
                         } => {
                             // Flush any buffered content (e.g. partial tag at end of stream)
                             for msg in parser.flush() {
-                                if let AgentMessage::ThinkingChunk(ref chunk) = msg {
-                                    full_thinking.push_str(chunk);
-                                }
+                                note_stream_message(
+                                    &msg,
+                                    &mut full_thinking,
+                                    &mut saw_text_after_reasoning,
+                                );
                                 if self.event_tx.send(msg).await.is_err() {
                                     self.host_rx = host_rx;
                                     return Ok(());
@@ -1579,6 +1616,9 @@ impl Agent {
                 // produced when it was cut.
                 record.visible_chars = strip_model_internal_blocks(&full_response).chars().count();
                 record.reasoning_chars = full_thinking.chars().count();
+                // The counters alone cannot tell "reasoned, then answered" from
+                // "answered, then kept reasoning"; the order can.
+                record.text_after_reasoning = saw_text_after_reasoning;
 
                 // A pause or a lifetime abort ended the generation mid-stream.
                 // Persist the partial text so the transcript is honest, but end
@@ -14923,7 +14963,7 @@ mod swarm_scope_tests {
 
 #[cfg(test)]
 mod call_record_tests {
-    use super::CallRecord;
+    use super::{note_stream_message, AgentMessage, CallRecord};
 
     /// `written: true` keeps the guard from logging when the test ends: the
     /// line is what is under test here, not the `Drop` that writes it.
@@ -14938,6 +14978,7 @@ mod call_record_tests {
             dropped_names: Vec::new(),
             visible_chars: 412,
             reasoning_chars: 0,
+            text_after_reasoning: false,
             continues,
             written: true,
         }
@@ -14958,7 +14999,80 @@ mod call_record_tests {
         assert!(line.contains("dropped=0"), "{line}");
         assert!(line.contains("visible_chars=412"), "{line}");
         assert!(line.contains("reasoning_chars=0"), "{line}");
+        assert!(line.contains("text_after_reasoning=no"), "{line}");
         assert!(line.contains("continues=no"), "{line}");
+    }
+
+    /// P17's shape: the model reasoned and then wrote its announcement. The
+    /// two counters cannot say this on their own — `visible_chars` is the same
+    /// whether the text came before or after the reasoning — so the line says
+    /// which order it was.
+    #[test]
+    fn text_that_arrived_after_the_reasoning_says_so() {
+        let mut record = record(Some("stop"), false);
+        record.reasoning_chars = 380;
+        record.text_after_reasoning = true;
+        let line = record.line();
+        assert!(line.contains("reasoning_chars=380"), "{line}");
+        assert!(line.contains("text_after_reasoning=yes"), "{line}");
+    }
+
+    /// The order, not the counters: a model that reasoned and then announced
+    /// something is P17's shape, and one that answered and then kept thinking
+    /// is not.
+    #[test]
+    fn the_diagnostic_tells_reasoning_then_text_apart_from_text_then_reasoning() {
+        let mut thinking = String::new();
+        let mut after = false;
+
+        note_stream_message(
+            &AgentMessage::ThinkingChunk("voy a mirar el repo".into()),
+            &mut thinking,
+            &mut after,
+        );
+        note_stream_message(
+            &AgentMessage::ResponseChunk("Ahora voy a abrir el fichero.".into()),
+            &mut thinking,
+            &mut after,
+        );
+        assert!(after, "text came after the reasoning: this is the P17 shape");
+
+        // The other order must not read the same.
+        let mut thinking = String::new();
+        let mut after = false;
+        note_stream_message(
+            &AgentMessage::ResponseChunk("Ahora voy a abrir el fichero.".into()),
+            &mut thinking,
+            &mut after,
+        );
+        note_stream_message(
+            &AgentMessage::ThinkingChunk("pensándolo mejor".into()),
+            &mut thinking,
+            &mut after,
+        );
+        assert!(!after, "the reasoning came last: no text after it");
+        assert_eq!(
+            thinking, "pensándolo mejor",
+            "the helper still accumulates what it always accumulated"
+        );
+    }
+
+    /// A blank answer after the reasoning is not text after the reasoning.
+    #[test]
+    fn blank_text_after_the_reasoning_does_not_count() {
+        let mut thinking = String::new();
+        let mut after = false;
+        note_stream_message(
+            &AgentMessage::ThinkingChunk("pienso".into()),
+            &mut thinking,
+            &mut after,
+        );
+        note_stream_message(
+            &AgentMessage::ResponseChunk("\n  \n".into()),
+            &mut thinking,
+            &mut after,
+        );
+        assert!(!after);
     }
 
     /// A provider that says nothing about why it stopped is not `stop`: the
