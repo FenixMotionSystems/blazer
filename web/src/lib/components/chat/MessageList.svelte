@@ -15,6 +15,8 @@
   import { skillLoadName } from '$lib/skillNotes';
   import { extractCitations } from '$lib/citations';
   import Citations from './Citations.svelte';
+  import GenerationCard from './GenerationCard.svelte';
+  import { isGenerationTool } from '$lib/generationCard';
   import ResearchCard from '$lib/components/research/ResearchCard.svelte';
   import 'katex/dist/katex.min.css';
 
@@ -32,7 +34,7 @@
     compacting?: boolean;
     /** Waiting for a llama-server slot: not working, queued. */
     queued?: boolean;
-    onapprove?: (id: string) => void;
+    onapprove?: (id: string, payload?: Record<string, unknown>) => void;
     onreject?: (id: string) => void;
     oncanvasopen?: (m: ChatMessage) => void;
   } = $props();
@@ -460,13 +462,27 @@
                   {/if}
                 </button>
                 {#if awaitingApproval}
-                  <div class="tool-approval">
-                    {#if tc.risk_warning}
-                      <div class="risk-warning">{tc.risk_warning}</div>
-                    {/if}
-                    <button class="btn-allow" onclick={() => onapprove?.(tc.id ?? '')}>✓ {copy.allow}</button>
-                    <button class="btn-deny"  onclick={() => onreject?.(tc.id ?? '')}>✕ {copy.deny}</button>
-                  </div>
+                  {#if isGenerationTool(tc.name)}
+                    <!-- A paid generation always asks, and this is the answer: a
+                         card that prices the call and hands back the edit. The
+                         plain allow/deny is not enough here — the person is
+                         paying for what runs. -->
+                    <GenerationCard
+                      id={tc.id ?? ''}
+                      name={tc.name}
+                      args={tc.args}
+                      {onapprove}
+                      {onreject}
+                    />
+                  {:else}
+                    <div class="tool-approval">
+                      {#if tc.risk_warning}
+                        <div class="risk-warning">{tc.risk_warning}</div>
+                      {/if}
+                      <button class="btn-allow" onclick={() => onapprove?.(tc.id ?? '')}>✓ {copy.allow}</button>
+                      <button class="btn-deny"  onclick={() => onreject?.(tc.id ?? '')}>✕ {copy.deny}</button>
+                    </div>
+                  {/if}
                 {/if}
                 {#if toolOpen}
                   {@const callText = prettyToolArgs(tc.args)}

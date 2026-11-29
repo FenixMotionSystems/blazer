@@ -34,7 +34,8 @@
     compacting?: boolean;
     /** Waiting for a llama-server slot: queued, not working. */
     queued?: boolean;
-    onapprove?: (id: string) => void;
+    /** A paid generation's card hands back the call the tool will run. */
+    onapprove?: (id: string, payload?: Record<string, unknown>) => void;
     onreject?: (id: string) => void;
     oncanvasopen?: (m: ChatMessage) => void;
     /** Opt-in portada layout: undefined = classic bottom input; true = greeting
