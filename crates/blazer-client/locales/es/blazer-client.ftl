@@ -2003,3 +2003,13 @@ cmd-deck-on = Deck ACTIVADO. Las sesiones de esta TUI se publican en el anfitri�
 cmd-deck-off = Deck DESACTIVADO. Las sesiones de esta TUI dejan de publicarse. Guardado en { $path }
 cmd-deck-unknown-arg = Uso: /deck on | /deck off (sin argumento muestra el estado)
 cmd-deck-save-failed = No se pudo guardar el ajuste del Deck: { $error }
+
+# ==============================================================================
+# Avisos del escritorio (session_handler.rs): lo que la TUI cuenta cuando no
+# estás mirando, con una notificación del sistema.
+# ==============================================================================
+notice-needs-permission = Espera tu permiso para { $tool }{ $what }
+notice-question = Te pregunta: { $question }
+notice-turn-done = Ha terminado: { $answer }
+notice-turn-done-bare = Ha terminado su turno
+notice-error = Se ha parado con un error: { $error }

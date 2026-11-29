@@ -2004,3 +2004,13 @@ cmd-deck-on = Deck ON. This TUI's sessions are published to the host. Saved to {
 cmd-deck-off = Deck OFF. This TUI's sessions stop being published. Saved to { $path }
 cmd-deck-unknown-arg = Usage: /deck on | /deck off (no argument shows the current state)
 cmd-deck-save-failed = Could not save the Deck setting: { $error }
+
+# ==============================================================================
+# Desktop notices (session_handler.rs): what the TUI says when you are not
+# looking, through a system notification.
+# ==============================================================================
+notice-needs-permission = Waiting for your permission for { $tool }{ $what }
+notice-question = Asking you: { $question }
+notice-turn-done = Done: { $answer }
+notice-turn-done-bare = Turn finished
+notice-error = It stopped with an error: { $error }
