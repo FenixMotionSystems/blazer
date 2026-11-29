@@ -180,7 +180,23 @@ impl SkillProposals {
 
     /// Like [`Self::save`], for the agent's own tool call: it saw the result,
     /// so there is nothing to tell it next turn.
+    ///
+    /// A rejected proposal is not the agent's to save. It keeps the text in its
+    /// session, and an emergency compaction can leave it believing the person
+    /// never answered; letting it write over the "no" would make the rejection
+    /// advisory, and the rule is that a skill is saved only when the person
+    /// says yes. Their own command still can ([`Self::save`] is unchanged): a
+    /// person may change their mind, the agent may not change it for them.
     pub fn save_by_agent(&self, id_or_name: &str, base: &Path) -> Result<(SkillProposal, PathBuf)> {
+        if let Some(proposal) = self.find(id_or_name) {
+            if proposal.status == ProposalStatus::Rejected {
+                anyhow::bail!(
+                    "{} ({}) was rejected by the person; it cannot be saved",
+                    proposal.id,
+                    proposal.name
+                );
+            }
+        }
         let (saved, dir) = self.save(id_or_name, base)?;
         let mut proposals = self.all();
         if let Some(p) = proposals.iter_mut().find(|p| p.id == saved.id) {
@@ -325,6 +341,56 @@ mod tests {
         );
         store.take_pending();
         assert!(store.unanswered().is_none(), "lapsed after a turn");
+    }
+
+    /// ...but the person may change their mind: the guard sits on the agent's
+    /// path, not on their own command. `/skill save` after a "no" works.
+    #[test]
+    fn the_person_can_still_save_what_they_rejected() {
+        let state = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let store = SkillProposals::in_state_dir(state.path());
+        store
+            .add("deploy-server", "ops", "Push the server to aura.", "## Steps")
+            .unwrap();
+        store.set_status("P1", ProposalStatus::Rejected).unwrap();
+
+        let (saved, dir) = store
+            .save("P1", library.path())
+            .expect("the person's yes outranks their earlier no");
+        assert_eq!(saved.status, ProposalStatus::Saved);
+        assert!(dir.exists(), "the skill reached the library");
+    }
+
+    /// A no is consent withheld, and the agent's save must not overrule it.
+    ///
+    /// This is the path that wrote a skill nobody accepted (Windows,
+    /// 2026-11-29): an emergency compaction rewrites the conversation the model
+    /// is reading, so it can lose the answer and call `skill_proposals save`
+    /// anyway. The store used to allow it, because it only refused a proposal
+    /// that was already saved.
+    #[test]
+    fn a_rejected_proposal_cannot_be_saved_by_the_agent() {
+        let state = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let store = SkillProposals::in_state_dir(state.path());
+        store
+            .add("deploy-server", "ops", "Push the server to aura.", "## Steps")
+            .unwrap();
+        store.set_status("P1", ProposalStatus::Rejected).unwrap();
+
+        let error = store
+            .save_by_agent("P1", library.path())
+            .expect_err("a rejected proposal is not the agent's to save");
+        assert!(
+            error.to_string().contains("rejected"),
+            "the agent must hear why: {error}"
+        );
+        assert!(
+            !library.path().join("skills/ops/deploy-server").exists(),
+            "nothing may reach the library after an explicit no"
+        );
+        assert_eq!(store.all()[0].status, ProposalStatus::Rejected);
     }
 
     #[test]
