@@ -286,6 +286,14 @@ fn available_host_tools_json(
             ToolType::KnowledgeRead,
             ToolType::Ocr,
             ToolType::RenderPdfPages,
+            // No `generate_image` / `generate_video`. Generating costs money,
+            // and the decision (2026-11-29) is that it ALWAYS asks first, on a
+            // card that lets the person change the prompt, the model, the
+            // effort, the size, the aspect — and see the price — before it
+            // runs. The TUI has that card; this surface does not yet, so the
+            // tools stay out rather than run on the server's keys. See the test
+            // at the bottom of this file, which fails if one appears here
+            // without a card.
         ];
         // Deep Research turns (spec §B3): the plan tools ARE the research
         // plan, so they are admitted here (the `research` agent definition
@@ -1315,6 +1323,36 @@ mod tests {
 
         let tui = mcp_section(ClientSurface::Tui, None, Vec::new(), None).to_string();
         assert!(tui.contains("/mcp add http"), "TUI lost its orders: {tui}");
+    }
+
+    /// 2026-11-29: generating an image or a video costs money, so it asks
+    /// ALWAYS — every surface, every mode, `auto` and YOLO included — on a card
+    /// where the person has the last word (prompt, model, effort, size, aspect,
+    /// duration, and the price).
+    ///
+    /// The server has no such card, so it offers no generation tool at all:
+    /// every list in `available_host_tools_json` leaves them out, and the core
+    /// would refuse to run one unattended anyway (`always_requires_approval`).
+    /// This test is the guarantee, and it is where it can break: the day
+    /// someone adds `generate_image` to a server-side list, the server could
+    /// spend its own provider keys on a model's say-so, and this fails instead
+    /// of shipping that.
+    #[test]
+    fn no_server_surface_is_offered_a_paid_generation_without_a_card() {
+        for (surface, workload) in [
+            (ClientSurface::Web, PromptWorkload::Chat),
+            (ClientSurface::Web, PromptWorkload::Coding),
+            (ClientSurface::Web, PromptWorkload::Autonomous),
+            (ClientSurface::Tui, PromptWorkload::Coding),
+        ] {
+            let ids = tool_ids(surface, workload, true, true);
+            for paid in ["generate_image", "generate_video"] {
+                assert!(
+                    !ids.iter().any(|id| id == paid),
+                    "{paid} reached {surface:?}/{workload:?}, which has no last-word card: generating would be approved by nobody"
+                );
+            }
+        }
     }
 
     fn tool_ids(
