@@ -21,6 +21,37 @@ pub(super) struct CacheTrace {
     pending: Option<(PromptFingerprint, std::time::Instant, Option<CacheNote>)>,
 }
 
+/// The last finished call of each session in this process, so the agent built
+/// for the next turn can compare with it. The web builds a fresh agent per
+/// turn: without this the first call of every turn had nothing to compare with,
+/// which is exactly where a cache lost between turns would show. Bounded: the
+/// oldest session is dropped past `LAST_CALLS_KEPT`.
+type LastCall = (PromptFingerprint, std::time::Instant, Option<f64>);
+const LAST_CALLS_KEPT: usize = 256;
+static LAST_CALL_BY_SESSION: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, LastCall>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn remember_last_call(session_id: &str, call: LastCall) {
+    let Ok(mut map) = LAST_CALL_BY_SESSION.lock() else {
+        return;
+    };
+    if map.len() >= LAST_CALLS_KEPT && !map.contains_key(session_id) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (_, at, _))| *at)
+            .map(|(id, _)| id.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(session_id.to_string(), call);
+}
+
+fn last_call_of(session_id: &str) -> Option<LastCall> {
+    LAST_CALL_BY_SESSION.lock().ok()?.get(session_id).cloned()
+}
+
 /// A request reduced to hashes in cache order: tools, system, messages.
 pub(super) fn fingerprint_of(input: &ChatInput) -> PromptFingerprint {
     let tools = input
@@ -41,6 +72,14 @@ impl Agent {
     pub(super) fn trace_request(&mut self, input: &ChatInput) {
         let now = std::time::Instant::now();
         let fingerprint = fingerprint_of(input);
+        // A fresh agent for the next turn: pick up where the session's last
+        // call in this process left off.
+        if self.cache_trace.previous.is_none() {
+            if let Some((fp, at, hit)) = last_call_of(self.session.session_id()) {
+                self.cache_trace.previous = Some((fp, at));
+                self.cache_trace.previous_hit = hit;
+            }
+        }
         let mut note = cache_diag::compare(
             self.cache_trace.previous.as_ref().map(|(fp, _)| fp),
             &fingerprint,
@@ -152,6 +191,10 @@ impl Agent {
             });
         }
 
+        remember_last_call(
+            self.session.session_id(),
+            (fingerprint.clone(), started, hit),
+        );
         self.cache_trace.previous = Some((fingerprint, started));
         self.cache_trace.previous_hit = hit;
     }
@@ -318,6 +361,62 @@ mod tests {
             "{note:?}"
         );
         assert!(note.gap_ms.is_some());
+    }
+
+    /// The web builds a fresh agent for every turn. The first call of turn two
+    /// must still compare with the last call of turn one, or a cache lost
+    /// between turns (the case seen on 2026-11-29: 0 of 21k tokens on the
+    /// third message) can never say which message changed.
+    #[tokio::test]
+    async fn a_new_agent_for_the_next_turn_compares_with_the_last_call_of_the_session() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ledger_dir = tempfile::TempDir::new().unwrap();
+        let session = format!("ledger-across-turns-{}", uuid::Uuid::new_v4());
+        let call = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                StreamEvent::Done {
+                    tokens_predicted: 5,
+                    tokens_evaluated: 200,
+                    duration_ms: 1,
+                    finish_reason: None,
+                },
+            ]
+        };
+        let _switch = ledger::activation_lock().lock().await;
+        ledger::activate(ledger_dir.path());
+        for (turn, reply) in [("first", "one"), ("second", "two")] {
+            let provider = Arc::new(ScriptedProvider::new(vec![call(reply)]));
+            let (event_tx, mut event_rx) = mpsc::channel(64);
+            let mut agent = AgentBuilder::new()
+                .main_provider(provider)
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id(session.clone())
+                .permission_mode(PermissionMode::BypassPermissions)
+                .build(event_tx)
+                .expect("agent builds");
+            let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+            agent
+                .run_with_images(turn.into(), vec![])
+                .await
+                .expect("turn completes");
+            drop(agent);
+            let _ = collector.await;
+        }
+        ledger::deactivate();
+
+        let entries: Vec<_> = Ledger::new(ledger_dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|e| e.session_id == session)
+            .collect();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(
+            entries[1].cache.is_some(),
+            "the second turn's agent compares with the first turn's last call: {entries:?}"
+        );
     }
 
     /// The line names the account that paid for the call: on a server with
