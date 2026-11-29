@@ -72,15 +72,26 @@ For server-managed runs, `blazer-server.toml` contributes the host-level append-
 
 Surface-specific prompts stay in the shared prompt profiles, so `web`, `tauri`, `tui`, and `fenixpad` can differ without duplicating the whole host prompt.
 
-`POST /api/fim` may include:
+`POST /api/fim` is the route of the `fim` workload. Its body is
+`FimInfillRequest`, in `crates/blazer-server/src/main.rs` — `input_prefix`,
+`input_suffix`, `n_predict`, `temperature`:
 
 ```json
 {
-  "prefix": "fn add(a: i32, b: i32) -> i32 {\\n    ",
-  "suffix": "\\n}\\n",
-  "surface": "fenixpad"
+  "input_prefix": "fn add(a: i32, b: i32) -> i32 {\n    ",
+  "input_suffix": "\n}\n",
+  "n_predict": 64,
+  "temperature": 0.1
 }
 ```
+
+`input_prefix` is required. `input_suffix` defaults to empty and either one may
+be blank, but not both (`400`). `n_predict` defaults to `64`, `temperature` to
+`0.1`, and `model` is filled in from the provider that serves the `fim`
+workload. The server forwards that body to the provider's llama.cpp infill
+endpoint (`/infill`, `infill_url_from_base` in `crates/blazer-server/src/util.rs`)
+and returns the provider's own JSON body. There is no `surface` field: the
+route does not change with the surface, and an unknown field is ignored.
 
 ## Why this matters
 

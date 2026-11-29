@@ -10,12 +10,15 @@ The platform is organized in three layers of increasing agency:
 
 | Surface | Role | Host | Agency Level |
 |---|---|---|---|
-| **Web (Blazer chat)** | Chatbot with sandboxed artifacts | `blazer-server` | Conversational — no direct FS mutation |
+| **Web (Blazer chat)** | Chatbot with a sandboxed runner for artifacts and quick analyses — **not a coding agent** | `blazer-server` + `blazer-runner` | Conversational — writes stay inside the session workspace; no shell of its own |
 | **Coder (blazer-remote)** | Autonomous coding agent | `blazer-server` | Full coding — creates branches, PRs |
 | **Desktop (Tauri app)** | Full agent with PC/browser control | Tauri + embedded core | Full autonomy — filesystem, browser, multi-agent |
 
 ### Web (Blazer Chat)
-- **Not an agent**. A high-quality chatbot that can reason, search the web, and create artifacts in a sandbox.
+- **Not an agent, and not a coding agent.** A high-quality chatbot that can reason, search the web, and create artifacts in a sandbox.
+- **What the isolated runner is for:** artifacts, quick analyses, and anything that is born out of a conversation — a script that has to run, a file that has to be inspected, a chart that has to be produced. Those commands run in `blazer-runner`'s bubblewrap jail over HTTP (`workspace_exec`), not on the server's own filesystem.
+- **No shell and no git of its own.** The web-chat tool list is an allowlist — `available_host_tools_json` in `crates/blazer-server/src/host_capabilities.rs` — and it carries no `bash` and no `git`; file tools are confined to the session's `repo/`, `artifacts/`, `scratch/` and `logs/`. A coder job is not restricted that way because it runs with the `autonomous` workload, not `chat`.
+- **For programming, the TUI and the coder.** The TUI runs its own tools on the person's machine (see `AGENTS.md`); the coder is the autonomous coding job with branches and PRs. The web chat does not take that work.
 - Features a **scratching system** with independent temporary directories per session to work and deliver artifacts.
 - Sessions are stored directly on the server.
 - The experience should rival commercial chatbots (ChatGPT, Claude) but running fully local.
@@ -140,15 +143,17 @@ The agent should **never** claim "it looks great" without visual verification. T
 ## Memory & Storage System
 
 ### Local Storage (ScalePad & Blazer TUI)
-All local app sessions are stored in `~/.blazer/`.
+All local app sessions are stored in `~/.blazer/` (`BLAZER_HOME` moves that root).
 - **Global Service Memory**: Lives directly in `~/.blazer/` and is shared around all local apps (TUI, ScalePad).
-- **Workspace Data**: Lives in `~/.blazer/workspaces/<workspace_id>/`. This folder contains project-specific memory and config.
-- **Sessions**: Inside the workspace folder, there are UUID subfolders for each session (`~/.blazer/workspaces/<workspace_id>/<uuid>/`).
-  - Contains `conversation.jsonl` (raw session data).
+- **Workspace Data**: Lives in `~/.blazer/workspaces/<workspace_id>/`. This folder contains project-specific memory and config. `<workspace_id>` is the project directory with everything but letters and digits turned into dashes — `/home/user/my_app` → `home-user-my_app` (`workspace_id_from_path` in `crates/blazer-core/src/session.rs`).
+- **Sessions**: `~/.blazer/workspaces/<workspace_id>/sessions/<uuid>/` — one folder per session, inside the workspace's `sessions/` folder, not directly under the workspace root (`blazer_sessions_dir_for_project`, same file).
+  - Contains `conversation.jsonl` (raw session data, append-only).
   - Contains an `assets/` subfolder where raw images/assets are stored (base64 embeddings are strictly avoided to save space).
 
 ### Server Storage (Web & Blazer Remote)
 The server maintains its own storage for web and remote sessions, along with a **general shared memory** accessible by all surfaces.
+- **Sessions**: `<sessions_dir>/<surface>/<uuid>/`, built by `sessions_dir_for_surface` in `crates/blazer-server/src/main.rs`. `[storage] sessions_dir` is `./data/sessions` in `examples/server.example.toml`; `<surface>` is the run's own surface — `web` unless `agent.default_surface` says otherwise. There is **no workspace level** on the server, and each session folder holds the same `conversation.jsonl` and `assets/` as the local ones.
+- **Everything else** — projects, coder jobs, shadow git — lives under `[storage] worktrees_dir` and `[storage] shadow_git_dir`, not inside the session folders.
 
 ### Session Linking (Cross-Device/Cross-Surface)
 A major feature is the ability to share sessions between local and remote.

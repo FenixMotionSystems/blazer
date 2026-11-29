@@ -21,7 +21,7 @@ One brain (memory + skills), every surface: a web app with a live canvas, a term
 
 Most AI tools rent you intelligence by the token from someone else's cloud. Blazer is the opposite:
 
-- **🔒 Local-first, BYO-model.** Point it at your own `llama.cpp` / Ollama / LM Studio endpoint and run fully offline — no per-token cost, no data leaving your box. (It also speaks any OpenAI-compatible API, so a **free** cloud model works for a zero-GPU try.)
+- **🔒 Local-first, BYO-model.** It runs on your machine: point it at your own `llama.cpp` / Ollama / LM Studio endpoint and it works fully offline, with no per-token cost. Cloud providers are **optional and yours to pick** — a free OpenAI-compatible cloud model works for a zero-GPU try, and you turn one on only if you want it.
 - **🧠 It learns and keeps what it learns.** A layered **memory** and a **self-improving skills** engine: the agent writes a reusable skill after it solves something non-trivial, scores it by real outcomes, and prunes the ones that don't pan out. The longer you use it, the better it gets — and it's all plain files you can read and edit. → **[How it learns](docs/how-it-learns.md)**.
 - **🖥️ One brain, every surface.** The same sessions, memory and skills back a **web** app (chat + a CodeMirror **canvas**), a **terminal UI**, and a **client/server** split: keep the heavy model on a GPU server, drive it from a laptop over WebSocket.
 
@@ -118,6 +118,7 @@ Blazer is used daily; it's also moving fast. Honest state:
 | **Coder** (autonomous coding jobs that ingest spec docs and push to a branch) | 🧪 newer, less battle-tested |
 | Terminal UI | ⚙️ working, rougher edges |
 | Sandboxed web "workspaces" (clone & investigate repos in a bwrap jail) | ✅ wired: web-chat `workspace_exec` routes to the runner jail (clone + isolated exec + templates + idle GC), surfaced in capabilities/prompt; opt-in toggle + persistent-workspace UI still pending |
+| **ChatGPT subscription** (link a ChatGPT account instead of an API key) | 🧪 experimental, **not announced as available** — the code is in the tree, but the feature is not offered as supported until OpenAI gives permission. Linking a provider with your own API key is the supported path |
 | Browser tools (drive a headless Chromium) | 🧪 experimental, off by default — works for simple flows (open → navigate → screenshot), heavy on vision tokens |
 | Computer-use tools | 🧪 experimental, off by default — rough |
 | Hosted/auto-deploy, OCR endpoint | 🚧 infra, optional |

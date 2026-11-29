@@ -13,8 +13,9 @@ to be promoted here later, not copies of the internal plans.
 
 - `architecture/ARCHITECTURE.md` — high-level system overview, crates, surfaces
 - `architecture/ARCHITECTURE_VISION.md` — platform-wide design vision and goals
-- `architecture/SESSION_MEMORY_ARCHITECTURE.md` — local-only session memory
-  subsystem design; validate against code
+- sessions and memory: the on-disk layout is the one in
+  `architecture/ARCHITECTURE_VISION.md` ("Memory & Storage System"); the internal
+  session-memory design notes are not published in this repo
 - `architecture/project-memory-workspace-contract.md` — accepted public
   contract for projects, runner workspaces, memory and session sync
 

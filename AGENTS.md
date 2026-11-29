@@ -38,6 +38,31 @@ These tools never touch the user's files or run commands on the user's machine. 
 - A feature that needs the user's files or shell belongs in the client, not behind a server endpoint.
 - Do not describe server mode as "the turn runs on the server" or "the server executes the TUI's tools". Older documents that say so are out of date.
 
+## The web chat is a chatbot, not a coding agent
+
+Said once, here, because the other docs point at this file: the web chat is a
+chatbot. It reasons, it searches, it can run things in a sandbox — it does not
+take a coding job.
+
+- It has an **isolated runner** (`blazer-runner`, a bubblewrap jail reached over
+  HTTP by `workspace_exec`) for artifacts, quick analyses, and anything that is
+  born out of a conversation: a script that has to run, a file that has to be
+  inspected, a chart that has to be produced.
+- It has **no shell and no git of its own**. The tool list is an allowlist,
+  `available_host_tools_json` in `crates/blazer-server/src/host_capabilities.rs`,
+  picked when the surface is `web` and the workload is `chat`; it holds no
+  `Bash` and no `Git`. Its file tools are confined to the session's `repo/`,
+  `artifacts/`, `scratch/` and `logs/` by `HostPathPolicy`
+  (`crates/blazer-core/src/tools/mod.rs`).
+- **For programming there are the TUI and the coder.** The TUI executes its own
+  coding tools on the person's machine, and a coder job is the autonomous
+  coding agent that clones, branches and pushes. A coder job keeps `Bash` and
+  `Git` because it runs with the `autonomous` workload, not `chat` — that
+  allowlist is the web chat's, not the coder's.
+
+This does not touch the rule above: the web chat still runs in `blazer-server`
+and its sandboxed commands still run in `blazer-runner`.
+
 ## Where code lives
 
 - `crates/blazer-common` — shared types, provider clients, the wire protocol.
