@@ -197,17 +197,25 @@ fn agent_error_text(provider_label: &str, message: &str) -> String {
     format!("Agent error (provider: {provider_label}): {message}")
 }
 
+/// Who signs a coder job's commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Signature {
+    /// Blazer authors; the person, when known, is the co-author.
+    Blazer(Option<Coauthor>),
+    /// The person authors, with no Blazer mark.
+    Person(Coauthor),
+}
+
 /// Who a coder job's commits credit, once the person's switch is applied.
 ///
-/// Pure and apart from the launch so the rule decided on 2026-11-29 is
-/// checkable without a GitHub account, a runner or a jail: switch OFF means no
-/// trailer at all, ON means what the account would have produced anyway (which
-/// may still be nothing, when no account is connected).
-fn signature_for(enabled: bool, person: Option<Coauthor>) -> Option<Coauthor> {
-    if enabled {
-        person
-    } else {
-        None
+/// The switch (decided 2026-11-29) is Blazer's mark, as `/tools coauthor` is in
+/// the TUI: ON — the default — Blazer authors with the person as co-author;
+/// OFF, the commits are the person's own. With no account connected there is
+/// nobody else to author them, so Blazer signs alone either way.
+fn signature_for(enabled: bool, person: Option<Coauthor>) -> Signature {
+    match (enabled, person) {
+        (false, Some(person)) => Signature::Person(person),
+        (_, person) => Signature::Blazer(person),
     }
 }
 
@@ -223,9 +231,13 @@ fn in_jail_setup_command(
     branch: &str,
     extra_header: &str,
     token: &str,
-    coauthor: Option<&Coauthor>,
+    signature: &Signature,
 ) -> String {
     let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let signing = match signature {
+        Signature::Blazer(coauthor) => remote_sign::setup_script(repo_dir, coauthor.as_ref()),
+        Signature::Person(person) => remote_sign::setup_script_as_person(repo_dir, person),
+    };
     format!(
         "cd {repo} \
          && {signing} \
@@ -233,7 +245,7 @@ fn in_jail_setup_command(
          && git checkout -b {branch} \
          && printf 'export GH_TOKEN=%s\\n' {tok} >> \"$HOME/.bash_profile\"",
         repo = sq(repo_dir),
-        signing = remote_sign::setup_script(repo_dir, coauthor),
+        signing = signing,
         hdr = sq(extra_header),
         branch = sq(branch),
         tok = sq(token),
@@ -378,7 +390,7 @@ async fn run_coder_job_pipeline(
     cancel: CancellationToken,
     injection_rx: mpsc::UnboundedReceiver<String>,
     host_rx: mpsc::UnboundedReceiver<HostMessage>,
-    coauthor: Option<Coauthor>,
+    coauthor: Signature,
     // The account that asked for the job, for the ledger lines it will write.
     account: Option<String>,
 ) -> Result<()> {
@@ -448,7 +460,7 @@ async fn run_coder_job_pipeline(
         &agent_branch,
         &hdr_val,
         &token,
-        coauthor.as_ref(),
+        &coauthor,
     );
     // No cwd: the command cds to an absolute repo path of its own.
     crate::runner::exec_in_workspace(&base_url, &ws_id, "git_lab", &setup_cmd, None)
@@ -1173,41 +1185,53 @@ mod agent_error_text_tests {
 
 #[cfg(test)]
 mod setup_command_tests {
-    use super::{in_jail_setup_command, signature_for};
+    use super::{in_jail_setup_command, signature_for, Signature};
     use blazer_common::remote_sign::Coauthor;
 
-    /// The switch decided on 2026-11-29: OFF means the job's commits carry no
-    /// `Co-Authored-By` at all, even with an account connected and cloning the
-    /// repo. ON — the default — credits the person, exactly as before.
+    /// The switch decided on 2026-11-29 is Blazer's mark, as in the TUI: ON —
+    /// the default — Blazer authors the commits with the person as co-author;
+    /// OFF, the commits are the person's own, with no Blazer anywhere.
     #[test]
-    fn the_switch_decides_whether_the_commits_are_signed() {
+    fn the_switch_decides_whether_blazer_signs_the_commits() {
         let person = Coauthor::new("FenixMotionSystems", 42);
 
         let signed = signature_for(true, Some(person.clone()));
-        assert_eq!(signed.as_ref(), Some(&person));
-        let cmd = in_jail_setup_command("/w/repo/app", "b", "hdr", "tok", signed.as_ref());
+        let cmd = in_jail_setup_command("/w/repo/app", "b", "hdr", "tok", &signed);
+        assert!(cmd.contains("user.name 'Blazer'"), "{cmd}");
         assert!(
             cmd.contains("Co-Authored-By: FenixMotionSystems <42+FenixMotionSystems@users.noreply.github.com>"),
             "{cmd}"
         );
 
         let unsigned = signature_for(false, Some(person));
-        assert_eq!(unsigned, None);
-        let cmd = in_jail_setup_command("/w/repo/app", "b", "hdr", "tok", unsigned.as_ref());
-        assert!(!cmd.contains("Co-Authored-By"), "{cmd}");
-        assert!(!cmd.contains("prepare-commit-msg"), "{cmd}");
+        let cmd = in_jail_setup_command("/w/repo/app", "b", "hdr", "tok", &unsigned);
+        assert!(cmd.contains("user.name 'FenixMotionSystems'"), "the person authors: {cmd}");
         assert!(
-            cmd.contains("user.name 'Blazer'"),
-            "Blazer still authors the commits: {cmd}"
+            cmd.contains("user.email '42+FenixMotionSystems@users.noreply.github.com'"),
+            "{cmd}"
+        );
+        assert!(!cmd.contains("user.name 'Blazer'"), "{cmd}");
+        assert!(
+            !cmd.contains("--trailer"),
+            "no co-author line is added when the switch is off: {cmd}"
         );
     }
 
-    /// Nothing to credit and nothing to hide: the switch does not invent a
-    /// co-author, and off is off.
+    /// With no account connected there is nobody else to author the commits:
+    /// Blazer signs alone, whatever the switch says, and invents no co-author.
     #[test]
-    fn no_account_and_the_switch_off_both_mean_no_trailer() {
-        assert_eq!(signature_for(true, None), None);
-        assert_eq!(signature_for(false, None), None);
+    fn no_account_means_blazer_signs_alone() {
+        for enabled in [true, false] {
+            let cmd = in_jail_setup_command(
+                "/w/repo/app",
+                "b",
+                "hdr",
+                "tok",
+                &signature_for(enabled, None),
+            );
+            assert!(cmd.contains("user.name 'Blazer'"), "{cmd}");
+            assert!(!cmd.contains("Co-Authored-By: "), "{cmd}");
+        }
     }
 
     // A coder job's commits are Blazer's, with the person who launched the job
@@ -1222,7 +1246,7 @@ mod setup_command_tests {
             "blazer-auto-abc12345",
             "Authorization: Basic aGRy",
             "ghp_tok",
-            Some(&person),
+            &Signature::Blazer(Some(person.clone())),
         );
         assert!(cmd.contains("user.name 'Blazer'"), "{cmd}");
         assert!(
@@ -1257,7 +1281,7 @@ mod setup_command_tests {
             "blazer-auto-abc12345",
             "Authorization: Basic aGRy",
             "ghp_tok",
-            None,
+            &Signature::Blazer(None),
         );
         assert!(cmd.contains("user.name 'Blazer'"), "{cmd}");
         assert!(!cmd.contains("prepare-commit-msg"), "{cmd}");
