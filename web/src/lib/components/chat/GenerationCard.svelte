@@ -298,7 +298,7 @@
     </span>
   </div>
 
-  {#each view?.warnings ?? [] as warning (warning)}
+  {#each view?.warnings ?? [] as warning}
     <div class="gen-warning">⚠ {warning}</div>
   {/each}
   {#if error}
