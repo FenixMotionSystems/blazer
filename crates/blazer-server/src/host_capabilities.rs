@@ -77,6 +77,70 @@ fn is_local_client(surface: ClientSurface) -> bool {
     )
 }
 
+/// `name=<8 hex of sha256>/<bytes>` for each prompt part, space-separated.
+/// Logged once per web turn so a prompt-cache miss can be traced to the part
+/// that changed between two turns of the same session.
+pub fn prompt_fingerprint(parts: &[(&str, &str)]) -> String {
+    use sha2::{Digest, Sha256};
+    parts
+        .iter()
+        .map(|(name, text)| {
+            let digest = Sha256::digest(text.as_bytes());
+            let short: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+            format!("{name}={short}/{}", text.len())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How MCP servers are added and managed, told the way THIS surface does it.
+/// The TUI and FenixPad have `/mcp` orders and their own `~/.blazer/mcp.json`;
+/// the web manages the server's MCP in its settings, and its chat runs in a
+/// sandbox that cannot edit the server's config, so it must point the person
+/// there rather than promise to do it.
+fn mcp_section(
+    surface: ClientSurface,
+    config_path: Option<String>,
+    servers: Vec<String>,
+    doc_path: Option<String>,
+) -> Value {
+    let reminder = "Only server names should be assumed from ambient reminders; inspect resources/prompts/tools explicitly before relying on them.";
+    if is_local_client(surface) {
+        serde_json::json!({
+            "supported": true,
+            "configPath": config_path,
+            "configuredServers": servers,
+            "documentationPath": doc_path,
+            "slashCommands": [
+                "/mcp",
+                "/mcp registry",
+                "/mcp file",
+                "/mcp reload",
+                "/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]",
+                "/mcp add http <name> <url>",
+                "/mcp add sse <name> <url>",
+                "/mcp remove <name>"
+            ],
+            "notes": [
+                "The person adds and manages MCP servers with the /mcp orders above.",
+                "If they explicitly want you to set one up, edit the config file above and then run /mcp reload.",
+                reminder
+            ]
+        })
+    } else {
+        serde_json::json!({
+            "supported": true,
+            "configuredServers": servers,
+            "howToAdd": "In the web app: Settings (Ajustes) → Integrations (Integraciones) → MCP → «Añadir un servidor» / add a server, or pick one from the catalogue there. Adding, connecting and restarting servers all happen in that screen.",
+            "notes": [
+                "You cannot add or change MCP servers from this chat: your commands run in a sandbox that does not reach the server's configuration. Point the person to the settings screen above; you may prepare the values they will paste (name, URL, command).",
+                "There are no /mcp orders in the web chat.",
+                reminder
+            ]
+        })
+    }
+}
+
 fn configured_mcp_servers() -> (Option<String>, Vec<String>) {
     let config_path = mcp_config::McpConfig::default_path()
         .ok()
@@ -879,27 +943,7 @@ pub fn build_host_capabilities_manifest(
             "available": tool_inventory
         },
         "tool_profiles": tool_profiles_json(is_local),
-        "mcp": {
-            "supported": true,
-            "configPath": mcp_config_path,
-            "configuredServers": mcp_servers,
-            "documentationPath": mcp_doc_path,
-            "slashCommands": [
-                "/mcp",
-                "/mcp registry",
-                "/mcp file",
-                "/mcp reload",
-                "/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]",
-                "/mcp add http <name> <url>",
-                "/mcp add sse <name> <url>",
-                "/mcp remove <name>"
-            ],
-            "notes": [
-                "Use slash commands from the TUI for normal MCP setup and lifecycle management.",
-                "If the user explicitly wants autonomous setup, edit ~/.blazer/mcp.json and then reload MCP from the TUI or server API.",
-                "Only server names should be assumed from ambient reminders; inspect resources/prompts/tools explicitly before relying on them."
-            ]
-        },
+        "mcp": mcp_section(surface, mcp_config_path, mcp_servers, mcp_doc_path),
         "memory": {
             "indexOnly": true,
             "strategy": "Titles and paths are discoverable here; read the underlying file on demand instead of assuming its contents.",
@@ -1244,6 +1288,34 @@ short lists is fine). In the SAME turn where you have new or revised fields, cal
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 29-11: asked in the web chat how to add Cloudflare's MCP, Inkling
+    /// answered with `/mcp add http …` "in the TUI", because this section gave
+    /// every surface the TUI's orders. The web has its own place (Ajustes →
+    /// MCP) and the chat there cannot touch the server's config.
+    /// One line per web turn naming each prompt part by a short hash and its
+    /// length, so two turns of a session can be compared in the log. Needed
+    /// for the 29-11 cache miss: the 2nd turn re-read all 16.7k tokens, which
+    /// means something near the start of the prompt changed.
+    #[test]
+    fn the_prompt_fingerprint_changes_only_for_the_part_that_changed() {
+        let a = prompt_fingerprint(&[("system", "base"), ("hint", "ws v1")]);
+        let b = prompt_fingerprint(&[("system", "base"), ("hint", "ws v2")]);
+        let (a_sys, b_sys) = (a.split(' ').next().unwrap(), b.split(' ').next().unwrap());
+        assert_eq!(a_sys, b_sys, "the unchanged part keeps its print");
+        assert_ne!(a, b);
+        assert!(a.starts_with("system=") && a.contains(" hint=") && a.contains("/4"));
+    }
+
+    #[test]
+    fn the_web_is_told_its_own_way_to_add_an_mcp_not_the_tuis() {
+        let web = mcp_section(ClientSurface::Web, None, Vec::new(), None).to_string();
+        assert!(!web.contains("/mcp add"), "web got TUI orders: {web}");
+        assert!(web.contains("Ajustes"), "web lacks its settings path: {web}");
+
+        let tui = mcp_section(ClientSurface::Tui, None, Vec::new(), None).to_string();
+        assert!(tui.contains("/mcp add http"), "TUI lost its orders: {tui}");
+    }
 
     fn tool_ids(
         surface: ClientSurface,

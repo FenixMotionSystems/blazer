@@ -3897,6 +3897,18 @@ async fn handle_client_message(
             let host_capabilities_prompt_hint =
                 build_host_capabilities_prompt_hint(&host_capabilities_manifest);
             let host_manifest_str = serde_json::to_string_pretty(&host_capabilities_manifest)?;
+            // Compare two turns of a session in the log to find which part
+            // broke the model server's prompt cache (29-11).
+            tracing::info!(
+                session = %session_id,
+                parts = %crate::host_capabilities::prompt_fingerprint(&[
+                    ("system", &system_prompt),
+                    ("hint", &host_capabilities_prompt_hint),
+                    ("manifest", &host_manifest_str),
+                    ("memory", memory_prompt.as_deref().unwrap_or("")),
+                ]),
+                "web turn prompt parts"
+            );
 
             let (injection_tx, injection_rx) = mpsc::unbounded_channel::<String>();
             // Messages the web queues mid-turn; shared by this turn's agent and

@@ -18,7 +18,7 @@ exclude = [
 version = "0.1.0"
 edition = "2021"
 authors = ["Javier"]
-license = "MIT"
+license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 # Global allocator that returns freed memory to the OS (glibc retains it, so RSS
