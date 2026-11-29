@@ -868,7 +868,7 @@ impl ToolType {
             Self::SkillWrite => "Write or overwrite a skill procedural markdown file",
             Self::SkillRefine => "Refine an existing skill by appending a learned note",
             Self::SkillDelete => "Delete a skill by name (asks the person first). Use it instead of removing skill folders by hand",
-            Self::SkillProposals => "Skills Blazer proposed in this session from your work. action \"list\" shows them; action \"save\" with an id saves one exactly as proposed, only after the person accepted it",
+            Self::SkillProposals => "Skills Blazer proposed in this session from your work. action \"list\" shows them; action \"save\" with an id shows that proposal's card to the person again — it never writes the skill itself, because only their Yes on the card saves it. Never tell them a skill is saved after calling it",
             Self::McpCall => {
                 "Execute a tool provided by an active Model Context Protocol (MCP) server"
             }
@@ -3099,7 +3099,7 @@ impl ToolType {
             Self::SkillProposals => serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "save"], "description": "list the session's proposals, or save one the person accepted" },
+                    "action": { "type": "string", "enum": ["list", "save"], "description": "list the session's proposals, or bring one back to the person as a card. save writes nothing: only their Yes on the card saves the skill" },
                     "id": { "type": "string", "description": "Proposal id (e.g. P2) or skill name; required for save" }
                 },
                 "required": ["action"]

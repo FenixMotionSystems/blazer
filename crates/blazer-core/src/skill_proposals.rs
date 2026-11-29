@@ -178,38 +178,39 @@ impl SkillProposals {
         untold
     }
 
-    /// Like [`Self::save`], for the agent's own tool call: it saw the result,
-    /// so there is nothing to tell it next turn.
+    /// Put a proposal back in front of the person, without writing anything.
     ///
-    /// A rejected proposal is not the agent's to save. It keeps the text in its
-    /// session, and an emergency compaction can leave it believing the person
-    /// never answered; letting it write over the "no" would make the rejection
-    /// advisory, and the rule is that a skill is saved only when the person
-    /// says yes. Their own command still can ([`Self::save`] is unchanged): a
-    /// person may change their mind, the agent may not change it for them.
-    pub fn save_by_agent(&self, id_or_name: &str, base: &Path) -> Result<(SkillProposal, PathBuf)> {
-        if let Some(proposal) = self.find(id_or_name) {
-            if proposal.status == ProposalStatus::Rejected {
-                anyhow::bail!(
-                    "{} ({}) was rejected by the person; it cannot be saved",
-                    proposal.id,
-                    proposal.name
-                );
+    /// The agent used to have a save of its own here. It could be talked into
+    /// using it by its own reading of "sí, guárdala" — text, not a click — and
+    /// an emergency compaction can leave it believing the person answered a
+    /// question they never saw. A skill is saved only by their click (Javiju,
+    /// 2026-11-29), so the agent's strongest move is this one: the card comes
+    /// back and `save` answers that it did.
+    ///
+    /// Back to `Pending`, not `Offered`: `unanswered` offers `Pending` again on
+    /// a client that reopens the session, and that is the same notice that
+    /// offered it the first time. A "no" stays a no — re-offering is offering
+    /// it *again*, which is exactly what a rejection forbids — and a saved
+    /// proposal stays saved.
+    pub fn reoffer_by_agent(&self, id_or_name: &str) -> Result<SkillProposal> {
+        let proposal = self.find(id_or_name).ok_or_else(|| {
+            anyhow::anyhow!("no skill proposal '{id_or_name}' in this session")
+        })?;
+        match proposal.status {
+            ProposalStatus::Rejected => anyhow::bail!(
+                "{} ({}) was rejected by the person; it cannot be offered again",
+                proposal.id,
+                proposal.name
+            ),
+            ProposalStatus::Saved => anyhow::bail!(
+                "{} ({}) is already saved",
+                proposal.id,
+                proposal.name
+            ),
+            ProposalStatus::Pending | ProposalStatus::Offered => {
+                self.set_status(&proposal.id, ProposalStatus::Pending)
             }
         }
-        let (saved, dir) = self.save(id_or_name, base)?;
-        let mut proposals = self.all();
-        if let Some(p) = proposals.iter_mut().find(|p| p.id == saved.id) {
-            p.agent_told_saved = true;
-        }
-        self.write(&proposals)?;
-        Ok((
-            SkillProposal {
-                agent_told_saved: true,
-                ..saved
-            },
-            dir,
-        ))
     }
 
     /// Write the proposal into the skill library under `base`, as proposed.
@@ -252,10 +253,12 @@ pub fn proposal_note(proposals: &[SkillProposal]) -> Option<String> {
         .collect();
     Some(format!(
         "At the end of your last turn Blazer proposed saving a skill from your work:\n{}\n\
-It is saved ONLY if the person accepts it. If their message accepts it, call \
-skill_proposals with action \"save\" and its id, then go on with what they asked. \
-If their message does not mention it, ignore it and do not bring it up: it stays \
-listed for this session (skill_proposals action \"list\") in case they ask for it later.",
+It is saved ONLY when the person presses Yes on its card: your tool call cannot \
+save it. If their message accepts it, call skill_proposals with action \"save\" \
+and its id — that puts the card back in front of them — and tell them it is one \
+click away. If their message does not mention it, ignore it and do not bring it \
+up: it stays listed for this session (skill_proposals action \"list\") in case \
+they ask for it later.",
         lines.join("\n")
     ))
 }
@@ -362,17 +365,11 @@ mod tests {
         assert!(dir.exists(), "the skill reached the library");
     }
 
-    /// A no is consent withheld, and the agent's save must not overrule it.
-    ///
-    /// This is the path that wrote a skill nobody accepted (Windows,
-    /// 2026-11-29): an emergency compaction rewrites the conversation the model
-    /// is reading, so it can lose the answer and call `skill_proposals save`
-    /// anyway. The store used to allow it, because it only refused a proposal
-    /// that was already saved.
+    /// A no is consent withheld, and the agent cannot undo it: re-offering is
+    /// offering it again, which is the one thing a rejection forbids.
     #[test]
-    fn a_rejected_proposal_cannot_be_saved_by_the_agent() {
+    fn a_rejected_proposal_cannot_be_offered_again_by_the_agent() {
         let state = tempfile::tempdir().unwrap();
-        let library = tempfile::tempdir().unwrap();
         let store = SkillProposals::in_state_dir(state.path());
         store
             .add("deploy-server", "ops", "Push the server to aura.", "## Steps")
@@ -380,17 +377,45 @@ mod tests {
         store.set_status("P1", ProposalStatus::Rejected).unwrap();
 
         let error = store
-            .save_by_agent("P1", library.path())
-            .expect_err("a rejected proposal is not the agent's to save");
+            .reoffer_by_agent("P1")
+            .expect_err("a rejected proposal is not the agent's to offer again");
         assert!(
             error.to_string().contains("rejected"),
             "the agent must hear why: {error}"
         );
+        assert_eq!(store.all()[0].status, ProposalStatus::Rejected);
+    }
+
+    /// Saving is the person's click, so the agent's call writes nothing and
+    /// puts the card back — pending, which is what a client that reopens the
+    /// session offers again.
+    #[test]
+    fn the_agents_save_brings_the_card_back_and_writes_nothing() {
+        let state = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let store = SkillProposals::in_state_dir(state.path());
+        store
+            .add("deploy-server", "ops", "Push the server to aura.", "## Steps")
+            .unwrap();
+        store.take_pending();
+        assert_eq!(store.all()[0].status, ProposalStatus::Offered);
+
+        let back = store.reoffer_by_agent("deploy-server").expect("offered again");
+        assert_eq!(back.status, ProposalStatus::Pending);
+        assert_eq!(store.unanswered().unwrap().id, "P1", "the card is up again");
         assert!(
             !library.path().join("skills/ops/deploy-server").exists(),
-            "nothing may reach the library after an explicit no"
+            "and nothing reached the library"
         );
-        assert_eq!(store.all()[0].status, ProposalStatus::Rejected);
+
+        // The click is what saves it.
+        let (saved, dir) = store.save("P1", library.path()).unwrap();
+        assert_eq!(saved.status, ProposalStatus::Saved);
+        assert!(dir.join("SKILL.md").is_file());
+        assert!(
+            store.reoffer_by_agent("P1").is_err(),
+            "a saved proposal is not offered again"
+        );
     }
 
     #[test]

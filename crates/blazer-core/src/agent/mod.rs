@@ -2294,11 +2294,22 @@ impl Agent {
                     .get("id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("skill_proposals save needs the proposal id"))?;
-                let (saved, dir) = store.save_by_agent(id, &crate::session::blazer_dir())?;
+                // Nothing is written here, on purpose: a skill is saved only
+                // by the person's click (Javiju, 2026-11-29). A model can be
+                // talked into "sí, guárdala" from text, and a compaction can
+                // leave it sure of an answer that never happened. Its call
+                // puts the card back in front of them and says so.
+                let proposal = store.reoffer_by_agent(id)?;
+                let _ = self.event_tx.try_send(AgentMessage::SkillProposal {
+                    id: proposal.id.clone(),
+                    name: proposal.name.clone(),
+                    description: proposal.description.clone(),
+                });
                 Ok(format!(
-                    "Saved skill '{}' at {} as proposed.",
-                    saved.name,
-                    dir.display()
+                    "Skill '{}' ({}) was NOT saved: the card is on the person's \
+                     screen again, and it is saved only if they press Yes. Tell \
+                     them it is one click away; do not say it is saved.",
+                    proposal.name, proposal.id
                 ))
             }
             other => anyhow::bail!("Unknown action '{other}': use \"list\" or \"save\""),
@@ -9014,7 +9025,8 @@ mod host_reminder_tests {
         };
         let next_turn = build();
         assert!(next_turn.pending_system_reminders.iter().any(
-            |note| note.contains("deploy-server") && note.contains("ONLY if the person accepts")
+            |note| note.contains("deploy-server")
+                && note.contains("saved ONLY when the person presses Yes")
         ));
         let mut later = build();
         assert!(
@@ -9035,9 +9047,12 @@ mod host_reminder_tests {
         later
             .execute_skill_proposals(&serde_json::json!({"action": "save", "id": "P1"}))
             .unwrap();
-        assert!(crate::session::blazer_dir()
-            .join("skills/ops/deploy-server/SKILL.md")
-            .is_file());
+        assert!(
+            !crate::session::blazer_dir()
+                .join("skills/ops/deploy-server/SKILL.md")
+                .is_file(),
+            "the agent cannot save it: only the person's click can"
+        );
     }
 
     // The person accepts from the screen (`/skill si`, the web button): only
@@ -9090,15 +9105,22 @@ mod host_reminder_tests {
         );
     }
 
+    // The agent's `save` no longer writes anything: it puts the card back in
+    // front of the person, and only their Yes reaches the library. A model
+    // that believed "sí, guárdala" — or a compaction that left it sure of an
+    // answer nobody gave — cannot save a skill.
     #[tokio::test]
-    async fn the_agent_saving_a_skill_itself_is_not_told_again() {
+    async fn the_agents_save_shows_the_card_again_and_writes_nothing() {
         let _home = crate::test_support::blazer_home_guard();
         let store_dir = tempfile::TempDir::new().unwrap();
         let state = crate::session::session_state_dir(store_dir.path(), "s");
-        crate::skill_proposals::SkillProposals::in_state_dir(&state)
+        let store = crate::skill_proposals::SkillProposals::in_state_dir(&state);
+        store
             .add("deploy-server", "ops", "Push.", "## Steps\n1. git push")
             .unwrap();
-        let (event_tx, _event_rx) = mpsc::channel(8);
+        store.take_pending();
+
+        let (event_tx, mut event_rx) = mpsc::channel(8);
         let agent = AgentBuilder::new()
             .main_provider(Arc::new(FakeLlmProvider {
                 response: "ok".into(),
@@ -9107,22 +9129,38 @@ mod host_reminder_tests {
             .session_id("s".into())
             .build(event_tx)
             .expect("agent builds");
-        agent
+
+        let answer = agent
             .execute_skill_proposals(&serde_json::json!({"action": "save", "id": "P1"}))
             .unwrap();
-        let (event_tx, _event_rx) = mpsc::channel(8);
-        let next = AgentBuilder::new()
-            .main_provider(Arc::new(FakeLlmProvider {
-                response: "ok".into(),
-            }))
-            .session_store_dir(store_dir.path().to_path_buf())
-            .session_id("s".into())
-            .build(event_tx)
-            .expect("agent builds");
-        assert!(!next
-            .pending_system_reminders
-            .iter()
-            .any(|n| n.contains("deploy-server")));
+
+        assert!(
+            !crate::session::blazer_dir()
+                .join("skills/ops/deploy-server/SKILL.md")
+                .is_file(),
+            "the agent's call must not write the skill"
+        );
+        assert!(
+            answer.contains("NOT saved") && answer.contains("press Yes"),
+            "the model must not go on to say it saved it: {answer}"
+        );
+        match event_rx.try_recv() {
+            Ok(AgentMessage::SkillProposal { id, name, .. }) => {
+                assert_eq!(id, "P1");
+                assert_eq!(name, "deploy-server");
+            }
+            other => panic!("the card must come back: {other:?}"),
+        }
+        assert_eq!(
+            store.all()[0].status,
+            crate::skill_proposals::ProposalStatus::Pending,
+            "listed again, waiting for the click"
+        );
+
+        // The click is the person's, and it does save.
+        let library = tempfile::TempDir::new().unwrap();
+        store.save("P1", library.path()).expect("their yes saves");
+        assert!(library.path().join("skills/ops/deploy-server/SKILL.md").is_file());
     }
 
     #[tokio::test]
