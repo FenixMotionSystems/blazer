@@ -62,6 +62,7 @@ pub use helpers::{extract_tool_result_images, strip_thinking_blocks};
 mod builder;
 mod ledger_hook;
 mod run_loop;
+pub(crate) use run_loop::tool_result_failed;
 mod skill_reflection;
 pub use builder::{AgentBuilder, PlansScope};
 

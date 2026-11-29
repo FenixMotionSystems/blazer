@@ -1370,11 +1370,17 @@ async fn build_artifact_record(
                 .filter(|value| Uuid::parse_str(value).is_ok())
         })
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    // Stored as `<id>-<name>` so publishes never collide; people see `<name>`.
+    let original_name = file_name
+        .strip_prefix(&format!("{artifact_id}-"))
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&file_name)
+        .to_string();
 
     Ok(SessionArtifactRecord {
         id: artifact_id,
         session_id: session_id.to_string(),
-        original_name: file_name.clone(),
+        original_name,
         stored_name: file_name,
         relative_path,
         absolute_path: path.display().to_string(),
@@ -1734,6 +1740,29 @@ mod tests {
     /// whoever uploaded them (a 22 MB datasheet re-picked from another session
     /// becomes a reference, not a tenth copy). Content must match exactly, and a
     /// record whose bytes vanished must never be handed back.
+    /// A published file is stored as `<id>-<name>` so two publishes never
+    /// collide, but the name people see is the file's own. On 29-11 the web
+    /// card for `cloudflare-mcp-setup.md` read `dae270d3-fe15-45…`.
+    #[tokio::test]
+    async fn a_published_artifact_keeps_its_own_name_not_the_stored_one() {
+        let dir = tempdir().unwrap();
+        let record = publish_artifact_from_bytes(
+            dir.path(),
+            "sess-name",
+            "cloudflare-mcp-setup.md",
+            b"# hi\n",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(record.original_name, "cloudflare-mcp-setup.md");
+        assert!(
+            record.stored_name.starts_with(&record.id),
+            "the stored name still carries the id: {}",
+            record.stored_name
+        );
+    }
+
     #[tokio::test]
     async fn find_by_content_matches_across_sessions_but_not_stale_or_different_bytes() {
         let dir = tempdir().unwrap();

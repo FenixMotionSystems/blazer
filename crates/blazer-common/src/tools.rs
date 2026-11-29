@@ -773,6 +773,8 @@ impl ToolType {
             }
             Self::WorkspaceExec => {
                 "Execute a command inside the active workspace's sandbox (network on; no root, no apt) with profile-aware directories and persisted logs. \
+                 Commands start in scratch/ (the working dir and $HOME), not in the workspace root: write `notes.md`, not `scratch/notes.md`, or it lands in scratch/scratch/. \
+                 Other tools such as artifact_publish count paths from the workspace root, so that same file is `scratch/notes.md` for them; each result's relativeCwd says where you are. \
                  Workspace profiles and what each ships: repo_analysis: git, rg, fd, bat, tree, cloc, jq; docs: md2pdf, pandoc, typst, reportlab, vis_pdf (no LaTeX); \
                  node: bun, node, npm; python: python3, uv, pip; data: pandas, duckdb, matplotlib; go: go, gofmt; \
                  compile: gcc, g++, make, cmake, ninja, pkg-config, cargo, rustc. \
@@ -4653,6 +4655,22 @@ mod tests {
             "workspace_guide",
             "first result",
         ] {
+            assert!(
+                desc.contains(needle),
+                "description lacks {needle:?}: {desc}"
+            );
+        }
+    }
+
+    /// Inkling, 29-11: its first command was `mkdir -p scratch && cat >
+    /// scratch/x.md`, which landed in `scratch/scratch/` because commands start
+    /// in scratch/. The model cannot learn that from a result it has not seen
+    /// yet, so the description has to say it, and say that other tools count
+    /// from the workspace root.
+    #[test]
+    fn workspace_exec_description_says_where_commands_start() {
+        let desc = ToolType::WorkspaceExec.description();
+        for needle in ["start in scratch/", "relativeCwd", "artifact_publish"] {
             assert!(
                 desc.contains(needle),
                 "description lacks {needle:?}: {desc}"

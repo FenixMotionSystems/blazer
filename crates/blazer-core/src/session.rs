@@ -2836,9 +2836,18 @@ fn protocol_session_from_entries(
                 updated_at = parse_rfc3339_ts(&ts);
                 let is_agent_result_tool =
                     matches!(name.as_str(), "sub_agent_result" | "swarm_member_result");
-                let tool_success = !is_agent_result_tool
-                    || (args.get("status").and_then(|value| value.as_str()) != Some("error")
-                        && !result.trim_start().starts_with("sub_agent error:"));
+                let sub_agent_failed = is_agent_result_tool
+                    && (args.get("status").and_then(|value| value.as_str()) == Some("error")
+                        || result.trim_start().starts_with("sub_agent error:"));
+                // The same rule the live turn uses, so a row does not turn
+                // from «error» into «done» when the conversation is reloaded.
+                let tool_failed = crate::agent::tool_result_failed(false, &result);
+                let tool_success = !sub_agent_failed && !tool_failed;
+                let failure = if sub_agent_failed {
+                    "sub-agent failed".to_string()
+                } else {
+                    result.clone()
+                };
                 let tool = ToolExecution {
                     id: uuid::Uuid::new_v4().to_string(),
                     tool_name: name.clone(),
@@ -2847,17 +2856,13 @@ fn protocol_session_from_entries(
                         ToolStatus::Success { duration_ms: 0 }
                     } else {
                         ToolStatus::Error {
-                            message: "sub-agent failed".to_string(),
+                            message: failure.clone(),
                         }
                     },
                     result: Some(ToolExecutionResult {
                         success: tool_success,
                         output: result.clone(),
-                        error: if tool_success {
-                            None
-                        } else {
-                            Some("sub-agent failed".to_string())
-                        },
+                        error: if tool_success { None } else { Some(failure) },
                         metadata: ToolMetadata {
                             duration_ms: 0,
                             bytes_read: None,
@@ -3324,6 +3329,47 @@ mod artifact_attachment_tests {
             "[Injected] [feedback del revisor] falta una fuente"
         );
         assert_eq!(texts[2], "[Injected] el revisor dice algo");
+    }
+
+    /// 29-11, web: a failed `artifact_publish` showed «✕ error» while it ran
+    /// and «✓ done» once the conversation was reloaded, because the rebuild
+    /// only knew how to fail a sub-agent. A stored result that starts with
+    /// "Error: " failed, the same rule the live turn uses.
+    #[test]
+    fn a_failed_tool_stays_failed_after_a_reload() {
+        let tool = |name: &str, result: &str| SessionEntry::ToolCall {
+            name: name.into(),
+            args: serde_json::json!({}),
+            result: result.into(),
+            ts: "2026-11-29T12:01:14Z".into(),
+        };
+        let entries = vec![
+            SessionEntry::Assistant {
+                content: "Lo publico.".into(),
+                thinking: None,
+                ts: "2026-11-29T12:01:14Z".into(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            },
+            tool(
+                "artifact_publish",
+                "Error: artifact_publish failed: runner get-file 404 Not Found",
+            ),
+            tool("workspace_exec", "{\"exitCode\": 0}"),
+        ];
+        let (_, messages) = protocol_session_from_entries("s1", entries);
+        let tools: Vec<_> = messages.iter().flat_map(|m| m.tools.iter()).collect();
+        assert_eq!(tools.len(), 2);
+        assert!(
+            matches!(tools[0].status, ToolStatus::Error { .. }),
+            "the failed publish came back as {:?}",
+            tools[0].status
+        );
+        assert!(!tools[0].result.as_ref().unwrap().success);
+        assert!(matches!(tools[1].status, ToolStatus::Success { .. }));
     }
 
     #[test]
