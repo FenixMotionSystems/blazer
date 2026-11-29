@@ -1,5 +1,6 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
+  import { roleProviders, roleSelectValue } from '$lib/researchRoles';
   import { app } from '$lib/stores/app.svelte';
   import {
     conn,
@@ -39,8 +40,10 @@
 
   const SESSION_SPEC = 'session';
 
+  // Only chat providers can be a research role, and the default must select
+  // the "Sesión (por defecto)" option instead of a value no option carries.
   const providers = $derived(
-    (conn.backend?.providers ?? []).filter((p) => p.configured !== false || p.id === conn.backend?.activeProviderId)
+    roleProviders(conn.backend?.providers ?? [], conn.backend?.activeProviderId)
   );
 
   function modelsFor(providerId: string): string[] {
@@ -156,7 +159,7 @@
       <div class="role-row">
         <span class="role-name">{role.label}</span>
         <select
-          value={roleProvider(research[role.field])}
+          value={roleSelectValue(research[role.field])}
           onchange={(e) => setRoleProvider(role.field, (e.target as HTMLSelectElement).value)}
         >
           <option value={SESSION_SPEC}>{copy.sessionModelOption}</option>
