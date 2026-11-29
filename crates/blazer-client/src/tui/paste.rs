@@ -246,6 +246,27 @@ mod paste_tests {
         );
     }
 
+    /// A Windows path has to survive the paste with its backslashes.
+    ///
+    /// Pasted text is inserted as-is (`insert_text_at_cursor`), so nothing here
+    /// reads `\` as an escape: `E:\fenix\Deck` stays `E:\fenix\Deck`. The
+    /// 2026-11-29 report ("`E:\fenix\Deck` queda `E:fenixDeck`") could not be
+    /// reproduced on this path, and this test is what keeps it that way.
+    #[test]
+    fn a_windows_path_is_typed_with_its_backslashes() {
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+
+        let outcome = app.paste_with("E:\\fenix\\Deck", &mut clipboard);
+
+        assert_eq!(outcome, PasteOutcome::Text);
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "E:\\fenix\\Deck",
+            "a pasted path is text, not an escape sequence"
+        );
+    }
+
     #[test]
     fn one_image_path_is_attached_instead_of_typed() {
         let dir = tempfile::TempDir::new().unwrap();
