@@ -92,6 +92,28 @@ pub(super) fn sub_agents_on_disk(
     found
 }
 
+/// Every ledger id one conversation answers to: its own, and those of the
+/// sub-agents that descend from it, however deep and whether this TUI loaded
+/// them or not.
+///
+/// The header and `/cost` have to agree on this set. The header learned it on
+/// 02-11; the cost screen went on counting only the panels it had open, so a
+/// reviewer's calls (4,26 $ against the provider) read as 2,16 $. Duplicates
+/// are dropped, so a child the TUI DID load is still counted once.
+pub(super) fn ledger_scope(
+    mut ids: Vec<String>,
+    entries: &[ledger::LedgerEntry],
+    parents: &mut std::collections::HashMap<String, Option<String>>,
+    parent_of: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    for id in sub_agents_on_disk(entries, &ids, parents, parent_of) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 #[derive(Default)]
 pub(super) struct SpendCache {
     refreshed: Option<Instant>,
@@ -192,13 +214,12 @@ impl App {
             .map(|g| g.entries.clone())
             .unwrap_or_default();
         let merged = super::app_cost_modal::merge_entries(&local, &server);
-        let mut counted = ids.clone();
-        counted.extend(sub_agents_on_disk(
+        let counted = ledger_scope(
+            ids.clone(),
             &merged,
-            &ids,
             &mut self.spend_cache.parents,
             blazer_core::subagent_parent_on_disk,
-        ));
+        );
         let mut value = SessionSpend::from_entries(merged.iter(), &counted);
         // A conversation that straddles midnight on the 1st.
         if today.format("%d").to_string() == "01" {
@@ -216,6 +237,21 @@ impl App {
         self.spend_cache.refreshed = Some(now);
         self.spend_cache.ids = ids;
         self.spend_cache.value = value;
+    }
+
+    /// The ledger ids the active conversation answers to, sub-agents included.
+    /// `/cost` reads this instead of inventing its own narrower set.
+    pub(super) fn conversation_ledger_scope(
+        &mut self,
+        entries: &[ledger::LedgerEntry],
+    ) -> Vec<String> {
+        let ids = self.conversation_ledger_ids();
+        ledger_scope(
+            ids,
+            entries,
+            &mut self.spend_cache.parents,
+            blazer_core::subagent_parent_on_disk,
+        )
     }
 
     #[cfg(test)]
@@ -316,6 +352,64 @@ mod tests {
         ids.extend(sub_agents_on_disk(&entries, &ids, &mut parents, parent_of));
         let spend = SessionSpend::from_entries(&entries, &ids);
         assert!((spend.usd - 1.20).abs() < 1e-9, "{}", spend.usd);
+    }
+
+    /// `/cost` and the header must answer with the same ids: the conversation,
+    /// plus every sub-agent below it however deep, loaded in this TUI or not.
+    /// A reviewer's calls (4,26 $ against the provider) read as 2,16 $ in the
+    /// cost screen because it counted only the panels it had open.
+    #[test]
+    fn the_cost_screen_and_the_header_count_the_same_calls() {
+        let mut child = entry("child", Modality::Llm, Some(2.10));
+        child.subagent = true;
+        let mut deep = entry("deep", Modality::Llm, Some(0.05));
+        deep.subagent = true;
+        let mut stranger = entry("stranger", Modality::Llm, Some(9.0));
+        stranger.subagent = true;
+        let entries = vec![
+            entry("mine", Modality::Llm, Some(0.49)),
+            child,
+            deep,
+            stranger,
+        ];
+        let parent_of = |id: &str| match id {
+            "child" => Some("mine".to_string()),
+            "deep" => Some("child".to_string()),
+            "stranger" => Some("someone-else".to_string()),
+            _ => None,
+        };
+
+        let mut parents = std::collections::HashMap::new();
+        let scope = ledger_scope(vec!["mine".to_string()], &entries, &mut parents, parent_of);
+        assert_eq!(
+            scope,
+            vec!["mine".to_string(), "child".to_string(), "deep".to_string()],
+            "the conversation and its subtree, and nobody else"
+        );
+        let total = SessionSpend::from_entries(&entries, &scope);
+        assert!((total.usd - 2.64).abs() < 1e-9, "{}", total.usd);
+        assert_eq!(total.calls, 3);
+    }
+
+    /// A child the TUI DID load is already in the scope: adding it again must
+    /// not count its calls twice.
+    #[test]
+    fn a_loaded_child_is_counted_once() {
+        let mut child = entry("child", Modality::Llm, Some(1.00));
+        child.subagent = true;
+        let entries = vec![entry("mine", Modality::Llm, Some(0.10)), child];
+        let parent_of = |id: &str| (id == "child").then(|| "mine".to_string());
+
+        let mut parents = std::collections::HashMap::new();
+        let scope = ledger_scope(
+            vec!["mine".to_string(), "child".to_string()],
+            &entries,
+            &mut parents,
+            parent_of,
+        );
+        assert_eq!(scope, vec!["mine".to_string(), "child".to_string()]);
+        let total = SessionSpend::from_entries(&entries, &scope);
+        assert!((total.usd - 1.10).abs() < 1e-9, "{}", total.usd);
     }
 
     fn app_showing(conversation: &str) -> App {

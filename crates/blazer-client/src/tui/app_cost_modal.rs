@@ -451,8 +451,10 @@ impl App {
             Some(active) => (active.read_period(period, today), true, active.disk_usage()),
             None => (Vec::new(), false, (0, 0)),
         };
-        let mut modal =
-            CostModal::from_entries(entries, self.conversation_ledger_ids(), period, on);
+        // The conversation's own calls AND its sub-agents', however deep: the
+        // header already counts them and this screen used to leave them out.
+        let scope = self.conversation_ledger_scope(&entries);
+        let mut modal = CostModal::from_entries(entries, scope, period, on);
         modal.disk = disk;
         modal.view = view;
         if self.resolved_connection_mode_snapshot() == "server" {
@@ -485,6 +487,13 @@ impl App {
         modal.fetch_server();
         modal.sync_server();
         modal.scroll = 0;
+    }
+
+    /// Reload the period and then the scope: a sub-agent may have appeared in
+    /// the new window, and the screen must count it without being reopened.
+    fn reload_cost_modal_in_scope(&mut self, modal: &mut CostModal) {
+        Self::reload_cost_modal(modal);
+        modal.conversation_ids = self.conversation_ledger_scope(&modal.entries);
     }
 
     /// Ask every provider that publishes a balance, once per opening.
@@ -595,15 +604,15 @@ impl App {
             KeyCode::Char('c') if ctrl => keep = false,
             KeyCode::Left | KeyCode::Char('h') => {
                 modal.next_period(-1);
-                Self::reload_cost_modal(&mut modal);
+                self.reload_cost_modal_in_scope(&mut modal);
             }
             KeyCode::Right | KeyCode::Char('l') => {
                 modal.next_period(1);
-                Self::reload_cost_modal(&mut modal);
+                self.reload_cost_modal_in_scope(&mut modal);
             }
             KeyCode::Char(c @ '1'..='6') => {
                 modal.period = Period::ALL[(c as usize) - ('1' as usize)];
-                Self::reload_cost_modal(&mut modal);
+                self.reload_cost_modal_in_scope(&mut modal);
             }
             KeyCode::Tab => {
                 modal.next_view(1);
@@ -624,7 +633,7 @@ impl App {
             KeyCode::Home => modal.scroll = 0,
             KeyCode::End => modal.scroll = usize::MAX / 2,
             KeyCode::Char('r') => {
-                Self::reload_cost_modal(&mut modal);
+                self.reload_cost_modal_in_scope(&mut modal);
                 modal.accounts_asked = false;
                 if modal.view == CostView::Accounts {
                     self.ask_accounts(&mut modal);
