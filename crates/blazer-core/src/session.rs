@@ -149,6 +149,22 @@ pub enum SessionEntry {
         result: String,
         ts: String,
     },
+    /// One decision by the `auto`-mode reviewer (P4): the action it judged,
+    /// the per-question probabilities and the verdict. Bookkeeping, not a
+    /// conversation turn — clients and the history loader skip it, and it is
+    /// kept so reviewer behaviour can be measured after the fact.
+    ReviewDecision {
+        tool_name: String,
+        args: Value,
+        #[serde(default)]
+        allowed: bool,
+        /// (question id, P("yes")), in the order the model answered.
+        #[serde(default)]
+        scores: Vec<(String, f64)>,
+        #[serde(default)]
+        reason: Option<String>,
+        ts: String,
+    },
     /// Where a turn's messages begin, for [`SessionEntry::WireTurn`].
     TurnStart { ts: String },
     /// The turn exactly as the model received it, from its first message to
@@ -3006,6 +3022,7 @@ fn protocol_session_from_entries(
             }
             SessionEntry::CompactionLink { .. }
             | SessionEntry::LlmCallUsage { .. }
+            | SessionEntry::ReviewDecision { .. }
             | SessionEntry::CompactionUndo { .. } => {}
         }
     }

@@ -51,9 +51,9 @@ const T = {
   es: {
     help: [
       'Comandos (responden al instante, también en plena generación):',
-      '/model <modelo> — cambiar de modelo (siguiente turno)',
-      '/effort <low|medium|high|xhigh|auto> — esfuerzo de razonamiento',
-      '/provider <id> — cambiar de proveedor (modo server)',
+      '/model <modelo> — cambiar de modelo (siguiente turno); sin nombre abre el selector',
+      '/effort <none|minimal|low|medium|high|xhigh|max|auto> — esfuerzo de razonamiento; cada modelo admite los suyos',
+      '/provider <id> — cambiar de proveedor (modo server); sin id abre el selector',
       '/server | /direct — modo de conexión',
       '/clear, /new — chat nuevo',
       '/help — esto',
@@ -62,7 +62,7 @@ const T = {
     modelOk: (m: string) => `Modelo: ${m}`,
     modelUsage: 'Uso: /model <modelo>  (sin argumento abre el selector)',
     effortOk: (v: string) => `Esfuerzo de razonamiento: ${v}`,
-    effortUsage: 'Uso: /effort <low|medium|high|xhigh|auto>',
+    effortUsage: 'Uso: /effort <none|minimal|low|medium|high|xhigh|max|auto>',
     effortDirect: 'El modo directo no expone reasoning effort.',
     providerOk: (p: string) => `Proveedor: ${p}`,
     providerUsage: 'Uso: /provider <id>  (sin argumento abre el selector)',
@@ -74,9 +74,9 @@ const T = {
   en: {
     help: [
       'Commands (instant answers, mid-generation included):',
-      '/model <model> — switch model (next turn)',
-      '/effort <low|medium|high|xhigh|auto> — reasoning effort',
-      '/provider <id> — switch provider (server mode)',
+      '/model <model> — switch model (next turn); with no name it opens the picker',
+      '/effort <none|minimal|low|medium|high|xhigh|max|auto> — reasoning effort; each model takes its own',
+      '/provider <id> — switch provider (server mode); with no id it opens the picker',
       '/server | /direct — connection mode',
       '/clear, /new — new chat',
       '/help — this',
@@ -85,7 +85,7 @@ const T = {
     modelOk: (m: string) => `Model: ${m}`,
     modelUsage: 'Usage: /model <model>  (no argument opens the picker)',
     effortOk: (v: string) => `Reasoning effort: ${v}`,
-    effortUsage: 'Usage: /effort <low|medium|high|xhigh|auto>',
+    effortUsage: 'Usage: /effort <none|minimal|low|medium|high|xhigh|max|auto>',
     effortDirect: 'Direct mode does not expose reasoning effort.',
     providerOk: (p: string) => `Provider: ${p}`,
     providerUsage: 'Usage: /provider <id>  (no argument opens the picker)',
@@ -107,7 +107,10 @@ const ALIASES: Record<string, string> = {
   '/?': '/help',
 };
 
-const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'auto']);
+// The whole ladder models publish (Inkling's template takes all seven). Which
+// of them a given model honours is the provider's business; refusing `max` or
+// `none` here only hid levels the model has.
+const EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto']);
 
 function canonical(name: string): string {
   return ALIASES[name] ?? name;

@@ -193,6 +193,13 @@ pub struct Agent {
     /// (tool approval, AskUser) must stay the no-ops they were when members
     /// had no host at all — nobody answers on a member's host channel.
     is_subagent: bool,
+    /// The `auto`-mode reviewer (P4), injected by the surface. `None` keeps the
+    /// pre-P4 behaviour: a High action in `auto` passes without a review.
+    action_reviewer: Option<Arc<dyn crate::reviewer::ActionReviewer>>,
+    /// Block counters, loaded from the session sidecar and updated in place so
+    /// escalation survives the per-turn rebuilds.
+    reviewer_state: crate::reviewer::ReviewerState,
+    reviewer_store: crate::reviewer::ReviewerStore,
 
     // Todo list
     /// The list hooked to this session; unstored (empty id) until the first
@@ -323,6 +330,9 @@ pub struct Agent {
     // Model/provider metadata for JSONL persistence
     model_name: Option<String>,
     provider_id: Option<String>,
+    /// The provider is a `blazer-server` relay, which books every call it
+    /// makes: this agent must not book it again (see `record_call`).
+    billed_by_relay: bool,
     /// What the loop remembers between calls to explain a lost cache.
     cache_trace: ledger_hook::CacheTrace,
     native_vision_supported: Option<bool>,
@@ -1753,6 +1763,82 @@ impl Agent {
 
     fn tool_requires_approval(&self, tool_type: &ToolType) -> bool {
         !self.allows_tool_without_host_approval(tool_type)
+    }
+
+    /// P4 — the `auto`-mode reviewer judges one High action before it runs.
+    ///
+    /// It sees the person's own messages from this session (trimmed) and the
+    /// tool call; never tool results, so a hostile file or page cannot steer
+    /// the verdict. No reviewer configured keeps today's behaviour (the action
+    /// passes); a failed or silent reviewer fails closed to the person; after
+    /// three consecutive blocks (or twenty in the session) the next action goes
+    /// to the person instead. Every verdict lands in the session record.
+    async fn auto_review(
+        &mut self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+    ) -> crate::reviewer::ReviewOutcome {
+        use crate::reviewer::ReviewOutcome;
+        let Some(reviewer) = self.action_reviewer.clone() else {
+            return ReviewOutcome::Allow {
+                origin: format!("autoapproved_by_mode:{}", self.permission_mode.as_str()),
+            };
+        };
+        if self.reviewer_state.should_escalate() {
+            self.reviewer_state.record_escalation();
+            self.reviewer_store.save(&self.reviewer_state);
+            return ReviewOutcome::AskPerson;
+        }
+        let person_messages = self
+            .session
+            .load()
+            .map(|entries| {
+                crate::reviewer::person_messages_from_entries(
+                    &entries,
+                    crate::reviewer::PERSON_MESSAGES_MAX_CHARS,
+                )
+            })
+            .unwrap_or_default();
+        let ctx = crate::reviewer::ReviewContext {
+            tool_name: tool_name.to_string(),
+            arguments: arguments.clone(),
+            person_messages,
+        };
+        let verdict = match crate::reviewer::review_with_timeout(reviewer.as_ref(), &ctx).await {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                tracing::warn!(
+                    tool = %tool_name,
+                    "auto-mode reviewer failed closed to the person: {error:#}"
+                );
+                return ReviewOutcome::AskPerson;
+            }
+        };
+        let entry = SessionEntry::ReviewDecision {
+            tool_name: tool_name.to_string(),
+            args: arguments.clone(),
+            allowed: verdict.allowed,
+            scores: verdict.scores.clone(),
+            reason: verdict.reason.clone(),
+            ts: crate::session::now_ts(),
+        };
+        let _ = self.append_session_entry(&entry);
+        if verdict.allowed {
+            self.reviewer_state.record_allow();
+            self.reviewer_store.save(&self.reviewer_state);
+            ReviewOutcome::Allow {
+                origin: "approved_by_reviewer".to_string(),
+            }
+        } else {
+            self.reviewer_state.record_block();
+            self.reviewer_store.save(&self.reviewer_state);
+            ReviewOutcome::Block {
+                reason: verdict.reason.unwrap_or_else(|| {
+                    "Bloqueado por el revisor del modo auto. / Blocked by the auto-mode reviewer."
+                        .to_string()
+                }),
+            }
+        }
     }
 
     fn combined_system_prompt(&self) -> String {
@@ -3861,6 +3947,16 @@ impl Agent {
             extra_body: None,
             session_id: Some(self.session.session_id().to_string()),
             image_request_limits: Some(self.effective_image_limits()),
+            // Slot positions are the server's business: this call is relayed
+            // or made directly, and whatever reserves slots decides there.
+            id_slot: None,
+            slot_call_kind: blazer_common::llm::CallKind::Session,
+            // A compaction run from a sub-agent belongs to the conversation
+            // that launched it, and a relay books it with that parent.
+            session_parent: self
+                .is_subagent
+                .then(|| self.coordinator_session_id.clone())
+                .flatten(),
         }
     }
 
@@ -4844,6 +4940,9 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // The child reaches the model through the same door the parent
+            // does: if that door books the call, the child must not.
+            .billed_by_relay(self.billed_by_relay)
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .resolved_runtime(&runtime)
@@ -5396,6 +5495,9 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // The child reaches the model through the same door the parent
+            // does: if that door books the call, the child must not.
+            .billed_by_relay(self.billed_by_relay)
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(&agent_type)
             .resolved_runtime(&runtime)
@@ -6445,6 +6547,9 @@ impl Agent {
             .workspace_dir(workspace.clone())
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // The child reaches the model through the same door the parent
+            // does: if that door books the call, the child must not.
+            .billed_by_relay(self.billed_by_relay)
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .resolved_runtime(&runtime)
@@ -10169,7 +10274,7 @@ mod approval_gating_tests {
     }
 
     #[test]
-    fn writing_outside_the_workspace_asks_in_edit_and_passes_in_auto() {
+    fn writing_outside_the_workspace_asks_in_edit_and_is_reviewed_in_auto() {
         use crate::tools::guardrails::{writes_outside_workspace, GuardContext};
         let c = GuardContext {
             home: Some(std::path::PathBuf::from("/home/ana")),
@@ -10187,7 +10292,7 @@ mod approval_gating_tests {
                 crate::tools::RiskLevel::Low
             }
         };
-        // Outside: edit asks, auto passes, ask asks.
+        // Outside: edit asks, auto sends it to the reviewer (P4), ask asks.
         assert_eq!(
             crate::tools::decision_for(level("/home/ana/notes.txt"), &PermissionMode::AcceptEdits),
             crate::tools::Decision::Ask
@@ -10197,7 +10302,7 @@ mod approval_gating_tests {
                 level("/home/ana/notes.txt"),
                 &PermissionMode::BypassPermissions
             ),
-            crate::tools::Decision::Pass
+            crate::tools::Decision::Review
         );
         assert_eq!(
             crate::tools::decision_for(level("/home/ana/notes.txt"), &PermissionMode::Ask),

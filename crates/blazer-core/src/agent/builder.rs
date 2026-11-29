@@ -22,8 +22,8 @@ use crate::tools::ToolType;
 use crate::{AgentDefinition, GenerationConfig, UserAgentGenerationConfig};
 
 use super::helpers::build_profile_listing;
-use super::types::*;
 use super::todo_reminder::TodoReminder;
+use super::types::*;
 use super::{Agent, BackgroundAgentEvent};
 
 /// Where an agent's plans and todo list live.
@@ -69,6 +69,8 @@ pub struct AgentBuilder {
     mcp_tools: Vec<McpToolEntry>,
     mcp_summary_hint: Option<String>,
     is_subagent: bool,
+    /// The `auto`-mode reviewer (P4), injected by the surface.
+    action_reviewer: Option<Arc<dyn crate::reviewer::ActionReviewer>>,
     coordinator_session_id: Option<String>,
     peer_registry: Option<std::sync::Arc<crate::swarm_registry::SwarmRegistry>>,
     /// The other sessions of this instance and the channel they write this
@@ -83,6 +85,9 @@ pub struct AgentBuilder {
     cancel_token: Option<CancellationToken>,
     model_name: Option<String>,
     provider_id: Option<String>,
+    /// True when the provider is a `blazer-server` relay: it books the call, so
+    /// this agent must not.
+    billed_by_relay: bool,
     native_vision_supported: Option<bool>,
     user_generation: Option<UserAgentGenerationConfig>,
     search_keys: crate::tools::web::SearchKeys,
@@ -123,6 +128,7 @@ impl AgentBuilder {
             mcp_tools: Vec::new(),
             mcp_summary_hint: None,
             is_subagent: false,
+            action_reviewer: None,
             coordinator_session_id: None,
             peer_registry: None,
             session_peers: None,
@@ -135,6 +141,7 @@ impl AgentBuilder {
             cancel_token: None,
             model_name: None,
             provider_id: None,
+            billed_by_relay: false,
             native_vision_supported: None,
             user_generation: None,
             search_keys: crate::tools::web::SearchKeys::new(),
@@ -157,6 +164,14 @@ impl AgentBuilder {
 
     pub fn provider_id(mut self, id: String) -> Self {
         self.provider_id = Some(id);
+        self
+    }
+
+    /// Set when this agent's provider is a `blazer-server` relay, which books
+    /// every call it makes. The agent then keeps its own ledger line out, so
+    /// the same call is not counted twice.
+    pub fn billed_by_relay(mut self, yes: bool) -> Self {
+        self.billed_by_relay = yes;
         self
     }
 
@@ -469,6 +484,13 @@ impl AgentBuilder {
         self
     }
 
+    /// The `auto`-mode reviewer (P4), injected by the surface. Unset keeps the
+    /// pre-P4 behaviour: a High action in `auto` passes without a review.
+    pub fn action_reviewer(mut self, reviewer: Arc<dyn crate::reviewer::ActionReviewer>) -> Self {
+        self.action_reviewer = Some(reviewer);
+        self
+    }
+
     /// Session id of the coordinator that spawned this agent. `swarm_message`
     /// uses it to recognise "talk to my parent" — the coordinator is not a
     /// registry member, so member resolution alone can never reach it.
@@ -575,6 +597,7 @@ impl AgentBuilder {
             mcp_tools,
             mcp_summary_hint,
             is_subagent,
+            action_reviewer,
             coordinator_session_id,
             peer_registry,
             session_peers,
@@ -587,6 +610,7 @@ impl AgentBuilder {
             cancel_token,
             model_name,
             provider_id,
+            billed_by_relay,
             native_vision_supported,
             user_generation,
             search_keys,
@@ -814,6 +838,7 @@ impl AgentBuilder {
                 | SessionEntry::SessionMeta { .. }
                 | SessionEntry::Migration { .. }
                 | SessionEntry::LlmCallUsage { .. }
+                | SessionEntry::ReviewDecision { .. }
                 | SessionEntry::CompactionLink { .. }
                 | SessionEntry::CompactionUndo { .. } => {}
             }
@@ -1184,7 +1209,18 @@ impl AgentBuilder {
                 te.set_offered_tools(&offered_tools);
                 te.set_workspace_dir(workspace_dir.clone());
                 te.set_coauthor(coauthor);
-                te.set_ledger_context(sid.clone(), is_subagent);
+                te.set_ledger_context(
+                    sid.clone(),
+                    is_subagent,
+                    // The conversation a sub-agent was launched from, written
+                    // onto every line it files: the server that ends up holding
+                    // those lines has none of this machine's session files.
+                    is_subagent.then(|| {
+                        coordinator_session_id
+                            .clone()
+                            .unwrap_or_else(|| sid.clone())
+                    }),
+                );
                 te.set_search_keys(search_keys);
                 te.set_notice_tx(event_tx.clone());
                 te.set_claude_code_skills(claude_code_skills_enabled);
@@ -1223,6 +1259,14 @@ impl AgentBuilder {
             permission_mode,
             agent_definition,
             is_subagent,
+            action_reviewer,
+            reviewer_state: crate::reviewer::ReviewerStore::in_state_dir(
+                &crate::session::session_state_dir(&base_dir, &sid),
+            )
+            .load(),
+            reviewer_store: crate::reviewer::ReviewerStore::in_state_dir(
+                &crate::session::session_state_dir(&base_dir, &sid),
+            ),
             todo_list,
             todo_reminder: TodoReminder::new(),
             todo_store,
@@ -1275,6 +1319,7 @@ impl AgentBuilder {
             swarm_context: None,
             model_name,
             provider_id,
+            billed_by_relay,
             native_vision_supported,
             history_len_at_turn_start: 0,
             native_turn_tail: Vec::new(),

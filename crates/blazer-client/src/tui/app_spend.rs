@@ -405,6 +405,7 @@ mod tests {
             surface: "tui".into(),
             session_id: "sess".into(),
             subagent: false,
+            parent_session: None,
             provider: "prima".into(),
             model: model.into(),
             modality: blazer_common::ledger::Modality::Llm,

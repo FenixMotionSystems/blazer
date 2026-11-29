@@ -414,6 +414,33 @@ pub struct LlmConfig {
     /// `maxRequestImageBytes`.
     #[serde(default)]
     pub max_request_image_bytes: Option<u64>,
+    /// llama-server slot positions reserved for CONVERSATIONS (`id_slot`).
+    ///
+    /// llama.cpp serves `-np N` slots and hands each request the least
+    /// recently used one, which is what flattened an agent's 43k cache with a
+    /// stray 735-token request on 2026-11-27. Listing slots here makes a
+    /// conversation come back to its own KV cache instead.
+    ///
+    /// Empty (the default) means "nothing reserved": every request leaves
+    /// `id_slot` out and llama.cpp chooses, exactly as before. A provider that
+    /// is not llama.cpp ignores this.
+    #[serde(default)]
+    pub agent_slots: Vec<u32>,
+    /// The slot that takes everything which is NOT a conversation: titles,
+    /// recaps, the web filter, any one-shot call. Optional; without it those
+    /// requests compete with the conversations for a slot, as they did before.
+    #[serde(default)]
+    pub aux_slot: Option<u32>,
+    /// Write the KV cache of a conversation that leaves its slot to disk, so
+    /// coming back does not re-read 100k tokens (~61 s measured, against ~3 s
+    /// to save and ~3 s to restore).
+    #[serde(default)]
+    pub slot_cache_to_disk: bool,
+    /// Ceiling for those files on disk, in GB. Oldest go first. `None` takes
+    /// [`DEFAULT_SLOT_CACHE_MAX_GB`] (10): a 100k-token cache is roughly
+    /// 2.8 GB, so ten is disk for a handful of conversations.
+    #[serde(default)]
+    pub slot_cache_max_gb: Option<u32>,
     /// Per-model temperature override, keyed by model id. Beats the
     /// provider-wide `temperature` above — same per-model pattern as
     /// `model_output_tokens`.
@@ -540,12 +567,8 @@ impl LlmConfig {
 
     /// Effective kind of one model: user override > catalogue output
     /// modalities > chat. Never inferred from the model id.
-    pub fn model_kind(
-        &self,
-        provider_id: &str,
-        model: &str,
-    ) -> blazer_common::llm::ModelKind {
-        let catalog = blazer_common::cost::models_dev_entries();
+    pub fn model_kind(&self, provider_id: &str, model: &str) -> blazer_common::llm::ModelKind {
+        let catalog = blazer_common::cost::models_dev_catalog();
         self.model_kind_with_catalog(provider_id, model, &catalog)
     }
 
@@ -553,14 +576,15 @@ impl LlmConfig {
         &self,
         provider_id: &str,
         model: &str,
-        catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+        catalog: &blazer_common::models_dev::IndexedCatalog,
     ) -> blazer_common::llm::ModelKind {
-        blazer_common::models_dev::resolve_model_kind(
+        blazer_common::models_dev::resolve_model_kind_indexed(
             provider_id,
             &self.base_url,
             model,
             &self.model_overrides,
-            catalog,
+            catalog.entries(),
+            catalog.index(),
         )
         .value
         .unwrap_or(blazer_common::llm::ModelKind::Chat)
@@ -571,14 +595,36 @@ impl LlmConfig {
         &self,
         provider_id: &str,
     ) -> BTreeMap<String, blazer_common::llm::ModelKind> {
-        let catalog = blazer_common::cost::models_dev_entries();
+        let catalog = blazer_common::cost::models_dev_catalog();
         self.model_types_with_catalog(provider_id, &catalog)
+    }
+
+    /// `model_types` and `chat_models` for one provider, in a single pass.
+    ///
+    /// Both walk the same advertised models and ask the same question of each,
+    /// so answering them separately resolved every model twice — with two
+    /// catalog lookups, on every `/api/backend`, for every provider.
+    pub fn model_types_and_chat_models(
+        &self,
+        provider_id: &str,
+    ) -> (BTreeMap<String, blazer_common::llm::ModelKind>, Vec<String>) {
+        let catalog = blazer_common::cost::models_dev_catalog();
+        let mut types = BTreeMap::new();
+        let mut chat = Vec::new();
+        for model in self.advertised_models() {
+            let kind = self.model_kind_with_catalog(provider_id, &model, &catalog);
+            if kind == blazer_common::llm::ModelKind::Chat {
+                chat.push(model.clone());
+            }
+            types.insert(model, kind);
+        }
+        (types, chat)
     }
 
     fn model_types_with_catalog(
         &self,
         provider_id: &str,
-        catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+        catalog: &blazer_common::models_dev::IndexedCatalog,
     ) -> BTreeMap<String, blazer_common::llm::ModelKind> {
         self.advertised_models()
             .into_iter()
@@ -593,14 +639,14 @@ impl LlmConfig {
     /// itself keeps every id because other routes (vision, embeddings) need
     /// them; chat surfaces read this one.
     pub fn chat_models(&self, provider_id: &str) -> Vec<String> {
-        let catalog = blazer_common::cost::models_dev_entries();
+        let catalog = blazer_common::cost::models_dev_catalog();
         self.chat_models_with_catalog(provider_id, &catalog)
     }
 
     fn chat_models_with_catalog(
         &self,
         provider_id: &str,
-        catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+        catalog: &blazer_common::models_dev::IndexedCatalog,
     ) -> Vec<String> {
         self.advertised_models()
             .into_iter()
@@ -617,13 +663,14 @@ impl LlmConfig {
         provider_id: &str,
         model: &str,
     ) -> blazer_common::llm::ResolvedModelMetadata {
-        let catalog = blazer_common::cost::models_dev_entries();
-        blazer_common::models_dev::resolve_model_metadata(
+        let catalog = blazer_common::cost::models_dev_catalog();
+        blazer_common::models_dev::resolve_model_metadata_indexed(
             provider_id,
             &self.base_url,
             model,
             &self.model_overrides,
-            &catalog,
+            catalog.entries(),
+            catalog.index(),
         )
     }
 
@@ -973,6 +1020,9 @@ impl LlmConfig {
                         .with_overrides(self.first_byte_timeout_secs, self.silence_timeout_secs),
                     max_request_image_bytes: self.max_request_image_bytes,
                     context_window_tokens: Some(self.context_size_for_active_model() as usize),
+                    // A provider this server was configured with is a real one:
+                    // it books nothing, and no Blazer-only field goes upstream.
+                    blazer_relay: false,
                 };
             }
         }
@@ -998,6 +1048,8 @@ impl LlmConfig {
             stream_limits: self.stream_limits(),
             max_request_image_bytes: self.max_request_image_bytes,
             context_window_tokens: Some(self.context_size_for_active_model() as usize),
+            // This server calls the provider itself; it is not behind a relay.
+            blazer_relay: false,
         }
     }
 
@@ -1136,6 +1188,10 @@ impl LlmConfig {
         config.max_tokens = entry.max_tokens.or(defaults.max_tokens);
         config.top_p = entry.top_p.or(defaults.top_p);
         config.max_request_image_bytes = entry.max_request_image_bytes;
+        config.agent_slots = entry.agent_slots;
+        config.aux_slot = entry.aux_slot;
+        config.slot_cache_to_disk = entry.slot_cache_to_disk.unwrap_or(false);
+        config.slot_cache_max_gb = entry.slot_cache_max_gb;
         config.model_temperatures = entry.model_temperatures;
         config.model_top_p = entry.model_top_p;
         config.model_stop_sequences = entry.model_stop_sequences;
@@ -1250,6 +1306,10 @@ impl Default for LlmConfig {
             top_p: None,
             stop_sequences: Vec::new(),
             max_request_image_bytes: None,
+            agent_slots: Vec::new(),
+            aux_slot: None,
+            slot_cache_to_disk: false,
+            slot_cache_max_gb: None,
             model_temperatures: BTreeMap::new(),
             model_top_p: BTreeMap::new(),
             model_stop_sequences: BTreeMap::new(),
@@ -1344,6 +1404,11 @@ pub struct BackendConfig {
     /// `web_filter` workload). Falls back to the active provider when unset.
     #[serde(default)]
     pub web_filter_provider: Option<String>,
+    /// Dedicated provider for the `auto`-mode decision model (P4): the cheap
+    /// `/v1/systemone` service that judges High-risk actions. No fallback —
+    /// unset means no reviewer at all.
+    #[serde(default)]
+    pub decision_provider_id: Option<String>,
     /// Per-workload model overrides — when set, the workload targets this
     /// specific model on the routed provider instead of the provider's default.
     #[serde(default)]
@@ -1358,6 +1423,13 @@ pub struct BackendConfig {
     pub title_model: Option<String>,
     #[serde(default)]
     pub web_filter_model: Option<String>,
+    #[serde(default)]
+    pub decision_model: Option<String>,
+    /// Block threshold for the `auto`-mode reviewer: a `noul` answer above this
+    /// blocks the action. Unset means `blazer_core::reviewer::DEFAULT_BLOCK_THRESHOLD`.
+    /// A value set at runtime is persisted in `routes.json` and wins over this.
+    #[serde(default)]
+    pub decision_threshold: Option<f64>,
     /// Credential namespace used in `~/.blazer/auth.json`.
     #[serde(default)]
     pub auth_namespace: Option<String>,
@@ -1381,12 +1453,15 @@ impl Default for BackendConfig {
             ocr_provider: None,
             title_provider: None,
             web_filter_provider: None,
+            decision_provider_id: None,
             fim_model: None,
             vision_model: None,
             oracle_model: None,
             ocr_model: None,
             title_model: None,
             web_filter_model: None,
+            decision_model: None,
+            decision_threshold: None,
             auth_namespace: Some("server".into()),
             allow_outbound_api: false,
             price_refresh_hours: None,
@@ -1747,6 +1822,10 @@ impl Config {
         self.resolve_provider_id(self.backend.web_filter_provider.as_deref())
     }
 
+    pub fn decision_provider_id(&self) -> Option<String> {
+        self.resolve_provider_id(self.backend.decision_provider_id.as_deref())
+    }
+
     pub fn vision_model(&self) -> Option<String> {
         self.backend.vision_model.clone()
     }
@@ -1764,6 +1843,15 @@ impl Config {
     }
     pub fn web_filter_model(&self) -> Option<String> {
         self.backend.web_filter_model.clone()
+    }
+    pub fn decision_model(&self) -> Option<String> {
+        self.backend.decision_model.clone()
+    }
+    /// Block threshold for the `auto`-mode reviewer, as configured (no
+    /// default substitution here — the reviewer falls back to
+    /// `DEFAULT_BLOCK_THRESHOLD` itself).
+    pub fn decision_threshold(&self) -> Option<f64> {
+        self.backend.decision_threshold
     }
 
     pub fn auth_namespaces(&self) -> Vec<String> {
@@ -1923,14 +2011,15 @@ mod tests {
             ..LlmConfig::default()
         };
 
-        let types = config.model_types_with_catalog("acme", &catalog);
+        let indexed = blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(catalog.clone()));
+        let types = config.model_types_with_catalog("acme", &indexed);
         assert_eq!(types.get("talker"), Some(&blazer_common::llm::ModelKind::Chat));
         assert_eq!(types.get("painter"), Some(&blazer_common::llm::ModelKind::Image));
         assert_eq!(types.get("filmmaker"), Some(&blazer_common::llm::ModelKind::Video));
         assert_eq!(types.get("speaker"), Some(&blazer_common::llm::ModelKind::Speech));
 
         assert_eq!(
-            config.chat_models_with_catalog("acme", &catalog),
+            config.chat_models_with_catalog("acme", &indexed),
             vec!["talker".to_string()]
         );
     }
@@ -2917,6 +3006,9 @@ fetch_mode = "file"
 [backend]
 web_filter_provider = "cheap"
 web_filter_model = "qwen3-4b"
+decision_provider_id = "cheap"
+decision_model = "d1-2B"
+decision_threshold = 0.4
 
 [providers.cheap]
 provider = "openai_compat"
@@ -2932,6 +3024,9 @@ stop_sequences = []
         assert_eq!(config.web_filter_provider_id().as_deref(), Some("cheap"));
         assert_eq!(config.web_filter_model().as_deref(), Some("qwen3-4b"));
         assert!(config.title_provider_id().is_none());
+        assert_eq!(config.decision_provider_id().as_deref(), Some("cheap"));
+        assert_eq!(config.decision_model().as_deref(), Some("d1-2B"));
+        assert_eq!(config.decision_threshold(), Some(0.4));
     }
 
     #[test]
@@ -2945,6 +3040,9 @@ active_provider = "main"
         .unwrap();
         assert!(config.web_filter_provider_id().is_none());
         assert!(config.web_filter_model().is_none());
+        assert!(config.decision_provider_id().is_none());
+        assert!(config.decision_model().is_none());
+        assert!(config.decision_threshold().is_none());
     }
 }
 

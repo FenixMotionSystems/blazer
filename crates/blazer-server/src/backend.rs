@@ -87,9 +87,25 @@ fn fill_metadata_gaps(
     config: &mut LlmConfig,
     candidates: &[DirectProviderCatalogEntry],
 ) {
-    let entry = select_catalog_enrichment(provider_id, &config.base_url, candidates).cloned();
+    fill_metadata_gaps_indexed(
+        provider_id,
+        config,
+        &blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(candidates.to_vec())),
+    );
+}
+
+/// [`fill_metadata_gaps`] with a catalogue whose origin index is already built.
+/// The refresh path runs this once per provider per refresh, and rebuilding
+/// the index inside it multiplied that by the catalogue size.
+fn fill_metadata_gaps_indexed(
+    provider_id: &str,
+    config: &mut LlmConfig,
+    catalog: &blazer_common::models_dev::IndexedCatalog,
+) {
+    let entry =
+        select_catalog_enrichment(provider_id, &config.base_url, catalog.entries()).cloned();
     enrich_provider_metadata(config, entry);
-    enrich_provider_metadata_from_origins(config, candidates);
+    enrich_provider_metadata_from_origins(config, catalog);
     apply_model_overrides(config);
 }
 
@@ -146,8 +162,8 @@ fn apply_model_overrides(config: &mut LlmConfig) {
 /// asks). Not the merged `load_direct_provider_catalog`: a cloud/user
 /// provider of the same id has already shadowed the models.dev entry with its
 /// empty maps, so a merged lookup returns our own gap.
-fn models_dev_candidates() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
-    blazer_common::cost::models_dev_entries()
+fn models_dev_candidates() -> std::sync::Arc<blazer_common::models_dev::IndexedCatalog> {
+    blazer_common::cost::models_dev_catalog()
 }
 
 /// Fill per-model metadata gaps using each model's ORIGIN elsewhere in the
@@ -165,7 +181,7 @@ fn models_dev_candidates() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
 /// charge whatever it wants for weights it did not train.
 fn enrich_provider_metadata_from_origins(
     config: &mut LlmConfig,
-    catalog: &[DirectProviderCatalogEntry],
+    catalog: &blazer_common::models_dev::IndexedCatalog,
 ) {
     let mut models = config.models.clone();
     if let Some(active) = config.model_name.as_deref() {
@@ -185,7 +201,7 @@ fn enrich_provider_metadata_from_origins(
         {
             continue;
         }
-        let Some(meta) = blazer_common::models_dev::origin_model_metadata(&model, catalog) else {
+        let Some(meta) = catalog.origin_metadata(&model) else {
             continue;
         };
         if !config.model_context_sizes.contains_key(&model) {
@@ -478,6 +494,17 @@ pub struct BackendProviderView {
     #[serde(default)]
     pub context_is_default: bool,
     pub chat_selectable: bool,
+    /// llama-server slots reserved for conversations, and the one for loose
+    /// work. Absent on every provider that reserved nothing, which is all of
+    /// them but a local endpoint set up on purpose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_slots: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_slot: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_cache_to_disk: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_cache_max_gb: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -511,6 +538,9 @@ pub struct BackendRoutesView {
     /// Dedicated embeddings (RAG) route. `None` when no embeddings provider is
     /// configured — embeddings has no chat fallback, so it can be absent.
     pub embeddings: Option<BackendRouteView>,
+    /// Dedicated decision (P4 auto-mode reviewer) route. `None` when no
+    /// decision provider is configured — the reviewer has no chat fallback.
+    pub decision: Option<BackendRouteView>,
 }
 
 pub fn chat_selectable_providers(
@@ -524,13 +554,20 @@ pub fn chat_selectable_providers(
             .embeddings
             .as_ref()
             .is_some_and(|e| p.id == e.provider_id);
+        let is_decision_only = routes
+            .decision
+            .as_ref()
+            .is_some_and(|d| p.id == d.provider_id);
         let is_used_elsewhere = p.id == routes.agent.provider_id
             || p.id == routes.fim.provider_id
             || p.id == routes.vision.provider_id
             || p.id == routes.oracle.provider_id;
 
-        p.chat_selectable =
-            !((is_ocr_only || is_title_only || is_embeddings_only) && !is_used_elsewhere);
+        p.chat_selectable = !((is_ocr_only
+            || is_title_only
+            || is_embeddings_only
+            || is_decision_only)
+            && !is_used_elsewhere);
     }
     providers
 }
@@ -554,14 +591,50 @@ pub struct BackendStateView {
     pub configured_ocr_provider_id: Option<String>,
     pub configured_title_provider_id: Option<String>,
     pub configured_web_filter_provider_id: Option<String>,
+    pub configured_decision_provider_id: Option<String>,
+    /// The reviewer's block threshold in force (`None` = the core default), so
+    /// a client judging with the server's route uses the same bar the server
+    /// does instead of its own fallback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_threshold: Option<f64>,
     pub configured_fim_model: Option<String>,
     pub configured_vision_model: Option<String>,
     pub configured_oracle_model: Option<String>,
     pub configured_ocr_model: Option<String>,
     pub configured_title_model: Option<String>,
     pub configured_web_filter_model: Option<String>,
+    pub configured_decision_model: Option<String>,
     pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
+    /// For every provider that reserved llama-server slots: who holds each one,
+    /// how many wait and what the disk cache takes. Empty for everything else,
+    /// so a server with no local slots reports exactly what it did before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_slots: Vec<LocalSlotsView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSlotsView {
+    pub provider_id: String,
+    #[serde(flatten)]
+    pub slots: crate::slots::SlotSchedulerView,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetLocalSlotsRequest {
+    pub provider_id: String,
+    /// The slots reserved for conversations. Absent or empty → none, which is
+    /// "behave as before".
+    #[serde(default)]
+    pub agent_slots: Option<Vec<u32>>,
+    #[serde(default)]
+    pub aux_slot: Option<u32>,
+    #[serde(default)]
+    pub slot_cache_to_disk: Option<bool>,
+    #[serde(default)]
+    pub slot_cache_max_gb: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -704,6 +777,8 @@ pub struct UpdateBackendRoutesRequest {
     #[serde(default)]
     pub web_filter_provider_id: Option<String>,
     #[serde(default)]
+    pub decision_provider_id: Option<String>,
+    #[serde(default)]
     pub fim_model: Option<String>,
     #[serde(default)]
     pub vision_model: Option<String>,
@@ -715,10 +790,22 @@ pub struct UpdateBackendRoutesRequest {
     pub title_model: Option<String>,
     #[serde(default)]
     pub web_filter_model: Option<String>,
+    #[serde(default)]
+    pub decision_model: Option<String>,
+    /// Block threshold for the `auto`-mode reviewer (P4): a `noul` answer above
+    /// this blocks the action. `None` leaves the current one; `Some(x)` sets it,
+    /// and it is persisted in `routes.json` like the route it belongs to.
+    #[serde(default)]
+    pub decision_threshold: Option<f64>,
 }
 
 pub struct BackendManager {
     providers: RwLock<BTreeMap<String, RuntimeProvider>>,
+    /// One slot scheduler per provider that reserved llama-server slots, kept
+    /// for the LIFE of the manager and not rebuilt per request: the whole
+    /// point is that a conversation's next turn finds the slot its cache is
+    /// in, and a scheduler created per request would forget everything.
+    slot_schedulers: RwLock<BTreeMap<String, Arc<crate::slots::SlotScheduler>>>,
     /// Clients built for a (provider, model) pair other than the provider's
     /// configured one. Kept so a per-request model does not pay for a fresh
     /// connection pool on every turn.
@@ -730,12 +817,15 @@ pub struct BackendManager {
     ocr_provider_id: RwLock<Option<String>>,
     title_provider_id: RwLock<Option<String>>,
     web_filter_provider_id: RwLock<Option<String>>,
+    decision_provider_id: RwLock<Option<String>>,
     fim_model: RwLock<Option<String>>,
     vision_model: RwLock<Option<String>>,
     oracle_model: RwLock<Option<String>>,
     ocr_model: RwLock<Option<String>>,
     title_model: RwLock<Option<String>>,
     web_filter_model: RwLock<Option<String>>,
+    decision_model: RwLock<Option<String>>,
+    decision_threshold: RwLock<Option<f64>>,
     embeddings_provider_id: RwLock<Option<String>>,
     embeddings_model: RwLock<Option<String>>,
     configured_provider_ids: RwLock<HashSet<String>>,
@@ -776,6 +866,7 @@ impl BackendManager {
         configured_provider_ids.extend(config.ocr_provider_id());
         configured_provider_ids.extend(config.title_provider_id());
         configured_provider_ids.extend(config.web_filter_provider_id());
+        configured_provider_ids.extend(config.decision_provider_id());
         let auth_namespaces = config.auth_namespaces();
         let auth_primary_namespace = config
             .backend
@@ -846,6 +937,12 @@ impl BackendManager {
                     .clone()
                     .or_else(|| config.web_filter_provider_id()),
             ),
+            decision_provider_id: RwLock::new(
+                stored_routes
+                    .decision_provider_id
+                    .clone()
+                    .or_else(|| config.decision_provider_id()),
+            ),
             fim_model: RwLock::new(
                 stored_routes
                     .fim_model
@@ -882,6 +979,17 @@ impl BackendManager {
                     .clone()
                     .or_else(|| config.web_filter_model()),
             ),
+            decision_model: RwLock::new(
+                stored_routes
+                    .decision_model
+                    .clone()
+                    .or_else(|| config.decision_model()),
+            ),
+            decision_threshold: RwLock::new(
+                stored_routes
+                    .decision_threshold
+                    .or_else(|| config.decision_threshold()),
+            ),
             // Embeddings (RAG) route comes from the writable routes store only —
             // an embeddings endpoint is a distinct service from the chat LLM and
             // is not assumed from config.toml.
@@ -895,6 +1003,7 @@ impl BackendManager {
             source_config: config.clone(),
             providers_stamp: RwLock::new(providers_file_stamp()),
             reload_gate: tokio::sync::Mutex::new(()),
+            slot_schedulers: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -1003,7 +1112,7 @@ impl BackendManager {
         // 16k default. PrimaLabs and friends have no models.dev entry for the
         // PROVIDER, but its MODELS usually are catalogued elsewhere; the origin
         // pass covers that. Gap-fill only — never overrides values the user set.
-        fill_metadata_gaps(provider_id, &mut config, &models_dev_candidates());
+        fill_metadata_gaps_indexed(provider_id, &mut config, &models_dev_candidates());
         if config.resolved_api_key().is_none() {
             if let Some(key) = resolve_provider_api_key(auth_namespaces, provider_id) {
                 config.api_key = Some(key);
@@ -1296,6 +1405,95 @@ impl BackendManager {
     /// back to the active provider used to send a session's turn to a
     /// different upstream, silently. The fallback is only for a request that
     /// names nothing.
+    /// A copy of every provider's configuration, for the read-only questions
+    /// (which endpoint to probe, what its slots look like) that are not about a
+    /// handle.
+    pub async fn providers_snapshot(&self) -> BTreeMap<String, LlmConfig> {
+        self.providers
+            .read()
+            .await
+            .iter()
+            .map(|(id, runtime)| (id.clone(), runtime.config.clone()))
+            .collect()
+    }
+
+    /// The slot scheduler for a provider, created on first use and kept for the
+    /// life of the manager.
+    ///
+    /// It has to be the SAME scheduler across requests and across surfaces (the
+    /// relay, the web chat, the coder): the only thing it holds is which
+    /// conversation is in which slot, and a fresh one per request would forget
+    /// exactly that. `None` when the provider reserved no slots.
+    pub async fn slot_scheduler(
+        &self,
+        provider_id: &str,
+        config: &LlmConfig,
+    ) -> Option<Arc<crate::slots::SlotScheduler>> {
+        let slots = crate::slots::SlotConfig::new(config.agent_slots.clone(), config.aux_slot)
+            .with_disk_cache(config.slot_cache_to_disk, config.slot_cache_max_gb);
+        if slots.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self.slot_schedulers.read().await.get(provider_id) {
+            return Some(Arc::clone(existing));
+        }
+        let mut schedulers = self.slot_schedulers.write().await;
+        let scheduler = schedulers
+            .entry(provider_id.to_string())
+            .or_insert_with(|| crate::slots::SlotScheduler::new(provider_id, slots));
+        Some(Arc::clone(scheduler))
+    }
+
+    /// Every provider that reserved slots, with who holds each one: what
+    /// `GET /api/backend` reports so a person can see the model's slots.
+    ///
+    /// Read from the CONFIGURATION, not from the scheduler map: a provider
+    /// whose slots were just declared must show up before its first request
+    /// creates a scheduler, and one whose slots were removed must disappear
+    /// even though its old scheduler is still known.
+    pub async fn slot_views(&self) -> Vec<(String, crate::slots::SlotSchedulerView)> {
+        let schedulers = self.slot_schedulers.read().await;
+        let mut views: Vec<(String, crate::slots::SlotSchedulerView)> = self
+            .providers_snapshot()
+            .await
+            .into_iter()
+            .filter_map(|(id, config)| {
+                let slots =
+                    crate::slots::SlotConfig::new(config.agent_slots.clone(), config.aux_slot)
+                        .with_disk_cache(config.slot_cache_to_disk, config.slot_cache_max_gb);
+                if slots.is_empty() {
+                    return None;
+                }
+                // Holding a conversation in a slot exists only after a request
+                // went through: with no scheduler yet, every slot is free and
+                // nothing waits, which is exactly the truth.
+                let view = match schedulers.get(&id) {
+                    Some(scheduler) => scheduler.view(),
+                    None => crate::slots::SlotSchedulerView {
+                        agent_slots: slots.agent_slots.clone(),
+                        aux_slot: slots.aux_slot,
+                        slots: slots
+                            .agent_slots
+                            .iter()
+                            .map(|slot| crate::slots::SlotView {
+                                slot: *slot,
+                                session: None,
+                                busy: false,
+                            })
+                            .collect(),
+                        waiting: 0,
+                        waiting_sessions: Vec::new(),
+                        cache_to_disk: slots.cache_to_disk,
+                        cache_bytes: 0,
+                    },
+                };
+                Some((id, view))
+            })
+            .collect();
+        views.sort_by(|a, b| a.0.cmp(&b.0));
+        views
+    }
+
     pub async fn provider_handle_for_request(
         &self,
         provider_id: Option<&str>,
@@ -1429,6 +1627,37 @@ impl BackendManager {
         self.web_filter_provider_id.read().await.is_some()
     }
 
+    /// Resolve the provider used by the `auto`-mode decision model (P4).
+    /// Unlike title/OCR this has NO fallback to the active provider: the
+    /// reviewer must be a cheap dedicated model, and judging risk with the chat
+    /// model would silently change the cost and latency the design assumes.
+    /// No route configured means "no reviewer", not "review with what is up".
+    pub async fn decision_provider_handle(&self) -> Result<BackendProviderHandle> {
+        let configured = self.decision_provider_id.read().await.clone();
+        let resolved = configured.ok_or_else(|| anyhow!("no decision provider configured"))?;
+        let model = self.decision_model.read().await.clone();
+        let providers = self.providers.read().await;
+        let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
+        if let Some(model) = model.filter(|m| !m.is_empty()) {
+            handle.config.model_name = Some(model);
+        }
+        Ok(handle)
+    }
+
+    /// True when a decision route is configured (as opposed to there being no
+    /// reviewer at all). Embeddings-like: no fallback, so this doubles as
+    /// "the workload exists".
+    pub async fn has_decision_provider(&self) -> bool {
+        self.decision_provider_id.read().await.is_some()
+    }
+
+    /// The reviewer's block threshold as currently configured (the last routes
+    /// update, else `decision_threshold` from the config/`routes.json`). `None`
+    /// means the caller falls back to `DEFAULT_BLOCK_THRESHOLD`.
+    pub async fn decision_threshold(&self) -> Option<f64> {
+        *self.decision_threshold.read().await
+    }
+
     /// True when a dedicated OCR provider is configured (as opposed to OCR
     /// falling back to the vision/active provider). Read-only configuration
     /// access for health reporting — resolution is unchanged.
@@ -1457,63 +1686,76 @@ impl BackendManager {
         let configured_ocr_provider_id = self.ocr_provider_id.read().await.clone();
         let configured_title_provider_id = self.title_provider_id.read().await.clone();
         let configured_web_filter_provider_id = self.web_filter_provider_id.read().await.clone();
+        let configured_decision_provider_id = self.decision_provider_id.read().await.clone();
         let configured_fim_model = self.fim_model.read().await.clone();
         let configured_vision_model = self.vision_model.read().await.clone();
         let configured_oracle_model = self.oracle_model.read().await.clone();
         let configured_ocr_model = self.ocr_model.read().await.clone();
         let configured_title_model = self.title_model.read().await.clone();
         let configured_web_filter_model = self.web_filter_model.read().await.clone();
+        let configured_decision_model = self.decision_model.read().await.clone();
 
         let views = providers
             .iter()
-            .map(|(id, runtime)| BackendProviderView {
-                id: id.clone(),
-                label: runtime.config.display_name(id),
-                provider: runtime.config.provider.clone(),
-                source: runtime.config.source.clone(),
-                base_url: runtime.config.base_url.clone(),
-                active_model: runtime.config.model_name.clone(),
-                models: runtime.config.advertised_models(),
-                chat_models: runtime.config.chat_models(id),
-                model_types: runtime.config.model_types(id),
-                context_size: runtime.config.context_size_for_active_model(),
-                model_context_sizes: runtime.config.model_context_sizes.clone(),
-                model_output_tokens: runtime.config.model_output_tokens.clone(),
-                model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
-                model_effort_values: runtime.config.model_effort_values(),
-                vision_supported: runtime.config.vision_supported_for_active_model(),
-                vision_capable: runtime.config.any_model_supports_vision(),
-                model_metadata_source: runtime.config.model_metadata_source.clone(),
-                model_capabilities: runtime.config.model_capabilities(),
-                model_pricing: blazer_common::ledger::model_costs(
-                    id,
-                    &runtime.config.advertised_models(),
-                )
-                .into_iter()
-                .map(|(model, cost)| {
-                    (
-                        model,
-                        ModelPriceView {
-                            input: cost.input,
-                            output: cost.output,
-                        },
+            .map(|(id, runtime)| {
+                let (model_types, chat_models) = runtime.config.model_types_and_chat_models(id);
+                BackendProviderView {
+                    id: id.clone(),
+                    label: runtime.config.display_name(id),
+                    provider: runtime.config.provider.clone(),
+                    source: runtime.config.source.clone(),
+                    base_url: runtime.config.base_url.clone(),
+                    active_model: runtime.config.model_name.clone(),
+                    models: runtime.config.advertised_models(),
+                    chat_models,
+                    model_types,
+                    context_size: runtime.config.context_size_for_active_model(),
+                    model_context_sizes: runtime.config.model_context_sizes.clone(),
+                    model_output_tokens: runtime.config.model_output_tokens.clone(),
+                    model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
+                    model_effort_values: runtime.config.model_effort_values(),
+                    vision_supported: runtime.config.vision_supported_for_active_model(),
+                    vision_capable: runtime.config.any_model_supports_vision(),
+                    model_metadata_source: runtime.config.model_metadata_source.clone(),
+                    model_capabilities: runtime.config.model_capabilities(),
+                    model_pricing: blazer_common::ledger::model_costs(
+                        id,
+                        &runtime.config.advertised_models(),
                     )
-                })
-                .collect(),
-                api_key_configured: runtime.config.resolved_api_key().is_some(),
-                api_key_env: runtime.config.api_key_env.clone(),
-                configured: configured_ids.contains(id),
-                context_is_default: {
-                    let model = runtime.config.model_name.clone().unwrap_or_default();
-                    runtime
-                        .config
-                        .model_context_sizes
-                        .get(&model)
-                        .copied()
-                        .filter(|v| *v > 0)
-                        .is_none()
-                },
-                chat_selectable: true,
+                    .into_iter()
+                    .map(|(model, cost)| {
+                        (
+                            model,
+                            ModelPriceView {
+                                input: cost.input,
+                                output: cost.output,
+                            },
+                        )
+                    })
+                    .collect(),
+                    api_key_configured: runtime.config.resolved_api_key().is_some(),
+                    api_key_env: runtime.config.api_key_env.clone(),
+                    configured: configured_ids.contains(id),
+                    context_is_default: {
+                        let model = runtime.config.model_name.clone().unwrap_or_default();
+                        runtime
+                            .config
+                            .model_context_sizes
+                            .get(&model)
+                            .copied()
+                            .filter(|v| *v > 0)
+                            .is_none()
+                    },
+                    chat_selectable: true,
+                    agent_slots: runtime.config.agent_slots.clone(),
+                    aux_slot: runtime.config.aux_slot,
+                    // Only a provider that reserved slots has a cache policy to
+                    // show; for the rest, absent keeps the field out of the JSON.
+                    slot_cache_to_disk: (!runtime.config.agent_slots.is_empty()
+                        || runtime.config.aux_slot.is_some())
+                    .then_some(runtime.config.slot_cache_to_disk),
+                    slot_cache_max_gb: runtime.config.slot_cache_max_gb,
+                }
             })
             .collect();
 
@@ -1538,6 +1780,10 @@ impl BackendManager {
         // Embeddings has no chat fallback: absent when unconfigured.
         let configured_embeddings_provider_id = self.embeddings_provider_id.read().await.clone();
         let embeddings_handle = self.embeddings_provider_handle().await.ok();
+        // The decision route (P4 reviewer) has no fallback either: absent when
+        // unconfigured, and a broken one leaves the row out while the
+        // capabilities view reports the error on its own.
+        let decision_handle = self.decision_provider_handle().await.ok();
 
         let routes_view = BackendRoutesView {
             agent: Self::route_view("agent", None, &routes.agent),
@@ -1561,6 +1807,9 @@ impl BackendManager {
             embeddings: embeddings_handle.as_ref().map(|h| {
                 Self::route_view("embeddings", configured_embeddings_provider_id.clone(), h)
             }),
+            decision: decision_handle.as_ref().map(|h| {
+                Self::route_view("decision", configured_decision_provider_id.clone(), h)
+            }),
         };
         let views = chat_selectable_providers(views, &routes_view);
 
@@ -1579,14 +1828,23 @@ impl BackendManager {
             configured_ocr_provider_id,
             configured_title_provider_id,
             configured_web_filter_provider_id,
+            configured_decision_provider_id,
             configured_fim_model,
             configured_vision_model,
             configured_oracle_model,
             configured_ocr_model,
             configured_title_model,
             configured_web_filter_model,
+            configured_decision_model,
+            decision_threshold: *self.decision_threshold.read().await,
             routes: routes_view,
             providers: views,
+            local_slots: self
+                .slot_views()
+                .await
+                .into_iter()
+                .map(|(provider_id, slots)| LocalSlotsView { provider_id, slots })
+                .collect(),
         })
     }
 
@@ -1674,6 +1932,49 @@ impl BackendManager {
         all
     }
 
+    /// Ask every CONFIGURED provider for its live model list, one at a time.
+    ///
+    /// `refresh_models` keeps what it fetches in memory only; `providers.json`
+    /// holds just the configured models. So after every restart a provider
+    /// showed only those (Mistral: `codestral-2508`, without the DeepSeek it
+    /// also serves) until someone opened the web picker — and agents started
+    /// through the MCP could not pick the rest (Javiju, 27-11). This runs once
+    /// at startup, off the startup path. A provider that is down or slow costs
+    /// at most `per_provider` and does not hold up the others.
+    ///
+    /// "Configured" is `configured_provider_ids`, not the keys of `providers`:
+    /// that map also carries every models.dev entry the catalogue knows, and
+    /// asking all ~300 of them costs about a second each over the network —
+    /// with no key for most, and nothing to learn for the ones the catalogue
+    /// already describes in full. That fan-out is what left this step running
+    /// for half an hour (28-11).
+    /// Returns how many providers answered.
+    pub async fn refresh_all_models(&self, per_provider: std::time::Duration) -> usize {
+        let configured = self.configured_provider_ids.read().await.clone();
+        let ids: Vec<String> = self
+            .providers
+            .read()
+            .await
+            .keys()
+            .filter(|id| configured.contains(*id))
+            .cloned()
+            .collect();
+        let mut refreshed = 0;
+        for provider_id in ids {
+            let request = RefreshModelsRequest {
+                provider_id: provider_id.clone(),
+            };
+            match tokio::time::timeout(per_provider, self.refresh_models(request)).await {
+                Ok(Ok(_)) => refreshed += 1,
+                Ok(Err(error)) => {
+                    tracing::warn!(provider = %provider_id, %error, "startup model refresh failed")
+                }
+                Err(_) => tracing::warn!(provider = %provider_id, "startup model refresh timed out"),
+            }
+        }
+        refreshed
+    }
+
     pub async fn refresh_models(&self, request: RefreshModelsRequest) -> Result<BackendStateView> {
         let provider_id = request.provider_id.trim().to_string();
         if provider_id.is_empty() {
@@ -1704,7 +2005,7 @@ impl BackendManager {
                 fetched_models,
                 &runtime.config.removed_models,
             );
-            fill_metadata_gaps(&provider_id, &mut runtime.config, &models_dev_candidates());
+            fill_metadata_gaps_indexed(&provider_id, &mut runtime.config, &models_dev_candidates());
             apply_published_metadata(&mut runtime.config, &published);
         }
 
@@ -1851,6 +2152,7 @@ impl BackendManager {
         let current_ocr_provider_id = self.ocr_provider_id.read().await.clone();
         let current_title_provider_id = self.title_provider_id.read().await.clone();
         let current_web_filter_provider_id = self.web_filter_provider_id.read().await.clone();
+        let current_decision_provider_id = self.decision_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
         let next_active_provider_id = match request.active_provider_id {
@@ -1957,6 +2259,21 @@ impl BackendManager {
             None => current_web_filter_provider_id,
         };
 
+        let next_decision_provider_id = match request.decision_provider_id {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if !providers.contains_key(&trimmed) {
+                        return Err(anyhow!("provider '{}' is not configured", trimmed));
+                    }
+                    Some(trimmed)
+                }
+            }
+            None => current_decision_provider_id,
+        };
+
         drop(providers);
 
         if let Some(active_provider_id) = next_active_provider_id {
@@ -1968,6 +2285,7 @@ impl BackendManager {
         *self.ocr_provider_id.write().await = next_ocr_provider_id;
         *self.title_provider_id.write().await = next_title_provider_id;
         *self.web_filter_provider_id.write().await = next_web_filter_provider_id;
+        *self.decision_provider_id.write().await = next_decision_provider_id;
 
         // Apply per-workload model overrides.
         // Some("") means clear (None), Some("value") means set, None means leave unchanged.
@@ -1995,6 +2313,16 @@ impl BackendManager {
             let trimmed = value.trim().to_string();
             *self.web_filter_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
         }
+        if let Some(value) = request.decision_model {
+            let trimmed = value.trim().to_string();
+            *self.decision_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        // Some(x) sets the reviewer's block threshold; None leaves it. Unlike
+        // the routes there is no "clear" shape for a float, and clearing would
+        // mean the same as setting the default. Persisted with the route below.
+        if let Some(value) = request.decision_threshold {
+            *self.decision_threshold.write().await = Some(value);
+        }
 
         // Persist the updated routes to the writable store so they survive restarts.
         self.persist_routes().await;
@@ -2013,12 +2341,15 @@ impl BackendManager {
                 ocr_provider_id: self.ocr_provider_id.read().await.clone(),
                 title_provider_id: self.title_provider_id.read().await.clone(),
                 web_filter_provider_id: self.web_filter_provider_id.read().await.clone(),
+                decision_provider_id: self.decision_provider_id.read().await.clone(),
                 fim_model: self.fim_model.read().await.clone(),
                 vision_model: self.vision_model.read().await.clone(),
                 oracle_model: self.oracle_model.read().await.clone(),
                 ocr_model: self.ocr_model.read().await.clone(),
                 title_model: self.title_model.read().await.clone(),
                 web_filter_model: self.web_filter_model.read().await.clone(),
+                decision_model: self.decision_model.read().await.clone(),
+                decision_threshold: *self.decision_threshold.read().await,
                 embeddings_provider_id: self.embeddings_provider_id.read().await.clone(),
                 embeddings_model: self.embeddings_model.read().await.clone(),
             };
@@ -2227,6 +2558,10 @@ impl BackendManager {
                 top_p: None,
                 stop_sequences: Vec::new(),
                 max_request_image_bytes: None,
+                agent_slots: Vec::new(),
+                aux_slot: None,
+                slot_cache_to_disk: false,
+                slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
@@ -2279,6 +2614,10 @@ impl BackendManager {
                 top_p: None,
                 stop_sequences: Vec::new(),
                 max_request_image_bytes: None,
+                agent_slots: Vec::new(),
+                aux_slot: None,
+                slot_cache_to_disk: false,
+                slot_cache_max_gb: None,
                 model_temperatures: BTreeMap::new(),
                 model_top_p: BTreeMap::new(),
                 model_stop_sequences: BTreeMap::new(),
@@ -2428,6 +2767,7 @@ impl BackendManager {
                 (&self.ocr_provider_id, &self.ocr_model),
                 (&self.title_provider_id, &self.title_model),
                 (&self.web_filter_provider_id, &self.web_filter_model),
+                (&self.decision_provider_id, &self.decision_model),
                 (&self.embeddings_provider_id, &self.embeddings_model),
             ] {
                 let mut r = role.write().await;
@@ -2514,6 +2854,55 @@ impl BackendManager {
         {
             let mut providers = self.providers.write().await;
             providers.insert(provider_id.to_string(), runtime);
+        }
+        self.note_providers_file_written().await;
+
+        self.snapshot().await
+    }
+
+    /// Save a provider's llama-server slot settings (which slots exist, what
+    /// goes on the aux one, whether caches are kept on disk and how much).
+    ///
+    /// Persisted like any other provider field, and the runtime is rebuilt so
+    /// the scheduler is created (or dropped) on the next request instead of on
+    /// the next restart. The scheduler of a provider whose slots changed is
+    /// FORGOTTEN on purpose: it holds which conversation sat in which slot, and
+    /// after the slot layout changes those holdings describe a server that no
+    /// longer exists.
+    pub async fn set_local_slots(
+        &self,
+        request: SetLocalSlotsRequest,
+    ) -> Result<BackendStateView> {
+        let provider_id = request.provider_id.trim().to_string();
+        if provider_id.is_empty() {
+            return Err(anyhow!("providerId is required"));
+        }
+        let mut config = {
+            let providers = self.providers.read().await;
+            providers
+                .get(&provider_id)
+                .map(|runtime| runtime.config.clone())
+                .ok_or_else(|| anyhow!("provider '{provider_id}' is not found"))?
+        };
+        let slots = request.agent_slots.unwrap_or_default();
+        if let (Some(aux), true) = (request.aux_slot, !slots.is_empty()) {
+            if slots.contains(&aux) {
+                return Err(anyhow!(
+                    "slot {aux} cannot be both an agent slot and the aux slot"
+                ));
+            }
+        }
+        config.agent_slots = slots;
+        config.aux_slot = request.aux_slot;
+        config.slot_cache_to_disk = request.slot_cache_to_disk.unwrap_or(false);
+        config.slot_cache_max_gb = request.slot_cache_max_gb.filter(|gb| *gb > 0);
+
+        persist_provider_config(&provider_id, &config)?;
+        self.slot_schedulers.write().await.remove(&provider_id);
+        let runtime = Self::build_runtime_provider(&provider_id, config, &self.auth_namespaces)?;
+        {
+            let mut providers = self.providers.write().await;
+            providers.insert(provider_id.clone(), runtime);
         }
         self.note_providers_file_written().await;
 
@@ -2859,6 +3248,10 @@ fn catalog_entry_from_config(id: &str, config: &LlmConfig) -> DirectProviderCata
         // is exactly what silently wiped `model_context_sizes` et al. here
         // before (see `set_model_context_persists_sibling_fields_and_survives_restart`).
         max_request_image_bytes: config.max_request_image_bytes,
+        agent_slots: config.agent_slots.clone(),
+        aux_slot: config.aux_slot,
+        slot_cache_to_disk: Some(config.slot_cache_to_disk),
+        slot_cache_max_gb: config.slot_cache_max_gb,
         model_temperatures: config.model_temperatures.clone(),
         model_top_p: config.model_top_p.clone(),
         model_stop_sequences: config.model_stop_sequences.clone(),
@@ -3041,6 +3434,14 @@ pub(crate) mod tests {
             models: vec![model.into()],
             ..LlmConfig::default()
         }
+    }
+
+    /// A slice catalogue with its origin index built, for the tests that hand a
+    /// catalogue straight to the enrichment passes.
+    fn indexed(
+        catalog: &[DirectProviderCatalogEntry],
+    ) -> blazer_common::models_dev::IndexedCatalog {
+        blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(catalog.to_vec()))
     }
 
     /// The relay resolves a provider on every single request. When several
@@ -3744,6 +4145,80 @@ pub(crate) mod tests {
         );
     }
 
+    /// After a restart only the configured models were known until someone
+    /// refreshed from the web (27-11). The startup refresh must bring the live
+    /// list of every provider that answers, and a dead one must not stop it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_startup_refresh_brings_every_live_model_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Ids no catalogue knows: the test is about the live list arriving, not
+        // about origin lookups (which walk the real models.dev cache).
+        let body = r#"{"object":"list","data":[{"id":"blazer-test-configured","object":"model"},{"id":"blazer-test-live-only","object":"model"}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                // One request per connection: a kept-alive socket would carry
+                // the next request (the price lookup) to a loop that no longer
+                // reads it.
+                let reply = if asked.starts_with("GET /v1/models") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-startup-refresh.json");
+        let auth_path = unique_temp_path("auth-startup-refresh.json");
+        let routes_path = unique_temp_path("routes-startup-refresh.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("test-live".into());
+        let mut live = local_provider("Live", "blazer-test-configured");
+        live.base_url = format!("http://{addr}/v1");
+        config.providers.insert("test-live".into(), live);
+        // Nothing listens on port 9: this one fails, the other still refreshes.
+        config
+            .providers
+            .insert("dead".into(), local_provider("Dead", "x"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let answered = manager
+            .refresh_all_models(std::time::Duration::from_secs(5))
+            .await;
+
+        assert_eq!(answered, 1);
+        let view = manager.snapshot().await.unwrap();
+        let models = &view
+            .providers
+            .iter()
+            .find(|p| p.id == "test-live")
+            .unwrap()
+            .models;
+        assert!(
+            models.iter().any(|m| m == "blazer-test-live-only"),
+            "the live list reached the provider: {models:?}"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
     #[tokio::test]
     async fn a_refresh_keeps_the_prices_the_provider_publishes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3906,7 +4381,7 @@ pub(crate) mod tests {
         assert!(cfg.model_context_sizes.is_empty());
 
         let catalog = blazer_common::models_dev::baked_snapshot();
-        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+        enrich_provider_metadata_from_origins(&mut cfg, &indexed(&catalog));
 
         let context = cfg
             .model_context_sizes
@@ -3949,7 +4424,7 @@ pub(crate) mod tests {
         cfg.vision_supported = true;
 
         let catalog = blazer_common::models_dev::baked_snapshot();
-        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+        enrich_provider_metadata_from_origins(&mut cfg, &indexed(&catalog));
 
         assert_eq!(
             cfg.model_vision_support
@@ -3974,7 +4449,7 @@ pub(crate) mod tests {
             .insert("primalabs-ai/MiMo-V2.6-Pro-RL".to_string(), 42);
 
         let catalog = blazer_common::models_dev::baked_snapshot();
-        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+        enrich_provider_metadata_from_origins(&mut cfg, &indexed(&catalog));
 
         assert_eq!(
             cfg.model_context_sizes.get("primalabs-ai/MiMo-V2.6-Pro-RL"),
@@ -4409,7 +4884,7 @@ pub(crate) mod tests {
         {
             let mut providers = manager.providers.write().await;
             let runtime = providers.get_mut(&entry.id).unwrap();
-            fill_metadata_gaps(&entry.id, &mut runtime.config, &models_dev_candidates());
+            fill_metadata_gaps_indexed(&entry.id, &mut runtime.config, &models_dev_candidates());
         }
         let after_refresh = manager.model_metadata(&entry.id, &model).await.unwrap();
         assert_eq!(after_refresh.metadata.context_size.value, Some(123_456));
@@ -4710,6 +5185,202 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(handle.config.max_request_image_bytes, Some(1_048_576));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The two files spell it differently and that is fine, as long as each is
+    /// consistent with itself: `providers.json` is camelCase (it is edited by
+    /// hand next to `baseUrl`), the server's TOML provider table is snake_case
+    /// like the rest of its keys (`first_byte_timeout_secs` next to it).
+    #[test]
+    fn the_provider_table_keeps_the_snake_case_spelling() {
+        let parsed: crate::config::LlmConfig = serde_json::from_value(serde_json::json!({
+            "base_url": "http://server:8080/v1",
+            "context_size": 350000,
+            "agent_slots": [0, 1],
+            "aux_slot": 2,
+            "slot_cache_to_disk": true,
+            "slot_cache_max_gb": 10,
+        }))
+        .expect("a hand-written provider table parses");
+        assert_eq!(parsed.agent_slots, vec![0, 1]);
+        assert_eq!(parsed.aux_slot, Some(2));
+        assert!(parsed.slot_cache_to_disk);
+        assert_eq!(parsed.slot_cache_max_gb, Some(10));
+    }
+
+    /// The exact JSON a person writes for aura's `local` provider, parsed the
+    /// way the server parses providers.json. The names are camelCase because
+    /// that file is edited by hand.
+    #[test]
+    fn the_slot_settings_are_written_in_camel_case_and_read_back() {
+        let path = unique_temp_path("providers-slots-json.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":[{"id":"local","baseUrl":"http://server:8080/v1","provider":"llamacpp",
+                "defaultModel":"inkling","contextSize":350000,
+                "agentSlots":[0,1],"auxSlot":2,"slotCacheToDisk":true,"slotCacheMaxGb":10}]}"#,
+        )
+        .unwrap();
+        let entries = blazer_common::providers_store::load_at(&path);
+        let local = entries.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(local.agent_slots, vec![0, 1]);
+        assert_eq!(local.aux_slot, Some(2));
+        assert_eq!(local.slot_cache_to_disk, Some(true));
+        assert_eq!(local.slot_cache_max_gb, Some(10));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn the_local_slot_settings_persist_and_survive_restart() {
+        // Slot positions are a property of the provider, like its endpoint:
+        // the machine that runs llama-server knows which slots exist, and the
+        // server must keep that knowledge across restarts (routes.json and
+        // providers.json are rewritten by unrelated saves all the time).
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-slots.json");
+        let auth_path = unique_temp_path("auth-slots.json");
+        let routes_path = unique_temp_path("routes-slots.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = local_provider("Local model", "ornith-1.0-35b");
+        provider.agent_slots = vec![0, 1];
+        provider.aux_slot = Some(2);
+        provider.slot_cache_to_disk = true;
+        provider.slot_cache_max_gb = Some(4);
+        config.providers.insert("local".into(), provider);
+
+        let manager = BackendManager::new(&config).unwrap();
+        // Any write path goes through persist_provider_config.
+        manager
+            .set_model_context("local", "ornith-1.0-35b", Some(262_144))
+            .await
+            .unwrap();
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(entry.agent_slots, vec![0, 1]);
+        assert_eq!(entry.aux_slot, Some(2));
+        assert_eq!(entry.slot_cache_to_disk, Some(true));
+        assert_eq!(entry.slot_cache_max_gb, Some(4));
+
+        // Restart from a config that does NOT carry the values: only the file
+        // can supply them.
+        let mut restarted_config = Config::default();
+        restarted_config.backend.active_provider = Some("local".into());
+        restarted_config.providers.insert(
+            "local".into(),
+            local_provider("Local model", "ornith-1.0-35b"),
+        );
+        let restarted = BackendManager::new(&restarted_config).unwrap();
+        let handle = restarted
+            .provider_handle_for("local", Some("ornith-1.0-35b"))
+            .await
+            .unwrap();
+        assert_eq!(handle.config.agent_slots, vec![0, 1]);
+        assert_eq!(handle.config.aux_slot, Some(2));
+        assert!(handle.config.slot_cache_to_disk);
+        assert_eq!(handle.config.slot_cache_max_gb, Some(4));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn slot_settings_are_saved_refused_when_nonsensical_and_dropped_on_change() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-set-slots.json");
+        let auth_path = unique_temp_path("auth-set-slots.json");
+        let routes_path = unique_temp_path("routes-set-slots.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local model", "ornith-1.0-35b"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        // The same number cannot be an agent slot and the aux slot: the request
+        // would have two meanings and llama.cpp one answer.
+        let refused = manager
+            .set_local_slots(SetLocalSlotsRequest {
+                provider_id: "local".into(),
+                agent_slots: Some(vec![0, 2]),
+                aux_slot: Some(2),
+                slot_cache_to_disk: Some(true),
+                slot_cache_max_gb: Some(4),
+            })
+            .await;
+        assert!(refused.is_err(), "an overlapping aux slot is refused");
+
+        let snapshot = manager
+            .set_local_slots(SetLocalSlotsRequest {
+                provider_id: "local".into(),
+                agent_slots: Some(vec![0, 1]),
+                aux_slot: Some(2),
+                slot_cache_to_disk: Some(true),
+                slot_cache_max_gb: Some(4),
+            })
+            .await
+            .unwrap();
+
+        // The view reports the slots that exist, so a person can see them.
+        let local = snapshot
+            .local_slots
+            .iter()
+            .find(|view| view.provider_id == "local")
+            .expect("the provider that reserved slots is reported");
+        assert_eq!(local.slots.agent_slots, vec![0, 1]);
+        assert_eq!(local.slots.aux_slot, Some(2));
+        assert!(local.slots.cache_to_disk);
+        assert_eq!(local.slots.slots.len(), 2, "one row per agent slot");
+
+        // Persisted like any other provider field.
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted.iter().find(|e| e.id == "local").unwrap();
+        assert_eq!(entry.agent_slots, vec![0, 1]);
+        assert_eq!(entry.aux_slot, Some(2));
+        assert_eq!(entry.slot_cache_to_disk, Some(true));
+        assert_eq!(entry.slot_cache_max_gb, Some(4));
+
+        // Changing the layout forgets the old bookkeeping: which conversation
+        // sat in slot 0 says nothing about a server with different slots.
+        let before = manager
+            .slot_scheduler("local", &manager.providers_snapshot().await["local"])
+            .await
+            .expect("slots are declared");
+        let _ = before.acquire(Some("conv-a"), blazer_common::llm::CallKind::Session, &tokio_util::sync::CancellationToken::new()).await;
+        manager
+            .set_local_slots(SetLocalSlotsRequest {
+                provider_id: "local".into(),
+                agent_slots: Some(vec![0, 1, 2]),
+                aux_slot: None,
+                slot_cache_to_disk: Some(false),
+                slot_cache_max_gb: None,
+            })
+            .await
+            .unwrap();
+        let after = manager
+            .slot_scheduler("local", &manager.providers_snapshot().await["local"])
+            .await
+            .expect("slots are still declared");
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "a new layout starts with an empty bookkeeping"
+        );
+        let (holders, _) = after.snapshot();
+        assert!(holders.is_empty(), "nothing carried over: {holders:?}");
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
@@ -5211,6 +5882,9 @@ pub(crate) mod tests {
                 ocr_model: None,
                 title_model: None,
                 web_filter_model: None,
+                decision_provider_id: None,
+                decision_model: None,
+                decision_threshold: None,
             })
             .await
             .unwrap();
@@ -5233,6 +5907,9 @@ pub(crate) mod tests {
                 ocr_model: None,
                 title_model: None,
                 web_filter_model: None,
+                decision_provider_id: None,
+                decision_model: None,
+                decision_threshold: None,
             })
             .await
             .unwrap();
@@ -5255,6 +5932,9 @@ pub(crate) mod tests {
                 ocr_model: None,
                 title_model: None,
                 web_filter_model: None,
+                decision_provider_id: None,
+                decision_model: None,
+                decision_threshold: None,
             })
             .await
             .is_err());
@@ -5336,6 +6016,9 @@ pub(crate) mod tests {
                 ocr_model: Some("glm-ocr".to_string()),
                 title_model: None,
                 web_filter_model: None,
+                decision_provider_id: None,
+                decision_model: None,
+                decision_threshold: None,
             })
             .await
             .unwrap();
@@ -5362,6 +6045,9 @@ pub(crate) mod tests {
                 ocr_model: Some("".to_string()),
                 title_model: None,
                 web_filter_model: None,
+                decision_provider_id: None,
+                decision_model: None,
+                decision_threshold: None,
             })
             .await
             .unwrap();
@@ -5398,7 +6084,8 @@ pub(crate) mod tests {
 
         let manager = BackendManager::new(&config).unwrap();
 
-        // Set vision, ocr, and title routes (title is the regression guard).
+        // Set vision, ocr, and title routes (title is the regression guard),
+        // plus the decision row of the P4 reviewer.
         manager
             .update_routes(UpdateBackendRoutesRequest {
                 active_provider_id: None,
@@ -5408,12 +6095,15 @@ pub(crate) mod tests {
                 ocr_provider_id: Some("beta".into()),
                 title_provider_id: Some("alpha".into()),
                 web_filter_provider_id: None,
+                decision_provider_id: Some("beta".into()),
                 fim_model: None,
                 vision_model: Some("glm-4.6v".into()),
                 oracle_model: None,
                 ocr_model: Some("glm-ocr".into()),
                 title_model: Some("gemma-title".into()),
                 web_filter_model: None,
+                decision_model: Some("d1-2B".into()),
+                decision_threshold: Some(0.6),
             })
             .await
             .unwrap();
@@ -5433,6 +6123,148 @@ pub(crate) mod tests {
         assert_eq!(view.configured_vision_model.as_deref(), Some("glm-4.6v"));
         assert_eq!(view.configured_ocr_model.as_deref(), Some("glm-ocr"));
         assert_eq!(view.configured_title_model.as_deref(), Some("gemma-title"));
+        assert_eq!(
+            view.configured_decision_provider_id.as_deref(),
+            Some("beta"),
+            "the decision row survives the restart"
+        );
+        assert_eq!(view.configured_decision_model.as_deref(), Some("d1-2B"));
+        let decision_row = view
+            .routes
+            .decision
+            .as_ref()
+            .expect("a configured decision route shows in the routes view");
+        assert_eq!(decision_row.provider_id, "beta");
+        assert_eq!(decision_row.model.as_deref(), Some("d1-2B"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The decision route (P4's auto-mode reviewer) has NO fallback to the
+    /// active provider: the reviewer must stay a cheap dedicated model, and an
+    /// absent route means "no reviewer", never "judge risk with the chat model".
+    #[tokio::test]
+    async fn decision_route_resolves_only_when_configured_and_has_no_fallback() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-decision-route.json");
+        let auth_path = unique_temp_path("auth-decision-route.json");
+        let routes_path = unique_temp_path("routes-decision-route.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("d1".into(), local_provider("D1", "d1-2B"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        assert!(!manager.has_decision_provider().await);
+        assert!(
+            manager.decision_provider_handle().await.is_err(),
+            "an unconfigured decision route must not fall back to the chat provider"
+        );
+        assert_eq!(manager.decision_threshold().await, None);
+
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                decision_provider_id: Some("d1".into()),
+                decision_model: Some("d1-2B-tuned".into()),
+                decision_threshold: Some(0.7),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(manager.has_decision_provider().await);
+        let handle = manager.decision_provider_handle().await.unwrap();
+        assert_eq!(handle.id, "d1");
+        assert_eq!(handle.config.model_name.as_deref(), Some("d1-2B-tuned"));
+        assert_eq!(manager.decision_threshold().await, Some(0.7));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The threshold is configuration the person can change from any surface, so
+    /// it must survive a restart like the route it belongs to — a value that
+    /// silently snapped back to the default would change what blocks the next
+    /// morning.
+    #[tokio::test]
+    async fn the_decision_threshold_survives_a_restart() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-decision-threshold.json");
+        let auth_path = unique_temp_path("auth-decision-threshold.json");
+        let routes_path = unique_temp_path("routes-decision-threshold.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("d1".into(), local_provider("D1", "d1-2B"));
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                decision_provider_id: Some("d1".into()),
+                decision_model: Some("d1-2B".into()),
+                decision_threshold: Some(0.65),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+
+        // A fresh manager reads the writable store, exactly as after a restart.
+        let restarted = BackendManager::new(&config).unwrap();
+        assert_eq!(restarted.decision_threshold().await, Some(0.65));
+        assert!(restarted.has_decision_provider().await);
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// A decision route naming a provider that does not exist is refused with
+    /// the same clear error as every other route — not silently accepted and
+    /// discovered later, per review, as a reviewer that fails closed.
+    #[tokio::test]
+    async fn update_routes_rejects_an_unknown_decision_provider() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-decision-ghost.json");
+        let auth_path = unique_temp_path("auth-decision-ghost.json");
+        let routes_path = unique_temp_path("routes-decision-ghost.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        let error = manager
+            .update_routes(UpdateBackendRoutesRequest {
+                decision_provider_id: Some("ghost".into()),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("ghost"),
+            "the error names the missing provider: {error}"
+        );
+        assert!(!manager.has_decision_provider().await);
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
@@ -5460,6 +6292,7 @@ pub(crate) mod tests {
             ocr: route_view("ocr-only-model"),
             title: route_view("title-only-model"),
             embeddings: Some(route_view("embeddings-only-model")),
+            decision: Some(route_view("decision-only-model")),
         };
 
         let make_provider = |id: &str| BackendProviderView {
@@ -5487,6 +6320,10 @@ pub(crate) mod tests {
             configured: true,
             context_is_default: true,
             chat_selectable: true,
+            agent_slots: Vec::new(),
+            aux_slot: None,
+            slot_cache_to_disk: None,
+            slot_cache_max_gb: None,
         };
 
         let providers = vec![
@@ -5494,6 +6331,7 @@ pub(crate) mod tests {
             make_provider("ocr-only-model"),
             make_provider("title-only-model"),
             make_provider("embeddings-only-model"),
+            make_provider("decision-only-model"),
             make_provider("unused-model"),
         ];
 
@@ -5513,6 +6351,13 @@ pub(crate) mod tests {
             .find(|p| p.id == "embeddings-only-model")
             .unwrap();
         assert!(!embeddings_only.chat_selectable);
+
+        // A decision (reviewer) model is not a chat model either.
+        let decision_only = result
+            .iter()
+            .find(|p| p.id == "decision-only-model")
+            .unwrap();
+        assert!(!decision_only.chat_selectable);
 
         let unused = result.iter().find(|p| p.id == "unused-model").unwrap();
         assert!(unused.chat_selectable);

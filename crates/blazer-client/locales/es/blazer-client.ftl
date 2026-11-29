@@ -21,11 +21,16 @@ status-starting = Starting
 status-ready = Listo
 status-connected = Conectado
 status-generating = Generando…
+status-queued-local = En cola por el modelo local
 status-reasoning = Razonando…
 status-subagent-done = Subagente terminado
 status-subagent-failed = Subagente caído
 status-error = Error
 status-offline = Modo offline activo
+
+# /status: ¿lleva revisor el modo auto y cuántos bloqueos acumula la sesión?
+status-auto-reviewer = Revisor del modo auto: sí ({ $model }) · bloqueos de la sesión: { $blocks }
+status-auto-reviewer-none = Revisor del modo auto: no · bloqueos de la sesión: { $blocks }
 # P11 — anuncio temprano del nombre de la tool: el modelo está
 # escribiendo un tool_call pero la petición completa aún no llega. La
 # status bar muestra "Preparando swarm_spawn…" para que el usuario
@@ -1107,12 +1112,12 @@ help-cmd-mode-summary = Cambiar modo o abrir el picker de modos.
 help-cmd-mode-detail = Cambia el modo de permisos del agente: chat, ask, edit, auto o plan. Sin argumentos abre el selector de modos. El modo actual afecta qué tools requieren aprobación.
 
 help-cmd-model-title = /model, /lm
-help-cmd-model-summary = Cambiar el modelo LLM en caliente.
+help-cmd-model-summary = Cambiar el modelo de esta sesión en caliente (las demás sesiones no cambian).
 help-cmd-model-detail = Abre un selector filtrable de modelos para cambiar el modelo LLM activo sin reiniciar.\n`/model` es además la familia de todo lo que toca a la ventana del modelo: `/model models`, `/model effort`, `/model context`, `/model maxoutput`, `/model toolmode` y `/model generation` hacen exactamente lo mismo que sus atajos sueltos (`/models`, `/effort`, `/context`, `/maxoutput`, `/toolmode`, `/gen`).
 
 help-cmd-effort-title = /effort, /e
 help-cmd-effort-summary = Ver/cambiar nivel de esfuerzo de razonamiento.
-help-cmd-effort-detail = Controla la profundidad del razonamiento: auto, minimal, low, medium, high, max. Mayor esfuerzo usa más tokens pero produce mejor razonamiento.
+help-cmd-effort-detail = Controla la profundidad del razonamiento. El selector enseña solo los niveles que admite el modelo de esta sesión (la escala completa es none, minimal, low, medium, high, xhigh, max; «Default» deja el del proveedor). Mayor esfuerzo usa más tokens y tarda más, pero razona mejor.
 
 help-cmd-generation-title = /generation, /gen
 help-cmd-generation-summary = Niveles de generación de imagen y vídeo (Ember, Bolt, Blaze).
@@ -1123,7 +1128,7 @@ help-cmd-search-summary = Ver los proveedores de búsqueda web y elegir su nivel
 help-cmd-search-detail = Sin argumentos muestra la cadena en el orden en que se gasta, con qué proveedor tiene clave y qué nivel usa. `/search <proveedor> <nivel>` lo cambia — por ejemplo `/search parallel turbo`. El nivel es dinero: en Parallel, turbo cuesta la quinta parte que advanced. Requiere modo servidor, porque en ese modo la búsqueda la ejecuta el servidor y su ajuste es el que manda.
 
 help-cmd-provider-title = /provider, /p
-help-cmd-provider-summary = Abrir el selector de providers.
+help-cmd-provider-summary = Abrir el selector de providers; el que elijas es el de esta sesión.
 help-cmd-provider-detail = Gestiona providers LLM. Subcomandos: models (listar), api-key (establecer/limpiar), disconnect, oracle. Sin argumentos abre el selector de providers. Para uno que no está en la lista (PrimaLabs, un llama.cpp local, cualquier endpoint compatible con OpenAI), elige «Proveedor personalizado…» al final del selector y rellena id, URL base (p. ej. https://api.primalabs.ai/v1), modelo y clave. En modo directo se guarda en ~/.blazer/providers.json y la clave aparte, en el almacén de credenciales; en modo server se añade al server.\n`/provider` es además la familia: `/provider apiformat`, `/provider key`, `/provider search`, `/provider exa` y `/provider probe` hacen lo mismo que sus atajos.
 
 help-filter-hint = escribe para filtrar (regex)
@@ -1237,7 +1242,7 @@ help-cmd-exa-detail = Subcomandos: set <key> (guarda la key), clear (elimina la 
 
 help-cmd-status-title = /status, /st
 help-cmd-status-summary = Detalle de la sesión: contexto, ventanas y caché.
-help-cmd-status-detail = Abre un modal con el retrato de la sesión actual: modelo y proveedor, carpeta e id, cuánto contexto se está usando (la cifra real de la API o una estimación) y su desglose por categorías, cuánto falta hasta la compactación, las ventanas de suscripción con lo que queda en cada una, y el estado de la caché de esta sesión. A diferencia de /usage, no habla de dinero.\n`/status` es además la familia del estado y el gasto: `/status usage`, `/status cost` y `/status recap` hacen lo mismo que sus atajos.
+help-cmd-status-detail = Abre un modal con el retrato de la sesión actual: modelo y proveedor, carpeta e id, cuánto contexto se está usando (la cifra real de la API o una estimación) y su desglose por categorías, cuánto falta hasta la compactación, las ventanas de suscripción con lo que queda en cada una, y el estado de la caché de esta sesión. A diferencia de /usage, no habla de dinero. También dice si el modo auto lleva revisor, con qué modelo y cuántos bloqueos acumula la sesión.\n`/status` es además la familia del estado y el gasto: `/status usage`, `/status cost` y `/status recap` hacen lo mismo que sus atajos.
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Resumen de dónde lo dejaste.
 help-cmd-recap-detail = Pone en el chat una tarjeta corta con la meta de la conversación, lo que ya se ha avanzado, lo que está atascado y el siguiente paso. La escribe un modelo barato en una llamada aparte, así que no gasta contexto del agente ni aparece en lo que el modelo principal lee. El modelo es el que fijes en /models (hueco «Recap»); si no hay ninguno, el más barato de pago de tu proveedor, o el activo con un transcript corto. Con OpenRouter u OpenCode, que mezclan modelos gratuitos y de calidad desigual, no elige por ti: te avisa y espera a que fijes uno. Sale sola al reabrir una sesión tras cerrar la TUI (con un «Generando recap…» mientras llega, y reutilizando el último guardado si la conversación no ha avanzado); con la TUI abierta no salta nunca sola.
@@ -1262,7 +1267,10 @@ help-cmd-maxoutput-detail = Sin argumentos muestra el tope de salida declarado p
 
 help-cmd-models-title = /models, /mods
 help-cmd-models-summary = Elegir modelo por tarea (agente principal, subagentes, títulos…).
-help-cmd-models-detail = Abre el modal de modelos por tarea: qué modelo usa el agente principal, los subagentes, la generación de títulos, el filtro web y la visión. Funciona en modo server y en modo directo, con su propio bloque de configuración en cada uno. El título de la sesión es el ejemplo: antes solo existía en server, ahora cada tarea puede tener el suyo.
+help-cmd-models-detail = Abre el modal de modelos por tarea: qué modelo usa el agente principal, los subagentes, la generación de títulos, el filtro web, la visión y el revisor del modo auto. Funciona en modo server y en modo directo, con su propio bloque de configuración en cada uno. El título de la sesión es el ejemplo: antes solo existía en server, ahora cada tarea puede tener el suyo.
+
+# El nombre de la fila del revisor del modo auto en el modal de /models.
+task-slot-decision = Revisor del modo auto
 
 help-cmd-agents-title = /agents, /ag
 help-cmd-agents-summary = Perfiles de agente: listar, crear, editar y borrar.
@@ -1686,8 +1694,9 @@ costm-key-close = cerrar
 costm-server-loading = Servidor: preguntando…
 costm-server-ready = Servidor: se han sumado { $calls }.
 costm-server-truncated = (solo se muestran las más recientes)
-costm-server-off = Servidor: su libro está apagado, así que sus llamadas a modelos no se cuentan. Pon BLAZER_LEDGER_DIR en el servidor para encenderlo.
+costm-server-off = Servidor: su libro está apagado, así que sus llamadas a modelos no se cuentan. El libro del servidor va encendido por defecto; un `BLAZER_LEDGER=off` lo apaga.
 costm-server-failed = Servidor: no se pudo preguntar — { $why }
+costm-pending = Aún sin subir: { $calls } llamadas ({ $amount }), todavía solo en este ordenador.
 genapp-slot = Hueco
 genapp-key-slot = hueco
 

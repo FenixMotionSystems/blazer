@@ -13,7 +13,8 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use blazer_common::ledger::{self, Ledger, LedgerEntry};
+use blazer_common::cost::TokenUsage;
+use blazer_common::ledger::{self, CostSource, Ledger, LedgerEntry, Modality};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -21,6 +22,12 @@ use std::sync::{Mutex, OnceLock};
 /// More than this and the oldest are left out (and `truncated` says so): a
 /// response that grows with the years is a response that one day times out.
 const MAX_ENTRIES: usize = 100_000;
+
+/// How many entries one upload may carry. A sync sends what is pending, and a
+/// machine that has been in direct mode for months has a lot pending; this is
+/// the ceiling that keeps a single body from holding a lock on the book for
+/// long, and the sender simply sends another batch.
+const MAX_UPLOAD: usize = 20_000;
 
 fn valid_day(day: &str) -> bool {
     let bytes = day.as_bytes();
@@ -56,18 +63,29 @@ fn parent_on_disk_cached(id: &str) -> Option<String> {
 /// child -> parent for every sub-agent session in `entries`, including the
 /// hops above it (a sub-agent's parent may itself be a sub-agent). A sub-agent
 /// whose parent cannot be read is simply absent: it stays on its own.
+///
+/// An entry that carries its own `parent_session` is believed first. That is
+/// how a call uploaded from another machine is attributed: this server has none
+/// of that machine's `sessions/subagent/*/agent.json`, so the sidecar is not an
+/// answer here — the line itself is.
 fn subagent_parents(
     entries: &[LedgerEntry],
     parent_of: impl Fn(&str) -> Option<String>,
 ) -> HashMap<String, String> {
     let mut parents: HashMap<String, String> = HashMap::new();
+    let stated = |id: &str| {
+        entries
+            .iter()
+            .find(|e| e.session_id == id && e.parent_session.is_some())
+            .and_then(|e| e.parent_session.clone())
+    };
     for entry in entries.iter().filter(|e| e.subagent) {
         let mut current = entry.session_id.clone();
         for _ in 0..MAX_PARENT_HOPS {
             if parents.contains_key(&current) {
                 break;
             }
-            match parent_of(&current) {
+            match stated(&current).or_else(|| parent_of(&current)) {
                 Some(parent) if parent != current => {
                     parents.insert(current, parent.clone());
                     current = parent;
@@ -138,6 +156,128 @@ pub(crate) async fn ledger_handler(
     Json(body)
 }
 
+/// What one relayed call finished with: the numbers a ledger line needs. The
+/// relay builds it as the stream ends and hands it to [`book_relayed_call`].
+pub(crate) struct RelayedCall {
+    pub session_id: String,
+    pub parent_session: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub latency_ms: Option<u64>,
+}
+
+impl RelayedCall {
+    /// The ledger line for this call, priced at this moment. Pure but for the
+    /// price lookup, so the shape can be checked without a server.
+    pub(crate) fn entry(
+        &self,
+        price: impl Fn(&str, &str, &TokenUsage) -> (Option<f64>, CostSource),
+    ) -> LedgerEntry {
+        let usage = TokenUsage {
+            input: self.input_tokens,
+            output: self.output_tokens,
+            cached_input: self.cached_input_tokens,
+            cache_write_input: self.cache_write_tokens,
+        };
+        let (cost_usd, cost_source) = price(&self.provider, &self.model, &usage);
+        LedgerEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            ts: chrono::Utc::now().to_rfc3339(),
+            // The call came from a local surface through this server's relay.
+            // Every surface that models its own calls server-side (the web, the
+            // coder) books from its own loop, so `tui` here is exact: it is the
+            // one that arrives through this door.
+            surface: "tui".into(),
+            session_id: self.session_id.clone(),
+            subagent: self.parent_session.is_some(),
+            parent_session: self.parent_session.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            modality: Modality::Llm,
+            units: None,
+            unit: None,
+            endpoint: None,
+            input_tokens: self.input_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            output_tokens: self.output_tokens,
+            latency_ms: self.latency_ms,
+            cost_usd,
+            cost_source,
+            cache: None,
+        }
+    }
+}
+
+/// Book one call the relay just made. Does nothing when this server has no
+/// ledger: the same rule as everywhere else, so a test or a bare server writes
+/// nothing.
+pub(crate) fn book_relayed_call(call: RelayedCall) {
+    let Some(ledger) = ledger::active() else {
+        return;
+    };
+    let entry =
+        call.entry(|provider, model, usage| ledger::price_call_in(None, provider, model, usage));
+    if let Err(error) = ledger.append(&entry) {
+        tracing::warn!(target: "blazer::ledger", %error, "could not book a relayed call");
+    }
+}
+
+/// `POST /api/ledger/entries`: a machine that books its own calls (a TUI in
+/// direct mode, a headless host) hands over the ones this server does not have
+/// yet.
+///
+/// The union is by id, so a sender that never saw its answer may retry the
+/// same batch for as long as it likes: a call already in the book is skipped
+/// and reported in `duplicates`, never added twice. The answer says what was
+/// taken, so the sender can move its cursor forward by exactly that much.
+pub(crate) async fn upload_entries_handler(
+    Json(batch): Json<Vec<LedgerEntry>>,
+) -> impl IntoResponse {
+    let answer = tokio::task::spawn_blocking(move || upload_entries(ledger::active(), &batch))
+        .await
+        .unwrap_or_else(|_| json!({ "enabled": false }));
+    Json(answer)
+}
+
+/// The body of that answer, given a ledger and a batch. Split out so the union
+/// can be checked without a running server.
+pub(crate) fn upload_entries(ledger: Option<Ledger>, batch: &[LedgerEntry]) -> serde_json::Value {
+    let Some(ledger) = ledger else {
+        return json!({ "enabled": false, "accepted": 0, "duplicates": 0 });
+    };
+    // A batch this large is a client bug, not history: month files are read
+    // whole above, and a refusal here is clearer than a long silent wait.
+    if batch.len() > MAX_UPLOAD {
+        return json!({
+            "enabled": true,
+            "accepted": 0,
+            "duplicates": 0,
+            "error": format!("batch of {} is over the {MAX_UPLOAD} limit", batch.len()),
+        });
+    }
+    match ledger.append_new(batch) {
+        Ok(accepted) => json!({
+            "enabled": true,
+            "accepted": accepted,
+            "duplicates": batch.len().saturating_sub(accepted),
+        }),
+        Err(error) => {
+            tracing::warn!(target: "blazer::ledger", %error, "could not take an uploaded batch");
+            json!({
+                "enabled": true,
+                "accepted": 0,
+                "duplicates": 0,
+                "error": error.to_string(),
+            })
+        }
+    }
+}
+
 /// What one session has cost so far: the web shows it next to the model.
 /// `unpricedCalls` > 0 means the real figure is higher than `costUsd`.
 ///
@@ -197,6 +337,7 @@ mod tests {
             surface: "web".into(),
             session_id: "s".into(),
             subagent: false,
+            parent_session: None,
             provider: "p".into(),
             model: "m".into(),
             modality: Modality::Llm,
@@ -349,5 +490,138 @@ mod tests {
         assert_eq!(answer["enabled"], true);
         assert_eq!(answer["entries"].as_array().unwrap().len(), 3);
         assert_eq!(answer["truncated"], false);
+    }
+
+    // ---- what the relay books -------------------------------------------
+
+    fn relayed(parent: Option<&str>) -> RelayedCall {
+        RelayedCall {
+            session_id: "sess-7".into(),
+            parent_session: parent.map(str::to_string),
+            provider: "prima".into(),
+            model: "mimo".into(),
+            input_tokens: 1_000,
+            output_tokens: 100,
+            cached_input_tokens: Some(900),
+            cache_write_tokens: None,
+            latency_ms: Some(1_200),
+        }
+    }
+
+    /// The exact rate card the test prices with: a known split, so the figure
+    /// is the bill and not a maximum.
+    fn flat_rates(_provider: &str, _model: &str, _usage: &TokenUsage) -> (Option<f64>, CostSource) {
+        (Some(0.25), CostSource::Computed)
+    }
+
+    /// A call that goes through the relay is a line in this server's book, with
+    /// the surface the ledger expects and the session the caller named.
+    #[test]
+    fn a_relayed_call_becomes_a_line_in_the_servers_book() {
+        let entry = relayed(None).entry(flat_rates);
+        assert_eq!(entry.surface, "tui");
+        assert_eq!(entry.session_id, "sess-7");
+        assert_eq!(entry.modality, Modality::Llm);
+        assert_eq!(entry.cost_usd, Some(0.25));
+        assert_eq!(entry.cost_source, CostSource::Computed);
+        assert_eq!(
+            (entry.input_tokens, entry.output_tokens),
+            (1_000, 100),
+            "the provider's own numbers, not a count of the chunks"
+        );
+        assert_eq!(entry.cached_input_tokens, Some(900));
+        assert!(!entry.subagent);
+        assert_eq!(entry.parent_session, None);
+    }
+
+    /// A sub-agent's relayed call keeps the parent the caller sent: the server
+    /// has none of that machine's session files.
+    #[test]
+    fn a_relayed_subagent_call_keeps_the_parent_the_caller_named() {
+        let entry = relayed(Some("parent-1")).entry(flat_rates);
+        assert!(entry.subagent);
+        assert_eq!(entry.parent_session.as_deref(), Some("parent-1"));
+        assert_eq!(
+            entry.session_id, "sess-7",
+            "its own session, not the parent's"
+        );
+    }
+
+    /// Two different calls through the relay are two lines. (The same call
+    /// cannot arrive twice: each request is booked once, where it ends.)
+    #[test]
+    fn two_relayed_calls_are_two_different_lines() {
+        let first = relayed(None).entry(flat_rates);
+        let second = relayed(None).entry(flat_rates);
+        assert_ne!(first.id, second.id, "each call gets its own id");
+    }
+
+    /// Booking with no ledger on writes nothing at all — the rule every other
+    /// surface follows, so a test or a bare server touches no disk.
+    #[test]
+    fn booking_with_no_ledger_active_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // The switch is process-wide: hold the shared lock, or another module's
+        // test turns the ledger on under us.
+        let _switch = futures::executor::block_on(ledger::activation_lock().lock());
+        ledger::deactivate();
+        book_relayed_call(relayed(None));
+        assert!(Ledger::new(dir.path()).read_all().is_empty());
+        assert!(ledger::active().is_none());
+    }
+
+    // ---- taking an uploaded batch ---------------------------------------
+
+    /// The same batch twice leaves each call once: a sender that never saw its
+    /// answer retries, and the union is by id.
+    #[test]
+    fn uploading_the_same_batch_twice_adds_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let batch = vec![entry("a", "2026-10-01"), entry("b", "2026-10-02")];
+
+        let first = upload_entries(Some(ledger.clone()), &batch);
+        assert_eq!(first["accepted"], 2);
+        assert_eq!(first["duplicates"], 0);
+
+        let again = upload_entries(Some(ledger.clone()), &batch);
+        assert_eq!(again["accepted"], 0, "the second upload takes nothing");
+        assert_eq!(again["duplicates"], 2);
+        assert_eq!(ledger.read_all().len(), 2, "one line per call, once");
+
+        // A retry that overlaps what is already known takes only the new part.
+        let mixed = vec![entry("b", "2026-10-02"), entry("c", "2026-10-03")];
+        let answer = upload_entries(Some(ledger.clone()), &mixed);
+        assert_eq!(answer["accepted"], 1);
+        assert_eq!(answer["duplicates"], 1);
+        assert_eq!(ledger.read_all().len(), 3);
+    }
+
+    /// An uploaded sub-agent call keeps the parent it brought: that parent is
+    /// what makes «what did this task cost» add up on a server that never saw
+    /// the launching machine's session files.
+    #[test]
+    fn an_uploaded_subagent_call_keeps_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        let mut child = entry("child", "2026-10-01");
+        child.subagent = true;
+        child.session_id = "sub-1".into();
+        child.parent_session = Some("parent-1".into());
+        upload_entries(Some(ledger.clone()), &[child]);
+
+        let answer = session_cost_response(Some(ledger), "parent-1");
+        assert_eq!(
+            answer["calls"], 1,
+            "the parent's total includes the child that arrived by upload"
+        );
+    }
+
+    /// A server with no ledger says so instead of pretending to have taken it.
+    #[test]
+    fn uploading_to_a_server_without_a_ledger_says_it_is_off() {
+        let answer = upload_entries(None, &[entry("a", "2026-10-01")]);
+        assert_eq!(answer["enabled"], false);
+        assert_eq!(answer["accepted"], 0);
     }
 }

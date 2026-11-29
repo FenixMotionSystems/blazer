@@ -91,6 +91,29 @@ impl App {
     }
 
     /// Whether the focused session is one this process may write to.
+    /// True while this session is WAITING for one of the local model's
+    /// llama-server slots.
+    ///
+    /// The turn is not working: it is queued behind conversations whose KV
+    /// caches are worth more than the wait (re-reading 100k costs minutes,
+    /// waiting costs one). The server says which sessions wait; the footer says
+    /// so instead of drawing the typing dots.
+    pub(super) fn active_session_is_queued_for_local_model(&self) -> bool {
+        let Some(session_id) = self
+            .active_disk_session_id()
+            .or_else(|| self.active_session().map(|session| session.id.clone()))
+        else {
+            return false;
+        };
+        let Some(state) = self.server_backend_state.as_ref() else {
+            return false;
+        };
+        state
+            .local_slots
+            .iter()
+            .any(|slots| slots.waiting_sessions.iter().any(|id| id == &session_id))
+    }
+
     pub(super) fn active_session_is_read_only(&self) -> bool {
         self.active_session().is_some_and(|state| state.read_only)
     }

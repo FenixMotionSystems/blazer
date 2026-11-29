@@ -90,6 +90,14 @@ describe('runSlash', () => {
     expect((bad as { text: string }).text).toContain('/effort');
   });
 
+  test('effort accepts the whole ladder models publish, not only the middle of it', async () => {
+    // Inkling's template takes none/minimal/low/medium/high/xhigh/max; the web
+    // used to answer «Uso: /effort …» to max, minimal and none.
+    const d = deps();
+    for (const level of ['none', 'minimal', 'max']) await runSlash(`/effort ${level}`, d);
+    expect(d.calls).toEqual(['setEffort(none)', 'setEffort(minimal)', 'setEffort(max)']);
+  });
+
   test('effort without argument reports the current value and changes nothing', async () => {
     const d = deps({ currentEffort: () => 'high' });
     const r = await runSlash('/effort', d);

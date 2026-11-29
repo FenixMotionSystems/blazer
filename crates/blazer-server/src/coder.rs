@@ -454,7 +454,25 @@ async fn run_coder_job_pipeline(
     } else {
         let backend_routes = state.backend.route_handles().await?;
         let label = format!("server default «{}»", backend_routes.agent.id);
-        (Arc::clone(&backend_routes.agent.client), label)
+        // A coder job is a conversation: it gets a llama-server slot like any
+        // other, through the manager's scheduler, so its cache survives between
+        // turns of the job. No slots declared → the same client, untouched.
+        let client = match state
+            .backend
+            .slot_scheduler(&backend_routes.agent.id, &backend_routes.agent.config)
+            .await
+        {
+            Some(scheduler) => crate::slots::pinned_provider(
+                Arc::clone(&backend_routes.agent.client),
+                scheduler,
+                &backend_routes.agent.config.base_url,
+                backend_routes.agent.config.resolved_api_key(),
+            )
+            .map(|pinned| pinned as Arc<dyn blazer_common::llm::LlmProvider>)
+            .unwrap_or_else(|| Arc::clone(&backend_routes.agent.client)),
+            None => Arc::clone(&backend_routes.agent.client),
+        };
+        (client, label)
     };
     // Still need backend_routes for vision — fetch separately if override was used
     let backend_routes = state.backend.route_handles().await?;
@@ -585,6 +603,15 @@ async fn run_coder_job_pipeline(
     let repo_c2 = repo.clone();
     let agent_branch_c2 = agent_branch.clone();
     let prompt_c2 = prompt.clone();
+
+    // P4: a coder job is an agent like any other, so in `auto` its High-risk
+    // actions are judged by the decision model behind the `decision` route.
+    // No route configured means no injection at all.
+    if let Some(reviewer) =
+        crate::decision_handlers::DecisionReviewer::for_backend(&state.backend).await
+    {
+        builder = builder.action_reviewer(reviewer);
+    }
 
     // The pipeline must not finish while the agent can still be woken by a
     // child, so the agent task says when it is truly done.

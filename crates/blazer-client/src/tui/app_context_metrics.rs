@@ -21,6 +21,34 @@ const DEFAULT_UNDECLARED_CONTEXT_FLOOR: usize = 8192;
 ///      provider carrying only a flat/default context_size still resolves (e.g.
 ///      kimi-for-coding's k2p5 -> 262144 instead of the 8k floor).
 /// Returns None when nothing declares it → the UI must prompt. Pure — unit-tested.
+/// Which server provider and model the context window belongs to: the
+/// session's own pair when it has one, else the server's active pair.
+///
+/// A session can run on a provider other than the server's default (the TUI
+/// on `local`/inkling while the server's default is OpenCode/DeepSeek). Reading
+/// the server's active provider there showed DeepSeek's 1M under inkling's
+/// name instead of the 350k configured for it (live, 2026-11-27).
+pub(crate) fn server_context_target<'a>(
+    state: &'a ServerBackendStateView,
+    session_provider: Option<&'a str>,
+    session_model: Option<&'a str>,
+) -> Option<(&'a ServerBackendProviderView, &'a str)> {
+    let session_provider = session_provider.map(str::trim).filter(|p| !p.is_empty());
+    let session_model = session_model.map(str::trim).filter(|m| !m.is_empty());
+    let provider_id = session_provider.unwrap_or(state.active_provider_id.as_str());
+    let provider = state.providers.iter().find(|p| p.id == provider_id)?;
+    let on_server_default = provider.id == state.active_provider_id;
+    let model = session_model
+        .or(provider.active_model.as_deref())
+        .or(if on_server_default {
+            state.active_model.as_deref()
+        } else {
+            None
+        })
+        .unwrap_or_default();
+    Some((provider, model))
+}
+
 pub(crate) fn declared_context_for_with_default(
     server_ctx: Option<usize>,
     server_is_default: bool,
@@ -369,14 +397,10 @@ pub(crate) fn model_context_from_catalog(
         // Not in the provider's own table: where does this model come from?
         // `find_model_origin` strips the org prefix and known suffixes
         // (-rl, dates) and prefers the lab that publishes the bare id. The
-        // provider itself is left out, or its own listing would match.
-        let others: Vec<_> = catalog
-            .iter()
-            .filter(|other| other.id != entry.id)
-            .cloned()
-            .collect();
-        if let Some(origin) = blazer_common::models_dev::find_model_origin(model, &others) {
-            let size = others
+        // provider itself is excluded, or its own listing would match.
+        let index = blazer_common::models_dev::CatalogIndex::build(catalog);
+        if let Some(origin) = index.find_origin(model, catalog, Some(&entry.id)) {
+            let size = catalog
                 .iter()
                 .find(|other| other.id == origin.provider_id)
                 .and_then(|other| other.model_context_sizes.get(&origin.model_key))
@@ -572,16 +596,10 @@ impl App {
         // Server mode: read the active provider's per-model map AND the server-resolved
         // context_size (which the server already computed per active model).
         if let Some(state) = &self.server_backend_state {
-            if let Some(provider) = state
-                .providers
-                .iter()
-                .find(|p| p.id == state.active_provider_id)
+            let (session_model, session_provider) = self.session_model_pair();
+            if let Some((provider, model)) =
+                server_context_target(state, session_provider.as_deref(), session_model.as_deref())
             {
-                let model = provider
-                    .active_model
-                    .as_deref()
-                    .or(state.active_model.as_deref())
-                    .unwrap_or_default();
                 return declared_context_for_with_default(
                     provider.context_size.map(|v| v as usize),
                     provider.context_is_default,
@@ -889,8 +907,60 @@ mod entry_cache_tests {
 
 #[cfg(test)]
 mod context_resolution_tests {
-    use super::{declared_context_for_with_default, resolve_context_from_map};
+    use super::{
+        declared_context_for_with_default, resolve_context_from_map, server_context_target,
+    };
     use std::collections::BTreeMap;
+
+    /// The live state of 2026-11-27: server default OpenCode/DeepSeek (1M),
+    /// `local` serving inkling at 350k.
+    fn aura_state() -> super::ServerBackendStateView {
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": "opencode-go",
+            "activeProviderLabel": "OpenCode Go",
+            "activeModel": "deepseek-v4.1-flash",
+            "providers": [
+                {"id": "opencode-go", "label": "OpenCode Go", "provider": "openai", "baseUrl": "u",
+                 "activeModel": "deepseek-v4.1-flash", "models": ["deepseek-v4.1-flash"],
+                 "contextSize": 1048576, "modelContextSizes": {"deepseek-v4.1-flash": 1048576}},
+                {"id": "local", "label": "Local model", "provider": "openai", "baseUrl": "u",
+                 "activeModel": "inkling-2-mini", "models": ["inkling-2-mini"],
+                 "contextSize": 350000, "modelContextSizes": {"inkling-2-mini": 350000}}
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn resolve(session_provider: Option<&str>, session_model: Option<&str>) -> Option<usize> {
+        let state = aura_state();
+        let (provider, model) = server_context_target(&state, session_provider, session_model)?;
+        declared_context_for_with_default(
+            provider.context_size.map(|v| v as usize),
+            provider.context_is_default,
+            &provider.model_context_sizes,
+            model,
+            None,
+        )
+    }
+
+    #[test]
+    fn a_session_on_another_provider_gets_that_providers_window() {
+        assert_eq!(
+            resolve(Some("local"), Some("inkling-2-mini")),
+            Some(350_000)
+        );
+    }
+
+    #[test]
+    fn a_session_without_its_own_pair_follows_the_server_default() {
+        assert_eq!(resolve(None, None), Some(1_048_576));
+        assert_eq!(resolve(Some(""), Some(" ")), Some(1_048_576));
+    }
+
+    #[test]
+    fn a_session_provider_without_a_model_uses_that_providers_active_model() {
+        assert_eq!(resolve(Some("local"), None), Some(350_000));
+    }
 
     #[test]
     fn user_value_present_wins() {

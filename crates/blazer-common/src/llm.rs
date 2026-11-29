@@ -395,6 +395,33 @@ pub struct NativeToolCall {
     pub arguments: serde_json::Value,
 }
 
+/// What a request is for, as far as a local model's slots go.
+///
+/// llama-server's slots are few and their KV caches expensive, so a title or a
+/// recap must not take a conversation's slot. The caller knows which it is —
+/// only it knows whether the conversation will be resumed — so it says so and
+/// the scheduler acts on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallKind {
+    /// A turn of a conversation: the main agent or one of its sub-agents.
+    #[default]
+    Session,
+    /// A one-shot: a title, a recap, the web filter, anything never resumed.
+    Aux,
+}
+
+impl CallKind {
+    /// Parse the relay's `blazer_call_kind`. Anything unrecognised is a
+    /// conversation: a caller that says nothing must not be quietly demoted to
+    /// the aux slot, where its cache would be thrown away.
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("aux") => Self::Aux,
+            _ => Self::Session,
+        }
+    }
+}
+
 /// Conversation input — provider-independent.
 #[derive(Clone, Debug, Default)]
 pub struct ChatInput {
@@ -450,6 +477,27 @@ pub struct ChatInput {
     /// so a caller that does not know its session still sends a well-formed
     /// header instead of none at all.
     pub session_id: Option<String>,
+    /// The llama-server slot this request must run in, when the caller knows.
+    ///
+    /// llama.cpp serves `-np N` slots and picks one per request by *least
+    /// recently used*, which is not the same as cheapest: on 2026-11-27 a
+    /// stray 735-token request picked the slot holding an agent's 43k-token
+    /// cache and flattened it, while the other slot held 893 tokens. A caller
+    /// that has reserved a slot for a conversation passes it here and the
+    /// request goes there; `None` leaves llama.cpp's own choice alone, so
+    /// every provider that has no slots (and every local endpoint with none
+    /// configured) sees the exact body it saw before.
+    pub id_slot: Option<u32>,
+    /// Whether this request is a conversation (worth a slot's cache) or a
+    /// one-shot (worth nothing). Read by whatever pins slots; harmless to every
+    /// provider that has none.
+    pub slot_call_kind: CallKind,
+    /// The conversation a sub-agent was launched from, when this request is a
+    /// sub-agent's. Travels with the request because the relay that books the
+    /// call has none of this machine's session files: without it, «what did this
+    /// task cost» cannot add the child's calls to its parent. Only ever sent to
+    /// a Blazer relay (see `ProviderConfig::blazer_relay`).
+    pub session_parent: Option<String>,
     /// How much image data this REQUEST may carry. `None` uses the defaults
     /// (8 images, 8 MB). Per-request by nature: the agent loop lowers it while
     /// retrying a 413 and may remember a smaller effective ceiling for the
@@ -672,6 +720,20 @@ pub struct ProviderConfig {
     /// child agent running on a provider this host cannot describe itself.
     /// `None` lets the local catalog resolve it as before.
     pub context_window_tokens: Option<usize>,
+    /// This client talks to a `blazer-server` relay rather than to a provider.
+    ///
+    /// Two things follow, and both are about who owns a model call:
+    ///
+    /// * The relay books every call it makes, so a caller here must NOT write
+    ///   its own ledger line: the same call in two books is the double count
+    ///   this flag exists to prevent.
+    /// * The request may carry Blazer's own fields (`blazer_session_id`,
+    ///   `blazer_session_parent`). Sent to a real provider they would be
+    ///   unknown keys, and a strict one refuses the turn.
+    ///
+    /// `false` for every provider a person configures: a direct call is booked
+    /// by whoever made it, as it always was.
+    pub blazer_relay: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1046,6 +1108,22 @@ pub struct DirectProviderCatalogEntry {
     /// as `maxRequestImageBytes` in providers.json.
     #[serde(default)]
     pub max_request_image_bytes: Option<u64>,
+    /// llama-server slots reserved for conversations, and the slot that takes
+    /// everything else. Empty / `None` means "nothing reserved": requests
+    /// leave `id_slot` out and llama.cpp chooses a slot, exactly as before.
+    /// Names go in camelCase (`agentSlots`, `auxSlot`) because providers.json
+    /// is hand-written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_slots: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aux_slot: Option<u32>,
+    /// Keep the KV cache of a conversation that leaves its slot on disk.
+    /// Absent means off, and absence is what every other provider writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_cache_to_disk: Option<bool>,
+    /// Ceiling, in GB, for those files. Absent takes the built-in 10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_cache_max_gb: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1417,6 +1495,10 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             model_tool_call: BTreeMap::new(),
             model_costs: BTreeMap::new(),
             max_request_image_bytes: None,
+            agent_slots: Vec::new(),
+            aux_slot: None,
+            slot_cache_to_disk: None,
+            slot_cache_max_gb: None,
         })
         .collect()
 }
@@ -1921,12 +2003,13 @@ pub fn model_tool_call_flag(
     if let Some(flag) = entry.model_tool_call.get(model) {
         return Some(*flag);
     }
-    let others: Vec<DirectProviderCatalogEntry> = catalog
-        .iter()
-        .filter(|candidate| candidate.id != entry.id)
-        .cloned()
-        .collect();
-    crate::models_dev::origin_model_metadata(model, &others).and_then(|meta| meta.tool_call)
+    // Excluded by the index rather than by copying the catalogue without this
+    // entry: that copy was six megabytes of entries per model, on a path every
+    // tool-mode resolution walks.
+    let index = crate::models_dev::CatalogIndex::build(catalog);
+    index
+        .origin_metadata(model, catalog, Some(&entry.id))
+        .and_then(|meta| meta.tool_call)
 }
 
 /// Resolve the effective tool-calling mode for `(provider, model)`.
@@ -2251,6 +2334,9 @@ impl Default for ProviderConfig {
             stream_limits: crate::stream_guard::StreamLimits::default(),
             max_request_image_bytes: None,
             context_window_tokens: None,
+            // A provider someone configured is a real one: its calls are booked
+            // by whoever made them, and no Blazer-only field goes on the wire.
+            blazer_relay: false,
         }
     }
 }
@@ -2496,6 +2582,8 @@ pub fn server_relay_provider_config(
         // The relay enforces the real provider's limits and says which one
         // tripped; this client only bounds a relay that is itself dead.
         stream_limits: crate::stream_guard::StreamLimits::BEHIND_RELAY,
+        // The relay books this call, so this process must not book it too.
+        blazer_relay: true,
         ..ProviderConfig::default()
     })
 }
@@ -2562,8 +2650,25 @@ pub struct OpenAiCompatModelsResponse {
     /// `data[].id`. Same endpoint role, different vocabulary — so with only
     /// `data` the list parsed cleanly into nothing and reported "provider
     /// returned no models" on an account serving seven.
-    #[serde(default)]
+    ///
+    /// Lenient per entry: llama-server ALSO sends a `models` list, Ollama
+    /// style (`name`, no `slug`), next to its OpenAI `data`. Read strictly,
+    /// that one foreign list failed the whole body and the model list of every
+    /// local llama.cpp never loaded. Entries that are not the ChatGPT shape are
+    /// skipped; `data` still carries the ids.
+    #[serde(default, deserialize_with = "chatgpt_entries_only")]
     pub models: Vec<ChatGptModelEntry>,
+}
+
+fn chatgpt_entries_only<'de, D>(deserializer: D) -> std::result::Result<Vec<ChatGptModelEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<ChatGptModelEntry>(entry).ok())
+        .collect())
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3610,6 +3715,9 @@ impl LlmProvider for OpenAiCompatClient {
         // out of `self` before the spawn: the task must not borrow the client.
         let preserve_reasoning = self.config.preserve_reasoning;
         let stream_limits = self.config.stream_limits;
+        // Whether this endpoint is Blazer's own relay, which books the call and
+        // is the only peer that understands Blazer's own request fields.
+        let blazer_relay = self.config.blazer_relay;
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -3806,6 +3914,26 @@ impl LlmProvider for OpenAiCompatClient {
                     // over provider-level on raw-key collisions.
                     merge_extra_body(&mut body, input_extra_body.as_ref());
                     merge_extra_body(&mut body, config_extra_body.as_ref());
+                    // The reserved llama-server slot goes AFTER the raw layer so
+                    // neither a TOML request_option nor a relayed key can move a
+                    // conversation out of the slot its KV cache lives in.
+                    if let Some(id_slot) = input.id_slot {
+                        body["id_slot"] = serde_json::json!(id_slot);
+                    }
+                    // Blazer's own fields go to a Blazer relay and nowhere else:
+                    // a real provider would see unknown keys, and a strict one
+                    // refuses the whole turn. The relay books this call and is
+                    // the only thing that needs the parent conversation.
+                    if blazer_relay {
+                        if let Some(parent) = input
+                            .session_parent
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            body["blazer_session_parent"] = serde_json::json!(parent);
+                        }
+                    }
                     Ok(body)
                 };
 
@@ -8267,6 +8395,35 @@ mod native_tool_tests {
     }
 
     #[test]
+    fn llama_cpps_list_parses_despite_its_ollama_style_models_array() {
+        // Exact shape of llama-server's /v1/models (aura, 2026-11-27): the
+        // OpenAI `data` list AND an Ollama-style `models` list with `name`, no
+        // `slug`. Reading `models` as the ChatGPT shape failed the whole body
+        // ("missing field slug"), so the web's model list for a local
+        // llama.cpp always said «No se pudo cargar la lista de modelos».
+        let body = r#"{"models":[{"name":"ornith-1.5-35b","model":"ornith-1.5-35b","modified_at":"","size":"","digest":"","type":"model","description":"","tags":[""],"capabilities":["completion","multimodal"],"parameters":"","details":{"parent_model":"","format":"gguf","family":"","families":[""],"parameter_size":"","quantization_level":""}}],"object":"list","data":[{"id":"ornith-1.5-35b","aliases":["ornith-1.5-35b"],"tags":[],"object":"model","created":1795743419,"owned_by":"llamacpp","meta":{"vocab_type":2,"n_vocab":248320,"n_ctx":262144,"n_ctx_train":262144,"n_embd":2048,"n_params":35505251456,"size":21702472192}}]}"#;
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(body).unwrap();
+
+        assert_eq!(parsed.data.len(), 1);
+        assert_eq!(parsed.data[0].id, "ornith-1.5-35b");
+        assert!(parsed.models.is_empty(), "entries without a slug are skipped, not fatal");
+    }
+
+    #[test]
+    fn a_models_list_mixing_shapes_keeps_only_the_chatgpt_entries() {
+        let body = serde_json::json!({"models": [
+            {"slug": "gpt-5.5", "visibility": "list"},
+            {"name": "not-chatgpt"},
+            "a bare string",
+        ]})
+        .to_string();
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let slugs: Vec<&str> = parsed.models.iter().map(|e| e.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["gpt-5.5"]);
+    }
+
+    #[test]
     fn the_openai_shape_still_parses_unchanged() {
         let body = serde_json::json!({"data": [{"id": "kimi-k2"}]}).to_string();
         let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
@@ -8531,6 +8688,47 @@ mod native_tool_tests {
         // traffic by user agent), so every request says it comes from Blazer.
         let expected_agent = format!("user-agent: {}", LLM_USER_AGENT.to_ascii_lowercase());
         assert!(head.contains(&expected_agent), "head: {head}");
+    }
+
+    // ── llama-server slot pinning ─────────────────────────────────────────────
+
+    /// A caller that has reserved one of llama-server's slots says so per
+    /// request: `id_slot` in the body is what makes a conversation come back
+    /// to its own KV cache instead of riding whichever slot llama.cpp picked
+    /// as least recently used.
+    #[tokio::test]
+    async fn a_pinned_slot_travels_as_id_slot() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            id_slot: Some(2),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(body["id_slot"], 2, "body: {body}");
+    }
+
+    /// Nothing reserved a slot: the body must be byte-for-byte the same as
+    /// before slot pinning existed, so every other provider (and every local
+    /// endpoint with no slots configured) sees exactly what it saw before.
+    #[tokio::test]
+    async fn no_pinned_slot_leaves_the_body_without_id_slot() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert!(
+            body.get("id_slot").is_none(),
+            "no slot was asked for, so nothing may be pinned: {body}"
+        );
     }
 }
 

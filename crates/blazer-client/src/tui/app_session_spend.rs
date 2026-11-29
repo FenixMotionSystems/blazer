@@ -242,6 +242,7 @@ mod tests {
             surface: "tui".into(),
             session_id: session.into(),
             subagent: false,
+            parent_session: None,
             provider: "p".into(),
             model: "m".into(),
             modality,

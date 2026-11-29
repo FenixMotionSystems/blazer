@@ -87,6 +87,15 @@ mod tests {
     }
 }
 
+/// The spending ledger: one line per model call in ~/.blazer/ledger (`/cost`
+/// reads it). Off in tests and library use; on in every process that calls
+/// models — the TUI and the headless host alike.
+fn activate_spending_ledger() {
+    if let Some(dir) = blazer_common::ledger::default_dir() {
+        blazer_common::ledger::activate(dir);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // The one disk touch allowed above the block below: Windows cannot
@@ -121,11 +130,34 @@ async fn main() -> Result<()> {
         }
         Ok(cli::Cli::Update { check_only }) => return update::run_cli(check_only).await,
         Ok(cli::Cli::Doctor) => return doctor::run().await,
+        // Headless agents spend money too. These two arms used to return
+        // before the ledger was switched on below, so from 15-11 (when they
+        // were born) not one headless call reached `/cost` (found 28-11).
         Ok(cli::Cli::Run(options)) => {
+            activate_spending_ledger();
+            // What this run was told to use. A `--connection` flag wins; with
+            // none, the file decides, exactly as the agent itself resolves it.
+            let requested = options.connection.clone();
             let code = run::run_cli(options).await?;
+            // A headless run may never show a screen, so this is the one moment
+            // it can hand what it booked to the server's book. Best effort: the
+            // exit code is the run's, not the sync's, and nothing pending is
+            // lost — the cursor did not move, so the next start sends it.
+            let connection = tui::App::connection_on_disk();
+            let mode = requested
+                .or_else(|| connection.mode.clone())
+                .unwrap_or_else(|| "direct".into());
+            server_agent::upload_pending_spend(
+                &mode,
+                connection.server_url.as_deref(),
+                connection.auth_namespace.as_deref(),
+            )
+            .await;
             std::process::exit(code);
         }
         Ok(cli::Cli::Agents(command)) => {
+            // `blazer agents serve` is the daemon the MCP's agents run in.
+            activate_spending_ledger();
             let code = agents_cli::run_cli(command).await?;
             std::process::exit(code);
         }
@@ -182,11 +214,7 @@ async fn main() -> Result<()> {
             .init();
     }
 
-    // The spending ledger: one line per model call in ~/.blazer/ledger. Off in
-    // tests and library use; the TUI always keeps it (`/cost` reads it).
-    if let Some(dir) = blazer_common::ledger::default_dir() {
-        blazer_common::ledger::activate(dir);
-    }
+    activate_spending_ledger();
 
     // Sweep stale tool scratch files (~/.blazer/tmp: bash spills, browser +
     // computer-use screenshots, background-task logs) older than 7 days. The

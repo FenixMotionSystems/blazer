@@ -333,6 +333,10 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_tool_call,
             model_costs,
             max_request_image_bytes: None,
+            agent_slots: Vec::new(),
+            aux_slot: None,
+            slot_cache_to_disk: None,
+            slot_cache_max_gb: None,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -592,9 +596,21 @@ impl ModelOrigin {
 /// lowercase, so a re-selling provider's served id compares against
 /// models.dev's own (already bare) spelling.
 fn normalize_model_id(model_id: &str) -> String {
+    bare_model_id(model_id).to_ascii_lowercase()
+}
+
+/// `normalize_model_id` without the lowercase copy: the prefix-free slice.
+fn bare_model_id(model_id: &str) -> &str {
     let trimmed = model_id.trim();
-    let bare = trimmed.rsplit_once('/').map(|(_, m)| m).unwrap_or(trimmed);
-    bare.to_ascii_lowercase()
+    trimmed.rsplit_once('/').map(|(_, m)| m).unwrap_or(trimmed)
+}
+
+/// `normalize_model_id(model_id).starts_with(stem)` for a lowercase `stem`,
+/// without allocating.
+fn normalized_starts_with(model_id: &str, stem: &str) -> bool {
+    bare_model_id(model_id)
+        .get(..stem.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(stem))
 }
 
 /// One pass of suffix stripping: a re-selling provider's id often carries a
@@ -653,7 +669,7 @@ fn family_share(entry: &DirectProviderCatalogEntry, stem: &str) -> f64 {
     let hits = entry
         .models
         .iter()
-        .filter(|m| normalize_model_id(m).starts_with(stem))
+        .filter(|m| normalized_starts_with(m, stem))
         .count();
     hits as f64 / entry.models.len() as f64
 }
@@ -683,6 +699,179 @@ const MODEL_MAKERS: &[&str] = &[
     "inception",
 ];
 
+/// Every model of a catalogue hashed by its normalized id, so an origin lookup
+/// costs one map probe instead of a walk over the whole catalogue.
+///
+/// Built once per catalogue, because the walk it replaces ran per model, per
+/// provider, several times per refresh: the baked snapshot alone is 223 entries
+/// and 7667 models, and the refreshed cache on top of it another 314 and 8878
+/// (measured 2026-11-28).
+///
+/// Holds `(entry index, model id)` rather than references, so the index can be
+/// kept beside the catalogue it describes and outlive a single lookup. A caller
+/// must pass the same catalogue the index was built from; [`catalogs`] below is
+/// the way to guarantee that.
+#[derive(Debug, Default)]
+pub struct CatalogIndex {
+    by_id: std::collections::HashMap<String, Vec<(usize, String)>>,
+}
+
+/// A catalogue and its index, kept together so the two can never disagree.
+///
+/// This is what [`crate::cost::models_dev_catalog`] memoizes: the entries are an
+/// `Arc`, so holding the index does not duplicate six megabytes of parsed JSON,
+/// and the `usize` inside each hit is always a valid position in `entries`.
+pub struct IndexedCatalog {
+    entries: std::sync::Arc<Vec<DirectProviderCatalogEntry>>,
+    index: CatalogIndex,
+}
+
+impl IndexedCatalog {
+    pub fn new(entries: std::sync::Arc<Vec<DirectProviderCatalogEntry>>) -> Self {
+        let index = CatalogIndex::build(&entries);
+        Self { entries, index }
+    }
+
+    pub fn entries(&self) -> &[DirectProviderCatalogEntry] {
+        &self.entries
+    }
+
+    pub fn index(&self) -> &CatalogIndex {
+        &self.index
+    }
+
+    pub fn shared_entries(&self) -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
+        self.entries.clone()
+    }
+
+    pub fn find_origin(&self, model_id: &str) -> Option<ModelOrigin> {
+        self.index.find_origin(model_id, &self.entries, None)
+    }
+
+    pub fn origin_metadata(&self, model_id: &str) -> Option<OriginModelMetadata> {
+        self.index.origin_metadata(model_id, &self.entries, None)
+    }
+}
+
+impl CatalogIndex {
+    pub fn build(catalog: &[DirectProviderCatalogEntry]) -> Self {
+        let mut by_id: std::collections::HashMap<String, Vec<(usize, String)>> =
+            std::collections::HashMap::new();
+        for (position, entry) in catalog.iter().enumerate() {
+            for model in &entry.models {
+                by_id
+                    .entry(normalize_model_id(model))
+                    .or_default()
+                    .push((position, model.clone()));
+            }
+        }
+        Self { by_id }
+    }
+
+    /// Every `(entry, model)` whose listing normalizes to `needle`, in
+    /// catalogue order — the same set and the same order the full walk
+    /// produced, which is what keeps the tie-breaking deterministic.
+    ///
+    /// `exclude` drops one provider id from the candidates. Callers use it to
+    /// keep an entry from matching itself; doing it here, per lookup, spares
+    /// them cloning the catalogue minus that entry.
+    fn matches<'a>(
+        &'a self,
+        needle: &str,
+        catalog: &'a [DirectProviderCatalogEntry],
+        exclude: Option<&str>,
+    ) -> Vec<(&'a DirectProviderCatalogEntry, &'a String)> {
+        self.by_id
+            .get(needle)
+            .map(|hits| {
+                hits.iter()
+                    .filter(|(position, _)| exclude.is_none_or(|id| catalog[*position].id != id))
+                    .map(|(position, model)| (&catalog[*position], model))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// [`find_model_origin`], with the index already built.
+    pub fn find_origin(
+        &self,
+        model_id: &str,
+        catalog: &[DirectProviderCatalogEntry],
+        exclude: Option<&str>,
+    ) -> Option<ModelOrigin> {
+        let query = normalize_model_id(model_id);
+        if query.is_empty() {
+            return None;
+        }
+
+        let mut candidates = self.matches(&query, catalog, exclude);
+        let mut matched_query = query;
+        let has_maker = |c: &[(&DirectProviderCatalogEntry, &String)]| {
+            c.iter().any(|(e, _)| MODEL_MAKERS.contains(&e.id.as_str()))
+        };
+        // No exact listing, or only resellers' listings: one suffix-stripped pass
+        // (`-rl`, a date). The lab's own base model beats a reseller's exact copy
+        // of a checkpoint (vultr's `mimo-v2.6-pro-rl` against xiaomi's
+        // `mimo-v2.6-pro`), but a stripped match never displaces an exact one
+        // from a lab.
+        if candidates.is_empty() || !has_maker(&candidates) {
+            if let Some(stripped) = strip_known_suffix(&matched_query) {
+                let alt = self.matches(&stripped, catalog, exclude);
+                if !alt.is_empty() && (candidates.is_empty() || has_maker(&alt)) {
+                    candidates = alt;
+                    matched_query = stripped;
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let stem = family_stem(&matched_query);
+        // `family_share` walks the entry's whole model list. Computed inside the
+        // comparator it ran O(n log n) times per lookup: a model that dozens of
+        // providers re-list (DeepSeek) took minutes per refresh in a debug build
+        // (27-11). Once per candidate, same order.
+        let mut ranked: Vec<_> = candidates
+            .into_iter()
+            .map(|(entry, model)| (family_share(entry, &stem), entry, model))
+            .collect();
+        ranked.sort_by(|(share_a, entry_a, model_a), (share_b, entry_b, model_b)| {
+            let bare_a = !model_a.contains('/');
+            let bare_b = !model_b.contains('/');
+            let maker_a = MODEL_MAKERS.contains(&entry_a.id.as_str());
+            let maker_b = MODEL_MAKERS.contains(&entry_b.id.as_str());
+            maker_b
+                .cmp(&maker_a) // the model's own lab (true) sorts first
+                .then(bare_b.cmp(&bare_a)) // bare (true) before prefixed (false)
+                .then_with(|| {
+                    share_b
+                        .partial_cmp(share_a)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| entry_a.id.cmp(&entry_b.id))
+        });
+
+        let (_, entry, model) = ranked.into_iter().next()?;
+        Some(ModelOrigin {
+            provider_id: entry.id.clone(),
+            model_key: model.clone(),
+        })
+    }
+
+    /// [`origin_model_metadata`], with the index already built.
+    pub fn origin_metadata(
+        &self,
+        model_id: &str,
+        catalog: &[DirectProviderCatalogEntry],
+        exclude: Option<&str>,
+    ) -> Option<OriginModelMetadata> {
+        let origin = self.find_origin(model_id, catalog, exclude)?;
+        let entry = catalog.iter().find(|e| e.id == origin.provider_id)?;
+        Some(metadata_at(entry, origin))
+    }
+}
+
 /// Find which catalogue entry actually carries per-model data for
 /// `model_id`, the served id of a model some OTHER (uncatalogued or
 /// partially catalogued) provider re-serves.
@@ -696,72 +885,25 @@ const MODEL_MAKERS: &[&str] = &[
 /// whose own models are mostly that family wins (`family_share`), then the
 /// provider id breaks the tie alphabetically — so the same catalogue always
 /// resolves to the same answer.
+///
+/// Builds the catalogue index on every call. Callers that resolve more than one
+/// model — everything on a refresh path does — should hold an
+/// [`IndexedCatalog`] from [`crate::cost::models_dev_catalog`] and call
+/// [`CatalogIndex::find_origin`] instead.
 pub fn find_model_origin(
     model_id: &str,
     catalog: &[DirectProviderCatalogEntry],
 ) -> Option<ModelOrigin> {
-    let query = normalize_model_id(model_id);
-    if query.is_empty() {
-        return None;
-    }
+    CatalogIndex::build(catalog).find_origin(model_id, catalog, None)
+}
 
-    let matches_for = |needle: &str| -> Vec<(&DirectProviderCatalogEntry, &String)> {
-        let mut out = Vec::new();
-        for entry in catalog {
-            for model in &entry.models {
-                if normalize_model_id(model) == needle {
-                    out.push((entry, model));
-                }
-            }
-        }
-        out
-    };
-
-    let mut candidates = matches_for(&query);
-    let mut matched_query = query;
-    let has_maker = |c: &[(&DirectProviderCatalogEntry, &String)]| {
-        c.iter().any(|(e, _)| MODEL_MAKERS.contains(&e.id.as_str()))
-    };
-    // No exact listing, or only resellers' listings: one suffix-stripped pass
-    // (`-rl`, a date). The lab's own base model beats a reseller's exact copy
-    // of a checkpoint (vultr's `mimo-v2.6-pro-rl` against xiaomi's
-    // `mimo-v2.6-pro`), but a stripped match never displaces an exact one
-    // from a lab.
-    if candidates.is_empty() || !has_maker(&candidates) {
-        if let Some(stripped) = strip_known_suffix(&matched_query) {
-            let alt = matches_for(&stripped);
-            if !alt.is_empty() && (candidates.is_empty() || has_maker(&alt)) {
-                candidates = alt;
-                matched_query = stripped;
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return None;
-    }
-
-    let stem = family_stem(&matched_query);
-    candidates.sort_by(|(entry_a, model_a), (entry_b, model_b)| {
-        let bare_a = !model_a.contains('/');
-        let bare_b = !model_b.contains('/');
-        let maker_a = MODEL_MAKERS.contains(&entry_a.id.as_str());
-        let maker_b = MODEL_MAKERS.contains(&entry_b.id.as_str());
-        maker_b
-            .cmp(&maker_a) // the model's own lab (true) sorts first
-            .then(bare_b.cmp(&bare_a)) // bare (true) before prefixed (false)
-            .then_with(|| {
-                family_share(entry_b, &stem)
-                    .partial_cmp(&family_share(entry_a, &stem))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| entry_a.id.cmp(&entry_b.id))
-    });
-
-    let (entry, model) = candidates.into_iter().next()?;
-    Some(ModelOrigin {
-        provider_id: entry.id.clone(),
-        model_key: model.clone(),
-    })
+/// `find_model_origin` plus the actual per-model values at that origin. Builds
+/// the index per call; see [`find_model_origin`] for the indexed alternative.
+pub fn origin_model_metadata(
+    model_id: &str,
+    catalog: &[DirectProviderCatalogEntry],
+) -> Option<OriginModelMetadata> {
+    CatalogIndex::build(catalog).origin_metadata(model_id, catalog, None)
 }
 
 /// Per-model metadata pulled from a model's origin catalogue entry (see
@@ -859,6 +1001,21 @@ pub fn resolve_model_kind(
     overrides: &BTreeMap<String, crate::llm::ModelOverride>,
     catalog: &[DirectProviderCatalogEntry],
 ) -> crate::llm::MetadataValue<crate::llm::ModelKind> {
+    let index = CatalogIndex::build(catalog);
+    resolve_model_kind_indexed(provider_id, base_url, model, overrides, catalog, &index)
+}
+
+/// [`resolve_model_kind`] with the catalogue index already built. The model
+/// picker asks about every model of every provider on each snapshot — that is
+/// the whole reason this variant exists.
+pub fn resolve_model_kind_indexed(
+    provider_id: &str,
+    base_url: &str,
+    model: &str,
+    overrides: &BTreeMap<String, crate::llm::ModelOverride>,
+    catalog: &[DirectProviderCatalogEntry],
+    index: &CatalogIndex,
+) -> crate::llm::MetadataValue<crate::llm::ModelKind> {
     use crate::llm::{MetadataValue, ModelKind};
 
     if let Some(kind) = model_entry(overrides, model).and_then(|(_, over)| over.kind) {
@@ -880,7 +1037,7 @@ pub fn resolve_model_kind(
             return MetadataValue::default_with(ModelKind::Chat);
         }
     }
-    let origin = origin_model_metadata(model, catalog);
+    let origin = index.origin_metadata(model, catalog, None);
     if let Some(kind) = origin
         .as_ref()
         .and_then(|meta| meta.output_modalities.as_deref())
@@ -908,13 +1065,26 @@ pub fn resolve_model_metadata(
     overrides: &BTreeMap<String, crate::llm::ModelOverride>,
     catalog: &[DirectProviderCatalogEntry],
 ) -> crate::llm::ResolvedModelMetadata {
+    let index = CatalogIndex::build(catalog);
+    resolve_model_metadata_indexed(provider_id, base_url, model, overrides, catalog, &index)
+}
+
+/// [`resolve_model_metadata`] with the catalogue index already built.
+pub fn resolve_model_metadata_indexed(
+    provider_id: &str,
+    base_url: &str,
+    model: &str,
+    overrides: &BTreeMap<String, crate::llm::ModelOverride>,
+    catalog: &[DirectProviderCatalogEntry],
+    index: &CatalogIndex,
+) -> crate::llm::ResolvedModelMetadata {
     use crate::llm::{
         CostMetadata, MetadataValue, ModalityMetadata, ModelKind, ResolvedModelMetadata,
     };
 
     let own = catalog_entry_for_provider(provider_id, base_url, catalog);
     let override_ = model_entry(overrides, model).map(|(_, value)| value);
-    let origin_meta = origin_model_metadata(model, catalog);
+    let origin_meta = index.origin_metadata(model, catalog, None);
 
     let context_size = match override_.and_then(|o| o.context_size) {
         Some(value) => MetadataValue::manual(value),
@@ -1152,15 +1322,12 @@ pub fn resolve_model_metadata(
     }
 }
 
-/// `find_model_origin` plus the actual per-model values at that origin.
-pub fn origin_model_metadata(
-    model_id: &str,
-    catalog: &[DirectProviderCatalogEntry],
-) -> Option<OriginModelMetadata> {
-    let origin = find_model_origin(model_id, catalog)?;
-    let entry = catalog.iter().find(|e| e.id == origin.provider_id)?;
+/// The per-model values `entry` carries for `origin`'s model, as an
+/// [`OriginModelMetadata`]. The one place the fields are assembled, shared by
+/// the indexed and the unindexed lookup.
+fn metadata_at(entry: &DirectProviderCatalogEntry, origin: ModelOrigin) -> OriginModelMetadata {
     let key = origin.model_key.as_str();
-    Some(OriginModelMetadata {
+    OriginModelMetadata {
         context_size: entry.model_context_sizes.get(key).copied(),
         output_tokens: entry.model_output_tokens.get(key).copied(),
         input_modalities: entry.model_input_modalities.get(key).cloned(),
@@ -1170,7 +1337,7 @@ pub fn origin_model_metadata(
         effort_values: entry.model_effort_values.get(key).cloned(),
         tool_call: entry.model_tool_call.get(key).copied(),
         origin,
-    })
+    }
 }
 
 /// Gap-fill `entry`'s own per-model maps from each served model's origin
@@ -1182,19 +1349,16 @@ pub fn fill_model_metadata_from_origins(
     entry: &mut DirectProviderCatalogEntry,
     catalog: &[DirectProviderCatalogEntry],
 ) {
-    // Exclude the entry itself from the search catalog. `entry`'s own served
-    // ids normalize the same way everyone else's do, so without this a model
-    // like PrimaLabs' `primalabs-ai/MiMo-V2.6-Pro-RL` matches ITS OWN listing
-    // exactly (same normalized id) before the suffix-stripping pass ever gets
-    // a chance to reach xiaomi's `mimo-v2.6-pro` — a self-match that carries
-    // none of the data this function exists to find.
-    let others: Vec<DirectProviderCatalogEntry> = catalog
-        .iter()
-        .filter(|candidate| candidate.id != entry.id)
-        .cloned()
-        .collect();
+    // The entry itself is excluded from the search rather than filtered out of
+    // a copy of the catalogue. `entry`'s own served ids normalize the same way
+    // everyone else's do, so without this a model like PrimaLabs'
+    // `primalabs-ai/MiMo-V2.6-Pro-RL` matches ITS OWN listing exactly (same
+    // normalized id) before the suffix-stripping pass ever gets a chance to
+    // reach xiaomi's `mimo-v2.6-pro` — a self-match that carries none of the
+    // data this function exists to find.
+    let index = CatalogIndex::build(catalog);
     for model in entry.models.clone() {
-        let Some(meta) = origin_model_metadata(&model, &others) else {
+        let Some(meta) = index.origin_metadata(&model, catalog, Some(&entry.id)) else {
             continue;
         };
         if !entry.model_context_sizes.contains_key(&model) {
@@ -2136,6 +2300,48 @@ mod tests {
             origin_model_metadata("primalabs-ai/MiMo-V2.6-Pro-RL", &[reseller, lab]).unwrap();
         assert_eq!(meta.origin.source_label(), "xiaomi/mimo-v2.6-pro");
         assert_eq!(meta.context_size, Some(1_048_576));
+    }
+
+    /// The origin lookup used to walk the WHOLE catalogue for every model of
+    /// every provider: 223 baked entries and 7667 models (plus the refreshed
+    /// cache, 314 and 8878) compared against each id, several times per
+    /// refresh. Measured on the real catalogue 2026-11-28 in a debug build,
+    /// 60 lookups took long enough that the server's startup refresh never
+    /// finished inside 25 minutes.
+    ///
+    /// 60 models is about what one provider advertises. In a debug build —
+    /// no optimisation at all — the whole batch has to come back in seconds.
+    #[test]
+    fn sixty_origin_lookups_take_seconds_not_minutes() {
+        let catalog = baked_snapshot();
+        // Ids a reselling provider would serve: prefixed and mixed-case, so the
+        // lookup cannot shortcut on an exact byte match.
+        let ids: Vec<String> = catalog
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .models
+                    .iter()
+                    .take(2)
+                    .map(|model| format!("reseller-ai/{model}"))
+            })
+            .take(60)
+            .collect();
+        assert_eq!(ids.len(), 60);
+
+        let started = std::time::Instant::now();
+        let index = CatalogIndex::build(&catalog);
+        let found = ids
+            .iter()
+            .filter(|id| index.find_origin(id, &catalog, None).is_some())
+            .count();
+        let elapsed = started.elapsed();
+
+        assert_eq!(found, 60, "every catalogued model must still resolve");
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "60 origin lookups took {elapsed:?}; the catalogue index is not being used"
+        );
     }
 
     /// PrimaLabs (`primalabs`, not in models.dev at all) re-serves the exact

@@ -37,6 +37,13 @@ pub(crate) struct BackendCompleteRequest {
     /// pair that does not resolve is an error, not a silent fallback.
     #[serde(default)]
     provider_id: Option<String>,
+    /// The conversation, and whether this is loose work. A `complete` call is
+    /// one-shot by nature — a title, a summary — so the TUI says `aux` and it
+    /// never takes a conversation's llama-server slot.
+    #[serde(default)]
+    blazer_session_id: Option<String>,
+    #[serde(default)]
+    blazer_call_kind: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -59,6 +66,8 @@ pub(crate) struct BackendTitleRequest {
     /// The provider the session belongs to, paired with `model`.
     #[serde(default)]
     provider_id: Option<String>,
+    // No slot fields here on purpose: a title is ALWAYS loose work, so the
+    // generation path marks it `aux` itself instead of trusting the caller to.
 }
 
 /// A requested model, or `None` when the caller did not really ask for one.
@@ -325,6 +334,15 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
             Ok(handle) => (Some(handle), None),
             Err(e) => (None, Some(e.to_string())),
         };
+    // The decision route (the `auto`-mode reviewer, P4) has no fallback:
+    // absent when unconfigured (not an error), an error when configured but
+    // the provider no longer resolves.
+    let decision_configured = state.backend.has_decision_provider().await;
+    let (decision_handle, decision_error) = match state.backend.decision_provider_handle().await {
+        Ok(handle) => (Some(handle), None),
+        Err(e) if decision_configured => (None, Some(e.to_string())),
+        Err(_) => (None, None),
+    };
     let ocr_model = ocr_handle
         .as_ref()
         .and_then(|h| h.config.model_name.clone());
@@ -332,6 +350,9 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         .as_ref()
         .and_then(|h| h.config.model_name.clone());
     let web_filter_model = web_filter_handle
+        .as_ref()
+        .and_then(|h| h.config.model_name.clone());
+    let decision_model = decision_handle
         .as_ref()
         .and_then(|h| h.config.model_name.clone());
 
@@ -429,6 +450,29 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         }
         (None, None) => {}
     }
+    // The `auto`-mode reviewer's route (P4). Like embeddings it has no chat
+    // fallback, so an unconfigured server simply has no `decision` workload —
+    // which the web's Routing reads as "no reviewer".
+    match (decision_handle.as_ref(), decision_error.as_ref()) {
+        (Some(handle), _) => {
+            workloads.insert(
+                "decision".into(),
+                serde_json::to_value(
+                    WorkloadCapability::from_handle(handle).with_candidate_models(
+                        build_candidate_models(&handle.id, &handle.config.base_url, false),
+                    ),
+                )
+                .unwrap(),
+            );
+        }
+        (None, Some(error)) => {
+            workloads.insert(
+                "decision".into(),
+                serde_json::to_value(WorkloadCapability::from_error(error)).unwrap(),
+            );
+        }
+        (None, None) => {}
+    }
 
     axum::Json(serde_json::json!({
         "chat":        true,
@@ -454,6 +498,18 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         "webFilterProviderLabel": web_filter_handle.as_ref().map(|h| h.config.display_name(&h.id)),
         "webFilterModel": web_filter_model,
         "webFilterError": web_filter_error,
+        "decisionProviderId": decision_handle.as_ref().map(|h| h.id.clone()),
+        "decisionProviderLabel": decision_handle.as_ref().map(|h| h.config.display_name(&h.id)),
+        "decisionModel": decision_model,
+        "decisionError": decision_error,
+        "decisionConfigured": decision_configured,
+        // True when a reviewer is actually wired into the agents — the
+        // decision route resolves. Mirrors `decisionConfigured`, which only
+        // says the route was set (it may name a provider that is gone).
+        "decisionReviewer": decision_handle.is_some(),
+        // The bar in force, so a client that judges with this route blocks at
+        // the same probability the server does.
+        "decisionThreshold": state.backend.decision_threshold().await,
         "providerId":  active.id,
         "providerLabel": active.config.display_name(&active.id),
         "fimProviderId": fim.id,
@@ -717,7 +773,12 @@ pub(crate) async fn refresh_models_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<backend::RefreshModelsRequest>,
 ) -> impl IntoResponse {
-    let _ = blazer_common::models_dev::refresh_cache().await;
+    // The web asks for this every time the model picker opens and every time
+    // a provider is clicked in it. Re-downloading the whole models.dev
+    // catalogue (~6 MB) on each of those made the picker sit on «Refrescando»
+    // for seconds; the catalogue barely changes, so a day-old copy is fine.
+    // The provider's own model list below is still fetched live.
+    let _ = blazer_common::models_dev::refresh_cache_if_stale().await;
     match state.backend.refresh_models(request).await {
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
@@ -742,6 +803,86 @@ pub(crate) async fn remove_provider_handler(
         Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
         Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
     }
+}
+
+pub(crate) async fn set_local_slots_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::SetLocalSlotsRequest>,
+) -> impl IntoResponse {
+    match state.backend.set_local_slots(request).await {
+        Ok(snapshot) => axum::Json(serde_json::json!(snapshot)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+/// What llama-server says about its own slots: `slots_n_ctx` per slot and how
+/// many it serves. Asked live, because the answer is the server's
+/// configuration, not something to keep a copy of.
+pub(crate) async fn local_slots_props_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<LocalSlotsQuery>,
+) -> impl IntoResponse {
+    let provider_id = query.provider_id.trim().to_string();
+    let config = {
+        let providers = state.backend.providers_snapshot().await;
+        match providers.get(&provider_id) {
+            Some(config) => config.clone(),
+            None => {
+                return axum::Json(
+                    serde_json::json!({ "error": format!("provider '{provider_id}' is not found") }),
+                );
+            }
+        }
+    };
+    let url = blazer_common::reasoning::props_url_for_base(&config.base_url);
+    let mut request = reqwest::Client::new().get(&url).timeout(std::time::Duration::from_secs(5));
+    if let Some(key) = config.resolved_api_key().filter(|key| !key.trim().is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    match request.send().await {
+        Ok(response) if response.status().is_success() => {
+            let body: serde_json::Value =
+                response.json().await.unwrap_or(serde_json::Value::Null);
+            let slots_n_ctx: Vec<u64> = body
+                .get("slots_n_ctx")
+                .and_then(|value| value.as_array())
+                .map(|slots| slots.iter().filter_map(serde_json::Value::as_u64).collect())
+                .unwrap_or_default();
+            let total_slots = body
+                .get("total_slots")
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    // A single-slot build reports one context and no array.
+                    body.get("default_generation_settings")
+                        .and_then(|settings| settings.get("n_ctx"))
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|n_ctx| *n_ctx > 0)
+                        .map(|_| 1)
+                });
+            axum::Json(serde_json::json!({
+                "providerId": provider_id,
+                "reachable": true,
+                "slotsNctx": slots_n_ctx,
+                "totalSlots": total_slots,
+            }))
+        }
+        Ok(response) => axum::Json(serde_json::json!({
+            "providerId": provider_id,
+            "reachable": false,
+            "error": format!("HTTP {}", response.status().as_u16()),
+        })),
+        Err(error) => axum::Json(serde_json::json!({
+            "providerId": provider_id,
+            "reachable": false,
+            "error": error.to_string(),
+        })),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalSlotsQuery {
+    provider_id: String,
 }
 
 pub(crate) async fn set_model_context_handler(
@@ -1125,7 +1266,34 @@ pub(crate) async fn backend_complete_handler(
     let input = ChatInput {
         system: request.system,
         messages: vec![LlmChatMessage::text("user", request.prompt)],
+        // Loose work: a title or a summary is never resumed, so it must not
+        // take a conversation's llama-server slot. With no aux slot configured
+        // the scheduler leaves it unpinned, as before.
+        session_id: request
+            .blazer_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string),
+        slot_call_kind: blazer_common::llm::CallKind::parse(request.blazer_call_kind.as_deref()),
         ..Default::default()
+    };
+    // Through the manager's scheduler, so this one-shot goes to the aux slot
+    // when the provider declared one (and nowhere otherwise).
+    let scheduler = state
+        .backend
+        .slot_scheduler(&active.id, &active.config)
+        .await;
+    let provider: Arc<dyn blazer_common::llm::LlmProvider> = match scheduler {
+        Some(scheduler) => crate::slots::pinned_provider(
+            Arc::clone(&provider),
+            scheduler,
+            &active.config.base_url,
+            active.config.resolved_api_key(),
+        )
+        .map(|pinned| pinned as Arc<dyn blazer_common::llm::LlmProvider>)
+        .unwrap_or(provider),
+        None => provider,
     };
     let cancel = CancellationToken::new();
     let mut rx = provider.stream_completion(input, cancel);
@@ -1337,7 +1505,7 @@ pub(crate) async fn diagnostics_handler(State(state): State<Arc<AppState>>) -> i
     let backend = state.backend.as_ref();
     // All five probes run concurrently so a wedged endpoint costs one timeout,
     // not five, and every failure stays a per-workload result.
-    let (title, ocr, vision, embeddings, web_filter) = tokio::join!(
+    let (title, ocr, vision, embeddings, web_filter, decision) = tokio::join!(
         workload_health_report(
             backend.has_title_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
@@ -1363,6 +1531,11 @@ pub(crate) async fn diagnostics_handler(State(state): State<Arc<AppState>>) -> i
             WORKLOAD_PROBE_TIMEOUT,
             || backend.web_filter_provider_handle(),
         ),
+        workload_health_report(
+            backend.has_decision_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || backend.decision_provider_handle(),
+        ),
     );
     axum::Json(serde_json::json!({
         "workloads": {
@@ -1371,6 +1544,7 @@ pub(crate) async fn diagnostics_handler(State(state): State<Arc<AppState>>) -> i
             "vision":     vision,
             "embeddings": embeddings,
             "webFilter":  web_filter,
+            "decision":   decision,
         },
         "version": env!("CARGO_PKG_VERSION"),
     }))
@@ -1497,7 +1671,6 @@ mod request_model_tests {
 mod diagnostics_tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
-    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
 
     use crate::backend::{BackendManager, UpdateBackendRoutesRequest};
@@ -1505,13 +1678,10 @@ mod diagnostics_tests {
 
     use super::*;
 
-    // Serializes env-var mutation across the diagnostics tests in THIS test
-    // binary. (backend.rs's tests are a separate test executable — process
-    // env never crosses binaries, so no shared lock is needed.)
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
+    // ONE lock for the whole test binary (`crate::test_env`): these tests
+    // redirect BLAZER_ROUTES_FILE / BLAZER_AUTH_FILE, and a lock per module
+    // would leave them racing over the same process-global path.
+    use crate::test_env::env_lock;
 
     struct EnvOverride {
         name: &'static str,
@@ -1579,12 +1749,15 @@ mod diagnostics_tests {
             ocr_provider_id: ocr.map(ToOwned::to_owned),
             title_provider_id: title.map(ToOwned::to_owned),
             web_filter_provider_id: None,
+            decision_provider_id: None,
             fim_model: None,
             vision_model: None,
             oracle_model: None,
             ocr_model: None,
             title_model: None,
             web_filter_model: None,
+            decision_model: None,
+            decision_threshold: None,
         }
     }
 
@@ -1750,6 +1923,18 @@ mod diagnostics_tests {
         assert!(embeddings.provider_id.is_none());
         assert!(embeddings.error.is_none());
 
+        // The auto-mode reviewer (P4) is the same family: no decision route
+        // means no reviewer, and saying "not configured" is not saying "broken".
+        let decision = workload_health_report(
+            manager.has_decision_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.decision_provider_handle(),
+        )
+        .await;
+        assert_eq!(decision.status, WorkloadStatus::NotConfigured);
+        assert!(decision.provider_id.is_none());
+        assert!(decision.error.is_none());
+
         cleanup(&fixture);
     }
 
@@ -1911,6 +2096,44 @@ mod diagnostics_tests {
         cleanup(&fixture);
     }
 
+    /// The `decision` row (P4's auto-mode reviewer route) resolves like every
+    /// other dedicated route: configured + reachable reads `Ok`, and the
+    /// request carries the decision row of the routing view. The reviewer
+    /// injection and `/api/decision` both lean on this handle.
+    #[tokio::test]
+    async fn decision_route_reports_ok_when_configured_and_reachable() {
+        let _guard = env_lock().lock().unwrap();
+        let mut decision_provider = local_provider("D1", "d1-2B");
+        decision_provider.base_url = spawn_ok_server().await;
+        let fixture = manager_with(vec![("decision", decision_provider)]).await;
+        let manager = &fixture.manager;
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                decision_provider_id: Some("decision".to_string()),
+                decision_model: Some("d1-2B".to_string()),
+                decision_threshold: Some(0.5),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+
+        let handle = manager.decision_provider_handle().await.unwrap();
+        assert_eq!(handle.id, "decision");
+
+        let report = workload_health_report(
+            manager.has_decision_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.decision_provider_handle(),
+        )
+        .await;
+
+        assert_eq!(report.status, WorkloadStatus::Ok);
+        assert_eq!(report.provider_id.as_deref(), Some("decision"));
+        assert!(report.error.is_none());
+
+        cleanup(&fixture);
+    }
+
     /// An endpoint that accepts connections but never answers must not hang
     /// the diagnostic — the probe timeout turns it into a `Failing` result.
     #[tokio::test]
@@ -2010,5 +2233,70 @@ mod diagnostics_tests {
         let _ = std::fs::remove_file(&providers_path);
         let _ = std::fs::remove_file(&auth_path);
         let _ = std::fs::remove_file(&routes_path);
+    }
+
+    async fn capabilities_body(state: &crate::AppState) -> serde_json::Value {
+        use axum::response::IntoResponse;
+        let response = capabilities_handler(axum::extract::State(std::sync::Arc::new(
+            state.clone(),
+        )))
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The backend view carried by `/api/capabilities` names the decision row
+    /// (the P4 auto-mode reviewer's route) with the same keys as title's, and
+    /// both this view and the capabilities flag say whether a reviewer is
+    /// actually wired in. Unconfigured: absent row, no reviewer.
+    #[tokio::test]
+    async fn the_backend_view_carries_the_decision_row_and_the_reviewer() {
+        let _guard = env_lock().lock().unwrap();
+        let worktrees = unique_temp_path("capabilities-decision");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        let providers_path = unique_temp_path("providers-capabilities-decision.json");
+        let auth_path = unique_temp_path("auth-capabilities-decision.json");
+        let routes_path = unique_temp_path("routes-capabilities-decision.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(&worktrees);
+        let body = capabilities_body(&state).await;
+        assert!(body["decisionProviderId"].is_null(), "{body}");
+        assert!(body["decisionProviderLabel"].is_null(), "{body}");
+        assert!(body["decisionModel"].is_null(), "{body}");
+        assert!(body["decisionError"].is_null(), "{body}");
+        assert_eq!(body["decisionConfigured"], serde_json::json!(false), "{body}");
+        assert_eq!(body["decisionReviewer"], serde_json::json!(false), "{body}");
+
+        state
+            .backend
+            .update_routes(UpdateBackendRoutesRequest {
+                decision_provider_id: Some("default".into()),
+                decision_model: Some("d1-2B".into()),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+        let body = capabilities_body(&state).await;
+        assert_eq!(
+            body["decisionProviderId"],
+            serde_json::json!("default"),
+            "{body}"
+        );
+        assert!(body["decisionProviderLabel"].is_string(), "{body}");
+        assert_eq!(body["decisionModel"], serde_json::json!("d1-2B"), "{body}");
+        assert!(body["decisionError"].is_null(), "{body}");
+        assert_eq!(body["decisionConfigured"], serde_json::json!(true), "{body}");
+        assert_eq!(body["decisionReviewer"], serde_json::json!(true), "{body}");
+
+        let _ = std::fs::remove_file(&providers_path);
+        let _ = std::fs::remove_file(&auth_path);
+        let _ = std::fs::remove_file(&routes_path);
+        let _ = std::fs::remove_dir_all(&worktrees);
     }
 }

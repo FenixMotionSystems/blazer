@@ -499,6 +499,87 @@ export async function updateBackendConfig(
   await probeServer();
 }
 
+/** llama-server slot settings for a local provider, as saved on the server. */
+export interface LocalSlotsSettings {
+  agentSlots: number[];
+  auxSlot?: number;
+  slotCacheToDisk: boolean;
+  slotCacheMaxGb?: number;
+}
+
+/** What the provider's own `/props` says about its slots. */
+export interface LocalSlotsProps {
+  providerId: string;
+  reachable: boolean;
+  slotsNctx?: number[];
+  totalSlots?: number;
+  error?: string;
+}
+
+/**
+ * Save a local provider's llama-server slot positions. The server persists them
+ * with the rest of the provider and forgets its old bookkeeping, because which
+ * conversation sat in slot 0 says nothing about a server with different slots.
+ */
+export async function saveLocalSlots(
+  providerId: string,
+  settings: LocalSlotsSettings,
+): Promise<void> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl || !providerId) return;
+  const res = await serverFetch(`${baseUrl}/api/backend/local-slots`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ providerId, ...settings }),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as BackendState & { error?: string };
+  if (data.error) throw new Error(data.error);
+  conn.backend = data;
+}
+
+/**
+ * The conversations waiting for a llama-server slot right now.
+ *
+ * A turn queued for the local model is not working, and saying it is would be a
+ * lie about where the time goes: it is waiting for a slot whose cache is worth
+ * keeping. Returned rather than written into `app`, because `app` already
+ * imports this module (writing back would make the cycle real). Cheap by design
+ * — one GET — and only called while a turn is running.
+ */
+export async function fetchLocalSlotQueue(): Promise<Set<string> | null> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return null;
+  try {
+    const res = await serverFetch(`${baseUrl}/api/backend`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as BackendState;
+    conn.backend = data;
+    const queued = new Set<string>();
+    for (const slots of data.localSlots ?? []) {
+      for (const session of slots.waitingSessions ?? []) queued.add(session);
+    }
+    return queued;
+  } catch {
+    // A transient failure leaves the caller's last known queue in place.
+    return null;
+  }
+}
+
+/**
+ * Ask the provider's llama-server how many slots it serves and how big they
+ * are (`/props`). Live on purpose: the answer is the server's configuration.
+ */
+export async function fetchLocalSlotsProps(providerId: string): Promise<LocalSlotsProps | null> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl || !providerId) return null;
+  const res = await serverFetch(
+    `${baseUrl}/api/backend/local-slots/props?providerId=${encodeURIComponent(providerId)}`,
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as LocalSlotsProps;
+}
+
 /**
  * Set (or clear, when `reasoningEffort` is undefined/empty) the reasoning
  * effort for a single model of a provider. Reasoning effort is stored
@@ -728,12 +809,15 @@ export async function updateBackendRoutes(patch: {
   ocrProviderId?: string;
   titleProviderId?: string;
   webFilterProviderId?: string;
+  decisionProviderId?: string;
   fimModel?: string;
   visionModel?: string;
   oracleModel?: string;
   ocrModel?: string;
   titleModel?: string;
   webFilterModel?: string;
+  decisionModel?: string;
+  decisionThreshold?: number;
 }): Promise<void> {
   const baseUrl = serverBaseUrl();
   if (!baseUrl) return;

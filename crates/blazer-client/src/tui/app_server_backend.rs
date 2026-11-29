@@ -303,23 +303,7 @@ impl App {
         Self::resolved_server_url_for(&self.connection_snapshot)
     }
 
-    pub(super) fn preferred_server_provider_id() -> Option<String> {
-        Self::current_client_connection()
-            .ok()
-            .and_then(|connection| connection.server_provider)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    }
-
-    pub(super) fn preferred_server_model() -> Option<String> {
-        Self::current_client_connection()
-            .ok()
-            .and_then(|connection| connection.server_model)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    }
-
-    /// `preferred_server_model`, snapshot-backed — the omen-alpha fix. Used
+    /// `server_model` from client.toml, snapshot-backed — the omen-alpha fix. Used
     /// by `llm_for_server_relay` as the fallback when this process has not
     /// yet fetched `server_backend_state.active_model`.
     /// `preferred_server_model`, against an explicit `[connection]` snapshot
@@ -469,7 +453,9 @@ impl App {
         let token = self.server_api_token_snapshot();
         let mut lookup = |provider_id: &str, model: &str| {
             self.cached_server_tool_mode(Some(provider_id), model)
-                .or_else(|| Self::fetch_server_model_tool_mode(&server_url, provider_id, model).ok())
+                .or_else(|| {
+                    Self::fetch_server_model_tool_mode(&server_url, provider_id, model).ok()
+                })
         };
         crate::server_agent::child_catalog(&state, &server_url, token.as_deref(), &mut lookup)
     }
@@ -484,8 +470,7 @@ impl App {
     /// what the person waits on with the keyboard blocked, so it is short. A
     /// LAN round trip is single-digit milliseconds; three seconds leaves room
     /// for a slow name lookup and still feels like an answer.
-    pub(super) const SERVER_PROBE_TIMEOUT: std::time::Duration =
-        std::time::Duration::from_secs(3);
+    pub(super) const SERVER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
     /// One blocking read of `/api/backend` with a deadline — what `/server on`
     /// uses to decide whether the address it was given is worth switching to.
@@ -604,9 +589,38 @@ impl App {
         server_url: &str,
         oracle_provider_id: Option<&str>,
     ) -> std::result::Result<ServerBackendStateView, String> {
+        Self::post_server_routes(
+            server_url,
+            Some(oracle_provider_id.unwrap_or("")),
+            None,
+            None,
+        )
+    }
+
+    /// Set the `auto`-mode reviewer's route on the server (`/models`' decision
+    /// row, server mode). An empty provider clears it — the same shape as the
+    /// oracle route — and the server then has no reviewer.
+    pub(super) fn update_server_decision_route(
+        provider_id: &str,
+        model: Option<&str>,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        Self::post_server_routes(&Self::resolved_server_url(), None, Some(provider_id), model)
+    }
+
+    /// The one `POST /api/backend/routes` behind both route setters. Each
+    /// argument that is `Some` goes on the wire; a cleared route is the empty
+    /// string, which is what the server reads as "no route".
+    fn post_server_routes(
+        server_url: &str,
+        oracle_provider_id: Option<&str>,
+        decision_provider_id: Option<&str>,
+        decision_model: Option<&str>,
+    ) -> std::result::Result<ServerBackendStateView, String> {
         let lang = i18n::resolve_lang();
         let base = Self::server_http_base_url(server_url);
         let oracle = oracle_provider_id.map(str::to_string);
+        let decision = decision_provider_id.map(str::to_string);
+        let decision_model = decision_model.map(str::to_string);
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
                 let mut payload = serde_json::Map::new();
@@ -615,10 +629,21 @@ impl App {
                         "oracleProviderId".to_string(),
                         serde_json::Value::String(id),
                     );
-                } else {
+                }
+                if let Some(id) = decision {
                     payload.insert(
-                        "oracleProviderId".to_string(),
-                        serde_json::Value::String(String::new()),
+                        "decisionProviderId".to_string(),
+                        serde_json::Value::String(id.clone()),
+                    );
+                    // A cleared route clears the model with it: a model with no
+                    // provider is a route nobody can resolve.
+                    payload.insert(
+                        "decisionModel".to_string(),
+                        serde_json::Value::String(
+                            decision_model
+                                .filter(|model| !model.trim().is_empty())
+                                .unwrap_or_default(),
+                        ),
                     );
                 }
                 let res = Self::server_http_client()
@@ -736,7 +761,8 @@ impl App {
         // With a deadline: this runs with the keyboard blocked, and the plain
         // fetch has none — a server that accepts and never answers froze the
         // TUI on Enter (review 14-11).
-        match Self::fetch_server_backend_state_within(&server_url, Some(Self::SERVER_PROBE_TIMEOUT)) {
+        match Self::fetch_server_backend_state_within(&server_url, Some(Self::SERVER_PROBE_TIMEOUT))
+        {
             Ok(state) => self.update_server_backend_cache(state),
             Err(_) => {
                 self.server_backend_fetched_at = Some(std::time::Instant::now());
@@ -838,12 +864,61 @@ impl App {
         provider_id: Option<&str>,
         model: &str,
     ) -> Option<blazer_common::llm::ToolMode> {
-        let provider_id = provider_id.map(str::trim).filter(|value| !value.is_empty())?;
+        let provider_id = provider_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
         self.server_model_tool_modes
             .borrow()
             .get(&(provider_id.to_string(), model.trim().to_string()))
             .filter(|(at, _)| at.elapsed() < Self::SERVER_STATE_MAX_AGE)
             .map(|(_, mode)| *mode)
+    }
+
+    /// Ask the server which conversations are WAITING for a llama-server slot,
+    /// and keep that in the cached state the footer reads.
+    ///
+    /// Only the queue is refreshed here, not the whole provider view: this runs
+    /// while a turn is in flight, and rebuilding everything every three seconds
+    /// would be a lot of work to learn one list. Returns whether anything
+    /// changed, so the caller redraws only then.
+    pub(super) fn refresh_server_slot_queue(&mut self) -> bool {
+        if Self::resolved_connection_mode() != "server" {
+            return false;
+        }
+        let base = Self::server_http_base_url(&Self::resolved_server_url());
+        let client = Self::server_http_client();
+        let fetched = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let res = client
+                    .get(format!("{}/api/backend", base))
+                    .timeout(std::time::Duration::from_secs(10))
+                    .send()
+                    .await
+                    .ok()?;
+                if !res.status().is_success() {
+                    return None;
+                }
+                res.json::<ServerBackendStateView>().await.ok()
+            })
+        });
+        let Some(fetched) = fetched else {
+            return false;
+        };
+        let Some(state) = self.server_backend_state.as_mut() else {
+            return false;
+        };
+        let before: Vec<String> = state
+            .local_slots
+            .iter()
+            .flat_map(|slots| slots.waiting_sessions.clone())
+            .collect();
+        let after: Vec<String> = fetched
+            .local_slots
+            .iter()
+            .flat_map(|slots| slots.waiting_sessions.clone())
+            .collect();
+        state.local_slots = fetched.local_slots;
+        before != after
     }
 
     pub(super) fn refresh_server_backend_state(
@@ -859,39 +934,19 @@ impl App {
                 self.refreshing_backend = true;
                 let tx = tx.clone();
                 let server_url = Self::resolved_server_url();
-                let preferred_provider_id = Self::preferred_server_provider_id();
-                let preferred_model = Self::preferred_server_model();
                 let lang = self.lang.clone();
 
+                // Read only. This used to POST /api/backend/select whenever the
+                // server's active provider differed from this machine's
+                // `server_provider` in client.toml: every refresh of every TUI
+                // moved the whole server's default (web and other clients
+                // included) back to that TUI's preference. A session's model
+                // belongs to the session pair; the server default is changed
+                // only by an explicit choice (live, 2026-11-27: a Windows TUI
+                // kept putting OpenCode back while aura was meant to run local).
                 tokio::spawn(async move {
                     let res = tokio::task::spawn_blocking(move || {
-                        let mut state = Self::fetch_server_backend_state(&server_url)?;
-                        if let Some(preferred_provider_id) = preferred_provider_id {
-                            let provider_exists = state
-                                .providers
-                                .iter()
-                                .any(|provider| provider.id == preferred_provider_id);
-                            let current_model = state
-                                .providers
-                                .iter()
-                                .find(|provider| provider.id == state.active_provider_id)
-                                .and_then(|provider| provider.active_model.clone())
-                                .or_else(|| state.active_model.clone());
-                            let provider_differs =
-                                state.active_provider_id != preferred_provider_id;
-                            let model_differs = preferred_model
-                                .as_deref()
-                                .is_some_and(|model| current_model.as_deref() != Some(model));
-
-                            if provider_exists && (provider_differs || model_differs) {
-                                state = Self::select_server_backend(
-                                    &server_url,
-                                    &preferred_provider_id,
-                                    preferred_model.as_deref(),
-                                )?;
-                            }
-                        }
-                        Ok(state)
+                        Self::fetch_server_backend_state(&server_url)
                     })
                     .await;
 
@@ -1105,7 +1160,10 @@ impl App {
                     None => crate::tui::i18n::t(
                         &self.lang,
                         "search-tier-set",
-                        &[("provider", &provider.to_string()), ("tier", &tier.to_string())],
+                        &[
+                            ("provider", &provider.to_string()),
+                            ("tier", &tier.to_string()),
+                        ],
                     )
                     .to_string(),
                 },
@@ -1142,10 +1200,7 @@ impl App {
                         .get("configured")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let tier = entry
-                        .get("tier")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("—");
+                    let tier = entry.get("tier").and_then(|v| v.as_str()).unwrap_or("—");
                     let tiers = entry
                         .get("tiers")
                         .and_then(|v| v.as_array())
@@ -1187,12 +1242,61 @@ impl App {
                     );
                     out.push('\n');
                 }
-                out.push_str(
-                    &crate::tui::i18n::t_simple(&self.lang, "search-change").to_string(),
-                );
+                out.push_str(&crate::tui::i18n::t_simple(&self.lang, "search-change").to_string());
                 out
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod decision_route_tests {
+    use super::*;
+
+    /// The backend view of a server that has a decision route carries it with
+    /// its own keys, and the reviewer row of `/models` reads exactly those. A
+    /// server without one leaves both absent — and that absence is what keeps
+    /// `auto` at its pre-P4 behaviour.
+    #[test]
+    fn the_servers_decision_route_arrives_with_its_own_keys() {
+        let without: ServerBackendStateView = serde_json::from_str(
+            r#"{"activeProviderId": "alpha", "activeProviderLabel": "Alpha", "providers": []}"#,
+        )
+        .unwrap();
+        assert!(without.configured_decision_provider_id.is_none());
+        assert!(without.configured_decision_model.is_none());
+
+        let with: ServerBackendStateView = serde_json::from_str(
+            r#"{
+                "activeProviderId": "alpha",
+                "activeProviderLabel": "Alpha",
+                "configuredDecisionProviderId": "d1-decision",
+                "configuredDecisionModel": "d1-2B",
+                "routes": { "decision": { "route": "decision", "providerId": "d1-decision", "providerLabel": "D1", "model": "d1-2B" } },
+                "providers": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with.configured_decision_provider_id.as_deref(),
+            Some("d1-decision")
+        );
+        assert_eq!(with.configured_decision_model.as_deref(), Some("d1-2B"));
+        let route = with.routes.and_then(|routes| routes.decision).unwrap();
+        assert_eq!(route.provider_id, "d1-decision");
+        assert_eq!(route.model.as_deref(), Some("d1-2B"));
+    }
+
+    /// A server that predates P4 keeps deserializing: every field of the
+    /// decision row is optional, so an older payload is not an error.
+    #[test]
+    fn an_older_server_payload_still_parses() {
+        let state: ServerBackendStateView = serde_json::from_str(
+            r#"{"activeProviderId": "a", "activeProviderLabel": "A", "providers": []}"#,
+        )
+        .unwrap();
+        assert!(state.routes.is_none());
+        assert!(state.configured_decision_provider_id.is_none());
     }
 }
 
@@ -1440,7 +1544,9 @@ mod server_tool_mode_tests {
         }"#;
         let url = pretend_server(vec![METADATA_NATIVE, METADATA_TEXT]);
         let mut app = server_mode_app(&url);
-        app.update_server_backend_cache(serde_json::from_str::<ServerBackendStateView>(NATIVE_STATE).unwrap());
+        app.update_server_backend_cache(
+            serde_json::from_str::<ServerBackendStateView>(NATIVE_STATE).unwrap(),
+        );
         app.active_session_mut().unwrap().provider_id = Some("other".into());
         app.active_session_mut().unwrap().model = Some("session-model".into());
 

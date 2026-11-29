@@ -67,6 +67,7 @@ mod app_context_metrics;
 pub(crate) use app_context_metrics::{model_context_from_catalog, resolve_context_from_map};
 mod app_cost_modal;
 mod app_extras;
+mod app_ledger_sync;
 mod app_fork;
 mod app_generation_approval;
 mod app_generation_tiers_modal;
@@ -76,6 +77,7 @@ mod app_history;
 mod app_input;
 mod app_key_entry;
 mod app_llm_config;
+mod app_reviewer;
 #[cfg(test)]
 pub(crate) mod test_env {
     //! Process-global environment changes are serialized here. A test that
@@ -375,6 +377,9 @@ pub struct App {
     pub(crate) spent_tokens: blazer_common::cost::TokenUsage,
     /// What this conversation has cost, for the header; see `app_session_spend`.
     spend_cache: app_session_spend::SpendCache,
+    /// The last answer from handing this machine's spending to the server, and
+    /// whether a trip is in flight (see `app_ledger_sync`).
+    ledger_sync: app_ledger_sync::LedgerSyncHandle,
     /// Whether every counted turn so far said how much of its input came from
     /// cache. One turn that says nothing flips this, and then
     /// `spent_tokens.cached_input` is dropped to `None` instead of being left
@@ -824,6 +829,7 @@ impl Default for App {
             pending_take: None,
             spent_tokens: Default::default(),
             spend_cache: Default::default(),
+            ledger_sync: Default::default(),
             // Nothing has failed to report yet, so the totals start whole.
             spent_cache_read_complete: true,
             spent_cache_write_complete: true,
@@ -1081,11 +1087,14 @@ impl App {
         // was born from; only a session with none of its own falls to the
         // installation default.
         let has_pair = focused_pair.0.is_some() || focused_pair.1.is_some();
-        let (model, provider_id) = if has_pair {
-            focused_pair
-        } else {
-            default_pair
-        };
+        // A half pair is completed without crossing providers (see
+        // `complete_session_pair`); a whole one passes through untouched.
+        let (model, provider_id) = app_session_model::complete_session_pair(
+            focused_pair.0.as_deref(),
+            focused_pair.1.as_deref(),
+            self.server_backend_state.as_ref(),
+            default_pair,
+        );
         state.mode = focused_mode;
         state.model = model;
         state.provider_id = provider_id;
@@ -1783,11 +1792,25 @@ impl App {
             // it. `server_agent::relay_client` is the one place that does both,
             // shared with the headless host.
             let provider_id = self.session_model_pair().1;
-            match crate::server_agent::relay_client(
+            // The session travels too, so the server keeps this turn in the
+            // llama-server slot that holds the conversation's KV cache. It is
+            // Blazer's own field: the server reads it and never forwards it to
+            // the provider. A sub-agent panel also names the conversation it was
+            // launched from, because the server books those calls and has none
+            // of this machine's session files.
+            let parent_session = self
+                .active_session_id
+                .as_deref()
+                .and_then(|key| self.sessions.get(key))
+                .and_then(|state| state.launched_in_conversation.clone())
+                .filter(|parent| parent != &session_id);
+            match crate::server_agent::relay_client_for(
                 &llm.endpoint,
                 llm.api_key.as_deref(),
                 provider_id.as_deref(),
                 &llm.model,
+                Some(session_id.as_str()),
+                parent_session.as_deref(),
             ) {
                 Ok(config) => config,
                 Err(err) => {
@@ -1994,6 +2017,10 @@ impl App {
             } else {
                 self.direct_provider_catalog_snapshot()
             })
+            // In server mode the call goes through the relay, and the relay is
+            // what books it. This process writing its own line for the same
+            // call is precisely the double count to avoid.
+            .billed_by_relay(connection_mode == "server")
             .native_vision_supported(native_vision_supported)
             .tool_mode(tool_mode)
             // The commit co-author line: this session's own answer (encargo
@@ -2056,6 +2083,14 @@ impl App {
                     provider_label: model_name.clone().unwrap_or_else(|| "vision".to_string()),
                     model_name,
                 });
+        }
+        // P4 — the `auto`-mode reviewer. In `auto` a High-risk action is judged
+        // by the cheap decision model this session is configured with (the
+        // `/models` decision row in direct mode, the server's route in server
+        // mode). No reviewer configured injects nothing, which is exactly the
+        // behaviour before P4: High passes.
+        if let Some(reviewer) = self.auto_reviewer() {
+            builder = builder.action_reviewer(reviewer);
         }
         if let Some(url) = server_tool_base_url {
             builder = builder.tool_runtime_hint(format!(
