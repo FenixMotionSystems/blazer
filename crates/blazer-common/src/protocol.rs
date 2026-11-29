@@ -388,6 +388,14 @@ pub enum ServerMessage {
         project_slug: Option<String>,
     },
 
+    // A new generation of the model starts inside the turn, so the surface
+    // closes the message it is writing before the next `chunk` arrives —
+    // { "type": "new_generation", "session_id": "..." }. Two generations of one
+    // turn used to share a message and a reasoning block otherwise (29-11).
+    NewGeneration {
+        session_id: String,
+    },
+
     // Streaming response — { "type": "chunk", "content": "...", "session_id": "..." }
     Chunk {
         content: String,

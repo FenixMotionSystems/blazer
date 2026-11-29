@@ -866,6 +866,15 @@ impl Agent {
                 self.set_state(AgentState::Processing).await?;
                 self.trace_request(&input);
                 call_index += 1;
+                // Where one generation ends, said out loud: the surfaces close
+                // what they are showing before the first chunk of this call
+                // arrives, so two generations never share a message.
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::NewGeneration {
+                        round: call_index as u32,
+                    })
+                    .await;
                 let call_cancel = self.turn_token.child_token();
                 let mut rx = self
                     .main_provider
@@ -16373,5 +16382,88 @@ mod auto_reviewer_tests {
             "not even tool arguments from results: {state}"
         );
         std::fs::remove_dir_all(&scratch).ok();
+    }
+}
+
+/// Where one generation of the model ends and the next begins, as a frame the
+/// surfaces can see. Kept apart from the loop's own tests because it is the
+/// wire contract between the loop and every surface, not an agent behaviour.
+#[cfg(test)]
+mod new_generation_tests {
+    use super::native_loop_tests::ScriptedProvider;
+    use super::*;
+
+    fn done() -> StreamEvent {
+        StreamEvent::Done {
+            tokens_predicted: 0,
+            tokens_evaluated: 0,
+            duration_ms: 0,
+            finish_reason: None,
+        }
+    }
+
+    /// 29-11: two generations of one turn showed up as one message and one
+    /// reasoning block, welded with no space at the join («…lote 4.Bien el
+    /// resultado…»). Nothing on the wire said where a generation ended, so each
+    /// surface guessed from the frames it knew (a tool request) and got it wrong
+    /// the moment the next generation began without one. The loop now says it,
+    /// once per provider call, before that call's first chunk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_generation_of_a_turn_announces_its_start_before_its_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("f.txt");
+        std::fs::write(&target, "x\n").unwrap();
+        let read = format!(
+            "<tool_call>{{\"name\": \"read_file\", \"arguments\": {{\"path\": \"{}\"}}}}</tool_call>",
+            target.display()
+        );
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "Cierro el lote 4.".into(),
+                },
+                StreamEvent::Token { content: read },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Bien el resultado es 4.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(512);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("new-generation".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("primero".into(), vec![])
+            .await
+            .unwrap();
+        drop(agent);
+
+        let mut steps = Vec::new();
+        while let Some(msg) = event_rx.recv().await {
+            match msg {
+                AgentMessage::NewGeneration { round } => steps.push(format!("G{round}")),
+                AgentMessage::ResponseChunk(text) => steps.push(format!("T{}", text.trim())),
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            steps,
+            vec![
+                "G1".to_string(),
+                "TCierro el lote 4.".to_string(),
+                "G2".to_string(),
+                "TBien el resultado es 4.".to_string(),
+            ],
+            "each generation opens before its own text: {steps:?}"
+        );
     }
 }

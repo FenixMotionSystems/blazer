@@ -62,6 +62,18 @@ export function appendBackgroundToolCall(
   target.toolCalls = [...(target.toolCalls ?? []), call];
 }
 
+/**
+ * The generation that was writing into a background buffer is over.
+ *
+ * The next chunk belongs to the next generation, and a new one has to be a new
+ * bubble: without this, text that followed a generation boundary (a steer, a
+ * retry, a tool result) was appended to the words of the one before it.
+ */
+export function closeBackgroundReply(buf: ChatMessage[]): void {
+  const tail = buf.at(-1);
+  if (tail?.role === 'assistant' && !tail.done) tail.done = true;
+}
+
 /** The result of a background tool call: mark its row finished. */
 export function settleBackgroundToolCall(
   buf: ChatMessage[],
