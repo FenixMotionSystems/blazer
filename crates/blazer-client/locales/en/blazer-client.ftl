@@ -113,6 +113,12 @@ tool-status-awaiting-approval = Awaiting approval
 tool-status-pending = Pending
 tool-status-rejected = Rejected
 
+# Header and columns of the tool detail modal (tools_ui.rs).
+tool-modal-file = File:
+tool-modal-original = Original
+tool-modal-new = New
+tool-modal-new-file = New file
+
 # ==============================================================================
 # Clipboard
 # ==============================================================================

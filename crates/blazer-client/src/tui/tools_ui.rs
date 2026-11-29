@@ -1,3 +1,4 @@
+use super::i18n;
 use super::theme::Theme;
 use super::App;
 use ratatui::{
@@ -235,7 +236,10 @@ pub fn render_tool_modal(f: &mut ratatui::Frame, app: &App, modal: &ToolModal, t
     let header_area = Rect::new(inner.x, inner.y, inner.width, 2);
     let header = vec![
         Line::from(vec![
-            Span::styled("File: ", Style::default().fg(theme.fg_dim)),
+            Span::styled(
+                format!("{} ", i18n::t_simple(&app.lang, "tool-modal-file")),
+                Style::default().fg(theme.fg_dim),
+            ),
             Span::styled(&modal.file_path, Style::default().fg(theme.fg)),
             Span::raw("    "),
             Span::styled(&modal.status, Style::default().fg(theme.success)),
@@ -268,7 +272,7 @@ pub fn render_tool_modal(f: &mut ratatui::Frame, app: &App, modal: &ToolModal, t
             &modal.left_lines,
             app.modal_scroll,
             theme,
-            "Original",
+            &i18n::t_simple(&app.lang, "tool-modal-original"),
         );
         render_diff_column(
             f,
@@ -276,7 +280,7 @@ pub fn render_tool_modal(f: &mut ratatui::Frame, app: &App, modal: &ToolModal, t
             &modal.right_lines,
             app.modal_scroll,
             theme,
-            "Nuevo",
+            &i18n::t_simple(&app.lang, "tool-modal-new"),
         );
     } else if modal.is_creation {
         render_diff_column(
@@ -285,7 +289,7 @@ pub fn render_tool_modal(f: &mut ratatui::Frame, app: &App, modal: &ToolModal, t
             &modal.right_lines,
             app.modal_scroll,
             theme,
-            "Archivo Nuevo",
+            &i18n::t_simple(&app.lang, "tool-modal-new-file"),
         );
     } else if !modal.output_lines.is_empty() {
         // A subagent's report is markdown and this is where it is read: it goes

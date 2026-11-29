@@ -113,6 +113,12 @@ tool-status-awaiting-approval = Esperando aprobación
 tool-status-pending = Pendiente
 tool-status-rejected = Rechazado
 
+# La cabecera y las columnas del modal de detalle de una herramienta (tools_ui.rs).
+tool-modal-file = Archivo:
+tool-modal-original = Original
+tool-modal-new = Nuevo
+tool-modal-new-file = Archivo Nuevo
+
 # ==============================================================================
 # Portapapeles
 # ==============================================================================
