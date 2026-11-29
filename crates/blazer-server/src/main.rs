@@ -62,6 +62,7 @@ mod doc_convert;
 mod events;
 mod file_handlers;
 mod files;
+mod generation_card;
 mod github;
 mod host_capabilities;
 mod knowledge_search_impl;
@@ -1533,6 +1534,13 @@ async fn main() -> Result<()> {
 
     let protected = Router::new()
         .route("/api/capabilities", get(capabilities_handler))
+        // What the web chat's last-word card shows before a paid generation:
+        // the fields, the models this model takes, the price, and the call the
+        // tool will run. Pricing only — nothing is generated here.
+        .route(
+            "/api/generation/card",
+            post(generation_card::generation_card_handler),
+        )
         .route("/api/diagnostics", get(diagnostics_handler))
         .route("/api/ledger", get(ledger_handler::ledger_handler))
         // A machine that books its own calls hands over what this server does
