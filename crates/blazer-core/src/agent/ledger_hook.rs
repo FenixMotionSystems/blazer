@@ -463,7 +463,14 @@ mod tests {
         drop(agent);
         let _ = collector.await;
 
-        let entries = Ledger::new(ledger_dir.path()).read_all();
+        // Only this session's lines: the ledger switch is process-wide, and a
+        // test elsewhere that runs a turn without taking the activation lock
+        // can land its own line here while this one is active.
+        let entries: Vec<_> = Ledger::new(ledger_dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|entry| entry.session_id == "relayed-session")
+            .collect();
         assert!(
             entries.is_empty(),
             "the relay's line is the only one: {entries:?}"
