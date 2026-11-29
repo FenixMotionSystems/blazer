@@ -1202,13 +1202,13 @@ pub(crate) async fn handle_workspace_manage_tool(
             // and the repo is prepared for that inside the jail — a commit
             // here comes from workspace_exec, so it cannot be signed where the
             // command is written. The person's signature switch covers this
-            // clone too: with it off, no trailer is written here either.
+            // clone too: with it off, the person authors the commits and no
+            // Blazer line is written (without an account, Blazer signs alone).
             let signing_on = *state.coauthor.read().await;
-            let coauthor = if signing_on {
-                github.coauthor_for_repo(repo_url).await
-            } else {
-                None
-            };
+            let coauthor = github
+                .coauthor_for_repo(repo_url)
+                .await
+                .map(|person| if signing_on { person } else { person.as_sole_author() });
             drop(github);
             let login = account.as_ref().map(|(login, _)| login.as_str());
             let token = account.as_ref().map(|(_, token)| token.as_str());

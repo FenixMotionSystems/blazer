@@ -693,6 +693,28 @@ mod tests {
         );
     }
 
+    /// Blazer's mark switched off (Ajustes → firma, 2026-11-29): the person
+    /// who cloned is the author, and no Blazer line is left in the message.
+    #[cfg(unix)]
+    #[test]
+    fn with_blazers_mark_off_the_person_authors_the_commits() {
+        use blazer_common::remote_sign::Coauthor;
+        let root = tempfile::tempdir().unwrap();
+        let (url, repo) = origin_and_empty_repo(root.path());
+        let person = Coauthor::new("FenixMotionSystems", 4242).as_sole_author();
+
+        let out = run_in(&repo, &git_command(&url, "app", None, None, Some(&person)));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let (author, trailers) = commit_plainly(&repo.join("app"));
+        assert_eq!(author, "FenixMotionSystems <4242+FenixMotionSystems@users.noreply.github.com>");
+        assert!(trailers.is_empty(), "no co-author line: {trailers:?}");
+    }
+
     /// Asking for a repo that is already there pulls it — and prepares the
     /// signature again, so a workspace cloned before this existed heals.
     #[cfg(unix)]

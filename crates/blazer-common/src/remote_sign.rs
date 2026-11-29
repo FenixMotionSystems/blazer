@@ -30,6 +30,11 @@ pub struct Coauthor {
     pub login: String,
     /// GitHub's numeric id for the account, which its noreply address needs.
     pub id: u64,
+    /// Blazer's mark is off (the person's signature switch, 2026-11-29): the
+    /// person is the author and no Blazer line is written. It travels with the
+    /// person to the runner, so every clone path honours the switch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sole_author: bool,
 }
 
 impl Coauthor {
@@ -37,7 +42,14 @@ impl Coauthor {
         Self {
             login: login.into(),
             id,
+            sole_author: false,
         }
+    }
+
+    /// The same person, signing alone: Blazer's mark is off.
+    pub fn as_sole_author(mut self) -> Self {
+        self.sole_author = true;
+        self
     }
 
     /// GitHub's noreply address for the account: nothing of the person's real
@@ -64,6 +76,9 @@ impl Coauthor {
 /// Nothing here is a secret and nothing reaches the network: the hook is a file
 /// inside the clone, and the trailer names the person's public noreply address.
 pub fn setup_script(repo: &str, coauthor: Option<&Coauthor>) -> String {
+    if let Some(person) = coauthor.filter(|c| c.sole_author) {
+        return setup_script_as_person(repo, person);
+    }
     let mut script = format!(
         "git -C {repo} config user.name {name} && git -C {repo} config user.email {email}",
         repo = quote(repo),
