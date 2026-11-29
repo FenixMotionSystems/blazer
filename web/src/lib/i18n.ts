@@ -60,6 +60,11 @@ export const I18N = {
     remoteAttachmentsNextTurn: 'La sesión está trabajando: el archivo se puede mandar cuando acabe el turno.',
     remoteConnecting: 'Conectando con el equipo…',
     // Browser notices (a session that needs you, or that finished a turn)
+    coauthorTitle: 'Firma de los commits',
+    coauthorIntro: 'Encendido, los commits que Blazer hace en el servidor salen a nombre de Blazer contigo como coautor. Apagado, salen a tu nombre, sin rastro de Blazer (hace falta tener la cuenta de GitHub conectada; sin ella firma Blazer). Encendido por defecto, igual que en la TUI (/tools coauthor). Los trabajos ya lanzados no cambian.',
+    coauthorOn: 'Firma de Blazer, contigo como coautor',
+    coauthorOff: 'Sin firma de Blazer (a tu nombre)',
+    coauthorError: 'No se pudo guardar',
     notifySettingsTitle: 'Avisos',
     notifySettingsIntro: 'Cuando una sesión te necesita (un permiso, una respuesta) o termina un turno, el navegador te lo dice. No avisa de la sesión que tienes abierta y delante.',
     notifyEnable: 'Activar los avisos',
@@ -796,6 +801,11 @@ export const I18N = {
     remoteAttachmentsNextTurn: 'The session is working: the file can go with the next turn.',
     remoteConnecting: 'Connecting to the computer…',
     // Browser notices (a session that needs you, or that finished a turn)
+    coauthorTitle: 'Commit signature',
+    coauthorIntro: 'On, commits Blazer makes on the server are authored by Blazer with you as co-author. Off, they are yours, with no trace of Blazer (needs your GitHub account connected; without it Blazer signs). On by default, as in the TUI (/tools coauthor). Jobs already launched are unchanged.',
+    coauthorOn: 'Blazer signs, with you as co-author',
+    coauthorOff: 'No Blazer signature (in your name)',
+    coauthorError: 'Could not save',
     notifySettingsTitle: 'Notifications',
     notifySettingsIntro: 'When a session needs you (a permission, an answer) or finishes a turn, the browser tells you. It stays quiet for the session you have open and in front of you.',
     notifyEnable: 'Turn notifications on',

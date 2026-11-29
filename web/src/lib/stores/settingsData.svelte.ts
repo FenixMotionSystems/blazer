@@ -10,6 +10,7 @@
 // and a second one built here would be worse than the first.
 import { serverFetch } from '$lib/stores/connection.svelte';
 import { parseSkillsSettings } from '$lib/skillsSettings';
+import { parseCoauthorSetting } from '$lib/coauthorSettings';
 import type { AssetFile, ProjectAssetSummary } from '$lib/assetManager';
 
 export interface MemoryIndexEntry {
@@ -69,6 +70,14 @@ export const settingsData = $state({
   skillsSettingsFetched: false,
   skillsSettingsBusy: false,
   skillsSettingsError: null as string | null,
+
+  // The commit signature, same deal: `true` until the server says otherwise.
+  // Rendering "off" (the commits stop crediting the person) just because the
+  // state has not loaded yet would be a lie about what will be committed.
+  coauthor: true,
+  coauthorFetched: false,
+  coauthorBusy: false,
+  coauthorError: null as string | null,
 
   mcpOverview: null as McpOverview | null,
   mcpLoading: false,
@@ -358,6 +367,43 @@ export async function setSkillsEnabled(enabled: boolean): Promise<void> {
     settingsData.skillsSettingsError = String(e);
   } finally {
     settingsData.skillsSettingsBusy = false;
+  }
+}
+
+export async function fetchCoauthorSetting(): Promise<void> {
+  settingsData.coauthorError = null;
+  try {
+    const res = await serverFetch('/api/settings/coauthor');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    settingsData.coauthor = parseCoauthorSetting(await res.json()).enabled;
+  } catch (e) {
+    settingsData.coauthorError = String(e);
+  } finally {
+    settingsData.coauthorFetched = true;
+  }
+}
+
+/** POST /api/settings/coauthor — persist the switch (survives a restart) and
+ *  flip the live value the next coder job reads. */
+export async function setCoauthor(enabled: boolean): Promise<void> {
+  settingsData.coauthorBusy = true;
+  settingsData.coauthorError = null;
+  try {
+    const res = await serverFetch('/api/settings/coauthor', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ coauthor: enabled }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const parsed = parseCoauthorSetting(await res.json());
+    // The server's value, not the requested one: a failed store write keeps
+    // the old setting and the box must snap back rather than lie.
+    settingsData.coauthor = parsed.enabled;
+    settingsData.coauthorError = parsed.error;
+  } catch (e) {
+    settingsData.coauthorError = String(e);
+  } finally {
+    settingsData.coauthorBusy = false;
   }
 }
 

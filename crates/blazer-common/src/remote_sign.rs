@@ -88,6 +88,34 @@ pub fn setup_script(repo: &str, coauthor: Option<&Coauthor>) -> String {
     script
 }
 
+/// The shell snippet for a repo whose commits are the person's own: Blazer's
+/// mark is switched off. The person authors with their noreply address, and a
+/// hook drops any `Co-Authored-By: Blazer` line an agent's message carries.
+pub fn setup_script_as_person(repo: &str, person: &Coauthor) -> String {
+    let hooks = format!("{repo}/.git/hooks");
+    let hook = format!("{hooks}/prepare-commit-msg");
+    let lines: Vec<String> = [
+        "#!/bin/sh",
+        "# Blazer, remote signing: the person signs these commits and asked for",
+        "# no Blazer mark, so a Blazer co-author line is dropped.",
+        "msg=\"$1\"",
+        "sed -i '/Co-Authored-By: Blazer <blazer@fenixmotionsystems\\.com>/d' \"$msg\"",
+    ]
+    .iter()
+    .map(|line| quote(line))
+    .collect();
+    format!(
+        "git -C {repo_q} config user.name {name} && git -C {repo_q} config user.email {email} \
+         && mkdir -p {hooks} && printf '%s\\n' {lines} > {hook} && chmod 755 {hook}",
+        repo_q = quote(repo),
+        name = quote(&person.login),
+        email = quote(&person.email()),
+        hooks = quote(&hooks),
+        lines = lines.join(" "),
+        hook = quote(&hook),
+    )
+}
+
 /// The hook's body, one entry per line.
 fn hook_lines(coauthor: &Coauthor) -> Vec<String> {
     vec![
@@ -117,7 +145,7 @@ fn quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{setup_script, Coauthor, AUTHOR_EMAIL, AUTHOR_NAME};
+    use super::{quote, setup_script, setup_script_as_person, Coauthor, AUTHOR_EMAIL, AUTHOR_NAME};
     use std::path::{Path, PathBuf};
 
     fn person() -> Coauthor {
@@ -288,5 +316,25 @@ mod tests {
     #[test]
     fn the_script_works_on_a_relative_repo_path() {
         assert!(setup_script("some/repo", Some(&person())).contains("git -C 'some/repo'"));
+    }
+
+    /// Blazer's mark switched off: the person authors, and a Blazer co-author
+    /// line that an agent's commit message carries is dropped by the hook.
+    #[test]
+    fn as_the_person_the_commits_are_theirs_with_no_blazer_mark() {
+        let person = person();
+        let script = setup_script_as_person("/w/repo", &person);
+        assert!(
+            script.contains(&format!("user.name {}", quote(&person.login))),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!("user.email {}", quote(&person.email()))),
+            "{script}"
+        );
+        assert!(!script.contains(AUTHOR_EMAIL), "{script}");
+        assert!(script.contains("prepare-commit-msg"), "{script}");
+        assert!(script.contains("/Co-Authored-By: Blazer"), "{script}");
+        assert!(!script.contains("--trailer"), "{script}");
     }
 }

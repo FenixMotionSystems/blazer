@@ -1201,8 +1201,14 @@ pub(crate) async fn handle_workspace_manage_tool(
             // The commits made in the clone credit the person who cloned it,
             // and the repo is prepared for that inside the jail — a commit
             // here comes from workspace_exec, so it cannot be signed where the
-            // command is written.
-            let coauthor = github.coauthor_for_repo(repo_url).await;
+            // command is written. The person's signature switch covers this
+            // clone too: with it off, no trailer is written here either.
+            let signing_on = *state.coauthor.read().await;
+            let coauthor = if signing_on {
+                github.coauthor_for_repo(repo_url).await
+            } else {
+                None
+            };
             drop(github);
             let login = account.as_ref().map(|(login, _)| login.as_str());
             let token = account.as_ref().map(|(_, token)| token.as_str());
