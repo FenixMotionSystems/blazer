@@ -47,6 +47,8 @@ use tower_http::{
 };
 use tracing::{debug, error, info, warn};
 
+use axum::http::HeaderValue;
+
 mod agentes;
 mod api_auth;
 mod auth_handlers;
@@ -63,6 +65,7 @@ mod github;
 mod host_capabilities;
 mod knowledge_search_impl;
 mod ledger_handler;
+mod login_limit;
 mod mcp_config;
 mod mcp_handlers;
 mod memory_api;
@@ -397,6 +400,8 @@ pub struct AppState {
     /// Browser notices that survive a closed tab: VAPID, subscriptions, the
     /// presence of a visible tab and the sending. See [`push`].
     pub push: push::PushService,
+    /// Failed logins per client address. In memory, reset by a restart.
+    pub login_limit: Arc<login_limit::LoginLimiter>,
 }
 
 /// The socket a running session is currently speaking to.
@@ -1045,6 +1050,43 @@ async fn ensure_session_metadata(
     Ok(())
 }
 
+/// The CORS policy for the API, built from `[server] cors_allowed_origins`.
+///
+/// `None` means no CORS layer at all, which is the default: the web UI is
+/// served from this same origin in production, so a browser never needs the
+/// headers, and `Access-Control-Allow-Origin: *` handed every page on the
+/// internet the right to read the API with the visitor's token. The list is for
+/// the Vite dev server (`web/`), which really does live on another origin. Only
+/// the origins are restricted; methods and headers stay open for the origins
+/// that made it through, which is what an API client needs.
+fn cors_layer(allowed_origins: &[String]) -> Option<CorsLayer> {
+    if allowed_origins.is_empty() {
+        return None;
+    }
+    let origins: Vec<HeaderValue> = allowed_origins
+        .iter()
+        .filter_map(|origin| match origin.trim().parse::<HeaderValue>() {
+            Ok(value) => Some(value),
+            Err(_) => {
+                warn!(
+                    origin,
+                    "ignoring unparseable [server] cors_allowed_origins entry"
+                );
+                None
+            }
+        })
+        .collect();
+    if origins.is_empty() {
+        return None;
+    }
+    Some(
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_methods(Any)
+            .allow_headers(Any),
+    )
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // The filter used to be this literal string, which meant two things nobody
@@ -1346,6 +1388,7 @@ async fn main() -> Result<()> {
         events: Arc::new(events::EventStore::open(events::events_file(&config))),
         remote: remote::RemoteSessions::with_notifier(push.notifier()),
         push,
+        login_limit: Arc::new(login_limit::LoginLimiter::default()),
     };
 
     // Background: migrate sessions from old workspace-scoped paths + prune on startup.
@@ -1423,12 +1466,10 @@ async fn main() -> Result<()> {
         });
     }
 
-    // CORS — allows the SvelteKit dev server (any origin) to call the API.
-    // In production the web UI is served from the same origin, so CORS is a no-op.
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    // CORS — for the Vite dev server and nothing else. In production the web UI
+    // is served from this same origin, so a browser never asks for these
+    // headers, and an origin that gets them is a page nobody here wrote.
+    let cors_origins = config.server.cors_allowed_origins.clone();
 
     // SPA fallback: serve web/build/ at /, unknown paths → index.html
     let web_dir = config
@@ -1805,8 +1846,11 @@ async fn main() -> Result<()> {
         .merge(protected)
         // Fallback: anything not matched above → static files
         .fallback_service(serve_dir)
-        .with_state(state)
-        .layer(cors);
+        .with_state(state);
+    let app = match cors_layer(&cors_origins) {
+        Some(cors) => app.layer(cors),
+        None => app,
+    };
 
     let addr = format!("{}:{}", config.server.host, config.server.port);
     info!("Blazer server listening on {}", addr);
@@ -1819,7 +1863,15 @@ async fn main() -> Result<()> {
     // WebSocket or an event stream never closes on its own.
     let mut quit = blazer_core::tools::process_tree::QuitSignals::listen();
     tokio::select! {
-        served = async { axum::serve(listener, app).await } => served?,
+        // With `ConnectInfo` the login throttle can see the address it is
+        // counting against; without it there is no client address at all.
+        served = async {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        } => served?,
         _ = tokio::signal::ctrl_c() => {}
         _ = quit.received() => {}
     }
@@ -5078,6 +5130,7 @@ mod project_root_tests {
             )),
             remote: crate::remote::RemoteSessions::new(),
             push: crate::push::PushService::open(&config),
+            login_limit: Default::default(),
         }
     }
 
@@ -5531,5 +5584,84 @@ mod human_turn_tests {
             None,
             "[Injected] [feedback del revisor] SEARCHABLE — …"
         ));
+    }
+}
+
+#[cfg(test)]
+mod cors_tests {
+    use super::cors_layer;
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+        routing::get,
+        Router,
+    };
+    use tower::ServiceExt;
+
+    fn app(origins: &[&str]) -> Router {
+        let origins: Vec<String> = origins.iter().map(|o| (*o).to_string()).collect();
+        let router = Router::new().route("/api/x", get(|| async { "ok" }));
+        match cors_layer(&origins) {
+            Some(cors) => router.layer(cors),
+            None => router,
+        }
+    }
+
+    async fn headers_from(router: Router, origin: &str) -> (StatusCode, axum::http::HeaderMap) {
+        let request = Request::builder()
+            .uri("/api/x")
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        (response.status(), response.headers().clone())
+    }
+
+    /// The whole point: a page on another origin must not be allowed to read
+    /// this API with the visitor's token. With the list empty (the default) no
+    /// origin gets the headers, and the request still works for same-origin
+    /// callers and for anything that is not a browser.
+    #[tokio::test]
+    async fn an_origin_outside_the_list_gets_no_cors_headers() {
+        for origins in [vec![], vec!["http://localhost:5173"]] {
+            let (status, headers) = headers_from(app(&origins), "https://evil.example").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                None,
+                "origins {origins:?} must not vouch for an unlisted origin"
+            );
+        }
+    }
+
+    /// The Vite dev server is the reason the list exists.
+    #[tokio::test]
+    async fn a_listed_origin_gets_cors_headers() {
+        let origins = ["http://localhost:5173"];
+        let (status, headers) = headers_from(app(&origins), origins[0]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(origins[0])
+        );
+    }
+
+    /// A preflight from an unlisted origin must not be told it may proceed.
+    #[tokio::test]
+    async fn a_preflight_from_an_unlisted_origin_is_not_allowed() {
+        let request = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/x")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap();
+        let response = app(&[]).oneshot(request).await.unwrap();
+        assert_eq!(
+            response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            None
+        );
     }
 }

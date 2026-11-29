@@ -8,6 +8,10 @@
 host = "0.0.0.0"
 port = 8080
 web_dir = "/opt/blazer/web/build"
+# Leave this empty. The web UI is served from this same origin, so a browser
+# needs no CORS headers; the list exists for the Vite dev server only, and every
+# origin in it can read the API with the visitor's token.
+# cors_allowed_origins = ["http://localhost:5173"]
 
 [backend]
 active_provider = "local"
