@@ -1516,6 +1516,14 @@ impl Agent {
                                     "provider error is retryable; waiting before retry"
                                 );
                                 self.host_rx = host_rx;
+                                // The bar gets the wait on its own channel: it is
+                                // what the person watches while nothing arrives.
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::ProviderWait {
+                                        waited_secs: wait.as_secs(),
+                                    })
+                                    .await;
                                 // Tell the person we are waiting instead of dying silently.
                                 let _ = self
                                     .event_tx
@@ -1538,6 +1546,13 @@ impl Agent {
                                 continue 'turn;
                             }
                             self.host_rx = host_rx;
+                            // A class the prompt cannot fix carries what to do:
+                            // an exhausted balance is topped up or left, never
+                            // retried. The provider's own words stay in front.
+                            let message = match blazer_common::provider_error::advice(kind) {
+                                Some(advice) => format!("{message}\n\n{advice}"),
+                                None => message,
+                            };
                             let _ = self
                                 .event_tx
                                 .send(AgentMessage::Error {
