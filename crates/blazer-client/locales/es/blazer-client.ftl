@@ -465,6 +465,11 @@ recap-error = No se pudo generar el resumen: { $error }
 recap-needs-model = El recap automático está apagado: { $provider } reúne modelos de muchas casas, gratuitos incluidos, y no elijo uno por ti. Fija un modelo barato en /models (hueco «Recap»), por ejemplo un Flash, y volverá a funcionar.
 cost-title-month = Gasto de { $month }
 cost-total = Total: { $cost } en { $calls } llamadas · entrada { $input } (caché { $hit }) · salida { $output }
+# Las dos líneas de la tabla de /cost (app_spend.rs). Las columnas se rellenan
+# en el código ({:<18}, {:>6}…) para que las cifras no se desalineen: aquí solo
+# van las palabras que hay entre ellas.
+cost-call-line = { $time }  { $model } in { $input } caché { $hit }  out { $output }  { $latency }  { $cost }
+cost-row-line = { $key } { $calls } in { $input } caché { $hit } out { $output }  { $cost }{ $unknown }
 cost-by-model = Por modelo
 cost-by-day = Por día
 cost-empty = Aún no hay llamadas apuntadas en { $month }. El libro se llena desde ahora, con cada respuesta del modelo.

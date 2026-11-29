@@ -465,6 +465,11 @@ recap-error = Could not generate the recap: { $error }
 recap-needs-model = The automatic recap is off: { $provider } resells models from many labs, free ones included, and I will not pick one for you. Set a cheap model in /models (the "Recap" slot), a Flash for instance, and it will work again.
 cost-title-month = Spend for { $month }
 cost-total = Total: { $cost } over { $calls } calls · input { $input } (cache { $hit }) · output { $output }
+# The two table lines of /cost (app_spend.rs). The columns are padded in code
+# ({:<18}, {:>6}…) so the figures never shift: only the words in between are
+# here.
+cost-call-line = { $time }  { $model } in { $input } cache { $hit }  out { $output }  { $latency }  { $cost }
+cost-row-line = { $key } { $calls } in { $input } cache { $hit } out { $output }  { $cost }{ $unknown }
 cost-by-model = By model
 cost-by-day = By day
 cost-empty = No calls recorded in { $month } yet. The ledger fills from now on, with every model reply.
