@@ -52,7 +52,8 @@ its skill set becomes — and every step of that is an auditable file on your di
 - It **writes** new knowledge from successful work, it doesn't only retrieve.
 - It **scores and prunes** by real outcomes, so quality trends up instead of drifting.
 - It runs on **your** model, on **your** machine — the knowledge it builds is yours and
-  never leaves your box.
+  stays as plain files on your disk. Local-first: the cloud providers are optional and
+  yours to pick, not a requirement.
 
 See the design/spec docs under `docs/superpowers/specs/` for the full skills-engine and
 failure-signal designs.
