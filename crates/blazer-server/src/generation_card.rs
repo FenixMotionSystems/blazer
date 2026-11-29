@@ -14,7 +14,7 @@
 //! Nothing here spends anything: pricing reads fal's published rate. The call
 //! only runs after the person answers the approval.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,14 +35,19 @@ use crate::AppState;
 /// the TUI's too (`cycle_count` clamps 1..4): one place decides it.
 const COUNT_MAX: u32 = 4;
 
-/// How long a card waits for fal before answering «still fetching»: the person
-/// is looking at the screen, so a slow pricing call must not hold the fields
-/// back. The answer lands in `pricing`'s cache and the card asks again.
-const PRICE_WAIT: Duration = Duration::from_secs(6);
+/// How long a card waits for fal before answering «still fetching». The fields
+/// are what the person is looking at, so a slow price must not hold them back;
+/// the answer lands in `pricing`'s cache either way and the card asks again.
+const PRICE_WAIT: Duration = Duration::from_millis(2500);
 
 /// A failed price ask is remembered this long, so a card that redraws on every
 /// keystroke does not hammer fal with a request that cannot work.
 const FAILURE_TTL: Duration = Duration::from_secs(60);
+
+/// And an answered one this long. Same six hours as `pricing`'s own cache: a
+/// rate that comes back empty is as reusable as one that comes back with a
+/// figure, and asking again per keystroke would be the same waste.
+const RATE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CardRequest {
@@ -185,10 +190,11 @@ fn endpoints_to_price(
     endpoints
 }
 
-/// Which endpoints have been asked for a rate in this process, and what fal
-/// answered when it failed. One server process serves many cards; fal publishes
-/// a rate once every six hours (`pricing`'s TTL), so asking again is waste.
-static ASKED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// When each endpoint's rate was asked for in this process, and what fal
+/// answered when it failed. One server process serves many cards; fal
+/// publishes a rate once every six hours, so asking again is waste — and so is
+/// asking again for an endpoint fal had no figure for.
+static ASKED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 static FAILED: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
 
 fn with<T, R>(lock: &Mutex<Option<T>>, f: impl FnOnce(&mut T) -> R) -> R
@@ -215,6 +221,20 @@ fn recent_failure(endpoint: &str) -> Option<String> {
     })
 }
 
+fn remember_asked(endpoint: &str) {
+    with(&ASKED, |asked| {
+        asked.insert(endpoint.to_string(), Instant::now());
+    });
+}
+
+fn asked_recently(endpoint: &str) -> bool {
+    with(&ASKED, |asked| {
+        asked
+            .get(endpoint)
+            .is_some_and(|at| at.elapsed() < RATE_TTL)
+    })
+}
+
 /// Price a call: the cached rate first, then one ask per endpoint per process.
 /// Returns the JSON the card reads under `price`.
 async fn priced(
@@ -233,29 +253,33 @@ async fn priced(
         // would be shown), so say what is missing instead of a price.
         return json!({ "state": "no_key" });
     };
-    let endpoints = endpoints_to_price(proposal.kind, proposal.operation, resolved, catalog);
-    let mut asked_now: Vec<String> = Vec::new();
-    for endpoint in &endpoints {
-        if cached_fal_price(endpoint).is_some() {
+    let mut missing: Vec<String> = Vec::new();
+    for endpoint in endpoints_to_price(proposal.kind, proposal.operation, resolved, catalog) {
+        if cached_fal_price(&endpoint).is_some() {
             continue;
         }
-        if let Some(why) = recent_failure(endpoint) {
+        if let Some(why) = recent_failure(&endpoint) {
             return json!({ "state": "failed", "why": why });
         }
-        let first_time = with(&ASKED, |asked| asked.insert(endpoint.clone()));
-        if first_time {
-            asked_now.push(endpoint.clone());
+        // Asked and answered without a figure for this model: fal publishes
+        // none, and asking again would only say the same.
+        if asked_recently(&endpoint) {
+            return json!({ "state": "no_rate" });
         }
+        missing.push(endpoint);
     }
-    if asked_now.is_empty() {
-        // Someone else already asked and the answer has not landed: the card
-        // asks again in a moment instead of blocking on it.
-        return json!({ "state": "fetching" });
+    if missing.is_empty() {
+        // Every rate is here and none of them says what this call will cost.
+        return json!({ "state": "no_rate" });
     }
-    match pricing::fetch_fal_prices(&key, &asked_now, fal_base().as_deref()).await {
-        Ok(_) => {}
+    match pricing::fetch_fal_prices(&key, &missing, fal_base().as_deref()).await {
+        Ok(_) => {
+            for endpoint in &missing {
+                remember_asked(endpoint);
+            }
+        }
         Err(why) => {
-            for endpoint in &asked_now {
+            for endpoint in &missing {
                 remember_failure(endpoint, &why);
             }
             return json!({ "state": "failed", "why": why });
