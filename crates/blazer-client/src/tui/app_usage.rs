@@ -43,7 +43,7 @@ impl App {
             windows.sort_by_key(|window| window.window_minutes);
             for window in windows {
                 out.push('\n');
-                out.push_str(&format_window(window, now));
+                out.push_str(&format_window(window, now, &self.lang));
             }
             out.push('\n');
         }
@@ -277,7 +277,7 @@ pub(super) fn format_window(
         lang,
         "usage-window-line",
         &[
-            ("mark", mark),
+            ("mark", &mark),
             ("label", &format!("{:<6}", window.label)),
             ("percent", &format!("{:>5.0}", window.remaining_percent())),
             ("window", &humanize_minutes(window.window_minutes, lang)),
