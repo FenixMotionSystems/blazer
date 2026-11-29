@@ -52,7 +52,7 @@ fn same_model(a: &str, b: &str) -> bool {
     bare(a) == bare(b)
 }
 
-async fn run_probe(spec: ProbeSpec) -> ProbeFindings {
+async fn run_probe(spec: ProbeSpec, lang: &unic_langid::LanguageIdentifier) -> ProbeFindings {
     let mut findings = ProbeFindings {
         provider: spec.provider.clone(),
         model: spec.model.clone(),
@@ -87,9 +87,10 @@ async fn run_probe(spec: ProbeSpec) -> ProbeFindings {
                             findings.saved = table.len();
                             ledger::forget_prices();
                         }
-                        Err(error) => findings
-                            .notes
-                            .push(format!("could not save the price book: {error}")),
+                        Err(error) => findings.notes.push(
+                            i18n::t(lang, "probe-note-price-book-failed", &[("error", &error)])
+                                .into_owned(),
+                        ),
                     }
                 }
             }
@@ -105,16 +106,19 @@ async fn run_probe(spec: ProbeSpec) -> ProbeFindings {
         } else {
             findings
                 .notes
-                .push("measured call: only OpenAI-compatible providers for now".to_string());
+                .push(i18n::t_simple(lang, "probe-note-openai-only").into_owned());
         }
     }
     findings
 }
 
-fn price_text(cost: &ModelCost) -> String {
+fn price_text(cost: &ModelCost, lang: &unic_langid::LanguageIdentifier) -> String {
     let mut text = format!("{} / {}", plain(cost.input), plain(cost.output));
     if let Some(cache) = cost.cache_read {
-        text.push_str(&format!(" · caché {}", plain(cache)));
+        text.push_str(&format!(
+            " · {}",
+            i18n::t(lang, "probe-price-cache", &[("price", &plain(cache))])
+        ));
     }
     text
 }
@@ -153,7 +157,7 @@ impl App {
             let literal = f
                 .literal
                 .as_ref()
-                .map(price_text)
+                .map(|cost| price_text(cost, &self.lang))
                 .unwrap_or_else(|| unknown.clone());
             out.push_str(&format!(
                 "{}{literal}",
@@ -169,7 +173,7 @@ impl App {
             let catalog = f
                 .catalog
                 .as_ref()
-                .map(price_text)
+                .map(|cost| price_text(cost, &self.lang))
                 .unwrap_or_else(|| unknown.clone());
             let verdict = match (&f.literal, &f.catalog) {
                 (Some(l), Some(c)) if close(l.input, c.input) && close(l.output, c.output) => {
@@ -403,8 +407,9 @@ impl App {
         self.probe_busy = true;
         self.push_system_message(tr!(self, "probe-started").to_string());
         let inbox = self.probe_inbox.clone();
+        let lang = self.lang.clone();
         tokio::spawn(async move {
-            let findings = run_probe(spec).await;
+            let findings = run_probe(spec, &lang).await;
             if let Ok(mut queue) = inbox.lock() {
                 queue.push(ProbeOutcome {
                     session_id,
