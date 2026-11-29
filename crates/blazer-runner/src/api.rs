@@ -223,6 +223,19 @@ pub async fn clone_repo(
     }
 }
 
+/// The `/exec` answer: what the command printed, plus the one fact the caller
+/// cannot see for itself. The server (blazer-core) has no access to this disk,
+/// so a `scratch/scratch/` folder created by the run is reported from here.
+fn exec_payload(o: exec::ExecOutput) -> Value {
+    json!({
+        "stdout": o.stdout,
+        "stderr": o.stderr,
+        "exit_code": o.exit_code,
+        "timed_out": o.timed_out,
+        "nested_scratch": o.nested_scratch,
+    })
+}
+
 #[derive(Deserialize)]
 pub struct ExecReq {
     pub workspace_id: String,
@@ -300,13 +313,7 @@ pub async fn exec(
     store.mark_idle(&id);
     let _ = store2.touch(&id);
     match res {
-        Ok(o) => (
-            StatusCode::OK,
-            Json(json!({
-                "stdout": o.stdout, "stderr": o.stderr, "exit_code": o.exit_code,
-                "timed_out": o.timed_out,
-            })),
-        ),
+        Ok(o) => (StatusCode::OK, Json(exec_payload(o))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -499,8 +506,26 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_within_workspace;
+    use super::{exec_payload, resolve_within_workspace};
+    use crate::exec::ExecOutput;
     use tempfile::tempdir;
+
+    /// The `/exec` answer carries the nested `scratch/scratch/` fact because
+    /// blazer-core cannot see this disk. The client reads this exact key, so the
+    /// shape is the only thing keeping the two crates from drifting apart.
+    #[test]
+    fn the_exec_answer_reports_the_nested_scratch_folder() {
+        let answer = exec_payload(ExecOutput {
+            stdout: "ok".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            timed_out: false,
+            nested_scratch: true,
+        });
+        assert_eq!(answer["stdout"], "ok");
+        assert_eq!(answer["exit_code"], 0);
+        assert_eq!(answer["nested_scratch"], true);
+    }
 
     #[test]
     fn get_file_path_guard_allows_within_rejects_escape() {
