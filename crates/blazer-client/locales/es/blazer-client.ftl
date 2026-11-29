@@ -31,6 +31,35 @@ status-offline = Modo offline activo
 # /status: ¿lleva revisor el modo auto y cuántos bloqueos acumula la sesión?
 status-auto-reviewer = Revisor del modo auto: sí ({ $model }) · bloqueos de la sesión: { $blocks }
 status-auto-reviewer-none = Revisor del modo auto: no · bloqueos de la sesión: { $blocks }
+# El retrato de /status (app_status_modal.rs). El relleno de las columnas
+# ({s:<11}, {label:<16}) es maquetación y vive en el código, no en el catálogo.
+status-modal-title = /status — detalle de la sesión
+status-row-model = Modelo
+status-row-provider = Proveedor
+status-row-mode = Modo
+status-row-ws-chat = WS chat
+status-row-config = Config
+status-row-folder = Carpeta
+status-row-session = Sesión
+status-row-context = Contexto
+status-source-real = real (API)
+status-source-estimated = estimada
+status-context-value = { $used } / { $max } ({ $pct }%) · medida { $source }
+status-breakdown-system = sistema (est.)
+status-breakdown-tools = herramientas (est.)
+status-breakdown-conversation = conversación
+status-breakdown-free = libre
+status-until-compaction = hasta la compactación
+status-compaction-value = { $free } (compacta a { $trigger })
+status-row-windows = Ventanas
+status-windows-none = este proveedor no publica consumo
+status-row-cache = Caché
+status-cache-read = lectura { $value }
+status-cache-write = escritura { $value }
+status-cache-tokens = { $tokens } tok
+status-cache-unknown-full = desconocida — nadie la ha reportado aún
+status-cache-unknown-partial = desconocida — algún turno no la reportó
+status-row-calls = Llamadas
 # P11 — anuncio temprano del nombre de la tool: el modelo está
 # escribiendo un tool_call pero la petición completa aún no llega. La
 # status bar muestra "Preparando swarm_spawn…" para que el usuario

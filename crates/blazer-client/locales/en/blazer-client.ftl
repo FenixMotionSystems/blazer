@@ -31,6 +31,35 @@ status-offline = Offline mode active
 # /status: does auto carry a reviewer, and how many blocks has this session seen?
 status-auto-reviewer = Auto-mode reviewer: yes ({ $model }) · session blocks: { $blocks }
 status-auto-reviewer-none = Auto-mode reviewer: no · session blocks: { $blocks }
+# The /status portrait (app_status_modal.rs). The column padding
+# ({s:<11}, {label:<16}) is layout and lives in the code, not here.
+status-modal-title = /status — session detail
+status-row-model = Model
+status-row-provider = Provider
+status-row-mode = Mode
+status-row-ws-chat = WS chat
+status-row-config = Config
+status-row-folder = Folder
+status-row-session = Session
+status-row-context = Context
+status-source-real = real (API)
+status-source-estimated = estimated
+status-context-value = { $used } / { $max } ({ $pct }%) · measured { $source }
+status-breakdown-system = system (est.)
+status-breakdown-tools = tools (est.)
+status-breakdown-conversation = conversation
+status-breakdown-free = free
+status-until-compaction = until compaction
+status-compaction-value = { $free } (compacts at { $trigger })
+status-row-windows = Windows
+status-windows-none = this provider publishes no usage
+status-row-cache = Cache
+status-cache-read = read { $value }
+status-cache-write = write { $value }
+status-cache-tokens = { $tokens } tok
+status-cache-unknown-full = unknown — nobody has reported it yet
+status-cache-unknown-partial = unknown — some turn did not report it
+status-row-calls = Calls
 # P11 — early tool name announcement: the model has started streaming a
 # tool call but the request hasn't fully arrived yet. The status bar
 # shows "Preparando swarm_spawn…" so the user knows the agent isn't
