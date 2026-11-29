@@ -118,6 +118,7 @@ Blazer is used daily; it's also moving fast. Honest state:
 | **Coder** (autonomous coding jobs that ingest spec docs and push to a branch) | 🧪 newer, less battle-tested |
 | Terminal UI | ⚙️ working, rougher edges |
 | Sandboxed web "workspaces" (clone & investigate repos in a bwrap jail) | ✅ wired: web-chat `workspace_exec` routes to the runner jail (clone + isolated exec + templates + idle GC), surfaced in capabilities/prompt; opt-in toggle + persistent-workspace UI still pending |
+| **ChatGPT subscription** (link a ChatGPT account instead of an API key) | 🧪 experimental, **not announced as available** — the code is in the tree, but the feature is not offered as supported until OpenAI gives permission. Linking a provider with your own API key is the supported path |
 | Browser tools (drive a headless Chromium) | 🧪 experimental, off by default — works for simple flows (open → navigate → screenshot), heavy on vision tokens |
 | Computer-use tools | 🧪 experimental, off by default — rough |
 | Hosted/auto-deploy, OCR endpoint | 🚧 infra, optional |

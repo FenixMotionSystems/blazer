@@ -112,10 +112,13 @@ partiría la fuente de verdad. No afecta a la caché.
 ## Autenticación
 
 - **API key** en los tres, por cabecera.
-- **ChatGPT (suscripción)**: OAuth 2.0 + PKCE, adaptado de `codex-rs/login`
-  (Apache-2.0). Callback en `http://localhost:1455/auth/callback` — el puerto es
-  fijo porque la allow-list del emisor solo acepta ese. Para hosts sin navegador
-  hay device-code, que **no es RFC 8628**: usa endpoints propios
+- **ChatGPT (suscripción)**, **experimental y pendiente de permiso de OpenAI**:
+  el código se queda, pero no se anuncia como disponible ni se presenta como
+  ruta soportada hasta que OpenAI dé permiso. Es OAuth 2.0 + PKCE, adaptado de
+  `codex-rs/login` (Apache-2.0). Callback en
+  `http://localhost:1455/auth/callback` — el puerto es fijo porque la
+  allow-list del emisor solo acepta ese. Para hosts sin navegador hay
+  device-code, que **no es RFC 8628**: usa endpoints propios
   (`/deviceauth/usercode`, `/deviceauth/token`) y señala "aún no aprobado" con
   **403/404** en vez de un cuerpo `authorization_pending`. Una implementación del
   estándar abortaría el login en el primer sondeo.
