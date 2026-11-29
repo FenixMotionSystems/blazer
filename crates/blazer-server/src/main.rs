@@ -56,6 +56,7 @@ mod backend_handlers;
 mod chatgpt_auth;
 mod coder;
 mod connectors_handlers;
+mod coauthor_settings;
 mod decision_handlers;
 mod doc_convert;
 mod events;
@@ -384,6 +385,11 @@ pub struct AppState {
     /// Read at agent-build time, which happens per turn — a toggle from the
     /// settings modal lands on the next turn, no restart.
     pub skills_enabled: Arc<tokio::sync::RwLock<bool>>,
+    /// The commit signature's switch (`/api/settings/coauthor`). ON by
+    /// default, like the TUI's `/tools coauthor`. Read when a coder job is
+    /// launched: OFF means the commits in that job carry no `Co-Authored-By`
+    /// trailer at all.
+    pub coauthor: Arc<tokio::sync::RwLock<bool>>,
     /// The ChatGPT device login currently in flight, if any. In memory on
     /// purpose: the window is fifteen minutes, and a half-finished auth
     /// handshake on disk is a liability with no matching benefit.
@@ -1304,6 +1310,11 @@ async fn main() -> Result<()> {
             config.agent.skills_enabled,
         ),
     ));
+    // The web's commit-signature switch, same overlay as the two above: the
+    // writable store wins when the person has touched it.
+    let coauthor = Arc::new(tokio::sync::RwLock::new(coauthor_settings::resolve_coauthor(
+        &coauthor_settings::load_settings_store(),
+    )));
     // Runtime tiers win over server.toml, same precedence as every other
     // setting the UI can change.
     let search_tiers = Arc::new(tokio::sync::RwLock::new(
@@ -1383,6 +1394,7 @@ async fn main() -> Result<()> {
         tools_web_config,
         search_tiers,
         skills_enabled,
+        coauthor,
         chatgpt_login: Default::default(),
         live_sinks: Default::default(),
         events: Arc::new(events::EventStore::open(events::events_file(&config))),
@@ -1675,6 +1687,14 @@ async fn main() -> Result<()> {
         .route(
             "/api/skills/settings",
             get(skills_api::settings_get_handler).post(skills_api::settings_update_handler),
+        )
+        // The commit signature: whether the commits Blazer makes on the
+        // server name the person as co-author. Same shape as the skills
+        // switch above, and the same default (ON).
+        .route(
+            "/api/settings/coauthor",
+            get(coauthor_settings::settings_get_handler)
+                .post(coauthor_settings::settings_update_handler),
         )
         // Memory API (shared memory as virtual remote folder).
         .route("/api/memory", get(memory_api::index_handler))
@@ -5141,6 +5161,7 @@ mod project_root_tests {
                 crate::config::ToolsWebConfig::default(),
             )),
             skills_enabled: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
+            coauthor: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
             events: std::sync::Arc::new(crate::events::EventStore::open(
                 worktrees_dir.join("events.jsonl"),
             )),

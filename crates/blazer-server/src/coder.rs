@@ -197,6 +197,20 @@ fn agent_error_text(provider_label: &str, message: &str) -> String {
     format!("Agent error (provider: {provider_label}): {message}")
 }
 
+/// Who a coder job's commits credit, once the person's switch is applied.
+///
+/// Pure and apart from the launch so the rule decided on 2026-11-29 is
+/// checkable without a GitHub account, a runner or a jail: switch OFF means no
+/// trailer at all, ON means what the account would have produced anyway (which
+/// may still be nothing, when no account is connected).
+fn signature_for(enabled: bool, person: Option<Coauthor>) -> Option<Coauthor> {
+    if enabled {
+        person
+    } else {
+        None
+    }
+}
+
 /// The one `/exec` that prepares a coder job's clone inside the jail: the
 /// commit signature, GitHub auth for `git push`, the agent's branch, and
 /// `GH_TOKEN` for `gh`.
@@ -246,13 +260,17 @@ pub async fn launch_coder_job(
 
     // Who the commits credit: the account that clones the repo, which is also
     // the one whose token the job gets. No account, no co-author — Blazer then
-    // signs alone instead of crediting a stranger.
-    let coauthor = {
+    // signs alone instead of crediting a stranger. And the person's own switch
+    // comes first: with `/tools coauthor`'s web twin off, the commits carry no
+    // trailer at all, whatever account the repo was cloned with.
+    let signing_on = *state.coauthor.read().await;
+    let connected = {
         let mut github = state.github.write().await;
         github
             .coauthor_for_repo(&format!("https://github.com/{repo}.git"))
             .await
     };
+    let coauthor = signature_for(signing_on, connected);
 
     // Interactive control handles (Stop / clarify / answer-question). The job
     // keeps the senders; the receivers are moved into the agent loop.
@@ -1155,8 +1173,42 @@ mod agent_error_text_tests {
 
 #[cfg(test)]
 mod setup_command_tests {
-    use super::in_jail_setup_command;
+    use super::{in_jail_setup_command, signature_for};
     use blazer_common::remote_sign::Coauthor;
+
+    /// The switch decided on 2026-11-29: OFF means the job's commits carry no
+    /// `Co-Authored-By` at all, even with an account connected and cloning the
+    /// repo. ON — the default — credits the person, exactly as before.
+    #[test]
+    fn the_switch_decides_whether_the_commits_are_signed() {
+        let person = Coauthor::new("FenixMotionSystems", 42);
+
+        let signed = signature_for(true, Some(person.clone()));
+        assert_eq!(signed.as_ref(), Some(&person));
+        let cmd = in_jail_setup_command("/w/repo/app", "b", "hdr", "tok", signed.as_ref());
+        assert!(
+            cmd.contains("Co-Authored-By: FenixMotionSystems <42+FenixMotionSystems@users.noreply.github.com>"),
+            "{cmd}"
+        );
+
+        let unsigned = signature_for(false, Some(person));
+        assert_eq!(unsigned, None);
+        let cmd = in_jail_setup_command("/w/repo/app", "b", "hdr", "tok", unsigned.as_ref());
+        assert!(!cmd.contains("Co-Authored-By"), "{cmd}");
+        assert!(!cmd.contains("prepare-commit-msg"), "{cmd}");
+        assert!(
+            cmd.contains("user.name 'Blazer'"),
+            "Blazer still authors the commits: {cmd}"
+        );
+    }
+
+    /// Nothing to credit and nothing to hide: the switch does not invent a
+    /// co-author, and off is off.
+    #[test]
+    fn no_account_and_the_switch_off_both_mean_no_trailer() {
+        assert_eq!(signature_for(true, None), None);
+        assert_eq!(signature_for(false, None), None);
+    }
 
     // A coder job's commits are Blazer's, with the person who launched the job
     // as co-author. `coder@blazer.local` — an address no GitHub account answers

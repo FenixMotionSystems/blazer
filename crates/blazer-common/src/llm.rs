@@ -1454,6 +1454,19 @@ pub fn writable_skills_settings_path() -> Option<PathBuf> {
     writable_providers_path().map(|p| p.with_file_name("skills-settings.json"))
 }
 
+/// The path the commit-signature switch writes to
+/// (`[git] coauthor` of the web's Settings modal). Sits beside
+/// `providers.json` and `skills-settings.json`, in the same writable
+/// directory, so a toggle from the web survives a restart without anyone
+/// editing server.toml on the box. `BLAZER_COAUTHOR_SETTINGS_FILE` env override
+/// takes priority; otherwise derives from the providers path.
+pub fn writable_coauthor_settings_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLAZER_COAUTHOR_SETTINGS_FILE") {
+        return Some(PathBuf::from(explicit));
+    }
+    writable_providers_path().map(|p| p.with_file_name("coauthor-settings.json"))
+}
+
 fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
     DIRECT_PROVIDER_PRESETS
         .iter()
