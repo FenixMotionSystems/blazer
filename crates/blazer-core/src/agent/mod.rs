@@ -975,6 +975,32 @@ impl MemberOutcome {
     }
 }
 
+/// The message a parent gets when its child's turn ended in `Err`.
+///
+/// A `?` inside the child's loop returns the error to whoever awaits the turn,
+/// and every spawn path dropped it (`let _ =`). The child's channel then closed
+/// with nothing in it, the accumulated report stayed empty, and the parent read
+/// the close as a success — "(sub-agent completed with no output)" — while the
+/// work had not been done at all (reported 2026-11-29). This is the line that
+/// turns that error into something the parent's model can see and act on.
+fn failed_turn_message(error: &anyhow::Error) -> AgentMessage {
+    AgentMessage::Error {
+        message: format!("sub_agent error: the turn failed: {error:#}"),
+    }
+}
+
+/// What a finished child turn with an empty report means.
+///
+/// Nothing came back: no answer and no tool call. That is not a success, and
+/// reading it as one is how a silent death passed for a job well done.
+const EMPTY_TURN_REPORT: &str =
+    "sub_agent error: the turn ended without an answer and without calling a tool";
+
+/// What the parent hears when its child's task ended without ever reporting a
+/// turn: the silence that used to pass for success.
+const SILENT_DEATH_REPORT: &str =
+    "sub_agent error: the sub-agent stopped without reporting a result";
+
 /// Turn a member's finished turn into its typed terminal event and persist the
 /// member's terminal state. Ordering is the whole contract:
 ///
@@ -1170,6 +1196,10 @@ fn spawn_member_monitor(
     let _ = tokio::task::spawn(async move {
         let mut last_msg = String::new();
         let mut sequence: u64 = 1;
+        // Did this child ever say how a turn ended? A channel that closes with
+        // nothing in it is a child that died without a word — the shape a `?`
+        // inside its loop used to take before the spawn paths reported it.
+        let mut announced = false;
         while let Some(msg) = child_rx.recv().await {
             if let Some(tx) = &bridge_tx {
                 let _ = tx.send((sid.clone(), msg.clone()));
@@ -1177,7 +1207,15 @@ fn spawn_member_monitor(
             let completion: Option<(String, MemberOutcome)> = match &msg {
                 // A turn finished: deliver the accumulated final answer.
                 AgentMessage::ResponseComplete { .. } => {
-                    Some((std::mem::take(&mut last_msg), MemberOutcome::Completed))
+                    let answer = std::mem::take(&mut last_msg);
+                    if answer.trim().is_empty() {
+                        // Nothing came back. The parent used to be told
+                        // "completed", so a child that died quietly looked
+                        // exactly like one that had done the work.
+                        Some((EMPTY_TURN_REPORT.to_string(), MemberOutcome::Failed))
+                    } else {
+                        Some((answer, MemberOutcome::Completed))
+                    }
                 }
                 AgentMessage::Error { message } => {
                     let outcome = MemberOutcome::from_error_text(message);
@@ -1189,6 +1227,7 @@ fn spawn_member_monitor(
                 }
             };
             if let Some((result, outcome)) = completion {
+                announced = true;
                 // Until 2026-09-17 a member could finish, pause or die and the
                 // log said nothing at all — `blazer::swarm` had zero lines in a
                 // 79 MB file. When a swarm comes back wrong, this is the line
@@ -1255,6 +1294,16 @@ fn spawn_member_monitor(
                 }
                 registry.finish_report();
             }
+        }
+        if !announced {
+            // Nothing was ever reported: the child's task ended (a panic, a
+            // dropped future, a `?` nobody caught) and the parent would have
+            // waited for a result that was never coming.
+            let _ = parent_background_tx.send(BackgroundAgentEvent::SubagentCompletion {
+                session_id: sid.clone(),
+                output: SILENT_DEATH_REPORT.to_string(),
+                is_error: true,
+            });
         }
         // The member's event channel closed → its agent is gone for good.
         // A close arrives with the member already evicted from the registry, so
@@ -4896,6 +4945,10 @@ impl Agent {
         // CLOSED session can later be listed (swarm_list) and faithfully
         // resumed (sub_agent_resume) without parsing the whole history.
         let (child_tx, mut child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
+        // The child owns its sender from `build` on. This clone is how a turn
+        // that ends in `Err` (a `?` in the loop) reaches the parent instead of
+        // dying with the task.
+        let fail_tx = child_tx.clone();
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         // Host channel into the member: carries Steer (cuts the in-flight
         // generation and redirects) and Cancel — control that inject_tx cannot
@@ -5046,15 +5099,33 @@ impl Agent {
             // and exits only when every sender is gone (the member was closed).
             drop(tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
-                    let _ = child.run_autonomous_loop(user_message).await;
+                    let turn = child.run_autonomous_loop(user_message).await;
+                    if let Err(error) = turn {
+                        let _ = fail_tx.send(failed_turn_message(&error)).await;
+                        return;
+                    }
                     if is_swarm {
                         loop {
                             match child.wait_for_next_turn().await {
                                 Some(MemberTurnInput::Message(message)) => {
-                                    let _ = child.run_autonomous_loop(message).await;
+                                    match child.run_autonomous_loop(message).await {
+                                        Ok(()) => {}
+                                        Err(error) => {
+                                            let _ =
+                                                fail_tx.send(failed_turn_message(&error)).await;
+                                            break;
+                                        }
+                                    }
                                 }
                                 Some(MemberTurnInput::DurableWake) => {
-                                    let _ = child.run_internal_mailbox_turn().await;
+                                    match child.run_internal_mailbox_turn().await {
+                                        Ok(()) => {}
+                                        Err(error) => {
+                                            let _ =
+                                                fail_tx.send(failed_turn_message(&error)).await;
+                                            break;
+                                        }
+                                    }
                                 }
                                 None => break,
                             }
@@ -5067,8 +5138,15 @@ impl Agent {
             // Blocking: start child on blocking thread, collect messages concurrently
             let _ = inject_tx;
             let runner = tokio::task::spawn_blocking(move || {
-                let _ = tokio::runtime::Handle::current()
+                let turn = tokio::runtime::Handle::current()
                     .block_on(child.run_autonomous_loop(user_message));
+                if let Err(error) = turn {
+                    // Sent from this thread, which is not an async context, so
+                    // `blocking_send` is the honest call. Dropping `fail_tx`
+                    // right after closes the channel and lets the collecting
+                    // loop finish.
+                    let _ = fail_tx.blocking_send(failed_turn_message(&error));
+                }
             });
             let mut last_msg = String::new();
             let bridge_tx = self.swarm_events_tx.clone();
@@ -5083,7 +5161,9 @@ impl Agent {
             }
             let _ = runner.await;
             if last_msg.trim().is_empty() {
-                last_msg = "(sub-agent completed with no output)".to_string();
+                // Nothing came back. The parent used to read "(completed with no
+                // output)" and treat the task as done.
+                last_msg = EMPTY_TURN_REPORT.to_string();
             }
             // The coordinator talks about this agent by name; the result is
             // where it learns it.
@@ -5407,6 +5487,9 @@ impl Agent {
         }
 
         let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
+        // A turn that ends in `Err` must still reach the parent: this clone of
+        // the sender is how that message gets out (see `failed_turn_message`).
+        let fail_tx = child_tx.clone();
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (member_host_tx, member_host_rx) =
             tokio::sync::mpsc::unbounded_channel::<HostMessage>();
@@ -5647,15 +5730,30 @@ impl Agent {
         // JoinHandle detaches the task — it outlives this tool call.
         drop(tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async move {
-                let _ = child.run_autonomous_loop(task).await;
+                if let Err(error) = child.run_autonomous_loop(task).await {
+                    let _ = fail_tx.send(failed_turn_message(&error)).await;
+                    return;
+                }
                 if is_swarm {
                     loop {
                         match child.wait_for_next_turn().await {
                             Some(MemberTurnInput::Message(message)) => {
-                                let _ = child.run_autonomous_loop(message).await;
+                                match child.run_autonomous_loop(message).await {
+                                    Ok(()) => {}
+                                    Err(error) => {
+                                        let _ = fail_tx.send(failed_turn_message(&error)).await;
+                                        break;
+                                    }
+                                }
                             }
                             Some(MemberTurnInput::DurableWake) => {
-                                let _ = child.run_internal_mailbox_turn().await;
+                                match child.run_internal_mailbox_turn().await {
+                                    Ok(()) => {}
+                                    Err(error) => {
+                                        let _ = fail_tx.send(failed_turn_message(&error)).await;
+                                        break;
+                                    }
+                                }
                             }
                             None => break,
                         }
@@ -6540,6 +6638,9 @@ impl Agent {
         );
 
         let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
+        // A turn that ends in `Err` must still reach the parent: this clone of
+        // the sender is how that message gets out (see `failed_turn_message`).
+        let fail_tx = child_tx.clone();
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         // Host channel into the member: Steer/Cancel delivery mid-generation
         // (inject_tx only lands at iteration boundaries).
@@ -6697,14 +6798,29 @@ impl Agent {
         let obj = member.objective.clone();
         let _ = tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async move {
-                let _ = child.run_autonomous_loop(obj).await;
+                if let Err(error) = child.run_autonomous_loop(obj).await {
+                    let _ = fail_tx.send(failed_turn_message(&error)).await;
+                    return;
+                }
                 loop {
                     match child.wait_for_next_turn().await {
                         Some(MemberTurnInput::Message(message)) => {
-                            let _ = child.run_autonomous_loop(message).await;
+                            match child.run_autonomous_loop(message).await {
+                                Ok(()) => {}
+                                Err(error) => {
+                                    let _ = fail_tx.send(failed_turn_message(&error)).await;
+                                    break;
+                                }
+                            }
                         }
                         Some(MemberTurnInput::DurableWake) => {
-                            let _ = child.run_internal_mailbox_turn().await;
+                            match child.run_internal_mailbox_turn().await {
+                                Ok(()) => {}
+                                Err(error) => {
+                                    let _ = fail_tx.send(failed_turn_message(&error)).await;
+                                    break;
+                                }
+                            }
                         }
                         None => break,
                     }
@@ -10796,6 +10912,176 @@ mod swarm_message_to_coordinator_tests {
             member_id,
             _sessions: sessions,
             _runtime: runtime,
+        }
+    }
+
+    /// A child's turn that ended in `Err` (a `?` inside its loop) must reach
+    /// the parent as a failure.
+    ///
+    /// The spawn paths dropped the error (`let _ =`): the child's channel then
+    /// closed with nothing in it, the accumulated report stayed empty, and the
+    /// parent was handed "(sub-agent completed with no output)" — a silent
+    /// death that read exactly like a finished job. Reported 2026-11-29.
+    #[test]
+    fn a_child_turn_that_ended_in_an_error_is_not_a_success() {
+        let message = failed_turn_message(&anyhow::anyhow!(
+            "provider refused the call: 400 model_not_found"
+        ));
+        let mut report = String::from("reasoning before the failure");
+        let terminal = fold_subagent_result(&mut report, &message)
+            .expect("an error ends the child's turn");
+        assert!(
+            terminal.contains("sub_agent error"),
+            "the parent must be told this was a failure, not a completion: {terminal}"
+        );
+        assert!(
+            terminal.contains("model_not_found"),
+            "the parent needs the reason, or it cannot act: {terminal}"
+        );
+    }
+
+    /// A child whose task ends without ever reporting a turn leaves the parent
+    /// with nothing: that silence used to be indistinguishable from a job still
+    /// running, and the work simply never happened. Reported 2026-11-29.
+    #[tokio::test]
+    async fn a_child_that_dies_without_a_word_is_reported_as_a_failure() {
+        let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(8);
+        let (background_tx, mut background_rx) = tokio::sync::mpsc::unbounded_channel();
+        let registry = std::sync::Arc::new(crate::swarm_registry::SwarmRegistry::new());
+        spawn_member_monitor(
+            child_rx,
+            "member-1".to_string(),
+            "parent-1".to_string(),
+            false,
+            registry,
+            None,
+            background_tx,
+            "token-not-registered".to_string(),
+            None,
+            None,
+            None,
+        );
+        // The child's task ended without a single message: this is what a `?`
+        // inside its loop looked like to the parent.
+        drop(child_tx);
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), background_rx.recv())
+            .await
+            .expect("the parent is told its child is gone")
+            .expect("an event arrives");
+        match event {
+            BackgroundAgentEvent::SubagentCompletion {
+                session_id,
+                output,
+                is_error,
+            } => {
+                assert_eq!(session_id, "member-1");
+                assert!(is_error, "a child that said nothing did not succeed");
+                assert!(output.contains("error"), "and it must say so: {output}");
+            }
+            _ => panic!("expected a sub-agent completion event"),
+        }
+    }
+
+    /// A turn that ended with an empty report is a failure too: nothing was
+    /// answered and no tool was called. The parent used to read that as a
+    /// successful "completed with no output".
+    ///
+    /// Driven through the monitor, which is the code that decides the word the
+    /// parent sees for every asynchronous child.
+    #[tokio::test]
+    async fn a_child_turn_that_answered_nothing_is_reported_as_a_failure() {
+        let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(8);
+        let (background_tx, mut background_rx) = tokio::sync::mpsc::unbounded_channel();
+        let registry = std::sync::Arc::new(crate::swarm_registry::SwarmRegistry::new());
+        spawn_member_monitor(
+            child_rx,
+            "member-1".to_string(),
+            "parent-1".to_string(),
+            false,
+            registry,
+            None,
+            background_tx,
+            // A token that is not in the registry: the monitor's eviction is a
+            // no-op and the test observes only what the parent is told.
+            "token-not-registered".to_string(),
+            None,
+            None,
+            None,
+        );
+
+        child_tx
+            .send(AgentMessage::ResponseComplete {
+                tokens_used: 0,
+                duration_ms: 1,
+                estimated_context_tokens: 0,
+                max_context_tokens: 0,
+                compaction_trigger_tokens: 0,
+                last_input_tokens: 0,
+                last_output_tokens: 0,
+                turn_input_tokens: 0,
+                turn_output_tokens: 0,
+                turn_cached_input_tokens: None,
+                turn_cache_write_input_tokens: None,
+                finish_reason: None,
+            })
+            .await
+            .unwrap();
+        drop(child_tx);
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), background_rx.recv())
+            .await
+            .expect("the parent is told about its child")
+            .expect("an event arrives");
+        match event {
+            BackgroundAgentEvent::SubagentCompletion {
+                session_id,
+                output,
+                is_error,
+            } => {
+                assert_eq!(session_id, "member-1");
+                assert!(
+                    is_error,
+                    "an empty turn is not a success: the parent must know: {output}"
+                );
+                assert!(
+                    output.contains("error"),
+                    "and it must say why: {output}"
+                );
+            }
+            // `BackgroundAgentEvent` has one variant today; when another
+            // arrives, the shape of this event is what must not change.
+            _ => panic!("expected a sub-agent completion event"),
+        }
+    }
+
+    /// Every spawn path reports a turn that ended in `Err`. A source check,
+    /// like the durable-runtime one above: three sibling paths have to stay in
+    /// sync, and the bug was one of them silently dropping the error.
+    #[test]
+    fn every_spawn_path_reports_a_turn_that_ended_in_an_error() {
+        let source = include_str!("mod.rs");
+        for function in [
+            "async fn spawn_swarm_member",
+            "async fn handle_subagent_call",
+            "async fn handle_sub_agent_resume",
+        ] {
+            let start = source
+                .find(function)
+                .unwrap_or_else(|| panic!("{function} must exist — did it get renamed?"));
+            let body = &source[start + function.len()..];
+            let end = body
+                .find("\n    async fn ")
+                .into_iter()
+                .chain(body.find("\n    fn "))
+                .min()
+                .unwrap_or(body.len());
+            let window = &body[..end];
+            assert!(
+                window.contains("failed_turn_message("),
+                "{function} must report a child turn that ended in `Err`; \
+                 without it the parent reads a closed channel as success"
+            );
         }
     }
 
