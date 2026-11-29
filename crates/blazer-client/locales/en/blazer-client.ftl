@@ -352,6 +352,12 @@ provider-api-key-env-alt = or else: export { $var }=<your-key>
 provider-api-key-title = API Key
 provider-api-key-title-visible = API Key (visible)
 provider-api-key-keys = [Enter] Save and activate  [Tab] Show/hide  [Esc] Cancel
+provider-chatgpt-label = ChatGPT (subscription)
+provider-chatgpt-detail-link = Link your account — no API key
+provider-chatgpt-detail-linked = Account linked · no API key
+provider-chatgpt-detail-link-browser = Link your account — opens the browser, no API key
+provider-picker-subtitle-direct = Direct mode
+provider-custom-error-no-home = ~/.blazer could not be found
 
 # ==============================================================================
 # Server backend (app_server_backend.rs)

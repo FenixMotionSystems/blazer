@@ -352,6 +352,12 @@ provider-api-key-env-alt = o bien: export { $var }=<tu-key>
 provider-api-key-title = API Key
 provider-api-key-title-visible = API Key (visible)
 provider-api-key-keys = [Enter] Guardar y activar  [Tab] Mostrar/ocultar  [Esc] Cancelar
+provider-chatgpt-label = ChatGPT (suscripción)
+provider-chatgpt-detail-link = Vincula tu cuenta — sin clave de API
+provider-chatgpt-detail-linked = Cuenta vinculada · sin clave de API
+provider-chatgpt-detail-link-browser = Vincula tu cuenta — abre el navegador, sin clave de API
+provider-picker-subtitle-direct = Modo directo
+provider-custom-error-no-home = no se encuentra ~/.blazer
 
 # ==============================================================================
 # Server backend (app_server_backend.rs)
