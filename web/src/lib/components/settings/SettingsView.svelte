@@ -27,6 +27,7 @@
   import ConnectorsSection from './sections/ConnectorsSection.svelte';
   import PermissionsSection from './sections/PermissionsSection.svelte';
   import NotificationsSection from './sections/NotificationsSection.svelte';
+  import CommitSignatureSection from './sections/CommitSignatureSection.svelte';
   import SpendSettings from './SpendSettings.svelte';
   import {
     settingsData,
@@ -252,7 +253,7 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'notifications' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets' | 'costs';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'signature' | 'notifications' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets' | 'costs';
   let activeSection = $state<SettingsSection>(lastSection as SettingsSection);
   $effect(() => {
     lastSection = activeSection;
@@ -264,6 +265,7 @@
     // group changes (see the nav markup).
     [
       { id: 'general'     as SettingsSection, label: 'General', group: 'Personal' },
+      { id: 'signature'   as SettingsSection, label: copy.coauthorTitle, group: 'Personal' },
       { id: 'notifications' as SettingsSection, label: copy.notifySettingsTitle, group: 'Personal' },
       { id: 'design'      as SettingsSection, label: 'Diseño', group: 'Personal' },
       { id: 'memory'      as SettingsSection, label: 'Memoria', group: 'Personal' },
@@ -279,7 +281,7 @@
       { id: 'connection'  as SettingsSection, label: copy.connection, group: 'Cuenta' },
       { id: 'costs'       as SettingsSection, label: copy.spendCostsTitle, group: 'Cuenta' },
       { id: 'account'     as SettingsSection, label: copy.account, group: 'Cuenta' },
-    ].filter((s) => s.id === 'general' || s.id === 'design' || s.id === 'notifications' || s.id === 'connection' || isServerMode)
+    ].filter((s) => s.id === 'general' || s.id === 'signature' || s.id === 'design' || s.id === 'notifications' || s.id === 'connection' || isServerMode)
   );
 
   $effect(() => {
@@ -414,6 +416,10 @@
           </div>
         </div>
       </section>
+    {/if}
+
+    {#if activeSection === 'signature' && isServerMode}
+      <CommitSignatureSection />
     {/if}
 
     {#if activeSection === 'design'}

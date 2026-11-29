@@ -60,6 +60,11 @@ export const I18N = {
     remoteAttachmentsNextTurn: 'La sesión está trabajando: el archivo se puede mandar cuando acabe el turno.',
     remoteConnecting: 'Conectando con el equipo…',
     // Browser notices (a session that needs you, or that finished a turn)
+    coauthorTitle: 'Firma de los commits',
+    coauthorIntro: 'Los commits que Blazer hace en el servidor llevan su firma con la persona como coautora. Apagado, no llevan esa línea; Blazer sigue siendo el autor. Encendido por defecto, igual que en la TUI (/tools coauthor). Los trabajos ya lanzados no cambian.',
+    coauthorOn: 'Firmar con la persona como coautora',
+    coauthorOff: 'No firmar (commits sin Co-Authored-By)',
+    coauthorError: 'No se pudo guardar',
     notifySettingsTitle: 'Avisos',
     notifySettingsIntro: 'Cuando una sesión te necesita (un permiso, una respuesta) o termina un turno, el navegador te lo dice. No avisa de la sesión que tienes abierta y delante.',
     notifyEnable: 'Activar los avisos',
@@ -796,6 +801,11 @@ export const I18N = {
     remoteAttachmentsNextTurn: 'The session is working: the file can go with the next turn.',
     remoteConnecting: 'Connecting to the computer…',
     // Browser notices (a session that needs you, or that finished a turn)
+    coauthorTitle: 'Commit signature',
+    coauthorIntro: 'Commits Blazer makes on the server are signed by Blazer with the person as co-author. Off, they carry no such line; Blazer is still the author. On by default, as in the TUI (/tools coauthor). Jobs already launched are unchanged.',
+    coauthorOn: 'Credit the person as co-author',
+    coauthorOff: 'No signature (commits without Co-Authored-By)',
+    coauthorError: 'Could not save',
     notifySettingsTitle: 'Notifications',
     notifySettingsIntro: 'When a session needs you (a permission, an answer) or finishes a turn, the browser tells you. It stays quiet for the session you have open and in front of you.',
     notifyEnable: 'Turn notifications on',
