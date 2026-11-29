@@ -170,23 +170,52 @@ pub fn bubblewrap_supported() -> bool {
         .unwrap_or(false)
 }
 
-/// Optional hardening for the jail. `Default` reproduces the legacy behaviour
-/// exactly (shared network, unsized tmpfs, seccomp gated by env); the snippet
-/// runner opts into the strict profile.
-#[derive(Clone, Copy, Debug, Default)]
+/// The jail's `/tmp` ceiling unless the operator pins another one: 512 MiB is
+/// plenty of scratch for a build and small enough that a runaway one cannot
+/// take the host's RAM with it. `BLAZER_RUNNER_TMPFS_MB` overrides it and `0`
+/// lifts it on purpose.
+pub const DEFAULT_TMPFS_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Optional hardening for the jail. `Default` is the SECURE profile: shared
+/// network (npm/pip/cargo need it), a sized `/tmp` and the seccomp filter on.
+/// The snippet runner opts into the stricter one (no network at all).
+#[derive(Clone, Copy, Debug)]
 pub struct SandboxOptions {
     /// `--unshare-net` instead of `--share-net`. The agent's workspace exec
     /// needs the network (npm/pip/cargo); a snippet written by a model that
     /// reads web pages must NOT egress from inside the host network.
     pub no_net: bool,
     /// Size limit (bytes) for the `/tmp` tmpfs. bwrap applies `--size` to the
-    /// tmpfs mounted right after it. None = unlimited (half the RAM) — the
-    /// legacy behaviour.
+    /// tmpfs mounted right after it. `None` = unlimited (half the RAM), which
+    /// is now something to ask for: `BLAZER_RUNNER_TMPFS_MB=0`.
     pub tmpfs_bytes: Option<u64>,
-    /// Attach the existing seccomp filter even when BLAZER_RUNNER_SECCOMP is
-    /// not set. Turns the filter ON for this profile; it does not design a
+    /// Attach the existing seccomp filter even when BLAZER_RUNNER_SECCOMP
+    /// says no. Turns the filter ON for this profile; it does not design a
     /// new one.
     pub force_seccomp: bool,
+}
+
+/// The `/tmp` ceiling from a raw `BLAZER_RUNNER_TMPFS_MB`. Unset or unreadable
+/// keeps the default, `0` lifts it, and a positive number is a size in MiB.
+fn tmpfs_bytes_from(raw: Option<&str>) -> Option<u64> {
+    match raw.map(str::trim) {
+        None | Some("") => Some(DEFAULT_TMPFS_BYTES),
+        Some("0") => None,
+        Some(value) => match value.parse::<u64>() {
+            Ok(mib) if mib > 0 => Some(mib * 1024 * 1024),
+            _ => Some(DEFAULT_TMPFS_BYTES),
+        },
+    }
+}
+
+impl Default for SandboxOptions {
+    fn default() -> Self {
+        Self {
+            no_net: false,
+            tmpfs_bytes: tmpfs_bytes_from(std::env::var("BLAZER_RUNNER_TMPFS_MB").ok().as_deref()),
+            force_seccomp: false,
+        }
+    }
 }
 
 pub fn build_bwrap_command(
@@ -335,8 +364,8 @@ pub fn build_bwrap_command_with_options(
         .arg("BLAZER_WORKSPACE_EXEC_PROFILE")
         .arg(profile);
 
-    // seccomp filter: best-effort; gated by BLAZER_RUNNER_SECCOMP unless the
-    // caller forces it on (snippet profile).
+    // seccomp filter: best-effort; on unless BLAZER_RUNNER_SECCOMP says no,
+    // and forced by the snippet profile whatever the env says.
     #[cfg(target_os = "linux")]
     {
         let fd = if options.force_seccomp {
@@ -444,15 +473,24 @@ pub fn build_seccomp_filter() -> anyhow::Result<Vec<u8>> {
     })
 }
 
+/// The filter's switch. On unless an operator says
+/// `BLAZER_RUNNER_SECCOMP=0` (or `false`) on purpose: the filter is the only
+/// thing narrowing the syscalls a model-authored command can make, and a
+/// missing variable must not be what removes it.
+fn seccomp_enabled_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim),
+        Some(value) if value == "0" || value.eq_ignore_ascii_case("false")
+    )
+}
+
 /// Attempt to create a memfd containing the seccomp BPF program and return
 /// its file descriptor. Returns None if seccomp setup fails (best-effort).
-/// Gated on BLAZER_RUNNER_SECCOMP; `create_seccomp_fd_inner` skips the gate.
+/// Gated on BLAZER_RUNNER_SECCOMP, on by default;
+/// `create_seccomp_fd_inner` skips the gate.
 #[cfg(target_os = "linux")]
 pub fn create_seccomp_fd() -> Option<i32> {
-    if !std::env::var("BLAZER_RUNNER_SECCOMP")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
+    if !seccomp_enabled_from(std::env::var("BLAZER_RUNNER_SECCOMP").ok().as_deref()) {
         return None;
     }
     create_seccomp_fd_inner()
@@ -634,8 +672,11 @@ mod tests {
             .collect()
     }
 
+    /// El perfil de por defecto sigue compartiendo red (npm/pip/cargo la
+    /// necesitan) pero ya NO deja `/tmp` sin tope: un tmpfs sin `--size` crece
+    /// hasta la mitad de la RAM y un build desbocado se lleva la máquina.
     #[test]
-    fn default_profile_keeps_shared_net_and_unsized_tmpfs() {
+    fn default_profile_keeps_shared_net_and_sizes_tmp() {
         let root = PathBuf::from("/workspaces/abc");
         let m = manifest(&root);
         let cmd = build_bwrap_command(
@@ -649,7 +690,44 @@ mod tests {
         let args = args_of(&cmd);
         assert!(args.iter().any(|a| a == "--share-net"));
         assert!(!args.iter().any(|a| a == "--unshare-net"));
-        assert!(!args.iter().any(|a| a == "--size"));
+        let size_at = args.iter().position(|a| a == "--size");
+        let tmpfs_at = args.iter().position(|a| a == "--tmpfs");
+        assert!(
+            matches!(size_at, Some(i) if args.get(i + 1).map(String::as_str)
+                == Some(DEFAULT_TMPFS_BYTES.to_string().as_str()))
+                && matches!(tmpfs_at, Some(t) if size_at.map(|i| i + 2) == Some(t)),
+            "--size {DEFAULT_TMPFS_BYTES} must precede --tmpfs, got: {args:?}"
+        );
+    }
+
+    /// Seccomp viene ENCENDIDO: el filtro es on por defecto y sólo un «no»
+    /// explícito lo quita.
+    #[test]
+    fn seccomp_gate_is_on_by_default() {
+        assert!(seccomp_enabled_from(None));
+        assert!(!seccomp_enabled_from(Some("0")));
+        assert!(!seccomp_enabled_from(Some("false")));
+        assert!(!seccomp_enabled_from(Some("FALSE")));
+        assert!(seccomp_enabled_from(Some("1")));
+        assert!(seccomp_enabled_from(Some("true")));
+        // Una errata no apaga el filtro.
+        assert!(seccomp_enabled_from(Some("")));
+        assert!(seccomp_enabled_from(Some("no")));
+    }
+
+    /// El tope de `/tmp` es el valor por defecto, se puede fijar a mano y se
+    /// puede quitar a propósito con `0`.
+    #[test]
+    fn the_tmp_ceiling_is_on_by_default() {
+        assert_eq!(tmpfs_bytes_from(None), Some(DEFAULT_TMPFS_BYTES));
+        assert_eq!(tmpfs_bytes_from(Some("0")), None);
+        assert_eq!(tmpfs_bytes_from(Some("64")), Some(64 * 1024 * 1024));
+        // Basura: el valor por defecto, nunca «sin tope».
+        assert_eq!(tmpfs_bytes_from(Some("lots")), Some(DEFAULT_TMPFS_BYTES));
+        assert_eq!(
+            SandboxOptions::default().tmpfs_bytes,
+            Some(DEFAULT_TMPFS_BYTES)
+        );
     }
 
     #[test]

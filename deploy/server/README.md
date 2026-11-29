@@ -89,8 +89,9 @@ server reached directly over the LAN or Tailscale can set
 `BLAZER_BIND_ADDRESS=0.0.0.0` in `.env` instead; anyone on that network then
 reaches the login page, so keep it to networks you trust. Do not
 publish the runner's port. Set a nonempty `BLAZER_RUNNER_TOKEN` on both server
-and runner. Compose now refuses to start without it and runs both runners with
-`BLAZER_RUNNER_REQUIRE_TOKEN=1`.
+and runner: Compose refuses to start without it, and a runner without the token
+now refuses to start on its own (`BLAZER_RUNNER_ALLOW_NO_TOKEN=1` is the only
+way to open it, and it belongs on a laptop, never here).
 
 ## Logs and diagnostics
 
