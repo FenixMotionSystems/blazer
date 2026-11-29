@@ -837,7 +837,7 @@ impl App {
             return self.deck_session_missing(session_id);
         }
         if let Some(effort) = reasoning_effort.as_deref() {
-            if let Err(error) = Self::normalize_reasoning_effort_arg(effort) {
+            if let Err(error) = Self::normalize_reasoning_effort_arg(effort, &self.lang) {
                 return DeckAnswer::plain(error);
             }
             self.set_reasoning_effort_for_current_connection(Some(effort));

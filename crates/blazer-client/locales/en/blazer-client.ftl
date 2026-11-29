@@ -949,6 +949,27 @@ model-active-session = Model for this session: { $model }
 provider-active-session = Provider for this session: { $provider }  ·  model: { $model }
 session-model-defaulted = This session did not store a model; { $model } will be used. Change it with /model.
 effort-dropped-for-model = Reasoning effort cleared: { $model } does not accept '{ $effort }'. Pick one again with /effort.
+# The /effort picker and the order's notices (app_model_selection.rs). The rung
+# names (none, low, high…) are what goes on the wire and stay as they are;
+# "Default" is our sentinel, and every rung carries its one-line meaning.
+effort-picker-title = Reasoning effort
+effort-picker-opened = Effort picker open. Use ↑↓ and Enter to choose, type to filter.
+effort-option-default = Default
+effort-detail-default = uses the provider/model's own value
+effort-detail-none = turns reasoning off where the provider allows it
+effort-detail-minimal = OpenAI-compatible
+effort-detail-low = fast, widely supported
+effort-detail-medium = balanced
+effort-detail-high = more reasoning
+effort-detail-xhigh = one rung above high
+effort-detail-max = the highest rung
+effort-unknown-value = Unknown effort '{ $value }'. Possible values: auto | none | minimal | low | medium | high | max | xhigh
+effort-status-server = Current reasoning effort: { $effort }  ·  provider: { $provider }  ·  model: { $model }
+effort-status-direct = Current reasoning effort: { $effort }
+effort-status-read-failed = Could not read the server's effort: { $error }
+effort-set-server = Reasoning effort set: { $effort }  —  sent with every request; saved to { $path }
+effort-set-direct = Reasoning effort set: { $effort }  —  saved to { $path }
+effort-save-failed = Could not save the reasoning effort: { $error }
 model-save-failed = Could not save the model: { $error }
 model-context-unknown = { $msg }\n\nThe context of '{ $model }' is unknown. Declare it with: /context <tokens>
 context-command-usage = Usage: /context <tokens>  |  /context clear

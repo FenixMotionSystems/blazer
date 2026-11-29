@@ -949,6 +949,27 @@ model-active-session = Modelo de esta sesión: { $model }
 provider-active-session = Proveedor de esta sesión: { $provider }  ·  modelo: { $model }
 session-model-defaulted = Esta sesión no guardaba modelo; se usará { $model }. Puedes cambiarlo con /model.
 effort-dropped-for-model = Reasoning effort quitado: { $model } no acepta '{ $effort }'. Vuelve a elegirlo con /effort.
+# El selector de /effort y los avisos de la orden (app_model_selection.rs). Los
+# nombres de los escalones (none, low, high…) son los que viajan a la API: no se
+# traducen. «Default» es el centinela nuestro, y cada escalón lleva su frase.
+effort-picker-title = Esfuerzo de razonamiento
+effort-picker-opened = Selector de effort abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.
+effort-option-default = Default
+effort-detail-default = usa el valor del provider/modelo
+effort-detail-none = desactiva reasoning cuando el provider lo permite
+effort-detail-minimal = OpenAI compatible
+effort-detail-low = rápido, ampliamente soportado
+effort-detail-medium = equilibrado
+effort-detail-high = más razonamiento
+effort-detail-xhigh = un escalón por encima de high
+effort-detail-max = el escalón más alto
+effort-unknown-value = Effort '{ $value }' desconocido. Valores posibles: auto | none | minimal | low | medium | high | max | xhigh
+effort-status-server = Reasoning effort actual: { $effort }  ·  provider: { $provider }  ·  modelo: { $model }
+effort-status-direct = Reasoning effort actual: { $effort }
+effort-status-read-failed = No se pudo leer el effort del server: { $error }
+effort-set-server = Reasoning effort activo: { $effort }  —  se manda con cada petición; guardado en { $path }
+effort-set-direct = Reasoning effort activo: { $effort }  —  guardado en { $path }
+effort-save-failed = No se pudo guardar el reasoning effort: { $error }
 model-save-failed = No se pudo guardar el modelo: { $error }
 model-context-unknown = { $msg }\n\nEl contexto de '{ $model }' es desconocido. Decláralo con: /context <tokens>
 context-command-usage = Uso: /context <tokens>  |  /context clear
