@@ -105,6 +105,14 @@ tool-switch-mode = Switching mode…
 tool-host-capabilities = Inspecting environment…
 tool-processing = Processing…
 
+# A tool's status in its card (app_tool_approval.rs).
+tool-status-success = Success
+tool-status-error = Error
+tool-status-running = Running
+tool-status-awaiting-approval = Awaiting approval
+tool-status-pending = Pending
+tool-status-rejected = Rejected
+
 # ==============================================================================
 # Clipboard
 # ==============================================================================

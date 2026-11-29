@@ -105,6 +105,14 @@ tool-switch-mode = Cambiando de modo…
 tool-host-capabilities = Inspeccionando el entorno…
 tool-processing = Procesando…
 
+# El estado de una herramienta en su tarjeta (app_tool_approval.rs).
+tool-status-success = Correcto
+tool-status-error = Error
+tool-status-running = En curso
+tool-status-awaiting-approval = Esperando aprobación
+tool-status-pending = Pendiente
+tool-status-rejected = Rechazado
+
 # ==============================================================================
 # Portapapeles
 # ==============================================================================
