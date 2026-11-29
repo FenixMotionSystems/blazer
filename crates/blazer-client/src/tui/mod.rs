@@ -659,6 +659,12 @@ pub struct App {
     recap_inflight: std::collections::HashSet<String>,
     /// Where the background call leaves its result for the loop.
     recap_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_recap::RecapOutcome>>>,
+    /// `/remote take` answers: the request runs on the runtime (it used to
+    /// freeze the TUI for up to 20 s) and leaves its answer here for the loop.
+    remote_take_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_remote::RemoteTakeOutcome>>>,
+    /// Sessions with a `/remote take` in flight, so a second order says so
+    /// instead of posting the same request again.
+    remote_take_inflight: std::collections::HashSet<String>,
     /// The "no recap model configured" notice is shown once per run.
     recap_model_notice_shown: bool,
     /// `/probe`: a probe is running / where it leaves its findings.
@@ -915,6 +921,8 @@ impl Default for App {
             session_title_attempts: std::collections::HashMap::new(),
             recap_inflight: std::collections::HashSet::new(),
             recap_inbox: std::sync::Arc::default(),
+            remote_take_inbox: std::sync::Arc::default(),
+            remote_take_inflight: std::collections::HashSet::new(),
             recap_model_notice_shown: false,
             probe_busy: false,
             price_refresh_next: None,

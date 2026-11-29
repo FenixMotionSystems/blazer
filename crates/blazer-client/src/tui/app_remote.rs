@@ -170,6 +170,16 @@ pub(super) enum TakeStep {
     Failed(String),
 }
 
+/// One finished `/remote take`: what the server answered, and for which
+/// session. Carried from the runtime to the UI thread through
+/// `App::remote_take_inbox`.
+#[derive(Clone, Debug)]
+pub(super) struct RemoteTakeOutcome {
+    pub key: String,
+    pub machine: String,
+    pub step: TakeStep,
+}
+
 /// The three answers that matter, out of the endpoint's status and body.
 /// Pure, so the branches are pinned by a test instead of by what happens to
 /// arrive.
@@ -458,30 +468,50 @@ impl App {
         let Some((url, token)) = self.remote_endpoint() else {
             return crate::tr!(self, "cmd-remote-no-server").to_string();
         };
+        // The wait (up to the server's 20 s) runs on the runtime, not on the
+        // UI thread: `/remote take` used to freeze the whole TUI for it. The
+        // answer lands in `remote_take_inbox` and the loop settles it.
+        if self.remote_take_inflight.contains(&key) {
+            return crate::tr!(self, "remote-take-inflight", machine = machine).to_string();
+        }
         let base = blazer_common::normalize_http_base_url(&url);
         let client = crate::server_agent::http_client(Some(&token));
         let endpoint = format!("{base}/api/remote/take/{id}");
-        let answer = crate::server_agent::block_on(async move {
-            client
+        self.remote_take_inflight.insert(key.clone());
+        let inbox = std::sync::Arc::clone(&self.remote_take_inbox);
+        let outcome_key = key.clone();
+        let outcome_machine = machine.clone();
+        tokio::spawn(async move {
+            let step = match client
                 .post(&endpoint)
                 .json(&serde_json::json!({ "confirm": confirm }))
                 .timeout(std::time::Duration::from_secs(20))
                 .send()
                 .await
-                .map_err(|error| error.to_string())
-        });
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(error) => {
-                return crate::tr!(self, "remote-take-failed", error = error).to_string()
+            {
+                Ok(answer) => {
+                    let status = answer.status().as_u16();
+                    let body = answer.json::<serde_json::Value>().await.unwrap_or_default();
+                    parse_take_answer(status, &body)
+                }
+                Err(error) => TakeStep::Failed(error.to_string()),
+            };
+            if let Ok(mut queue) = inbox.lock() {
+                queue.push(RemoteTakeOutcome {
+                    key: outcome_key,
+                    machine: outcome_machine,
+                    step,
+                });
             }
-        };
-        let status = answer.status();
-        let body: serde_json::Value = crate::server_agent::block_on(async move {
-            answer.json::<serde_json::Value>().await.unwrap_or_default()
         });
+        crate::tr!(self, "remote-take-waiting", machine = machine).to_string()
+    }
 
-        match parse_take_answer(status.as_u16(), &body) {
+    /// Settle one `/remote take` answer on the UI thread: the side effects
+    /// (ownership, the pending question, the refresh) need `&mut self`, which
+    /// is why the request only carries the answer back here.
+    fn settle_remote_take(&mut self, key: String, machine: String, step: TakeStep) -> String {
+        match step {
             TakeStep::Taken { epoch } => {
                 // The session is this computer's now: it is written here like
                 // any other, and offered to the web under the number that just
@@ -549,6 +579,21 @@ impl App {
                 crate::tr!(self, "remote-take-failed", error = error).to_string()
             }
         }
+    }
+
+    /// Drain the answers of every `/remote take` that finished since the last
+    /// frame. The UI thread applies them; the request never did.
+    pub(super) fn poll_remote_take_inbox(&mut self) -> bool {
+        let finished = match self.remote_take_inbox.lock() {
+            Ok(mut queue) if !queue.is_empty() => std::mem::take(&mut *queue),
+            _ => return false,
+        };
+        for outcome in finished {
+            self.remote_take_inflight.remove(&outcome.key);
+            let message = self.settle_remote_take(outcome.key, outcome.machine, outcome.step);
+            self.push_system_message(message);
+        }
+        true
     }
 
     /// The copy's bytes, from the server's own export endpoint — the same
@@ -1733,6 +1778,67 @@ impl App {
 mod tests {
     use super::*;
     use blazer_common::remote_session::RemoteSessionState;
+
+    fn push_outcome(app: &mut App, key: &str, machine: &str, step: TakeStep) {
+        app.remote_take_inflight.insert(key.to_string());
+        app.remote_take_inbox
+            .lock()
+            .unwrap()
+            .push(RemoteTakeOutcome {
+                key: key.to_string(),
+                machine: machine.to_string(),
+                step,
+            });
+    }
+
+    /// `/remote take` ya no espera en el hilo de la interfaz: la petición corre
+    /// en el runtime y deja su respuesta en la bandeja, que el bucle vacía.
+    #[test]
+    fn a_finished_take_lands_on_the_ui_thread() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        push_outcome(&mut app, &sid, "workstation", TakeStep::NoAnswer);
+
+        assert!(app.poll_remote_take_inbox(), "the answer is drained");
+        assert!(
+            app.remote_take_inflight.is_empty(),
+            "the session is no longer in flight"
+        );
+        let last = app
+            .sessions
+            .get(&sid)
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        assert!(
+            last.contains("workstation"),
+            "the answer names the machine that did not reply: {last}"
+        );
+
+        // An empty inbox changes nothing, and does not repaint.
+        assert!(!app.poll_remote_take_inbox());
+    }
+
+    /// La espera no puede volver al hilo de la interfaz: el comando que pide la
+    /// sesión no tiene ninguna llamada bloqueante.
+    #[test]
+    fn the_take_command_never_blocks_the_ui_thread() {
+        let source = include_str!("app_remote.rs");
+        let start = source
+            .find("fn remote_take_command")
+            .expect("the command is in this file");
+        let rest = &source[start..];
+        let end = rest.find("fn settle_remote_take").expect("the settle follows");
+        let body = &rest[..end];
+        assert!(
+            !body.contains("block_on"),
+            "/remote take must not wait on the UI thread: {body}"
+        );
+        assert!(
+            body.contains("remote_take_inbox"),
+            "the answer has to travel through the inbox: {body}"
+        );
+    }
 
     /// The server's listing, as the picker reads it: copies of another
     /// computer's sessions, and nothing else.
