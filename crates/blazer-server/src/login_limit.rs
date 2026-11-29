@@ -91,15 +91,31 @@ impl LoginLimiter {
 /// arrive from the proxy and one attacker would lock the front door for
 /// everyone. So when the peer is loopback we take the *last* `X-Forwarded-For`
 /// hop — the one the proxy itself appended, which the client cannot forge.
-/// A remote peer's header is ignored: nothing in front of it is trusted.
+/// The same holds for a proxy on a private network: a tunnel or proxy in a
+/// sibling Docker container reaches the server through the bridge gateway
+/// (aura's cloudflared does), not loopback.
+/// A public peer's header is ignored: nothing in front of it is trusted.
 pub(crate) fn client_address(peer: SocketAddr, forwarded_for: Option<&str>) -> IpAddr {
-    if !peer.ip().is_loopback() {
+    if !is_local_proxy(peer.ip()) {
         return peer.ip();
     }
     forwarded_for
         .and_then(|header| header.rsplit(',').next())
         .and_then(|last| last.trim().parse::<IpAddr>().ok())
         .unwrap_or_else(|| peer.ip())
+}
+
+/// Loopback, or a private address (RFC 1918 for IPv4, unique-local for IPv6):
+/// where a proxy in front of this server can sit.
+fn is_local_proxy(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_private())
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
 }
 
 #[cfg(test)]
@@ -196,6 +212,22 @@ mod tests {
         assert_eq!(
             client_address(peer("203.0.113.7"), Some("198.51.100.2")),
             ip("203.0.113.7")
+        );
+    }
+
+    /// The deployment on aura: cloudflared reaches the server through Docker's
+    /// bridge, so the peer is a private gateway address, not loopback. If its
+    /// header were ignored, every visitor would share one bucket and five
+    /// wrong passwords from anyone would lock the owner out.
+    #[test]
+    fn a_proxy_on_a_private_network_is_trusted_like_loopback() {
+        assert_eq!(
+            client_address(peer("172.18.0.1"), Some("198.51.100.2")),
+            ip("198.51.100.2")
+        );
+        assert_eq!(
+            client_address(peer("192.168.64.1"), Some("203.0.113.9")),
+            ip("203.0.113.9")
         );
     }
 }
