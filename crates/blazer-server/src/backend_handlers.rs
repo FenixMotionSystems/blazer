@@ -1003,12 +1003,135 @@ pub(crate) async fn valid_efforts_handler(
     Query(query): Query<ValidEffortsQuery>,
 ) -> impl IntoResponse {
     let caps = probe_reasoning_caps(&state, &query.provider_id).await;
-    let (valid, provider_name) =
-        blazer_common::llm::valid_efforts_with_caps(&query.provider_id, &query.model, &caps);
+    // A hand-written ladder (`modelOverrides.<model>.effortValues`) is the
+    // person's own statement about this model, so it needs no probe and no
+    // catalogue: it is read from the provider's config and wins.
+    let manual = match state
+        .backend
+        .provider_handle_for(&query.provider_id, None)
+        .await
+    {
+        Ok(handle) => handle.config.manual_effort_values_for(&query.model),
+        Err(_) => None,
+    };
+    let (valid, provider_name) = efforts_answer(manual, &query.provider_id, &query.model, &caps);
     axum::Json(serde_json::json!({
         "valid": valid,
         "providerName": provider_name,
     }))
+}
+
+/// The `valid`/`providerName` pair `valid_efforts_handler` answers with: the
+/// hand-written ladder first, then what the endpoint announced about itself,
+/// then the catalogue and the built-in tables.
+fn efforts_answer(
+    manual: Option<Vec<String>>,
+    provider_id: &str,
+    model: &str,
+    caps: &blazer_common::reasoning::ReasoningCaps,
+) -> (Vec<String>, String) {
+    match manual.filter(|values| !values.is_empty()) {
+        Some(values) => (values, model.to_string()),
+        None => blazer_common::llm::valid_efforts_with_caps(provider_id, model, caps),
+    }
+}
+
+#[cfg(test)]
+mod valid_efforts_tests {
+    use super::*;
+    use blazer_common::reasoning::ReasoningCaps;
+
+    /// Un endpoint local que anuncia su propia escalera (Qwen3.8: xhigh,
+    /// medium, low). Sin override, esto es lo que la web ofrece.
+    fn caps_with_own_ladder() -> ReasoningCaps {
+        ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+            effort_ladder: vec!["low".into(), "medium".into(), "xhigh".into()],
+            supports_preserve_reasoning: false,
+        }
+    }
+
+    /// Lo que la persona escribe a mano en `providers.json`
+    /// (`modelOverrides.<model>.effortValues`) manda sobre lo que anuncia el
+    /// servidor del modelo. Antes la web preguntaba y recibía la escalera del
+    /// endpoint, ignorando el override.
+    #[test]
+    fn a_hand_written_ladder_beats_what_the_endpoint_announces() {
+        let mut config = crate::config::LlmConfig::default();
+        config.model_overrides.insert(
+            "ornith-1.0-35b".to_string(),
+            blazer_common::llm::ModelOverride {
+                effort_values: Some(vec!["none".into(), "low".into(), "max".into()]),
+                ..Default::default()
+            },
+        );
+        let manual = config.manual_effort_values_for("ornith-1.0-35b");
+        let (valid, name) = efforts_answer(
+            manual,
+            "local",
+            "ornith-1.0-35b",
+            &caps_with_own_ladder(),
+        );
+        assert_eq!(
+            valid,
+            vec!["none".to_string(), "low".to_string(), "max".to_string()],
+            "the person's ladder is what the picker shows"
+        );
+        assert_eq!(name, "ornith-1.0-35b");
+    }
+
+    /// El modelo del override puede venir con prefijo de proveedor: la misma
+    /// escalera vale para `local/ornith-1.0-35b` y `ornith-1.0-35b`.
+    #[test]
+    fn a_prefixed_model_name_finds_the_same_override() {
+        let mut config = crate::config::LlmConfig::default();
+        config.model_overrides.insert(
+            "local/ornith-1.0-35b".to_string(),
+            blazer_common::llm::ModelOverride {
+                effort_values: Some(vec!["on".into(), "off".into()]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            config.manual_effort_values_for("ornith-1.0-35b"),
+            Some(vec!["on".to_string(), "off".to_string()])
+        );
+    }
+
+    /// Sin nada a mano, la respuesta sigue siendo la del endpoint/catálogo:
+    /// el override se suma delante, no sustituye a lo que ya funcionaba.
+    #[test]
+    fn without_an_override_the_endpoint_ladder_stays() {
+        let config = crate::config::LlmConfig::default();
+        assert_eq!(config.manual_effort_values_for("ornith-1.0-35b"), None);
+        let (valid, name) = efforts_answer(
+            config.manual_effort_values_for("ornith-1.0-35b"),
+            "local",
+            "ornith-1.0-35b",
+            &caps_with_own_ladder(),
+        );
+        assert_eq!(
+            valid,
+            vec!["none".to_string(), "low".to_string(), "medium".to_string(), "xhigh".to_string()],
+            "the endpoint's own ladder (plus `none`) is still the answer"
+        );
+        assert_eq!(name, "Local (escalera del modelo)");
+    }
+
+    /// Un `effortValues: []` no es una escalera: manda el endpoint.
+    #[test]
+    fn an_empty_override_is_not_a_ladder() {
+        let mut config = crate::config::LlmConfig::default();
+        config.model_overrides.insert(
+            "ornith-1.0-35b".to_string(),
+            blazer_common::llm::ModelOverride {
+                effort_values: Some(Vec::new()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(config.manual_effort_values_for("ornith-1.0-35b"), None);
+    }
 }
 
 /// Every provider in the chain, in the order they will be spent, and whether
