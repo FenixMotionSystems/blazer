@@ -15196,6 +15196,7 @@ mod auto_reviewer_tests {
     use super::*;
     use crate::reviewer::{ActionReviewer, ReviewContext, ReviewVerdict};
     use crate::session::SessionEntry;
+    use crate::test_support::blazer_home_guard;
     use blazer_common::llm::NativeToolCall;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -15443,6 +15444,220 @@ mod auto_reviewer_tests {
             )),
             "the allow is recorded too"
         );
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// Modo `auto`: un hijo creado por la herramienta `sub_agent` también pasa
+    /// por el revisor. Antes el revisor se quedaba en el hilo principal y el
+    /// hijo ejecutaba Alto sin que nadie lo mirase.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sub_agents_high_action_goes_through_the_auto_reviewer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let scratch = scratch_dir("child-tool");
+        let marker = scratch.join("marker.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": high_command(&marker) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "hijo terminado".into(),
+                },
+                done(),
+            ],
+        ]));
+        let reviewer = FakeReviewer::blocking();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(format!("coord-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .action_reviewer(reviewer.clone())
+            .build(event_tx)
+            .expect("coordinator builds");
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "escribe la marca",
+                "mode": "async",
+            }))
+            .await;
+        assert!(
+            result.contains("session_id"),
+            "the child is spawned: {result}"
+        );
+
+        let (_, report, is_error) = receive_background_completion(&mut agent).await;
+        assert!(!is_error);
+        let seen = reviewer.seen();
+        assert_eq!(seen.len(), 1, "the reviewer judged the child's High action");
+        assert_eq!(seen[0].tool_name, "bash");
+        assert!(
+            seen[0].arguments.to_string().contains("marker.txt"),
+            "the reviewer sees what the child wanted to run: {:?}",
+            seen[0].arguments
+        );
+        assert!(
+            !marker.exists(),
+            "a blocked child action must not run; child said: {report}"
+        );
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// Lo mismo para un hijo reanudado con `sub_agent_resume`: el constructor
+    /// de la reanudación también hereda el revisor del coordinador.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_resumed_sub_agents_high_action_goes_through_the_auto_reviewer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let scratch = scratch_dir("child-resume");
+        let marker = scratch.join("marker.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "primera tarea hecha".into(),
+                },
+                done(),
+            ],
+            one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": high_command(&marker) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "hijo reanudado terminado".into(),
+                },
+                done(),
+            ],
+        ]));
+        let reviewer = FakeReviewer::blocking();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(format!("coord-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .action_reviewer(reviewer.clone())
+            .build(event_tx)
+            .expect("coordinator builds");
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "primera tarea",
+                "mode": "async",
+            }))
+            .await;
+        let sid = serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["session_id"]
+            .as_str()
+            .expect("session_id present")
+            .to_string();
+        let (_, _, is_error) = receive_background_completion(&mut agent).await;
+        assert!(!is_error);
+        assert!(
+            reviewer.seen().is_empty(),
+            "the first turn ran no High action, so nobody was reviewed"
+        );
+
+        let resumed = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": sid,
+                "task": "ahora escribe la marca",
+                "description": "resume",
+            }))
+            .await;
+        assert!(resumed.contains("resumed"), "the resume goes through: {resumed}");
+
+        let (_, report, is_error) = receive_background_completion(&mut agent).await;
+        assert!(!is_error);
+        let seen = reviewer.seen();
+        assert_eq!(seen.len(), 1, "the reviewer judged the resumed child's action");
+        assert_eq!(seen[0].tool_name, "bash");
+        assert!(
+            !marker.exists(),
+            "a blocked resumed child action must not run; child said: {report}"
+        );
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// Y para un miembro del enjambre (`swarm_spawn`), que se construye en
+    /// `spawn_swarm_member`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_swarm_members_high_action_goes_through_the_auto_reviewer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let scratch = scratch_dir("child-swarm");
+        let marker = scratch.join("marker.txt");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            one_call(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": high_command(&marker) }),
+            ),
+            vec![
+                StreamEvent::Token {
+                    content: "miembro terminado".into(),
+                },
+                done(),
+            ],
+        ]));
+        let reviewer = FakeReviewer::blocking();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .action_reviewer(reviewer.clone())
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid,
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "objective": "escribe la marca",
+                "workspace": dir.path().to_string_lossy(),
+                "agent_type": "execute",
+                "description": "miembro bajo revisión"
+            }))
+            .await;
+        assert!(result.contains("spawned"), "the member is spawned: {result}");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result).expect("spawn returns json");
+        let sid = parsed["spawned"][0]["session_id"]
+            .as_str()
+            .expect("session_id present")
+            .to_string();
+
+        let (_, report, is_error) = receive_background_completion(&mut agent).await;
+        assert!(!is_error);
+        let seen = reviewer.seen();
+        assert_eq!(seen.len(), 1, "the reviewer judged the member's High action");
+        assert_eq!(seen[0].tool_name, "bash");
+        assert!(
+            !marker.exists(),
+            "a blocked member action must not run; member said: {report}"
+        );
+        // A live-idle member parks on its injection channel forever: closing it
+        // is what lets the test runtime shut down.
+        agent.running_subagents.close(&sid);
         std::fs::remove_dir_all(&scratch).ok();
     }
 

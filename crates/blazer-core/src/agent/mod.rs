@@ -4940,6 +4940,9 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // Judged by the host's reviewer: an `auto`-mode child of any kind
+            // goes through the same door as the main thread.
+            .action_reviewer_opt(self.action_reviewer.clone())
             // The child reaches the model through the same door the parent
             // does: if that door books the call, the child must not.
             .billed_by_relay(self.billed_by_relay)
@@ -5495,6 +5498,9 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // Judged by the host's reviewer: an `auto`-mode child of any kind
+            // goes through the same door as the main thread.
+            .action_reviewer_opt(self.action_reviewer.clone())
             // The child reaches the model through the same door the parent
             // does: if that door books the call, the child must not.
             .billed_by_relay(self.billed_by_relay)
@@ -6547,6 +6553,9 @@ impl Agent {
             .workspace_dir(workspace.clone())
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // Judged by the host's reviewer: an `auto`-mode child of any kind
+            // goes through the same door as the main thread.
+            .action_reviewer_opt(self.action_reviewer.clone())
             // The child reaches the model through the same door the parent
             // does: if that door books the call, the child must not.
             .billed_by_relay(self.billed_by_relay)
