@@ -21,7 +21,9 @@
     fetchAssetReferences,
     deleteAsset,
   } from '$lib/stores/settingsData.svelte';
+  import { app } from '$lib/stores/app.svelte';
   import {
+    assetSessionLabel,
     buildAssetRows,
     describeDeleteImpact,
     describeProject,
@@ -33,6 +35,15 @@
   let sort = $state<AssetSort>('recent');
   let pending = $state<{ file: AssetFile; impact: string } | null>(null);
   let busy = $state(false);
+
+  // id → title for the loose rows' subtitle. The client already lists the
+  // sessions it knows; an asset from a session it does not (a project-scoped
+  // one) keeps its id, which is the only identifier left.
+  const sessionTitles = $derived(
+    Object.fromEntries(
+      (app.chatSessions ?? []).map((s: { id: string; title: string }) => [s.id, s.title]),
+    ),
+  );
 
   const rows = $derived(
     buildAssetRows(settingsData.assetsShared, settingsData.assetsProjects, sort),
@@ -122,7 +133,7 @@
                 <span class="icon" aria-hidden="true"><Icon name="file" size={13} /></span>
                 <span class="body">
                   <span class="name">{row.name}</span>
-                  <span class="meta">{row.file.sessionId}</span>
+                  <span class="meta">{assetSessionLabel(row.file.sessionId, sessionTitles)}</span>
                 </span>
                 <span class="size">{formatSize(row.sizeBytes)}</span>
                 <span class="when">{shortDate(row.at)}</span>

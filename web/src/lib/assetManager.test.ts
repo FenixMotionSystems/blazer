@@ -1,5 +1,6 @@
 import { describe, test, expect } from 'bun:test';
 import {
+  assetSessionLabel,
   buildAssetRows,
   describeDeleteImpact,
   describeProject,
@@ -110,5 +111,23 @@ describe('describeDeleteImpact', () => {
       file({ id: 'f3', sessionId: 's2' }),
     ];
     expect(describeDeleteImpact(refs, 'f1')).toContain('Otra sesión');
+  });
+});
+
+describe('the loose file subtitle', () => {
+  test('shows the conversation title, not the session uuid', () => {
+    const titles = { '6f1c2b7a-un-uuid': 'Presupuesto de la caseta' };
+    expect(assetSessionLabel('6f1c2b7a-un-uuid', titles)).toBe(
+      'Presupuesto de la caseta',
+    );
+  });
+
+  test('falls back to the session id only when there is no title', () => {
+    const titles = { 'otra-sesion': 'Algo' };
+    // Unknown session (a project-scoped one the client has not listed) or a
+    // blank title: the uuid is the only thing left that identifies the row.
+    expect(assetSessionLabel('6f1c2b7a-un-uuid', titles)).toBe('6f1c2b7a-un-uuid');
+    expect(assetSessionLabel('otra-sesion', { 'otra-sesion': '   ' })).toBe('otra-sesion');
+    expect(assetSessionLabel('', {})).toBe('');
   });
 });

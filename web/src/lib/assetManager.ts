@@ -48,6 +48,18 @@ export type AssetRow =
 
 export type AssetSort = 'recent' | 'largest';
 
+/** The subtitle under a loose file. It used to be the session id — a uuid under
+ * every row, which tells a person nothing. The conversation's title is what
+ * identifies the row; the id stays only for a session with no title at all.
+ * `titles` is id → title, built from the sessions the client already lists. */
+export function assetSessionLabel(
+  sessionId: string,
+  titles: Record<string, string | undefined>,
+): string {
+  const title = titles[sessionId]?.trim();
+  return title || sessionId;
+}
+
 /** Human size. Bytes are what the user is trying to reclaim, so never hide them. */
 export function formatSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '—';
