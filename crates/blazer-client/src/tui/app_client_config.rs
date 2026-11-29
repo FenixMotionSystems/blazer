@@ -332,7 +332,15 @@ These extras are additive. Prefer local tools for all file and workspace operati
                     Err(error) => {
                         self.clear_server_backend_cache();
                         (
-                            format!("[server  {}  sin backend: {}]", server_url, error),
+                            format!(
+                                "[server  {}  {}]",
+                                server_url,
+                                i18n::t(
+                                    &self.lang,
+                                    "client-server-no-backend",
+                                    &[("error", &error)]
+                                )
+                            ),
                             AppStatus::Error(
                                 i18n::t(&self.lang, "server-connect-failed", &[("error", &error)])
                                     .to_string(),
@@ -341,7 +349,10 @@ These extras are additive. Prefer local tools for all file and workspace operati
                     }
                 }
             }
-            "offline" => ("[offline]".into(), AppStatus::Ready),
+            "offline" => (
+                format!("[{}]", i18n::t_simple(&self.lang, "client-offline-badge")),
+                AppStatus::Ready,
+            ),
             _ => match self.llm_from_env_snapshot() {
                 Ok(cfg) => (
                     format!("[{}  {}]", cfg.model, cfg.endpoint),

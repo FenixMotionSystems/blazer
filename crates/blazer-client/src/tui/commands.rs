@@ -1465,7 +1465,12 @@ impl App {
                     self.command_queue
                         .push(QueuedCommand::UserMessage(message), priority);
                 }
-                Err(error) => self.push_system_message(error),
+                // The parser's own hint is not shown: like `/goal`, the
+                // screen takes its wording from the catalogue.
+                Err(_) => {
+                    let message = crate::tr!(self, "ask-usage").to_string();
+                    self.push_system_message(message);
+                }
             },
             SyncCommand::Goal if parts.len() == 1 => {
                 let m = self.goal_status_command(false);

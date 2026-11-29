@@ -112,12 +112,13 @@ pub enum ProviderCustomAuth {
 }
 
 impl ProviderCustomAuth {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::None => "sin clave",
-            Self::Inline => "clave inline",
-            Self::Env => "variable de entorno",
-        }
+    pub fn label(self, lang: &unic_langid::LanguageIdentifier) -> String {
+        let key = match self {
+            Self::None => "provider-custom-auth-none",
+            Self::Inline => "provider-custom-auth-inline",
+            Self::Env => "provider-custom-auth-env",
+        };
+        i18n::t_simple(lang, key).to_string()
     }
 
     /// `allow_env` is false in server mode: the variable would be read on the
@@ -144,12 +145,13 @@ pub enum ProviderCustomFormat {
 }
 
 impl ProviderCustomFormat {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::OpenAiCompat => "OpenAI-compatible (Chat Completions)",
-            Self::OpenAiResponses => "OpenAI Responses",
-            Self::AnthropicCompat => "Anthropic SDK",
-        }
+    pub fn label(self, lang: &unic_langid::LanguageIdentifier) -> String {
+        let key = match self {
+            Self::OpenAiCompat => "provider-custom-format-openai",
+            Self::OpenAiResponses => "provider-custom-format-responses",
+            Self::AnthropicCompat => "provider-custom-format-anthropic",
+        };
+        i18n::t_simple(lang, key).to_string()
     }
 
     pub fn provider_kind(self) -> &'static str {
@@ -818,28 +820,24 @@ impl AgentNewModal {
 const GENERIC_EFFORT_LEVELS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// The name a `/models` row goes by, on screen and in the title of a borrowed
-/// picker.
-pub fn task_slot_label(slot: crate::tui::task_models::TaskSlot) -> &'static str {
+/// The catalogue key a `/models` row goes by: its name on screen and in the
+/// title of a borrowed picker.
+pub fn task_slot_key(slot: crate::tui::task_models::TaskSlot) -> &'static str {
     match slot {
-        crate::tui::task_models::TaskSlot::Title => "Título",
-        crate::tui::task_models::TaskSlot::WebFilter => "Filtro web",
-        crate::tui::task_models::TaskSlot::Vision => "Visión",
-        crate::tui::task_models::TaskSlot::Recap => "Recap",
-        crate::tui::task_models::TaskSlot::Decision => "Revisor del modo auto",
-        crate::tui::task_models::TaskSlot::Default => "Por defecto",
+        crate::tui::task_models::TaskSlot::Title => "task-slot-title",
+        crate::tui::task_models::TaskSlot::WebFilter => "task-slot-web-filter",
+        crate::tui::task_models::TaskSlot::Vision => "task-slot-vision",
+        crate::tui::task_models::TaskSlot::Recap => "task-slot-recap",
+        crate::tui::task_models::TaskSlot::Decision => "task-slot-decision",
+        crate::tui::task_models::TaskSlot::Default => "task-slot-default",
     }
 }
 
-/// The row name in the interface language. The rows that predate the i18n
-/// migration keep their canonical names; the auto-mode reviewer row — new — is
-/// localized like every new text, «Revisor del modo auto» / "auto-mode
-/// reviewer".
+/// The row name in the interface language. Every slot now reads from the
+/// catalogue: the rows that predate the i18n migration («Título», «Filtro web»,
+/// «Visión») kept their Spanish names in an English interface for too long.
 pub fn task_slot_display(app: &App, slot: crate::tui::task_models::TaskSlot) -> String {
-    match slot {
-        crate::tui::task_models::TaskSlot::Decision => tr!(app, "task-slot-decision").into_owned(),
-        other => task_slot_label(other).to_string(),
-    }
+    i18n::t_simple(&app.lang, task_slot_key(slot)).to_string()
 }
 
 /// The `/models` per-task modal: three rows (Título, Filtro web, Visión), two
@@ -2794,6 +2792,7 @@ pub enum ProviderPickerSource {
 pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(60, 60, f.area());
     app.modal_rendered_area = Some(area);
+    let lang = app.lang.clone();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::ModelPicker(m)) => m,
@@ -2846,7 +2845,10 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" Filtrar (regex) ")
+                    .title(format!(
+                        " {} ",
+                        i18n::t_simple(&lang, "picker-filter-regex")
+                    ))
                     .border_style(filter_style),
             )
             .style(Style::default().fg(theme.fg)),
@@ -2936,6 +2938,7 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 pub fn render_theme_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(60, 60, f.area());
     app.modal_rendered_area = Some(area);
+    let lang = app.lang.clone();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::ThemePicker(m)) => m,
@@ -2975,7 +2978,7 @@ pub fn render_theme_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" Filtrar ")
+                    .title(format!(" {} ", i18n::t_simple(&lang, "picker-filter")))
                     .border_style(filter_style),
             )
             .style(Style::default().fg(theme.fg)),
@@ -3085,20 +3088,28 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     // No outer padding: `picker_block` adds it, and adding it twice pushes the
     // title off-centre against every other modal's.
     let title = if let Some(err) = &modal.regex_error {
-        format!("/help — filtro inválido: {}", err)
+        i18n::t(&lang, "help-filter-invalid", &[("error", err)]).to_string()
     } else if modal.filter.trim().is_empty() {
-        format!(
-            "/help — {} · {}",
-            resolve("help-filter-hint"),
-            modal.all.len()
+        i18n::t(
+            &lang,
+            "help-title-filter-empty",
+            &[
+                ("hint", &resolve("help-filter-hint")),
+                ("total", &modal.all.len()),
+            ],
         )
+        .to_string()
     } else {
-        format!(
-            "/help — {} · {}/{}",
-            modal.filter,
-            modal.filtered_indices.len(),
-            modal.all.len()
+        i18n::t(
+            &lang,
+            "help-title-filter-active",
+            &[
+                ("filter", &modal.filter),
+                ("shown", &modal.filtered_indices.len()),
+                ("total", &modal.all.len()),
+            ],
         )
+        .to_string()
     };
     // Shrink to what the list actually needs, then draw.
     //
@@ -3221,7 +3232,7 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" Filtrar ")
+                    .title(format!(" {} ", i18n::t_simple(&lang, "picker-filter")))
                     .border_style(Style::default().fg(theme.primary)),
             )
             .style(Style::default().fg(theme.fg)),
@@ -3264,6 +3275,13 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     let area = centered_rect(70, 70, f.area());
     app.modal_rendered_area = Some(area);
     let lang = app.lang.clone();
+    // The badges a provider row can wear, resolved once: the list redraws them
+    // on every frame and every row.
+    let badge_custom = format!(" [{}] ", i18n::t_simple(&lang, "provider-badge-custom"));
+    let badge_add = format!(" [+{}] ", i18n::t_simple(&lang, "provider-badge-add"));
+    let badge_active = format!(" [{}] ", i18n::t_simple(&lang, "provider-badge-active"));
+    let badge_connected = format!(" [{}] ", i18n::t_simple(&lang, "provider-badge-connected"));
+    let badge_no_key = format!(" {} ", i18n::t_simple(&lang, "provider-badge-no-key"));
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::ProviderPicker(m)) => m,
@@ -3327,12 +3345,18 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         let env_hint = step
             .api_key_env
             .as_deref()
-            .map(|e| format!("  o bien: export {}=<tu-key>", e))
+            .map(|e| format!("  {}", i18n::t(&lang, "provider-api-key-env-alt", &[("var", &e)])))
             .unwrap_or_default();
-        let info_text = format!(
-            "Provider: {}  ({})\nPega tu API key y pulsa Enter{}",
-            step.label, step.provider_id, env_hint
-        );
+        let info_text = i18n::t(
+            &lang,
+            "provider-api-key-prompt",
+            &[
+                ("label", &step.label),
+                ("id", &step.provider_id),
+                ("env", &env_hint),
+            ],
+        )
+        .to_string();
         let info_lines = info_text.lines().count() as u16;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -3360,9 +3384,12 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             "*".repeat(step.input.chars().count())
         };
         let key_title = if step.show_key {
-            " API Key (visible) "
+            format!(
+                " {} ",
+                i18n::t_simple(&lang, "provider-api-key-title-visible")
+            )
         } else {
-            " API Key "
+            format!(" {} ", i18n::t_simple(&lang, "provider-api-key-title"))
         };
         f.render_widget(
             Paragraph::new(display_key)
@@ -3377,7 +3404,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         );
 
         f.render_widget(
-            Paragraph::new("[Enter] Guardar y activar  [Tab] Mostrar/ocultar  [Esc] Cancelar")
+            Paragraph::new(i18n::t_simple(&lang, "provider-api-key-keys").to_string())
                 .style(Style::default().fg(theme.fg_dim)),
             chunks[2],
         );
@@ -3402,7 +3429,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .title(" Filtrar ")
+                        .title(format!(" {} ", i18n::t_simple(&lang, "picker-filter")))
                         .border_style(Style::default().fg(theme.primary)),
                 )
                 .style(Style::default().fg(theme.fg)),
@@ -3453,7 +3480,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 
                 if entry.source == ProviderPickerSource::Custom {
                     spans.push(Span::styled(
-                        " [CUSTOM] ",
+                        badge_custom.clone(),
                         if is_selected {
                             Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
                         } else {
@@ -3464,7 +3491,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                     ));
                 } else if entry.source == ProviderPickerSource::ServerAddable {
                     spans.push(Span::styled(
-                        " [+AÑADIR] ",
+                        badge_add.clone(),
                         if is_selected {
                             Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
                         } else {
@@ -3476,7 +3503,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                 } else {
                     if entry.current {
                         spans.push(Span::styled(
-                            " [ACTIVO] ",
+                            badge_active.clone(),
                             if is_selected {
                                 Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
                             } else {
@@ -3487,7 +3514,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
                         ));
                     } else if entry.configured {
                         spans.push(Span::styled(
-                            " [CONECTADO] ",
+                            badge_connected.clone(),
                             if is_selected {
                                 Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
                             } else {
@@ -3498,7 +3525,7 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 
                     if entry.requires_api_key() && !entry.api_key_configured {
                         spans.push(Span::styled(
-                            " NO KEY! ",
+                            badge_no_key.clone(),
                             if is_selected {
                                 Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
                             } else {
@@ -3554,6 +3581,8 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(70, 72, f.area());
     app.modal_rendered_area = Some(area);
+    let lang = app.lang.clone();
+    let t = |key: &str| i18n::t_simple(&lang, key).to_string();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::ProviderCustom(m)) => m,
@@ -3565,7 +3594,7 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" Custom provider ")
+        .title(format!(" {} ", t("provider-custom-title")))
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
@@ -3602,7 +3631,7 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     let id_focus = modal.focused_field == ProviderCustomField::Id;
     f.render_widget(
         Paragraph::new(modal.id.as_str())
-            .block(field_block("Provider ID (required)", id_focus, theme))
+            .block(field_block(&t("provider-custom-field-id"), id_focus, theme))
             .style(Style::default().fg(theme.fg)),
         chunks[0],
     );
@@ -3610,7 +3639,11 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     let label_focus = modal.focused_field == ProviderCustomField::Label;
     f.render_widget(
         Paragraph::new(modal.label.as_str())
-            .block(field_block("Nombre visible (optional)", label_focus, theme))
+            .block(field_block(
+                &t("provider-custom-field-label"),
+                label_focus,
+                theme,
+            ))
             .style(Style::default().fg(theme.fg)),
         chunks[1],
     );
@@ -3619,7 +3652,7 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     f.render_widget(
         Paragraph::new(modal.base_url.as_str())
             .block(field_block(
-                "Endpoint base URL (required)",
+                &t("provider-custom-field-base-url"),
                 base_focus,
                 theme,
             ))
@@ -3630,24 +3663,32 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     let model_focus = modal.focused_field == ProviderCustomField::Model;
     f.render_widget(
         Paragraph::new(modal.model.as_str())
-            .block(field_block("Modelo inicial (required)", model_focus, theme))
+            .block(field_block(
+                &t("provider-custom-field-model"),
+                model_focus,
+                theme,
+            ))
             .style(Style::default().fg(theme.fg)),
         chunks[3],
     );
 
     let format_focus = modal.focused_field == ProviderCustomField::Format;
     f.render_widget(
-        Paragraph::new(format!("< {} >", modal.format.label()))
-            .block(field_block("Formato - <-/-> to cycle", format_focus, theme))
+        Paragraph::new(format!("< {} >", modal.format.label(&lang)))
+            .block(field_block(
+                &t("provider-custom-field-format"),
+                format_focus,
+                theme,
+            ))
             .style(Style::default().fg(theme.fg)),
         chunks[4],
     );
 
     let auth_focus = modal.focused_field == ProviderCustomField::Auth;
     f.render_widget(
-        Paragraph::new(format!("< {} >", modal.auth.label()))
+        Paragraph::new(format!("< {} >", modal.auth.label(&lang)))
             .block(field_block(
-                "Autenticacion - <-/-> to cycle",
+                &t("provider-custom-field-auth"),
                 auth_focus,
                 theme,
             ))
@@ -3662,9 +3703,9 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         "*".repeat(modal.api_key.chars().count())
     };
     let key_title = if modal.auth == ProviderCustomAuth::Inline {
-        "API key inline"
+        t("provider-custom-field-api-key")
     } else {
-        "API key inline (inactive)"
+        t("provider-custom-field-api-key-inactive")
     };
     let key_style = if modal.auth == ProviderCustomAuth::Inline {
         theme.fg
@@ -3673,16 +3714,16 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     };
     f.render_widget(
         Paragraph::new(key_text)
-            .block(field_block(key_title, key_focus, theme))
+            .block(field_block(&key_title, key_focus, theme))
             .style(Style::default().fg(key_style)),
         chunks[6],
     );
 
     let env_focus = modal.focused_field == ProviderCustomField::ApiKeyEnv;
     let env_title = if modal.auth == ProviderCustomAuth::Env {
-        "API key env var"
+        t("provider-custom-field-api-key-env")
     } else {
-        "API key env var (inactive)"
+        t("provider-custom-field-api-key-env-inactive")
     };
     let env_style = if modal.auth == ProviderCustomAuth::Env {
         theme.fg
@@ -3691,7 +3732,7 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     };
     f.render_widget(
         Paragraph::new(modal.api_key_env.as_str())
-            .block(field_block(env_title, env_focus, theme))
+            .block(field_block(&env_title, env_focus, theme))
             .style(Style::default().fg(env_style)),
         chunks[7],
     );
@@ -3704,8 +3745,7 @@ pub fn render_provider_custom_modal(f: &mut Frame, app: &mut App, theme: &Theme)
     }
 
     f.render_widget(
-        Paragraph::new("[Tab] next  [Shift+Tab] prev  [<-] [->] cycle  [Ctrl+K] show key  [Enter] save  [Esc] cancel")
-            .style(Style::default().fg(theme.fg_dim)),
+        Paragraph::new(t("provider-custom-keys")).style(Style::default().fg(theme.fg_dim)),
         chunks[9],
     );
 }
@@ -3748,6 +3788,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
     let spinner = SESSION_SPINNER[((chrono::Local::now().timestamp_millis() / 150)
         .rem_euclid(SESSION_SPINNER.len() as i64)) as usize];
     let elsewhere_label = crate::tui::i18n::t_simple(&lang, "session-picker-elsewhere").to_string();
+    let no_preview = crate::tui::i18n::t_simple(&lang, "session-picker-no-preview").to_string();
     // Which rows are copies of another computer's session: the row says on
     // which computer and when it last saved, and opening it brings it here.
     let remote_rows: std::collections::HashMap<String, (String, bool)> = app
@@ -3823,7 +3864,10 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" Filtrar (regex) ")
+                    .title(format!(
+                        " {} ",
+                        i18n::t_simple(&lang, "picker-filter-regex")
+                    ))
                     .border_style(filter_style),
             )
             .style(Style::default().fg(theme.fg)),
@@ -3870,7 +3914,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 .filter(|t| !t.trim().is_empty())
                 .or(entry.preview.as_deref().filter(|p| !p.trim().is_empty()))
                 .unwrap_or(&no_title);
-            let age = humanize_age(&entry.last_updated);
+            let age = humanize_age(&entry.last_updated, &lang);
 
             // In-progress → animated rotating circle (accent); finished → a
             // clear static green ✓ so the two states are unmistakable.
@@ -3973,7 +4017,10 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             ListItem::new(vec![
                 Line::from(header),
                 Line::from(vec![Span::styled(
-                    format!("  {}", entry.preview.as_deref().unwrap_or("Sin resumen")),
+                    format!(
+                        "  {}",
+                        entry.preview.as_deref().unwrap_or(no_preview.as_str())
+                    ),
                     preview_style,
                 )]),
             ])
@@ -4089,6 +4136,7 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
 pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(80, 80, f.area());
     app.modal_rendered_area = Some(area);
+    let lang = app.lang.clone();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::McpRegistryPicker(m)) => m,
@@ -4141,7 +4189,10 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(" Buscar en registry (regex) ")
+                    .title(format!(
+                        " {} ",
+                        i18n::t_simple(&lang, "mcp-registry-filter")
+                    ))
                     .border_style(filter_style),
             )
             .style(Style::default().fg(theme.fg)),

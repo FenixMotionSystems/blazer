@@ -1069,21 +1069,26 @@ pub fn truncate_inline(value: &str, max_chars: usize) -> String {
     truncate_display_text(&normalized, max_chars)
 }
 
-pub fn humanize_age(rfc3339: &str) -> String {
+pub fn humanize_age(rfc3339: &str, lang: &unic_langid::LanguageIdentifier) -> String {
     let Ok(dt) = chrono::DateTime::parse_from_rfc3339(rfc3339) else {
-        return "desconocido".to_string();
+        return crate::tui::i18n::t_simple(lang, "duration-unknown").to_string();
     };
     let now = chrono::Utc::now();
     let diff = now.signed_duration_since(dt.with_timezone(&chrono::Utc));
 
     if diff.num_seconds() < 60 {
-        "ahora mismo".to_string()
+        crate::tui::i18n::t_simple(lang, "duration-now").to_string()
     } else if diff.num_minutes() < 60 {
-        format!("hace {} min", diff.num_minutes())
+        crate::tui::i18n::t(
+            lang,
+            "duration-minutes-ago",
+            &[("minutes", &diff.num_minutes())],
+        )
+        .to_string()
     } else if diff.num_hours() < 24 {
-        format!("hace {} h", diff.num_hours())
+        crate::tui::i18n::t(lang, "duration-hours-ago", &[("hours", &diff.num_hours())]).to_string()
     } else {
-        format!("hace {} d", diff.num_days())
+        crate::tui::i18n::t(lang, "duration-days-ago", &[("days", &diff.num_days())]).to_string()
     }
 }
 

@@ -43,7 +43,7 @@ impl App {
             windows.sort_by_key(|window| window.window_minutes);
             for window in windows {
                 out.push('\n');
-                out.push_str(&format_window(window, now));
+                out.push_str(&format_window(window, now, &self.lang));
             }
             out.push('\n');
         }
@@ -186,29 +186,42 @@ impl App {
             return String::new();
         }
 
+        let header = tr!(self, "usage-spend-header").to_string();
+        let tokens = i18n::t(
+            &self.lang,
+            "usage-spend-tokens",
+            &[
+                ("input", &thousands(spent.input)),
+                ("output", &thousands(spent.output)),
+            ],
+        )
+        .to_string();
         let cwd = std::env::current_dir().ok();
         let Some(estimate) =
             blazer_common::cost::estimate_turn_cost(cwd.as_deref(), provider, model, &spent)
         else {
             return format!(
-                "\nGasto      sin tarifa publicada para este modelo\n\
-                 \x20          {} tok entrada · {} tok salida\n",
-                thousands(spent.input),
-                thousands(spent.output),
+                "\n{header:<11}{}\n\x20          {tokens}\n",
+                tr!(self, "usage-spend-no-price")
             );
         };
 
-        let mut out = format!(
-            "\nGasto      {}\n\x20          {} tok entrada · {} tok salida\n",
-            estimate
-                .label()
-                .unwrap_or_else(|| "sin tarifa publicada".to_string()),
-            thousands(spent.input),
-            thousands(spent.output),
-        );
+        let label = estimate
+            .label()
+            .unwrap_or_else(|| i18n::t_simple(&self.lang, "usage-spend-no-rate").to_string());
+        let mut out = format!("\n{header:<11}{label}\n\x20          {tokens}\n");
         // The caveat travels with the number or not at all: an estimate
         // presented as a figure is a figure.
-        if let Some(caveat) = estimate.caveat() {
+        let caveat = match estimate.precision {
+            blazer_common::cost::CostPrecision::Exact => None,
+            blazer_common::cost::CostPrecision::UpperBound => {
+                Some(tr!(self, "usage-caveat-upper-bound"))
+            }
+            blazer_common::cost::CostPrecision::Approximate => {
+                Some(tr!(self, "usage-caveat-approximate"))
+            }
+        };
+        if let Some(caveat) = caveat {
             out.push_str(&format!("\x20          {caveat}\n"));
         }
         out
@@ -240,25 +253,38 @@ fn thousands(value: u64) -> String {
 
 /// One line per window: cuánto queda, y cuándo vuelve.
 /// `pub(super)` so `/status` shows the exact same wording as `/usage`.
-pub(super) fn format_window(window: &UsageWindow, now_unix: i64) -> String {
+pub(super) fn format_window(
+    window: &UsageWindow,
+    now_unix: i64,
+    lang: &unic_langid::LanguageIdentifier,
+) -> String {
     let mark = match pressure_of(window.used_percent) {
         UsagePressure::Critical => "!!",
         UsagePressure::Warn => "! ",
         UsagePressure::Calm => "  ",
     };
     let reset = match window.resets_in_secs(now_unix) {
-        Some(secs) => format!("  vuelve en {}", humanize_secs(secs)),
+        Some(secs) => format!(
+            "  {}",
+            i18n::t(lang, "usage-window-resets", &[("time", &humanize_secs(secs))])
+        ),
         // Either the provider did not say, or the moment has passed and the
         // next answer will carry a fresh one. Both are better left blank than
         // guessed at.
         None => String::new(),
     };
-    format!(
-        "{mark}{:<6} queda {:>5.0}%   (ventana de {}){reset}",
-        window.label,
-        window.remaining_percent(),
-        humanize_minutes(window.window_minutes),
+    i18n::t(
+        lang,
+        "usage-window-line",
+        &[
+            ("mark", &mark),
+            ("label", &format!("{:<6}", window.label)),
+            ("percent", &format!("{:>5.0}", window.remaining_percent())),
+            ("window", &humanize_minutes(window.window_minutes, lang)),
+            ("reset", &reset),
+        ],
     )
+    .to_string()
 }
 
 /// `9315` → `2 h 35 min`. Rounded down: a countdown that rounds up promises
@@ -277,18 +303,21 @@ fn humanize_secs(secs: i64) -> String {
 }
 
 /// `10080` → `7 días`.
-fn humanize_minutes(minutes: u32) -> String {
+fn humanize_minutes(minutes: u32, lang: &unic_langid::LanguageIdentifier) -> String {
     match minutes {
-        0 => "desconocida".to_string(),
-        m if m % 1440 == 0 => format!("{} días", m / 1440),
-        m if m % 60 == 0 => format!("{} h", m / 60),
-        m => format!("{m} min"),
+        0 => i18n::t_simple(lang, "usage-window-unknown").to_string(),
+        m if m % 1440 == 0 => {
+            i18n::t(lang, "usage-window-days", &[("days", &(m / 1440))]).to_string()
+        }
+        m if m % 60 == 0 => i18n::t(lang, "usage-window-hours", &[("hours", &(m / 60))]).to_string(),
+        m => i18n::t(lang, "usage-window-minutes", &[("minutes", &m)]).to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::i18n::lang_es;
 
     fn window(label: &str, used: f32, minutes: u32, resets: Option<i64>) -> UsageWindow {
         UsageWindow {
@@ -303,7 +332,7 @@ mod tests {
     fn a_window_line_reports_what_is_left() {
         // Used 72 means 28 left. Codex shows the second number and so do we;
         // storing the first is a wire detail nobody should have to know.
-        let line = format_window(&window("sem", 72.0, 10080, None), 0);
+        let line = format_window(&window("sem", 72.0, 10080, None), 0, &lang_es());
 
         assert!(line.contains("queda    28%"), "{line}");
         assert!(line.contains("7 días"), "{line}");
@@ -311,20 +340,20 @@ mod tests {
 
     #[test]
     fn a_pressured_window_is_marked() {
-        assert!(format_window(&window("5h", 95.0, 300, None), 0).starts_with("!!"));
-        assert!(format_window(&window("5h", 80.0, 300, None), 0).starts_with("! "));
-        assert!(format_window(&window("5h", 10.0, 300, None), 0).starts_with("  "));
+        assert!(format_window(&window("5h", 95.0, 300, None), 0, &lang_es()).starts_with("!!"));
+        assert!(format_window(&window("5h", 80.0, 300, None), 0, &lang_es()).starts_with("! "));
+        assert!(format_window(&window("5h", 10.0, 300, None), 0, &lang_es()).starts_with("  "));
     }
 
     #[test]
     fn a_reset_time_becomes_a_countdown() {
-        let line = format_window(&window("5h", 10.0, 300, Some(9_000)), 0);
+        let line = format_window(&window("5h", 10.0, 300, Some(9_000)), 0, &lang_es());
         assert!(line.contains("vuelve en 2 h 30 min"), "{line}");
     }
 
     #[test]
     fn a_reset_already_past_is_left_out_rather_than_shown_negative() {
-        let line = format_window(&window("5h", 10.0, 300, Some(100)), 9_999);
+        let line = format_window(&window("5h", 10.0, 300, Some(100)), 9_999, &lang_es());
         assert!(!line.contains("vuelve"), "{line}");
     }
 
@@ -348,11 +377,11 @@ mod tests {
 
     #[test]
     fn window_lengths_read_as_people_say_them() {
-        assert_eq!(humanize_minutes(300), "5 h");
-        assert_eq!(humanize_minutes(10080), "7 días");
-        assert_eq!(humanize_minutes(45), "45 min");
+        assert_eq!(humanize_minutes(300, &lang_es()), "5 h");
+        assert_eq!(humanize_minutes(10080, &lang_es()), "7 días");
+        assert_eq!(humanize_minutes(45, &lang_es()), "45 min");
         assert_eq!(
-            humanize_minutes(0),
+            humanize_minutes(0, &lang_es()),
             "desconocida",
             "better than claiming a length the provider never gave"
         );

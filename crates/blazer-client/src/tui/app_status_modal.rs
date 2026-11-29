@@ -150,7 +150,7 @@ impl App {
         window_refs.sort_by_key(|window| window.window_minutes);
         let windows = window_refs
             .into_iter()
-            .map(|window| super::app_usage::format_window(window, now))
+            .map(|window| super::app_usage::format_window(window, now, &self.lang))
             .collect();
 
         // P4: what `auto` would do with a High action right now, and how many
@@ -218,11 +218,20 @@ impl App {
 
 /// A cache figure the provider never gave is "desconocida" — but the reason
 /// differs, and the difference is the whole point of the completeness flags.
-fn cache_word(value: Option<u64>, complete: bool) -> String {
+fn cache_word(
+    value: Option<u64>,
+    complete: bool,
+    lang: &unic_langid::LanguageIdentifier,
+) -> String {
     match value {
-        Some(v) => format!("{} tok", compact_token_count(v)),
-        None if complete => "desconocida — nadie la ha reportado aún".to_string(),
-        None => "desconocida — algún turno no la reportó".to_string(),
+        Some(v) => i18n::t(
+            lang,
+            "status-cache-tokens",
+            &[("tokens", &compact_token_count(v))],
+        )
+        .to_string(),
+        None if complete => i18n::t_simple(lang, "status-cache-unknown-full").to_string(),
+        None => i18n::t_simple(lang, "status-cache-unknown-partial").to_string(),
     }
 }
 
@@ -286,22 +295,25 @@ fn build_status_lines(
 ) -> Vec<Line<'static>> {
     let dim = Style::default().fg(theme.fg_dim);
     let key = |s: &str| Span::styled(format!("{s:<11}"), dim);
+    // Every row name of the portrait, in the reader's language. The `{:<11}`
+    // padding stays here: it is layout, not wording.
+    let t = |name: &str| i18n::t_simple(lang, name).to_string();
     let mut lines = Vec::new();
 
     // Identity
     lines.push(Line::from(vec![
-        key("Modelo"),
+        key(&t("status-row-model")),
         Span::styled(
             report.model.clone(),
             Style::default().add_modifier(Modifier::BOLD),
         ),
     ]));
     lines.push(Line::from(vec![
-        key("Proveedor"),
+        key(&t("status-row-provider")),
         Span::raw(report.provider.clone()),
     ]));
     lines.push(Line::from(vec![
-        key("Modo"),
+        key(&t("status-row-mode")),
         Span::raw(report.mode.clone()),
     ]));
     // P4: the reviewer takes High actions in `auto`, so `/status` says whether
@@ -328,19 +340,19 @@ fn build_status_lines(
     // older hard-coded Spanish labels above it speaks both languages.
     lines.push(Line::from(Span::styled(reviewer_line, dim)));
     lines.push(Line::from(vec![
-        key("WS chat"),
+        key(&t("status-row-ws-chat")),
         Span::styled(report.ws_chat.clone(), dim),
     ]));
     lines.push(Line::from(vec![
-        key("Config"),
+        key(&t("status-row-config")),
         Span::styled(report.config_file.clone(), dim),
     ]));
     lines.push(Line::from(vec![
-        key("Carpeta"),
+        key(&t("status-row-folder")),
         Span::raw(report.workspace.clone()),
     ]));
     lines.push(Line::from(vec![
-        key("Sesión"),
+        key(&t("status-row-session")),
         Span::raw(report.session_id.clone()),
     ]));
     lines.push(Line::default());
@@ -348,26 +360,32 @@ fn build_status_lines(
     // Context: the API's own count when there is one, an estimate labeled
     // as such when there is not. The two are never blended silently.
     let origen = if report.real {
-        "real (API)"
+        t("status-source-real")
     } else {
-        "estimada"
+        t("status-source-estimated")
     };
     lines.push(Line::from(vec![
-        key("Contexto"),
-        Span::raw(format!(
-            "{} / {} ({}%) · medida {}",
-            compact_token_count(report.used),
-            compact_token_count(report.max),
-            report.pct,
-            origen
-        )),
+        key(&t("status-row-context")),
+        Span::raw(
+            i18n::t(
+                lang,
+                "status-context-value",
+                &[
+                    ("used", &compact_token_count(report.used)),
+                    ("max", &compact_token_count(report.max)),
+                    ("pct", &report.pct),
+                    ("source", &origen),
+                ],
+            )
+            .to_string(),
+        ),
     ]));
     lines.push(bar_line(report, inner_width, theme));
     for (label, tokens) in [
-        ("sistema (est.)", report.system_tokens),
-        ("herramientas (est.)", report.tool_tokens),
-        ("conversación", report.conversation_tokens),
-        ("libre", report.free_tokens),
+        (t("status-breakdown-system"), report.system_tokens),
+        (t("status-breakdown-tools"), report.tool_tokens),
+        (t("status-breakdown-conversation"), report.conversation_tokens),
+        (t("status-breakdown-free"), report.free_tokens),
     ] {
         lines.push(Line::from(vec![
             Span::raw(format!("  {label:<16}")),
@@ -378,14 +396,23 @@ fn build_status_lines(
     if let Some(trigger) = report.trigger_tokens {
         lines.push(Line::from(vec![
             Span::styled(
-                "  hasta la compactación: ",
+                format!("  {}: ", t("status-until-compaction")),
                 Style::default().fg(theme.warning),
             ),
-            Span::raw(format!(
-                "{} (compacta a {})",
-                compact_token_count(trigger.saturating_sub(report.used)),
-                compact_token_count(trigger)
-            )),
+            Span::raw(
+                i18n::t(
+                    lang,
+                    "status-compaction-value",
+                    &[
+                        (
+                            "free",
+                            &compact_token_count(trigger.saturating_sub(report.used)),
+                        ),
+                        ("trigger", &compact_token_count(trigger)),
+                    ],
+                )
+                .to_string(),
+            ),
         ]));
     }
     lines.push(Line::default());
@@ -394,11 +421,11 @@ fn build_status_lines(
     // two surfaces can never disagree about a figure.
     if report.windows.is_empty() {
         lines.push(Line::from(vec![
-            key("Ventanas"),
-            Span::styled("este proveedor no publica consumo", dim),
+            key(&t("status-row-windows")),
+            Span::styled(t("status-windows-none"), dim),
         ]));
     } else {
-        lines.push(Line::from(vec![key("Ventanas")]));
+        lines.push(Line::from(vec![key(&t("status-row-windows"))]));
         for window in &report.windows {
             lines.push(Line::from(format!("  {window}")));
         }
@@ -409,23 +436,37 @@ fn build_status_lines(
     // (diseno/2026-09-27-control-de-gasto.md): if a turn lost the split,
     // the total says so instead of billing guesses as exact.
     lines.push(Line::from(vec![
-        key("Caché"),
-        Span::raw(format!(
-            "lectura {}",
-            cache_word(report.cache_read, report.cache_read_complete)
-        )),
+        key(&t("status-row-cache")),
+        Span::raw(
+            i18n::t(
+                lang,
+                "status-cache-read",
+                &[(
+                    "value",
+                    &cache_word(report.cache_read, report.cache_read_complete, lang),
+                )],
+            )
+            .to_string(),
+        ),
     ]));
     lines.push(Line::from(vec![Span::raw(format!(
-        "{:<11}escritura {}",
+        "{:<11}{}",
         "",
-        cache_word(report.cache_write, report.cache_write_complete)
+        i18n::t(
+            lang,
+            "status-cache-write",
+            &[(
+                "value",
+                &cache_word(report.cache_write, report.cache_write_complete, lang),
+            )],
+        )
     ))]));
 
     // The calls behind those numbers, newest last — and the reason whenever a
     // call lost its cache.
     if !report.calls.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::from(vec![key("Llamadas")]));
+        lines.push(Line::from(vec![key(&t("status-row-calls"))]));
         for call in &report.calls {
             lines.push(Line::from(format!("  {call}")));
         }
@@ -448,7 +489,7 @@ pub fn render_status_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     app.modal_rendered_area = Some(area);
     f.render_widget(Clear, area);
     let block = hints::picker_block(
-        "/status — detalle de la sesión",
+        i18n::t_simple(&app.lang, "status-modal-title").to_string(),
         &[("Esc", "cerrar")],
         area.width,
         theme,
@@ -768,18 +809,19 @@ mod tests {
 
     #[test]
     fn the_cache_words_distinguish_yet_unsaid_from_lost_along_the_way() {
-        assert_eq!(cache_word(Some(88_000), true), "88.0k tok");
+        let es = crate::tui::i18n::lang_es();
+        assert_eq!(cache_word(Some(88_000), true, &es), "88.0k tok");
         // Nobody has reported a split yet (the fresh-session state).
         assert!(
-            cache_word(None, true).contains("nadie la ha reportado"),
+            cache_word(None, true, &es).contains("nadie la ha reportado"),
             "{}",
-            cache_word(None, true)
+            cache_word(None, true, &es)
         );
         // One turn stayed silent, poisoning the total: say so.
         assert!(
-            cache_word(None, false).contains("algún turno no la reportó"),
+            cache_word(None, false, &es).contains("algún turno no la reportó"),
             "{}",
-            cache_word(None, false)
+            cache_word(None, false, &es)
         );
     }
 

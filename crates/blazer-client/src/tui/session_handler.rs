@@ -321,11 +321,14 @@ impl App {
                             format!(": {}", super::desktop_notice::summary_line(target, 100))
                         })
                         .unwrap_or_default();
-                    self.queue_desktop_notice(
-                        session_id,
-                        format!("Espera tu permiso para {tool_name}{what}"),
-                        true,
-                    );
+                    let notice = tr!(
+                        self,
+                        "notice-needs-permission",
+                        tool = tool_name,
+                        what = what
+                    )
+                    .into_owned();
+                    self.queue_desktop_notice(session_id, notice, true);
                 }
 
                 let should_roll = self
@@ -905,14 +908,9 @@ impl App {
                 options,
                 allow_freeform,
             } => {
-                self.queue_desktop_notice(
-                    session_id,
-                    format!(
-                        "Te pregunta: {}",
-                        super::desktop_notice::summary_line(&question, 160)
-                    ),
-                    true,
-                );
+                let asked = super::desktop_notice::summary_line(&question, 160);
+                let notice = tr!(self, "notice-question", question = asked).into_owned();
+                self.queue_desktop_notice(session_id, notice, true);
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     let max_pred = if allow_freeform { 7 } else { 8 };
                     let options: Vec<String> = options.into_iter().take(max_pred).collect();
@@ -982,8 +980,8 @@ impl App {
                         .map(|answer| super::desktop_notice::summary_line(&answer, 160))
                         .filter(|line| !line.is_empty())
                     {
-                        Some(line) => format!("Ha terminado: {line}"),
-                        None => "Ha terminado su turno".to_string(),
+                        Some(line) => tr!(self, "notice-turn-done", answer = line).into_owned(),
+                        None => tr!(self, "notice-turn-done-bare").into_owned(),
                     };
                     self.queue_desktop_notice(session_id, body, false);
                 }
@@ -1150,14 +1148,13 @@ impl App {
                     .get(session_id)
                     .is_some_and(|session| session.is_subagent)
                 {
-                    self.queue_desktop_notice(
-                        session_id,
-                        format!(
-                            "Se ha parado con un error: {}",
-                            super::desktop_notice::summary_line(&message, 160)
-                        ),
-                        true,
-                    );
+                    let notice = tr!(
+                        self,
+                        "notice-error",
+                        error = super::desktop_notice::summary_line(&message, 160)
+                    )
+                    .into_owned();
+                    self.queue_desktop_notice(session_id, notice, true);
                 }
                 let missing_credentials_provider = if Self::resolved_connection_mode() != "server" {
                     let status = http_status_from_provider_error(&message).unwrap_or(200);

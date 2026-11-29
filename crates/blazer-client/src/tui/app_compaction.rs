@@ -291,7 +291,7 @@ impl App {
     /// the JSONL, and the effect lands the next time the session is loaded.
     pub(super) fn undo_last_emergency_compaction_command(&mut self) {
         let Some(session_id) = self.active_disk_session_id() else {
-            self.push_system_message("No hay una sesión activa que recuperar.".to_string());
+            self.push_system_message(tr!(self, "compact-undo-no-session").to_string());
             return;
         };
         match blazer_core::session::undo_last_emergency_compaction(
@@ -305,16 +305,14 @@ impl App {
                     .map(u32::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
-                self.push_system_message(format!(
-                    "Compactación de emergencia anulada (parte(s) {parts}). No se ha borrado nada del fichero: la sesión volverá al historial completo la próxima vez que la recargues."
-                ));
+                self.push_system_message(
+                    tr!(self, "compact-undo-done", parts = parts).to_string(),
+                );
             }
-            Ok(None) => self.push_system_message(
-                "No hay ninguna compactación de emergencia pendiente de anular.".to_string(),
+            Ok(None) => self.push_system_message(tr!(self, "compact-undo-none").to_string()),
+            Err(error) => self.push_system_message(
+                tr!(self, "compact-undo-failed", error = error).to_string(),
             ),
-            Err(error) => self.push_system_message(format!(
-                "No se pudo anular la compactación de emergencia: {error}"
-            )),
         }
     }
 

@@ -91,15 +91,25 @@ impl App {
             .to_string();
 
         let (status, duration) = match &tool.status {
-            ToolStatus::Success { duration_ms } => ("Success".into(), format!("{}ms", duration_ms)),
-            ToolStatus::Error { message } => ("Error".into(), message.clone()),
+            ToolStatus::Success { duration_ms } => (
+                tr!(self, "tool-status-success").to_string(),
+                format!("{}ms", duration_ms),
+            ),
+            ToolStatus::Error { message } => {
+                (tr!(self, "tool-status-error").to_string(), message.clone())
+            }
             ToolStatus::Running {
                 percent,
                 elapsed_ms,
-            } => ("Running".into(), format!("{}% ({}ms)", percent, elapsed_ms)),
-            ToolStatus::AwaitingApproval => ("Awaiting Approval".into(), "-".into()),
-            ToolStatus::Pending => ("Pending".into(), "-".into()),
-            ToolStatus::Rejected => ("Rejected".into(), "-".into()),
+            } => (
+                tr!(self, "tool-status-running").to_string(),
+                format!("{}% ({}ms)", percent, elapsed_ms),
+            ),
+            ToolStatus::AwaitingApproval => {
+                (tr!(self, "tool-status-awaiting-approval").to_string(), "-".into())
+            }
+            ToolStatus::Pending => (tr!(self, "tool-status-pending").to_string(), "-".into()),
+            ToolStatus::Rejected => (tr!(self, "tool-status-rejected").to_string(), "-".into()),
         };
 
         let mut left_lines = vec![];

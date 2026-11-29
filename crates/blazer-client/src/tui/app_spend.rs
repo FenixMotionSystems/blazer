@@ -115,15 +115,28 @@ impl App {
                 .latency_ms
                 .map(|ms| format!("{:.1}s", ms as f64 / 1000.0))
                 .unwrap_or_else(|| "—".into());
-            lines.push(format!(
-                "{time}  {:<18} in {:>6} caché {:>4}  out {:>6}  {:>6}  {}",
-                shorten(&entry.model, 18),
-                compact_token_count(entry.input_tokens),
-                percent(entry.hit_rate()),
-                compact_token_count(entry.output_tokens),
-                latency,
-                cost_cell(entry),
-            ));
+            lines.push(
+                i18n::t(
+                    &self.lang,
+                    "cost-call-line",
+                    &[
+                        ("time", &time),
+                        ("model", &format!("{:<18}", shorten(&entry.model, 18))),
+                        (
+                            "input",
+                            &format!("{:>6}", compact_token_count(entry.input_tokens)),
+                        ),
+                        ("hit", &format!("{:>4}", percent(entry.hit_rate()))),
+                        (
+                            "output",
+                            &format!("{:>6}", compact_token_count(entry.output_tokens)),
+                        ),
+                        ("latency", &format!("{:>6}", latency)),
+                        ("cost", &cost_cell(entry)),
+                    ],
+                )
+                .to_string(),
+            );
             match cache_diag::verdict(entry.hit_rate(), previous_hit, entry.cache.as_ref(), gap_ms)
             {
                 Verdict::Fine => {}
@@ -161,17 +174,34 @@ impl App {
         lines
     }
 
-    fn row_line(row: &Row, key_width: usize) -> String {
+    fn row_line(row: &Row, key_width: usize, lang: &unic_langid::LanguageIdentifier) -> String {
+        // The column widths stay here: a table in a monospace box is layout, and
+        // the translation only chooses the words between the columns.
+        let unknown = if row.unpriced_calls > 0 { " +?" } else { "" };
         format!(
-            "  {:<w$} {:>5} in {:>6} caché {:>4} out {:>6}  {}{}",
-            shorten(&row.key, key_width),
-            row.calls,
-            compact_token_count(row.input_tokens),
-            percent(row.hit_rate()),
-            compact_token_count(row.output_tokens),
-            money(row.cost_usd),
-            if row.unpriced_calls > 0 { " +?" } else { "" },
-            w = key_width,
+            "  {}",
+            i18n::t(
+                lang,
+                "cost-row-line",
+                &[
+                    (
+                        "key",
+                        &format!("{:<w$}", shorten(&row.key, key_width), w = key_width),
+                    ),
+                    ("calls", &format!("{:>5}", row.calls)),
+                    (
+                        "input",
+                        &format!("{:>6}", compact_token_count(row.input_tokens)),
+                    ),
+                    ("hit", &format!("{:>4}", percent(row.hit_rate()))),
+                    (
+                        "output",
+                        &format!("{:>6}", compact_token_count(row.output_tokens)),
+                    ),
+                    ("cost", &money(row.cost_usd)),
+                    ("unknown", &unknown),
+                ],
+            )
         )
     }
 
@@ -213,14 +243,14 @@ impl App {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         for row in &models {
-            out.push_str(&Self::row_line(row, 30));
+            out.push_str(&Self::row_line(row, 30, &self.lang));
             out.push('\n');
         }
         out.push('\n');
         out.push_str(&tr!(self, "cost-by-day"));
         out.push('\n');
         for row in ledger::summarize(&month_entries, GroupBy::Day) {
-            out.push_str(&Self::row_line(&row, 10));
+            out.push_str(&Self::row_line(&row, 10, &self.lang));
             out.push('\n');
         }
         if total.unpriced_calls > 0 {

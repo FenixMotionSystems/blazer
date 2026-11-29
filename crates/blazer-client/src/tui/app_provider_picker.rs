@@ -765,7 +765,9 @@ impl App {
                 }
             }
             let saved = blazer_common::llm::writable_providers_path()
-                .ok_or_else(|| "no se encuentra ~/.blazer".to_string())
+                .ok_or_else(|| {
+                    i18n::t_simple(&self.lang, "provider-custom-error-no-home").to_string()
+                })
                 .and_then(|path| {
                     blazer_common::providers_store::upsert_at(&path, entry)
                         .map_err(|e| e.to_string())
@@ -1064,8 +1066,10 @@ impl App {
                         // re-runs a device login for an account already linked.
                         if should_offer_chatgpt_link(&state.providers) {
                             entries.push(ProviderPickerEntry {
-                                label: "ChatGPT (suscripción)".to_string(),
-                                detail: "Vincula tu cuenta — sin clave de API".to_string(),
+                                label: i18n::t_simple(&self.lang, "provider-chatgpt-label")
+                                    .to_string(),
+                                detail: i18n::t_simple(&self.lang, "provider-chatgpt-detail-link")
+                                    .to_string(),
                                 provider_id: "chatgpt".into(),
                                 current: false,
                                 source: ProviderPickerSource::ChatGptAccount,
@@ -1155,11 +1159,12 @@ impl App {
                 // actually run — unreachable from the UI.
                 let chatgpt_linked = Self::chatgpt_account_linked();
                 let mut entries = vec![ProviderPickerEntry {
-                    label: "ChatGPT (suscripción)".to_string(),
+                    label: i18n::t_simple(&self.lang, "provider-chatgpt-label").to_string(),
                     detail: if chatgpt_linked {
-                        "Cuenta vinculada · sin clave de API".to_string()
+                        i18n::t_simple(&self.lang, "provider-chatgpt-detail-linked").to_string()
                     } else {
-                        "Vincula tu cuenta — abre el navegador, sin clave de API".to_string()
+                        i18n::t_simple(&self.lang, "provider-chatgpt-detail-link-browser")
+                            .to_string()
                     },
                     provider_id: "chatgpt".into(),
                     current: current_provider.as_deref() == Some("chatgpt"),
@@ -1227,7 +1232,7 @@ impl App {
                 });
                 self.open_provider_picker_modal(
                     i18n::t_simple(&self.lang, "provider-picker-title"),
-                    "Modo directo",
+                    i18n::t_simple(&self.lang, "provider-picker-subtitle-direct"),
                     entries,
                 )
             }

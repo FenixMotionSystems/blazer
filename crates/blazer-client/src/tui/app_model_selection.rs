@@ -80,6 +80,7 @@ impl App {
 
     pub(super) fn normalize_reasoning_effort_arg(
         value: &str,
+        lang: &unic_langid::LanguageIdentifier,
     ) -> std::result::Result<Option<String>, String> {
         let normalized = value.trim().to_lowercase();
         if normalized.is_empty()
@@ -95,10 +96,7 @@ impl App {
             return Ok(Some(normalized));
         }
 
-        Err(format!(
-            "Effort '{}' desconocido. Valores posibles: auto | none | minimal | low | medium | high | max | xhigh",
-            value
-        ))
+        Err(i18n::t(lang, "effort-unknown-value", &[("value", &value)]).to_string())
     }
 
     pub(super) fn current_reasoning_effort_status(&mut self) -> String {
@@ -112,14 +110,19 @@ impl App {
                         .and_then(|provider| provider.reasoning_effort_for_active_model())
                         .unwrap_or_else(|| "auto".into());
                     let model = state.active_model.clone().unwrap_or_default();
-                    format!(
-                        "Reasoning effort actual: {}  ·  provider: {}  ·  modelo: {}",
-                        current,
-                        Self::server_provider_display_name(&state),
-                        model
+                    i18n::t(
+                        &self.lang,
+                        "effort-status-server",
+                        &[
+                            ("effort", &current),
+                            ("provider", &Self::server_provider_display_name(&state)),
+                            ("model", &model),
+                        ],
                     )
+                    .to_string()
                 }
-                Err(error) => format!("No se pudo leer el effort del server: {}", error),
+                Err(error) => i18n::t(&self.lang, "effort-status-read-failed", &[("error", &error)])
+                    .to_string(),
             },
             _ => {
                 let current = self
@@ -127,7 +130,7 @@ impl App {
                     .reasoning_effort
                     .clone()
                     .unwrap_or_else(|| "auto".into());
-                format!("Reasoning effort actual: {}", current)
+                i18n::t(&self.lang, "effort-status-direct", &[("effort", &current)]).to_string()
             }
         }
     }
@@ -179,7 +182,7 @@ impl App {
             return self.current_reasoning_effort_status();
         };
 
-        let effort = match Self::normalize_reasoning_effort_arg(value) {
+        let effort = match Self::normalize_reasoning_effort_arg(value, &self.lang) {
             Ok(effort) => effort,
             Err(error) => return error,
         };
@@ -239,10 +242,12 @@ impl App {
                 connection.reasoning_effort = effort.clone();
             }) {
                 Ok(path) => {
-                    let base = format!(
-                        "Reasoning effort activo: {}  —  se manda con cada petición; guardado en {}",
-                        label, path
-                    );
+                    let base = i18n::t(
+                        &self.lang,
+                        "effort-set-server",
+                        &[("effort", &label), ("path", &path)],
+                    )
+                    .to_string();
                     let mut message = if let Some(warn) = provider_warning {
                         format!("{}{}", base, warn)
                     } else {
@@ -251,17 +256,18 @@ impl App {
                     message.push_str(&next_turn);
                     message
                 }
-                Err(error) => format!("No se pudo guardar el reasoning effort: {}", error),
+                Err(error) => {
+                    i18n::t(&self.lang, "effort-save-failed", &[("error", &error)]).to_string()
+                }
             },
             _ => match self.update_client_connection(|connection| {
                 connection.mode = Some("direct".into());
                 connection.reasoning_effort = effort.clone();
             }) {
                 Ok(path) => {
-                    let base = format!(
-                        "Reasoning effort activo: {}  —  guardado en {}",
-                        label, path
-                    );
+                    let base =
+                        i18n::t(&self.lang, "effort-set-direct", &[("effort", &label), ("path", &path)])
+                            .to_string();
                     let mut message = if let Some(warn) = provider_warning {
                         format!("{}{}", base, warn)
                     } else {
@@ -270,7 +276,9 @@ impl App {
                     message.push_str(&next_turn);
                     message
                 }
-                Err(error) => format!("No se pudo guardar el reasoning effort: {}", error),
+                Err(error) => {
+                    i18n::t(&self.lang, "effort-save-failed", &[("error", &error)]).to_string()
+                }
             },
         }
     }
@@ -342,47 +350,51 @@ impl App {
     /// part of the wire vocabulary — it's a sentinel meaning "use the
     /// provider/model's own default" — so it's always kept regardless of
     /// capability filtering.
-    fn all_effort_picker_options() -> Vec<EffortPickerOption> {
+    fn all_effort_picker_options(lang: &unic_langid::LanguageIdentifier) -> Vec<EffortPickerOption> {
+        // The rungs themselves stay as the API spells them: `none`, `low`,
+        // `high` are what goes on the wire, and a translated value would be
+        // rejected. Only the sentinel's name and every explanation are ours.
+        let detail = |key: &str| i18n::t_simple(lang, key).to_string();
         vec![
             EffortPickerOption {
-                label: "Default".into(),
+                label: i18n::t_simple(lang, "effort-option-default").to_string(),
                 value: None,
-                detail: "usa el valor del provider/modelo".into(),
+                detail: detail("effort-detail-default"),
             },
             EffortPickerOption {
                 label: "none".into(),
                 value: Some("none".into()),
-                detail: "desactiva reasoning cuando el provider lo permite".into(),
+                detail: detail("effort-detail-none"),
             },
             EffortPickerOption {
                 label: "minimal".into(),
                 value: Some("minimal".into()),
-                detail: "OpenAI compatible".into(),
+                detail: detail("effort-detail-minimal"),
             },
             EffortPickerOption {
                 label: "low".into(),
                 value: Some("low".into()),
-                detail: "rapido, ampliamente soportado".into(),
+                detail: detail("effort-detail-low"),
             },
             EffortPickerOption {
                 label: "medium".into(),
                 value: Some("medium".into()),
-                detail: "equilibrado".into(),
+                detail: detail("effort-detail-medium"),
             },
             EffortPickerOption {
                 label: "high".into(),
                 value: Some("high".into()),
-                detail: "mas razonamiento".into(),
+                detail: detail("effort-detail-high"),
             },
             EffortPickerOption {
                 label: "xhigh".into(),
                 value: Some("xhigh".into()),
-                detail: "un escalon por encima de high".into(),
+                detail: detail("effort-detail-xhigh"),
             },
             EffortPickerOption {
                 label: "max".into(),
                 value: Some("max".into()),
-                detail: "el escalon mas alto".into(),
+                detail: detail("effort-detail-max"),
             },
         ]
     }
@@ -493,20 +505,20 @@ impl App {
         let (provider_id, model) = self.active_provider_and_model();
         let options = match self.effort_values_for(&provider_id, &model) {
             Some(values) => Self::filter_effort_options_to_values(
-                Self::all_effort_picker_options(),
+                Self::all_effort_picker_options(&self.lang),
                 &values,
             ),
             // Nobody described this model: the hand-written table is the last
             // resort, exactly as before.
             None => Self::filter_effort_options_for_provider(
-                Self::all_effort_picker_options(),
+                Self::all_effort_picker_options(&self.lang),
                 &provider_id,
                 &model,
             ),
         };
 
         self.modal = Some(AppModal::EffortPicker(EffortPickerModal {
-            title: "Select effort".into(),
+            title: i18n::t_simple(&self.lang, "effort-picker-title").to_string(),
             subtitle: self.current_reasoning_effort_status(),
             filtered_indices: (0..options.len()).collect(),
             options,
@@ -515,7 +527,7 @@ impl App {
             kind: EffortPickerKind::Effort,
         }));
         self.modal_scroll = 0;
-        "Selector de effort abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.".into()
+        i18n::t_simple(&self.lang, "effort-picker-opened").to_string()
     }
 
     pub(super) fn update_effort_picker_filter(
@@ -646,7 +658,7 @@ mod effort_picker_filter_tests {
     // high, xhigh, max.
     #[test]
     fn all_effort_picker_options_run_from_lax_to_strong() {
-        let values: Vec<Option<String>> = App::all_effort_picker_options()
+        let values: Vec<Option<String>> = App::all_effort_picker_options(&crate::tui::i18n::lang_es())
             .iter()
             .map(|opt| opt.value.clone())
             .collect();
@@ -670,7 +682,7 @@ mod effort_picker_filter_tests {
     // table's.
     #[test]
     fn filtering_preserves_the_ladder_order() {
-        let all = App::all_effort_picker_options();
+        let all = App::all_effort_picker_options(&crate::tui::i18n::lang_es());
 
         // abliteration-ai's entry lists the full ladder; every rung survives.
         let full = App::filter_effort_options_for_provider(
@@ -712,7 +724,7 @@ mod effort_picker_filter_tests {
 
     #[test]
     fn filters_options_down_to_what_the_provider_actually_supports() {
-        let all = App::all_effort_picker_options();
+        let all = App::all_effort_picker_options(&crate::tui::i18n::lang_es());
 
         let minimax = App::filter_effort_options_for_provider(all.clone(), "minimax", "minimax-m2");
         let minimax_values: Vec<Option<String>> = minimax.iter().map(|o| o.value.clone()).collect();

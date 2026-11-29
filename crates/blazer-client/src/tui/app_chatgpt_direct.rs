@@ -32,7 +32,10 @@ const CALLBACK_TIMEOUT_SECS: u64 = 300;
 /// Bound to `127.0.0.1` and never `0.0.0.0`: this port receives an
 /// authorization code, and binding it to every interface would offer that to
 /// the network.
-async fn wait_for_callback(listener: tokio::net::TcpListener) -> Result<String, String> {
+async fn wait_for_callback(
+    listener: tokio::net::TcpListener,
+    lang: &unic_langid::LanguageIdentifier,
+) -> Result<String, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let accept = listener.accept();
@@ -41,7 +44,7 @@ async fn wait_for_callback(listener: tokio::net::TcpListener) -> Result<String, 
         accept,
     )
     .await
-    .map_err(|_| "se agotó la espera del navegador".to_string())?
+    .map_err(|_| i18n::t_simple(lang, "chatgpt-direct-callback-timeout").to_string())?
     .map_err(|error| error.to_string())?;
 
     let mut buf = vec![0u8; 8192];
@@ -55,9 +58,13 @@ async fn wait_for_callback(listener: tokio::net::TcpListener) -> Result<String, 
 
     // Answer before returning, so the person is not left staring at a browser
     // error while the terminal quietly succeeded.
-    let body = "<html><body style=\"font-family:system-ui;padding:40px\">\
-                <h2>Cuenta vinculada</h2><p>Ya puedes volver a la terminal.</p>\
-                </body></html>";
+    let body = format!(
+        "<html><body style=\"font-family:system-ui;padding:40px\">\
+                <h2>{}</h2><p>{}</p>\
+                </body></html>",
+        i18n::t_simple(lang, "chatgpt-direct-callback-title"),
+        i18n::t_simple(lang, "chatgpt-direct-callback-body"),
+    );
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -66,7 +73,7 @@ async fn wait_for_callback(listener: tokio::net::TcpListener) -> Result<String, 
     let _ = socket.write_all(response.as_bytes()).await;
     let _ = socket.shutdown().await;
 
-    query.ok_or_else(|| "el navegador no devolvió ningún código".to_string())
+    query.ok_or_else(|| i18n::t_simple(lang, "chatgpt-direct-callback-no-code").to_string())
 }
 
 /// The query string out of an HTTP request line.
@@ -102,6 +109,9 @@ impl App {
 
     /// `/chatgpt` in direct mode: browser, loopback, done.
     pub(super) fn link_chatgpt_direct(&mut self) -> String {
+        // The flow runs in a blocking block that must not capture `self`, so
+        // the language is taken out first.
+        let lang = self.lang.clone();
         let pkce = oauth::generate_pkce();
         // The state is CSRF protection, not decoration: without checking it,
         // any page the browser visits could hand us a code for someone else's
@@ -126,40 +136,55 @@ impl App {
                 {
                     Ok(listener) => listener,
                     Err(error) => {
-                        return format!(
-                            "No se pudo escuchar en localhost:{}: {error}. Si ya hay un inicio de \
-                             sesión a medias, ciérralo y reinténtalo.",
-                            oauth::CALLBACK_PORT
+                        return i18n::t(
+                            &lang,
+                            "chatgpt-direct-bind-failed",
+                            &[
+                                ("port", &oauth::CALLBACK_PORT),
+                                ("error", &error.to_string()),
+                            ],
                         )
+                        .to_string()
                     }
                 };
 
                 if !open_external(&url) {
                     return if url_copied {
-                        "No se pudo abrir el navegador. La URL se copió al portapapeles, pero este \
-                         intento ya se cerró para no dejar el puerto 1455 ocupado. Ejecuta \
-                         /chatgpt otra vez; si no se abre, pega enseguida la URL copiada."
-                            .to_string()
+                        i18n::t(
+                            &lang,
+                            "chatgpt-direct-open-failed-copied",
+                            &[("port", &oauth::CALLBACK_PORT)],
+                        )
+                        .to_string()
                     } else {
                         format!(
-                            "No se pudo abrir ni copiar la URL. Ejecuta /chatgpt otra vez y abre \
-                             esta dirección mientras el intento siga activo:\n{url}"
+                            "{}\n{url}",
+                            i18n::t_simple(&lang, "chatgpt-direct-open-failed")
                         )
                     };
                 }
 
-                let query = match wait_for_callback(listener).await {
+                let query = match wait_for_callback(listener, &lang).await {
                     Ok(query) => query,
-                    Err(error) => return format!("Vinculación cancelada: {error}"),
+                    Err(error) => {
+                        return i18n::t(&lang, "chatgpt-direct-cancelled", &[("error", &error)])
+                            .to_string()
+                    }
                 };
 
                 let (code, state) = match oauth::parse_callback_query(&query) {
                     Ok(pair) => pair,
-                    Err(error) => return format!("Respuesta del navegador no válida: {error}"),
+                    Err(error) => {
+                        return i18n::t(
+                            &lang,
+                            "chatgpt-direct-callback-invalid",
+                            &[("error", &error.to_string())],
+                        )
+                        .to_string()
+                    }
                 };
                 if state != expected_state {
-                    return "La respuesta no corresponde a esta petición; no se ha guardado nada."
-                        .to_string();
+                    return i18n::t_simple(&lang, "chatgpt-direct-state-mismatch").to_string();
                 }
 
                 let client = reqwest::Client::new();
@@ -171,30 +196,61 @@ impl App {
                     .await
                 {
                     Ok(response) => response,
-                    Err(error) => return format!("No se pudo canjear el código: {error}"),
+                    Err(error) => {
+                        return i18n::t(
+                            &lang,
+                            "chatgpt-direct-exchange-failed",
+                            &[("error", &error.to_string())],
+                        )
+                        .to_string()
+                    }
                 };
                 if !response.status().is_success() {
                     let status = response.status().as_u16();
                     let body = response.text().await.unwrap_or_default();
-                    return format!("El proveedor rechazó el código (HTTP {status}): {body}");
+                    return i18n::t(
+                        &lang,
+                        "chatgpt-direct-rejected",
+                        &[("status", &status), ("body", &body)],
+                    )
+                    .to_string();
                 }
                 let tokens = match response.json::<oauth::TokenResponse>().await {
                     Ok(parsed) => {
                         oauth::StoredTokens::from_response(parsed, chrono::Utc::now().timestamp())
                     }
-                    Err(error) => return format!("Respuesta de token ilegible: {error}"),
+                    Err(error) => {
+                        return i18n::t(
+                            &lang,
+                            "chatgpt-direct-token-unreadable",
+                            &[("error", &error.to_string())],
+                        )
+                        .to_string()
+                    }
                 };
 
                 let mut store = match blazer_common::auth::AuthStore::load() {
                     Ok(store) => store,
                     Err(error) => {
-                        return format!("Vinculada, pero no se pudo abrir el almacén: {error}")
+                        return i18n::t(
+                            &lang,
+                            "chatgpt-direct-store-open-failed",
+                            &[("error", &error.to_string())],
+                        )
+                        .to_string()
                     }
                 };
                 store.set_oauth_token(NAMESPACE, PROVIDER_ID, tokens.to_credential());
                 match store.save() {
-                    Ok(_) => "Cuenta de ChatGPT vinculada en esta máquina.".to_string(),
-                    Err(error) => format!("Vinculada, pero no se pudo guardar: {error}"),
+                    Ok(_) => i18n::t_simple(&lang, "chatgpt-direct-linked").to_string(),
+                    Err(error) => {
+                        i18n::t(
+                            &lang,
+                            "chatgpt-direct-save-failed",
+                            &[("error", &error.to_string())],
+                        )
+                        .to_string()
+                    }
                 }
             })
         })

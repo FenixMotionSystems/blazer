@@ -31,6 +31,35 @@ status-offline = Offline mode active
 # /status: does auto carry a reviewer, and how many blocks has this session seen?
 status-auto-reviewer = Auto-mode reviewer: yes ({ $model }) · session blocks: { $blocks }
 status-auto-reviewer-none = Auto-mode reviewer: no · session blocks: { $blocks }
+# The /status portrait (app_status_modal.rs). The column padding
+# ({s:<11}, {label:<16}) is layout and lives in the code, not here.
+status-modal-title = /status — session detail
+status-row-model = Model
+status-row-provider = Provider
+status-row-mode = Mode
+status-row-ws-chat = WS chat
+status-row-config = Config
+status-row-folder = Folder
+status-row-session = Session
+status-row-context = Context
+status-source-real = real (API)
+status-source-estimated = estimated
+status-context-value = { $used } / { $max } ({ $pct }%) · measured { $source }
+status-breakdown-system = system (est.)
+status-breakdown-tools = tools (est.)
+status-breakdown-conversation = conversation
+status-breakdown-free = free
+status-until-compaction = until compaction
+status-compaction-value = { $free } (compacts at { $trigger })
+status-row-windows = Windows
+status-windows-none = this provider publishes no usage
+status-row-cache = Cache
+status-cache-read = read { $value }
+status-cache-write = write { $value }
+status-cache-tokens = { $tokens } tok
+status-cache-unknown-full = unknown — nobody has reported it yet
+status-cache-unknown-partial = unknown — some turn did not report it
+status-row-calls = Calls
 # P11 — early tool name announcement: the model has started streaming a
 # tool call but the request hasn't fully arrived yet. The status bar
 # shows "Preparando swarm_spawn…" so the user knows the agent isn't
@@ -76,6 +105,20 @@ tool-switch-mode = Switching mode…
 tool-host-capabilities = Inspecting environment…
 tool-processing = Processing…
 
+# A tool's status in its card (app_tool_approval.rs).
+tool-status-success = Success
+tool-status-error = Error
+tool-status-running = Running
+tool-status-awaiting-approval = Awaiting approval
+tool-status-pending = Pending
+tool-status-rejected = Rejected
+
+# Header and columns of the tool detail modal (tools_ui.rs).
+tool-modal-file = File:
+tool-modal-original = Original
+tool-modal-new = New
+tool-modal-new-file = New file
+
 # ==============================================================================
 # Clipboard
 # ==============================================================================
@@ -94,6 +137,25 @@ chatgpt-code-copied = Code copied.
 chatgpt-code-copy-failed = Could not copy the code.
 chatgpt-browser-opened = Browser opened.
 chatgpt-browser-failed = Could not open the browser.
+chatgpt-error-unknown = unknown error
+chatgpt-response-unrecognized = unrecognised server response
+# /chatgpt in direct mode (app_chatgpt_direct.rs): browser and loopback callback.
+chatgpt-direct-callback-title = Account linked
+chatgpt-direct-callback-body = You can go back to the terminal.
+chatgpt-direct-callback-timeout = the browser wait timed out
+chatgpt-direct-callback-no-code = the browser sent no code
+chatgpt-direct-bind-failed = Could not listen on localhost:{ $port }: { $error }. If a sign-in is already half done, close it and try again.
+chatgpt-direct-open-failed-copied = Could not open the browser. The URL was copied to the clipboard, but this attempt is already closed so it does not leave port { $port } busy. Run /chatgpt again; if it does not open, paste the copied URL right away.
+chatgpt-direct-open-failed = Could not open or copy the URL. Run /chatgpt again and open this address while the attempt is still live:
+chatgpt-direct-cancelled = Linking cancelled: { $error }
+chatgpt-direct-callback-invalid = Invalid browser response: { $error }
+chatgpt-direct-state-mismatch = The response does not belong to this request; nothing has been saved.
+chatgpt-direct-exchange-failed = Could not redeem the code: { $error }
+chatgpt-direct-rejected = The provider rejected the code (HTTP { $status }): { $body }
+chatgpt-direct-token-unreadable = Unreadable token response: { $error }
+chatgpt-direct-store-open-failed = Linked, but the store could not be opened: { $error }
+chatgpt-direct-linked = ChatGPT account linked on this machine.
+chatgpt-direct-save-failed = Linked, but it could not be saved: { $error }
 
 # ==============================================================================
 # Prompt history (app_input.rs)
@@ -172,6 +234,8 @@ supershell-waiting = [SuperShell '{ $id }' is waiting for input. Prompt: '{ $pro
 # Startup / Connection
 # ==============================================================================
 client-ready = Blazer ready.  { $hint }
+client-offline-badge = offline
+client-server-no-backend = no backend: { $error }
 
 # ==============================================================================
 # Sync modal
@@ -323,6 +387,41 @@ provider-custom-description = Configure endpoint, model and authentication
 provider-server-subtitle = Server { $url }
 provider-server-backend-read-error = Could not read server backend: { $error }
 provider-no-default-model = no default model
+# The provider picker (modals/mod.rs): the badge a row wears, the custom
+# provider form and the API key step.
+provider-badge-custom = CUSTOM
+provider-badge-add = ADD
+provider-badge-active = ACTIVE
+provider-badge-connected = CONNECTED
+provider-badge-no-key = NO KEY!
+provider-custom-auth-none = no key
+provider-custom-auth-inline = inline key
+provider-custom-auth-env = environment variable
+provider-custom-format-openai = OpenAI-compatible (Chat Completions)
+provider-custom-format-responses = OpenAI Responses
+provider-custom-format-anthropic = Anthropic SDK
+provider-custom-field-id = Provider ID (required)
+provider-custom-field-label = Display name (optional)
+provider-custom-field-base-url = Endpoint base URL (required)
+provider-custom-field-model = Initial model (required)
+provider-custom-field-format = Format - <-/-> to cycle
+provider-custom-field-auth = Auth - <-/-> to cycle
+provider-custom-field-api-key = API key inline
+provider-custom-field-api-key-inactive = API key inline (inactive)
+provider-custom-field-api-key-env = API key env var
+provider-custom-field-api-key-env-inactive = API key env var (inactive)
+provider-custom-keys = [Tab] next  [Shift+Tab] prev  [<-] [->] cycle  [Ctrl+K] show key  [Enter] save  [Esc] cancel
+provider-api-key-prompt = Provider: { $label }  ({ $id })\nPaste your API key and press Enter{ $env }
+provider-api-key-env-alt = or else: export { $var }=<your-key>
+provider-api-key-title = API Key
+provider-api-key-title-visible = API Key (visible)
+provider-api-key-keys = [Enter] Save and activate  [Tab] Show/hide  [Esc] Cancel
+provider-chatgpt-label = ChatGPT (subscription)
+provider-chatgpt-detail-link = Link your account — no API key
+provider-chatgpt-detail-linked = Account linked · no API key
+provider-chatgpt-detail-link-browser = Link your account — opens the browser, no API key
+provider-picker-subtitle-direct = Direct mode
+provider-custom-error-no-home = ~/.blazer could not be found
 
 # ==============================================================================
 # Server backend (app_server_backend.rs)
@@ -401,6 +500,11 @@ recap-error = Could not generate the recap: { $error }
 recap-needs-model = The automatic recap is off: { $provider } resells models from many labs, free ones included, and I will not pick one for you. Set a cheap model in /models (the "Recap" slot), a Flash for instance, and it will work again.
 cost-title-month = Spend for { $month }
 cost-total = Total: { $cost } over { $calls } calls · input { $input } (cache { $hit }) · output { $output }
+# The two table lines of /cost (app_spend.rs). The columns are padded in code
+# ({:<18}, {:>6}…) so the figures never shift: only the words in between are
+# here.
+cost-call-line = { $time }  { $model } in { $input } cache { $hit }  out { $output }  { $latency }  { $cost }
+cost-row-line = { $key } { $calls } in { $input } cache { $hit } out { $output }  { $cost }{ $unknown }
 cost-by-model = By model
 cost-by-day = By day
 cost-empty = No calls recorded in { $month } yet. The ledger fills from now on, with every model reply.
@@ -441,6 +545,9 @@ probe-label-cache = Cache
 probe-cache-yes = yes: the 2nd call read { $cached } of { $prompt } tokens ({ $pct }%)
 probe-cache-no = no: the 2nd call was as cold as the 1st (this provider does not cache, or does not say)
 probe-cache-unknown = unknown: the provider does not report its cache
+probe-price-cache = cache { $price }
+probe-note-price-book-failed = could not save the price book: { $error }
+probe-note-openai-only = measured call: OpenAI-compatible providers only for now
 input-title-steer = Steer
 queue-empty = queue empty
 in-queue = In queue:
@@ -518,6 +625,11 @@ user-input-hint = ↑↓ options · Enter respond · 1..9 · Esc cancel
 # Compaction
 # ==============================================================================
 compact-busy = Cannot compact while a response is in progress.
+# /compact undo: undoes the last emergency compaction without deleting anything from the file.
+compact-undo-no-session = There is no active session to recover.
+compact-undo-done = Emergency compaction undone (part(s) { $parts }). Nothing has been deleted from the file: the session goes back to the full history the next time you load it.
+compact-undo-none = There is no pending emergency compaction to undo.
+compact-undo-failed = Could not undo the emergency compaction: { $error }
 compact-manual-summary = Manual compaction complete.\nSource session: { $source }\n\n{ $summary }
 compact-session-title = Blazer Session { $time }
 # Collapsed one-liner shown on the "--- compacted ---" marker, one per rung.
@@ -588,6 +700,7 @@ welcome-hint = Write what you need in natural language.\nType / to see available
 subagent-swarm-member-result = Swarm member result
 subagent-async-result = Async sub-agent result
 subagent-failed = sub-agent failed
+subagent-tool-failed = Sub-agent failed
 subagent-finished-without-tools = finished without using any tool
 provider-wait = waiting for the provider: { $secs } s
 provider-stall-retry = The provider did not answer within { $waited }; retry { $attempt } of { $of }…
@@ -600,15 +713,19 @@ agent-status-force-closed = Someone stopped this agent
 # Session picker
 # ==============================================================================
 session-picker-subtitle = { $count } saved for this project
+session-picker-no-preview = No preview
 session-picker-read-error = Could not read sessions: { $error }
 
 # ==============================================================================
 # Duration formatting
 # ==============================================================================
-duration-seconds-ago = { $seconds }s ago
-duration-minutes-ago = { $minutes }min ago
-duration-hours-ago = { $hours }h ago
-duration-days-ago = { $days }d ago
+# `humanize_age` (utils.rs): how old a session in the picker is.
+duration-now = just now
+duration-unknown = unknown
+duration-seconds-ago = { $seconds } s ago
+duration-minutes-ago = { $minutes } min ago
+duration-hours-ago = { $hours } h ago
+duration-days-ago = { $days } d ago
 
 # ==============================================================================
 # LLM config hints
@@ -888,12 +1005,24 @@ mcp-picker-registry-detail = Browse known MCPs and prepare registration
 mcp-picker-reload-detail = Reload ~/.blazer/mcp.json without restarting the server
 mcp-picker-configfile-detail = Show the path of the persistent JSON
 mcp-picker-add-stdio-detail = Configure a local command-based MCP
+# The label of each row in the picker, and its subtitle.
+mcp-picker-item-status = Status
+mcp-picker-item-registry = Registry
+mcp-picker-item-reload = Reload
+mcp-picker-item-config-file = Config file
+mcp-picker-item-add-stdio = Add stdio
+mcp-picker-subtitle-server = Server { $url }
 mcp-picker-title-add = Add MCP
 mcp-picker-title = MCP
 mcp-picker-subtitle-add = Choose how to register the server
 mcp-registry-empty = The MCP registry returned no servers.
 mcp-registry-title = MCP Registry
 mcp-registry-subtitle = { $count } official entries
+mcp-registry-filter = Search the registry (regex)
+mcp-registry-read-failed = Could not read the MCP registry: { $error }
+mcp-template-ready = MCP template ready. Fill in name/command/url and press Enter.
+mcp-template-ready-for = MCP template ready for '{ $name }'. Adjust args/env if needed and press Enter.
+mcp-template-no-command = The registry has no installable command for '{ $name }'. Use /mcp add by hand.
 
 # ==============================================================================
 # Model / reasoning-effort selection
@@ -908,10 +1037,48 @@ model-active-session = Model for this session: { $model }
 provider-active-session = Provider for this session: { $provider }  ·  model: { $model }
 session-model-defaulted = This session did not store a model; { $model } will be used. Change it with /model.
 effort-dropped-for-model = Reasoning effort cleared: { $model } does not accept '{ $effort }'. Pick one again with /effort.
+# The /effort picker and the order's notices (app_model_selection.rs). The rung
+# names (none, low, high…) are what goes on the wire and stay as they are;
+# "Default" is our sentinel, and every rung carries its one-line meaning.
+effort-picker-title = Reasoning effort
+effort-picker-opened = Effort picker open. Use ↑↓ and Enter to choose, type to filter.
+effort-option-default = Default
+effort-detail-default = uses the provider/model's own value
+effort-detail-none = turns reasoning off where the provider allows it
+effort-detail-minimal = OpenAI-compatible
+effort-detail-low = fast, widely supported
+effort-detail-medium = balanced
+effort-detail-high = more reasoning
+effort-detail-xhigh = one rung above high
+effort-detail-max = the highest rung
+effort-unknown-value = Unknown effort '{ $value }'. Possible values: auto | none | minimal | low | medium | high | max | xhigh
+effort-status-server = Current reasoning effort: { $effort }  ·  provider: { $provider }  ·  model: { $model }
+effort-status-direct = Current reasoning effort: { $effort }
+effort-status-read-failed = Could not read the server's effort: { $error }
+effort-set-server = Reasoning effort set: { $effort }  —  sent with every request; saved to { $path }
+effort-set-direct = Reasoning effort set: { $effort }  —  saved to { $path }
+effort-save-failed = Could not save the reasoning effort: { $error }
 model-save-failed = Could not save the model: { $error }
 model-context-unknown = { $msg }\n\nThe context of '{ $model }' is unknown. Declare it with: /context <tokens>
 context-command-usage = Usage: /context <tokens>  |  /context clear
 maxoutput-command-usage = Usage: /maxoutput <tokens>  |  /maxoutput clear
+# /context and /maxoutput (app_session_state.rs): the status line tells a value
+# declared by hand apart from the one taken from the catalogue.
+context-status-line = Context of '{ $model }': { $value } ({ $state }). Usage: /context <tokens> | /context clear
+context-state-declared = declared
+context-state-undeclared = not declared
+context-set-ok = Context of '{ $model }' = { $tokens } tokens.
+context-save-failed = Could not save the context: { $error }
+context-cleared = Context of '{ $model }' cleared (falls back to auto).
+context-clear-failed = Could not clear the context: { $error }
+maxoutput-status-line = Max output for '{ $model }': { $value } ({ $state }). Usage: /maxoutput <tokens> | /maxoutput clear
+maxoutput-status-line-auto = Max output for '{ $model }': auto (no cap). Usage: /maxoutput <tokens> | /maxoutput clear
+maxoutput-state-declared = declared
+maxoutput-state-auto = auto
+maxoutput-set-ok = Max output for '{ $model }' = { $tokens } tokens.
+maxoutput-save-failed = Could not save the max output: { $error }
+maxoutput-cleared = Max output for '{ $model }' cleared (falls back to auto).
+maxoutput-clear-failed = Could not clear the max output: { $error }
 effort-none-match-filter = No efforts match the current filter.
 mode-changed-to = Mode changed to: { $mode }
 goal-activated = 🎯 Goal set: { $objective }
@@ -1067,6 +1234,10 @@ mcp-prompts-fetch-error = Could not read MCP prompts: { $error }
 # ==============================================================================
 # Help Modal
 # ==============================================================================
+# The help modal's title and filter.
+help-filter-invalid = /help — invalid filter: { $error }
+help-title-filter-empty = /help — { $hint } · { $total }
+help-title-filter-active = /help — { $filter } · { $shown }/{ $total }
 help-cat-comando = Command
 help-cat-modo = Mode
 help-cat-atajo = Shortcut
@@ -1273,8 +1444,21 @@ help-cmd-models-title = /models, /mods
 help-cmd-models-summary = Pick a model per workload (main agent, subagents, titles…).
 help-cmd-models-detail = Opens the per-workload model modal: which model the main agent, subagents, title generation, web filter, vision and the auto-mode reviewer each use. Works in server and direct mode, with its own configuration block for each. The session title is the example: it used to exist only in server mode, now every workload can have its own.
 
+# The name of each row in the /models modal.
+task-slot-title = Title
+task-slot-web-filter = Web filter
+task-slot-vision = Vision
+task-slot-recap = Recap
+task-slot-default = Default
 # The /models row name for the auto-mode reviewer.
 task-slot-decision = auto-mode reviewer
+# The /models modal (app_task_models_modal.rs): its header, the titles of the
+# pickers it borrows and the saved notice.
+task-models-header-server = asking Aura · { $url }
+task-models-header-direct = local configuration of this TUI
+task-models-picker-provider = Provider · { $row }
+task-models-picker-model = Model · { $row }
+task-models-saved = Per-task models saved to { $path }
 
 help-cmd-agents-title = /agents, /ag
 help-cmd-agents-summary = Agent profiles: list, create, edit and delete.
@@ -1642,6 +1826,21 @@ genapp-key-cancel = cancel
 genapp-key-next = next field
 genapp-key-change = change
 
+# ==============================================================================
+# /generacion — this TUI's generation tiers (app_generation_tiers_modal.rs)
+# ==============================================================================
+generation-tiers-title = Generation · tiers
+generation-tiers-subtitle = What the agent uses when generating from this TUI · effort means quality (image) or resolution (video)
+generation-kind-image = Image
+generation-kind-video = Video
+generation-tier-line = { $kind } · { $family } { $model } effort { $effort }
+generation-no-effort = (none)
+generation-no-effort-adjust = no effort setting
+generation-accepts = accepts { $efforts }
+generation-options-at-call = options are checked by the provider on the call
+generation-typing-hint = Type a fal endpoint (with «/») or «openrouter:<model>» to use one that is not in the list.
+generation-tiers-saved = Generation tiers saved to { $path }. Open conversations get a note about the change on their next turn.
+
 # /usage
 usage-title = Usage — { $provider } · { $model }
 usage-no-windows = This provider does not publish subscription usage, so there are no allowance windows to show. That is not a fault: it just does not say.
@@ -1655,6 +1854,19 @@ usage-video = video { $cost }
 usage-all = All conversations: today { $today } · this week { $week } · this month { $month }
 usage-more = /cost opens the full breakdown (per model, per day, per period).
 usage-tokens = Tokens this session: { $input } in · { $output } out
+# Spend when the catalogue cannot price it, and the quota windows.
+usage-spend-header = Spend
+usage-spend-tokens = { $input } in tok · { $output } out tok
+usage-spend-no-price = no published rate for this model
+usage-spend-no-rate = no published rate
+usage-caveat-upper-bound = Upper bound: how many tokens came from cache is not recorded, and those are billed cheaper.
+usage-caveat-approximate = Approximate: the cache split is not recorded, and on this model writing the cache costs more than reading fresh input.
+usage-window-line = { $mark }{ $label } { $percent }% left   ({ $window } window){ $reset }
+usage-window-resets = resets in { $time }
+usage-window-unknown = unknown
+usage-window-days = { $days } days
+usage-window-hours = { $hours } h
+usage-window-minutes = { $minutes } min
 
 # /cost screen
 costm-title = Cost · { $period }
@@ -1887,6 +2099,7 @@ apiformat-unknown = Unknown format '{ $format }'. Options: openai | anthropic
 apiformat-current = Current format: { $format }  —  Use /apiformat openai or /apiformat anthropic
 goal-replacing = Replacing the previous active objective.
 goal-usage = Usage: /goal <objective>
+ask-usage = Usage: /ask <profile> <question>
 exa-status = Exa: { $state }.  Usage: /exa <api-key>  |  /exa clear
 exa-configured = configured
 exa-not-configured = not configured
@@ -1902,6 +2115,9 @@ picker-hint-filter = to filter
 picker-hint-move = move
 picker-hint-choose = choose
 picker-hint-close = close
+# The title of a picker's filter box.
+picker-filter = Filter
+picker-filter-regex = Filter (regex)
 choice-current = in use
 choice-none-match-filter = Nothing matches the filter.
 toolmode-picker-title = Tool mode
@@ -1935,6 +2151,12 @@ deck-answered = Answered from the Deck
 deck-stopped = Stopped from the Deck
 deck-message = Message from the Deck
 deck-untitled-session = Session { $id }
+# The answers the Deck gets when an order cannot be carried out.
+deck-session-not-found = there is no session «{ $session }» in this TUI
+deck-not-waiting-question = «{ $session }» is no longer waiting for that question
+deck-not-waiting-request = «{ $session }» is no longer waiting for that request
+deck-unknown-decision = unknown decision «{ $other }»
+deck-answer-needs-text = `answer` needs a text
 cmddesc-deck = Publish this TUI's sessions for the Fenix Deck: /deck on | off
 cmd-deck-status-on = Deck: ON. This TUI announces its sessions to the host and the Deck can see and drive them.  Usage: /deck on | /deck off
 cmd-deck-status-off = Deck: OFF. This TUI announces nothing: the Deck sees nothing.  Usage: /deck on | /deck off
@@ -1942,3 +2164,13 @@ cmd-deck-on = Deck ON. This TUI's sessions are published to the host. Saved to {
 cmd-deck-off = Deck OFF. This TUI's sessions stop being published. Saved to { $path }
 cmd-deck-unknown-arg = Usage: /deck on | /deck off (no argument shows the current state)
 cmd-deck-save-failed = Could not save the Deck setting: { $error }
+
+# ==============================================================================
+# Desktop notices (session_handler.rs): what the TUI says when you are not
+# looking, through a system notification.
+# ==============================================================================
+notice-needs-permission = Waiting for your permission for { $tool }{ $what }
+notice-question = Asking you: { $question }
+notice-turn-done = Done: { $answer }
+notice-turn-done-bare = Turn finished
+notice-error = It stopped with an error: { $error }
