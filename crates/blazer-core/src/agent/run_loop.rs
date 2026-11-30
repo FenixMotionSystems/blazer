@@ -4,6 +4,17 @@ use super::skill_reflection::{
 use super::*;
 use crate::skill_proposals::SkillProposals;
 
+/// What a turn stopped by the person ends with, in the host's voice.
+///
+/// The model only knows what reaches its own history, and a cancelled turn
+/// used to leave nothing there when it had not produced a token yet. It then
+/// read the last exchange before the stop as its own last turn and answered
+/// from it (2026-11-30: the person said "perdón, te he parado sin querer" and
+/// the model reasoned "my previous turn was a greeting"). Written in the same
+/// Spanish the module's other host notes use — the reader is the model, and the
+/// rest of the transcript is not translated either.
+pub(crate) const STOPPED_TURN_MARKER: &str = "[La persona paró la respuesta aquí.]";
+
 /// Whether a finished call failed. Every branch above turns a tool's `Err`
 /// into "Error: …" text for the model; reporting those as success painted a
 /// green ✓ on calls that did nothing (2026-10-26: nine edit_file calls in a
@@ -1721,24 +1732,44 @@ impl Agent {
                     }
                     tracing::info!("Agent generation cancelled by user.");
 
-                    // Persist the partial turn so the user sees what was generated before cancel.
-                    if !full_response.trim().is_empty() || !full_thinking.trim().is_empty() {
+                    // Persist the partial turn, and say in it that the person
+                    // stopped it. The note is the host's, so it is always
+                    // written — even when the stop landed before the first
+                    // token. Skipping that case left two user messages in a row
+                    // and the model reasoned that its previous turn was
+                    // whatever came before (2026-11-30: "mi turno anterior fue
+                    // un saludo").
+                    //
+                    // Appended, never in place of the text: the stop is the
+                    // LAST thing in the turn, and the bytes before it are the
+                    // cached prefix.
+                    //
+                    // It goes into `history` as well as into the session file:
+                    // `finish_wire_turn` replaces this turn with exactly what
+                    // was sent, taken from the history, and that replacement is
+                    // what the next turn — in this process or after a reload —
+                    // replays. A note written only to the file was thrown away
+                    // by it (checked 30-11 on the real transcript: the marker
+                    // was in the file and the next request did not carry it).
+                    {
                         let ts = now_ts();
                         // `full_response` is the raw stream, thinking markup included
-                        // — and on cancel that markup is unterminated, so appending
-                        // the marker to it buried the marker inside the still-open
-                        // thinking block instead of leaving it after the answer.
+                        // — and on cancel that markup is unterminated, so first
+                        // stripping it keeps the note out of the still-open
+                        // thinking block, after the answer where it belongs.
                         let visible = strip_model_internal_blocks(&full_response);
-                        let cancelled_content =
-                            format!("{}\n\n_[generación cancelada]_", visible.trim_end());
+                        let cancelled_content = match visible.trim() {
+                            "" => STOPPED_TURN_MARKER.to_string(),
+                            said => format!("{said}\n\n{STOPPED_TURN_MARKER}"),
+                        };
                         let thinking_opt = if full_thinking.trim().is_empty() {
                             None
                         } else {
                             Some(full_thinking.clone())
                         };
                         let _ = self.append_session_entry(&SessionEntry::Assistant {
-                            content: cancelled_content,
-                            thinking: thinking_opt,
+                            content: cancelled_content.clone(),
+                            thinking: thinking_opt.clone(),
                             ts,
                             input_tokens: (last_call_input_tokens > 0)
                                 .then_some(last_call_input_tokens),
@@ -1748,6 +1779,13 @@ impl Agent {
                             provider: self.provider_id.clone(),
                             kind: None,
                         });
+                        let mut said = ChatMessage::text("assistant", cancelled_content);
+                        said.thinking = thinking_opt;
+                        // `push_turn_message`, not a bare history push: in native
+                        // mode the wire for a turn in flight is
+                        // `native_turn_tail`, so a note pushed only to the
+                        // history is shown and never sent.
+                        self.push_turn_message(said);
                     }
 
                     let estimated_context_tokens = self.estimated_context_tokens_now(None);
@@ -16898,6 +16936,243 @@ mod new_generation_tests {
                 "TBien el resultado es 4.".to_string(),
             ],
             "each generation opens before its own text: {steps:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stopped_turn_tests {
+    use super::native_loop_tests::{ScriptedProvider, StallingProvider, done, wait_until};
+    use super::*;
+    use crate::session::{SessionEntry, SessionStore};
+    use crate::test_support::blazer_home_guard;
+    use blazer_common::llm::{ChatInput, LlmHealth, StreamEvent};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    /// The note a stopped turn ends with, written out here as the next turn
+    /// reads it — not taken from the constant, which would test itself.
+    const MARKER: &str = "[La persona paró la respuesta aquí.]";
+
+    /// A generation that has said nothing yet: no token, the stream stays open
+    /// until the host stops it. This is the shape that used to leave no trace
+    /// at all, because both `full_response` and `full_thinking` were empty.
+    struct SilentStallingProvider {
+        inputs: Mutex<Vec<ChatInput>>,
+        streaming: Arc<AtomicBool>,
+    }
+
+    impl SilentStallingProvider {
+        fn new() -> Self {
+            Self {
+                inputs: Mutex::new(Vec::new()),
+                streaming: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl LlmProvider for SilentStallingProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.inputs.lock().unwrap().push(input);
+            self.streaming
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                // The sender lives in this task so the stream stays OPEN: an
+                // unused binding would drop it and the call would look
+                // finished before it produced anything.
+                let _open_stream = tx;
+                cancel.cancelled().await;
+            });
+            rx
+        }
+    }
+
+    fn assistant_contents(entries: &[SessionEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::Assistant { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Stop the turn once the provider has started streaming, and return the
+    /// assistant text the stopped turn left in the transcript.
+    async fn stop_while_streaming(
+        agent: &mut Agent,
+        host_tx: mpsc::UnboundedSender<HostMessage>,
+        streaming: Arc<AtomicBool>,
+    ) -> String {
+        let stopper = async {
+            wait_until(&streaming, "the generation to start").await;
+            host_tx.send(HostMessage::Cancel).expect("cancel send");
+        };
+        let (result, ()) = tokio::join!(
+            agent.run_with_images("cuéntame algo".into(), vec![]),
+            stopper
+        );
+        result.expect("a stopped turn is not an error");
+        assistant_contents(&agent.session.load().expect("session loads"))
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 2026-11-30: ■ was pressed mid-answer and the next turn reasoned that its
+    /// previous turn had been a greeting — the stopped turn left nothing the
+    /// model could read the stop in. It now ends with a short note in the
+    /// host's voice, appended after what was said: never rewriting the text
+    /// before it, which the cached prefix depends on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_turn_ends_with_the_host_marker_and_the_next_turn_reads_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let stalling = Arc::new(StallingProvider::new());
+        let streaming = Arc::clone(&stalling.streaming);
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let mut stopped = AgentBuilder::new()
+            .main_provider(stalling)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("stopped-marker".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let stopped_content = stop_while_streaming(&mut stopped, host_tx, streaming).await;
+        let persisted = assistant_contents(&stopped.session.load().expect("session loads"));
+        assert!(
+            persisted
+                .last()
+                .is_some_and(|content| content.trim_end().ends_with(MARKER)),
+            "the entry on disk carries the note: {persisted:?}"
+        );
+        assert!(
+            stopped_content.starts_with("partial-investigation"),
+            "what was already said survives: {stopped_content}"
+        );
+        assert!(
+            stopped_content.trim_end().ends_with(MARKER),
+            "the stop is written at the END of the turn: {stopped_content}"
+        );
+
+        // The next turn — a fresh agent over the same session, the way a resumed
+        // TUI or a reloaded web tab builds it — carries the note to the model.
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "claro".into(),
+            },
+            done(),
+        ]]));
+        let (next_tx, _next_rx) = mpsc::channel(64);
+        let mut next = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("stopped-marker".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(next_tx)
+            .expect("agent builds");
+        next.run_with_images("perdón, te he parado".into(), vec![])
+            .await
+            .unwrap();
+        let inputs = provider.inputs.lock().unwrap();
+        let seen: Vec<(String, String)> = inputs[0]
+            .messages
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect();
+        assert!(
+            inputs[0]
+                .messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.content.trim_end().ends_with(MARKER)),
+            "the next turn sees the stop: {seen:?}"
+        );
+    }
+
+    /// The stop that lands before the first token. Nothing was said, so there
+    /// used to be no entry at all and the turn vanished from the transcript:
+    /// the model saw two user messages in a row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_before_the_first_token_still_leaves_the_marker() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let silent = Arc::new(SilentStallingProvider::new());
+        let streaming = Arc::clone(&silent.streaming);
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let mut stopped = AgentBuilder::new()
+            .main_provider(silent)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("stopped-before-token".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let content = stop_while_streaming(&mut stopped, host_tx, streaming).await;
+        assert_eq!(
+            content.trim_end(),
+            MARKER,
+            "an empty stopped turn is the note and nothing else"
+        );
+    }
+
+    /// Every other way a turn ends must stay clean: a marker on a finished
+    /// answer would tell the model it was interrupted when it was not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_that_finishes_on_its_own_carries_no_marker() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "ya está".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("finished-clean".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("hola".into(), vec![])
+            .await
+            .expect("a normal turn");
+
+        let store = SessionStore::new_in_dir(dir.path(), "finished-clean").unwrap();
+        let entries = store.load().unwrap();
+        assert!(
+            assistant_contents(&entries)
+                .iter()
+                .all(|content| !content.contains("paró la respuesta")),
+            "a finished turn says nothing about being stopped: {:?}",
+            assistant_contents(&entries)
         );
     }
 }
