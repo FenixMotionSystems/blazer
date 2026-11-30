@@ -803,6 +803,16 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
   // not repaint it: keep the ids on screen when the lists line up.
   const hydrated =
     app.activeChatId === session.id ? keepLocalIds(app.messages, merged) : merged;
+  if (app.activeChatId === session.id && hydrated === merged && app.messages.length) {
+    // The lists did not line up, so every message is repainted. Say how they
+    // differ, so the next flicker can be read in DevTools instead of guessed.
+    const shape = (list: ChatMessage[]) =>
+      list.map((m) => `${m.role[0]}${m.toolCalls?.length ? `+${m.toolCalls.length}t` : ''}`).join(' ');
+    console.debug('[blazer] reload repaints the open conversation', {
+      onScreen: shape(app.messages),
+      fromServer: shape(merged),
+    });
+  }
   app.chatMessages[session.id] = cloneMessages(hydrated);
   app.messages = cloneMessages(hydrated);
   app.canvas = rebuildCanvasFromMessages(app.messages);
