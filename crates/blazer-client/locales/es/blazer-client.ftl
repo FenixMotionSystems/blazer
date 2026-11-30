@@ -46,6 +46,7 @@ status-source-real = real (API)
 status-source-estimated = estimada
 status-context-value = { $used } / { $max } ({ $pct }%) · medida { $source }
 status-breakdown-system = sistema (est.)
+status-breakdown-system-measured = sistema (medido)
 status-breakdown-tools = herramientas (est.)
 status-breakdown-conversation = conversación
 status-breakdown-free = libre

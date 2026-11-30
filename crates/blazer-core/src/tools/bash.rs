@@ -557,7 +557,73 @@ pub async fn execute_bash_with_log_and_notify(
     }
 
     let timeout_ms = blazer_common::tools::resolve_timeout_ms(args.timeout_ms);
-    run_foreground_with_log(args, timeout_ms, log_path, injection_tx, cancel).await
+    let output = run_foreground_with_log(args, timeout_ms, log_path, injection_tx, cancel).await?;
+    // A read of a file through the shell is the same read, one round trip and
+    // no line numbers later. Say so once, at the moment it happens.
+    Ok(match file_read_nudge(&args.command) {
+        Some(note) => format!("{output}\n\n{note}"),
+        None => output,
+    })
+}
+
+/// The one-line nudge appended to a `bash` result that was really a file read
+/// (or a file edit with `sed -i`).
+///
+/// Model-facing, one sentence, and never a block: the model's mania of reading
+/// a file in pieces with `sed -n A,Bp` costs a round trip of a second each and
+/// hides the line numbers `read_file` gives (30-11, Inkling). The description
+/// now says so too, but a description is advice and this is a reminder at the
+/// exact moment the model took the long way.
+///
+/// Deliberately narrow: only a command that is *just* one read of a path. A
+/// pipe (`cat f | grep x`), a redirect, a compound (`&&`, `;`) or a heredoc is
+/// a pipeline doing real work, and telling the model to open `read_file` there
+/// would be noise.
+pub(crate) fn file_read_nudge(command: &str) -> Option<&'static str> {
+    const READ_NOTE: &str = "Note: that was a plain file read. Use read_file with offset/limit next time — it numbers the lines and costs one call.";
+    const EDIT_NOTE: &str =
+        "Note: sed -i edited the file without showing what changed. Use edit_file next time.";
+
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    // Anything that makes it more than one plain read.
+    for marker in ["|", ";", "&&", ">", "<", "$(", "`", "&"] {
+        if command.contains(marker) {
+            return None;
+        }
+    }
+    let mut words = command.split_whitespace();
+    let program = words.next()?.rsplit('/').next()?;
+    let rest: Vec<&str> = words.collect();
+    // A path, not a flag and not stdin: `head -20` with nothing else is a
+    // filter over a pipe that is not here, so it is not a read of a file.
+    let is_path = |word: &&str| {
+        !word.starts_with('-') && *word != "-" && (word.contains('.') || word.contains('/'))
+    };
+    let reads_a_path = rest.iter().any(is_path);
+
+    match program {
+        "cat" | "head" | "tail" | "more" | "less" | "bat" | "nl" | "tac" => {
+            reads_a_path.then_some(READ_NOTE)
+        }
+        "sed" => {
+            if rest
+                .iter()
+                .any(|word| word.starts_with("-i") || *word == "--in-place")
+            {
+                return reads_a_path.then_some(EDIT_NOTE);
+            }
+            // `-n` or a `1,40p` script: the piecemeal read this is about.
+            let range = rest.iter().any(|word| {
+                word.starts_with("-n")
+                    || (word.ends_with('p') && word.chars().any(|c| c.is_ascii_digit()))
+            });
+            (range && reads_a_path).then_some(READ_NOTE)
+        }
+        _ => None,
+    }
 }
 
 /// Foreground core with an explicit budget, split out so tests can drive the
@@ -1917,5 +1983,67 @@ mod process_tree_tests {
             child_sid, parent_sid,
             "the command must run in its own session, not the interface's"
         );
+    }
+}
+
+#[cfg(test)]
+mod file_read_nudge_tests {
+    use super::file_read_nudge;
+
+    /// Reading a file in pieces with the shell: one round trip per slice, no
+    /// line numbers, and the same file reopened over and over (30-11).
+    #[test]
+    fn a_plain_file_read_gets_the_note() {
+        for command in [
+            "cat src/main.rs",
+            "cat ./src/main.rs",
+            "head -20 crates/blazer-core/src/tools/bash.rs",
+            "tail -n 5 ~/.blazer/tui.log",
+            "sed -n 1,40p src/main.rs",
+            "sed -n '120,180p' Cargo.toml",
+            "/usr/bin/cat README.md",
+        ] {
+            let note = file_read_nudge(command);
+            assert!(
+                note.is_some_and(|note| note.contains("read_file")),
+                "{command} is a plain read and must be told so"
+            );
+        }
+    }
+
+    /// `sed -i` is an edit, and a worse one: it reports nothing of what it
+    /// changed. It earns its own sentence.
+    #[test]
+    fn an_in_place_edit_gets_the_edit_note() {
+        for command in [
+            "sed -i 's/viejo/nuevo/' src/main.rs",
+            "sed -i.bak -e 's/a/b/' Cargo.toml",
+        ] {
+            let note = file_read_nudge(command).expect("an edit earns a note");
+            assert!(note.contains("edit_file"), "{command}: {note}");
+        }
+    }
+
+    /// The narrow part: a pipeline, a compound, a heredoc or a redirect is real
+    /// work, and a `grep` over a file is the grep tool's own job.
+    #[test]
+    fn anything_more_than_one_read_gets_nothing() {
+        for command in [
+            "cat src/main.rs | grep fn",
+            "cat a.txt | head -3",
+            "cat a.txt > b.txt",
+            "cat a.txt && cat b.txt",
+            "echo hola; cat a.txt",
+            "grep -n foo src/main.rs",
+            "rg -n 'fn main' src",
+            "head -20",
+            "cat -",
+            "cat <<'EOF' > notas.md",
+            "cargo test -p blazer-core",
+            "ls -la src",
+            "sed -n 1,40p src/main.rs | head -5",
+        ] {
+            assert_eq!(file_read_nudge(command), None, "{command} must not be nudged");
+        }
     }
 }

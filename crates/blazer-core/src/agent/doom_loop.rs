@@ -52,12 +52,37 @@ pub(super) fn push_signature(sigs: &mut std::collections::VecDeque<String>, sig:
 /// Why a turn stopped, stated in terms the person can act on. Names what
 /// repeated and how many times, because "the agent got stuck" on its own
 /// gives the reader nothing to go on.
-pub(super) fn repetition_notice(repeats: usize, tools: &str) -> String {
+pub(super) fn repetition_notice(
+    repeats: usize,
+    tools: &str,
+    mode: crate::agent_profile::PermissionMode,
+) -> String {
     format!(
         "Turno detenido: el agente ha pedido {repeats} veces seguidas lo mismo ({tools}) y \
-         no había nadie que lo apruebe o lo rechace. Ninguna de esas llamadas se ha ejecutado. \
-         Dile qué hacer, o quita YOLO para que pueda preguntarte."
+         no había nadie que lo apruebe o lo rechace. Ninguna de esas llamadas se ha ejecutado. {}",
+        how_to_make_it_ask_again(mode)
     )
+}
+
+/// The last sentence of a repetition notice, for the mode the session is
+/// actually in.
+///
+/// It used to say "quita YOLO para que pueda preguntarte" in every mode — and
+/// the notice fired in `auto` (30-11), where YOLO was not on and there was
+/// nothing to remove: advice that does not match the screen is worse than no
+/// advice, because it sends the person to the wrong command.
+fn how_to_make_it_ask_again(mode: crate::agent_profile::PermissionMode) -> &'static str {
+    use crate::agent_profile::PermissionMode;
+    match mode {
+        PermissionMode::Yolo => "Dile qué hacer, o quita YOLO para que pueda preguntarte.",
+        PermissionMode::BypassPermissions => {
+            "Dile qué hacer, o sal de un modo que no pregunta (auto/yolo) para que pueda preguntarte."
+        }
+        PermissionMode::Swarm => {
+            "Dile qué hacer, o sal del enjambre para que pueda preguntarte."
+        }
+        _ => "Dile qué hacer.",
+    }
 }
 
 pub(super) fn is_doom_loop(sigs: &std::collections::VecDeque<String>) -> bool {
@@ -69,11 +94,14 @@ pub(super) fn is_doom_loop(sigs: &std::collections::VecDeque<String>) -> bool {
 /// at three, so this saturates there.
 /// The notice when the stop came from the same RESULT coming back, not the
 /// same request.
-pub(super) fn output_repetition_notice(tools: &str) -> String {
+pub(super) fn output_repetition_notice(
+    tools: &str,
+    mode: crate::agent_profile::PermissionMode,
+) -> String {
     format!(
         "Turno detenido: el agente ha recibido el mismo resultado una y otra vez ({tools}) \
-         y no había nadie que lo apruebe o lo rechace. La última llamada no se ha ejecutado. \
-         Dile qué hacer, o quita YOLO para que pueda preguntarte."
+         y no había nadie que lo apruebe o lo rechace. La última llamada no se ha ejecutado. {}",
+        how_to_make_it_ask_again(mode)
     )
 }
 
@@ -235,6 +263,7 @@ pub(super) fn assistant_message_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_profile::PermissionMode;
     use crate::tools::parser::ToolCallRequest;
     use std::collections::VecDeque;
 
@@ -464,7 +493,7 @@ mod tests {
 
     #[test]
     fn the_repetition_notice_says_what_repeated_and_that_nothing_ran() {
-        let notice = repetition_notice(3, "bash, bash");
+        let notice = repetition_notice(3, "bash, bash", PermissionMode::Yolo);
         assert!(notice.contains('3'), "the count is in it: {notice}");
         assert!(
             notice.contains("bash, bash"),
@@ -474,6 +503,30 @@ mod tests {
             notice.contains("Ninguna de esas llamadas se ha ejecutado"),
             "and the person is told nothing ran: {notice}"
         );
+    }
+
+    /// The notice fired in `auto` on 30-11 and told the person to take YOLO
+    /// off, which was not on. Advice has to match the mode the session is in.
+    #[test]
+    fn the_advice_names_the_mode_the_session_is_really_in() {
+        let yolo = repetition_notice(3, "bash", PermissionMode::Yolo);
+        assert!(yolo.contains("quita YOLO"), "{yolo}");
+
+        let auto = repetition_notice(3, "bash", PermissionMode::BypassPermissions);
+        assert!(
+            !auto.contains("YOLO para"),
+            "auto must not send the person to the YOLO switch: {auto}"
+        );
+        assert!(auto.contains("no pregunta"), "{auto}");
+
+        let asking = repetition_notice(3, "bash", PermissionMode::Default);
+        assert!(
+            !asking.contains("YOLO") && asking.contains("Dile qué hacer"),
+            "a mode that already asks gets no switch advice: {asking}"
+        );
+
+        let repeated_output = output_repetition_notice("bash", PermissionMode::Default);
+        assert!(!repeated_output.contains("YOLO"), "{repeated_output}");
     }
 
     #[test]

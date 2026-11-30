@@ -122,7 +122,7 @@ impl Default for StreamLimits {
     }
 }
 
-fn endpoint_is_local(base_url: &str) -> bool {
+pub fn endpoint_is_local(base_url: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
         return true;
     };

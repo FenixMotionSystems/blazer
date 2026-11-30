@@ -549,7 +549,15 @@ pub(super) fn naming_inputs(
         if matches!(message.role, MessageRole::User) && looks_like_slash_command(trimmed) {
             return None;
         }
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
+        // A bare "." or "?" is not what the conversation is about. When the
+        // first turn failed at the provider (30-11, Inkling) that dot was the
+        // only thing on record, so the session got named "Quick check in" —
+        // and a generated title is never generated again. Naming waits for the
+        // first message with words in it instead.
+        if !trimmed.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        Some(trimmed.to_string())
     };
     let first_user = messages
         .iter()
@@ -602,6 +610,33 @@ mod tests {
         assert_eq!(first_user.as_deref(), Some("hola, arregla el bug"));
         assert_eq!(last_user.as_deref(), Some("hola, arregla el bug"));
         assert_eq!(last_assistant.as_deref(), Some("voy a mirar el código"));
+    }
+
+    /// A bare "." is not a subject. On 30-11 the first turn failed at the
+    /// provider with only a "." sent, and the session came out named "Quick
+    /// check in" — from the dot. Naming has to wait for the first message with
+    /// words in it, because a generated title is never generated again.
+    #[test]
+    fn naming_inputs_ignore_a_message_with_no_words() {
+        let messages = vec![
+            msg(MessageRole::User, "."),
+            msg(MessageRole::Assistant, "error del proveedor"),
+            msg(MessageRole::User, "arregla el bug del parser"),
+            msg(MessageRole::Assistant, "voy a mirar"),
+        ];
+        let (first_user, last_user, last_assistant) = naming_inputs(&messages);
+        assert_eq!(first_user.as_deref(), Some("arregla el bug del parser"));
+        assert_eq!(last_user.as_deref(), Some("arregla el bug del parser"));
+        assert_eq!(last_assistant.as_deref(), Some("voy a mirar"));
+
+        // Nothing but dots: there is no title to make, and naming must not
+        // invent one from punctuation.
+        let only_dots = vec![
+            msg(MessageRole::User, "."),
+            msg(MessageRole::User, "  ?  "),
+        ];
+        let (first_user, _, _) = naming_inputs(&only_dots);
+        assert_eq!(first_user, None);
     }
 
     /// A slash line is an order, known or not, and never a title. A path that
