@@ -96,7 +96,9 @@ const T = {
   },
 } as const;
 
-const ALIASES: Record<string, string> = {
+/** The shortcuts `runSlash` accepts. Exported so the composer's completion menu
+ *  finds the order a shortcut reaches instead of teaching a name of its own. */
+export const SLASH_ALIASES: Record<string, string> = {
   '/lm': '/model',
   '/e': '/effort',
   '/p': '/provider',
@@ -113,7 +115,7 @@ const ALIASES: Record<string, string> = {
 const EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto']);
 
 function canonical(name: string): string {
-  return ALIASES[name] ?? name;
+  return SLASH_ALIASES[name] ?? name;
 }
 
 function answer(text: string): SlashResult {
