@@ -1894,6 +1894,7 @@ mod tests {
                 worktrees_dir.join("coder_jobs").join("index.json"),
             )),
             session_manager: std::sync::Arc::new(crate::session_manager::SessionManager::new()),
+            relay_turns: std::sync::Arc::new(crate::relay::RelayTurns::new()),
             accounts: std::sync::Arc::new(RwLock::new(
                 blazer_common::accounts::AccountStore::default(),
             )),

@@ -370,6 +370,9 @@ pub struct AppState {
     pub github: Arc<RwLock<github::GithubState>>,
     pub coder_manager: Arc<coder::CoderManager>,
     pub session_manager: Arc<SessionManager>,
+    /// The calls the model relay is running, one per conversation, so a stop
+    /// or a second answer really cancels the one still generating (`P18`).
+    pub relay_turns: Arc<relay::RelayTurns>,
     pub accounts: api_auth::Accounts,
     pub accounts_path: Arc<std::path::PathBuf>,
     /// Live `[research]` settings (server.toml defaults overlaid with the
@@ -1388,6 +1391,7 @@ async fn main() -> Result<()> {
                 .join("index.json"),
         )),
         session_manager: Arc::new(SessionManager::new()),
+        relay_turns: Arc::new(relay::RelayTurns::new()),
         accounts: accounts.clone(),
         accounts_path: Arc::new(accounts_path),
         research_config,
@@ -5147,6 +5151,7 @@ mod project_root_tests {
                 worktrees_dir.join("coder_jobs").join("index.json"),
             )),
             session_manager: std::sync::Arc::new(crate::session_manager::SessionManager::new()),
+            relay_turns: std::sync::Arc::new(crate::relay::RelayTurns::new()),
             accounts: std::sync::Arc::new(RwLock::new(
                 blazer_common::accounts::AccountStore::default(),
             )),

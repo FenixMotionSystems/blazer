@@ -250,6 +250,7 @@ mod tests {
                 worktrees.join("coder_jobs").join("index.json"),
             )),
             session_manager: Arc::new(crate::session_manager::SessionManager::new()),
+            relay_turns: Arc::new(crate::relay::RelayTurns::new()),
             accounts: Arc::new(RwLock::new(blazer_common::accounts::AccountStore::default())),
             accounts_path: Arc::new(worktrees.join("accounts.json")),
             coauthor: std::sync::Arc::new(tokio::sync::RwLock::new(true)),

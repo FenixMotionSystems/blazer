@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::{
     body::{Body, Bytes},
@@ -12,7 +14,7 @@ use blazer_common::llm::{CallKind, ChatInput, ChatMessage, ImageAttachment, Stre
 use blazer_common::provider_error::{classify, is_retryable};
 use blazer_common::retry::{backoff_delay, RetryConfig};
 use blazer_common::stream_guard::{guard_events, StreamLimits};
-use futures::stream;
+use futures::{stream, Stream};
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -315,6 +317,140 @@ fn booked_stream(
     out
 }
 
+/// The calls the relay is running, one per conversation.
+///
+/// Stopping an answer has to reach the provider, not just the socket: a local
+/// model kept generating into a stream nobody read, holding its llama.cpp slot
+/// (`P18`, 29-11). Two things end a call here — the surface dropping it (a
+/// stop, a closed tab) and the same conversation starting another answer — and
+/// both end it by dropping or replacing a [`RelayTurn`].
+#[derive(Default)]
+pub struct RelayTurns {
+    live: Mutex<HashMap<String, LiveCall>>,
+    next_id: AtomicU64,
+}
+
+struct LiveCall {
+    id: u64,
+    cancel: CancellationToken,
+}
+
+impl RelayTurns {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The call this conversation is starting, cancelling the one it replaces.
+    ///
+    /// A new answer in the same conversation means the previous one is stale:
+    /// nobody wants the two of them writing to one session, and on a local
+    /// model the second waits for the first to free the slot.
+    pub fn begin(self: &Arc<Self>, session_id: Option<&str>) -> RelayTurn {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let cancel = CancellationToken::new();
+        // A request that names no conversation is nobody's second answer: it
+        // cancels nothing and is only cancelled by its own surface leaving.
+        let displaced = session_id.and_then(|session_id| {
+            let mut live = self.live.lock().unwrap_or_else(|poison| poison.into_inner());
+            live.insert(
+                session_id.to_string(),
+                LiveCall {
+                    id,
+                    cancel: cancel.clone(),
+                },
+            )
+        });
+        if let Some(previous) = displaced {
+            previous.cancel.cancel();
+        }
+        RelayTurn {
+            turns: self.clone(),
+            session_id: session_id.map(str::to_string),
+            id,
+            cancel,
+        }
+    }
+
+    /// How many conversations still have a call in flight. For tests and logs.
+    pub fn live(&self) -> usize {
+        self.live
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .len()
+    }
+}
+
+/// One relayed call. Dropping it is what stops the provider: the token is
+/// cancelled, and the conversation's entry is cleared unless a newer call has
+/// already taken the place.
+pub struct RelayTurn {
+    turns: Arc<RelayTurns>,
+    session_id: Option<String>,
+    id: u64,
+    cancel: CancellationToken,
+}
+
+impl RelayTurn {
+    /// The token the provider call runs under: cancelled when this turn is
+    /// dropped or replaced.
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for RelayTurn {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let Some(session_id) = self.session_id.as_deref() else {
+            return;
+        };
+        let mut live = self
+            .turns
+            .live
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if live.get(session_id).is_some_and(|call| call.id == self.id) {
+            live.remove(session_id);
+        }
+    }
+}
+
+/// The SSE stream for one call, owning the turn so that the stream being
+/// dropped — the surface stopping, or hanging up — cancels the provider call
+/// behind it instead of leaving it writing into nothing.
+fn sse_stream(
+    rx: mpsc::Receiver<StreamEvent>,
+    turn: RelayTurn,
+) -> impl Stream<Item = Result<Bytes, Infallible>> {
+    stream::unfold(
+        (rx, false, SseState::default(), turn),
+        |(mut rx, mut finished, mut state, turn)| async move {
+            if finished {
+                return None;
+            }
+
+            let payload = loop {
+                // `Skip` means "this event puts nothing on the wire": draw the
+                // next one rather than emitting an empty frame or ending the
+                // stream, either of which the client would notice.
+                match sse_payload_for_event(rx.recv().await, &mut state) {
+                    SsePayload::Skip => continue,
+                    SsePayload::Chunk(chunk) => break chunk,
+                    SsePayload::Terminal(chunk) => {
+                        finished = true;
+                        break chunk;
+                    }
+                }
+            };
+
+            Some((
+                Ok::<Bytes, Infallible>(Bytes::from(payload)),
+                (rx, finished, state, turn),
+            ))
+        },
+    )
+}
+
 pub async fn relay_chat_completions(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -393,7 +529,19 @@ pub async fn relay_chat_completions(
         Some(handle) => slot_pinned(provider, &handle),
         None => provider,
     };
-    let rx = stream_with_retry(provider, input, relay_backstop(limits)).await;
+    // One call per conversation, and the previous one is cancelled when this
+    // one starts: a stop or a second answer has to reach the provider, or a
+    // local model keeps the slot busy writing into a stream nobody reads.
+    let turn = state
+        .relay_turns
+        .begin(request.blazer_session_id.as_deref().map(str::trim).filter(|id| !id.is_empty()));
+    let rx = stream_with_retry(
+        provider,
+        input,
+        relay_backstop(limits),
+        turn.cancel_token(),
+    )
+    .await;
     // Book this call in the server's ledger as it ends. The wrap is invisible
     // downstream: every event reaches the drain untouched, and the accounting
     // happens once, on the last one, whichever path drains it.
@@ -421,38 +569,14 @@ pub async fn relay_chat_completions(
     );
 
     if aggregate {
-        return aggregate_completion(rx).await;
+        let response = aggregate_completion(rx).await;
+        drop(turn);
+        return response;
     }
 
     // What the stream has said that only the terminal chunk can repeat: whether
     // a native tool call was emitted, and the cache split of the prompt.
-    let sse = stream::unfold(
-        (rx, false, SseState::default()),
-        |(mut rx, mut finished, mut state)| async move {
-            if finished {
-                return None;
-            }
-
-            let payload = loop {
-                // `Skip` means "this event puts nothing on the wire" — draw the
-                // next one rather than emitting an empty frame or ending the
-                // stream, either of which the client would notice.
-                match sse_payload_for_event(rx.recv().await, &mut state) {
-                    SsePayload::Skip => continue,
-                    SsePayload::Chunk(chunk) => break chunk,
-                    SsePayload::Terminal(chunk) => {
-                        finished = true;
-                        break chunk;
-                    }
-                }
-            };
-
-            Some((
-                Ok::<Bytes, Infallible>(Bytes::from(payload)),
-                (rx, finished, state),
-            ))
-        },
-    );
+    let sse = sse_stream(rx, turn);
 
     Response::builder()
         .status(StatusCode::OK)
@@ -1029,17 +1153,23 @@ async fn stream_with_retry(
     provider: Arc<dyn blazer_common::llm::LlmProvider>,
     input: ChatInput,
     limits: StreamLimits,
+    cancel: CancellationToken,
 ) -> mpsc::Receiver<StreamEvent> {
     let config = RetryConfig::default();
     let mut last_error: Option<String> = None;
 
     for attempt in 0..config.max_attempts {
+        // A call whose surface has gone is not worth retrying, and a delay
+        // between attempts is the wrong place to keep a stopped turn alive.
+        if cancel.is_cancelled() {
+            return empty_receiver();
+        }
         // Every attempt gets its own deadlines, and so does everything the
         // caller drains afterwards: the guard wraps the channel, so waiting for
         // the first event here, and for each following one in the SSE loop,
         // can never last forever whatever is behind the provider.
         let mut rx = guard_events(
-            provider.stream_completion(input.clone(), CancellationToken::new()),
+            provider.stream_completion(input.clone(), cancel.child_token()),
             limits,
         );
 
@@ -1069,7 +1199,12 @@ async fn stream_with_retry(
                     "retryable provider error, backing off: {message}"
                 );
                 last_error = Some(message);
-                tokio::time::sleep(delay).await;
+                // A stop during the wait ends the turn here, not after the
+                // backoff: the person asked for it and the slot should be free.
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = cancel.cancelled() => return empty_receiver(),
+                }
                 continue;
             }
             Some(event) => {
@@ -1094,7 +1229,12 @@ async fn stream_with_retry(
                     "provider stream closed with no events, retrying"
                 );
                 last_error = Some("provider stream closed unexpectedly".to_string());
-                tokio::time::sleep(delay).await;
+                // A stop during the wait ends the turn here, not after the
+                // backoff: the person asked for it and the slot should be free.
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = cancel.cancelled() => return empty_receiver(),
+                }
                 continue;
             }
         }
@@ -1121,6 +1261,13 @@ fn splice_first(
             }
         }
     });
+    rx
+}
+
+/// Build a receiver that is already closed: the call was stopped before it
+/// produced anything.
+fn empty_receiver() -> mpsc::Receiver<StreamEvent> {
+    let (_tx, rx) = mpsc::channel(1);
     rx
 }
 
@@ -1255,6 +1402,149 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
 mod tests {
     use super::*;
     use blazer_common::llm::NativeToolCall;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A provider that never stops talking: it keeps emitting tokens until its
+    /// cancel token fires. The shape of a local model filling its slot.
+    #[derive(Default)]
+    struct EndlessProvider {
+        token: Mutex<Option<CancellationToken>>,
+        emitted: Arc<AtomicUsize>,
+    }
+
+    impl EndlessProvider {
+        fn token(&self) -> CancellationToken {
+            self.token
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("the provider was asked at least once")
+        }
+
+        fn emitted(&self) -> usize {
+            self.emitted.load(Ordering::SeqCst)
+        }
+    }
+
+    impl blazer_common::llm::LlmProvider for EndlessProvider {
+        fn health(
+            &self,
+        ) -> Pin<Box<dyn std::future::Future<Output = anyhow::Result<LlmHealth>> + Send + '_>>
+        {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            _input: ChatInput,
+            cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            *self.token.lock().unwrap() = Some(cancel.clone());
+            let emitted = self.emitted.clone();
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                loop {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let token = StreamEvent::Token {
+                        content: "sigo hablando ".into(),
+                    };
+                    if tx.send(token).await.is_err() {
+                        break;
+                    }
+                    emitted.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            });
+            rx
+        }
+    }
+
+    fn endless_input() -> ChatInput {
+        ChatInput::default()
+    }
+
+    fn relay_limits() -> StreamLimits {
+        StreamLimits::default()
+    }
+
+    /// `P18`, 29-11: stopping an answer closed the socket and left the provider
+    /// generating, holding its llama.cpp slot. Dropping the stream a surface
+    /// reads is now what ends the call behind it.
+    #[tokio::test]
+    async fn dropping_the_stream_stops_the_provider_generating() {
+        use futures::StreamExt;
+
+        let provider = Arc::new(EndlessProvider::default());
+        let turns = Arc::new(RelayTurns::new());
+        let turn = turns.begin(Some("conv-1"));
+        let rx = stream_with_retry(
+            provider.clone(),
+            endless_input(),
+            relay_limits(),
+            turn.cancel_token(),
+        )
+        .await;
+        let mut sse = Box::pin(sse_stream(rx, turn));
+
+        sse.next().await.expect("the first frame arrives");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!provider.token().is_cancelled(), "generating before the stop");
+        let before = provider.emitted();
+
+        // The surface stopped: the body goes away.
+        drop(sse);
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            provider.token().is_cancelled(),
+            "the provider's call is cancelled, not just the socket"
+        );
+        let after = provider.emitted();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            provider.emitted(),
+            after,
+            "the provider stopped emitting (was {before}, then {after})"
+        );
+    }
+
+    /// A second answer in the same conversation means the first one is stale:
+    /// it is cancelled as the new one starts, so two generations never write to
+    /// one session and the slot is free for the next.
+    #[tokio::test]
+    async fn a_second_answer_in_the_same_conversation_cancels_the_first() {
+        let turns = Arc::new(RelayTurns::new());
+        let first = turns.begin(Some("conv-1"));
+        let first_token = first.cancel_token();
+        assert!(!first_token.is_cancelled());
+
+        let second = turns.begin(Some("conv-1"));
+        assert!(
+            first_token.is_cancelled(),
+            "the answer it replaces is cancelled"
+        );
+        assert!(!second.cancel_token().is_cancelled(), "the new one runs");
+        assert_eq!(turns.live(), 1, "one call per conversation");
+
+        // Another conversation is nobody's business.
+        let other = turns.begin(Some("conv-2"));
+        assert!(!second.cancel_token().is_cancelled());
+        assert_eq!(turns.live(), 2);
+
+        drop(second);
+        assert_eq!(turns.live(), 1, "a finished call leaves the map");
+        drop(first);
+        drop(other);
+        assert_eq!(turns.live(), 0);
+    }
 
     #[test]
     fn openai_tools_to_native_parses_function_and_flat_shapes() {
@@ -1610,7 +1900,13 @@ mod tests {
                 model_name: Some("test-model".into()),
                 ..Default::default()
             });
-        let mut rx = stream_with_retry(provider, input, relay_backstop(StreamLimits::CLOUD)).await;
+        let mut rx = stream_with_retry(
+            provider,
+            input,
+            relay_backstop(StreamLimits::CLOUD),
+            CancellationToken::new(),
+        )
+        .await;
 
         let mut terminal = String::new();
         let mut state = SseState::default();
@@ -2366,7 +2662,13 @@ mod tests {
     #[tokio::test]
     async fn a_provider_that_never_answers_ends_with_a_first_byte_error() {
         let provider: Arc<dyn LlmProvider> = Arc::new(StalledProvider { first_token: None });
-        let mut rx = stream_with_retry(provider, ChatInput::default(), ms_limits()).await;
+        let mut rx = stream_with_retry(
+            provider,
+            ChatInput::default(),
+            ms_limits(),
+            CancellationToken::new(),
+        )
+        .await;
         match next(&mut rx).await {
             Some(StreamEvent::Error { message }) => {
                 assert!(message.contains("first-byte"), "{message}")
@@ -2380,7 +2682,13 @@ mod tests {
         let provider: Arc<dyn LlmProvider> = Arc::new(StalledProvider {
             first_token: Some("hola"),
         });
-        let mut rx = stream_with_retry(provider, ChatInput::default(), ms_limits()).await;
+        let mut rx = stream_with_retry(
+            provider,
+            ChatInput::default(),
+            ms_limits(),
+            CancellationToken::new(),
+        )
+        .await;
         assert!(matches!(
             next(&mut rx).await,
             Some(StreamEvent::Token { .. })
