@@ -1178,6 +1178,10 @@ export function stopGeneration(): void {
   // reconnect — a message the user had already cancelled.
   failOutbox('cancelled', ws.builderGenerating ? 'builder' : 'chat');
   if (app.isGenerating || ws.builderGenerating) {
+    // Text already received but not painted yet goes into the reply being
+    // stopped. Painted after `done = true` below, it opened a bubble of its own
+    // with the last few letters («reloj de», 30-11).
+    flushStreamNow();
     // What was queued for this turn stays pinned: stopping must not fire it.
     if (!ws.builderGenerating && app.activeChatId) {
       _stoppedSessions.add(app.activeChatId);
