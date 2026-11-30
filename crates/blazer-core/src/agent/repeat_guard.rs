@@ -150,7 +150,8 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
     }
 }
 
-/// The tail of `text` that is prose, with every fenced code block left out.
+/// The tail of `text` that is prose, with every fenced code block and every
+/// markdown table row left out.
 ///
 /// Code is repetitive on purpose: a table of records whose rows differ only in
 /// an id, a match arm per variant, a struct literal per fixture. Digits are
@@ -190,7 +191,9 @@ fn prose_tail(text: &str, max_chars: usize) -> String {
             inside = !inside;
             continue;
         }
-        if !inside {
+        // A markdown table row is the same shape as code: one row per record,
+        // differing only in numbers. Outside a fence it is still not a loop.
+        if !inside && !is_table_row(line) {
             prose.push_str(line);
         }
     }
@@ -205,6 +208,11 @@ fn prose_tail(text: &str, max_chars: usize) -> String {
 /// and missing one leaves the check as it was instead of silencing it.
 fn is_fence_line(line: &str) -> bool {
     line.trim_start().starts_with("```")
+}
+
+/// Whether `line` is a row of a markdown table (header, rule or record).
+fn is_table_row(line: &str) -> bool {
+    line.trim_start().starts_with('|')
 }
 
 /// The text as characters, with every run of ASCII digits folded into one `#`.
@@ -804,12 +812,22 @@ mod tests {
             circulating_block_repetition(&fenced).is_none(),
             "code is meant to repeat its shape:\n{fenced}"
         );
-        // The same rows with no fence are prose that repeats, and the check
-        // outside code is deliberately unchanged: this is the false positive
-        // the fence is the fix for, not something the block check now ignores.
+    }
+
+    /// The same table with no fence: a markdown table in the chat, which is how
+    /// Inkling answers "lístame…" most of the time. Its rows differ only in
+    /// numbers too, so the digit folding read them as one block written over
+    /// and over and cut the answer in the middle of the table (30-11 review of
+    /// the code-fence fix: the false positive was still there outside fences).
+    #[test]
+    fn a_markdown_table_in_prose_is_not_a_loop() {
+        // Mid-stream: the check runs on every token, so the moment that counts
+        // is the table half written, before any closing sentence.
+        let table = format!("Estos son los registros:\n\n{}", register_rows(12));
+        assert!(table.chars().count() > CIRCULATING_MIN_BLOCK_CHARS * CIRCULATING_MIN_REPEATS);
         assert!(
-            circulating_block_repetition(&register_rows(12)).is_some(),
-            "the judgement outside a fence must not move"
+            circulating_block_repetition(&table).is_none(),
+            "a table repeats its shape on purpose:\n{table}"
         );
     }
 
