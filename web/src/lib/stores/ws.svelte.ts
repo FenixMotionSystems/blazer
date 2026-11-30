@@ -19,7 +19,7 @@ import {
   openResearchCanvas,
   setSettleOpenStream,
 } from './app.svelte';
-import { appendBackgroundDelta, appendBackgroundToolCall, closeBackgroundReply, settleBackgroundToolCall } from '$lib/streamResume';
+import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, closeBackgroundReply, settleBackgroundToolCall } from '$lib/streamResume';
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
 import { toolRowStatus } from '$lib/toolRowStatus';
@@ -1564,7 +1564,7 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
 /// Streamed frames whose routing was already logged: one DevTools line per
 /// (frame type, session, open conversation, where it went), not one per chunk.
 const _routingSeen = new Set<string>();
-const ROUTED_TYPES = new Set(['chunk', 'thinking', 'new_generation', 'tool_request', 'tool_result', 'done']);
+const ROUTED_TYPES = new Set(['chunk', 'thinking', 'new_generation', 'tool_request', 'tool_result', 'stream_catchup', 'done']);
 
 /// 30-11: with two conversations generating at once, one showed its reasoning
 /// twice and the other nothing, although llama.cpp was writing both. Where each
@@ -1638,7 +1638,7 @@ function handleMessage(msg: Record<string, unknown>): void {
     && msgSessionId === app.activeChatId
     && !isBuilderSession
     && !app.isGenerating
-    && ['chunk', 'thinking', 'tool_request'].includes(msg.type as string)
+    && ['chunk', 'thinking', 'tool_request', 'stream_catchup'].includes(msg.type as string)
   ) {
     app.isGenerating = true;
     _generatingSessionId = msgSessionId;
@@ -1688,6 +1688,37 @@ function handleMessage(msg: Record<string, unknown>): void {
         break;
       }
       bufferStream('thinking', msg.content as string, msgSessionId ?? app.activeChatId);
+      break;
+    }
+
+    // The server caught this connection up on the reply it is still writing:
+    // the page reloaded mid-answer, and the transcript it just received has no
+    // reply in it (it is saved when the turn ends). What arrives here is the
+    // message so far, not a piece of it, so it replaces what the bubble holds —
+    // and the chunks that follow keep growing it (F5 no longer starts blank).
+    case 'stream_catchup': {
+      const catchup = {
+        text: (msg.text as string) ?? '',
+        thinking: (msg.thinking as string) ?? '',
+      };
+      const fresh = (): ChatMessage => ({
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: '',
+        timestamp: now(),
+        done: false,
+      });
+      if (!isForegroundSession && msgSessionId) {
+        applyStreamCatchup((app.chatMessages[msgSessionId] ??= []), catchup, fresh);
+        app.generatingSessions.add(msgSessionId);
+        break;
+      }
+      // Anything still batched belongs before the words the server replayed;
+      // flushed first, it lands in the message the catch-up fills.
+      flushStreamNow();
+      const targetMessages = isBuilderSession ? ws.builderMessages : app.messages;
+      applyStreamCatchup(targetMessages, catchup, fresh);
+      if (catchup.thinking) _hadThinkingInTurn = true;
       break;
     }
 

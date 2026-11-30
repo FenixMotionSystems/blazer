@@ -428,6 +428,20 @@ pub enum ServerMessage {
         session_id: String,
     },
 
+    // What the reply being written has produced so far — sent to a connection
+    // that arrives mid-answer (a page reload, F5), right after `session_loaded`,
+    // and only when a turn is still writing: the transcript on disk carries no
+    // reply until the turn ends, so without this the bubble started blank and
+    // grew only from the next chunk on.
+    // { "type": "stream_catchup", "text": "...", "thinking": "...", "session_id": "..." }
+    /// Replaces what the surface holds for the reply in flight. It is not a
+    /// delta: the surface may show it as many times as it arrives.
+    StreamCatchup {
+        text: String,
+        thinking: String,
+        session_id: String,
+    },
+
     // A call the turn decided not to run. Sent instead of `tool_request` to a
     // client that runs tools: a request there is permission to run, and a
     // refused call must never be one. Clients that do not know it ignore it.

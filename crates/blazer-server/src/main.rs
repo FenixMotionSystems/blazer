@@ -67,6 +67,7 @@ mod github;
 mod host_capabilities;
 mod knowledge_search_impl;
 mod ledger_handler;
+mod live_sinks;
 mod login_limit;
 mod mcp_config;
 mod mcp_handlers;
@@ -120,6 +121,7 @@ use host_capabilities::{
     build_builder_system_prompt, build_host_capabilities_manifest,
     build_host_capabilities_prompt_hint,
 };
+use live_sinks::LiveSinks;
 use mcp_handlers::{
     mcp_config_path_handler, mcp_config_remove_handler, mcp_config_upsert_handler,
     mcp_connect_handler, mcp_disconnect_handler, mcp_overview_handler, mcp_prompts_handler,
@@ -213,6 +215,56 @@ fn load_protocol_session_with_index_workspace(
     };
     apply_index_workspace_to_session(dir, &mut session);
     Ok(Some((session, messages)))
+}
+
+/// Answers a client that opens a session: the transcript it has on disk, then —
+/// when a turn is still writing it — what that turn has already written.
+///
+/// The order is the point. The snapshot makes the surface repaint, so anything
+/// that arrives before it is thrown away with the old list; the words already on
+/// the wire go after it, and the same lock moves the run's stream to this
+/// connection, so no chunk falls between the two.
+///
+/// Returns whether the session exists at all: an unknown id is told so on the
+/// wire rather than left waiting.
+async fn send_session_snapshot(
+    state: &Arc<AppState>,
+    id: &str,
+    surface: Option<ClientSurface>,
+    tx: &tokio::sync::mpsc::UnboundedSender<WsMessage>,
+) -> Result<bool> {
+    let sessions_dir = sessions_dir_for_surface(&state.config, surface);
+    match load_protocol_session_with_index_workspace(&sessions_dir, id)? {
+        Some((session, messages)) => {
+            let _ = tx.send(WsMessage::Text(
+                serde_json::to_string(&ServerMessage::SessionLoaded { session, messages })?.into(),
+            ));
+            // Opening a session is also how a client says "I am watching this
+            // one". After a reload that is the only signal there is, and
+            // without it a run started by the previous connection would spend
+            // the rest of its life talking to a socket nobody is listening on —
+            // and a connection that joined mid-answer had no way of knowing
+            // what had already been written.
+            // The catch-up frame goes out from inside `attach`, under the lock
+            // that moves the stream here: sent here instead, a chunk written
+            // in between would reach this socket first and be overwritten by
+            // the catch-up that does not contain it.
+            if state.live_sinks.attach(id, tx.clone()).await? {
+                info!("Reattaching live stream for session {id} to this connection");
+            }
+            Ok(true)
+        }
+        None => {
+            let _ = tx.send(WsMessage::Text(
+                serde_json::to_string(&ServerMessage::Error {
+                    message: format!("Session '{id}' not found"),
+                    session_id: String::new(),
+                })?
+                .into(),
+            ));
+            Ok(false)
+        }
+    }
 }
 
 fn valid_existing_project_slug(state: &AppState, project: Option<&str>) -> Option<String> {
@@ -412,52 +464,6 @@ pub struct AppState {
     pub push: push::PushService,
     /// Failed logins per client address. In memory, reset by a restart.
     pub login_limit: Arc<login_limit::LoginLimiter>,
-}
-
-/// The socket a running session is currently speaking to.
-///
-/// A run lives on the server, not in the tab: reloading the page replaces the
-/// connection while the agent keeps working. Capturing the sender once, when
-/// the run starts, is what made a mid-run refresh go black — every chunk after
-/// the reload was written into a channel whose reader had already gone away,
-/// and the only way to see progress was to reload again and read the
-/// transcript back off disk. On 2026-08-22 Javiju watched a research run for
-/// three minutes that way: the GPU audibly working, the screen showing
-/// nothing.
-///
-/// So the destination is looked up per message instead of captured once, and a
-/// client that asks for a session claims its stream.
-#[derive(Clone, Default)]
-pub struct LiveSinks(
-    Arc<
-        tokio::sync::RwLock<
-            std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<WsMessage>>,
-        >,
-    >,
-);
-
-impl LiveSinks {
-    /// Point a session's live events at this connection.
-    pub async fn bind(&self, session_id: &str, tx: tokio::sync::mpsc::UnboundedSender<WsMessage>) {
-        if session_id.is_empty() {
-            return;
-        }
-        self.0.write().await.insert(session_id.to_string(), tx);
-    }
-
-    /// Stop tracking a session — its run is over.
-    pub async fn release(&self, session_id: &str) {
-        self.0.write().await.remove(session_id);
-    }
-
-    /// The sender to use for this session, if one is bound and still open.
-    pub async fn sender_for(
-        &self,
-        session_id: &str,
-    ) -> Option<tokio::sync::mpsc::UnboundedSender<WsMessage>> {
-        let bound = self.0.read().await.get(session_id).cloned()?;
-        (!bound.is_closed()).then_some(bound)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -2566,39 +2572,12 @@ async fn handle_client_message(
                 ));
                 return Ok(());
             }
-            // Opening a session is how a client says "I am watching this one".
-            // After a reload that is the only signal there is, and without it a
-            // run started by the previous connection would spend the rest of
-            // its life talking to a socket nobody is listening on.
-            //
-            // Only a session with a run in flight is rebound: an idle one has
-            // nothing to redirect, and binding every session a user merely
-            // clicks through would grow the map for the life of the process.
-            if state.session_manager.get(&id).await.is_some() {
-                info!("Reattaching live stream for session {id} to this connection");
-                state.live_sinks.bind(&id, tx.clone()).await;
-            }
-            let sessions_dir = sessions_dir_for_surface(&state.config, surface);
-            match load_protocol_session_with_index_workspace(&sessions_dir, &id)? {
-                Some((session, messages)) => {
-                    let _ = tx.send(WsMessage::Text(
-                        serde_json::to_string(&ServerMessage::SessionLoaded { session, messages })?
-                            .into(),
-                    ));
-                    // A skill proposed and left unanswered: the notice lived
-                    // on the screen only, so offer it again here.
-                    if let Some(proposal) = reopened_skill_proposal(&sessions_dir, &id) {
-                        let _ = tx.send(WsMessage::Text(serde_json::to_string(&proposal)?.into()));
-                    }
-                }
-                None => {
-                    let _ = tx.send(WsMessage::Text(
-                        serde_json::to_string(&ServerMessage::Error {
-                            message: format!("Session '{}' not found", id),
-                            session_id: String::new(),
-                        })?
-                        .into(),
-                    ));
+            if send_session_snapshot(&state, &id, surface, tx).await? {
+                let sessions_dir = sessions_dir_for_surface(&state.config, surface);
+                // A skill proposed and left unanswered: the notice lived
+                // on the screen only, so offer it again here.
+                if let Some(proposal) = reopened_skill_proposal(&sessions_dir, &id) {
+                    let _ = tx.send(WsMessage::Text(serde_json::to_string(&proposal)?.into()));
                 }
             }
         }
@@ -4724,14 +4703,15 @@ async fn handle_client_message(
                         // then closes and ends this loop. `should_refresh_session_metadata`
                         // still fires on Done (below). Only a hard Error abandons the stream.
                         let is_terminal = matches!(m, ServerMessage::Error { .. });
-                        let json = match serde_json::to_string(&m) {
-                            Ok(j) => j,
-                            Err(e) => {
-                                warn!("Failed to serialize agent message: {}", e);
-                                break 'turn;
-                            }
-                        };
-                        let _ = tx_c.send(WsMessage::Text(json.into()));
+                        // One call: whoever watches and what has been written
+                        // are read together, so a tab that reloads right now is
+                        // caught up on this step or receives it as a chunk —
+                        // never both, never neither.
+                        if let Err(e) = state_c.live_sinks.deliver(&session_id_c, &m, &tx_c).await
+                        {
+                            warn!("Failed to serialize agent message: {}", e);
+                            break 'turn;
+                        }
 
                         // The done card follows the Done message: report.md is
                         // persisted first, then the client flips the card.
@@ -5804,5 +5784,106 @@ mod cors_tests {
             response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod reopen_catchup_tests {
+    use super::{open_session_store_for_turn, send_session_snapshot};
+    use crate::project_root_tests::test_state_with_worktrees_dir;
+    use axum::extract::ws::Message as WsMessage;
+    use blazer_common::{ClientSurface, ServerMessage};
+    use tokio::sync::mpsc;
+
+    fn frame(rx: &mut mpsc::UnboundedReceiver<WsMessage>) -> serde_json::Value {
+        match rx.try_recv().expect("a frame answering the reload") {
+            WsMessage::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            other => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+
+    /// A chat whose first turn is still running, as a reloading tab finds it.
+    async fn state_with_a_live_turn() -> (tempfile::TempDir, std::sync::Arc<super::AppState>) {
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+        let dir = super::sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
+        let mut store = open_session_store_for_turn(&dir, "s1", None).unwrap();
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "mira el fichero".into(),
+                ts: "2026-12-01T10:00:00Z".into(),
+                kind: None,
+            })
+            .unwrap();
+        drop(store);
+        (worktrees, state)
+    }
+
+    /// F5 while the answer is being written: the page comes back to a run that
+    /// never stopped, so the transcript on disk — which carries no reply yet —
+    /// is not enough. The words already written have to follow it, in that
+    /// order (a chunk ahead of the snapshot would be wiped by the reload it
+    /// triggers), or the bubble starts blank until the turn ends.
+    #[tokio::test]
+    async fn a_reloaded_tab_gets_the_transcript_and_then_the_answer_so_far() {
+        let (_worktrees, state) = state_with_a_live_turn().await;
+
+        // The run is live and has written a sentence and its reasoning.
+        let (turn_tx, _turn_rx) = mpsc::unbounded_channel();
+        state.live_sinks.bind("s1", turn_tx.clone()).await;
+        state
+            .live_sinks
+            .deliver(
+                "s1",
+                &ServerMessage::Thinking {
+                    content: "miro el fichero".into(),
+                    session_id: "s1".into(),
+                },
+                &turn_tx,
+            )
+            .await
+            .unwrap();
+        state
+            .live_sinks
+            .deliver(
+                "s1",
+                &ServerMessage::Chunk {
+                    content: "Hola, est".into(),
+                    session_id: "s1".into(),
+                },
+                &turn_tx,
+            )
+            .await
+            .unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(
+            send_session_snapshot(&state, "s1", Some(ClientSurface::Web), &tx)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(frame(&mut rx)["type"], "session_loaded");
+        let catchup = frame(&mut rx);
+        assert_eq!(catchup["type"], "stream_catchup");
+        assert_eq!(catchup["text"], "Hola, est");
+        assert_eq!(catchup["thinking"], "miro el fichero");
+    }
+
+    /// An idle chat gets its transcript and nothing else: there is no reply in
+    /// flight to catch the connection up on.
+    #[tokio::test]
+    async fn an_idle_chat_is_answered_with_its_transcript_alone() {
+        let (_worktrees, state) = state_with_a_live_turn().await;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(
+            send_session_snapshot(&state, "s1", Some(ClientSurface::Web), &tx)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(frame(&mut rx)["type"], "session_loaded");
+        assert!(rx.try_recv().is_err(), "nothing to catch up on");
     }
 }
