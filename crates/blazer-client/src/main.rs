@@ -30,6 +30,7 @@ mod update;
 
 mod agents_proto;
 mod host;
+mod memory_dirs;
 mod run;
 mod agents_cli;
 mod mcp_stdio;

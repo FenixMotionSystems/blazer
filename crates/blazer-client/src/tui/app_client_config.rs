@@ -669,7 +669,7 @@ mod prompt_profile_tests {
     #[test]
     fn the_prompt_carries_no_relay_paragraph() {
         let prompt =
-            build_system_prompt_with_workspace(&App::current_prompt_profile(), None);
+            blazer_common::build_system_prompt_with_workspace(&App::current_prompt_profile(), None);
         assert!(
             !prompt.contains("LLM relay"),
             "the model must not be told about the relay:\n{prompt}"
