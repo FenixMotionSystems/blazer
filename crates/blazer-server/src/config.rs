@@ -2820,10 +2820,9 @@ apiKey = "sk-from-options"
     ///
     /// Takes the crate-wide env lock and an `EnvOverride` that restores the
     /// variable on drop, both from `backend::tests`. Not a local pair: the
-    /// backend's own tests redirect the same store through `BLAZER_AUTH_FILE`,
-    /// and `default_auth_store_path` reads `CODEX_AUTH_FILE` first — so a
-    /// second lock would be no lock, and forgetting the restore would point
-    /// every later test at this scratch file.
+    /// backend's own tests redirect the same store through `BLAZER_AUTH_FILE`
+    /// — so a second lock would be no lock, and forgetting the restore would
+    /// point every later test at this scratch file.
     fn scratch_chatgpt_store(
         name: &str,
         account_id: Option<&str>,
@@ -2840,7 +2839,7 @@ apiKey = "sk-from-options"
 // Removed from this history: it came from another project and was rewritten later.
         ));
         let _ = std::fs::remove_file(&path);
-        let override_guard = crate::backend::tests::EnvOverride::set("CODEX_AUTH_FILE", &path);
+        let override_guard = crate::backend::tests::EnvOverride::set("BLAZER_AUTH_FILE", &path);
         let mut store = blazer_common::auth::AuthStore::default();
         store.set_oauth_token(
             "server",

@@ -12,9 +12,8 @@ This is a common shape for local-first tools: config is data-driven, and secrets
 
 The credential store is loaded from:
 
-1. `CODEX_AUTH_FILE`
-2. `BLAZER_AUTH_FILE`
-3. `~/.blazer/auth.json`
+1. `BLAZER_AUTH_FILE`
+2. `~/.blazer/auth.json`
 
 If the file does not exist, Blazer treats it as empty.
 
