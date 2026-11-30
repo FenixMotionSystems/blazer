@@ -4317,18 +4317,18 @@ async fn handle_client_message(
                     ),
                 })
                 .await;
-            // Registering this handle dropped the previous one's host_tx. The
-            // agent behind it survives that now (a closed host channel is no
-            // longer read as a cancellation), but a session being re-registered
-            // while its agent is still live means something reconnected or
-            // double-sent, and that used to silently kill turns — so say so.
+            // Registering this handle cancelled the previous one (see
+            // `SessionManager::insert`): one conversation, one generation, even
+            // if something reconnected or double-sent. A handle that is still
+            // registered when a turn ends is removed by the forwarding task, so
+            // one coming back here means a turn arrived for a session that was
+            // still answering — worth a line, since until 30-11 it left both
+            // running on the provider and neither was cancelled.
             if let Some(previous) = displaced {
-                if !previous.cancel.is_cancelled() {
-                    tracing::warn!(
-                        session_id = %previous.session_id,
-                        "re-registered a session whose agent was still live"
-                    );
-                }
+                tracing::warn!(
+                    session_id = %previous.session_id,
+                    "a turn was registered while the previous generation was still live; it has been cancelled"
+                );
             }
             // Server-hosted core: give knowledge_search direct RAG access for this project.
             if let Some(engine) = crate::agentes::rag_engine_for(&state).await {
@@ -5885,5 +5885,41 @@ mod reopen_catchup_tests {
 
         assert_eq!(frame(&mut rx)["type"], "session_loaded");
         assert!(rx.try_recv().is_err(), "nothing to catch up on");
+    }
+
+    /// Reopening a session is not a new turn. It moves the run's stream to the
+    /// new connection (`live_sinks`) and has to leave the generation alone:
+    /// cancelling it here would make every F5 kill the answer it came back for.
+    #[tokio::test]
+    async fn reopening_a_session_leaves_its_live_turn_running() {
+        let (_worktrees, state) = state_with_a_live_turn().await;
+        let (injection_tx, _injection_rx) = mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        state
+            .session_manager
+            .insert(blazer_core::session_manager::AgentHandle {
+                injection_tx,
+                cancel: cancel.clone(),
+                session_id: "s1".into(),
+                host_tx: None,
+                client_executes_tools: false,
+                forward_tool_tx: None,
+                built_with: (String::new(), String::new(), 0),
+                injection_box: Default::default(),
+            })
+            .await;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(
+            send_session_snapshot(&state, "s1", Some(ClientSurface::Web), &tx)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(frame(&mut rx)["type"], "session_loaded");
+        assert!(
+            !cancel.is_cancelled(),
+            "reopening the session cancelled the run it reopened"
+        );
     }
 }
