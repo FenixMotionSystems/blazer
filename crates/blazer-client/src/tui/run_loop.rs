@@ -697,7 +697,6 @@ where
                         "server" => match app.refresh_server_backend_state() {
                             Ok(_) => {
                                 app.refresh_sync_folders().await;
-                                app.fetch_memory_index().await;
                                 AppStatus::Ready
                             }
                             Err(error) => AppStatus::Error(
