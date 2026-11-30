@@ -205,7 +205,7 @@ use blazer_common::{
     store_provider_api_key,
 };
 use blazer_common::{
-    build_memory_prompt_with_options, build_system_prompt_with_workspace, ChatMessage,
+    build_memory_prompt_with_options, build_system_prompt_with_options, ChatMessage,
     ClientMessage, MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile,
     PromptWorkload, Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus,
     ToolType,
@@ -1974,9 +1974,15 @@ impl App {
             .join("memory");
         let _ = std::fs::create_dir_all(&workspace_memory_dir);
 
-        let base_system_prompt = build_system_prompt_with_workspace(
+        // Without memory: the instructions and the notes index ride on the
+        // memory block below, which is frozen per session so a note saved
+        // mid-conversation does not move the head of the cached prefix. Asking
+        // for them here as well sent `AGENTS.md` to the model twice, and only
+        // the block's copy obeyed the `~/.claude/CLAUDE.md` switch.
+        let base_system_prompt = build_system_prompt_with_options(
             &Self::current_prompt_profile(),
             Some(workspace_dir.as_path()),
+            false,
         );
 
         // Build memory prompt from all memory roots

@@ -874,12 +874,7 @@ mod tests {
 
     use super::*;
     use std::fs;
-    use std::sync::Mutex;
     use tempfile::TempDir;
-
-    /// Tests that mutate `$HOME` must serialize on this lock, otherwise
-    /// parallel cargo test threads stomp on each other's environment.
-    static HOME_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn h1_extracted_from_first_heading() {
@@ -978,16 +973,9 @@ mod tests {
 
     #[tokio::test]
     async fn memory_save_writes_to_user_scope() {
-        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = TempDir::new().unwrap();
-        let fake_home = dir.path().join("home");
+        let home = crate::test_support::home_guard();
+        let fake_home = home.path().to_path_buf();
         fs::create_dir_all(&fake_home).unwrap();
-
-        let prev_home = std::env::var_os("HOME");
-        // SAFETY: HOME_LOCK serializes all HOME mutations in this test module.
-        unsafe {
-            std::env::set_var("HOME", &fake_home);
-        }
 
         let manifest = serde_json::json!({}).to_string();
         let args = serde_json::json!({
@@ -996,13 +984,6 @@ mod tests {
             "content": "# User Prefs\n\nLikes Rust.\n",
         });
         let result = memory_save(&args, Some(&manifest)).await;
-
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
 
         let msg = result.expect("memory_save user should succeed");
         let written = fake_home.join(".blazer").join("prefs.md");
@@ -1094,28 +1075,15 @@ mod tests {
 
     #[tokio::test]
     async fn memory_index_lists_user_scope() {
-        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = TempDir::new().unwrap();
-        let fake_home = dir.path().join("home");
+        let home = crate::test_support::home_guard();
+        let fake_home = home.path().to_path_buf();
         let user_dir = fake_home.join(".blazer");
         fs::create_dir_all(&user_dir).unwrap();
         fs::write(user_dir.join("prefs.md"), "# User Prefs\n\nFoo.").unwrap();
 
-        let prev_home = std::env::var_os("HOME");
-        unsafe {
-            std::env::set_var("HOME", &fake_home);
-        }
-
         let manifest = serde_json::json!({}).to_string();
         let args = serde_json::json!({ "scope": "user" });
         let result = memory_index(&args, Some(&manifest)).await;
-
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
 
         let json_str = result.expect("memory_index user should succeed");
         let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
