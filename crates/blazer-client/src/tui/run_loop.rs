@@ -823,6 +823,9 @@ where
         if app.poll_models_inbox() {
             needs_redraw = true;
         }
+        if app.poll_selector_inbox() {
+            needs_redraw = true;
+        }
         if app.tick_price_refresh() {
             needs_redraw = true;
         }

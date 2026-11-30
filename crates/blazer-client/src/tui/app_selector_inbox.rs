@@ -1,0 +1,374 @@
+//! What a selector asked the server for, settled on the UI thread.
+//!
+//! Choosing a provider in `/provider`, listing its models, adding or removing
+//! one, all of it used to run inside `block_in_place` + `block_on` on the
+//! thread that draws the screen: pressing Enter froze the whole TUI until the
+//! server answered, which on aura was a couple of seconds (reported 30-11).
+//! Same shape as `/remote take`, fixed in lote 1 (`fix/remote-take-async`).
+//!
+//! The request now runs on the runtime and leaves a [`SelectorOutcome`] here.
+//! `poll_selector_inbox` drains it once a frame and only then touches `self`,
+//! because the side effects (the cached backend state, the picker, the
+//! transcript) need `&mut App`.
+
+use super::*;
+
+/// One finished selector round trip: the answer, and what to do with it.
+pub(super) enum SelectorOutcome {
+    /// The app learned something worth keeping: the state to cache and the
+    /// sentence to say, both already built (the request knew the language).
+    Settled {
+        state: Option<ServerBackendStateView>,
+        /// Remember the server's selection in `client.toml`, as the picker
+        /// always did when it wrote one.
+        remember_selection: bool,
+        close_modal: bool,
+        message: String,
+    },
+    /// `/models` against the server: open the picker with this provider's
+    /// models.
+    ServerModelPicker {
+        state: ServerBackendStateView,
+        provider_id: String,
+    },
+    /// `/models` against a direct endpoint: open the picker with its models,
+    /// and write down the context sizes the endpoint declared on the way.
+    DirectModelPicker {
+        title: String,
+        subtitle: String,
+        models: Vec<String>,
+        current: Option<String>,
+        contexts: std::collections::BTreeMap<String, u32>,
+    },
+}
+
+impl App {
+    /// Run one selector round trip on the runtime and leave its outcome in the
+    /// inbox. Without a runtime (a unit test calling a picker directly) there
+    /// is nothing to run it on: the caller has already told the person it is
+    /// working, and the answer simply never arrives, which is exactly what a
+    /// test that does not drive the loop wants.
+    pub(super) fn spawn_selector<F>(&self, task: F)
+    where
+        F: std::future::Future<Output = SelectorOutcome> + Send + 'static,
+    {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let inbox = std::sync::Arc::clone(&self.selector_inbox);
+        handle.spawn(async move {
+            let outcome = task.await;
+            if let Ok(mut queue) = inbox.lock() {
+                queue.push(outcome);
+            }
+        });
+    }
+
+    /// Drain everything a selector finished since the last frame. Returns
+    /// whether anything was applied, so the caller redraws only then.
+    pub(super) fn poll_selector_inbox(&mut self) -> bool {
+        let finished = match self.selector_inbox.lock() {
+            Ok(mut queue) if !queue.is_empty() => std::mem::take(&mut *queue),
+            _ => return false,
+        };
+        for outcome in finished {
+            self.settle_selector_outcome(outcome);
+        }
+        true
+    }
+
+    fn settle_selector_outcome(&mut self, outcome: SelectorOutcome) {
+        match outcome {
+            SelectorOutcome::Settled {
+                state,
+                remember_selection,
+                close_modal,
+                message,
+            } => {
+                if let Some(state) = state {
+                    self.update_server_backend_cache(state.clone());
+                    if remember_selection {
+                        let _ = self.remember_server_backend_selection(
+                            &state.active_provider_id,
+                            state.active_model.as_deref(),
+                        );
+                    }
+                }
+                if close_modal {
+                    self.close_modal();
+                }
+                self.push_system_message(message);
+            }
+            SelectorOutcome::ServerModelPicker { state, provider_id } => {
+                self.update_server_backend_cache(state.clone());
+                let Some(provider) = state
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == provider_id)
+                else {
+                    self.push_system_message(i18n::t_simple(
+                        &self.lang,
+                        "model-picker-active-provider-not-found",
+                    ));
+                    return;
+                };
+                let kind = provider_kind_label(&provider.provider).to_string();
+                let title = i18n::t(
+                    &self.lang,
+                    "model-picker-server-models-title",
+                    &[("provider", &kind)],
+                )
+                .to_string();
+                let subtitle = i18n::t(
+                    &self.lang,
+                    "model-picker-server-subtitle",
+                    &[
+                        ("url", &self.resolved_server_url_snapshot()),
+                        ("provider", &kind),
+                    ],
+                )
+                .to_string();
+                // The session's own model, else the provider's: the list marks
+                // what the next turn will send, not the server's default.
+                let current = self.session_model_pair().0.or_else(|| {
+                    self.server_backend_state
+                        .as_ref()
+                        .and_then(|state| state.active_model.clone())
+                });
+                let message = self.open_model_picker_modal(
+                    title,
+                    subtitle,
+                    provider.models.clone(),
+                    current,
+                );
+                self.push_system_message(message);
+            }
+            SelectorOutcome::DirectModelPicker {
+                title,
+                subtitle,
+                models,
+                current,
+                contexts,
+            } => {
+                self.record_declared_contexts(&contexts);
+                let message = self.open_model_picker_modal(title, subtitle, models, current);
+                self.push_system_message(message);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> ServerBackendStateView {
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": "aura",
+            "activeProviderLabel": "Aura",
+            "activeModel": "inkling-2-mini",
+            "providers": [
+                {
+                    "id": "aura", "label": "Aura", "provider": "custom",
+                    "baseUrl": "http://server:8181",
+                    "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini", "inkling-2-large"],
+                    "contextSize": 350000, "configured": true,
+                },
+                {
+                    "id": "opencode-go", "label": "OpenCode Go", "provider": "openai",
+                    "baseUrl": "https://opencode.ai",
+                    "activeModel": "deepseek-v4.1-flash",
+                    "models": ["deepseek-v4.1-flash"],
+                    "contextSize": 1048576, "configured": true,
+                }
+            ],
+        }))
+        .expect("the server's answer parses")
+    }
+
+    fn session_on(app: &mut App, provider: &str, model: &str) {
+        app.active_session_mut().unwrap().provider_id = Some(provider.into());
+        app.active_session_mut().unwrap().model = Some(model.into());
+    }
+
+    fn last_message(app: &App) -> String {
+        app.active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default()
+    }
+
+    /// The write ran on the runtime; the UI thread applies it, once, when it
+    /// drains the inbox.
+    #[test]
+    fn a_finished_server_write_is_applied_on_the_ui_thread() {
+        let mut app = App::default();
+        app.open_provider_picker();
+        app.selector_inbox.lock().unwrap().push(SelectorOutcome::Settled {
+            state: Some(state()),
+            remember_selection: false,
+            close_modal: true,
+            message: "guardado en el servidor".into(),
+        });
+
+        assert!(app.poll_selector_inbox(), "the answer is drained");
+        assert_eq!(last_message(&app), "guardado en el servidor");
+        assert!(
+            matches!(app.modal, None),
+            "the picker closes once the answer is in"
+        );
+        assert_eq!(
+            app.server_backend_state
+                .as_ref()
+                .map(|state| state.active_model.clone()),
+            Some(Some("inkling-2-mini".into())),
+            "the cached backend state is what the header reads next"
+        );
+        assert!(!app.poll_selector_inbox(), "an empty inbox changes nothing");
+    }
+
+    /// `/models` on the server: the list arrives later and opens the picker
+    /// with the session's model highlighted, not the server's default.
+    #[test]
+    fn the_models_answer_opens_the_picker_on_the_sessions_model() {
+        let mut app = App::default();
+        session_on(&mut app, "opencode-go", "deepseek-v4.1-flash");
+        app.selector_inbox
+            .lock()
+            .unwrap()
+            .push(SelectorOutcome::ServerModelPicker {
+                state: state(),
+                provider_id: "opencode-go".into(),
+            });
+
+        assert!(app.poll_selector_inbox());
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("/models must have opened with the server's answer");
+        };
+        assert_eq!(modal.all_models, vec!["deepseek-v4.1-flash".to_string()]);
+        assert_eq!(
+            modal.all_models.get(modal.selected).map(String::as_str),
+            Some("deepseek-v4.1-flash"),
+            "the session's model is the highlighted row"
+        );
+    }
+
+    /// [ACTIVO] is the provider the session is on. It used to be the server's
+    /// default, so a session live on another provider saw the wrong row marked
+    /// (reported 30-11, session on opencode-go while the server ran aura).
+    #[test]
+    fn the_provider_list_marks_the_sessions_provider_not_the_servers_default() {
+        let mut app = App::default();
+        app.connection_snapshot = crate::tui::models::BlazerClientTomlConnection {
+            mode: Some("server".into()),
+            server_url: Some("http://server:8181".into()),
+            ..Default::default()
+        };
+        app.update_server_backend_cache(state());
+        session_on(&mut app, "opencode-go", "deepseek-v4.1-flash");
+
+        app.open_provider_picker();
+        let Some(AppModal::ProviderPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker opens from the cached state");
+        };
+        let marked: Vec<(&str, bool)> = modal
+            .entries
+            .iter()
+            .filter(|entry| entry.provider_id != "chatgpt")
+            .map(|entry| (entry.provider_id.as_str(), entry.current))
+            .collect();
+        assert!(
+            marked.contains(&("opencode-go", true)),
+            "the session's provider carries [ACTIVO]: {marked:?}"
+        );
+        assert!(
+            marked.contains(&("aura", false)),
+            "the server's default does not: {marked:?}"
+        );
+    }
+
+    /// The whole point of lote 1's pattern, applied to the selectors: Enter on
+    /// a picker must never wait for the server on the thread that draws.
+    #[test]
+    fn no_selector_action_waits_on_the_server() {
+        let picker = include_str!("app_provider_picker.rs");
+        let models = include_str!("app_model_picker.rs");
+        let commands = include_str!("commands.rs");
+
+        let body_of = |source: &'static str, start: &str, end: &str| -> &'static str {
+            let from = source
+                .find(start)
+                .unwrap_or_else(|| panic!("{start} is in the file"));
+            let rest = &source[from..];
+            let to = rest
+                .find(end)
+                .unwrap_or_else(|| panic!("{end} follows {start}"));
+            &rest[..to]
+        };
+
+        for (name, body) in [
+            (
+                "confirm_api_key_step",
+                body_of(picker, "pub(super) async fn confirm_api_key_step", "pub(super) fn open_provider_custom_modal"),
+            ),
+            (
+                "provider_custom_save",
+                body_of(picker, "pub(super) fn provider_custom_save", "pub(super) async fn update_server_backend_api_key"),
+            ),
+            (
+                "disconnect_provider_from_picker",
+                body_of(picker, "async fn disconnect_provider_from_picker", "pub(super) fn open_provider_picker"),
+            ),
+            (
+                "open_model_picker",
+                body_of(models, "pub(super) fn open_model_picker", "pub(super) fn move_model_picker_selection"),
+            ),
+        ] {
+            assert!(
+                !body.contains("block_on") && !body.contains("block_in_place"),
+                "{name} still waits on the server with the UI thread blocked"
+            );
+            assert!(
+                body.contains("spawn_selector"),
+                "{name} must leave its round trip to `spawn_selector`"
+            );
+        }
+
+        // The functions those arms call are the ones that used to hold the
+        // keyboard: they must be `async` so the loop can await them off the UI
+        // thread, and nothing in them may block.
+        let backend = include_str!("app_server_backend.rs");
+        for (file, name) in [
+            (backend, "select_server_backend"),
+            (backend, "refresh_server_backend_models"),
+            (picker, "update_server_backend_api_key"),
+            (picker, "remove_server_provider"),
+            (picker, "add_server_provider"),
+        ] {
+            assert!(
+                file.contains(&format!("pub(super) async fn {name}")),
+                "{name} still blocks the UI thread"
+            );
+        }
+
+        // And the command arms that write through them hand the round trip to
+        // the inbox instead of waiting for it.
+        for (name, marker, before, after) in [
+            ("/provider models", r#"("server", Some("models"))"#, 0, 3000),
+            ("/provider api-key", "provider-api-key-saving-server", 3400, 0),
+            ("/provider add", "provider-adding-on-server", 2400, 0),
+        ] {
+            let from = commands.find(marker).expect("the arm is in the file");
+            let window = &commands[from.saturating_sub(before)..(from + after).min(commands.len())];
+            assert!(
+                !window.contains("block_in_place") && !window.contains("block_on"),
+                "{name} still waits for the server on the UI thread"
+            );
+            assert!(
+                window.contains("spawn_selector"),
+                "{name} must leave its round trip to `spawn_selector`"
+            );
+        }
+    }
+}

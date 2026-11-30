@@ -1,5 +1,6 @@
 use super::list_filter::{edit_filter, show_first_match, FilterEdit};
 use super::*;
+use super::app_selector_inbox::SelectorOutcome;
 
 use super::text_utils::prev_char_boundary;
 use blazer_common::llm::load_direct_provider_catalog;
@@ -376,24 +377,45 @@ impl App {
 
         let msg = match source {
             ProviderPickerSource::Server => {
+                // Off the UI thread: this used to POST while the keyboard was
+                // blocked, so a slow server froze the picker.
                 let server_url = self.resolved_server_url_snapshot();
-                match Self::remove_server_provider(&server_url, &provider_id) {
-                    Ok(updated) => {
-                        self.update_server_backend_cache(updated.clone());
-                        i18n::t(
-                            &self.lang,
-                            "provider-disconnected-from-server",
-                            &[("label", &label)],
-                        )
-                        .to_string()
-                    }
-                    Err(error) => i18n::t(
-                        &self.lang,
-                        "provider-disconnect-error",
-                        &[("label", &label), ("error", &error)],
-                    )
-                    .to_string(),
-                }
+                let lang = self.lang.clone();
+                let removing = provider_id.clone();
+                let row_label = label.clone();
+                self.spawn_selector(async move {
+                    let message = match Self::remove_server_provider(&server_url, &removing).await {
+                        Ok(updated) => SelectorOutcome::Settled {
+                            state: Some(updated),
+                            remember_selection: false,
+                            close_modal: false,
+                            message: i18n::t(
+                                &lang,
+                                "provider-disconnected-from-server",
+                                &[("label", &row_label)],
+                            )
+                            .to_string(),
+                        },
+                        Err(error) => SelectorOutcome::Settled {
+                            state: None,
+                            remember_selection: false,
+                            close_modal: false,
+                            message: i18n::t(
+                                &lang,
+                                "provider-disconnect-error",
+                                &[("label", &row_label), ("error", &error)],
+                            )
+                            .to_string(),
+                        },
+                    };
+                    message
+                });
+                i18n::t(
+                    &self.lang,
+                    "provider-removing-on-server",
+                    &[("label", &label)],
+                )
+                .to_string()
             }
             ProviderPickerSource::Direct => {
                 let auth_namespace = self
@@ -504,45 +526,73 @@ impl App {
 
         let msg = match step.source {
             ProviderPickerSource::Server => {
+                // Two round trips (the key, then the switch), both off the UI
+                // thread: this is the Enter that used to freeze the TUI for a
+                // couple of seconds on aura (30-11).
                 let server_url = self.resolved_server_url_snapshot();
-                match Self::update_server_backend_api_key(&server_url, &provider_id, &api_key) {
-                    Ok(()) => match Self::select_server_backend(&server_url, &provider_id, None) {
-                        Ok(updated) => {
-                            self.update_server_backend_cache(updated.clone());
-                            let _ = self.remember_server_backend_selection(
-                                &updated.active_provider_id,
-                                updated.active_model.as_deref(),
-                            );
-                            self.close_modal();
-                            let display_name = Self::server_provider_display_name(&updated);
-                            let model = updated.active_model.unwrap_or_else(|| "—".into());
-                            i18n::t(
-                                &self.lang,
-                                "provider-api-key-saved-server-with-model",
-                                &[("provider", &display_name), ("model", &model)],
-                            )
-                            .to_string()
-                        }
-                        Err(error) => {
-                            self.close_modal();
-                            i18n::t(
-                                &self.lang,
-                                "provider-api-key-saved-but-select-error",
+                let lang = self.lang.clone();
+                let target = provider_id.clone();
+                let key = api_key.clone();
+                self.spawn_selector(async move {
+                    let outcome = match Self::update_server_backend_api_key(
+                        &server_url,
+                        &target,
+                        &key,
+                    )
+                    .await
+                    {
+                        Ok(()) => match Self::select_server_backend(&server_url, &target, None).await
+                        {
+                            Ok(updated) => {
+                                let display_name = Self::server_provider_display_name(&updated);
+                                let model = updated
+                                    .active_model
+                                    .clone()
+                                    .unwrap_or_else(|| "—".into());
+                                SelectorOutcome::Settled {
+                                    state: Some(updated),
+                                    remember_selection: true,
+                                    close_modal: true,
+                                    message: i18n::t(
+                                        &lang,
+                                        "provider-api-key-saved-server-with-model",
+                                        &[("provider", &display_name), ("model", &model)],
+                                    )
+                                    .to_string(),
+                                }
+                            }
+                            Err(error) => SelectorOutcome::Settled {
+                                state: None,
+                                remember_selection: false,
+                                close_modal: true,
+                                message: i18n::t(
+                                    &lang,
+                                    "provider-api-key-saved-but-select-error",
+                                    &[("error", &error)],
+                                )
+                                .to_string(),
+                            },
+                        },
+                        Err(error) => SelectorOutcome::Settled {
+                            state: None,
+                            remember_selection: false,
+                            close_modal: true,
+                            message: i18n::t(
+                                &lang,
+                                "provider-api-key-save-error-server",
                                 &[("error", &error)],
                             )
-                            .to_string()
-                        }
-                    },
-                    Err(error) => {
-                        self.close_modal();
-                        i18n::t(
-                            &self.lang,
-                            "provider-api-key-save-error-server",
-                            &[("error", &error)],
-                        )
-                        .to_string()
-                    }
-                }
+                            .to_string(),
+                        },
+                    };
+                    outcome
+                });
+                i18n::t(
+                    &self.lang,
+                    "provider-api-key-saving-server",
+                    &[("provider", &provider_id)],
+                )
+                .to_string()
             }
             ProviderPickerSource::Direct => {
                 let auth_namespace = self
@@ -574,32 +624,37 @@ impl App {
             }
             ProviderPickerSource::ServerAddable => {
                 let server_url = self.resolved_server_url_snapshot();
-                match Self::add_server_provider(&server_url, &step, &api_key) {
-                    Ok(()) => {
-                        self.close_modal();
-                        if let Ok(updated) = self.refresh_server_backend_state() {
-                            let _ = self.remember_server_backend_selection(
-                                &updated.active_provider_id,
-                                updated.active_model.as_deref(),
-                            );
+                let lang = self.lang.clone();
+                let key = api_key.clone();
+                let target = provider_id.clone();
+                self.spawn_selector(async move {
+                    match Self::add_server_provider(&server_url, &step, &key).await {
+                        Ok(()) => {
+                            let state =
+                                Self::fetch_server_backend_state_async(&server_url).await.ok();
+                            SelectorOutcome::Settled {
+                                state,
+                                remember_selection: true,
+                                close_modal: true,
+                                message: i18n::t(
+                                    &lang,
+                                    "provider-added-server",
+                                    &[("provider", &target)],
+                                )
+                                .to_string(),
+                            }
                         }
-                        i18n::t(
-                            &self.lang,
-                            "provider-added-server",
-                            &[("provider", &provider_id)],
-                        )
-                        .to_string()
+                        Err(error) => SelectorOutcome::Settled {
+                            state: None,
+                            remember_selection: false,
+                            close_modal: true,
+                            message: i18n::t(&lang, "provider-add-error-server", &[("error", &error)])
+                                .to_string(),
+                        },
                     }
-                    Err(error) => {
-                        self.close_modal();
-                        i18n::t(
-                            &self.lang,
-                            "provider-add-error-server",
-                            &[("error", &error)],
-                        )
-                        .to_string()
-                    }
-                }
+                });
+                i18n::t(&self.lang, "provider-adding-on-server", &[("provider", &provider_id)])
+                    .to_string()
             }
             // Never reaches these: picking it opens the link flow, which
             // returns before any key handling.
@@ -839,39 +894,44 @@ impl App {
             ""
         };
         let server_url = self.resolved_server_url_snapshot();
-        match Self::add_server_provider(&server_url, &step, api_key_for_request) {
-            Ok(()) => {
-                self.close_modal();
-                if let Ok(updated) = self.refresh_server_backend_state() {
-                    self.update_server_backend_cache(updated.clone());
-                    let _ = self.remember_server_backend_selection(
-                        &updated.active_provider_id,
-                        updated.active_model.as_deref(),
-                    );
-                }
-                self.push_system_message(i18n::t(
-                    &self.lang,
-                    "provider-custom-added-activated",
-                    &[("id", &provider_id), ("url", &base_url), ("model", &model)],
-                ));
-            }
-            Err(error) => {
-                if let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() {
-                    modal.error = Some(
-                        i18n::t(
-                            &self.lang,
-                            "provider-custom-save-error",
-                            &[("error", &error)],
+        let lang = self.lang.clone();
+        let key = api_key_for_request.to_string();
+        let added_id = provider_id.clone();
+        let added_base = base_url.clone();
+        let added_model = model.clone();
+        self.spawn_selector(async move {
+            match Self::add_server_provider(&server_url, &step, &key).await {
+                Ok(()) => {
+                    let state = Self::fetch_server_backend_state_async(&server_url).await.ok();
+                    SelectorOutcome::Settled {
+                        state,
+                        remember_selection: true,
+                        close_modal: true,
+                        message: i18n::t(
+                            &lang,
+                            "provider-custom-added-activated",
+                            &[
+                                ("id", &added_id),
+                                ("url", &added_base),
+                                ("model", &added_model),
+                            ],
                         )
                         .to_string(),
-                    );
+                    }
                 }
+                Err(error) => SelectorOutcome::Settled {
+                    state: None,
+                    remember_selection: false,
+                    close_modal: false,
+                    message: i18n::t(&lang, "provider-custom-save-error", &[("error", &error)])
+                        .to_string(),
+                },
             }
-        }
+        });
         true
     }
 
-    pub(super) fn update_server_backend_api_key(
+    pub(super) async fn update_server_backend_api_key(
         server_url: &str,
         provider_id: &str,
         api_key: &str,
@@ -879,67 +939,57 @@ impl App {
         let base = Self::server_http_base_url(server_url);
         let provider_id = provider_id.trim().to_string();
         let api_key = api_key.trim().to_string();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async move {
-                let payload = serde_json::json!({
-                    "providerId": provider_id,
-                    "apiKey": api_key,
-                    "apiKeyEnv": if api_key.is_empty() { Some("") } else { None },
-                });
-                let res = Self::server_http_client()
-                    .post(format!("{}/api/backend/update", base))
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let status = res.status();
-                let text = res.text().await.map_err(|e| e.to_string())?;
-                if !status.is_success() {
-                    return Err(Self::server_response_error(status, &text));
-                }
-                let value =
-                    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())?;
-                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-                    return Err(error.to_string());
-                }
-                Ok(())
-            })
-        })
+        let payload = serde_json::json!({
+            "providerId": provider_id,
+            "apiKey": api_key,
+            "apiKeyEnv": if api_key.is_empty() { Some("") } else { None },
+        });
+        let res = Self::server_http_client()
+            .post(format!("{}/api/backend/update", base))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(Self::server_response_error(status, &text));
+        }
+        let value = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
+        }
+        Ok(())
     }
 
-    pub(super) fn remove_server_provider(
+    pub(super) async fn remove_server_provider(
         server_url: &str,
         provider_id: &str,
     ) -> std::result::Result<ServerBackendStateView, String> {
         let base = Self::server_http_base_url(server_url);
         let provider_id = provider_id.trim().to_string();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async move {
-                let payload = serde_json::json!({
-                    "id": provider_id,
-                });
-                let res = Self::server_http_client()
-                    .post(format!("{}/api/backend/remove-provider", base))
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let status = res.status();
-                let text = res.text().await.map_err(|e| e.to_string())?;
-                if !status.is_success() {
-                    return Err(Self::server_response_error(status, &text));
-                }
-                let value =
-                    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())?;
-                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-                    return Err(error.to_string());
-                }
-                serde_json::from_value(value).map_err(|e| e.to_string())
-            })
-        })
+        let payload = serde_json::json!({
+            "id": provider_id,
+        });
+        let res = Self::server_http_client()
+            .post(format!("{}/api/backend/remove-provider", base))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(Self::server_response_error(status, &text));
+        }
+        let value = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
+        }
+        serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
-    pub(super) fn add_server_provider(
+    pub(super) async fn add_server_provider(
         server_url: &str,
         step: &ApiKeyStep,
         api_key: &str,
@@ -957,47 +1007,42 @@ impl App {
         let base_url = step.base_url.as_deref().unwrap_or("").trim().to_string();
         let model_name = step.model_name.as_deref().unwrap_or("").trim().to_string();
         let api_key_env = step.api_key_env.as_deref().unwrap_or("").trim().to_string();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async move {
-                let mut payload = serde_json::Map::new();
-                payload.insert("id".into(), serde_json::Value::String(provider_id));
-                if !label.is_empty() {
-                    payload.insert("label".into(), serde_json::Value::String(label));
-                }
-                if !provider_kind.is_empty() {
-                    payload.insert("provider".into(), serde_json::Value::String(provider_kind));
-                }
-                if !base_url.is_empty() {
-                    payload.insert("baseUrl".into(), serde_json::Value::String(base_url));
-                }
-                if !model_name.is_empty() {
-                    payload.insert("modelName".into(), serde_json::Value::String(model_name));
-                }
-                if !api_key.is_empty() {
-                    payload.insert("apiKey".into(), serde_json::Value::String(api_key));
-                }
-                if !api_key_env.is_empty() {
-                    payload.insert("apiKeyEnv".into(), serde_json::Value::String(api_key_env));
-                }
-                let res = Self::server_http_client()
-                    .post(format!("{}/api/backend/add-provider", base))
-                    .json(&serde_json::Value::Object(payload))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let status = res.status();
-                let text = res.text().await.map_err(|e| e.to_string())?;
-                if !status.is_success() {
-                    return Err(Self::server_response_error(status, &text));
-                }
-                let value =
-                    serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())?;
-                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-                    return Err(error.to_string());
-                }
-                Ok(())
-            })
-        })
+        let mut payload = serde_json::Map::new();
+        payload.insert("id".into(), serde_json::Value::String(provider_id));
+        if !label.is_empty() {
+            payload.insert("label".into(), serde_json::Value::String(label));
+        }
+        if !provider_kind.is_empty() {
+            payload.insert("provider".into(), serde_json::Value::String(provider_kind));
+        }
+        if !base_url.is_empty() {
+            payload.insert("baseUrl".into(), serde_json::Value::String(base_url));
+        }
+        if !model_name.is_empty() {
+            payload.insert("modelName".into(), serde_json::Value::String(model_name));
+        }
+        if !api_key.is_empty() {
+            payload.insert("apiKey".into(), serde_json::Value::String(api_key));
+        }
+        if !api_key_env.is_empty() {
+            payload.insert("apiKeyEnv".into(), serde_json::Value::String(api_key_env));
+        }
+        let res = Self::server_http_client()
+            .post(format!("{}/api/backend/add-provider", base))
+            .json(&serde_json::Value::Object(payload))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        let text = res.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(Self::server_response_error(status, &text));
+        }
+        let value = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
+        }
+        Ok(())
     }
 
     pub(super) fn open_provider_picker(&mut self) -> String {
@@ -1006,7 +1051,15 @@ impl App {
                 let server_url = self.resolved_server_url_snapshot();
                 match self.refresh_server_backend_state() {
                     Ok(state) => {
-                        let active = state.active_provider_id.clone();
+                        // [ACTIVO] is the provider THIS session is on, not the
+                        // server's default: after a session picked another one
+                        // the list marked the server's, and Enter on the row
+                        // already switched the session (reported 30-11 with a
+                        // session live on opencode-go and the server on aura).
+                        let active = self
+                            .session_model_pair()
+                            .1
+                            .unwrap_or_else(|| state.active_provider_id.clone());
                         let ocr_id = state.configured_ocr_provider_id.clone();
                         let is_hidden_ocr =
                             |id: &str| ocr_id.as_deref() == Some(id) && id != active.as_str();

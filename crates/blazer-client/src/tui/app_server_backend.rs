@@ -486,6 +486,25 @@ impl App {
         Self::fetch_server_backend_state_within(server_url, None)
     }
 
+    /// `fetch_server_backend_state` without blocking the calling thread — what
+    /// a selector uses after it finishes a write, so the picker never waits on
+    /// the round trip.
+    pub(super) async fn fetch_server_backend_state_async(
+        server_url: &str,
+    ) -> std::result::Result<ServerBackendStateView, String> {
+        use crate::server_agent::FetchError;
+        let lang = i18n::resolve_lang();
+        let had_token = Self::server_api_token().is_some();
+        crate::server_agent::fetch_state_async(&Self::server_http_client(), server_url, None)
+            .await
+            .map_err(|error| match error {
+                FetchError::Unauthorized => server_http_status_error(&lang, 401, had_token),
+                FetchError::Status(status) => server_http_status_error(&lang, status, had_token),
+                FetchError::Api(message) => message,
+                FetchError::Transport(message) => message,
+            })
+    }
+
     pub(super) fn fetch_server_backend_state_within(
         server_url: &str,
         timeout: Option<std::time::Duration>,
@@ -503,7 +522,10 @@ impl App {
         )
     }
 
-    pub(super) fn select_server_backend(
+    /// Point the server at `(provider, model)`. Async on purpose: this ran
+    /// inside `block_on` on the UI thread, and the picker that calls it froze
+    /// for as long as the server took to answer (30-11).
+    pub(super) async fn select_server_backend(
         server_url: &str,
         provider_id: &str,
         model_name: Option<&str>,
@@ -515,74 +537,69 @@ impl App {
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .map(str::to_string);
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async move {
-                let payload = serde_json::json!({
-                    "providerId": provider_id,
-                    "modelName": model_name,
-                });
-                let res = Self::server_http_client()
-                    .post(format!("{}/api/backend/select", base))
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !res.status().is_success() {
-                    let status_code = res.status().as_u16();
-                    return Err(server_http_status_error(
-                        &lang,
-                        status_code,
-                        Self::server_api_token().is_some(),
-                    ));
-                }
-                let value = res
-                    .json::<serde_json::Value>()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-                    return Err(error.to_string());
-                }
-                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
-            })
-        })
+        let payload = serde_json::json!({
+            "providerId": provider_id,
+            "modelName": model_name,
+        });
+        let res = Self::server_http_client()
+            .post(format!("{}/api/backend/select", base))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            let status_code = res.status().as_u16();
+            return Err(server_http_status_error(
+                &lang,
+                status_code,
+                Self::server_api_token().is_some(),
+            ));
+        }
+        let value = res
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
+        }
+        serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
     }
 
-    pub(super) fn refresh_server_backend_models(
+    /// Ask the server to re-read one provider's model list. Async: `/models`
+    /// and `/provider models` called the blocking version while the picker was
+    /// being opened on the UI thread.
+    pub(super) async fn refresh_server_backend_models(
         server_url: &str,
         provider_id: &str,
     ) -> std::result::Result<ServerBackendStateView, String> {
         let lang = i18n::resolve_lang();
         let base = Self::server_http_base_url(server_url);
         let provider_id = provider_id.trim().to_string();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async move {
-                let payload = serde_json::json!({
-                    "providerId": provider_id,
-                });
-                let res = Self::server_http_client()
-                    .post(format!("{}/api/backend/refresh-models", base))
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !res.status().is_success() {
-                    let status_code = res.status().as_u16();
-                    return Err(server_http_status_error(
-                        &lang,
-                        status_code,
-                        Self::server_api_token().is_some(),
-                    ));
-                }
-                let value = res
-                    .json::<serde_json::Value>()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-                    return Err(error.to_string());
-                }
-                serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
-            })
-        })
+        let payload = serde_json::json!({
+            "providerId": provider_id,
+        });
+        let res = Self::server_http_client()
+            .post(format!("{}/api/backend/refresh-models", base))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !res.status().is_success() {
+            let status_code = res.status().as_u16();
+            return Err(server_http_status_error(
+                &lang,
+                status_code,
+                Self::server_api_token().is_some(),
+            ));
+        }
+        let value = res
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
+        }
+        serde_json::from_value::<ServerBackendStateView>(value).map_err(|e| e.to_string())
     }
 
     pub(super) fn update_server_backend_routes(
@@ -870,7 +887,10 @@ impl App {
     pub(super) fn refresh_server_backend_state(
         &mut self,
     ) -> std::result::Result<ServerBackendStateView, String> {
-        if Self::resolved_connection_mode() != "server" {
+        // Snapshot-backed, like every other display/operational site: a
+        // sibling TUI writing `mode = "direct"` to the shared file must not
+        // make THIS process (still on server mode) drop its cache.
+        if self.resolved_connection_mode_snapshot() != "server" {
             self.clear_server_backend_cache();
             return Err(i18n::t_simple(&self.lang, "server-direct-mode-active").to_string());
         }
@@ -879,7 +899,7 @@ impl App {
             if !self.refreshing_backend {
                 self.refreshing_backend = true;
                 let tx = tx.clone();
-                let server_url = Self::resolved_server_url();
+                let server_url = self.resolved_server_url_snapshot();
                 let lang = self.lang.clone();
 
                 // Read only. This used to POST /api/backend/select whenever the

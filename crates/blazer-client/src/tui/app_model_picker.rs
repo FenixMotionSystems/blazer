@@ -1,5 +1,6 @@
 use super::list_filter::{edit_filter, show_first_match, FilterEdit};
 use super::*;
+use super::app_selector_inbox::SelectorOutcome;
 
 use blazer_common::llm::{fetch_openai_compat_models_with_context, load_direct_provider_catalog};
 
@@ -68,13 +69,22 @@ impl App {
         let Ok(config) = self.active_provider_config_snapshot() else {
             return;
         };
-        let fetched = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(fetch_openai_compat_models_with_context(&config))
+        // Fire and forget on the runtime: `/provider <id>` in direct mode waits
+        // for this today, and the answer only fills gaps in a map.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let known = self.connection_snapshot.model_context_sizes.clone();
+        handle.spawn(async move {
+            if let Ok((_, contexts)) = fetch_openai_compat_models_with_context(&config).await {
+                for (model, window) in contexts {
+                    if known.contains_key(&model) {
+                        continue;
+                    }
+                    let _ = App::set_direct_model_context(&model, Some(window));
+                }
+            }
         });
-        if let Ok((_, contexts)) = fetched {
-            self.record_declared_contexts(&contexts);
-        }
     }
 
     pub(super) fn open_model_picker_modal(
@@ -110,145 +120,90 @@ impl App {
         i18n::t_simple(&self.lang, "model-picker-opened-hint").into()
     }
 
+    /// Open the model list for this turn's provider.
+    ///
+    /// Neither arm waits for the network on the UI thread any more: the list
+    /// is a round trip (the server's `refresh-models`, or the direct
+    /// endpoint's `/models`) and the picker used to make it while the screen
+    /// was frozen. The answer arrives through `poll_selector_inbox`, which
+    /// opens the dropdown.
     pub(super) fn open_model_picker(&mut self) -> String {
         match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
                 let server_url = self.resolved_server_url_snapshot();
-                let active_provider_id = self
-                    .server_backend_state
-                    .as_ref()
-                    .map(|state| state.active_provider_id.clone())
-                    .or_else(|| {
-                        self.refresh_server_backend_state()
-                            .ok()
-                            .map(|state| state.active_provider_id)
-                    });
-
-                match active_provider_id {
-                    Some(provider_id) => {
-                        let refreshed =
-                            Self::refresh_server_backend_models(&server_url, &provider_id);
-                        let state = match refreshed {
-                            Ok(state) => {
-                                self.update_server_backend_cache(state.clone());
-                                state
-                            }
-                            Err(refresh_error) => match self.refresh_server_backend_state() {
-                                Ok(state) => {
-                                    let picker_msg = if let Some(provider) = state
-                                        .providers
-                                        .iter()
-                                        .find(|provider| provider.id == state.active_provider_id)
-                                    {
-                                        let kind =
-                                            provider_kind_label(&provider.provider).to_string();
-                                        let title = i18n::t(
-                                            &self.lang,
-                                            "model-picker-server-models-title",
-                                            &[("provider", &kind)],
-                                        )
-                                        .to_string();
-                                        let subtitle = i18n::t(
-                                            &self.lang,
-                                            "model-picker-server-subtitle-cached",
-                                            &[("url", &server_url), ("provider", &kind)],
-                                        )
-                                        .to_string();
-                                        self.open_model_picker_modal(
-                                            title,
-                                            subtitle,
-                                            provider.models.clone(),
-                                            state.active_model.clone(),
-                                        )
-                                    } else {
-                                        i18n::t_simple(
-                                            &self.lang,
-                                            "model-picker-active-provider-not-found",
-                                        )
-                                        .to_string()
-                                    };
-                                    return i18n::t(
-                                        &self.lang,
-                                        "model-picker-refresh-error",
-                                        &[("msg", &picker_msg), ("error", &refresh_error)],
-                                    )
-                                    .to_string();
-                                }
-                                Err(snapshot_error) => {
-                                    return i18n::t(
-                                        &self.lang,
-                                        "model-picker-server-read-error",
-                                        &[("error", &snapshot_error), ("error2", &refresh_error)],
-                                    )
-                                    .to_string()
-                                }
-                            },
-                        };
-
-                        if let Some(provider) = state
-                            .providers
-                            .iter()
-                            .find(|provider| provider.id == state.active_provider_id)
-                        {
-                            let kind = provider_kind_label(&provider.provider).to_string();
-                            self.open_model_picker_modal(
-                                i18n::t(
-                                    &self.lang,
-                                    "model-picker-server-models-title",
-                                    &[("provider", &kind)],
-                                )
-                                .to_string(),
-                                i18n::t(
-                                    &self.lang,
-                                    "model-picker-server-subtitle",
-                                    &[("url", &server_url), ("provider", &kind)],
-                                )
-                                .to_string(),
-                                provider.models.clone(),
-                                state.active_model.clone(),
+                // The session's provider, not the server's default: the list
+                // being picked from is the one the next turn will name.
+                let provider_id = self.session_model_pair().1.or_else(|| {
+                    self.server_backend_state
+                        .as_ref()
+                        .map(|state| state.active_provider_id.clone())
+                });
+                let Some(provider_id) = provider_id else {
+                    return i18n::t_simple(&self.lang, "model-picker-no-active-provider").to_string();
+                };
+                let lang = self.lang.clone();
+                let announced = provider_id.clone();
+                self.spawn_selector(async move {
+                    let result = match Self::refresh_server_backend_models(&server_url, &provider_id)
+                        .await
+                    {
+                        Ok(state) => Ok(state),
+                        Err(_) => Self::fetch_server_backend_state_async(&server_url).await,
+                    };
+                    match result {
+                        Ok(state) => SelectorOutcome::ServerModelPicker { state, provider_id },
+                        Err(error) => SelectorOutcome::Settled {
+                            state: None,
+                            remember_selection: false,
+                            close_modal: false,
+                            message: i18n::t(
+                                &lang,
+                                "model-picker-fetch-models-error",
+                                &[("error", &error)],
                             )
-                        } else {
-                            i18n::t_simple(&self.lang, "model-picker-active-provider-not-found")
-                                .to_string()
-                        }
+                            .to_string(),
+                        },
                     }
-                    None => {
-                        i18n::t_simple(&self.lang, "model-picker-no-active-provider").to_string()
-                    }
-                }
+                });
+                i18n::t(
+                    &self.lang,
+                    "model-picker-server-fetching",
+                    &[("provider", &announced)],
+                )
+                .to_string()
             }
             _ => match self.active_provider_config_snapshot() {
                 Ok(provider_config) => {
-                    // `block_in_place` panics without a runtime; that is a
-                    // test calling the picker, not production, and a panic is
-                    // a worse answer than the same error the fetch would give.
-                    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                        return i18n::t(
-                            &self.lang,
-                            "model-picker-fetch-models-error",
-                            &[("error", &"no async runtime")],
-                        )
-                        .to_string();
-                    };
-                    match tokio::task::block_in_place(|| {
-                        runtime.block_on(fetch_openai_compat_models_with_context(&provider_config))
-                    }) {
-                        Ok((models, contexts)) => {
-                            self.record_declared_contexts(&contexts);
-                            self.open_model_picker_modal(
-                                i18n::t_simple(&self.lang, "model-picker-direct-title").to_string(),
-                                provider_config.base_url.clone(),
+                    let title =
+                        i18n::t_simple(&self.lang, "model-picker-direct-title").to_string();
+                    let base_url = provider_config.base_url.clone();
+                    let current = provider_config.model_name.clone();
+                    let lang = self.lang.clone();
+                    let announced = base_url.clone();
+                    self.spawn_selector(async move {
+                        match fetch_openai_compat_models_with_context(&provider_config).await {
+                            Ok((models, contexts)) => SelectorOutcome::DirectModelPicker {
+                                title,
+                                subtitle: base_url,
                                 models,
-                                provider_config.model_name.clone(),
-                            )
+                                current,
+                                contexts,
+                            },
+                            Err(error) => SelectorOutcome::Settled {
+                                state: None,
+                                remember_selection: false,
+                                close_modal: false,
+                                message: i18n::t(
+                                    &lang,
+                                    "model-picker-fetch-models-error",
+                                    &[("error", &error)],
+                                )
+                                .to_string(),
+                            },
                         }
-                        Err(error) => i18n::t(
-                            &self.lang,
-                            "model-picker-fetch-models-error",
-                            &[("error", &error)],
-                        )
-                        .to_string(),
-                    }
+                    });
+                    i18n::t(&self.lang, "model-picker-direct-fetching", &[("url", &announced)])
+                        .to_string()
                 }
                 Err(error) => i18n::t(
                     &self.lang,
