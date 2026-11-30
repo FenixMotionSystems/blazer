@@ -1410,8 +1410,12 @@ pub fn entries_shared() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
     // What the cache looked like when the list was built: its path (a different
     // HOME is a different list) and, when it exists, its length and mtime.
     type Seen = Option<(PathBuf, Option<(u64, std::time::SystemTime)>)>;
-    type Memo = Option<(Seen, std::sync::Arc<Vec<DirectProviderCatalogEntry>>)>;
-    static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(None);
+    type Slot = (Seen, std::sync::Arc<Vec<DirectProviderCatalogEntry>>);
+    /// One slot per home this process has seen — one in practice, more in the
+    /// test binaries, which point HOME at tempdirs. Same shape as the provider
+    /// catalogue cache beside it: the oldest slot goes past the cap.
+    static MEMO: std::sync::Mutex<Vec<Slot>> = std::sync::Mutex::new(Vec::new());
+    const SLOTS: usize = 8;
 
     let seen: Seen = cache_path().map(|path| {
         let stat = std::fs::metadata(&path)
@@ -1427,10 +1431,8 @@ pub fn entries_shared() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
     });
     {
         let memo = MEMO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((built, entries)) = memo.as_ref() {
-            if *built == seen {
-                return std::sync::Arc::clone(entries);
-            }
+        if let Some((_, entries)) = memo.iter().find(|(built, _)| *built == seen) {
+            return std::sync::Arc::clone(entries);
         }
     }
     // Built outside the lock: two threads racing on a cold cache both parse,
@@ -1442,7 +1444,11 @@ pub fn entries_shared() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
             .collect(),
     );
     let mut memo = MEMO.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *memo = Some((seen, std::sync::Arc::clone(&entries)));
+    memo.retain(|(built, _)| built != &seen);
+    memo.push((seen, std::sync::Arc::clone(&entries)));
+    while memo.len() > SLOTS {
+        memo.remove(0);
+    }
     entries
 }
 
@@ -1454,6 +1460,10 @@ mod tests {
     /// ~10 MB per workload: one parse, the same list for every caller.
     #[test]
     fn the_models_dev_layers_are_parsed_once_and_shared() {
+        // The same lock every test that redirects HOME takes: the parsed list
+        // is keyed by the cache file's path, so a parallel redirect would make
+        // the second call read (and key) a different file.
+        let _home_lock = crate::env::test_env::home_lock();
         // A home of its own, so the answer does not depend on whose machine
         // this runs on (no `~/.blazer/models.json` to find).
         struct HomeGuard(Option<std::ffi::OsString>);
