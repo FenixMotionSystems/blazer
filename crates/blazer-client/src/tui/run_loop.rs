@@ -1499,9 +1499,13 @@ where
                                             true,
                                         ) {
                                             if let Some(ws_tx) = app.server_ws_tx.clone() {
-                                                if let Ok(json) =
-                                                    serde_json::to_string(&ClientMessage::StopGeneration)
-                                                {
+                                                // It names the conversation in
+                                                // front: the server stops that
+                                                // one, never every one it runs.
+                                                let order = ClientMessage::StopGeneration {
+                                                    session_id: app.active_session_id.clone(),
+                                                };
+                                                if let Ok(json) = serde_json::to_string(&order) {
                                                     let _ = ws_tx.send(WsMessage::Text(json.into()));
                                                 }
                                             }

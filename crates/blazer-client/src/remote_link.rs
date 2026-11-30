@@ -626,7 +626,9 @@ mod tests {
             }
             let order = RemoteOwnerCommand::Order {
                 session_id: "s1".into(),
-                order: blazer_common::protocol::ClientMessage::StopGeneration,
+                order: blazer_common::protocol::ClientMessage::StopGeneration {
+                    session_id: Some("s1".into()),
+                },
             };
             socket
                 .send(Message::Text(
@@ -695,9 +697,11 @@ mod tests {
         assert!(matches!(
             command,
             RemoteOwnerCommand::Order {
-                order: blazer_common::protocol::ClientMessage::StopGeneration,
+                order: blazer_common::protocol::ClientMessage::StopGeneration {
+                    session_id: Some(ref id),
+                },
                 ..
-            }
+            } if id == "s1"
         ));
     }
 }

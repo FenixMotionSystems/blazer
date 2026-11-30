@@ -2507,8 +2507,23 @@ async fn handle_client_message(
             ));
         }
 
-        ClientMessage::StopGeneration => {
-            state.session_manager.cancel_all().await;
+        ClientMessage::StopGeneration { session_id } => {
+            // One conversation, and only the one named. A stop without it used
+            // to cancel every live generation on the server (2026-11-30), so it
+            // is refused here instead of quietly emptying the place.
+            if let Err(missing) = state
+                .session_manager
+                .cancel_generation(session_id.as_deref())
+                .await
+            {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
+                        message: missing.to_string(),
+                        session_id: String::new(),
+                    })?
+                    .into(),
+                ));
+            }
         }
 
         ClientMessage::SetPermissionMode { session_id, mode } => {

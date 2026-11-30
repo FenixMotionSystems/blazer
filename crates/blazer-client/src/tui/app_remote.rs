@@ -1559,7 +1559,20 @@ impl App {
                     self.remote_start_turn(&key, content, Vec::new()).await;
                 }
             }
-            ClientMessage::StopGeneration => {
+            ClientMessage::StopGeneration { session_id } => {
+                // A stop has to say which conversation it stops. Without one
+                // nothing is cut and the person is told why (2026-11-30).
+                if session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    self.push_system_message_to(
+                        &key,
+                        "stop_generation needs the conversation it stops: the order carried no session_id",
+                    );
+                    return;
+                }
                 self.switch_to_session_key(&key);
                 self.abandon_active_turn();
             }
@@ -2678,7 +2691,13 @@ mod tests {
         let _home = crate::tui::test_env::HomeGuard::new();
         let (mut app, key, mut host) = offered_app("t1");
 
-        app.remote_apply_order(&key, ClientMessage::StopGeneration).await;
+        app.remote_apply_order(
+            &key,
+            ClientMessage::StopGeneration {
+                session_id: Some(key.clone()),
+            },
+        )
+        .await;
         assert!(
             matches!(host.try_recv(), Ok(HostMessage::Cancel)),
             "the turn is cut, as Esc does"
@@ -2693,6 +2712,34 @@ mod tests {
         )
         .await;
         assert_eq!(app.sessions[&key].mode, "plan");
+    }
+
+    /// A stop that names no conversation cuts nothing: it used to be the
+    /// order's only shape, so it was read as "stop whatever is running".
+    #[tokio::test]
+    async fn a_stop_that_names_no_conversation_cuts_nothing_and_says_so() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let (mut app, key, mut host) = offered_app("t1");
+
+        app.remote_apply_order(
+            &key,
+            ClientMessage::StopGeneration { session_id: None },
+        )
+        .await;
+
+        assert!(
+            host.try_recv().is_err(),
+            "a stop with no conversation must not cut the turn"
+        );
+        let last = app.sessions[&key]
+            .messages
+            .last()
+            .expect("a notice in the transcript");
+        assert!(
+            last.content.contains("session_id"),
+            "the notice must name what was missing: {}",
+            last.content
+        );
     }
 
     /// The transcript says the words came from a phone.
