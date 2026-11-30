@@ -628,7 +628,6 @@ pub struct App {
     sync_folders: Vec<blazer_common::session_sync::SyncFolder>,
 
     // Shared-memory index entries fetched from the server's /api/memory
-    memory_entries: Vec<blazer_common::RemoteMemoryEntry>,
 
     // Approval panel navigation (0=Allow once, 1=Allow session, 2=Deny)
     approval_selected: usize,
@@ -949,7 +948,6 @@ impl Default for App {
             server_backend_state: None,
             server_backend_fetched_at: None,
             sync_folders: Vec::new(),
-            memory_entries: Vec::new(),
             approval_selected: 0,
             deny_input: None,
             deny_input_cursor: 0,
@@ -1985,19 +1983,8 @@ impl App {
         // every submitted turn, so `/skills off` takes effect on the next turn
         // without a restart.
         let skills_enabled = Self::skills_enabled();
-        let memory_prompt = build_memory_prompt_with_options(
-            Some(workspace_dir.as_path()),
-            &[
-                MemoryRoot::new(workspace_memory_dir.clone(), MemoryScope::Workspace),
-                MemoryRoot::new(
-                    global_memory_dir.join("platform").join("tui"),
-                    MemoryScope::Platform,
-                ),
-                MemoryRoot::new(global_memory_dir.clone(), MemoryScope::Global),
-            ],
-            &self.memory_entries,
-            claude_code_skills,
-        );
+        let memory_prompt =
+            build_tui_memory_prompt(&workspace_dir, &global_memory_dir, claude_code_skills);
         memory_ms = step.elapsed().as_millis();
         step = Instant::now();
         // Memory goes to the agent apart: it keeps the block the session
@@ -2531,6 +2518,42 @@ fn word_delete_left(app: &mut App) {
 /// the agent builder already gates on (`filter_image_analysis_tool`).
 fn should_advertise_image_analysis(vision_configured: bool, native_vision_supported: bool) -> bool {
     vision_configured && !native_vision_supported
+}
+
+/// The memory block the TUI hands `.memory_prompt(..)`: the instruction files
+/// and this machine's notes index.
+///
+/// Its own function so a test can read the block a session would send; the
+/// folders are the same three `build_local_host_manifest` advertises to the
+/// memory tools.
+///
+/// No index of the server's notes. `memory_read` opens files on this machine
+/// and nothing else, so a line like `- [remote/global] title —
+/// /api/memory/global/note.md` names a file the model will try to open and
+/// fail to, and the titles it cannot read are worse than not knowing they
+/// exist. It comes back when the tool can follow those paths — the shared
+/// memory still waiting on a decision (lote B of
+/// `intern/estado/2026-11-30/memoria-y-modos.md`).
+fn build_tui_memory_prompt(
+    workspace_dir: &std::path::Path,
+    global_memory_dir: &std::path::Path,
+    claude_memory: bool,
+) -> String {
+    let workspace_memory =
+        blazer_core::blazer_workspaces_dir().join(blazer_core::workspace_id_from_path(workspace_dir));
+    build_memory_prompt_with_options(
+        Some(workspace_dir),
+        &[
+            MemoryRoot::new(workspace_memory.join("memory"), MemoryScope::Workspace),
+            MemoryRoot::new(
+                global_memory_dir.join("platform").join("tui"),
+                MemoryScope::Platform,
+            ),
+            MemoryRoot::new(global_memory_dir.to_path_buf(), MemoryScope::Global),
+        ],
+        &[],
+        claude_memory,
+    )
 }
 
 fn build_local_host_manifest(
@@ -3870,6 +3893,39 @@ mod memory_manifest_tests {
         assert_eq!(
             v["memory"]["global"].as_str().unwrap(),
             "/tmp/global_memory"
+        );
+    }
+}
+
+#[cfg(test)]
+mod memory_prompt_tests {
+    use super::*;
+
+    fn note(path: &std::path::Path, body: &str) {
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("create the folder");
+        std::fs::write(path, body).expect("write the note");
+    }
+
+    /// `memory_read` opens files on this machine and nothing else, so a server
+    /// note named in the prompt is a file the model will try to open and fail
+    /// to. The block still has to index what it can open: hence both halves.
+    #[test]
+    fn the_memory_block_never_names_a_server_note_the_tool_cannot_open() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let workspace = home.path().join("project");
+        std::fs::create_dir_all(&workspace).expect("create the workspace");
+        let global_memory = home.path().join(".blazer").join("memory");
+        note(&global_memory.join("aprendido.md"), "# Lo aprendido\n\nLocal.\n");
+
+        let prompt = super::build_tui_memory_prompt(&workspace, &global_memory, true);
+
+        assert!(
+            prompt.contains("aprendido.md"),
+            "the notes of this machine must still reach the model:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("/api/memory/") && !prompt.contains("de-la-web.md"),
+            "the prompt names server notes `memory_read` cannot open:\n{prompt}"
         );
     }
 }
