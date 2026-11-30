@@ -170,12 +170,19 @@ export const app = $state({
   activeJobId: null   as string | null,
   coderJobs:   [] as CoderJob[],
   pendingCoderForm: null as {
+    // The draft chat the launch rides on. The server tags its refusals with it,
+    // which is how an error finds its way back to this form (see coderLaunch.ts).
+    session_id: string;
     repo: string;
     base_branch: string;
     prompt: string;
     provider_id?: string;
     model?: string;
   } | null,
+  // A launch asked for and not answered yet: the button waits and the next
+  // refusal is the form's to show, not the chat's.
+  coderLaunching: false,
+  coderLaunchError: null as string | null,
 
   // GitHub / Connections
   githubAccounts: [] as GitHubAccount[],
@@ -966,6 +973,28 @@ export function fetchGithubBranches(login: string, fullName: string): void {
     })
     .then(data => { if (data.branches) app.githubBranches = data.branches; })
     .catch(() => { app.githubBranches = []; });
+}
+
+// The Coder form launched a job and is waiting for `coder_job_started` or an
+// `error`. Keeping this state here (not in the form) means the answer lands even
+// if the form is unmounted meanwhile, and the button can stop accepting clicks.
+export function startCoderLaunch(form: NonNullable<typeof app.pendingCoderForm>): void {
+  app.pendingCoderForm = form;
+  app.coderLaunching = true;
+  app.coderLaunchError = null;
+}
+
+// The launch was refused. The form keeps the message next to its button: the
+// chat never saw the request, so it has nothing to show and nothing to retry.
+export function failCoderLaunch(message: string): void {
+  app.coderLaunching = false;
+  app.coderLaunchError = message;
+  app.pendingCoderForm = null;
+}
+
+export function settleCoderLaunch(): void {
+  app.coderLaunching = false;
+  app.coderLaunchError = null;
 }
 
 export function fetchCoderJobs(): void {
