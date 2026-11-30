@@ -188,7 +188,17 @@ pub enum ClientMessage {
     },
 
     // Control
-    StopGeneration,
+    /// Stop the generation running in ONE conversation.
+    ///
+    /// The conversation is required (2026-11-30): this order used to carry no
+    /// `session_id` and the server answered it by cancelling every live
+    /// generation it had, so a stop in one chat cut another one — and a stop
+    /// that named nothing at all cut them all. A stop without it is refused
+    /// with an error instead of silently emptying the server.
+    StopGeneration {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
     /// Change the session's permission mode (ask / edit / auto / plan). The web
     /// sends it for a session it follows remotely; the server relays it to the
     /// owner, which applies it exactly as `/mode` would. A chat living on the
@@ -893,6 +903,29 @@ impl ChatMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The web sends the stop with the chat it is in ("stop_generation",
+    // session_id), and a tab that has opened no chat still sends the frame.
+    #[test]
+    fn a_stop_order_carries_the_conversation_it_stops() {
+        let named: ClientMessage = serde_json::from_str(
+            r#"{"type":"stop_generation","session_id":"sess-a"}"#,
+        )
+        .expect("a stop naming its conversation");
+        assert!(matches!(
+            named,
+            ClientMessage::StopGeneration {
+                session_id: Some(ref id)
+            } if id == "sess-a"
+        ));
+
+        let old_client: ClientMessage =
+            serde_json::from_str(r#"{"type":"stop_generation"}"#).expect("an order with no id");
+        assert!(matches!(
+            old_client,
+            ClientMessage::StopGeneration { session_id: None }
+        ));
+    }
 
     // Live bug (2026-07-12): an artifact whose agent-chosen label had no file
     // extension ("PowerToys Components Overview") downloaded on Windows as an

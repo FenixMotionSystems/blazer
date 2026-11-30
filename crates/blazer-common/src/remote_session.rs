@@ -315,7 +315,9 @@ mod tests {
     fn an_order_carries_an_ordinary_client_message() {
         let frame = RemoteOwnerCommand::Order {
             session_id: "s1".into(),
-            order: ClientMessage::StopGeneration,
+            order: ClientMessage::StopGeneration {
+                session_id: Some("s1".into()),
+            },
         };
         let value = serde_json::to_value(&frame).expect("serialize");
         assert_eq!(value["type"], "order");

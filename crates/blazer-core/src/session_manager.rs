@@ -79,15 +79,6 @@ impl SessionManager {
         self.sessions.lock().await.keys().cloned().collect()
     }
 
-    pub async fn cancel_all(&self) {
-        let ids: Vec<String> = self.active_ids().await;
-        for id in &ids {
-            if let Some(handle) = self.get(id).await {
-                handle.cancel.cancel();
-            }
-        }
-    }
-
     /// Cancel one session's in-flight generation, if any is running. Used by
     /// session deletion so an orphaned agent loop doesn't keep streaming
     /// updates (and re-inserting a client-side "ghost" entry) for a session
@@ -100,7 +91,42 @@ impl SessionManager {
             false
         }
     }
+
+    /// What a `StopGeneration` order means: stop the conversation it names,
+    /// and only that one.
+    ///
+    /// An order that names no conversation cancels NOTHING and is told so
+    /// (2026-11-30). It used to cancel every live generation on the server, so
+    /// a stop in one chat cut another chat's answer — and a command with no
+    /// conversation behind it, which is what the old order always was, still
+    /// emptied the whole server. Blazer serves one person, but one person can
+    /// have several conversations running.
+    pub async fn cancel_generation(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<bool, NoConversationNamed> {
+        let id = session_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or(NoConversationNamed)?;
+        Ok(self.cancel(id).await)
+    }
 }
+
+/// A stop order arrived without the conversation it stops. Nothing was
+/// cancelled; the surface is told which piece was missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoConversationNamed;
+
+impl std::fmt::Display for NoConversationNamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "stop_generation needs the conversation it stops: the order carried no session_id",
+        )
+    }
+}
+
+impl std::error::Error for NoConversationNamed {}
 
 impl Default for SessionManager {
     fn default() -> Self {
@@ -187,6 +213,67 @@ mod tests {
         assert!(
             token.is_cancelled(),
             "the session's own token must be cancelled"
+        );
+    }
+
+    // Regression (lote 4): a `StopGeneration` carried no session id and the
+    // server answered it with `cancel_all`, so a stop with no conversation
+    // behind it cut every generation it was running. 2026-11-30: it stops
+    // none of them and says which piece was missing.
+    #[tokio::test]
+    async fn a_stop_without_a_conversation_stops_none_of_them() {
+        let manager = SessionManager::new();
+        let first = test_handle("sess-a");
+        let first_token = first.cancel.clone();
+        let second = test_handle("sess-b");
+        let second_token = second.cancel.clone();
+        manager.insert(first).await;
+        manager.insert(second).await;
+
+        let outcome = manager.cancel_generation(None).await;
+
+        assert_eq!(outcome, Err(super::NoConversationNamed));
+        assert!(
+            !first_token.is_cancelled(),
+            "a stop with no conversation cancelled a conversation's generation"
+        );
+        assert!(
+            !second_token.is_cancelled(),
+            "a stop with no conversation cancelled another conversation's generation"
+        );
+    }
+
+    // The web sends the id it has, and an empty string when it has none yet
+    // (a fresh tab that has not opened a chat). Blank is not a conversation.
+    #[tokio::test]
+    async fn a_blank_session_id_is_no_conversation_either() {
+        let manager = SessionManager::new();
+        let handle = test_handle("sess-a");
+        let token = handle.cancel.clone();
+        manager.insert(handle).await;
+
+        assert_eq!(
+            manager.cancel_generation(Some("   ")).await,
+            Err(super::NoConversationNamed)
+        );
+        assert!(!token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_stop_with_a_conversation_stops_only_that_one() {
+        let manager = SessionManager::new();
+        let first = test_handle("sess-a");
+        let first_token = first.cancel.clone();
+        let second = test_handle("sess-b");
+        let second_token = second.cancel.clone();
+        manager.insert(first).await;
+        manager.insert(second).await;
+
+        assert_eq!(manager.cancel_generation(Some("sess-a")).await, Ok(true));
+        assert!(first_token.is_cancelled());
+        assert!(
+            !second_token.is_cancelled(),
+            "stopping one conversation must leave the other one running"
         );
     }
 

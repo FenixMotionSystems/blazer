@@ -1362,7 +1362,12 @@ mod tests {
         assert!(registry.list().is_empty());
         assert!(!registry.knows("s1"));
         assert_eq!(
-            registry.order("s1", ClientMessage::StopGeneration),
+            registry.order(
+                "s1",
+                ClientMessage::StopGeneration {
+                    session_id: Some("s1".into()),
+                },
+            ),
             OrderOutcome::NoOwner
         );
     }
@@ -1459,7 +1464,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            registry.order("s1", ClientMessage::StopGeneration),
+            registry.order(
+                "s1",
+                ClientMessage::StopGeneration {
+                    session_id: Some("s1".into()),
+                },
+            ),
             OrderOutcome::Delivered
         );
         assert!(new_owner.try_recv().is_ok(), "orders go to the new link");
@@ -1593,7 +1603,12 @@ mod tests {
         // Its connection did not become the session's owner: orders still go
         // to the computer that took it.
         assert_eq!(
-            registry.order("s1", ClientMessage::StopGeneration),
+            registry.order(
+                "s1",
+                ClientMessage::StopGeneration {
+                    session_id: Some("s1".into()),
+                },
+            ),
             OrderOutcome::Delivered
         );
         assert!(taker_rx.try_recv().is_ok(), "the taker keeps the session");
