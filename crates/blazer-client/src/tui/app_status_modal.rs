@@ -45,8 +45,13 @@ pub struct StatusReport {
     pub real: bool,
     pub in_tokens: u64,
     pub out_tokens: u64,
-    // Category breakdown (always estimated — the API only reports the total)
+    /// Category breakdown. The API only reports the total, so the parts are
+    /// estimated — except `system_tokens` when the provider's own tokenizer
+    /// counted it (`system_measured`). That is the row that disagreed with
+    /// `used` by ten thousand tokens on a fresh session. `conversation` is the
+    /// subtraction, so the parts add up to `used` either way.
     pub system_tokens: u64,
+    pub system_measured: bool,
     pub tool_tokens: u64,
     pub conversation_tokens: u64,
     // Compaction
@@ -87,6 +92,9 @@ impl App {
         // reach the server: hand it over first, so the figures below are the
         // book, not one machine's half of it.
         self.start_ledger_upload();
+        // Kicks off the provider's own count for the *next* open: the screen
+        // that is about to be painted must not wait on the network.
+        self.spawn_prompt_measure();
         let report = self.build_status_report();
         self.modal = Some(AppModal::Status(StatusModal { report }));
         self.modal_scroll = 0;
@@ -129,19 +137,24 @@ impl App {
             Some(response_used),
         );
 
+        let measured_system = self.measured_prompt_tokens();
+        let system = measured_system.unwrap_or(metrics.estimated_system_prompt_tokens as u64);
+        let tools = metrics.estimated_tool_tokens as u64;
         let real = input > 0;
         let used = if real {
             input
         } else {
-            metrics.estimated_context_tokens as u64
+            // Before the first response the total is an estimate too — and it
+            // cannot be smaller than the parts that are already counted: with
+            // the prompt alone measured at 29.4k, a 17.2k total would be the
+            // same lie in reverse.
+            (metrics.estimated_context_tokens as u64).max(system + tools)
         };
         let pct = if real {
             pct_of(input, max as u64)
         } else {
-            metrics.percent_of_max.min(999)
+            pct_of(used, max as u64)
         };
-        let system = metrics.estimated_system_prompt_tokens as u64;
-        let tools = metrics.estimated_tool_tokens as u64;
         let conversation = used.saturating_sub(system + tools);
 
         let now = chrono::Utc::now().timestamp();
@@ -200,6 +213,7 @@ impl App {
             in_tokens: input,
             out_tokens: output,
             system_tokens: system,
+            system_measured: measured_system.is_some(),
             tool_tokens: tools,
             conversation_tokens: conversation,
             trigger_tokens: self.compaction_trigger_tokens.map(|t| t as u64),
@@ -381,8 +395,15 @@ fn build_status_lines(
         ),
     ]));
     lines.push(bar_line(report, inner_width, theme));
+    // The label carries the provenance: "sistema (est.)" while it is a guess,
+    // "sistema (medido)" once the provider's own tokenizer counted it.
+    let system_label = if report.system_measured {
+        t("status-breakdown-system-measured")
+    } else {
+        t("status-breakdown-system")
+    };
     for (label, tokens) in [
-        (t("status-breakdown-system"), report.system_tokens),
+        (system_label, report.system_tokens),
         (t("status-breakdown-tools"), report.tool_tokens),
         (t("status-breakdown-conversation"), report.conversation_tokens),
         (t("status-breakdown-free"), report.free_tokens),

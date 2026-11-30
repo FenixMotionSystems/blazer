@@ -2482,9 +2482,9 @@ impl Agent {
                         }
                         self.history.push(ChatMessage::text("user", block));
                         let notice = if let Some(repeated) = &repeated_result {
-                            output_repetition_notice(repeated)
+                            output_repetition_notice(repeated, self.permission_mode.clone())
                         } else {
-                            repetition_notice(repeats, &names)
+                            repetition_notice(repeats, &names, self.permission_mode.clone())
                         };
                         let _ = self
                             .event_tx

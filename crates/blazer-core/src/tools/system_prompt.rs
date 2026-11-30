@@ -771,6 +771,7 @@ Current local date: {today}
 - Prefer a dedicated tool to the shell when one fits (read_file, grep, glob, edit_file, git); keep the shell for what only a shell can do. Commits go through `git`, never `git commit` in the shell: only the tool signs them.
 - Look narrowly before reading broadly: `list_dir`, `glob` and `grep` to find the spot, then `read_file` with `offset`/`limit` for the part you need. `read_file` returns a window by default; ask for the next window rather than the whole of a large file.
 - Calls that do not depend on each other can go in the same reply and run together. Calls that need an earlier result go one after another.
+- When you have the cause and the plan, carry it out: do not reopen questions you have already settled.
 - Identifiers (task ids, shell ids, session ids, file ids) come only from tool results or from the person. Never invent or edit one; if one fails, look it up again.
 - The tools listed are not always every tool you have. When you want something you do not see (generate an image or video, drive a browser, reach an MCP server), run `tool_search` with a few words about what you want to do, and do so before telling the person you cannot; it searches by purpose as well as by name and shows each tool's parameters. `host_capabilities` describes where you are running and what you have (attachments, memory, the image and video levels when you can generate); call it only when an answer depends on one of those, not to start a task. Call a tool only after it is listed above or shows up in `tool_search`.
 - Credentials are not yours to read. Never open the credential store (`~/.blazer/auth.json`) or print keys from the environment: whatever you print is sent to the model provider and kept in the logs. If a key is missing, tell the person which environment variable to set, or to run `/gen key <service>` (for example `/gen key fal`) in Blazer, which opens a private field; never ask them to paste a key into the chat.
@@ -973,6 +974,12 @@ mod tests {
         assert!(!prompt.contains("<tool_call>"));
         assert!(!prompt.contains("Tools available here:"));
         // Shared sections survive the mode switch.
+        assert!(
+            prompt.contains(
+                "When you have the cause and the plan, carry it out: do not reopen questions you have already settled."
+            ),
+            "the prompt must push a decided plan forward"
+        );
         assert!(prompt.contains("## Runtime Context"));
         assert!(prompt.contains("## Environment"));
         assert!(prompt.contains("## Using tools"));

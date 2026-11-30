@@ -754,7 +754,7 @@ impl ToolType {
             Self::CopyFile => "Copy a file to a new path (creates or overwrites destination)",
             Self::Grep => "Search file contents using regex patterns (ripgrep)",
             Self::Glob => "Find files by glob pattern (e.g., '**/*.rs', 'src/**/*.ts')",
-            Self::Bash => "Execute a shell command with configurable timeout",
+            Self::Bash => "Execute a shell command with configurable timeout. Not for reading or editing files: use read_file (with offset/limit) and edit_file instead of cat, head, tail or sed",
             Self::Git => "Execute git operations (status, diff, log, commit, etc.). Pass cwd to run them in a repository below the workspace root.",
             Self::WorkspacePersist => {
                 "Keep the current (ephemeral) workspace: promote it to persistent so it is not garbage-collected. Use after the user agrees it's worth keeping."
@@ -3728,14 +3728,16 @@ impl ToolType {
                 ]
             }),
             Self::Bash => serde_json::json!({
-                "summary": "Run shell commands in the current environment. Output goes to a log; last 20 lines are returned by default. Use read_after to filter. Use background=true for long-running processes.",
+                "summary": "Run shell commands in the current environment. Output goes to a log; last 20 lines are returned by default. Use read_after to filter. Use background=true for long-running processes. Not a file reader: cat, head, tail and sed -n read a file in pieces, one round trip at a time — read_file takes offset/limit and numbers the lines.",
                 "whenToUse": [
                     "Build, test, run scripts, or inspect the filesystem.",
                     "Use read_after with a grep/tail command to filter large outputs.",
                     "Use background=true + read_task_output/wait_task for long commands (builds, servers)."
                 ],
                 "avoidWhen": [
-                    "A dedicated read_file, grep, or git tool would be simpler.",
+                    "Reading a file: read_file with offset/limit (it numbers the lines), and edit_file to change it — not cat, head, tail or sed.",
+                    "Searching file contents or names: grep and glob.",
+                    "A git operation: the git tool.",
                     "The command would exceed the timeout — break it up or use background=true."
                 ],
                 "examples": [

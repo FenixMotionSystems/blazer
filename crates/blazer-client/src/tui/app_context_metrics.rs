@@ -5,7 +5,7 @@ use blazer_common::build_system_prompt_with_workspace;
 use blazer_common::llm::load_direct_provider_catalog;
 use blazer_core::{
     build_tool_definitions, compute_context_window_metrics, prompt_tools_from_host_manifest, Agent,
-    PermissionMode, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 
 /// Rendering floor used only while the active model's context is undeclared; the

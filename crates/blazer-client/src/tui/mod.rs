@@ -61,6 +61,7 @@ pub(crate) fn image_picker() -> ratatui_image::picker::Picker {
 mod app_compaction;
 mod app_peers;
 mod app_compaction_helpers;
+mod app_context_measure;
 mod app_context_metrics;
 // The headless host (`crate::host`) sizes its agents' window with the TUI's
 // own rule, so the two cannot disagree about a model.
@@ -369,6 +370,10 @@ pub struct App {
     /// so every session on it reports the same figure and the newest answer is
     /// the true one. Empty for the providers that say nothing, which is most.
     pub(crate) usage_windows: Vec<blazer_common::usage::UsageWindow>,
+    /// The system prompt figure the provider's own tokenizer counted, filled
+    /// in by `spawn_prompt_measure` and read by `/status`; see
+    /// `app_context_measure`.
+    pub(crate) prompt_measure: std::sync::Arc<std::sync::Mutex<app_context_measure::PromptMeasure>>,
     /// Tokens spent since this TUI started, across every session.
     ///
     /// Not persisted and not per-session on purpose: it answers "what has this
@@ -827,6 +832,7 @@ impl Default for App {
             last_arrow_up: None,
             last_arrow_down: None,
             usage_windows: Vec::new(),
+            prompt_measure: Default::default(),
             remote: Default::default(),
             remote_all: Self::remote_all_enabled(),
             deck: deck::DeckState::with_enabled(deck::preference()),
