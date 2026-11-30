@@ -125,22 +125,14 @@ impl App {
     }
 
     pub(super) fn resolve_model_provider_label(&self) -> String {
-        match self.resolved_connection_mode_snapshot().as_str() {
-            "server" => self
-                .session_model_pair()
-                .0
-                .or_else(|| {
-                    self.server_backend_state
-                        .as_ref()
-                        .and_then(|state| state.active_model.clone())
-                })
-                .unwrap_or_else(|| "—".into()),
-            "offline" => "offline".into(),
-            _ => self
-                .llm_from_env_snapshot()
-                .map(|cfg| cfg.model)
-                .unwrap_or_else(|_| i18n::t_simple(&self.lang, "provider-no-model").to_string()),
+        if self.resolved_connection_mode_snapshot() == "offline" {
+            return "offline".into();
         }
+        // One truth with `/status`, the startup badge and the relay request:
+        // `active_turn_model_pair` is the pair this turn is actually sent with.
+        self.active_turn_model_pair()
+            .0
+            .unwrap_or_else(|| i18n::t_simple(&self.lang, "provider-no-model").to_string())
     }
 
     /// Real token counts for the session currently on screen, falling back to
@@ -592,22 +584,16 @@ impl App {
     }
 
     /// Resolve the declared context for the active model across modes. None = undeclared.
+    ///
+    /// The two modes answer from their own world and never from each other's:
+    /// in server mode the window belongs to the provider the relay request
+    /// names, so a session whose provider the server does not have (a pair
+    /// carried over from a direct-era session) used to fall through to
+    /// `[connection].model_context_sizes` and report the OLD direct model's
+    /// 1M for a 350k model (live, 30-11).
     fn declared_context_for_active_model(&self) -> Option<usize> {
-        // Server mode: read the active provider's per-model map AND the server-resolved
-        // context_size (which the server already computed per active model).
-        if let Some(state) = &self.server_backend_state {
-            let (session_model, session_provider) = self.session_model_pair();
-            if let Some((provider, model)) =
-                server_context_target(state, session_provider.as_deref(), session_model.as_deref())
-            {
-                return declared_context_for_with_default(
-                    provider.context_size.map(|v| v as usize),
-                    provider.context_is_default,
-                    &provider.model_context_sizes,
-                    model,
-                    Self::catalog_model_context_tokens(&provider.id, Some(model)),
-                );
-            }
+        if self.resolved_connection_mode_snapshot() == "server" {
+            return self.declared_context_on_server();
         }
         // Direct mode: client.toml connection.model_context_sizes + models.dev catalog.
         // Snapshot-backed: the header's context figure must describe THIS
@@ -624,6 +610,61 @@ impl App {
             }
         }
         None
+    }
+
+    /// The window of the model the relay request carries, as the SERVER
+    /// describes it. Per-model map first, then the models.dev catalogue, and
+    /// last the provider's own flat `context_size`: for a provider the server
+    /// serves, that figure is its real ceiling even when the server flags it
+    /// as the provider-wide default (a local llama.cpp configured at 350k).
+    fn declared_context_on_server(&self) -> Option<usize> {
+        let (model, provider_id) = self.active_turn_model_pair();
+        let state = self.server_backend_state.as_ref();
+        let target = state
+            .and_then(|state| {
+                server_context_target(state, provider_id.as_deref(), model.as_deref())
+                    .map(|(provider, model)| (provider, model.to_string()))
+            })
+            // The session may name a provider this server does not have: fall
+            // back to the pair the relay would serve anyway, never to the
+            // direct config.
+            .or_else(|| {
+                let state = state?;
+                let provider = state
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == state.active_provider_id)?;
+                let model = model
+                    .clone()
+                    .or_else(|| provider.active_model.clone())
+                    .or_else(|| state.active_model.clone())
+                    .unwrap_or_default();
+                Some((provider, model))
+            });
+        if let Some((provider, model)) = target {
+            if let Some(window) = declared_context_for_with_default(
+                provider.context_size.map(|v| v as usize),
+                provider.context_is_default,
+                &provider.model_context_sizes,
+                &model,
+                Self::catalog_model_context_tokens(&provider.id, Some(&model)),
+            ) {
+                return Some(window);
+            }
+            // The helper refuses the provider-wide figure ("is this model's
+            // window known?"), which is right for the model-select gate but
+            // wrong for the header: for a provider the server serves, its flat
+            // `context_size` is the real ceiling for every model on it (a local
+            // llama.cpp at 350k), and showing the 8.2k floor instead is a lie.
+            return provider
+                .context_size
+                .map(|v| v as usize)
+                .filter(|value| *value > 0);
+        }
+        // No state yet (first frame of the process): the catalogue still
+        // describes the provider the session names.
+        let model = model?;
+        Self::catalog_model_context_tokens(provider_id.as_deref()?, Some(&model))
     }
 
     pub(super) fn current_system_prompt_for_metrics(&self) -> Option<String> {
@@ -1187,5 +1228,171 @@ mod header_fit_tests {
             fit_header_context("", CTX, 80),
             "98.3k/1.0M · 9% · in 98.3k out 253"
         );
+    }
+}
+
+/// One truth for "what model is this turn actually using": the header, the
+/// startup badge and `/status` had drifted apart and each read a different
+/// source (live, 30-11, TUI on aura: `/status` said `deepseek-v4.1-flash` /
+/// `opencode-go` while the session ran `inkling-2-mini` and the window showed
+/// DeepSeek's 1M).
+#[cfg(test)]
+mod server_mode_truth_tests {
+    use super::*;
+
+    const DIRECT_MODEL: &str = "deepseek-v4.1-flash";
+
+    /// A TUI whose `[connection]` still holds the direct provider it used
+    /// before it was pointed at aura — the state Javiju's install was in.
+    fn app() -> App {
+        let mut app = App::default();
+        app.connection_snapshot = crate::tui::models::BlazerClientTomlConnection {
+            mode: Some("server".into()),
+            provider: Some("opencode-go".into()),
+            model: Some(DIRECT_MODEL.into()),
+            server_url: Some("http://server:8181".into()),
+            server_model: Some("inkling-2-mini".into()),
+            model_context_sizes: [(DIRECT_MODEL.to_string(), 1_048_576u32)]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        app
+    }
+
+    fn aura_state(per_model_window: bool, context_is_default: bool) -> ServerBackendStateView {
+        let mut sizes = serde_json::Map::new();
+        if per_model_window {
+            sizes.insert("inkling-2-mini".into(), serde_json::json!(350_000));
+        }
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": "aura",
+            "activeProviderLabel": "Aura",
+            "activeModel": "inkling-2-mini",
+            "providers": [{
+                "id": "aura",
+                "label": "Aura",
+                "provider": "custom",
+                "baseUrl": "http://server:8181",
+                "activeModel": "inkling-2-mini",
+                "models": ["inkling-2-mini"],
+                "contextSize": 350_000,
+                "contextIsDefault": context_is_default,
+                "modelContextSizes": sizes,
+            }],
+        }))
+        .expect("the server's answer parses")
+    }
+
+    fn connected(app: &mut App, model: &str, provider: &str) {
+        app.update_server_backend_cache(aura_state(true, false));
+        app.active_session_mut().unwrap().model = Some(model.into());
+        app.active_session_mut().unwrap().provider_id = Some(provider.into());
+    }
+
+    // `/status` read the DIRECT `[connection]` for its model row while the
+    // session ran another model on the server: "Modelo deepseek-v4.1-flash ·
+    // Proveedor opencode-go · Modo server", next to a header that said
+    // inkling-2-mini.
+    #[test]
+    fn the_status_portrait_names_the_pair_the_relay_request_carries() {
+        let mut app = app();
+        connected(&mut app, "inkling-2-mini", "aura");
+        let relay = app
+            .llm_for_server_relay()
+            .expect("the relay target resolves");
+
+        let report = app.build_status_report_in(&std::env::temp_dir());
+        assert_eq!(report.model, relay.model, "one truth for model and request");
+        assert_eq!(report.model, "inkling-2-mini");
+        assert_eq!(report.provider, "aura");
+        assert_eq!(report.mode, "server");
+        assert_eq!(
+            app.active_model_provider_label(),
+            "inkling-2-mini",
+            "the header and the report must not disagree"
+        );
+    }
+
+    // The session kept `opencode-go` — the provider of the direct connection
+    // it was born on — as its provider, so the server state had no such
+    // provider and the window fell all the way back to the direct config's
+    // 1M. That is the "the header changes to inkling but the window stays at
+    // 1.0M" report.
+    #[test]
+    fn a_session_naming_a_provider_the_server_lacks_does_not_borrow_the_direct_window() {
+        let mut app = app();
+        connected(&mut app, "inkling-2-mini", "opencode-go");
+        assert_eq!(
+            app.resolved_max_context_tokens(),
+            350_000,
+            "the window is the server's, never the direct connection's"
+        );
+        assert!(
+            !app.context_usage_text().contains("1.0M"),
+            "{}",
+            app.context_usage_text()
+        );
+    }
+
+    // The server declaring one window for its own provider (a local
+    // llama.cpp configured at 350k) is the answer for every model it serves.
+    // Ignoring it because it is the "default" dropped the header to the 8.2k
+    // undeclared floor.
+    #[test]
+    fn a_server_declaring_one_window_for_its_provider_is_believed() {
+        let mut app = app();
+        app.update_server_backend_cache(aura_state(false, true));
+        app.active_session_mut().unwrap().model = Some("inkling-2-mini".into());
+        app.active_session_mut().unwrap().provider_id = Some("aura".into());
+        assert_eq!(app.resolved_max_context_tokens(), 350_000);
+    }
+
+    // The startup badge read `llm_from_env_snapshot`, i.e. the local direct
+    // config, while the header read the server: "Blazer listo.
+    // [deepseek-v4.1-flash https://opencode.ai/...]" two lines above
+    // "Conectado a http://server:8181 · Modelo: inkling-2-mini".
+    #[test]
+    fn the_startup_badge_names_the_model_the_server_will_serve() {
+        let mut app = app();
+        app.update_server_backend_cache(aura_state(true, false));
+        app.active_session_mut().unwrap().model = Some("inkling-2-mini".into());
+        app.active_session_mut().unwrap().provider_id = Some("aura".into());
+        // No `backend_refresh_tx`: the background refresh has nowhere to go,
+        // exactly like a TUI whose first frame comes before the server answers.
+        app.add_welcome_message();
+        let message = app
+            .active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        assert!(
+            message.contains("inkling-2-mini"),
+            "the badge must name the served model: {message:?}"
+        );
+        assert!(
+            !message.contains(DIRECT_MODEL),
+            "the badge must not name the direct connection: {message:?}"
+        );
+    }
+
+    // Before the server's first answer there is no state to read; the badge
+    // still knows what this install last chose on the server, and that is what
+    // it shows — never the direct config's model.
+    #[test]
+    fn the_badge_before_the_first_server_answer_still_avoids_the_direct_model() {
+        let mut app = app();
+        app.clear_server_backend_cache();
+        app.add_welcome_message();
+        let message = app
+            .active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        assert!(
+            message.contains("inkling-2-mini"),
+            "the remembered server model is the truth until the server answers: {message:?}"
+        );
+        assert!(!message.contains(DIRECT_MODEL), "{message:?}");
     }
 }

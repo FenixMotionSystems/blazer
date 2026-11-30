@@ -587,6 +587,51 @@ impl App {
     }
 
 
+    /// The `(model, provider)` this turn is sent with — the ONE answer the
+    /// header, the startup badge and `/status` are supposed to give.
+    ///
+    /// They had drifted into three: `/status` read the local `[connection]`
+    /// (a `deepseek-v4.1-flash` / `opencode-go` pair that only described the
+    /// connection this install used before it was pointed at the server) while
+    /// the header read the session's pair and the request read the same pair
+    /// through `llm_for_server_relay` (live, 30-11, TUI on aura).
+    ///
+    /// Server mode, exactly what the relay request carries: the session's own
+    /// pair, else the server's active provider and model, else the pair this
+    /// install last picked there (`server_provider`/`server_model`). Direct
+    /// mode: the same chain the local provider config resolves, with the
+    /// session's model on top — a resumed session on another model keeps
+    /// sending that model, so the screens say so.
+    pub(super) fn active_turn_model_pair(&self) -> (Option<String>, Option<String>) {
+        let cleaned = |value: Option<String>| {
+            value
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        if self.resolved_connection_mode_snapshot() == "server" {
+            let (session_model, session_provider) = self.session_model_pair();
+            let state = self.server_backend_state.as_ref();
+            return (
+                session_model
+                    .or_else(|| state.and_then(|state| state.active_model.clone()))
+                    .or_else(|| self.preferred_server_model_snapshot()),
+                session_provider.or_else(|| state.map(|state| state.active_provider_id.clone())),
+            );
+        }
+        (
+            cleaned(self.session_model_pair().0)
+                .or_else(|| cleaned(self.connection_snapshot.model_name.clone()))
+                .or_else(|| cleaned(self.connection_snapshot.model.clone()))
+                // Nothing on this connection: `llm_from_env_snapshot` also
+                // knows `tui.toml`/`blazer-server.toml`, and those are what the
+                // turn would then use.
+                .or_else(|| cleaned(self.llm_from_env_snapshot().ok().map(|llm| llm.model))),
+            self.session_model_pair()
+                .1
+                .or_else(|| Self::current_client_direct_provider_id_for(&self.connection_snapshot)),
+        )
+    }
+
 /// Server-mode relay target. Already `&self`, and now fully
     /// snapshot-backed (`resolved_server_url_snapshot`,
     /// `preferred_server_model_snapshot`, `server_api_token_snapshot` — all
@@ -598,14 +643,8 @@ impl App {
         let endpoint = server_relay_base_url(&self.resolved_server_url_snapshot())
             .map_err(|err| err.to_string())?;
         let model = self
-            .session_model_pair()
+            .active_turn_model_pair()
             .0
-            .or_else(|| {
-                self.server_backend_state
-                    .as_ref()
-                    .and_then(|state| state.active_model.clone())
-            })
-            .or_else(|| self.preferred_server_model_snapshot())
             .ok_or_else(|| i18n::t_simple(&self.lang, "no-active-server-model").to_string())?;
 
         Ok(ResolvedLlmConfig {

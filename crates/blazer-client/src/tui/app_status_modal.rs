@@ -104,17 +104,14 @@ impl App {
     /// point the reviewer counters at a tempdir instead of the person's real
     /// one — the same seam `/goal` uses.
     pub(super) fn build_status_report_in(&self, sessions_dir: &std::path::Path) -> StatusReport {
-        let provider = self
-            .current_client_direct_provider_id_snapshot()
-            .unwrap_or_else(|| self.resolved_connection_mode_snapshot());
-        let model = self
-            .connection_snapshot
-            .model_name
-            .clone()
-            .or_else(|| self.connection_snapshot.model.clone())
-            .map(|model| model.trim().to_string())
-            .filter(|model| !model.is_empty())
-            .unwrap_or_else(|| "—".to_string());
+        // The pair the turn is actually sent with — the same one the header
+        // and the relay request use. This row used to read the local
+        // `[connection]` in every mode, so in server mode it announced the
+        // direct provider this install had before it was pointed at the
+        // server, next to a header that named the session's model (30-11).
+        let (pair_model, pair_provider) = self.active_turn_model_pair();
+        let model = pair_model.unwrap_or_else(|| "—".to_string());
+        let provider = pair_provider.unwrap_or_else(|| self.resolved_connection_mode_snapshot());
         let max = self.resolved_max_context_tokens();
         let (input, output, response_used) = self.displayed_token_counts();
 
