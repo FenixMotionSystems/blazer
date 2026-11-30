@@ -317,29 +317,33 @@ These extras are additive. Prefer local tools for all file and workspace operati
     pub(super) fn add_welcome_message(&mut self) {
         // Snapshot-backed: this greets the user with THIS process's own
         // connection, not whatever a sibling TUI last wrote to the file.
+        //
+        // The badge names the pair the turn will be sent with, from
+        // `active_turn_model_pair` — the same answer the header and `/status`
+        // give. It used to take the DIRECT branch's `llm_from_env_snapshot`
+        // whenever the local `[connection]` still sat on direct, which printed
+        // the old provider's model and endpoint in a TUI already pointed at the
+        // server (30-11: "[deepseek-v4.1-flash https://opencode.ai/...]" above
+        // "Conectado a http://server:8181 · Modelo: inkling-2-mini").
         let connection_mode = self.resolved_connection_mode_snapshot();
         let (llm_info, status) = match connection_mode.as_str() {
             "server" => {
                 let server_url = self.resolved_server_url_snapshot();
-                match self.refresh_server_backend_state() {
-                    Ok(state) => {
-                        let active_model = state.active_model.clone().unwrap_or_else(|| "—".into());
-                        (
-                            format!("[server  {}  {}]", server_url, active_model),
-                            AppStatus::Ready,
-                        )
-                    }
-                    Err(error) => {
-                        self.clear_server_backend_cache();
+                // Kicks the background read; the message does not wait for it
+                // and never clears a cache it already had.
+                let refresh_error = self.refresh_server_backend_state().err();
+                match self.active_turn_model_pair().0 {
+                    Some(model) => (
+                        format!("[server  {}  {}]", server_url, model),
+                        AppStatus::Ready,
+                    ),
+                    None => {
+                        let error = refresh_error.unwrap_or_else(|| "—".into());
                         (
                             format!(
                                 "[server  {}  {}]",
                                 server_url,
-                                i18n::t(
-                                    &self.lang,
-                                    "client-server-no-backend",
-                                    &[("error", &error)]
-                                )
+                                i18n::t(&self.lang, "client-server-no-backend", &[("error", &error)])
                             ),
                             AppStatus::Error(
                                 i18n::t(&self.lang, "server-connect-failed", &[("error", &error)])
