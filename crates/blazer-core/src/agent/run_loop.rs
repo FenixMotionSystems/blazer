@@ -273,7 +273,8 @@ fn request_too_large_notice(
         }
     };
     let advice = "Para bajar el peso de verdad, lee en trozos (read_after, offset/limit, grep) en \
-                  vez de volcar la salida entera.";
+                  vez de volcar la salida entera, o abre una sesión nueva: un chat que empieza \
+                  limpio no arrastra lo que ya pesa.";
     let opening = format!(
         "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}); no es la \
          ventana de contexto, son los bytes.{what_the_provider_said}",
@@ -1647,12 +1648,15 @@ impl Agent {
                             }
                             self.host_rx = host_rx;
                             // A class the prompt cannot fix carries what to do:
-                            // an exhausted balance is topped up or left, never
-                            // retried. The provider's own words stay in front.
-                            let message = match blazer_common::provider_error::advice(kind) {
-                                Some(advice) => format!("{message}\n\n{advice}"),
-                                None => message,
-                            };
+                            // an exhausted balance is topped up or left, a 429
+                            // that outlived its retries names the wait the
+                            // provider asked for and the way out, a 413 points at
+                            // compacting. The provider's own words stay in front.
+                            let message =
+                                match blazer_common::provider_error::advice(kind, &message) {
+                                    Some(advice) => format!("{message}\n\n{advice}"),
+                                    None => message,
+                                };
                             let _ = self
                                 .event_tx
                                 .send(AgentMessage::Error {
@@ -15819,6 +15823,10 @@ mod too_large_notice_tests {
         assert!(
             text.contains("se compactó (resumen)"),
             "and it says the summary ran: {text}"
+        );
+        assert!(
+            text.contains("abre una sesión nueva"),
+            "and it gives a way out when the chat is as light as it goes: {text}"
         );
     }
 
