@@ -101,6 +101,25 @@ impl App {
                     }
                 }
             }
+            // A generation of the model starts here. Whatever is on screen is
+            // the one before it and is closed first, so two generations never
+            // share a message or a reasoning block. Most of the time the stream
+            // is already empty (a tool request rolled it) and this does nothing.
+            AgentMessage::NewGeneration { .. } => {
+                let carries_words = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.content.trim().is_empty()
+                            || !stream.thinking.trim().is_empty()
+                            || !stream.tool_results.is_empty()
+                    });
+                if carries_words {
+                    self.seal_streaming_message(session_id, is_active);
+                    self.begin_streaming_segment();
+                }
+            }
             AgentMessage::ResponseChunk(content) => {
                 // Same as thinking: the answer being written is what needs the
                 // fast frame budget.
@@ -3226,5 +3245,159 @@ mod background_session_isolation_tests {
         // The focused session's header counters belong to B, so A's
         // post-compaction size must not overwrite them.
         assert_eq!(app.last_input_tokens, 0);
+    }
+}
+
+#[cfg(test)]
+mod generation_split_tests {
+    use super::*;
+
+    fn answer(app: &mut App, sid: &str, thinking: &str, text: &str) {
+        app.handle_session_agent_message(sid, AgentMessage::ThinkingChunk(thinking.into()));
+        app.handle_session_agent_message(sid, AgentMessage::ResponseChunk(text.into()));
+    }
+
+    /// 29-11: two generations of one turn were on screen as a single message,
+    /// with the second generation's first word welded to the first one's full
+    /// stop («…lote 4.Bien el resultado…») and both reasonings in one block. It
+    /// happened when a tool result came back and the model carried on.
+    #[test]
+    fn the_generation_after_a_tool_call_is_its_own_message_and_its_own_reasoning() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+
+        answer(&mut app, &sid, "Pienso el cierre.", "Cierro el lote 4.");
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolRequest {
+                tool_id: "t1".into(),
+                tool_name: "bash".into(),
+                args: serde_json::json!({"command": "ls"}),
+                requires_approval: false,
+                risk_warning: None,
+            },
+        );
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolCompleted {
+                tool_id: "t1".into(),
+                result: blazer_core::protocol::ToolResult::ok("a.txt"),
+            },
+        );
+        app.handle_session_agent_message(&sid, AgentMessage::NewGeneration { round: 2 });
+        answer(&mut app, &sid, "Ya lo tengo: respondo.", "Bien el resultado es 4.");
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ResponseComplete {
+                tokens_used: 10,
+                duration_ms: 5,
+                estimated_context_tokens: 100,
+                max_context_tokens: 1_048_576,
+                compaction_trigger_tokens: 943_718,
+                last_input_tokens: 8,
+                last_output_tokens: 2,
+                turn_input_tokens: 8,
+                turn_output_tokens: 2,
+                turn_cached_input_tokens: None,
+                turn_cache_write_input_tokens: None,
+                finish_reason: None,
+            },
+        );
+
+        let messages = app.sessions[&sid].messages.clone();
+        let rendered: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        for message in &messages {
+            assert!(
+                !message.content.contains("lote 4.Bien"),
+                "two generations were welded into one message: {message:?}"
+            );
+            let thinking = message.thinking.as_deref().unwrap_or("");
+            assert!(
+                !(thinking.contains("Pienso el cierre") && thinking.contains("Ya lo tengo")),
+                "two generations were welded into one reasoning block: {message:?}"
+            );
+        }
+
+        let first = messages
+            .iter()
+            .find(|m| m.content.contains("Cierro el lote 4."))
+            .unwrap_or_else(|| panic!("the first generation's text is gone: {rendered:?}"));
+        assert!(
+            !first.content.contains("Bien el resultado"),
+            "the second generation's text landed on the first message: {first:?}"
+        );
+        assert!(
+            first
+                .thinking
+                .as_deref()
+                .unwrap_or("")
+                .contains("Pienso el cierre"),
+            "the first generation's reasoning is not with its own text: {first:?}"
+        );
+
+        let second = messages
+            .iter()
+            .find(|m| m.content.contains("Bien el resultado"))
+            .unwrap_or_else(|| panic!("the second generation's text is gone: {rendered:?}"));
+        assert_ne!(first.id, second.id, "one message, two generations");
+        assert!(
+            second
+                .thinking
+                .as_deref()
+                .unwrap_or("")
+                .contains("Ya lo tengo"),
+            "the second generation's reasoning is not in its own message: {second:?}"
+        );
+    }
+
+    /// The same weld without a tool call in between: a steer, a retry, or a
+    /// reply the repetition brake cut starts the next generation while the
+    /// previous one's words are still the streaming message. The frame is the
+    /// only thing that says so.
+    #[test]
+    fn a_generation_that_starts_while_the_last_one_is_still_on_screen_gets_its_own_message() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+
+        answer(&mut app, &sid, "Pienso el cierre.", "Cierro el lote 4.");
+        app.handle_session_agent_message(&sid, AgentMessage::NewGeneration { round: 2 });
+        answer(&mut app, &sid, "Ya lo tengo: respondo.", "Bien el resultado es 4.");
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ResponseComplete {
+                tokens_used: 10,
+                duration_ms: 5,
+                estimated_context_tokens: 100,
+                max_context_tokens: 1_048_576,
+                compaction_trigger_tokens: 943_718,
+                last_input_tokens: 8,
+                last_output_tokens: 2,
+                turn_input_tokens: 8,
+                turn_output_tokens: 2,
+                turn_cached_input_tokens: None,
+                turn_cache_write_input_tokens: None,
+                finish_reason: None,
+            },
+        );
+
+        let messages = app.sessions[&sid].messages.clone();
+        let rendered: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        for message in &messages {
+            assert!(
+                !message.content.contains("lote 4.Bien"),
+                "two generations were welded into one message: {message:?}"
+            );
+        }
+        assert_eq!(messages.len(), 2, "one message per generation: {rendered:?}");
+        assert_eq!(messages[0].content, "Cierro el lote 4.");
+        assert_eq!(
+            messages[0].thinking.as_deref(),
+            Some("Pienso el cierre.")
+        );
+        assert_eq!(messages[1].content, "Bien el resultado es 4.");
+        assert_eq!(
+            messages[1].thinking.as_deref(),
+            Some("Ya lo tengo: respondo.")
+        );
     }
 }

@@ -19,7 +19,7 @@ import {
   openResearchCanvas,
   setSettleOpenStream,
 } from './app.svelte';
-import { appendBackgroundDelta, appendBackgroundToolCall, settleBackgroundToolCall } from '$lib/streamResume';
+import { appendBackgroundDelta, appendBackgroundToolCall, closeBackgroundReply, settleBackgroundToolCall } from '$lib/streamResume';
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
 import { enqueue as enqueueMessage, takeById, takeAll, mergeForResend, type QueuedMessage } from '$lib/messageQueue';
@@ -1602,6 +1602,24 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'pong':
       confirmDelivered();
       break;
+
+    // A generation of the model starts inside the turn: the reply being written
+    // is finished, so what streams next opens its own bubble and its own
+    // reasoning box. Without it the two generations welded together with no
+    // space at the join («…lote 4.Bien el resultado…», 29-11), because chunks
+    // carry no generation and a tool request was the only boundary we knew.
+    case 'new_generation': {
+      flushStreamNow();
+      if (!isActiveSession) {
+        if (msgSessionId && !isBuilderSession) {
+          const buffer = app.chatMessages[msgSessionId];
+          if (buffer) closeBackgroundReply(buffer);
+        }
+        break;
+      }
+      _needsAssistantRollover = true;
+      break;
+    }
 
     case 'chunk': {
       if (!isForegroundSession && msgSessionId) {

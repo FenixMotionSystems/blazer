@@ -108,6 +108,23 @@ pub enum AgentMessage {
     /// that goes quiet for half a minute reads as hung otherwise.
     ProviderWait { waited_secs: u64 },
 
+    /// A new generation of the model is about to start *inside* the turn: the
+    /// loop finished one call and is asking again — after a tool, after a
+    /// steer, after a retry, after the repeat brake cut a degenerate reply.
+    ///
+    /// Surfaces need this to know where one generation ends, because nothing
+    /// else says so: chunks carry no generation, so a turn whose second
+    /// generation starts while the first one's text is still on screen wrote
+    /// both into one message and one reasoning block («…lote 4.Bien el
+    /// resultado…», 29-11). The first generation of a turn carries it too, so
+    /// the rule is one line everywhere: this frame opens a message.
+    #[serde(rename = "new_generation")]
+    NewGeneration {
+        /// Which call of the turn this is, counting from one. Only for logs and
+        /// tests; the surfaces close the previous generation and show nothing.
+        round: u32,
+    },
+
     /// Chunk of response being generated
     ResponseChunk(String),
 

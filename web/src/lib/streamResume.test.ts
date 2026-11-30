@@ -2,6 +2,7 @@ import { describe, test, expect } from 'bun:test';
 import {
   appendBackgroundDelta,
   appendBackgroundToolCall,
+  closeBackgroundReply,
   mergeInFlightAssistant,
   settleBackgroundToolCall,
 } from './streamResume';
@@ -138,5 +139,74 @@ describe('tool calls made while the chat was in the background', () => {
     const server = [user('u1', 'mira esto'), assistant('a1', 'Hecho.', true)];
     const local = [{ ...assistant('a-local', 'Hecho.', false), toolCalls: [{ ...running, status: 'done' as const }] }];
     expect(mergeInFlightAssistant(server, local, true)).toEqual(server);
+  });
+});
+
+// 29-11: a chat that was in the background came back with two generations in
+// one bubble — «…lote 4.Bien el resultado…», no space at the join — and both
+// reasonings in one box. It showed up after a tool result, because the reply
+// carrying the call kept taking the next generation's text.
+describe('a generation that follows a tool call', () => {
+  const fresh = (): ChatMessage => ({ id: crypto.randomUUID(), role: 'assistant', content: '', timestamp: 't', done: false });
+  const tool = (id: string) => ({ id, name: 'workspace_exec', args: '{}', status: 'running' as const });
+
+  test('opens its own bubble instead of growing the one that made the call', () => {
+    const buf: ChatMessage[] = [];
+    appendBackgroundDelta(buf, 'thinking', 'pienso el cierre', fresh);
+    appendBackgroundDelta(buf, 'chunk', 'Cierro el lote 4.', fresh);
+    appendBackgroundToolCall(buf, tool('t1'), fresh);
+    settleBackgroundToolCall(buf, 't1', 'done', 'a.txt');
+    appendBackgroundDelta(buf, 'thinking', 'ya lo tengo', fresh);
+    appendBackgroundDelta(buf, 'chunk', 'Bien el resultado es 4.', fresh);
+
+    expect(buf).toHaveLength(2);
+    expect(buf[0].content).toBe('Cierro el lote 4.');
+    expect(buf[0].thinkingContent).toBe('pienso el cierre');
+    expect(buf[1].content).toBe('Bien el resultado es 4.');
+    expect(buf[1].thinkingContent).toBe('ya lo tengo');
+    for (const message of buf) {
+      expect(message.content).not.toContain('lote 4.Bien');
+    }
+  });
+
+  test('a call the chat made while idle still keeps its own row and the answer after it', () => {
+    // The generation started in the background produced only a call: the bubble
+    // holds the call, and the text that follows the result belongs to the next
+    // generation.
+    const buf: ChatMessage[] = [];
+    appendBackgroundToolCall(buf, tool('t1'), fresh);
+    settleBackgroundToolCall(buf, 't1', 'done', 'ok');
+    appendBackgroundDelta(buf, 'chunk', 'Hecho.', fresh);
+    expect(buf).toHaveLength(2);
+    expect(buf[0].toolCalls?.[0].id).toBe('t1');
+    expect(buf[1].content).toBe('Hecho.');
+  });
+});
+
+describe('closeBackgroundReply', () => {
+  const fresh = (): ChatMessage => ({ id: crypto.randomUUID(), role: 'assistant', content: '', timestamp: 't', done: false });
+
+  test('the next generation opens its own bubble, with its own reasoning', () => {
+    const buf: ChatMessage[] = [];
+    appendBackgroundDelta(buf, 'thinking', 'pienso el cierre', fresh);
+    appendBackgroundDelta(buf, 'chunk', 'Cierro el lote 4.', fresh);
+    closeBackgroundReply(buf);
+    appendBackgroundDelta(buf, 'thinking', 'ya lo tengo', fresh);
+    appendBackgroundDelta(buf, 'chunk', 'Bien el resultado es 4.', fresh);
+
+    expect(buf).toHaveLength(2);
+    expect(buf[0].content).toBe('Cierro el lote 4.');
+    expect(buf[0].thinkingContent).toBe('pienso el cierre');
+    expect(buf[1].content).toBe('Bien el resultado es 4.');
+    expect(buf[1].thinkingContent).toBe('ya lo tengo');
+  });
+
+  test('an empty buffer, or one already closed, is left alone', () => {
+    const buf: ChatMessage[] = [];
+    closeBackgroundReply(buf);
+    expect(buf).toHaveLength(0);
+    const done: ChatMessage = { ...fresh(), content: 'ya', done: true };
+    closeBackgroundReply([done]);
+    expect(buf).toHaveLength(0);
   });
 });
