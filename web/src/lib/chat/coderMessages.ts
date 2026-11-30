@@ -1,4 +1,4 @@
-import type { ChatMessage } from '$lib/types';
+import type { ChatMessage, CoderJobStatus } from '$lib/types';
 
 /** es/en text for a coder-log compaction marker, mirroring the main chat's
  *  `compact-marker-*` strings (blazer-client's Fluent files) closely enough
@@ -53,10 +53,21 @@ export function coderIsCompacting(raw: string[]): boolean {
  *  `task` (the job's original instruction, shown elsewhere only in the sidebar
  *  panel) is prepended as the first user turn so the conversation reads like a
  *  normal chat — what was asked, then what the agent did — instead of opening
- *  straight into the agent's own messages with no visible prompt. */
-export function coderMessagesToChat(raw: string[], task?: string): ChatMessage[] {
+ *  straight into the agent's own messages with no visible prompt.
+ *
+ *  A failed job (`status.type === 'error'`) closes the conversation with that
+ *  error: the panel says why while it is open, the log has to say it too, at the
+ *  point it stopped happening. Live 2026-11-30: the failure lived only in the
+ *  sidebar, so a collapsed panel turned a dead job into a silent one. */
+export function coderMessagesToChat(raw: string[], task?: string, status?: CoderJobStatus): ChatMessage[] {
   const taskMessage: ChatMessage[] = task?.trim()
     ? [{ id: 'coder-task', role: 'user', content: task.trim() }]
+    : [];
+  const failure = typeof status === 'object' && status.type === 'error'
+    ? status.message.trim()
+    : '';
+  const failureMessage: ChatMessage[] = failure
+    ? [{ id: 'coder-error', role: 'system', content: failure, kind: 'error' }]
     : [];
   return taskMessage.concat(
     raw
@@ -92,5 +103,6 @@ export function coderMessagesToChat(raw: string[], task?: string): ChatMessage[]
         return { id, role: 'assistant', content: text, kind: 'normal' };
       })
       .filter((message): message is ChatMessage => message !== null),
+    failureMessage,
   );
 }

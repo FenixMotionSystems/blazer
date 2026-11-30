@@ -9,7 +9,7 @@ import { coderMessagesToChat } from './coderMessages';
 
 export function createCoderJobController(job: CoderJob): ChatController {
   return {
-    get messages() { return coderMessagesToChat(job.agentMessages, job.task); },
+    get messages() { return coderMessagesToChat(job.agentMessages, job.task, job.status); },
     get status() {
       const s = job.status;
       if (s === 'cloning' || s === 'running') return 'running';

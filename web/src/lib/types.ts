@@ -200,6 +200,7 @@ export type ChatMessageKind =
   | 'stopped'      // job stopped by the user
   | 'tool'         // a standalone tool-call marker (coder)
   | 'pr'           // coder job opened a pull request (content = the PR URL)
+  | 'error'        // coder job failed (content = the reason the server gave)
   // Comes from the server, on the wire, and survives a reload — unlike the
   // ones above, which this client sets on itself.
   | 'injected'          // a user-role turn the RUNTIME wrote, not the human

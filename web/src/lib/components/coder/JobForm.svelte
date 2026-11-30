@@ -279,7 +279,7 @@
           onchange={(v) => repo = v}
         />
       {:else}
-        <input class="finput" bind:value={repo} placeholder="github.com/user/repo" />
+        <input class="finput" bind:value={repo} placeholder={copy.repoPlaceholder} />
       {/if}
     </div>
     <div class="field">
@@ -322,7 +322,7 @@
           onchange={(v) => model = v}
         />
       {:else}
-        <input class="finput" bind:value={model} placeholder="e.g. gpt-4o, qwen3:35b" />
+        <input class="finput" bind:value={model} placeholder={copy.modelPlaceholder} />
       {/if}
     </div>
   </div>
@@ -335,7 +335,7 @@
       <textarea
         class="prompt-ta"
         bind:value={prompt}
-        placeholder="e.g. Add rate limiting middleware to all API routes. Use tower-governor. Limit: 100 req/min per IP. Exclude WebSocket routes."
+        placeholder={copy.promptPlaceholder}
       ></textarea>
 
       <!-- Pending attachments display -->

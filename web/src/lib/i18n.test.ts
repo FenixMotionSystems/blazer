@@ -57,6 +57,9 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   routing: 'Routing', // "Routing de Visión y OCR"
   canvas: 'Canvas', // "Canvas — editor en vivo con preview"
   canvasEmptyTitle: 'Canvas',
+  // A repo path is an address, not prose: it is typed the same in both
+  // languages (the field around it says "Repositorio"/"Repository").
+  repoPlaceholder: 'github.com/user/repo',
 };
 
 /** Keys whose Spanish value is still the English copy and are not justified. */

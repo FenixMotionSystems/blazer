@@ -2,6 +2,9 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import { app } from '$lib/stores/app.svelte';
   import type { CoderJob, CoderJobStatus } from '$lib/types';
+  import { copyFor } from '$lib/i18n';
+
+  const copy = $derived(copyFor(app.locale));
 
   interface Props { job: CoderJob; onclose?: () => void }
   let { job, onclose }: Props = $props();
@@ -14,10 +17,10 @@
   const stopped = $derived(job.status === 'cancelled');
 
   function statusLabel(s: CoderJobStatus): string {
-    if (s === 'cloning') return 'cloning';
-    if (s === 'running') return 'running';
-    if (s === 'cancelled') return 'stopped';
-    if (typeof s === 'object') return s.type === 'done' ? 'done' : 'error';
+    if (s === 'cloning') return copy.cloning;
+    if (s === 'running') return copy.running;
+    if (s === 'cancelled') return copy.stopped;
+    if (typeof s === 'object') return s.type === 'done' ? copy.pipelineDone : copy.pipelineError;
     return String(s);
   }
 
@@ -36,7 +39,7 @@
     <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" class="pipe-icon">
       <path d="M5.854 4.854a.5.5 0 1 0-.708-.708l-3.5 3.5a.5.5 0 0 0 0 .708l3.5 3.5a.5.5 0 0 0 .708-.708L2.707 8l3.147-3.146zm4.292 0a.5.5 0 0 1 .708-.708l3.5 3.5a.5.5 0 0 1 0 .708l-3.5 3.5a.5.5 0 0 1-.708-.708L13.293 8l-3.147-3.146z"/>
     </svg>
-    <h3>blazer-remote</h3>
+    <h3>{copy.blazerRemote}</h3>
     <span
       class="badge"
       class:badge-run={running}
@@ -45,17 +48,22 @@
       class:badge-stop={stopped}
     >
       {#if running}● {statusLabel(job.status)}
-      {:else if done}✓ done
-      {:else if errored}✕ error
+      {:else if done}✓ {copy.pipelineDone}
+      {:else if errored}✕ {copy.pipelineError}
       {:else}■ {statusLabel(job.status)}{/if}
     </span>
-    <button class="new-job-btn" onclick={() => { app.coderState = 'idle'; }} title="New job">
+    <button class="new-job-btn" onclick={() => { app.coderState = 'idle'; }} title={copy.newAgentJob}>
       <svg viewBox="0 0 16 16" fill="currentColor">
         <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/>
       </svg>
     </button>
     {#if onclose}
-      <button class="pipe-close-btn" onclick={onclose} title="Collapse panel" aria-label="Collapse job panel">
+      <button
+        class="pipe-close-btn"
+        onclick={onclose}
+        title={copy.collapsePanel}
+        aria-label={copy.collapseJobPanel}
+      >
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
         </svg>
@@ -65,31 +73,31 @@
 
   <!-- Meta -->
   <div class="pipe-meta">
-    <span>Repo: <b>{job.repo}</b></span>
-    <span>Branch: <code class="br-tag">⎇ {job.agent_branch}</code></span>
-    <span class="task-line">Task: <b>{job.task}</b></span>
+    <span>{copy.repo} <b>{job.repo}</b></span>
+    <span>{copy.branch} <code class="br-tag">⎇ {job.agent_branch}</code></span>
+    <span class="task-line">{copy.task} <b>{job.task}</b></span>
   </div>
 
   <!-- Coarse status (detail is in the conversation) -->
   <div class="phase">
     {#if running}
       <span class="phase-dot" aria-hidden="true"></span>
-      <span>{statusLabel(job.status)}… <span class="phase-sub">see the conversation for live progress</span></span>
+      <span>{statusLabel(job.status)}… <span class="phase-sub">{copy.seeConversationProgress}</span></span>
     {:else if done}
-      <span class="phase-sub">Job complete — review the conversation for details.</span>
+      <span class="phase-sub">{copy.jobComplete}</span>
     {:else if errored}
       <span class="phase-err">{errorMsg}</span>
     {:else if stopped}
-      <span class="phase-sub">Stopped — the worktree is preserved to resume later.</span>
+      <span class="phase-sub">{copy.stoppedPreserve}</span>
     {/if}
   </div>
 
   <!-- PR card if a PR was opened -->
   {#if prUrl}
     <div class="pr-card">
-      <div class="pr-title">✓ Pull Request opened</div>
+      <div class="pr-title">✓ {copy.jobPullRequestOpened}</div>
       <a href={prUrl} target="_blank" rel="noopener" class="pr-link">
-        <Icon name="link" size={14} /> View PR on GitHub
+        <Icon name="link" size={14} /> {copy.viewPrOnGithubJob}
       </a>
     </div>
   {/if}
