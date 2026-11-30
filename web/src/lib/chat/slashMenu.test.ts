@@ -52,6 +52,42 @@ describe('slashMenuItems', () => {
 		expect(es.description.length).toBeGreaterThan(0);
 		expect(en.description.length).toBeGreaterThan(0);
 	});
+
+	test('one row per order: /clear is an alias of /new, not a second order', () => {
+		// Both spellings run startNewChat() (commands.ts), so two rows telling
+		// the same story leave the reader picking by taste.
+		const names = slashMenuItems('/', 'es').map((entry) => entry.name);
+		expect(names).toContain('/new');
+		expect(names).not.toContain('/clear');
+
+		const [row] = slashMenuItems('/new', 'es');
+		expect(row.aliases).toEqual(['/clear']);
+	});
+
+	test('no two rows of the menu say the same thing', () => {
+		const descriptions = slashMenuItems('/', 'es').map((entry) => entry.description);
+		expect(new Set(descriptions).size).toBe(descriptions.length);
+	});
+
+	test('every alias is named in the description, so the row says which is which', () => {
+		for (const entry of SLASH_COMMANDS) {
+			for (const alias of entry.aliases ?? []) {
+				expect(entry.description.es).toContain(alias);
+				expect(entry.description.en).toContain(alias);
+			}
+		}
+		const [es] = slashMenuItems('/new', 'es');
+		const [en] = slashMenuItems('/new', 'en');
+		expect(es.description).toContain('/clear');
+		expect(en.description).toContain('/clear');
+		expect(es.description).not.toBe(en.description);
+	});
+
+	test('typing an alias, or its shortcut, still finds the order it reaches', () => {
+		for (const typed of ['/clear', '/c', '/n']) {
+			expect(slashMenuItems(typed, 'es').map((entry) => entry.name)).toEqual(['/new']);
+		}
+	});
 });
 
 describe('moveSlashIndex', () => {
