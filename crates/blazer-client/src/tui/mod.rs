@@ -1975,7 +1975,7 @@ impl App {
         let _ = std::fs::create_dir_all(&workspace_memory_dir);
 
         let base_system_prompt = build_system_prompt_with_workspace(
-            &Self::current_prompt_profile(connection_mode.as_str()),
+            &Self::current_prompt_profile(),
             Some(workspace_dir.as_path()),
         );
 

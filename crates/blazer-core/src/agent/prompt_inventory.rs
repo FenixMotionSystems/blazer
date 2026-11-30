@@ -41,23 +41,26 @@ fn tui_manifest() -> String {
 
 /// The base the TUI hands every agent it builds, before the core adds tools,
 /// permission mode and role.
-fn tui_base_prompt(server_extras: Option<&str>) -> String {
+///
+/// No host extras: server mode only relays the LLM call and the TUI runs its
+/// own tools in both modes, so the paragraph that used to live here is gone
+/// (B1). With it went the copy this file had to keep in step with
+/// `blazer-client`'s — core cannot call the client, and a copy of a text that
+/// should not exist is the wrong thing to maintain.
+fn tui_base_prompt() -> String {
     let profile = blazer_common::PromptProfile {
         assistant_name: "Blazer".into(),
         surface: blazer_common::ClientSurface::Tui,
         workload: blazer_common::PromptWorkload::Coding,
         execution_mode: blazer_common::PromptExecutionMode::Direct,
-        additional_instructions: server_extras.map(str::to_string),
+        additional_instructions: None,
         ..Default::default()
     };
     blazer_common::build_system_prompt_with_workspace(&profile, None)
 }
 
 /// Build an agent the way the TUI does and return the prompt it would send.
-fn assembled(
-    configure: impl FnOnce(AgentBuilder) -> AgentBuilder,
-    server_extras: Option<&str>,
-) -> String {
+fn assembled(configure: impl FnOnce(AgentBuilder) -> AgentBuilder) -> String {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (event_tx, _event_rx) = mpsc::channel(8);
     let builder = AgentBuilder::new()
@@ -66,7 +69,7 @@ fn assembled(
         )))
         .session_store_dir(dir.path().to_path_buf())
         .session_id("prompt-inventory".into())
-        .system_prompt(tui_base_prompt(server_extras))
+        .system_prompt(tui_base_prompt())
         .host_capabilities_manifest(tui_manifest());
     let agent = configure(builder).build(event_tx).expect("agent builds");
     agent.combined_system_prompt()
@@ -84,18 +87,6 @@ fn section(out: &mut String, title: &str, where_: &str, body: &str) {
     let _ = writeln!(out, "````text\n{}\n````", body.trim_end());
 }
 
-/// The server-mode paragraph lives in blazer-client, which blazer-core cannot
-/// call. Kept verbatim from `app_client_config.rs::current_prompt_profile`; if
-/// that text changes, this copy goes stale — which is the whole argument for
-/// deleting the paragraph rather than maintaining it (see PENDING_FIXES).
-const TUI_SERVER_EXTRAS: &str =
-    "LLM relay: your provider API calls are proxied through a Blazer server. \
-This is transparent to you — all tools still run locally in the TUI.\n\
-Server extras available on top of local capabilities:\n\
-- Shared memory: memory files are synced with the web UI and other connected clients.\n\
-- Shadow-git: sessions are tracked in a git-backed store on the server for cross-device access.\n\
-These extras are additive. Prefer local tools for all file and workspace operations.";
-
 #[tokio::test]
 #[ignore = "writes a report for a person; run on purpose with BLAZER_PROMPT_DUMP"]
 async fn prompt_inventory() {
@@ -103,6 +94,18 @@ async fn prompt_inventory() {
         panic!("set BLAZER_PROMPT_DUMP to the file to write");
     };
     let _home = crate::test_support::blazer_home_guard();
+    let out = render();
+    std::fs::write(&path, &out).expect("write the prompt inventory");
+    println!(
+        "wrote {} bytes to {}",
+        out.len(),
+        std::path::Path::new(&path).display()
+    );
+}
+
+/// The whole report as a string, so a test can read what a person reads
+/// without writing a file first.
+fn render() -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -116,49 +119,34 @@ async fn prompt_inventory() {
 
     section(
         &mut out,
-        "Ensamblado · Agente principal de la TUI (modo chat, directo)",
-        "AgentBuilder con la base de la TUI + manifiesto de la TUI",
-        &assembled(|b| b.permission_mode(PermissionMode::Default), None),
-    );
-    section(
-        &mut out,
-        "Ensamblado · Agente principal de la TUI (modo chat, SERVER)",
-        "igual que el anterior + el párrafo de relay de app_client_config.rs",
-        &assembled(
-            |b| b.permission_mode(PermissionMode::Default),
-            Some(TUI_SERVER_EXTRAS),
-        ),
+        "Ensamblado · Agente principal de la TUI",
+        "AgentBuilder con la base de la TUI + manifiesto de la TUI (la misma en los dos modos de conexión)",
+        &assembled(|b| b.permission_mode(PermissionMode::Default)),
     );
     section(
         &mut out,
         "Ensamblado · Coordinador de swarm",
         "PermissionMode::Swarm",
-        &assembled(|b| b.permission_mode(PermissionMode::Swarm), None),
+        &assembled(|b| b.permission_mode(PermissionMode::Swarm)),
     );
     section(
         &mut out,
         "Ensamblado · Subagente (`sub_agent`, sin swarm)",
         "is_subagent(true)",
-        &assembled(
-            |b| {
-                b.is_subagent(true)
-                    .permission_mode(PermissionMode::BypassPermissions)
-            },
-            None,
-        ),
+        &assembled(|b| {
+            b.is_subagent(true)
+                .permission_mode(PermissionMode::BypassPermissions)
+        }),
     );
     section(
         &mut out,
         "Ensamblado · Miembro de swarm",
         "is_subagent(true) + coordinator_session_id",
-        &assembled(
-            |b| {
-                b.is_subagent(true)
-                    .coordinator_session_id("00000000-0000-0000-0000-000000000000".into())
-                    .permission_mode(PermissionMode::BypassPermissions)
-            },
-            None,
-        ),
+        &assembled(|b| {
+            b.is_subagent(true)
+                .coordinator_session_id("00000000-0000-0000-0000-000000000000".into())
+                .permission_mode(PermissionMode::BypassPermissions)
+        }),
     );
 
     // ---- Pieces --------------------------------------------------------
@@ -203,11 +191,28 @@ async fn prompt_inventory() {
         &super::doom_loop::turn_paused_notice(244_800, 272_000),
     );
 
-    let written = std::fs::write(&path, &out);
-    written.expect("write the prompt inventory");
-    println!(
-        "wrote {} bytes to {}",
-        out.len(),
-        std::path::Path::new(&path).display()
+    out
+}
+
+/// What the inventory says the TUI sends has to be what the TUI sends.
+///
+/// The report used to carry a second TUI entry for server mode, holding a
+/// verbatim copy of the relay paragraph from `app_client_config.rs` — a copy
+/// core could never check, kept in step by hand. The paragraph is gone, so the
+/// copy is gone with it, and one TUI prompt is all there is (B1).
+#[test]
+fn the_inventory_shows_one_tui_prompt_and_no_relay_paragraph() {
+    let _home = crate::test_support::blazer_home_guard();
+    let report = render();
+    assert!(
+        !report.contains("LLM relay"),
+        "the inventory still describes the relay to the model"
+    );
+    assert_eq!(
+        report
+            .matches("Ensamblado · Agente principal de la TUI")
+            .count(),
+        1,
+        "the TUI has one prompt, not one per connection mode"
     );
 }
