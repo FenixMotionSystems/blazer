@@ -197,14 +197,20 @@ impl App {
 
         // Warn if the chosen effort isn't valid for the current provider/model.
         //
-        // Catalogue first, same as the picker. Judging by the heuristic table
-        // told Javiju that `xhigh` "may not be supported" on a model whose
-        // models.dev entry lists it explicitly — a warning that is wrong is
-        // worse than none, because the next real one gets ignored too.
+        // The ladder is read the same way the picker reads it
+        // (`effort_values_for`): what the server announced for this model
+        // first, then the catalogue. Judging by the heuristic table told Javiju
+        // that `xhigh` "may not be supported" on a model whose models.dev entry
+        // lists it explicitly — a warning that is wrong is worse than none,
+        // because the next real one gets ignored too. And reading only the
+        // catalogue made the note contradict the picker: on 2026-11-30 the
+        // server's llama.cpp announced `minimal`, the picker offered it, and
+        // `/effort minimal` was answered with the table's
+        // "low | medium | high | max".
         let provider_warning = if let Some(effort_str) = effort.as_deref() {
             let (provider_id, model) = self.active_provider_and_model();
             let (valid, provider_name): (Vec<String>, String) =
-                match Self::catalog_effort_values(&provider_id, &model) {
+                match self.effort_values_for(&provider_id, &model) {
                     Some(values) => (values, model.clone()),
                     None => {
                         let (valid, name) = valid_efforts_for_provider(&provider_id, &model);
@@ -805,6 +811,92 @@ mod effort_picker_filter_tests {
             values,
             vec![None, Some("low"), Some("max")],
             "only what the server says the model takes, plus «Default»"
+        );
+    }
+
+    /// 2026-11-30: choosing `minimal` on the server's llama.cpp — an endpoint
+    /// that announces `minimal` among its levels — answered «podría no ser
+    /// válido … recomendados: low | medium | high | max». The note read the
+    /// hand-written table while the picker read the server's ladder, so the two
+    /// contradicted each other. Both now read the same source.
+    #[test]
+    fn the_effort_note_uses_the_ladder_the_server_announces() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _path = crate::tui::config_paths::test_override::override_client_config_path(
+            dir.path().join("blazer-client.toml"),
+        );
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [{
+                    "id": "local",
+                    "label": "Local",
+                    "provider": "openai",
+                    "baseUrl": "http://local",
+                    "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini"],
+                    "modelEffortValues": {
+                        "inkling-2-mini": ["minimal", "low", "medium", "high", "max"]
+                    }
+                }]
+            }))
+            .unwrap(),
+        );
+
+        let message = app.set_reasoning_effort_for_current_connection(Some("minimal"));
+        assert!(
+            !message.contains("podría no ser válido"),
+            "an announced level must not be doubted: {message}"
+        );
+    }
+
+    /// The other half: a level the endpoint did NOT announce still gets the
+    /// note, and the note lists what it did announce — not the table's words.
+    #[test]
+    fn the_effort_note_names_the_levels_the_server_announced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _path = crate::tui::config_paths::test_override::override_client_config_path(
+            dir.path().join("blazer-client.toml"),
+        );
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [{
+                    "id": "local",
+                    "label": "Local",
+                    "provider": "openai",
+                    "baseUrl": "http://local",
+                    "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini"],
+                    "modelEffortValues": {
+                        "inkling-2-mini": ["minimal", "low", "medium", "high"]
+                    }
+                }]
+            }))
+            .unwrap(),
+        );
+
+        let message = app.set_reasoning_effort_for_current_connection(Some("xhigh"));
+        assert!(message.contains("podría no ser válido"), "{message}");
+        assert!(
+            message.contains("minimal | low | medium | high"),
+            "the announced ladder, not the table's: {message}"
+        );
+        assert!(
+            !message.contains("max"),
+            "a level the endpoint did not announce is not recommended: {message}"
         );
     }
 
