@@ -870,8 +870,17 @@ pub async fn publish_artifact(
         ));
     }
 
-    let artifact_id = Uuid::new_v4().to_string();
-    let target_path = if path_is_within(&source_path, &artifacts_root) {
+    let registering = path_is_within(&source_path, &artifacts_root);
+    // Same name again in this conversation: same artifact, new content.
+    let artifact_id = if registering {
+        None
+    } else {
+        artifact_with_name(base_dir, session_id, &artifact_base_name(&source_path, label))
+            .await
+            .map(|record| record.id)
+    }
+    .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let target_path = if registering {
         source_path.clone()
     } else {
         let target_name = build_artifact_filename(&artifact_id, &source_path, label);
@@ -1259,6 +1268,25 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 fn build_artifact_filename(artifact_id: &str, source_path: &Path, label: Option<&str>) -> String {
+    format!("{}-{}", artifact_id, artifact_base_name(source_path, label))
+}
+
+/// The artifact already published in this session under the same name, if any:
+/// publishing that name again is a new version of it, not a second artifact.
+async fn artifact_with_name(
+    base_dir: &Path,
+    session_id: &str,
+    base_name: &str,
+) -> Option<SessionArtifactRecord> {
+    list_session_artifacts(base_dir, session_id)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|record| record.stored_name == format!("{}-{}", record.id, base_name))
+}
+
+/// The name part of a stored artifact file, without the id prefix.
+fn artifact_base_name(source_path: &Path, label: Option<&str>) -> String {
     let original_name = source_path
         .file_name()
         .and_then(|value| value.to_str())
@@ -1277,7 +1305,7 @@ fn build_artifact_filename(artifact_id: &str, source_path: &Path, label: Option<
         base.push('.');
         base.push_str(original_ext);
     }
-    format!("{}-{}", artifact_id, base)
+    base
 }
 
 fn artifact_sidecar_path(path: &Path) -> PathBuf {
@@ -1761,6 +1789,39 @@ mod tests {
             "the stored name still carries the id: {}",
             record.stored_name
         );
+    }
+
+    /// Publishing the same name again in a conversation is a new version of
+    /// that artifact, not a second download beside it. On 30-11 «añade una
+    /// columna color» left two `frutas.csv` in the chat, and the model had to
+    /// warn that the old one was still there.
+    #[tokio::test]
+    async fn publishing_the_same_name_again_replaces_that_artifact() {
+        let dir = tempdir().unwrap();
+        let first = publish_artifact_from_bytes(
+            dir.path(),
+            "sess-again",
+            "frutas.csv",
+            b"fruta,precio\n",
+            None,
+        )
+        .await
+        .unwrap();
+        let second = publish_artifact_from_bytes(
+            dir.path(),
+            "sess-again",
+            "frutas.csv",
+            b"fruta,precio,color\n",
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(second.id, first.id, "same name, same artifact");
+        let listed = list_session_artifacts(dir.path(), "sess-again").await.unwrap();
+        assert_eq!(listed.len(), 1, "one artifact, not two: {listed:?}");
+        let content = std::fs::read_to_string(&second.absolute_path).unwrap();
+        assert_eq!(content, "fruta,precio,color\n", "the new version is the one kept");
     }
 
     #[tokio::test]
