@@ -22,13 +22,14 @@ fn strip_reasoning_tags(text: &str) -> String {
 }
 
 /// The part of the separate-request compaction prompt that is not the
-/// conversation itself: the JSONL path and the TODO snapshot. On the
-/// conversation's own prefix the model already has the conversation.
+/// conversation itself: the TODO snapshot. On the conversation's own prefix the
+/// model already has the conversation, the path travels in the summary marker
+/// `to_system_message` writes, and the instructions carry their own budget, so
+/// there is no path line left to prepend (2026-11-29).
 fn compaction_prompt_tail(prompt: &str) -> String {
-    let path = prompt.lines().next().unwrap_or_default();
     match prompt.rfind("\n\nActive TODO snapshot:\n") {
-        Some(at) => format!("{path}{}", &prompt[at..]),
-        None => path.to_string(),
+        Some(at) => prompt[at..].to_string(),
+        None => String::new(),
     }
 }
 
@@ -2234,42 +2235,93 @@ impl Agent {
         Ok(path)
     }
 
-    /// The current text of every skill loaded in `compacted` and not again in
-    /// `recent`, for the compacted history. Bounded: past the budget a skill is
-    /// named only, to be loaded again with skill_read.
+    /// The skills this session had loaded and the summary does not carry word
+    /// for word, for the compacted history.
+    ///
+    /// A SHORT skill (under `LONG_SKILL_TOKENS`) rides whole, as it always did:
+    /// its procedure is cheap and losing it costs a re-read.
+    ///
+    /// A LONG one is only named, with what it was for, and its «loaded» mark is
+    /// dropped (2026-11-29). Two reasons: a long text is exactly what the
+    /// summary budget is for, and a mark without its text is a lie a gate
+    /// believes — the swarm gate reads it and would trust a contract nobody has
+    /// any more.
     async fn loaded_skills_block(
-        &self,
+        &mut self,
         compacted: &[ChatMessage],
         recent: &[ChatMessage],
     ) -> Option<String> {
         const BUDGET_CHARS: usize = 24_000;
+        /// Below this a skill is repeated whole; above it, name and purpose.
+        const LONG_SKILL_TOKENS: usize = 2_000;
+
         let still_there = skills_loaded_in(recent);
+        let read_here = skills_loaded_in(compacted);
+        let mut names: Vec<String> = read_here
+            .iter()
+            .filter(|name| !still_there.contains(name))
+            .cloned()
+            .collect();
+        // A mark with no `skill_read` of its own in the kept part: the swarm
+        // contract is handed over inside a tool answer, so its text went with
+        // the turns the summary replaced while the mark still said «read».
+        // Naming it and forgetting the mark brings the gate back.
+        let mut unread: Vec<String> = self
+            .loaded_skills
+            .keys()
+            .filter(|name| !still_there.contains(*name) && !names.contains(*name))
+            .cloned()
+            .collect();
+        unread.sort();
+        names.extend(unread);
+
         let mut used = 0usize;
         let mut parts = Vec::new();
-        for name in skills_loaded_in(compacted)
-            .into_iter()
-            .filter(|name| !still_there.contains(name))
-        {
-            let body = self
-                .tool_executor
-                .execute(ToolType::SkillRead, serde_json::json!({ "name": name }))
-                .await
-                .ok()
-                .filter(|result| result.success)
-                .and_then(|result| serde_json::from_str::<serde_json::Value>(&result.output).ok())
-                .and_then(|value| value.get("body")?.as_str().map(str::to_string));
-            match body {
+        let mut forget: Vec<String> = Vec::new();
+        for name in &names {
+            let body = self.skill_body(name).await;
+            let whole = body.as_deref().filter(|body| {
+                read_here.contains(name) && estimate_tokens(body) < LONG_SKILL_TOKENS
+            });
+            match whole {
                 Some(body) if used + body.len() <= BUDGET_CHARS => {
                     used += body.len();
                     parts.push(format!("### {name}\n{}", body.trim()));
                 }
-                // Gone since, or over budget: named, to reload if needed.
-                _ => parts.push(format!(
-                    "### {name}\n(load it again with skill_read if you still need it)"
-                )),
+                _ => {
+                    let tokens = body.as_deref().map(estimate_tokens).unwrap_or(0);
+                    let mut line = match tokens {
+                        0 => format!("### {name} — read earlier in this session, gone since"),
+                        _ => format!(
+                            "### {name} — not repeated (~{tokens} tokens); read it again \
+                             with skill_read before using it"
+                        ),
+                    };
+                    if let Some(purpose) = body.as_deref().and_then(skill_description) {
+                        line.push('\n');
+                        line.push_str(&purpose);
+                    }
+                    parts.push(line);
+                    forget.push(name.clone());
+                }
             }
         }
+        for name in forget {
+            self.record_skill_unloaded(&name);
+        }
         (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// The current text of one skill, read as it is now. `None` when it is gone
+    /// (deleted, renamed, or never a disk skill).
+    async fn skill_body(&self, name: &str) -> Option<String> {
+        self.tool_executor
+            .execute(ToolType::SkillRead, serde_json::json!({ "name": name }))
+            .await
+            .ok()
+            .filter(|result| result.success)
+            .and_then(|result| serde_json::from_str::<serde_json::Value>(&result.output).ok())
+            .and_then(|value| value.get("body")?.as_str().map(str::to_string))
     }
 
     /// `skill_proposals`: the skills Blazer proposed in this session.
@@ -3979,7 +4031,12 @@ impl Agent {
     /// call's exact system prompt, the same tools
     /// and the same messages, then the summary instructions as a final user
     /// message. Codex compacts the same way, for the same reason.
-    fn compaction_request_on_prefix(&self, prompt: &str, max_tokens: Option<u32>) -> ChatInput {
+    fn compaction_request_on_prefix(
+        &self,
+        prompt: &str,
+        summary_budget_tokens: u32,
+        max_tokens: Option<u32>,
+    ) -> ChatInput {
         let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
         // Outside a turn (a `/compact` agent never ran one) there is no native
         // tail, and `native_wire_messages` would count the whole history as
@@ -3991,14 +4048,23 @@ impl Agent {
         } else {
             text_protocol_view(self.windowed_history())
         };
+        // The budget the summary may fill is substituted into the instructions:
+        // the model has to know where the wall is, because what gets cut when it
+        // overruns is the END of its own output (2026-11-29).
+        let instructions = COMPACTION_PROMPT.replace(
+            "{summary_budget_tokens}",
+            &summary_budget_tokens.to_string(),
+        );
         messages.push(ChatMessage::text(
             "user",
             format!(
                 "[Compaction request] This conversation is about to be replaced by a summary. \
                  Do not call any tool and do not continue the task: write the summary now, \
-                 following these instructions exactly.\n\n{COMPACTION_PROMPT}\n\n{prompt_tail}",
+                 following these instructions exactly.\n\n{instructions}\n\n{prompt_tail}",
                 prompt_tail = compaction_prompt_tail(prompt),
-            ),
+            )
+            .trim_end()
+            .to_string(),
         ));
         ChatInput {
             system: self
@@ -4199,7 +4265,10 @@ impl Agent {
         // 370k-token session to a 1.3k summary (2026-10-26). Ask for the full
         // summary budget; a provider that refuses it gets asked again below
         // with no limit at all.
-        let max_tokens = Some(crate::compaction::compaction_budget(None));
+        // A quarter of what is being replaced, between 4k and the 12k cap: the
+        // same number the instructions below tell the model it has.
+        let summary_budget_tokens = crate::compaction::summary_budget(original_tokens, None);
+        let max_tokens = Some(summary_budget_tokens);
         // First on the conversation's own prefix: same system prompt, tools and
         // messages as the last call, with the summary request appended, so the
         // provider serves nearly all of it from cache. Built as a separate
@@ -4209,7 +4278,8 @@ impl Agent {
         // sending all of it again would only overflow again.
         let mut summary_xml = None;
         if !matches!(trigger, crate::session::CompactionTrigger::Overflow) {
-            let request = self.compaction_request_on_prefix(&prompt, max_tokens);
+            let request =
+                self.compaction_request_on_prefix(&prompt, summary_budget_tokens, max_tokens);
             summary_xml = self
                 .run_compaction_call(request, reason.clone(), trigger)
                 .await
@@ -4230,8 +4300,12 @@ impl Agent {
             Some(text) => text,
             None => {
                 let session_id = self.session.session_id().to_string();
+                let instructions = COMPACTION_PROMPT.replace(
+                    "{summary_budget_tokens}",
+                    &summary_budget_tokens.to_string(),
+                );
                 let request = |max_tokens| ChatInput {
-                    system: COMPACTION_PROMPT.to_string(),
+                    system: instructions.clone(),
                     messages: vec![ChatMessage::text("user", prompt.clone())],
                     max_tokens,
                     session_id: Some(session_id.clone()),
@@ -4509,6 +4583,19 @@ impl Agent {
         let _ = self.append_session_entry(&SessionEntry::SkillLoaded {
             name: name.to_string(),
             version,
+            ts: now_ts(),
+        });
+    }
+
+    /// Forget that this session has read `name`, in memory and in its log.
+    ///
+    /// A compaction that did not keep the skill's text calls this: a gate that
+    /// reads the mark (the swarm one does) would otherwise take for read a
+    /// contract that is no longer anywhere in the conversation (2026-11-29).
+    pub(crate) fn record_skill_unloaded(&mut self, name: &str) {
+        self.loaded_skills.remove(name);
+        let _ = self.append_session_entry(&SessionEntry::SkillUnloaded {
+            name: name.to_string(),
             ts: now_ts(),
         });
     }
@@ -9595,7 +9682,8 @@ pub(crate) fn compacted_history(
     }
     if let Some(skills) = loaded_skills {
         text.push_str(
-            "\n\n## Skills you had loaded, as they are now (kept whole, not summarized; still in force)\n",
+            "\n\n## Skills you had loaded (a short one is kept whole; a long one is only \
+             named — read it again with skill_read before using it)\n",
         );
         text.push_str(skills);
     }
@@ -9603,6 +9691,28 @@ pub(crate) fn compacted_history(
     let mut history = vec![ChatMessage::text("system", compacted_message)];
     history.extend(recent.iter().cloned());
     history
+}
+
+/// The `description:` of a skill's frontmatter, to name it without repeating it.
+/// `None` when the body has no frontmatter or no description in it.
+fn skill_description(body: &str) -> Option<String> {
+    let mut lines = body.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        let line = line.trim();
+        if line == "---" {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("description:") {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The skills `skill_read` loaded in `messages`, in first-load order, each once.
@@ -10790,6 +10900,9 @@ mod compacted_history_tests {
 
     fn make_summary() -> crate::compaction::CompactionSummary {
         crate::compaction::CompactionSummary {
+            requirements: String::new(),
+            next_steps: String::new(),
+            files: String::new(),
             brief: "brief".into(),
             events: "events".into(),
             current_state: "state".into(),
@@ -10997,6 +11110,9 @@ mod parse_subagent_and_marker_tests {
     fn compacted_marker_line_includes_part_number() {
         use crate::compaction::CompactionSummary;
         let summary = CompactionSummary {
+            requirements: String::new(),
+            next_steps: String::new(),
+            files: String::new(),
             brief: "brief".into(),
             events: "events".into(),
             current_state: "state".into(),

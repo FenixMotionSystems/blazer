@@ -218,18 +218,78 @@ impl SessionFileInfo {
 // Compaction Prompt Template
 // =============================================================================
 
-/// System prompt for the compaction sub-agent.
-/// The model receives this + the messages to compact, and must output
-/// a structured 3-phase summary.
-/// Output budget for the compaction summary. A dense 3-section summary
-/// (`<BRIEF>`/`<EVENTS>`/`<CURRENT_STATE>`) fits comfortably here. A flat 1_800
-/// used to truncate the model mid-summary (it filled `<BRIEF>`, then ran out of
-/// tokens, leaving EVENTS and CURRENT_STATE empty). A summary is bounded by
-/// nature, so a fixed cap is fine — unlike per-turn max_tokens, which must scale
-/// with the model. Lives in core so every surface (TUI server+direct, web,
-/// coder, FenixPad) shares one budget. TODO: once per-model output limits are
-/// available, make this `min(model_output, this)`.
-pub const COMPACTION_RESPONSE_MAX_TOKENS: u32 = 16_384;
+/// The instructions of a compaction, sent as the last user message of the
+/// request (normal route) or as its system prompt (fallback route).
+///
+/// Six sections (2026-11-29): `<BRIEF>`, `<REQUIREMENTS>`, `<CURRENT_STATE>`,
+/// `<NEXT_STEPS>`, `<FILES>` and `<EVENTS>`. The order is the reading order:
+/// what is cut when the budget runs out is the end, so the long lists
+/// (`<FILES>`, `<EVENTS>`) go last and the state and the next steps survive a
+/// truncation. The parser searches by tag, so an old three-section summary
+/// still loads.
+///
+/// `{summary_budget_tokens}` is substituted per request (`summary_budget`): the
+/// model is told where the wall is, because the end of this very output is the
+/// section that matters most.
+pub const COMPACTION_PROMPT: &str = r#"You are performing a CONTEXT CHECKPOINT. Write the handoff for the assistant that will continue this same conversation with the person. Blazer keeps the latest turns and the person's own messages word for word beside your summary, and reloads the todo list and the short loaded skills whole; everything else the next assistant knows about this work comes from what you write here. Losing the thread costs far more than a long summary, so be thorough — but put the detail where it restores what those kept parts cannot.
+
+Output EXACTLY this XML format, in this order:
+
+<COMPACTION>
+<BRIEF>
+One short paragraph: what the person is trying to get done, in which project (exact repo name and paths), and how far it is. No history here.
+</BRIEF>
+<REQUIREMENTS>
+Everything the person said about HOW the work must be done, in their own words when they said it once: always / never, vetoes ("no, not that"), scope boundaries, preferences, conventions they imposed, and fixed facts that change the answer (versions, names, accounts, ports, environments). One bullet per rule. Write "(none)" when they stated none.
+</REQUIREMENTS>
+<CURRENT_STATE>
+Where things stand, as labelled lines, not prose:
+- Working on: what was in flight at this instant, named exactly.
+- Done and verified: what is finished and HOW it was proven (test name, command, run).
+- Unverified: what is written but not proven, and what would prove it.
+- Waiting on the person: questions you asked and they have not answered, approvals still pending, decisions only they can take. Their open requests, quoted verbatim, unanswered.
+- Do not redo: what must not be redone or re-investigated.
+- Artifacts: branches with their tips, commits by hash, uncommitted changes, files, dumps and screenshots produced and where, processes still running.
+</CURRENT_STATE>
+<NEXT_STEPS>
+What to do next, ordered and concrete enough to start without asking: the file, function or command to touch first. Point at todo items instead of copying them. "(none)" when the work is closed.
+</NEXT_STEPS>
+<FILES>
+The files and directories the next assistant must open to continue, most important first, at most 15. One line each: path — why it matters. Never everything that was read or touched.
+</FILES>
+<EVENTS>
+The work in chronological order, numbered. For each significant step: what was asked or found; the files, functions, types, commands and commits involved (names, paths and hashes exactly); and the outcome — for a bug, the ROOT CAUSE and the fix, for a measurement, the numbers. Every DECISION carries its WHY (the reason changes how the next step is approached: "a re-placement, not an animation"), every correction the person made ("no, not that — …"), every approach tried and dropped (so it is not tried again) and every gotcha found. Recent work in detail; older resolved work shorter but still present.
+</EVENTS>
+</COMPACTION>
+
+RULES:
+- Do not call any tool and do not continue the task: you are writing a report, not working.
+- This request is not part of the conversation. Never attribute any of it to the person, never mention a summary, a checkpoint or a compaction, and never answer or perform anything the transcript leaves open — open requests stay pending in CURRENT_STATE, quoted.
+- No code, ever: names of files, functions, types, commands and commits only.
+- Copy, do not paraphrase: names, IDs, paths, versions, hashes, numbers and the person's words. If you do not know, write "unknown" — never a plausible guess.
+- Drop only pleasantries and meta-commentary. Decisions, corrections, abandoned approaches and open items all stay, however long that makes it.
+- The budget is {summary_budget_tokens} output tokens. If it runs short, compress the OLDEST EVENTS; never cut REQUIREMENTS, CURRENT_STATE, NEXT_STEPS or FILES, and always close every tag.
+- If the transcript already holds a <COMPACTION> block from an earlier checkpoint, this one replaces it: carry forward what is still true, let newer turns win, drop what is settled or stale, never nest one block inside another.
+- Do not restate what the kept turns, the todo list or the loaded skills already carry.
+- Write in the language the person uses, and keep their quoted words in the original.
+- Leave skills out: no proposals, none saved or dropped, and never copy a skill's content. Blazer puts the short loaded skills back beside this summary whole and keeps only the name of a long one; when a long one decided how this work is done, name it in one line inside CURRENT_STATE.
+"#;
+
+/// Whether `system` is the compaction instructions. They are sent with
+/// `{summary_budget_tokens}` already substituted, so they cannot be compared
+/// with `COMPACTION_PROMPT` any more (2026-11-29).
+pub fn is_compaction_prompt(system: &str) -> bool {
+    system.contains("You are performing a CONTEXT CHECKPOINT")
+}
+
+/// Output budget for the compaction summary: what `summary_budget` may not
+/// exceed, and the whole of what `compaction_budget` gives the ladder.
+///
+/// Was 16_384. Javiju decided 12k on 2026-11-29 («12k como tope por ahora»),
+/// and the prompt now tells the model this number, so the two must agree: a
+/// summary cut short loses the END of the output, which is `<EVENTS>` — the
+/// state and the next steps come before it precisely so they survive.
+pub const COMPACTION_RESPONSE_MAX_TOKENS: u32 = 12_288;
 
 /// What a compaction keeps word for word (design 2026-10-26, «compactación
 /// con hilo»): the latest turns, measured in tokens like opencode (2k–15k,
@@ -246,66 +306,68 @@ pub fn compaction_person_messages_budget(window_tokens: usize) -> usize {
     (window_tokens / 6).clamp(1_000, COMPACTION_PERSON_MESSAGES_MAX_TOKENS)
 }
 
-/// The summary budget: the model's own max output, capped so a summary never
-/// needs more than COMPACTION_RESPONSE_MAX_TOKENS. Unknown output → the cap.
+/// The ceiling of a summary: the model's own max output, capped so a summary
+/// never needs more than COMPACTION_RESPONSE_MAX_TOKENS. Unknown output → the
+/// cap. Used by the ladder, which reserves this much room.
 pub fn compaction_budget(model_output_tokens: Option<u32>) -> u32 {
     model_output_tokens
         .unwrap_or(COMPACTION_RESPONSE_MAX_TOKENS)
         .min(COMPACTION_RESPONSE_MAX_TOKENS)
 }
 
-pub const COMPACTION_PROMPT: &str = r#"You are performing a CONTEXT CHECKPOINT. Write a handoff for the assistant that will continue this same conversation with the person: it keeps the latest turns and the person's own messages word for word, and everything else it knows comes from what you write here. Losing the thread costs far more than a long summary — be thorough. You MUST output EXACTLY this XML format:
-
-<COMPACTION>
-<BRIEF>
-One or two paragraphs: what the person wants overall, in what project(s) (exact paths and repo names), and what has been accomplished. Include the requirements, preferences and constraints they stated — quote key phrases verbatim (names, versions, "must not", "always").
-</BRIEF>
-<EVENTS>
-The work in chronological order, as a numbered list. For EACH significant step:
-- what was asked or found,
-- the files / functions / components / commands / commits involved (names, paths and hashes exactly; NO code),
-- the outcome — for a bug, the ROOT CAUSE and the fix; for a measurement, the numbers.
-Also record every DECISION with its WHY (the reason changes how the next step is approached: "a re-placement, not an animation"), corrections the person made ("no, not that — …"), approaches that were tried and failed (so they are not repeated), and gotchas discovered. Keep detail for recent work; older resolved work can be shorter but must still be there.
-</EVENTS>
-<CURRENT_STATE>
-Exactly where things stand: what was being worked on at the moment of the checkpoint, what is verified DONE (and how it was verified), what is UNVERIFIED and why, what is PENDING with the concrete next step, and anything that must NOT be redone. The state of every artifact: branches and their tips, uncommitted changes, files and screenshots produced and where they are, background tasks still running. Reference the todo list if items exist instead of repeating them. For the full conversation: {jsonl_path}
-</CURRENT_STATE>
-</COMPACTION>
-
-RULES:
-- NEVER include code snippets — only names of files, functions, types, commands.
-- Be faithful and specific: preserve names, IDs, paths, versions, commit hashes and decisions exactly. Write only what happened in THIS conversation.
-- Omit only pleasantries and meta-commentary: every decision, correction, failed approach and open item stays, however long that makes it.
-- The person's standing preferences and rules (what to always or never do, how they want things done) go in BRIEF in their exact words, even when stated only once.
-- If there's a todo list, reference it instead of repeating its items.
-- Leave skills out: no skill proposals, skills saved or dropped, or the content of skills that were loaded. Blazer puts the loaded ones back beside this summary, whole.
-- Replace {jsonl_path} with the actual path provided.
-"#;
+/// What the summary of THIS compaction is allowed to write: a quarter of what
+/// it replaces, between 4k and the ceiling (2026-11-29).
+///
+/// One fixed number for every session made the model fill 12k for an 8k
+/// session and hold back on a 370k one, which is backwards: the summary is the
+/// only thing that survives the part being replaced.
+///
+/// Honest limit: with a small window (a local 8k model) even the 4k floor does
+/// not fit. There the window decides, and `compaction_budget` does not see the
+/// window yet — left as it is, noted in the report.
+pub fn summary_budget(compacted_tokens: usize, model_output_tokens: Option<u32>) -> u32 {
+    let proportional = (compacted_tokens / 4).clamp(4_000, COMPACTION_RESPONSE_MAX_TOKENS as usize)
+        as u32;
+    proportional.min(compaction_budget(model_output_tokens))
+}
 
 // =============================================================================
-// Summary Format (3-Phase)
+// Summary Format
 // =============================================================================
 
-/// 3-phase compaction summary.
-/// Phase 1: Brief overview of everything discussed/done
-/// Phase 2: Detailed events with files/functions (no code)
-/// Phase 3: Current state, what was being worked on, link to JSONL
+/// A compaction summary, in the order the prompt asks for it.
+///
+/// `<BRIEF>`, `<REQUIREMENTS>`, `<CURRENT_STATE>`, `<NEXT_STEPS>`, `<FILES>`,
+/// `<EVENTS>`. The last three sections of the prompt (`REQUIREMENTS`,
+/// `NEXT_STEPS`, `FILES`) arrived on 2026-11-29 and are `Option`-shaped on the
+/// wire: a summary written before them — or by a model that closed none of the
+/// tags — deserializes with them empty instead of failing.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompactionSummary {
-    /// Phase 1: Brief overview
-    /// "First X was discussed, I implemented Y, user asked for Z..."
+    /// What the person is trying to get done, in what project, and how far.
     pub brief: String,
 
-    /// Phase 2: Detailed events (problem->solution, files affected)
-    /// "Initial problem was error in foo(). Modified bar.rs and baz.rs.
-    ///  Refactored the handler in handler.rs::process_request()..."
-    /// NO code snippets, only names of files/functions.
-    pub events: String,
+    /// The person's rules: always / never, vetoes, scope, conventions and the
+    /// fixed facts that change an answer. Empty for summaries from before
+    /// 2026-11-29 or when they stated none.
+    #[serde(default)]
+    pub requirements: String,
 
-    /// Phase 3: Current state + what was being worked on + TODO reference
-    /// "Was working on the auth middleware. See todo list for remaining items.
-    ///  For full chat history: session_abc123_part1.jsonl"
+    /// Where things stand: working on, done and how it was proven, unverified,
+    /// waiting on the person, what not to redo, artifacts.
     pub current_state: String,
+
+    /// What to do next, ordered. Empty when the work was closed.
+    #[serde(default)]
+    pub next_steps: String,
+
+    /// The files and directories to open to continue, most important first.
+    #[serde(default)]
+    pub files: String,
+
+    /// The work in chronological order, with root causes, decisions and why,
+    /// corrections, abandoned approaches and gotchas. No code.
+    pub events: String,
 
     /// Reference to original JSONL file for the compacted messages
     pub original_jsonl: String,
@@ -333,12 +395,27 @@ impl CompactionSummary {
             self.messages_compacted, self.part
         );
 
+        // The order the prompt asked for, so the model reads the summary the
+        // way it wrote it and the state and the next steps are not buried at
+        // the end. An empty section is skipped instead of shown blank: summaries
+        // from before 2026-11-29 carry none of the new ones.
         msg.push_str("## Overview\n");
         msg.push_str(&self.brief);
-        msg.push_str("\n\n## Key Events\n");
-        msg.push_str(&self.events);
-        msg.push_str("\n\n## Current State\n");
-        msg.push_str(&self.current_state);
+        for (heading, text) in [
+            ("## Requirements", &self.requirements),
+            ("## Current State", &self.current_state),
+            ("## Next Steps", &self.next_steps),
+            ("## Files", &self.files),
+            ("## Key Events", &self.events),
+        ] {
+            if text.trim().is_empty() {
+                continue;
+            }
+            msg.push_str("\n\n");
+            msg.push_str(heading);
+            msg.push('\n');
+            msg.push_str(text);
+        }
 
         if let Some(ref todos) = self.todo_snapshot {
             msg.push_str("\n\n## Active Todo List\n");
@@ -443,14 +520,27 @@ pub fn parse_compaction_output(
     let current_state = extract_tag_opt(xml, "CURRENT_STATE")
         .unwrap_or_default()
         .replace("{jsonl_path}", original_jsonl);
+    // Optional (2026-11-29): a summary from the old three-section format has no
+    // such tags, and one cut off by the output budget stops before reaching
+    // them. Either way the compaction goes ahead with what it got.
+    let requirements = extract_tag_opt(xml, "REQUIREMENTS").unwrap_or_default();
+    let next_steps = extract_tag_opt(xml, "NEXT_STEPS").unwrap_or_default();
+    let files = extract_tag_opt(xml, "FILES").unwrap_or_default();
 
-    let summary_tokens =
-        estimate_tokens(&brief) + estimate_tokens(&events) + estimate_tokens(&current_state);
+    let summary_tokens = estimate_tokens(&brief)
+        + estimate_tokens(&requirements)
+        + estimate_tokens(&events)
+        + estimate_tokens(&current_state)
+        + estimate_tokens(&next_steps)
+        + estimate_tokens(&files);
 
     Ok(CompactionSummary {
         brief,
-        events,
+        requirements,
         current_state,
+        next_steps,
+        files,
+        events,
         original_jsonl: original_jsonl.to_string(),
         messages_compacted,
         original_tokens,
@@ -1000,11 +1090,156 @@ mod compaction_budget_tests {
     fn unknown_output_defaults_to_cap() {
         assert_eq!(compaction_budget(None), COMPACTION_RESPONSE_MAX_TOKENS);
     }
+
+    // The summary budget follows what it replaces (2026-11-29): a quarter of
+    // the compacted tokens, with a floor so a short session still gets a usable
+    // handoff and a ceiling so a huge one does not write a book.
+    #[test]
+    fn a_summary_budget_is_a_quarter_of_what_it_replaces_between_floor_and_cap() {
+        assert_eq!(summary_budget(8_000, None), 4_000, "the floor");
+        assert_eq!(summary_budget(20_000, None), 5_000);
+        assert_eq!(
+            summary_budget(370_000, None),
+            COMPACTION_RESPONSE_MAX_TOKENS,
+            "the cap"
+        );
+        assert_eq!(
+            summary_budget(370_000, Some(8_000)),
+            8_000,
+            "a model that cannot write more than 8k is not asked for 12k"
+        );
+        assert!(
+            summary_budget(40_000, None) >= summary_budget(30_000, None),
+            "more to replace never means less to write"
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The prompt is the whole product of a compaction: whatever it does not ask
+    // for is not in the summary, and the next assistant starts from zero on it.
+    // Six sections (2026-11-29): the three of always plus the person's rules,
+    // what to do first, and which files to open.
+    #[test]
+    fn the_prompt_asks_for_six_sections_and_its_budget() {
+        for tag in [
+            "<BRIEF>",
+            "<REQUIREMENTS>",
+            "<CURRENT_STATE>",
+            "<NEXT_STEPS>",
+            "<FILES>",
+            "<EVENTS>",
+        ] {
+            assert!(
+                COMPACTION_PROMPT.contains(tag),
+                "the prompt never asks for {tag}"
+            );
+        }
+        assert!(
+            COMPACTION_PROMPT.contains("{summary_budget_tokens}"),
+            "the model is told which budget to fill"
+        );
+        assert_eq!(COMPACTION_RESPONSE_MAX_TOKENS, 12_288);
+    }
+
+    // A summary written before the three new sections existed — or by a model
+    // that closed none of them — still has to load. They are optional (2026-11-29).
+    #[test]
+    fn a_summary_from_the_old_format_still_loads() {
+        let xml = "<COMPACTION>\n<BRIEF>Puerto 8080.</BRIEF>\n\
+                   <EVENTS>1. Se arregló el relay.</EVENTS>\n\
+                   <CURRENT_STATE>Falta probar.</CURRENT_STATE>\n</COMPACTION>";
+        let summary = parse_compaction_output(xml, 10, 2_000, 1, "s.jsonl", None).unwrap();
+        assert_eq!(summary.brief, "Puerto 8080.");
+        assert!(summary.requirements.is_empty());
+        assert!(summary.next_steps.is_empty());
+        assert!(summary.files.is_empty());
+    }
+
+    #[test]
+    fn the_three_new_sections_are_read_as_their_own_fields() {
+        let xml = r#"<COMPACTION>
+<BRIEF>Cerrar el lote 5.</BRIEF>
+<REQUIREMENTS>
+- Never push to main.
+- Answer in Spanish.
+</REQUIREMENTS>
+<CURRENT_STATE>Rama fix/compaction-prompt.</CURRENT_STATE>
+<NEXT_STEPS>
+1. Run the core suite.
+</NEXT_STEPS>
+<FILES>
+crates/blazer-core/src/compaction.rs — the prompt.
+</FILES>
+<EVENTS>1. Se reescribió el prompt.</EVENTS>
+</COMPACTION>"#;
+        let summary = parse_compaction_output(xml, 10, 2_000, 1, "s.jsonl", None).unwrap();
+        assert!(summary.requirements.contains("Never push to main"));
+        assert!(summary.next_steps.contains("Run the core suite"));
+        assert!(summary.files.contains("compaction.rs"));
+        assert_eq!(summary.brief, "Cerrar el lote 5.");
+        assert!(summary.events.contains("Se reescribió"));
+        // The budget counts what the summary actually carries, new sections
+        // included: they are paid for in the context window like the rest.
+        assert!(summary.summary_tokens >= summary_tokens_of("Never push to main"));
+    }
+
+    fn summary_tokens_of(text: &str) -> usize {
+        estimate_tokens(text)
+    }
+
+    // A model that runs out of tokens stops mid-sentence, and the closing tags
+    // never arrive. The compaction still happens: the brief it managed to write
+    // is kept and the sections it never reached are empty, instead of the whole
+    // summary being thrown away.
+    #[test]
+    fn a_summary_cut_right_after_the_brief_keeps_going() {
+        let xml = "<COMPACTION>\n<BRIEF>Se quedó a medias y el modelo se quedó sin tokens";
+        let summary = parse_compaction_output(xml, 10, 2_000, 1, "s.jsonl", None).unwrap();
+        assert!(summary.brief.contains("se quedó sin tokens"), "{}", summary.brief);
+        assert!(summary.events.is_empty());
+        assert!(summary.current_state.is_empty());
+        assert!(summary.requirements.is_empty());
+        assert!(summary.next_steps.is_empty());
+        assert!(summary.files.is_empty());
+    }
+
+    #[test]
+    fn what_the_next_assistant_reads_follows_the_prompt_order() {
+        let summary = CompactionSummary {
+            brief: "Overview text".into(),
+            requirements: "Never push.".into(),
+            current_state: "Current work".into(),
+            next_steps: "Run the suite.".into(),
+            files: "compaction.rs — the prompt.".into(),
+            events: "Event details".into(),
+            original_jsonl: "s.jsonl".into(),
+            messages_compacted: 1,
+            original_tokens: 1,
+            summary_tokens: 1,
+            part: 1,
+            is_continuation: false,
+            todo_snapshot: None,
+        };
+        let msg = summary.to_system_message();
+        let mut at = 0;
+        for heading in [
+            "## Overview",
+            "## Requirements",
+            "## Current State",
+            "## Next Steps",
+            "## Files",
+            "## Key Events",
+        ] {
+            let found = msg[at..]
+                .find(heading)
+                .unwrap_or_else(|| panic!("{heading} missing or out of order:\n{msg}"));
+            at += found;
+        }
+    }
 
     // Bug: extract_tag found the tag span on `xml.to_lowercase()` but sliced the
     // ORIGINAL `xml` with those offsets. The tags are ASCII, but to_lowercase() can
@@ -1167,6 +1402,9 @@ For full conversation: {jsonl_path}
     #[test]
     fn test_to_system_message_format() {
         let summary = CompactionSummary {
+            requirements: String::new(),
+            next_steps: String::new(),
+            files: String::new(),
             brief: "Overview text".into(),
             events: "Event details".into(),
             current_state: "Current work".into(),
@@ -1192,6 +1430,9 @@ For full conversation: {jsonl_path}
     #[test]
     fn test_to_system_message_no_todos() {
         let summary = CompactionSummary {
+            requirements: String::new(),
+            next_steps: String::new(),
+            files: String::new(),
             brief: "Brief".into(),
             events: "Events".into(),
             current_state: "State".into(),
@@ -1211,6 +1452,9 @@ For full conversation: {jsonl_path}
     #[test]
     fn test_ui_marker_generation() {
         let summary = CompactionSummary {
+            requirements: String::new(),
+            next_steps: String::new(),
+            files: String::new(),
             brief: "Brief overview".into(),
             events: "Detailed events".into(),
             current_state: "Current state info".into(),
@@ -1239,6 +1483,9 @@ For full conversation: {jsonl_path}
     #[test]
     fn test_continuation_banner() {
         let summary = CompactionSummary {
+            requirements: String::new(),
+            next_steps: String::new(),
+            files: String::new(),
             brief: "Brief".into(),
             events: "Events".into(),
             current_state: "State".into(),
