@@ -2,6 +2,7 @@ import { describe, test, expect } from 'bun:test';
 import {
   appendBackgroundDelta,
   appendBackgroundToolCall,
+  applyStreamCatchup,
   closeBackgroundReply,
   mergeInFlightAssistant,
   settleBackgroundToolCall,
@@ -208,5 +209,68 @@ describe('closeBackgroundReply', () => {
     const done: ChatMessage = { ...fresh(), content: 'ya', done: true };
     closeBackgroundReply([done]);
     expect(buf).toHaveLength(0);
+  });
+});
+
+// F5 while the answer is being written: the tab comes back to a turn that never
+// stopped, and the server hands it the words already written (`stream_catchup`,
+// right after the transcript). The transcript has no reply in it — it is saved
+// when the turn ends — so without this the bubble started blank and only grew
+// from the next chunk on.
+describe('applyStreamCatchup', () => {
+  const fresh = (): ChatMessage => ({ id: crypto.randomUUID(), role: 'assistant', content: '', timestamp: 't', done: false });
+
+  test('fills the bubble the reload left blank', () => {
+    const messages: ChatMessage[] = [{ id: 'u1', role: 'user', content: 'mira el fichero', timestamp: 't' }];
+    applyStreamCatchup(messages, { text: 'Hola, est', thinking: 'miro el fichero' }, fresh);
+    expect(messages).toHaveLength(2);
+    expect(messages[1].role).toBe('assistant');
+    expect(messages[1].content).toBe('Hola, est');
+    expect(messages[1].thinkingContent).toBe('miro el fichero');
+    expect(messages[1].done).toBe(false);
+  });
+
+  test('replaces what the bubble holds instead of doubling it', () => {
+    // A local partial was merged back on the way in; the server's copy is the
+    // whole message, so it wins and the second caption of the same catch-up
+    // changes nothing.
+    const partial: ChatMessage = { id: 'a1', role: 'assistant', content: 'Hola', timestamp: 't', done: false };
+    const messages: ChatMessage[] = [partial];
+    applyStreamCatchup(messages, { text: 'Hola, est', thinking: '' }, fresh);
+    applyStreamCatchup(messages, { text: 'Hola, est', thinking: '' }, fresh);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].content).toBe('Hola, est');
+  });
+
+  test('a finished reply is never rewritten: the catch-up opens its own bubble', () => {
+    const messages: ChatMessage[] = [{ id: 'a1', role: 'assistant', content: 'ya está', timestamp: 't', done: true }];
+    applyStreamCatchup(messages, { text: 'otra respuesta', thinking: '' }, fresh);
+    expect(messages).toHaveLength(2);
+    expect(messages[0].content).toBe('ya está');
+    expect(messages[1].content).toBe('otra respuesta');
+  });
+
+  test('reasoning alone spins the box, and it closes when the answer starts', () => {
+    const messages: ChatMessage[] = [];
+    applyStreamCatchup(messages, { text: '', thinking: 'pienso' }, fresh);
+    expect(messages[0].isThinking).toBe(true);
+    expect(messages[0].isThinkingDone).toBeUndefined();
+
+    applyStreamCatchup(messages, { text: 'Hola', thinking: 'pienso' }, fresh);
+    expect(messages[0].isThinkingDone).toBe(true);
+    expect(messages[0].content).toBe('Hola');
+  });
+
+  test('answers with nothing to say open no bubble', () => {
+    const messages: ChatMessage[] = [{ id: 'u1', role: 'user', content: 'hola', timestamp: 't' }];
+    applyStreamCatchup(messages, { text: '', thinking: '' }, fresh);
+    expect(messages).toHaveLength(1);
+  });
+
+  test('the reply it fills is the one the next chunk keeps growing', () => {
+    const messages: ChatMessage[] = [];
+    const target = applyStreamCatchup(messages, { text: 'Hola', thinking: '' }, fresh);
+    expect(messages.at(-1)).toBe(target);
+    expect(target?.done).toBe(false);
   });
 });

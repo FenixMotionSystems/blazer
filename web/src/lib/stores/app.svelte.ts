@@ -792,7 +792,8 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
 
   // Returning to a generating session: the snapshot lacks the in-flight
   // assistant reply — merge the locally-buffered partial back so the stream
-  // stays visible and keeps growing (level-1 resume; F5 intentionally resets).
+  // stays visible and keeps growing (level-1 resume). A reload has no buffer to
+  // merge: the server catches it up with `stream_catchup` instead.
   const stillGenerating = app.generatingSessions.has(session.id);
   const merged = mergeInFlightAssistant(
     messages,

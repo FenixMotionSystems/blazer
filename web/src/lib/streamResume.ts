@@ -127,3 +127,46 @@ export function appendBackgroundDelta(
   }
   return target;
 }
+
+/** What the server has already written for the reply in flight (`stream_catchup`). */
+export interface StreamCatchup {
+  text: string;
+  thinking: string;
+}
+
+/**
+ * Paint a catch-up on a session's messages.
+ *
+ * A tab that reloads mid-answer comes back to a turn that never stopped, and the
+ * transcript the server sends has no reply in it: the answer is written to disk
+ * when the turn ends. Without this the bubble started blank and only grew from
+ * the chunk after the reload onwards, so the beginning of the answer was lost
+ * until the turn finished and a later reload repainted it from disk.
+ *
+ * The words REPLACE what the reply in flight holds. The server's copy is the
+ * whole message, not a piece of it, so a local partial merged back on the way in
+ * is not doubled, and the same catch-up arriving twice changes nothing.
+ * A finished reply is never rewritten: the catch-up opens its own bubble, which
+ * is also the bubble the chunks that follow keep growing.
+ */
+export function applyStreamCatchup(
+  messages: ChatMessage[],
+  catchup: StreamCatchup,
+  create: () => ChatMessage,
+): ChatMessage | undefined {
+  if (!catchup.text && !catchup.thinking) return undefined;
+  let target = messages.at(-1);
+  if (!target || target.role !== 'assistant' || target.done) {
+    target = create();
+    messages.push(target);
+  }
+  target.content = catchup.text;
+  target.thinkingContent = catchup.thinking;
+  // The reasoning box spins while there is nothing but reasoning, and closes
+  // once the answer it was reasoning about starts arriving.
+  if (catchup.thinking) {
+    target.isThinking = true;
+    target.isThinkingDone = catchup.text ? true : undefined;
+  }
+  return target;
+}
