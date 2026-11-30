@@ -11,6 +11,13 @@ import { SLASH_ALIASES } from './commands';
 
 export interface SlashCommandEntry {
 	name: string;
+	/**
+	 * Other spellings that reach this same order, named in the description so
+	 * the row says which one it is. One row per order — never one row per
+	 * spelling: two rows that read the same leave the reader guessing which to
+	 * type.
+	 */
+	aliases?: string[];
 	/** What goes after the name, per language ('' when the order takes none). */
 	args: { es: string; en: string };
 	description: { es: string; en: string };
@@ -19,6 +26,7 @@ export interface SlashCommandEntry {
 /** One row as the menu shows it, already in the window's language. */
 export interface SlashMenuItem {
 	name: string;
+	aliases: string[];
 	args: string;
 	description: string;
 }
@@ -64,15 +72,17 @@ export const SLASH_COMMANDS: SlashCommandEntry[] = [
 			en: 'Talk to the provider directly (direct mode)',
 		},
 	},
-	{
-		name: '/clear',
-		args: { es: '', en: '' },
-		description: { es: 'Empezar un chat nuevo', en: 'Start a new chat' },
-	},
+	// /clear runs the very same startNewChat() as /new (commands.ts), and in the
+	// TUI /clear only empties the screen — so the row teaches the order that
+	// says what it does and keeps /clear as the alias it is here.
 	{
 		name: '/new',
+		aliases: ['/clear'],
 		args: { es: '', en: '' },
-		description: { es: 'Empezar un chat nuevo', en: 'Start a new chat' },
+		description: {
+			es: 'Empezar un chat nuevo (/clear es un alias)',
+			en: 'Start a new chat (/clear is an alias)',
+		},
 	},
 	{
 		name: '/help',
@@ -100,23 +110,27 @@ export function slashMenuQuery(input: string): string | null {
 
 /**
  * The rows to offer for what is typed: an order whose name starts with it, or
- * whose shortcut does (the composer accepts `/e`, `/h`… and the menu should
- * teach the name each one reaches).
+ * whose alias or shortcut does (the composer accepts `/e`, `/h`, `/clear`… and
+ * the menu should teach the name each one reaches).
  */
 export function slashMenuItems(input: string, locale: 'es' | 'en' = 'es'): SlashMenuItem[] {
 	const query = slashMenuQuery(input);
 	if (query === null) return [];
-	return SLASH_COMMANDS.filter((entry) => matchesQuery(entry.name, query)).map((entry) => ({
+	return SLASH_COMMANDS.filter((entry) => matchesQuery(entry, query)).map((entry) => ({
 		name: entry.name,
+		aliases: entry.aliases ?? [],
 		args: entry.args[locale] ?? entry.args.es,
 		description: entry.description[locale] ?? entry.description.es,
 	}));
 }
 
-function matchesQuery(name: string, query: string): boolean {
-	if (name.startsWith(query)) return true;
+/** Every spelling the row answers to — its name and the aliases it declares —
+ *  then the shortcuts `SLASH_ALIASES` sends to any of them. */
+function matchesQuery(entry: SlashCommandEntry, query: string): boolean {
+	const names = [entry.name, ...(entry.aliases ?? [])];
+	if (names.some((name) => name.startsWith(query))) return true;
 	return Object.entries(SLASH_ALIASES).some(
-		([alias, target]) => target === name && alias.startsWith(query),
+		([alias, target]) => names.includes(target) && alias.startsWith(query),
 	);
 }
 
