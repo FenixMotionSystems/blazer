@@ -485,10 +485,11 @@ impl Agent {
         // What the model is told when its own reply came back as one line
         // repeated to death. Wording follows the other system notes in this
         // file: say what happened, say what is not acceptable, say what to do.
-        const DEGENERATE_REPEAT_NOTE: &str = "[System note: your previous reply was the same line \
-            written over and over, which is not an answer, so it was discarded in full — nothing \
-            of it was kept. Do not repeat a line. Emit ONE valid tool call, complete, with no \
-            surrounding text; or, if no tool is needed, give the whole answer in natural language.]";
+        const DEGENERATE_REPEAT_NOTE: &str = "[System note: your previous reply repeated the same \
+            line, or the same block with only the numbers changed, over and over, which is not an \
+            answer, so it was discarded in full — nothing of it was kept. Do not repeat a line or \
+            a block. Emit ONE valid tool call, complete, with no surrounding text; or, if no tool \
+            is needed, give the whole answer in natural language.]";
         let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
 
         // Native mode: the canonical history keeps its text rendering, but the
@@ -915,6 +916,11 @@ impl Agent {
                 // different story from "wrote, then went back to reasoning".
                 let mut saw_text_after_reasoning = false;
                 let mut native_calls: Vec<blazer_common::llm::NativeToolCall> = Vec::new();
+                // Set when the reply degenerated into one line over and over (or
+                // into a block whose only change was the numbers in it) and the
+                // call was cut. `degenerate_block` carries (chars, copies) for
+                // the second case, so the notice can say what actually repeated.
+                let mut degenerate_block: Option<(usize, usize)> = None;
                 // Set when the reply degenerated into one line over and over and
                 // the call was cut. Read after the stream loop: that reply is
                 // never stored, and the model is asked for another one.
@@ -1138,11 +1144,22 @@ impl Agent {
                             // re-sent. Cut the call HERE, the same way a steer
                             // cuts it, and stop reading: every further token is
                             // one more line of the same junk.
-                            if !degenerate_repeat && is_degenerate_repetition(&full_response) {
-                                degenerate_repeat = true;
-                                call_cancel.cancel();
-                                while rx.recv().await.is_some() {}
-                                break;
+                            //
+                            // Two shapes: the same line (or short block of lines)
+                            // written over and over, and the same PARAGRAPH with
+                            // only its digits changed — the clock of the 30-11
+                            // loop (3:39, 3:40…), where no two adjacent lines are
+                            // ever equal and the line check sees nothing.
+                            if !degenerate_repeat {
+                                let block_repeat = circulating_block_repetition(&full_response);
+                                if block_repeat.is_some() || is_degenerate_repetition(&full_response)
+                                {
+                                    degenerate_block = block_repeat;
+                                    degenerate_repeat = true;
+                                    call_cancel.cancel();
+                                    while rx.recv().await.is_some() {}
+                                    break;
+                                }
                             }
                         }
                         StreamEvent::Done {
@@ -1814,10 +1831,19 @@ impl Agent {
                 if degenerate_repeat {
                     degenerate_retries += 1;
                     if degenerate_retries > MAX_DEGENERATE_RETRIES {
+                        let what = match degenerate_block {
+                            Some((_, copies)) => format!(
+                                "el mismo bloque {copies} veces seguidas, cambiando solo los números"
+                            ),
+                            None => format!(
+                                "la misma línea {} veces seguidas",
+                                DEGENERATE_REPEAT_LINES
+                            ),
+                        };
                         let msg = format!(
-                            "_[Turno detenido: el modelo repitió la misma línea {} veces seguidas \
-                            y no salió de ahí en {} intentos.]_",
-                            DEGENERATE_REPEAT_LINES, MAX_DEGENERATE_RETRIES
+                            "_[Turno detenido: el modelo repitió {what} y no salió de ahí en \
+                            {} intentos.]_",
+                            MAX_DEGENERATE_RETRIES
                         );
                         let ts = now_ts();
                         let _ = self.append_session_entry(&SessionEntry::Assistant {
@@ -1845,11 +1871,18 @@ impl Agent {
                     let _ = self
                         .event_tx
                         .send(AgentMessage::SkillNotice {
-                            text: format!(
-                                "La respuesta del modelo repitió la misma línea {} veces seguidas y \
-                                 se ha descartado. Intentando de nuevo.",
-                                DEGENERATE_REPEAT_LINES
-                            ),
+                            text: match degenerate_block {
+                                Some((_, copies)) => format!(
+                                    "La respuesta del modelo repitió el mismo bloque {copies} veces \
+                                     seguidas, cambiando solo los números, y se ha descartado. \
+                                     Intentando de nuevo."
+                                ),
+                                None => format!(
+                                    "La respuesta del modelo repitió la misma línea {} veces \
+                                     seguidas y se ha descartado. Intentando de nuevo.",
+                                    DEGENERATE_REPEAT_LINES
+                                ),
+                            },
                         })
                         .await;
                     self.history
@@ -7694,6 +7727,142 @@ pub(crate) mod native_loop_tests {
                 )
             });
         assert!(stopped, "and the transcript must say why the turn stopped");
+    }
+
+    /// 30-11, 14:17, in the web chat: "hola, escríbeme un cuento largo" with
+    /// effort `max`. Inkling wrote the same paragraph again and again and the
+    /// only thing that moved was the clock (3:39, 3:40…), so the line check saw
+    /// nothing and ten thousand tokens went out. The turn must be cut, the junk
+    /// must not be kept, and the person must be told in one line what repeated.
+    #[tokio::test]
+    async fn a_reply_that_repeats_a_block_with_a_ticking_clock_is_cut_and_reported() {
+        let block = "La habitación seguía igual. El reloj de la pared marcaba las 3:39 y la \
+                     lluvia no paraba de golpear la ventana. Marta contó las baldosas otra vez, \
+                     una por una, y llegó al mismo número de siempre: cuarenta y dos.\n\n";
+        let looped: String = (39..45)
+            .map(|minute| block.replace("3:39", &format!("3:{minute}")))
+            .collect();
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: looped.clone(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Un cuento corto: Marta abrió la ventana y salió a la calle.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("clock-loop".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_loop_from_history("hola, escríbeme un cuento largo")
+            .await
+            .expect("the turn completes");
+
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "the cut must buy one more round-trip, not run to the output limit"
+        );
+        // The repeated block never reaches the history nor the transcript.
+        for message in &agent.history {
+            assert!(
+                !message.content.contains("cuarenta y dos.\n\nLa habitación"),
+                "junk in history: {:?}",
+                message.content
+            );
+        }
+        for entry in agent.session.load().expect("session entries load") {
+            if let crate::session::SessionEntry::Assistant { content, .. } = entry {
+                assert!(
+                    !content.contains("Marta contó las baldosas"),
+                    "junk in the session: {content:?}"
+                );
+            }
+        }
+        // What the person reads: one line, naming what actually repeated.
+        let mut notices = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let AgentMessage::SkillNotice { text } = event {
+                notices.push(text);
+            }
+        }
+        assert!(
+            notices
+                .iter()
+                .any(|text| text.contains("el mismo bloque") && text.contains("números")),
+            "the notice must say the block repeated with only the numbers moving: {notices:?}"
+        );
+    }
+
+    /// The other half: a poem with a chorus repeats a block on purpose and the
+    /// turn must run to its end. A guard that cuts this is worse than the loop
+    /// it prevents, and the cost is a wasted turn on a perfectly good answer.
+    #[tokio::test]
+    async fn a_poem_with_a_chorus_runs_to_its_end() {
+        let poem = [
+            "La tarde cae despacio sobre el tejado, y el aire huele a tierra recién mojada.",
+            "Quien canta, dice el refrán, espanta su mal cantando; quien calla lo guarda entero.",
+            "Una farola se enciende en la esquina y dibuja en el suelo una mancha amarilla.",
+            "Quien canta, dice el refrán, espanta su mal cantando; quien calla lo guarda entero.",
+            "El gato del portal cruza la calle sin mirar, como quien ya sabe dónde va.",
+            "Quien canta, dice el refrán, espanta su mal cantando; quien calla lo guarda entero.",
+        ]
+        .join("\n\n");
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: poem.clone(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("chorus-poem".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_loop_from_history("escríbeme un poema con estribillo")
+            .await
+            .expect("the turn completes");
+
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "a chorus is not a loop: no retry, no cut"
+        );
+        let mut cut = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if let AgentMessage::SkillNotice { text } = event {
+                if text.contains("descartado") {
+                    cut = true;
+                }
+            }
+        }
+        assert!(!cut, "the poem must not be discarded");
+        assert!(
+            agent
+                .history
+                .iter()
+                .any(|message| message.content.contains("Quien canta")),
+            "the poem reaches the history"
+        );
     }
 
     /// THE reported bug: "todos escribieron un plan en vez de reportar". The
