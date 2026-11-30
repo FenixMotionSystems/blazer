@@ -3008,11 +3008,11 @@ impl ToolType {
                             "project",
                             "local"
                         ],
-                        "description": "Memory scope. Server-writable: workspace (this project on this host), platform (this Blazer install), global (cross-surface). Local (filesystem): user (~/.blazer/, per-user across projects), project (<project_root>/, checked into the repo), local (<project_root>/.blazer/, machine-local overrides). The loader auto-picks up AGENTS.md/CLAUDE.md from user/project/local dirs."
+                        "description": "Memory scope. Server-writable: workspace (this project on this host), platform (this Blazer install), global (cross-surface). Local (filesystem): user (~/.blazer/, per-user across projects), project (<project_root>/memory/, checked into the repo), local (<project_root>/.blazer/, machine-local overrides). The loader auto-picks up AGENTS.md/CLAUDE.md from user/project/local dirs."
                     },
                     "path": {
                         "type": "string",
-                        "description": "Filename or subpath within the scope (e.g. 'stack.md', 'auth/decisions.md'). For user/project/local scopes the loader only auto-includes AGENTS.md and CLAUDE.md; other files are still saved and indexable but won't be auto-loaded into the system prompt."
+                        "description": "Filename or subpath within the scope (e.g. 'stack.md', 'auth/decisions.md'). The scope's folder is created for you and a note is read back by its full path, but the index in the system prompt lists only the files at the root of each memory folder: a note filed under a subfolder is saved and readable, and stays out of that index. For user/project/local scopes the loader only auto-includes AGENTS.md and CLAUDE.md; other files are still saved and indexable but won't be auto-loaded into the system prompt."
                     },
                     "content": {
                         "type": "string",
@@ -4669,6 +4669,35 @@ mod tests {
     /// in scratch/. The model cannot learn that from a result it has not seen
     /// yet, so the description has to say it, and say that other tools count
     /// from the workspace root.
+    /// The text the model reads said two things `memory_save` does not do: it
+    /// put the `project` scope at the repo root (it writes `<repo>/memory/`)
+    /// and it offered subpaths as if they were as visible as a root file. The
+    /// loader reads the root of each memory folder only, so a note filed under
+    /// a subfolder never reaches the prompt's index (informe of 30-11, A5).
+    #[test]
+    fn memory_save_says_where_project_notes_land_and_what_the_index_lists() {
+        let schema = ToolType::MemorySave.parameters_schema();
+        let scope = schema["properties"]["scope"]["description"]
+            .as_str()
+            .expect("a scope description");
+        let path = schema["properties"]["path"]["description"]
+            .as_str()
+            .expect("a path description");
+
+        assert!(
+            scope.contains("project (<project_root>/memory/,"),
+            "the project scope must name the folder it writes: {scope}"
+        );
+        assert!(
+            !scope.contains("project (<project_root>/,"),
+            "the project scope still points at the repo root: {scope}"
+        );
+        assert!(
+            path.contains("root of each memory folder") && path.contains("subfolder"),
+            "a subpath has to say it stays out of the prompt index: {path}"
+        );
+    }
+
     #[test]
     fn workspace_exec_description_says_where_commands_start() {
         let desc = ToolType::WorkspaceExec.description();
