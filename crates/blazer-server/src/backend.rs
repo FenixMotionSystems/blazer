@@ -3409,9 +3409,9 @@ pub(crate) mod tests {
     /// One lock for the crate, not for this module.
     ///
     /// `pub(crate)` because `config::tests` redirects the SAME auth store —
-    /// `default_auth_store_path` reads `CODEX_AUTH_FILE` before
-    /// `BLAZER_AUTH_FILE`, so a second lock over a second variable would leave
-    /// two sets of tests racing over one resolved path.
+    /// `default_auth_store_path` reads `BLAZER_AUTH_FILE`, so a second lock
+    /// over a second variable would leave two sets of tests racing over one
+    /// resolved path.
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
@@ -3419,7 +3419,7 @@ pub(crate) mod tests {
 
     /// Sets an env var and puts back whatever was there on drop.
     ///
-    /// The restore is the point: a test that leaves `CODEX_AUTH_FILE` pointing
+    /// The restore is the point: a test that leaves `BLAZER_AUTH_FILE` pointing
     /// at its own scratch file silently redirects every later test in the same
     /// process, including ones that set a different variable entirely.
     pub(crate) struct EnvOverride {

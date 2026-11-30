@@ -673,7 +673,7 @@ mod tests {
     /// Point the auth store at a scratch file and return its path.
     ///
     /// Takes the auth module's process-wide env lock via the returned guard, so
-    /// these tests cannot race the ones in `auth.rs` over `CODEX_AUTH_FILE`.
+    /// these tests cannot race the ones in `auth.rs` over `BLAZER_AUTH_FILE`.
     fn scratch_store(name: &str) -> (std::path::PathBuf, std::sync::MutexGuard<'static, ()>) {
         let guard = crate::auth::tests::env_lock()
             .lock()
@@ -682,7 +682,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         // SAFETY: the guard above serializes every test that touches this var.
         unsafe {
-            std::env::set_var("CODEX_AUTH_FILE", &path);
+            std::env::set_var("BLAZER_AUTH_FILE", &path);
         }
         (path, guard)
     }

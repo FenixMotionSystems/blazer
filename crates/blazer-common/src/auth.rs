@@ -66,9 +66,11 @@ pub fn auth_store_path() -> Option<PathBuf> {
     default_auth_store_path()
 }
 
+/// `BLAZER_AUTH_FILE` moves the store; nothing else does. `CODEX_AUTH_FILE`
+/// used to, and it won over the documented variable, so a leftover from another
+/// tool could quietly point Blazer at a file of its own.
 fn default_auth_store_path() -> Option<PathBuf> {
-    std::env::var_os("CODEX_AUTH_FILE")
-        .or_else(|| std::env::var_os("BLAZER_AUTH_FILE"))
+    std::env::var_os("BLAZER_AUTH_FILE")
         .map(PathBuf::from)
         .or_else(|| home_dir().map(|home| home.join(".blazer").join("auth.json")))
 }
@@ -505,7 +507,7 @@ pub(crate) mod tests {
     }
 
     /// One lock for the whole process, shared with every other test module that
-    /// redirects the auth store through `CODEX_AUTH_FILE`.
+    /// redirects the auth store through `BLAZER_AUTH_FILE`.
     ///
     /// `pub(crate)` rather than private on purpose: a second module defining its
     /// own lock would give two sets of tests two different mutexes over the same
@@ -527,6 +529,31 @@ pub(crate) mod tests {
             now,
             name
         ))
+    }
+
+    /// `CODEX_AUTH_FILE` was a second way to move the store, and it won over
+    /// `BLAZER_AUTH_FILE`. Only the documented variable may move it: setting the
+    /// other one leaves Blazer on its own path (`~/.blazer/auth.json`).
+    #[test]
+    fn only_blazer_auth_file_moves_the_auth_store() {
+        let _guard = env_lock().lock().unwrap();
+        let codex = unique_temp_path("codex-must-be-ignored");
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::set_var("CODEX_AUTH_FILE", &codex);
+            std::env::remove_var("BLAZER_AUTH_FILE");
+        }
+
+        let default = home_dir().map(|home| home.join(".blazer").join("auth.json"));
+        assert_eq!(
+            default_auth_store_path(),
+            default,
+            "CODEX_AUTH_FILE must not redirect the store"
+        );
+        // SAFETY: tests serialize access to process env with a global mutex.
+        unsafe {
+            std::env::remove_var("BLAZER_AUTH_FILE");
+        }
     }
 
     #[test]
@@ -564,7 +591,7 @@ pub(crate) mod tests {
 
         // SAFETY: tests serialize access to process env with a global mutex.
         unsafe {
-            std::env::set_var("CODEX_AUTH_FILE", &path);
+            std::env::set_var("BLAZER_AUTH_FILE", &path);
         }
 
         let mut store = AuthStore::default();
@@ -588,7 +615,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&path);
         // SAFETY: tests serialize access to process env with a global mutex.
         unsafe {
-            std::env::remove_var("CODEX_AUTH_FILE");
+            std::env::remove_var("BLAZER_AUTH_FILE");
         }
     }
 
@@ -600,7 +627,7 @@ pub(crate) mod tests {
 
         // SAFETY: tests serialize access to process env with a global mutex.
         unsafe {
-            std::env::set_var("CODEX_AUTH_FILE", &path);
+            std::env::set_var("BLAZER_AUTH_FILE", &path);
         }
 
         store_provider_api_key("tui", "openrouter", "sk-live").unwrap();
@@ -617,7 +644,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&path);
         // SAFETY: tests serialize access to process env with a global mutex.
         unsafe {
-            std::env::remove_var("CODEX_AUTH_FILE");
+            std::env::remove_var("BLAZER_AUTH_FILE");
         }
     }
 
@@ -631,7 +658,7 @@ pub(crate) mod tests {
 
         // SAFETY: tests serialize access to process env with a global mutex.
         unsafe {
-            std::env::set_var("CODEX_AUTH_FILE", &path);
+            std::env::set_var("BLAZER_AUTH_FILE", &path);
         }
 
         let mut store = AuthStore::default();
@@ -648,7 +675,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&path);
         // SAFETY: tests serialize access to process env with a global mutex.
         unsafe {
-            std::env::remove_var("CODEX_AUTH_FILE");
+            std::env::remove_var("BLAZER_AUTH_FILE");
         }
     }
 
