@@ -597,6 +597,15 @@ impl RemoteSessions {
     /// and answers are remembered by id: whoever answers first wins, and the
     /// rest are told the question is closed.
     pub fn order(&self, session_id: &str, order: ClientMessage) -> OrderOutcome {
+        // A stop names its session in the route, not in the body (the web's
+        // remote stop is a bare `stop_generation`); the owner refuses a stop
+        // without one, so stamp the session this order is routed to.
+        let order = match order {
+            ClientMessage::StopGeneration { session_id: None } => ClientMessage::StopGeneration {
+                session_id: Some(session_id.to_string()),
+            },
+            other => other,
+        };
         let Some(session) = self.session(session_id) else {
             return OrderOutcome::NoOwner;
         };
@@ -1370,6 +1379,29 @@ mod tests {
             ),
             OrderOutcome::NoOwner
         );
+    }
+
+    /// The web's remote «stop» names the session in the URL, not in the order
+    /// (`remote.svelte.ts` sends a bare `stop_generation`). The owner refuses a
+    /// stop with no session, so the registry stamps the one it routes to:
+    /// otherwise stopping a TUI turn from the browser silently did nothing.
+    #[test]
+    fn a_remote_stop_without_a_session_reaches_the_owner_with_the_routed_one() {
+        let (registry, mut owner) = registry_with_owner();
+        assert_eq!(
+            registry.order("s1", ClientMessage::StopGeneration { session_id: None }),
+            OrderOutcome::Delivered
+        );
+        match owner.try_recv() {
+            Ok(RemoteOwnerCommand::Order { order, .. }) => assert!(
+                matches!(
+                    order,
+                    ClientMessage::StopGeneration { session_id: Some(ref id) } if id == "s1"
+                ),
+                "{order:?}"
+            ),
+            other => panic!("expected the stop order, got {other:?}"),
+        }
     }
 
     /// The list carries what the web needs to draw the row: where it runs, the
