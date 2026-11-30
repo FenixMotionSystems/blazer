@@ -8672,6 +8672,47 @@ pub(crate) mod native_loop_tests {
         }
     }
 
+    /// The model may ask for `auto` — the mode the picker offers, where a High
+    /// action goes to the reviewer — but never for YOLO, which is the person's
+    /// alone. The order reaches the code as the tool argument `auto`; the event
+    /// carries the permission mode underneath it, which the surfaces paint.
+    #[tokio::test]
+    async fn the_model_can_ask_for_auto_but_yolo_stays_the_persons_call() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("self-auto".into())
+            .permission_mode(PermissionMode::Default)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let out = agent
+            .handle_switch_mode(&serde_json::json!({ "mode": "auto", "reason": "trabajo largo" }))
+            .await;
+        assert!(!out.contains("unknown mode"), "{out}");
+        assert_eq!(agent.permission_mode, PermissionMode::BypassPermissions);
+        let mut changed = None;
+        while let Ok(message) = event_rx.try_recv() {
+            if let AgentMessage::PermissionModeChanged { mode, .. } = message {
+                changed = Some(mode);
+            }
+        }
+        assert_eq!(
+            changed.as_deref(),
+            Some("bypass_permissions"),
+            "surfaces map the permission name onto their own vocabulary"
+        );
+
+        let out = agent
+            .handle_switch_mode(&serde_json::json!({ "mode": "yolo" }))
+            .await;
+        assert!(out.contains("unknown mode"), "{out}");
+        assert_eq!(agent.permission_mode, PermissionMode::BypassPermissions);
+    }
+
     /// Guardrails hold in YOLO exactly as in bypass: the most permissive mode
     /// still cannot write inside .git.
     #[tokio::test]
