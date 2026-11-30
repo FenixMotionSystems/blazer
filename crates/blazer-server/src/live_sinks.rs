@@ -76,21 +76,33 @@ impl LiveSinks {
             .insert(session_id.to_string(), LiveSession { sink: tx, written });
     }
 
-    /// Move a live run's stream to this connection and say what it has written
-    /// so far.
+    /// Move a live run's stream to this connection, and hand it what the run
+    /// has written so far as the FIRST frame it receives from it.
     ///
-    /// `None` when the session has no run in flight: there is nothing to catch
+    /// The frame goes out under the same lock that moves the sink. Sent after
+    /// releasing it, a step written in between reached the new socket before
+    /// the catch-up and was then overwritten by it — the words replace what the
+    /// reply holds, so that step was simply lost, which is the bug the catch-up
+    /// exists to fix, one chunk smaller.
+    ///
+    /// `false` when the session has no run in flight: there is nothing to catch
     /// up on, and binding every session a user merely clicks through would grow
     /// the map for the life of the process.
     pub async fn attach(
         &self,
         session_id: &str,
         tx: UnboundedSender<WsMessage>,
-    ) -> Option<LiveCatchup> {
+    ) -> Result<bool, serde_json::Error> {
         let mut map = self.0.write().await;
-        let entry = map.get_mut(session_id)?;
-        entry.sink = tx;
-        (!entry.written.is_empty()).then(|| entry.written.clone())
+        let Some(entry) = map.get_mut(session_id) else {
+            return Ok(false);
+        };
+        entry.sink = tx.clone();
+        if !entry.written.is_empty() {
+            let frame = serde_json::to_string(&entry.written.frame(session_id))?;
+            let _ = tx.send(WsMessage::Text(frame.into()));
+        }
+        Ok(true)
     }
 
     /// Stop tracking a session — its run is over.
@@ -217,11 +229,12 @@ mod tests {
             .await
             .unwrap();
 
-        let (next, _next_rx) = socket();
-        let catchup = sinks.attach("s1", next).await.expect("a run is writing");
+        let (next, mut next_rx) = socket();
+        assert!(sinks.attach("s1", next).await.expect("a run is writing"));
 
-        assert_eq!(catchup.text, "Hola, est");
-        assert_eq!(catchup.thinking, "miro el fichero");
+        let catchup = frame(&mut next_rx);
+        assert_eq!(catchup["text"], "Hola, est");
+        assert_eq!(catchup["thinking"], "miro el fichero");
     }
 
     /// The connection that just arrived is the one the rest of the answer goes
@@ -238,7 +251,12 @@ mod tests {
         assert_eq!(frame(&mut old)["content"], "antes");
 
         let (next, mut new) = socket();
-        sinks.attach("s1", next).await.expect("a run is writing");
+        assert!(sinks.attach("s1", next).await.expect("a run is writing"));
+        assert_eq!(
+            frame(&mut new)["text"],
+            "antes",
+            "the catch-up arrives first, and it is the words, not a chunk"
+        );
         sinks
             .deliver("s1", &chunk("despues"), &started)
             .await
@@ -259,18 +277,17 @@ mod tests {
         sinks.deliver("s1", &chunk("Hola"), &started).await.unwrap();
 
         let (second, mut second_rx) = socket();
-        assert_eq!(sinks.attach("s1", second).await.expect("live").text, "Hola");
+        assert!(sinks.attach("s1", second).await.expect("live"));
+        assert_eq!(frame(&mut second_rx)["text"], "Hola");
         sinks
             .deliver("s1", &chunk(", mundo"), &started)
             .await
             .unwrap();
         assert_eq!(frame(&mut second_rx)["content"], ", mundo");
 
-        let (third, _third_rx) = socket();
-        assert_eq!(
-            sinks.attach("s1", third).await.expect("live").text,
-            "Hola, mundo"
-        );
+        let (third, mut third_rx) = socket();
+        assert!(sinks.attach("s1", third).await.expect("live"));
+        assert_eq!(frame(&mut third_rx)["text"], "Hola, mundo");
     }
 
     /// A second generation inside one turn opens its own bubble on the surface,
@@ -298,11 +315,12 @@ mod tests {
             .await
             .unwrap();
 
-        let (next, _next_rx) = socket();
-        let catchup = sinks.attach("s1", next).await.expect("a run is writing");
+        let (next, mut next_rx) = socket();
+        assert!(sinks.attach("s1", next).await.expect("a run is writing"));
 
-        assert_eq!(catchup.text, "Bien el resultado es 4.");
-        assert_eq!(catchup.thinking, "");
+        let catchup = frame(&mut next_rx);
+        assert_eq!(catchup["text"], "Bien el resultado es 4.");
+        assert_eq!(catchup["thinking"], "");
     }
 
     /// An idle session has nothing to replay, and asking about it must not
@@ -312,7 +330,7 @@ mod tests {
     async fn an_idle_session_has_nothing_to_catch_up_on() {
         let sinks = LiveSinks::default();
         let (started, mut started_rx) = socket();
-        assert!(sinks.attach("nadie", started.clone()).await.is_none());
+        assert!(!sinks.attach("nadie", started.clone()).await.expect("no run"));
         assert!(sinks.sender_for("nadie").await.is_none());
 
         sinks
@@ -336,7 +354,7 @@ mod tests {
         sinks.release("s1").await;
 
         let (next, _next_rx) = socket();
-        assert!(sinks.attach("s1", next).await.is_none());
+        assert!(!sinks.attach("s1", next).await.expect("no run"));
     }
 
     /// The words are a catch-up, not a delta: the frame says they replace what
@@ -352,9 +370,9 @@ mod tests {
             .unwrap();
         sinks.deliver("s1", &chunk("Hola"), &started).await.unwrap();
 
-        let (next, _next_rx) = socket();
-        let catchup = sinks.attach("s1", next).await.expect("a run is writing");
-        let json = serde_json::to_value(catchup.frame("s1")).unwrap();
+        let (next, mut next_rx) = socket();
+        assert!(sinks.attach("s1", next).await.expect("a run is writing"));
+        let json = frame(&mut next_rx);
 
         assert_eq!(json["type"], "stream_catchup");
         assert_eq!(json["session_id"], "s1");

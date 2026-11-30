@@ -245,11 +245,12 @@ async fn send_session_snapshot(
             // the rest of its life talking to a socket nobody is listening on —
             // and a connection that joined mid-answer had no way of knowing
             // what had already been written.
-            if let Some(catchup) = state.live_sinks.attach(id, tx.clone()).await {
+            // The catch-up frame goes out from inside `attach`, under the lock
+            // that moves the stream here: sent here instead, a chunk written
+            // in between would reach this socket first and be overwritten by
+            // the catch-up that does not contain it.
+            if state.live_sinks.attach(id, tx.clone()).await? {
                 info!("Reattaching live stream for session {id} to this connection");
-                let _ = tx.send(WsMessage::Text(
-                    serde_json::to_string(&catchup.frame(id))?.into(),
-                ));
             }
             Ok(true)
         }
