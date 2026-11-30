@@ -1544,6 +1544,28 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
   }
 }
 
+/// Streamed frames whose routing was already logged: one DevTools line per
+/// (frame type, session, open conversation, where it went), not one per chunk.
+const _routingSeen = new Set<string>();
+const ROUTED_TYPES = new Set(['chunk', 'thinking', 'new_generation', 'tool_request', 'tool_result', 'done']);
+
+/// 30-11: with two conversations generating at once, one showed its reasoning
+/// twice and the other nothing, although llama.cpp was writing both. Where each
+/// conversation's frames land is what tells why.
+function traceRouting(type: string, sessionId: string | undefined, foreground: boolean): void {
+  if (!ROUTED_TYPES.has(type)) return;
+  const key = `${type}|${sessionId}|${app.activeChatId}|${_generatingSessionId}|${foreground}`;
+  if (_routingSeen.has(key)) return;
+  _routingSeen.add(key);
+  console.debug('[blazer] frame', {
+    type,
+    session: sessionId ?? '(none)',
+    open: app.activeChatId,
+    generatingHere: _generatingSessionId,
+    shownInOpen: foreground,
+  });
+}
+
 function handleMessage(msg: Record<string, unknown>): void {
   // run.* rides this same authenticated socket rather than one of its own.
   // Peeled off first and returned on: these frames carry no session_id, so the
@@ -1575,6 +1597,7 @@ function handleMessage(msg: Record<string, unknown>): void {
     || msgSessionId === app.activeChatId
     || (msgSessionId === _generatingSessionId && !app.activeChatId);
   const isActiveSession = isForegroundSession;
+  traceRouting(String(msg.type ?? ''), msgSessionId, isForegroundSession);
 
   // A run outlives the tab that started it: reload the page mid-answer and the
   // server keeps working while this tab comes back believing nothing is
