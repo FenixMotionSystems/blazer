@@ -1,5 +1,6 @@
 import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, CanvasSnapshot, CanvasState, CanvasType, ResearchCardData } from '$lib/types';
 import { createEmptyCanvas } from '$lib/types';
+import { closeActiveChat } from '$lib/closeActiveChat';
 import { APP_HOST } from '$lib/runtime';
 import { serverFetch } from '$lib/stores/connection.svelte';
 import { copyFor } from '$lib/i18n';
@@ -718,8 +719,7 @@ export function replaceChatSessions(sessions: ChatSession[]): void {
 
   app.chatSessions = nextSessions;
   if (app.activeChatId && !app.chatSessions.some((session) => session.id === app.activeChatId)) {
-    app.activeChatId = null;
-    app.messages = [];
+    closeActiveChat(app);
   }
   persistChatSessions();
 }
@@ -730,8 +730,7 @@ export function removeChatSession(id: string): void {
   delete app.chatMessages[id];
   app.chatSessions = app.chatSessions.filter((session) => session.id !== id);
   if (app.activeChatId === id) {
-    app.activeChatId = null;
-    app.messages = [];
+    closeActiveChat(app);
   }
   persistChatSessions();
 }
