@@ -111,8 +111,10 @@ const CIRCULATING_MIN_REPEATS: usize = 3;
 ///
 /// Every digit run folds to one `#`, so a ticking clock (3:39, 3:40) folds to
 /// the same text; whitespace is left alone, because that is where copies meet.
+///
+/// Fenced code is left out of the text this reads (see [`prose_tail`]).
 pub(super) fn circulating_block_repetition(text: &str) -> Option<(usize, usize)> {
-    let flat = flatten_digits(tail_chars(text, CIRCULATING_TAIL_CHARS));
+    let flat = flatten_digits(&prose_tail(text, CIRCULATING_TAIL_CHARS));
     let total = flat.len();
     if total < CIRCULATING_MIN_BLOCK_CHARS * CIRCULATING_MIN_REPEATS {
         return None;
@@ -146,6 +148,63 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
         Some((at, _)) => &text[at..],
         None => text,
     }
+}
+
+/// The tail of `text` that is prose, with every fenced code block left out.
+///
+/// Code is repetitive on purpose: a table of records whose rows differ only in
+/// an id, a match arm per variant, a struct literal per fixture. Digits are
+/// folded, so all of those read as the same block written over and over — and
+/// it is one, but it is a model writing code, not a model stuck. The check cut
+/// a reply in the middle of a table because of it.
+///
+/// An opening fence with no closing one hides the rest of the text: the check
+/// runs on every streamed token, so a half-written table is exactly the moment
+/// it used to fire, and the closing marker is still to come.
+///
+/// The line check ([`is_degenerate_repetition`]) still reads the whole reply, so
+/// a model stuck on one line inside a fence is still cut. Only the digit folding
+/// is what code shapes defeat, so only it steps around code.
+fn prose_tail(text: &str, max_chars: usize) -> String {
+    let window = tail_chars(text, max_chars);
+    let window_start = text.len() - window.len();
+    // Fences are whole lines, and a window that begins mid-line begins with a
+    // fragment of one: start at the next break so no marker is read in halves.
+    let start = if window_start > 0 && !text[..window_start].ends_with('\n') {
+        text[window_start..]
+            .find('\n')
+            .map_or(text.len(), |at| window_start + at + 1)
+    } else {
+        window_start
+    };
+    // The window can open inside a fence whose marker is thousands of characters
+    // above it — a long table has no ``` in its last few KB at all — so the
+    // state comes from the text before the window. `contains` first: a long
+    // reply with no code in it is the common case and that scan is vectorised.
+    let before = &text[..start];
+    let mut inside = before.contains("```")
+        && before.lines().filter(|line| is_fence_line(line)).count() % 2 == 1;
+    let mut prose = String::with_capacity(text.len() - start);
+    for line in text[start..].split_inclusive('\n') {
+        if is_fence_line(line) {
+            inside = !inside;
+            continue;
+        }
+        if !inside {
+            prose.push_str(line);
+        }
+    }
+    prose
+}
+
+/// Whether `line` is a markdown fence marker, language tag and all.
+///
+/// Only the start of a line opens or closes a block: a ``` in the middle of one
+/// is an inline span or part of the content, never a boundary. Backticks only —
+/// the `~~~` fences markdown also allows do not appear in answers in practice,
+/// and missing one leaves the check as it was instead of silencing it.
+fn is_fence_line(line: &str) -> bool {
+    line.trim_start().starts_with("```")
 }
 
 /// The text as characters, with every run of ASCII digits folded into one `#`.
@@ -731,6 +790,107 @@ mod tests {
     fn a_short_form_repeated_is_not_a_loop_whatever_the_numbers() {
         let form = "Firma: 1\nFecha: 2026-11-30\n\n".repeat(4);
         assert!(circulating_block_repetition(&form).is_none(), "{form}");
+    }
+
+    /// A table of records lives in a fence, and every row of it changes only in
+    /// a number: the guard folds digits, so a dozen rows of one table read as
+    /// one block written over and over. It did — the check cut the reply in the
+    /// middle of the table. Writing code is allowed to repeat its shape.
+    #[test]
+    fn a_table_of_records_inside_a_code_fence_is_not_a_loop() {
+        let fenced = format!("```rust\n{}```\n", register_rows(12));
+        assert!(fenced.chars().count() > CIRCULATING_MIN_BLOCK_CHARS * CIRCULATING_MIN_REPEATS);
+        assert!(
+            circulating_block_repetition(&fenced).is_none(),
+            "code is meant to repeat its shape:\n{fenced}"
+        );
+        // The same rows with no fence are prose that repeats, and the check
+        // outside code is deliberately unchanged: this is the false positive
+        // the fence is the fix for, not something the block check now ignores.
+        assert!(
+            circulating_block_repetition(&register_rows(12)).is_some(),
+            "the judgement outside a fence must not move"
+        );
+    }
+
+    /// Streaming: the model has opened a fence and the closing marker has not
+    /// arrived yet. Everything after an opening marker is code until it closes,
+    /// so a half-written table must not cut the call.
+    #[test]
+    fn an_unclosed_fence_at_the_end_hides_the_rows_in_it() {
+        let text = format!(
+            "Los registros que salieron:\n\n```csv\n{}",
+            register_rows(12)
+        );
+        assert!(
+            circulating_block_repetition(&text).is_none(),
+            "an open fence hides what follows it:\n{text}"
+        );
+    }
+
+    /// The window is the last few KB and a table can be longer than that, so
+    /// the opening marker may sit well above it. The fence state has to come
+    /// from the text before the window, or the rows below it read as prose.
+    #[test]
+    fn a_fence_whose_marker_is_above_the_window_still_hides_its_rows() {
+        let rows = register_rows(200);
+        assert!(
+            rows.chars().count() > CIRCULATING_TAIL_CHARS,
+            "the table has to outrun the window for this to test anything"
+        );
+        // Still streaming, so the fence has no closing marker yet: without
+        // reading the parity from above the window there is no ``` in it at all.
+        let text = format!("```csv\n{rows}");
+        assert!(
+            circulating_block_repetition(&text).is_none(),
+            "the marker above the window still opens the fence"
+        );
+    }
+
+    /// The half that keeps the fence handling honest: prose after a closed
+    /// fence is prose again, and the clock loop the check exists for is caught.
+    #[test]
+    fn the_clock_loop_after_a_closed_fence_is_still_a_loop() {
+        let paragraph = "La habitación seguía igual, el reloj de la pared marcaba las 3:39 y la \
+                         lluvia no paraba de golpear la ventana; Marta contó las baldosas otra vez.";
+        assert!(paragraph.chars().count() > CIRCULATING_MIN_BLOCK_CHARS);
+        let mut text = String::from("```rust\nlet misma = \"habitación\";\n```\n\n");
+        for minute in 39..45 {
+            text.push_str(&paragraph.replace("3:39", &format!("3:{minute}")));
+            text.push_str("\n\n");
+        }
+        assert!(
+            circulating_block_repetition(&text).is_some(),
+            "a closed fence does not hide the prose after it:\n{text}"
+        );
+    }
+
+    /// And code at the end does not hide a loop that happened before it: the
+    /// fence is skipped, not the reply.
+    #[test]
+    fn a_closed_fence_at_the_end_does_not_hide_the_loop_before_it() {
+        let paragraph = "La habitación seguía igual, el reloj de la pared marcaba las 3:39 y la \
+                         lluvia no paraba de golpear la ventana; Marta contó las baldosas otra vez.";
+        let mut text = String::new();
+        for minute in 39..45 {
+            text.push_str(&paragraph.replace("3:39", &format!("3:{minute}")));
+            text.push_str("\n\n");
+        }
+        text.push_str("```text\n42\n```\n");
+        assert!(
+            circulating_block_repetition(&text).is_some(),
+            "trailing code must not swallow the loop above it:\n{text}"
+        );
+    }
+
+    /// `n` rows of one records table — the shape a model writes to report a
+    /// listing, where every column that changes is a number.
+    fn register_rows(n: usize) -> String {
+        let mut rows = String::from("| id | nodo | estado | creado |\n|---|---|---|---|\n");
+        for id in 0..n {
+            rows.push_str(&format!("| {id} | nodo-{id} | listo | 2026-11-{id} |\n"));
+        }
+        rows
     }
 
     fn python_slice(n: usize) -> serde_json::Value {
