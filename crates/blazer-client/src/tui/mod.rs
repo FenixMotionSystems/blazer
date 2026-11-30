@@ -78,6 +78,7 @@ mod app_input;
 mod app_key_entry;
 mod app_llm_config;
 mod app_reviewer;
+mod app_selector_inbox;
 #[cfg(test)]
 pub(crate) mod test_env {
     //! Process-global environment changes are serialized here. A test that
@@ -676,6 +677,9 @@ pub struct App {
     probe_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_probe::ProbeOutcome>>>,
     /// Background `/provider models` results in direct mode.
     models_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_provider_picker::ModelsOutcome>>>,
+    /// Server round trips a selector (`/provider`, `/models`) asked for, waited
+    /// for off the UI thread — see `app_selector_inbox`.
+    selector_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_selector_inbox::SelectorOutcome>>>,
 
     /// Durable swarm runtime used by the TUI host. The mailbox owns delivery;
     /// this handle and queue only schedule the exact addressed session.
@@ -929,6 +933,7 @@ impl Default for App {
             price_notice_inbox: std::sync::Arc::default(),
             probe_inbox: std::sync::Arc::default(),
             models_inbox: std::sync::Arc::default(),
+            selector_inbox: std::sync::Arc::default(),
             mailbox_hub: None,
             targeted_wakes: swarm_supervisor::TargetedWakeQueue::default(),
             supershell_event_rx: blazer_core::tools::global_shell_registry().subscribe(),

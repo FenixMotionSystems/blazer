@@ -1,4 +1,5 @@
 use super::*;
+use super::app_selector_inbox::SelectorOutcome;
 
 /// A settings change made mid-generation cannot retarget the call in flight —
 /// say so instead of leaving the person guessing when it lands. Quiet when the
@@ -466,57 +467,88 @@ impl App {
                                     .ok()
                                     .map(|state| state.active_provider_id)
                             });
-                        match active_provider_id
-                            .ok_or_else(|| {
-                                crate::tr!(self, "provider-server-no-active").to_string()
-                            })
-                            .and_then(|provider_id| {
-                                Self::refresh_server_backend_models(&server_url, &provider_id)
-                                    .or_else(|_| Self::fetch_server_backend_state(&server_url))
-                            }) {
-                            Ok(state) => {
-                                self.update_server_backend_cache(state.clone());
-                                if let Some(provider) = state
-                                    .providers
-                                    .iter()
-                                    .find(|provider| provider.id == state.active_provider_id)
+                        let Some(provider_id) = active_provider_id else {
+                            return self.push_system_message(
+                                crate::tr!(self, "provider-server-no-active").to_string(),
+                            );
+                        };
+                        // Off the UI thread: `/provider models` used to wait
+                        // for the server with the keyboard blocked.
+                        let lang = self.lang.clone();
+                        let announced = provider_id.clone();
+                        self.spawn_selector(async move {
+                            let result =
+                                match Self::refresh_server_backend_models(&server_url, &provider_id)
+                                    .await
                                 {
-                                    let preview = provider
-                                        .models
+                                    Ok(state) => Ok(state),
+                                    Err(_) => {
+                                        Self::fetch_server_backend_state_async(&server_url).await
+                                    }
+                                };
+                            let state = result.as_ref().ok().cloned();
+                            let message = match result {
+                                Ok(state) => {
+                                    match state
+                                        .providers
                                         .iter()
-                                        .take(30)
-                                        .map(|model| format!("  - {}", model))
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    let suffix = if provider.models.len() > 30 {
-                                        let count = provider.models.len() - 30;
-                                        crate::tr!(
-                                            self,
-                                            "provider-models-more-suffix",
-                                            count = count
+                                        .find(|provider| provider.id == provider_id)
+                                    {
+                                        Some(provider) => {
+                                            let preview = provider
+                                                .models
+                                                .iter()
+                                                .take(30)
+                                                .map(|model| format!("  - {}", model))
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                            let suffix = if provider.models.len() > 30 {
+                                                let count = provider.models.len() - 30;
+                                                i18n::t(
+                                                    &lang,
+                                                    "provider-models-more-suffix",
+                                                    &[("count", &count)],
+                                                )
+                                                .to_string()
+                                            } else {
+                                                String::new()
+                                            };
+                                            let kind = provider_kind_label(&provider.provider);
+                                            i18n::t(
+                                                &lang,
+                                                "provider-models-server-header",
+                                                &[
+                                                    ("provider", &kind),
+                                                    ("url", &provider.base_url),
+                                                    ("preview", &preview),
+                                                    ("suffix", &suffix),
+                                                ],
+                                            )
+                                            .to_string()
+                                        }
+                                        None => i18n::t_simple(
+                                            &lang,
+                                            "model-picker-active-provider-not-found",
                                         )
-                                        .to_string()
-                                    } else {
-                                        String::new()
-                                    };
-                                    crate::tr!(
-                                        self,
-                                        "provider-models-server-header",
-                                        provider = provider_kind_label(&provider.provider),
-                                        url = provider.base_url,
-                                        preview = preview,
-                                        suffix = suffix
-                                    )
-                                    .to_string()
-                                } else {
-                                    crate::tr!(self, "model-picker-active-provider-not-found")
-                                        .to_string()
+                                        .to_string(),
+                                    }
                                 }
+                                Err(error) => i18n::t(
+                                    &lang,
+                                    "provider-server-models-failed",
+                                    &[("error", &error)],
+                                )
+                                .to_string(),
+                            };
+                            SelectorOutcome::Settled {
+                                state,
+                                remember_selection: false,
+                                close_modal: false,
+                                message,
                             }
-                            Err(error) => {
-                                crate::tr!(self, "provider-server-models-failed", error = error).to_string()
-                            }
-                        }
+                        });
+                        crate::tr!(self, "provider-models-fetching", provider = announced)
+                            .to_string()
                     }
                     ("server", Some("routes")) => {
                         // A2 parity: show the server's full workload routing
@@ -676,36 +708,63 @@ impl App {
                                     } else {
                                         api_key.trim()
                                     };
-                                    match Self::update_server_backend_api_key(
-                                        &server_url,
-                                        &provider_id,
-                                        key,
-                                    ) {
-                                        Ok(()) => {
-                                            if let Ok(updated) = self.refresh_server_backend_state()
-                                            {
-                                                self.update_server_backend_cache(updated);
-                                            }
-                                            if key.is_empty() {
-                                                crate::tr!(
-                                                    self,
-                                                    "provider-api-key-removed",
-                                                    provider = provider_id
+                                    let lang = self.lang.clone();
+                                    let target = provider_id.clone();
+                                    let key = key.to_string();
+                                    self.spawn_selector(async move {
+                                        let (state, message) = match Self::update_server_backend_api_key(
+                                            &server_url,
+                                            &target,
+                                            &key,
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => {
+                                                let state = Self::fetch_server_backend_state_async(
+                                                    &server_url,
                                                 )
-                                                .to_string()
-                                            } else {
-                                                crate::tr!(
-                                                    self,
-                                                    "provider-api-key-updated",
-                                                    provider = provider_id
-                                                )
-                                                .to_string()
+                                                .await
+                                                .ok();
+                                                let message = if key.is_empty() {
+                                                    i18n::t(
+                                                        &lang,
+                                                        "provider-api-key-removed",
+                                                        &[("provider", &target)],
+                                                    )
+                                                    .to_string()
+                                                } else {
+                                                    i18n::t(
+                                                        &lang,
+                                                        "provider-api-key-updated",
+                                                        &[("provider", &target)],
+                                                    )
+                                                    .to_string()
+                                                };
+                                                (state, message)
                                             }
+                                            Err(error) => (
+                                                None,
+                                                i18n::t(
+                                                    &lang,
+                                                    "provider-api-key-update-failed",
+                                                    &[("error", &error)],
+                                                )
+                                                .to_string(),
+                                            ),
+                                        };
+                                        SelectorOutcome::Settled {
+                                            state,
+                                            remember_selection: false,
+                                            close_modal: false,
+                                            message,
                                         }
-                                        Err(error) => {
-                                            crate::tr!(self, "provider-api-key-update-failed", error = error).to_string()
-                                        }
-                                    }
+                                    });
+                                    crate::tr!(
+                                        self,
+                                        "provider-api-key-saving-server",
+                                        provider = provider_id
+                                    )
+                                    .to_string()
                                 }
                                 None => crate::tr!(self, "provider-server-no-active").to_string(),
                             }
@@ -729,21 +788,48 @@ impl App {
                             });
                         match provider_id {
                             Some(provider_id) => {
-                                match Self::remove_server_provider(&server_url, &provider_id) {
-                                    Ok(updated) => {
-                                        self.update_server_backend_cache(updated);
-                                        crate::tr!(self, "provider-disconnected", label = provider_id).to_string()
+                                let lang = self.lang.clone();
+                                let announced = provider_id.clone();
+                                self.spawn_selector(async move {
+                                    let (state, message) =
+                                        match Self::remove_server_provider(&server_url, &provider_id)
+                                            .await
+                                        {
+                                            Ok(updated) => (
+                                                Some(updated),
+                                                i18n::t(
+                                                    &lang,
+                                                    "provider-disconnected",
+                                                    &[("label", &provider_id)],
+                                                )
+                                                .to_string(),
+                                            ),
+                                            Err(error) => (
+                                                None,
+                                                i18n::t(
+                                                    &lang,
+                                                    "provider-disconnect-failed",
+                                                    &[
+                                                        ("provider", &provider_id),
+                                                        ("error", &error),
+                                                    ],
+                                                )
+                                                .to_string(),
+                                            ),
+                                        };
+                                    SelectorOutcome::Settled {
+                                        state,
+                                        remember_selection: false,
+                                        close_modal: false,
+                                        message,
                                     }
-                                    Err(error) => {
-                                        crate::tr!(
-                                            self,
-                                            "provider-disconnect-failed",
-                                            provider = provider_id,
-                                            error = error
-                                        )
-                                        .to_string()
-                                    }
-                                }
+                                });
+                                crate::tr!(
+                                    self,
+                                    "provider-removing-on-server",
+                                    label = announced
+                                )
+                                .to_string()
                             }
                             None => crate::tr!(self, "provider-disconnect-no-provider").to_string(),
                         }
@@ -814,33 +900,51 @@ impl App {
                                 show_key: false,
                             };
                             let server_url = self.resolved_server_url_snapshot();
-                            match Self::add_server_provider(
-                                &server_url,
-                                &step,
-                                api_key.as_deref().unwrap_or(""),
-                            ) {
-                                Ok(()) => {
-                                    if let Ok(updated) = self.refresh_server_backend_state() {
-                                        self.update_server_backend_cache(updated.clone());
-                                        let _ = self.remember_server_backend_selection(
-                                            &updated.active_provider_id,
-                                            updated.active_model.as_deref(),
-                                        );
+                            let lang = self.lang.clone();
+                            let key = api_key.clone().unwrap_or_default();
+                            let added_id = provider_id.to_string();
+                            let added_url = base_url.to_string();
+                            let added_model = model.to_string();
+                            let announced = provider_id.to_string();
+                            self.spawn_selector(async move {
+                                match Self::add_server_provider(&server_url, &step, &key).await {
+                                    Ok(()) => {
+                                        let state = Self::fetch_server_backend_state_async(
+                                            &server_url,
+                                        )
+                                        .await
+                                        .ok();
+                                        SelectorOutcome::Settled {
+                                            state,
+                                            remember_selection: true,
+                                            close_modal: false,
+                                            message: i18n::t(
+                                                &lang,
+                                                "provider-add-server-success",
+                                                &[
+                                                    ("provider", &added_id),
+                                                    ("url", &added_url),
+                                                    ("model", &added_model),
+                                                ],
+                                            )
+                                            .to_string(),
+                                        }
                                     }
-                                    crate::tr!(
-                                        self,
-                                        "provider-add-server-success",
-                                        provider = provider_id,
-                                        url = base_url,
-                                        model = model
-                                    )
-                                    .to_string()
+                                    Err(error) => SelectorOutcome::Settled {
+                                        state: None,
+                                        remember_selection: false,
+                                        close_modal: false,
+                                        message: i18n::t(
+                                            &lang,
+                                            "provider-add-error-server",
+                                            &[("error", &error)],
+                                        )
+                                        .to_string(),
+                                    },
                                 }
-                                Err(error) => {
-                                    crate::tr!(self, "provider-add-error-server", error = error)
-                                        .to_string()
-                                }
-                            }
+                            });
+                            crate::tr!(self, "provider-adding-on-server", provider = announced)
+                                .to_string()
                         }
                     }
                     ("server", Some(provider_id)) if !provider_id.trim().is_empty() => {

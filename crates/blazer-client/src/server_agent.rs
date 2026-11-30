@@ -100,35 +100,43 @@ pub(crate) fn fetch_state(
     server_url: &str,
     timeout: Option<Duration>,
 ) -> Result<ServerBackendStateView, FetchError> {
+    block_on(fetch_state_async(client, server_url, timeout))
+}
+
+/// `fetch_state` without blocking the caller's thread — what a picker uses,
+/// because the picker runs on the thread that draws the screen.
+pub(crate) async fn fetch_state_async(
+    client: &reqwest::Client,
+    server_url: &str,
+    timeout: Option<Duration>,
+) -> Result<ServerBackendStateView, FetchError> {
     let base = http_base(server_url);
-    block_on(async move {
-        let request = client.get(format!("{}/api/backend", base));
-        let request = match timeout {
-            Some(timeout) => request.timeout(timeout),
-            None => request,
-        };
-        let res = request
-            .send()
-            .await
-            .map_err(|error| FetchError::Transport(error.to_string()))?;
-        if !res.status().is_success() {
-            let status = res.status();
-            return Err(if status == reqwest::StatusCode::UNAUTHORIZED {
-                FetchError::Unauthorized
-            } else {
-                FetchError::Status(status.as_u16())
-            });
-        }
-        let value = res
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|error| FetchError::Transport(error.to_string()))?;
-        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-            return Err(FetchError::Api(error.to_string()));
-        }
-        serde_json::from_value::<ServerBackendStateView>(value)
-            .map_err(|error| FetchError::Transport(error.to_string()))
-    })
+    let request = client.get(format!("{}/api/backend", base));
+    let request = match timeout {
+        Some(timeout) => request.timeout(timeout),
+        None => request,
+    };
+    let res = request
+        .send()
+        .await
+        .map_err(|error| FetchError::Transport(error.to_string()))?;
+    if !res.status().is_success() {
+        let status = res.status();
+        return Err(if status == reqwest::StatusCode::UNAUTHORIZED {
+            FetchError::Unauthorized
+        } else {
+            FetchError::Status(status.as_u16())
+        });
+    }
+    let value = res
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|error| FetchError::Transport(error.to_string()))?;
+    if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+        return Err(FetchError::Api(error.to_string()));
+    }
+    serde_json::from_value::<ServerBackendStateView>(value)
+        .map_err(|error| FetchError::Transport(error.to_string()))
 }
 
 /// The server's tool protocol for one `(provider, model)` that is not the
