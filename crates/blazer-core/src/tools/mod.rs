@@ -31,6 +31,20 @@ pub fn is_knowledge_search_available() -> bool {
     KNOWLEDGE_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Records that this runtime has a knowledge backend. Called by an agent that
+/// carries one BEFORE it filters its tool list, so the first agent after a
+/// restart offers the same tools as every later one (a changed list throws
+/// away the whole prompt cache).
+pub(crate) fn mark_knowledge_search_available() {
+    KNOWLEDGE_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    KNOWLEDGE_AVAILABLE_IN_THIS_TEST.with(|cell| {
+        if cell.get().is_some() {
+            cell.set(Some(true));
+        }
+    });
+}
+
 // Per test thread. The flag used to be forced process-wide, so a test that
 // switched it off raced every other test reading it, and a test that needed
 // it on only passed if some unrelated test had injected a backend first.
@@ -1091,7 +1105,7 @@ impl ToolExecutor {
 
     pub fn set_knowledge_search(&self, ks: Option<Arc<dyn KnowledgeSearch>>) {
         if ks.is_some() {
-            KNOWLEDGE_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            mark_knowledge_search_available();
         }
         *self.knowledge_search.lock().unwrap() = ks;
     }

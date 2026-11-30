@@ -976,6 +976,11 @@ impl AgentBuilder {
         // Read once: the switches the prompt is built with are the ones the
         // agent compares against for mid-session changes.
         let connectors_seen = blazer_common::connectors::ConnectorsConfig::load();
+        // Before the list is filtered on it: the executor below sets the same
+        // flag, but too late for the first agent after a restart.
+        if knowledge_search.is_some() {
+            crate::tools::mark_knowledge_search_available();
+        }
         let mut prompt_tools = crate::tools::system_prompt::prompt_tools_from_host_manifest_for(
             host_capabilities_manifest.as_deref(),
             &connectors_seen,
@@ -2341,6 +2346,54 @@ mod tests {
         assert!(
             agent.prompt_tools.contains(&ToolType::ReadFile),
             "unrelated tools must remain available, got: {:?}",
+            agent.prompt_tools
+        );
+    }
+
+    /// The first agent a fresh server builds carries the knowledge backend, so
+    /// it must offer the knowledge tools like every later one. It did not: the
+    /// list was filtered on the process flag before this agent's backend set
+    /// it, so the first turn after every restart went out without them, the
+    /// second with them, and the changed tool list threw away the whole
+    /// prompt cache (aura, 30-11: 20k tokens re-read on turn 2).
+    #[test]
+    fn the_first_agent_with_a_knowledge_backend_offers_the_knowledge_tools() {
+        struct NoDocs;
+        #[async_trait::async_trait]
+        impl crate::KnowledgeSearch for NoDocs {
+            async fn search(&self, _: &str, _: &str, _: usize) -> anyhow::Result<String> {
+                Ok(String::new())
+            }
+        }
+        // A process that has never injected a backend.
+        let previous = crate::tools::set_knowledge_available_for_test(false);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("first-agent-knowledge".into())
+            // What the server hands a web chat turn.
+            .host_capabilities_manifest(
+                r#"{
+                    "runtime": { "surface": "web", "workload": "chat" },
+                    "tools": { "available": [
+                        {"id": "read_file"}, {"id": "knowledge_search"},
+                        {"id": "knowledge_read"}
+                    ] }
+                }"#
+                .into(),
+            )
+            .knowledge_search(Arc::new(NoDocs))
+            .build(event_tx)
+            .expect("agent builds");
+        crate::tools::set_knowledge_available_for_test(previous);
+
+        assert!(
+            agent.prompt_tools.contains(&ToolType::KnowledgeSearch),
+            "the knowledge tools must be offered from the first agent, got: {:?}",
             agent.prompt_tools
         );
     }
