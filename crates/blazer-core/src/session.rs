@@ -89,6 +89,15 @@ pub enum SessionEntry {
         version: u32,
         ts: String,
     },
+    /// A skill whose text a compaction did NOT carry: it was too long to repeat
+    /// whole, or it was loaded without a `skill_read` of its own (the swarm
+    /// contract arrives in a tool answer). The mark has to go with the text, or
+    /// a gate that reads the mark — the swarm one does — would take for read a
+    /// contract nobody has any more (2026-11-29).
+    SkillUnloaded {
+        name: String,
+        ts: String,
+    },
     /// Records an append-only, versioned compatibility migration. Migration
     /// code uses this marker to make a historical rewrite idempotent without
     /// mutating or deleting the original JSONL entries.
@@ -2759,6 +2768,7 @@ fn protocol_session_from_entries(
             // Bookkeeping, not a message: nothing to show a client. The wire
             // copy of a turn is for the model; the client reads the entries.
             SessionEntry::SkillLoaded { .. }
+            | SessionEntry::SkillUnloaded { .. }
             | SessionEntry::Migration { .. }
             | SessionEntry::TurnStart { .. }
             | SessionEntry::Coauthor { .. }

@@ -734,9 +734,17 @@ impl AgentBuilder {
         let mut loaded_skills: std::collections::HashMap<String, u32> =
             std::collections::HashMap::new();
         for entry in &entries {
-            if let SessionEntry::SkillLoaded { name, version, .. } = entry {
-                let recorded = loaded_skills.entry(name.clone()).or_insert(*version);
-                *recorded = (*recorded).max(*version);
+            match entry {
+                SessionEntry::SkillLoaded { name, version, .. } => {
+                    let recorded = loaded_skills.entry(name.clone()).or_insert(*version);
+                    *recorded = (*recorded).max(*version);
+                }
+                // A compaction that did not carry a skill's text takes its mark
+                // with it (2026-11-29): in file order, so a later re-read wins.
+                SessionEntry::SkillUnloaded { name, .. } => {
+                    loaded_skills.remove(name);
+                }
+                _ => {}
             }
         }
         // Rebuild the conversation from the last compaction marker, not from
@@ -756,7 +764,7 @@ impl AgentBuilder {
         let mut wire_turn_mark: Option<usize> = None;
         for entry in &entries[conversation_start..] {
             match entry {
-                SessionEntry::SkillLoaded { .. } => {}
+                SessionEntry::SkillLoaded { .. } | SessionEntry::SkillUnloaded { .. } => {}
                 SessionEntry::Coauthor { .. } => {}
                 SessionEntry::TurnStart { .. } => {
                     wire_turn_mark = Some(history.len());

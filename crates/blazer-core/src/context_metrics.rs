@@ -22,7 +22,7 @@ pub const EMERGENCY_PCT: f32 = 0.97;
 /// `COMPACTION_PROMPT` system message plus the per-entry framing the transcript
 /// is rendered with. Deliberately generous — misjudging this low costs a
 /// guaranteed-to-overflow round trip at the worst possible moment.
-pub const COMPACTION_PROMPT_OVERHEAD_TOKENS: usize = 1_024;
+pub const COMPACTION_PROMPT_OVERHEAD_TOKENS: usize = 1_536;
 
 /// Shared auto-compaction threshold for all surfaces. Single source: the SAME
 /// number the ladder decides on (`AUTO_PCT`), not a separately maintained
@@ -57,7 +57,9 @@ pub fn session_entries_to_context_pairs(entries: &[SessionEntry]) -> Vec<(String
         .iter()
         .flat_map(|entry| match entry {
             // Not conversation: it costs no context and must not be counted.
-            SessionEntry::SkillLoaded { .. } | SessionEntry::Coauthor { .. } => vec![],
+            SessionEntry::SkillLoaded { .. }
+            | SessionEntry::SkillUnloaded { .. }
+            | SessionEntry::Coauthor { .. } => vec![],
             // The wire copy of a turn whose messages are already counted above.
             SessionEntry::TurnStart { .. } | SessionEntry::WireTurn { .. } => vec![],
             SessionEntry::User { content, .. } => vec![("user".to_string(), content.clone())],
@@ -651,9 +653,10 @@ mod effective_auto_trigger_tokens_tests {
     #[test]
     fn small_window_fires_before_the_nominal_90_pct() {
         // 32_768 window, 8_192 reserve: nominal 90% is 29_491, but the
-        // summariser request (current + reserve + 1_024 overhead) only fits
-        // up to 23_552 — the earlier number wins.
-        assert_eq!(effective_auto_trigger_tokens(32_768, 8_192), 23_552);
+        // summariser request (current + reserve + 1_536 overhead, the size of
+        // the six-section prompt) only fits up to 23_040 — the earlier number
+        // wins. The overhead grew from 1_024 on 2026-11-29 with the prompt.
+        assert_eq!(effective_auto_trigger_tokens(32_768, 8_192), 23_040);
     }
 
     #[test]

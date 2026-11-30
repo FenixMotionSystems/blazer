@@ -10325,7 +10325,7 @@ pub(crate) mod native_loop_tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|input| input.system == crate::compaction::COMPACTION_PROMPT)
+                .filter(|input| crate::compaction::is_compaction_prompt(&input.system))
                 .count()
         }
     }
@@ -13650,6 +13650,182 @@ mod swarm_skill_gate_tests {
         let confirm = serde_json::json!({ "confirm_draft": true });
         let answer = agent.swarm_gate(ToolType::SwarmSpawn, &confirm).await;
         assert!(answer.contains("no draft to confirm"), "{answer}");
+    }
+
+    fn a_summary_with_every_section() -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::Token {
+                content: "<BRIEF>b</BRIEF><REQUIREMENTS>r</REQUIREMENTS>\
+                          <CURRENT_STATE>s</CURRENT_STATE><NEXT_STEPS>n</NEXT_STEPS>\
+                          <FILES>f</FILES><EVENTS>e</EVENTS>"
+                    .into(),
+            },
+            StreamEvent::Done {
+                tokens_predicted: 1,
+                tokens_evaluated: 1,
+                duration_ms: 1,
+                finish_reason: None,
+            },
+        ]
+    }
+
+    /// A history with the skill read early and enough material before the tail
+    /// for a compaction to have something to replace.
+    fn history_with_a_skill_read(name: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::text("user", "contexto previo ".repeat(1_500)),
+            ChatMessage::text(
+                "assistant",
+                format!("<tool_call>{{\"name\": \"skill_read\", \"arguments\": {{\"name\": \"{name}\"}}}}</tool_call>"),
+            ),
+            ChatMessage::text("tool", "skill leída"),
+            // A second big turn after it, so the kept tail opens here and the
+            // read lands in the part the summary replaces.
+            ChatMessage::text("user", "más contexto ".repeat(1_500)),
+            ChatMessage::text("assistant", "hecho"),
+        ]
+    }
+
+    // 2026-11-29, Javiju: «término medio» for skills after a compaction. A short
+    // one costs almost nothing and its procedure is worth having at hand, so it
+    // still rides whole — and its mark stays, because nothing was lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_short_skill_rides_whole_after_a_compaction() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let home = blazer_home_guard();
+        crate::tools::skills::write_skill_at(
+            home.path(),
+            "cat",
+            "short-one",
+            "Empuja la imagen del servidor.",
+            "## Steps\n1. push to aura\n",
+        )
+        .unwrap();
+        let mut agent = coordinator_with(
+            sessions.path(),
+            "skills-short",
+            vec![a_summary_with_every_section()],
+        );
+        agent.compaction_config.max_context_tokens = 4_000;
+        agent.history = history_with_a_skill_read("short-one");
+        agent.record_skill_loaded("short-one", 1);
+
+        assert!(agent
+            .force_compaction(
+                CompactionReason::Manual,
+                crate::session::CompactionTrigger::Manual
+            )
+            .await
+            .unwrap());
+
+        let summary_message = &agent.history[0].content;
+        assert!(
+            summary_message.contains("push to aura"),
+            "the short skill is still there whole: {summary_message}"
+        );
+        assert!(
+            agent.loaded_skills.contains_key("short-one"),
+            "nothing was lost, so its mark stays"
+        );
+    }
+
+    // A long skill does NOT come back whole: its text is what the summary
+    // budget is for. It is named, with what it was for, and its mark goes with
+    // the text — a mark a gate believes must not outlive what it stood for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_skill_is_named_only_and_forgets_it_was_read() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let home = blazer_home_guard();
+        crate::tools::skills::write_skill_at(
+            home.path(),
+            "cat",
+            "long-one",
+            "Un procedimiento largo.",
+            &format!("MARCA-LARGA\n{}\n", "paso ".repeat(4_000)),
+        )
+        .unwrap();
+        let mut agent = coordinator_with(
+            sessions.path(),
+            "skills-long",
+            vec![a_summary_with_every_section()],
+        );
+        agent.compaction_config.max_context_tokens = 4_000;
+        agent.history = history_with_a_skill_read("long-one");
+        agent.record_skill_loaded("long-one", 1);
+
+        assert!(agent
+            .force_compaction(
+                CompactionReason::Manual,
+                crate::session::CompactionTrigger::Manual
+            )
+            .await
+            .unwrap());
+
+        let summary_message = &agent.history[0].content;
+        assert!(
+            !summary_message.contains("MARCA-LARGA"),
+            "the long skill must not be repeated: {summary_message}"
+        );
+        assert!(
+            summary_message.contains("long-one"),
+            "it is named, so the next assistant knows it existed: {summary_message}"
+        );
+        assert!(
+            summary_message.contains("Un procedimiento largo."),
+            "with what it was for: {summary_message}"
+        );
+        assert!(
+            !agent.loaded_skills.contains_key("long-one"),
+            "its mark must go with its text"
+        );
+        drop(agent);
+
+        // The mark is per session and the `Agent` is rebuilt every turn: the
+        // forgetting has to be in the log, not just in memory.
+        let next_turn = coordinator_with(sessions.path(), "skills-long", vec![]);
+        assert!(
+            !next_turn.loaded_skills.contains_key("long-one"),
+            "a reloaded session still knows the text is gone"
+        );
+    }
+
+    // The swarm contract reaches the model inside a tool answer, not through a
+    // `skill_read`, so a compaction used to leave the mark saying «read» with
+    // the contract gone. The gate then launched a coordinator that had never
+    // seen it. Now the mark goes and the next call is held with the contract.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_swarm_gate_asks_for_the_contract_again_after_a_compaction() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _home = blazer_home_guard();
+        let mut agent = coordinator_with(
+            sessions.path(),
+            "gate-forgets",
+            vec![a_summary_with_every_section()],
+        );
+        agent.compaction_config.max_context_tokens = 4_000;
+        let call = serde_json::json!({ "members": [] });
+        let held = agent.swarm_gate(ToolType::SwarmSpawn, &call).await;
+        assert!(held.contains(SWARM_COORDINATOR_SKILL_NAME), "{held}");
+        assert!(agent.swarm_contract_loaded());
+        agent.history = history_with_a_skill_read("short-one");
+
+        assert!(agent
+            .force_compaction(
+                CompactionReason::Manual,
+                crate::session::CompactionTrigger::Manual
+            )
+            .await
+            .unwrap());
+
+        assert!(
+            !agent.swarm_contract_loaded(),
+            "the contract is not in the conversation any more"
+        );
+        let answer = agent.swarm_gate(ToolType::SwarmSpawn, &call).await;
+        assert!(
+            answer.contains(SWARM_COORDINATOR_SKILL_NAME) && answer.contains("confirm_draft"),
+            "the call is held with the contract again, not lost: {answer}"
+        );
     }
 
     /// Reading it opens the gate, and the fact survives the `Agent` being
