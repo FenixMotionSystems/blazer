@@ -11,8 +11,15 @@
   // It only moves when something is actually hidden. Someone who asked their
   // system for less motion gets the whole text as a tooltip instead.
   import { marqueeDurationSeconds } from '$lib/marquee';
+  import { shouldTypeOn, typedPrefix } from '$lib/typewriter';
 
-  let { text }: { text: string } = $props();
+  // `typewriter`: a new text for the same thing (a conversation's title
+  // arriving) is typed in letter by letter instead of swapped at once.
+  let { text, typewriter = false }: { text: string; typewriter?: boolean } = $props();
+
+  let shown = $state('');
+  let typing = $state(false);
+  let previous: string | undefined;
 
   let box: HTMLSpanElement | undefined = $state();
   let hidden = $state(0);
@@ -27,9 +34,33 @@
     if (box) hidden = Math.max(0, box.scrollWidth - box.clientWidth);
   }
 
+  // What is on screen: the text itself, or the part of it typed so far.
+  $effect(() => {
+    const next = text;
+    const type = typewriter && !reducedMotion && shouldTypeOn(previous, next);
+    previous = next;
+    if (!type) {
+      shown = next;
+      typing = false;
+      return;
+    }
+    const start = performance.now();
+    let frame = 0;
+    // A local, not `shown`: reading state here would make this effect depend
+    // on what it writes and restart itself every frame.
+    const step = () => {
+      const typed = typedPrefix(next, performance.now() - start);
+      shown = typed;
+      typing = typed !== next;
+      if (typed !== next) frame = requestAnimationFrame(step);
+    };
+    step();
+    return () => cancelAnimationFrame(frame);
+  });
+
   // Re-measure when the text changes…
   $effect(() => {
-    void text;
+    void shown;
     measure();
   });
 
@@ -51,9 +82,23 @@
   style:--marquee-shift="-{hidden}px"
   style:--marquee-seconds="{seconds}s"
   title={reducedMotion && seconds > 0 ? text : undefined}
-><span class="marquee-text">{text}</span></span>
+><span class="marquee-text" class:typing>{shown}</span></span>
 
 <style>
+  /* The caret while a title is being typed. */
+  .marquee-text.typing::after {
+    content: '▍';
+    margin-left: 1px;
+    opacity: 0.7;
+    animation: typewriter-caret 0.5s steps(1) infinite;
+  }
+
+  @keyframes typewriter-caret {
+    50% {
+      opacity: 0;
+    }
+  }
+
   .marquee {
     display: block;
     min-width: 0;
