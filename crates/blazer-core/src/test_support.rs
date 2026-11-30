@@ -58,6 +58,61 @@ pub(crate) fn blazer_home_guard() -> BlazerHomeGuard {
     BlazerHomeGuard::new()
 }
 
+/// Points `HOME` — and `BLAZER_HOME` with it — at a fresh tempdir for the
+/// lifetime of the guard, restoring both on Drop (even on panic).
+///
+/// Memory loading reads `HOME` (`~/.blazer/`, `~/.claude/CLAUDE.md`) and the
+/// workspace tree reads `BLAZER_HOME`, so a test that wants to see a note in a
+/// prompt has to own both. They share the crate-wide lock with
+/// [`blazer_home_guard`], and taking it here means the two guards must not be
+/// held at once.
+pub(crate) struct HomeGuard {
+    _lock: MutexGuard<'static, ()>,
+    dir: tempfile::TempDir,
+    prev_home: Option<std::ffi::OsString>,
+    prev_blazer_home: Option<std::ffi::OsString>,
+}
+
+impl HomeGuard {
+    fn new() -> Self {
+        let lock = BLAZER_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::TempDir::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_blazer_home = std::env::var_os("BLAZER_HOME");
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("BLAZER_HOME", dir.path());
+        Self {
+            _lock: lock,
+            dir,
+            prev_home,
+            prev_blazer_home,
+        }
+    }
+
+    /// The tempdir `HOME` currently points at.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        match self.prev_home.take() {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match self.prev_blazer_home.take() {
+            Some(v) => std::env::set_var("BLAZER_HOME", v),
+            None => std::env::remove_var("BLAZER_HOME"),
+        }
+    }
+}
+
+/// The single entry point every `HOME`-mutating test must use.
+pub(crate) fn home_guard() -> HomeGuard {
+    HomeGuard::new()
+}
+
 /// One request captured by [`RecordingProvider`].  Keeping the provider
 /// instance id beside the input makes routing tests able to distinguish
 /// "the right request shape" from "the right provider object".
