@@ -344,6 +344,32 @@ fn generation_kind(tool: &ToolType) -> Option<blazer_common::generation::Generat
     }
 }
 
+/// What a generation tool runs, and what the model is told about it.
+///
+/// `asked` is the model's call; `payload` is what came back from the approval
+/// card, when the host sent one (`ApproveToolWithPayload`). The person has the
+/// last word, so an edited call REPLACES the model's — and the guardrails judge
+/// the edit, not the version the model wrote. A payload that is not an object
+/// (or none at all) leaves the model's own call alone, which is what an older
+/// host, a plain approval and a non-generation tool all mean.
+///
+/// `payload` is only passed for generation tools: other tools use the payload
+/// for their own purposes (`swarm_spawn`'s chosen members).
+fn approved_call(
+    asked: &serde_json::Value,
+    payload: Option<serde_json::Value>,
+    tool: &ToolType,
+    workspace: Option<&std::path::Path>,
+) -> (serde_json::Value, Option<String>, Option<String>) {
+    let Some(edited) = payload.filter(|payload| payload.is_object()) else {
+        return (asked.clone(), None, None);
+    };
+    let note = crate::tools::generate::describe_edits(asked, &edited);
+    let guard = crate::tools::guardrails::GuardContext::for_workspace(workspace);
+    let refusal = crate::tools::guardrails::hard_block_reason(tool, &edited, &guard);
+    (edited, note, refusal)
+}
+
 impl Agent {
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
         let loop_started = std::time::Instant::now();
@@ -3493,31 +3519,18 @@ impl Agent {
                         }
 
                         // A generation runs what the person approved, which may
-                        // be an edited version of what the model proposed. The
-                        // destination they typed gets the same guardrails.
-                        let mut execute_args = call.arguments.clone();
-                        let mut edited_refusal: Option<String> = None;
-                        let mut edit_note: Option<String> = None;
-                        if generation_kind(&tool_type).is_some() {
-                            if let Some(edited) = self
-                                .pending_approval_payload
-                                .take()
-                                .filter(|p| p.is_object())
-                            {
-                                edit_note = crate::tools::generate::describe_edits(
+                        // be an edited version of what the model proposed.
+                        let (execute_args, edit_note, edited_refusal) =
+                            if generation_kind(&tool_type).is_some() {
+                                approved_call(
                                     &call.arguments,
-                                    &edited,
-                                );
-                                let guard_ctx =
-                                    crate::tools::guardrails::GuardContext::for_workspace(
-                                        self.workspace_dir.as_deref(),
-                                    );
-                                edited_refusal = crate::tools::guardrails::hard_block_reason(
-                                    &tool_type, &edited, &guard_ctx,
-                                );
-                                execute_args = edited;
-                            }
-                        }
+                                    self.pending_approval_payload.take(),
+                                    &tool_type,
+                                    self.workspace_dir.as_deref(),
+                                )
+                            } else {
+                                (call.arguments.clone(), None, None)
+                            };
                         let result = match edited_refusal {
                             Some(reason) => Err(anyhow::anyhow!(reason)),
                             None => {
@@ -3878,6 +3891,82 @@ impl Agent {
 // Native tool-calling loop tests: a scripted provider drives the agent through
 // a native tool turn end-to-end (wire shapes, canonical history, same pipeline).
 // =============================================================================
+
+#[cfg(test)]
+mod approved_call_tests {
+    use super::*;
+
+    fn ask() -> serde_json::Value {
+        serde_json::json!({
+            "prompt": "an aurora",
+            "output_path": "scratch/aurora.png",
+            "model": "ember",
+            "seed": 7,
+        })
+    }
+
+    /// The card's answer is the call: what the person left runs, and what they
+    /// did not touch rides along.
+    #[test]
+    fn the_edited_call_replaces_the_models_and_says_what_changed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let edited = serde_json::json!({
+            "prompt": "a calmer aurora",
+            "output_path": "scratch/aurora.png",
+            "model": "blaze",
+            "quality": "high",
+            "seed": 7,
+        });
+        let (args, note, refusal) = approved_call(
+            &ask(),
+            Some(edited.clone()),
+            &ToolType::GenerateImage,
+            Some(dir.path()),
+        );
+        assert_eq!(args, edited, "the tool runs the edit, not the proposal");
+        let note = note.expect("the model is told what changed");
+        assert!(note.contains("model: ember → blaze"), "{note}");
+        assert!(note.contains("quality: unset → high"), "{note}");
+        assert!(note.contains("the prompt was reworded"), "{note}");
+        assert!(
+            !note.contains("seed"),
+            "an untouched field is not mentioned: {note}"
+        );
+        assert_eq!(refusal, None);
+    }
+
+    /// Guardrails judge the edit: the model's own destination is not what runs,
+    /// so it is not what gets checked.
+    #[test]
+    fn the_guardrails_judge_the_edit_and_not_what_the_model_asked_for() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let edited = serde_json::json!({
+            "prompt": "an aurora",
+            "output_path": "~/.ssh/aurora.png",
+            "model": "ember",
+        });
+        let (_, _, refusal) = approved_call(
+            &ask(),
+            Some(edited),
+            &ToolType::GenerateImage,
+            Some(dir.path()),
+        );
+        assert!(refusal.is_some(), "a generated file may not land in ~/.ssh");
+    }
+
+    /// No payload, or one that is not an object, leaves the model's call alone:
+    /// an older host and a plain approval mean exactly that.
+    #[test]
+    fn without_an_edited_payload_the_models_own_call_runs() {
+        for payload in [None, Some(serde_json::Value::Null), Some(serde_json::json!(3))] {
+            let (args, note, refusal) =
+                approved_call(&ask(), payload, &ToolType::GenerateVideo, None);
+            assert_eq!(args, ask());
+            assert!(note.is_none());
+            assert!(refusal.is_none());
+        }
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod native_loop_tests {

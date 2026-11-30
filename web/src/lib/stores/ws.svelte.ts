@@ -2647,8 +2647,15 @@ function findToolCall(id: string) {
 // click. Queued instead: the runtime waits server-side and survives our socket,
 // so an answer that lands after the reconnect still unblocks it, and a stale id
 // is simply ignored by the server.
-export function approveTool(id: string): void {
-  sendSocketMessage({ type: 'approve_tool_execution', id }, { queue: true });
+// A paid generation rides its edit along: the card sends `payload`, the server
+// hands it to the agent as `ApproveToolWithPayload`, and the tool runs what the
+// person left on screen rather than what the model asked for. Everything else
+// approves with no payload, as before.
+export function approveTool(id: string, payload?: Record<string, unknown>): void {
+  sendSocketMessage(
+    payload ? { type: 'approve_tool_execution', id, payload } : { type: 'approve_tool_execution', id },
+    { queue: true },
+  );
   // Optimistic: clear requires_approval so buttons disappear immediately
   const tc = findToolCall(id);
   if (tc) tc.requires_approval = false;

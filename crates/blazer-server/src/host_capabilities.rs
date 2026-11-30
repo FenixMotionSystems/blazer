@@ -286,14 +286,18 @@ fn available_host_tools_json(
             ToolType::KnowledgeRead,
             ToolType::Ocr,
             ToolType::RenderPdfPages,
-            // No `generate_image` / `generate_video`. Generating costs money,
-            // and the decision (2026-11-29) is that it ALWAYS asks first, on a
-            // card that lets the person change the prompt, the model, the
-            // effort, the size, the aspect — and see the price — before it
-            // runs. The TUI has that card; this surface does not yet, so the
-            // tools stay out rather than run on the server's keys. See the test
-            // at the bottom of this file, which fails if one appears here
-            // without a card.
+            // Paid generation, and only because this surface now has the
+            // card: `web/src/lib/components/chat/GenerationCard.svelte` asks
+            // before anything runs, letting the person change the prompt, the
+            // model, the effort, the size, the aspect and the duration and see
+            // the price (priced by `POST /api/generation/card`, which reads the
+            // same catalog and the same fal rate as the TUI). The core makes it
+            // ask ALWAYS — `always_requires_approval`, checked before the
+            // permission mode, so `auto` and YOLO ask too. The test at the
+            // bottom of this file holds the two halves together: no card, no
+            // tool.
+            ToolType::GenerateImage,
+            ToolType::GenerateVideo,
         ];
         // Deep Research turns (spec §B3): the plan tools ARE the research
         // plan, so they are admitted here (the `research` agent definition
@@ -1330,17 +1334,38 @@ mod tests {
     /// where the person has the last word (prompt, model, effort, size, aspect,
     /// duration, and the price).
     ///
-    /// The server has no such card, so it offers no generation tool at all:
-    /// every list in `available_host_tools_json` leaves them out, and the core
-    /// would refuse to run one unattended anyway (`always_requires_approval`).
-    /// This test is the guarantee, and it is where it can break: the day
-    /// someone adds `generate_image` to a server-side list, the server could
-    /// spend its own provider keys on a model's say-so, and this fails instead
-    /// of shipping that.
+    /// Since 2026-11-29 (batch 4) the web chat HAS that card
+    /// (`web/src/lib/components/chat/GenerationCard.svelte`, priced by
+    /// `POST /api/generation/card`), so the web chat is offered both tools —
+    /// and only the web chat: `Web/Coding`, `Web/Autonomous` and the TUI's
+    /// server-mode turns have no card, so a paid generation there would wait
+    /// for an approval nobody can give.
+    ///
+    /// And offering them is not what makes it ask: the decision is enforced in
+    /// the core (`always_requires_approval`), which is checked BEFORE the
+    /// permission mode, so `auto` and YOLO ask too. This test holds both
+    /// halves together, because either one alone is a lie: the tools without
+    /// the card is a server spending its own keys on a model's say-so, and the
+    /// card without the tools is a promise the web cannot keep.
     #[test]
-    fn no_server_surface_is_offered_a_paid_generation_without_a_card() {
+    fn the_web_chat_is_offered_generation_because_it_has_the_last_word_card() {
+        let web_chat = tool_ids(ClientSurface::Web, PromptWorkload::Chat, true, true);
+        for paid in ["generate_image", "generate_video"] {
+            assert!(
+                web_chat.iter().any(|id| id == paid),
+                "{paid} is missing from the web chat: the card can price a generation nobody can ask for"
+            );
+            // The other half: without this the card is bypassed in auto/YOLO.
+            let tool = blazer_common::ToolType::from_name(paid).expect("a real tool");
+            assert!(
+                blazer_core::agent::always_requires_approval(&tool),
+                "{paid} must ask in EVERY mode, on every surface, card or no card"
+            );
+        }
+
+        // Surfaces with no card are not offered it: the approval would never
+        // arrive and the turn would hang until it gave up.
         for (surface, workload) in [
-            (ClientSurface::Web, PromptWorkload::Chat),
             (ClientSurface::Web, PromptWorkload::Coding),
             (ClientSurface::Web, PromptWorkload::Autonomous),
             (ClientSurface::Tui, PromptWorkload::Coding),

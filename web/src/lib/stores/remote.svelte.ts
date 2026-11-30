@@ -298,9 +298,19 @@ export function stopRemoteSession(id: string): void {
   sendOrder(id, { type: 'stop_generation' });
 }
 
-export function approveRemoteTool(id: string, toolId: string): void {
+/** `payload` is the edited call a paid generation's card hands back; the TUI
+ *  that owns the session runs it instead of what the model asked for. Every
+ *  other approval has none, exactly as before. */
+export function approveRemoteTool(
+  id: string,
+  toolId: string,
+  payload?: Record<string, unknown>,
+): void {
   if (!toolId) return;
-  if (!sendOrder(id, { type: 'approve_tool_execution', id: toolId })) return;
+  const order = payload
+    ? { type: 'approve_tool_execution', id: toolId, payload }
+    : { type: 'approve_tool_execution', id: toolId };
+  if (!sendOrder(id, order)) return;
   const view = remoteWatch.views[id];
   if (view) remoteWatch.views[id] = withToolDecision(view, toolId, 'approve', '');
 }

@@ -117,7 +117,8 @@
       showAttachments
       showTools={false}
       draftKey={`remote:${id}`}
-      onapprove={(toolId: string) => approveRemoteTool(id, toolId)}
+      onapprove={(toolId: string, payload?: Record<string, unknown>) =>
+        approveRemoteTool(id, toolId, payload)}
       onreject={(toolId: string) => rejectRemoteTool(id, toolId)}
     >
       <AgentQuestion
