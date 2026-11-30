@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // =============================================================================
 // Todo Item Types
@@ -464,6 +464,12 @@ impl Default for TodoList {
 // TodoStore — the lists of one project, one file each
 // =============================================================================
 
+/// How long a free list may sit untouched and still be offered to a session
+/// that never asked about it. A week: long enough that a weekend or a holiday
+/// keeps the work reachable, short enough that "shall we resume this?" cannot
+/// open a conversation about a month-old list.
+pub const ANNOUNCE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 /// The todo lists of one project (design 2026-09-18, decided 2026-10-26):
 /// `<scope>/todos/L<n>.json`. A list is free or hooked to one session; hooked
 /// is exclusive. A session that had a list gets it back; a new one only reads
@@ -612,6 +618,16 @@ impl TodoStore {
 
     /// Free lists with work left that `session_id` could take. Free finished
     /// lists are removed on the way: a list done end to end is not offered.
+    ///
+    /// Stale ones are not offered either. The offer reaches the model as a
+    /// note at the top of the turn, and a list nobody has touched for weeks is
+    /// archaeology: on 2026-11-30 a fresh conversation in `~/proyectos` was
+    /// handed a nineteen-day-old list and the model opened by offering to
+    /// resume it instead of answering "hola". Nothing is lost — the file stays
+    /// where it was and `todo_lists` still finds it — it is just not announced.
+    ///
+    /// The finished-list filter goes FIRST: it has the side effect of deleting
+    /// the file, and a filter that never runs deletes nothing.
     pub fn free_unfinished(&self, session_id: &str) -> Vec<TodoList> {
         self.all()
             .into_iter()
@@ -628,7 +644,26 @@ impl TodoStore {
                     true
                 }
             })
+            .filter(|l| self.touched_within(&l.list_id, ANNOUNCE_MAX_AGE))
             .collect()
+    }
+
+    /// Was this list written within `max_age`? The file's mtime is the evidence:
+    /// every edit, take and release rewrites it, and a list has no `updated_at`
+    /// of its own — adding one would leave every list already on disk without
+    /// it, which is the age we are trying to measure.
+    fn touched_within(&self, list_id: &str, max_age: Duration) -> bool {
+        std::fs::metadata(self.path_of(list_id))
+            .and_then(|meta| meta.modified())
+            .map(|modified| {
+                SystemTime::now()
+                    .duration_since(modified)
+                    // A stamp in the future is a clock that moved, not a stale
+                    // list: treat it as fresh rather than hide it.
+                    .map(|age| age <= max_age)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false)
     }
 
     /// Unhook whatever `session_id` holds (a session has one list).
@@ -918,6 +953,55 @@ mod store_tests {
         store.release("L1").unwrap();
         assert!(store.free_unfinished("s2").is_empty());
         assert!(!dir.path().join("todos").join("L1.json").exists());
+    }
+
+    // 2026-11-30: a new conversation was offered a list last touched nineteen
+    // days before, and the model opened by offering to resume it. A free list
+    // is announced only while it is alive: work left AND touched this week.
+    // Old ones stay on disk — the todo tools still list them.
+    #[test]
+    fn a_free_list_left_untouched_for_weeks_is_not_announced() {
+        let (dir, store) = store();
+        let mut list = store.create("s1", "Encargos 11-11").unwrap();
+        list.create("pendiente".into(), TodoPriority::Low);
+        store.save(&list, "s1").unwrap();
+        store.release("L1").unwrap();
+        let path = dir.path().join("todos").join("L1.json");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(19 * 24 * 3600))
+            .unwrap();
+
+        assert!(
+            store.free_unfinished("s2").is_empty(),
+            "nineteen days old is not something to open with"
+        );
+        assert!(
+            store.all().iter().any(|l| l.list_id() == "L1"),
+            "and it is not deleted: the tools still find it"
+        );
+    }
+
+    // The other side of the same rule: a list touched this week is announced.
+    #[test]
+    fn a_free_list_touched_this_week_is_still_announced() {
+        let (dir, store) = store();
+        let mut list = store.create("s1", "de ayer").unwrap();
+        list.create("pendiente".into(), TodoPriority::Low);
+        store.save(&list, "s1").unwrap();
+        store.release("L1").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("todos").join("L1.json"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(2 * 24 * 3600))
+            .unwrap();
+
+        let free = store.free_unfinished("s2");
+        assert_eq!(free.len(), 1, "two days is work someone may continue");
+        assert_eq!(free[0].name(), "de ayer");
     }
 
     // The single todos.json of before becomes one free list, nothing lost.
