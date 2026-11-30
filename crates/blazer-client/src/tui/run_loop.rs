@@ -1523,24 +1523,14 @@ where
                                         || app.status == AppStatus::WaitingApproval
                                         || app.status == AppStatus::WaitingUserInput;
                                     if is_running {
-                                        // In server mode, tell the server to stop generating
-                                        // (local HostMessage::Cancel only stops a local agent).
-                                        if crate::tui::utils::esc_should_send_ws_stop(
-                                            &app.resolved_connection_mode_snapshot(),
-                                            true,
-                                        ) {
-                                            if let Some(ws_tx) = app.server_ws_tx.clone() {
-                                                // It names the conversation in
-                                                // front: the server stops that
-                                                // one, never every one it runs.
-                                                let order = ClientMessage::StopGeneration {
-                                                    session_id: app.active_session_id.clone(),
-                                                };
-                                                if let Ok(json) = serde_json::to_string(&order) {
-                                                    let _ = ws_tx.send(WsMessage::Text(json.into()));
-                                                }
-                                            }
-                                        }
+                                        // The turn runs in this process, so the stop is
+                                        // local: `abandon_active_turn` cancels the agent on
+                                        // this machine. Nothing is sent to the server — it
+                                        // holds no generation of this session. The web
+                                        // watching a session stops it the other way round,
+                                        // as a `StopGeneration` order the remote link hands
+                                        // to `app_remote` (see `blazer-server/src/remote.rs`).
+                                        //
                                         // The shared teardown, NOT a fourth
                                         // hand-written copy. This one used to
                                         // inline every field and forgot exactly

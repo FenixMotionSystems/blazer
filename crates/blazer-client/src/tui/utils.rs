@@ -1243,13 +1243,6 @@ pub fn mask_secret(key: &str) -> String {
     format!("…{}", tail)
 }
 
-/// In server mode, ESC must send StopGeneration over the WS so the server aborts
-/// the turn (the local HostMessage::Cancel only stops a local agent, which is not
-/// what generates in server mode). Pure — unit-tested.
-pub fn esc_should_send_ws_stop(connection_mode: &str, is_running: bool) -> bool {
-    connection_mode == "server" && is_running
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum ContextCommand {
     Set(u32),
@@ -1544,19 +1537,6 @@ mod maxoutput_command_tests {
             parse_maxoutput_command("/maxoutput 0"),
             MaxOutputCommand::Invalid
         ));
-    }
-}
-
-#[cfg(test)]
-mod esc_ws_stop_tests {
-    use super::esc_should_send_ws_stop;
-
-    #[test]
-    fn esc_sends_ws_stop_only_in_server_mode_while_running() {
-        assert!(esc_should_send_ws_stop("server", true));
-        assert!(!esc_should_send_ws_stop("server", false));
-        assert!(!esc_should_send_ws_stop("direct", true));
-        assert!(!esc_should_send_ws_stop("offline", true));
     }
 }
 
