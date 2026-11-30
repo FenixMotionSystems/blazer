@@ -3091,6 +3091,58 @@ mod workspace_guide_flow_tests {
             "the per-turn rebuild must not re-show a guide the session already has: {out}"
         );
     }
+
+    /// The web chat's real path. The command runs in the runner's jail, so this
+    /// side never sees that disk: the record has to say where the command ran,
+    /// and it has to repeat the nested `scratch/scratch/` the runner noticed.
+    /// Without either, the model reads a bare `"cwd": "scratch"` and repeats
+    /// the prefix it is already in (Inkling, 29-11).
+    #[tokio::test]
+    async fn the_runner_record_says_where_it_ran_and_repeats_the_nested_scratch_warning() {
+        let (base, seen) = mock_http(vec![(
+            "/exec",
+            r#"{"stdout":"","stderr":"","exit_code":0,"nested_scratch":true}"#.to_string(),
+        )])
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = runner_manifest(&base, tmp.path(), "ws-slash");
+        let runner = workspace::parse_runner(Some(&manifest)).expect("a runner block");
+
+        let out = workspace::execute_via_runner(
+            &runner,
+            "general",
+            "mkdir -p scratch && echo a,b > scratch/frutas.csv",
+            None,
+            5_000,
+        )
+        .await
+        .expect("the runner answers");
+
+        let record: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let notes = record["notes"]
+            .as_array()
+            .expect("the record carries notes")
+            .iter()
+            .filter_map(|note| note.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(record["relativeCwd"], "scratch");
+        assert!(
+            notes.contains("`scratch/`"),
+            "the notes name the folder the command ran in, got: {notes}"
+        );
+        assert!(
+            notes.contains("scratch/scratch/"),
+            "the runner's report reaches the model as a warning, got: {notes}"
+        );
+        // No cwd was asked for, so the record describes the runner's own
+        // default folder rather than a path the core made up.
+        let sent = seen.lock().unwrap()[0].1.clone();
+        assert!(
+            !sent.contains("\"cwd\""),
+            "the request carried no cwd, got: {sent}"
+        );
+    }
 }
 
 #[cfg(test)]

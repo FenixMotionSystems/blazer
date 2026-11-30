@@ -273,7 +273,22 @@ pub(crate) async fn execute_via_runner(
     let cwd_display = requested_cwd
         .map(str::trim)
         .filter(|c| !c.is_empty())
-        .unwrap_or("scratch");
+        .unwrap_or("scratch")
+        .to_string();
+    // The runner is the only side that can see its own disk, so the nested
+    // `scratch/scratch/` folder comes back in its answer (absent in an older
+    // runner: then there is nothing to warn about).
+    let nested_scratch = payload
+        .get("nested_scratch")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut notes = vec![
+        "Ran inside the blazer-runner sidecar's bubblewrap jail — isolated to this workspace, with network.".to_string(),
+        "Write final user-facing files into artifacts/; use scratch/ for intermediate work; clone repos into repo/.".to_string(),
+        "To read or search the workspace, run workspace_exec with cat/ls/rg/bat/tree — read_file/list_dir only see uploaded attachments.".to_string(),
+    ];
+    notes.extend(placement_notes(&cwd_display, nested_scratch));
 
     let record = serde_json::json!({
         "status": status_label,
@@ -285,11 +300,7 @@ pub(crate) async fn execute_via_runner(
         "exitCode": exit_code,
         "stdoutPreview": preview_text(stdout, 4000),
         "stderrPreview": preview_text(stderr, 4000),
-        "notes": [
-            "Ran inside the blazer-runner sidecar's bubblewrap jail — isolated to this workspace, with network.",
-            "Write final user-facing files into artifacts/; use scratch/ for intermediate work; clone repos into repo/.",
-            "To read or search the workspace, run workspace_exec with cat/ls/rg/bat/tree — read_file/list_dir only see uploaded attachments.",
-        ],
+        "notes": notes,
     });
     Ok(serde_json::to_string_pretty(&record)?)
 }
@@ -797,6 +808,49 @@ async fn resolve_cwd(
     Ok(target)
 }
 
+/// The command's cwd as the model should read it: relative to the workspace
+/// root, the frame every other tool (`artifact_publish`, the file tools) counts
+/// from. `.` means it ran at the root.
+fn relative_cwd_label(cwd: &Path, workspace_root: &Path) -> String {
+    cwd.strip_prefix(workspace_root)
+        .unwrap_or(cwd)
+        .display()
+        .to_string()
+}
+
+/// Where the command ran, said in words, and the warning for the folder slip
+/// the model makes when it repeats a prefix it is already inside (`scratch/x`
+/// from inside `scratch/`, which is how `scratch/scratch/` appeared on 29-11).
+///
+/// Both lines are facts of the run and are built here alone, so the local path
+/// and the runner path tell the model the same thing: the runner cannot be
+/// looked at from here, so it reports the nested folder in its own answer and
+/// this function only words it.
+fn placement_notes(relative_cwd: &str, nested_scratch: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    // A caller passes `cwd` as it likes, so `scratch/` and `scratch` are the
+    // same folder and both read as one slash in the note.
+    let folder = relative_cwd.trim_end_matches('/');
+    // An absolute cwd (a caller that passed a host path) is left unremarked:
+    // naming it would invite the model to reuse it, and that path is not stable.
+    if !folder.is_empty() && folder != "." && !Path::new(folder).is_absolute() {
+        notes.push(format!(
+            "This command ran inside `{folder}/` (relative to the workspace root), not at the root: \
+             a bare file name like `frutas.csv` already lands there, and a path that repeats the folder you \
+             are already in lands one level too deep."
+        ));
+    }
+    if nested_scratch {
+        notes.push(
+            "This workspace now has a `scratch/scratch/` folder: a command repeated the `scratch/` prefix \
+             although it already ran inside `scratch/`, so those files sit one level too deep. Read them under \
+             `scratch/scratch/`, or move them up (from inside `scratch/`: `mv scratch/* . && rmdir scratch`)."
+                .to_string(),
+        );
+    }
+    notes
+}
+
 fn build_workspace_command(command: &str) -> Command {
     let cmd = match ShellKind::detect() {
         ShellKind::Pwsh => {
@@ -999,7 +1053,7 @@ async fn run_workspace_exec(
                         }
                     }
                     let status = if exit_code == Some(0) { "ok" } else { "failed" };
-                    let notes = vec![
+                    let mut notes = vec![
                 "Attachments are inputs; prefer writing final user-facing outputs into artifacts.".to_string(),
                 "Use scratch for intermediate files, extraction work, conversions, or temporary scripts.".to_string(),
                 if using_bwrap {
@@ -1010,6 +1064,10 @@ async fn run_workspace_exec(
                     "This run used the normal workspace process model for a non-web surface.".to_string()
                 },
             ];
+                    notes.extend(placement_notes(
+                        &relative_cwd_label(&cwd, &manifest.workspace_root),
+                        manifest.scratch_dir.join("scratch").is_dir(),
+                    ));
                     (status.to_string(), exit_code, stdout, stderr, notes)
                 }
                 Ok(Err(error)) => {
@@ -1103,11 +1161,7 @@ async fn run_workspace_exec(
         profile,
         command: command.to_string(),
         cwd: cwd.display().to_string(),
-        relative_cwd: cwd
-            .strip_prefix(&manifest.workspace_root)
-            .unwrap_or(&cwd)
-            .display()
-            .to_string(),
+        relative_cwd: relative_cwd_label(&cwd, &manifest.workspace_root),
         workspace_root: manifest.workspace_root.display().to_string(),
         repo_dir: manifest
             .repo_dir
@@ -1311,6 +1365,109 @@ mod tests {
         assert!(
             out.contains("task_id"),
             "the model gets a task_id to poll, got: {out}"
+        );
+    }
+
+    // What a caller passes as `cwd` is echoed, so a trailing slash must not
+    // become `scratch//` in the note. The root has nothing to warn about there
+    // (that is where `scratch/frutas.csv` is the right path), and a host path is
+    // left alone rather than inviting the model to reuse it.
+    #[test]
+    fn the_note_about_the_folder_holds_up_for_odd_cwds() {
+        let note = placement_notes("scratch/", false).join("\n");
+        assert!(note.contains("`scratch/`"), "got: {note}");
+        assert!(!note.contains("//"), "got: {note}");
+        assert!(placement_notes(".", false).is_empty());
+        assert!(placement_notes("", false).is_empty());
+        assert!(placement_notes("/workspaces/w/scratch", false).is_empty());
+    }
+
+    /// The notes a `workspace_exec` record hands the model, joined for reading
+    /// like the model reads them.
+    fn notes_of(record: &str) -> String {
+        let value: Value = serde_json::from_str(record).expect("the record is JSON");
+        value["notes"]
+            .as_array()
+            .expect("the record carries notes")
+            .iter()
+            .filter_map(|note| note.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn local_workspace() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["repo", "scratch", "artifacts", "logs", "attachments"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let manifest = local_manifest(&dir);
+        (dir, manifest)
+    }
+
+    // Inkling, 29-11: it wrote `cat > scratch/frutas.csv` even though the
+    // command already ran inside scratch/, so the file landed in
+    // scratch/scratch/. The folder a command starts in has to be in the record
+    // the model reads back — a note, not a bare field it can skim past.
+    #[tokio::test]
+    async fn workspace_exec_says_which_folder_the_command_ran_in() {
+        let (_dir, manifest) = local_workspace();
+
+        let out = execute(
+            &serde_json::json!({"command": "printf ok"}),
+            Some(&manifest),
+            None,
+            None,
+        )
+        .await
+        .expect("a printf runs");
+        let record: Value = serde_json::from_str(&out).unwrap();
+        let relative_cwd = record["relativeCwd"].as_str().unwrap();
+        let notes = notes_of(&out);
+
+        assert!(
+            notes.contains(&format!("`{relative_cwd}/`")),
+            "the notes name the folder the command ran in ({relative_cwd}), got: {notes}"
+        );
+        assert!(
+            notes.contains("one level too deep"),
+            "the notes say what repeating that folder costs, got: {notes}"
+        );
+        assert!(
+            !notes.contains("scratch/scratch/"),
+            "a clean run must not cry wolf about scratch/scratch/, got: {notes}"
+        );
+    }
+
+    // The other half: the slip itself. Inkling's `cat > scratch/frutas.csv`
+    // created scratch/scratch/frutas.csv and the record said nothing, so the
+    // mistake went on unnoticed. The run still succeeds — it is a warning, not
+    // a refusal.
+    #[tokio::test]
+    async fn workspace_exec_warns_when_the_run_left_scratch_scratch() {
+        let (_dir, manifest) = local_workspace();
+
+        let out = execute(
+            &serde_json::json!({
+                "command": "mkdir -p scratch && printf 'a,b\\n' > scratch/frutas.csv",
+                "cwd": "scratch",
+            }),
+            Some(&manifest),
+            None,
+            None,
+        )
+        .await
+        .expect("the command itself runs");
+        let record: Value = serde_json::from_str(&out).unwrap();
+        let notes = notes_of(&out);
+
+        assert_eq!(record["status"], "ok", "the run is not a failure: {out}");
+        assert!(
+            notes.contains("scratch/scratch/"),
+            "the notes name the folder the slip created, got: {notes}"
+        );
+        assert!(
+            notes.contains("mv scratch/* ."),
+            "the notes say how to put the files back, got: {notes}"
         );
     }
 }

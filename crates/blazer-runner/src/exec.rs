@@ -10,6 +10,20 @@ pub struct ExecOutput {
     /// True when the wall-clock `timeout` wrapper killed the command (it exits
     /// 124), so the client can tell a cut command apart from one that finished.
     pub timed_out: bool,
+    /// True when the workspace holds a `scratch/scratch/` folder after this run
+    /// (see [`nested_scratch_present`]). Reported from here because the client
+    /// cannot see this disk.
+    pub nested_scratch: bool,
+}
+
+/// Whether the workspace holds a `scratch/scratch/` folder: the slip of a
+/// command repeating the `scratch/` prefix it already ran inside, which is how
+/// `cat > scratch/frutas.csv` landed a level too deep on 29-11.
+///
+/// Only the folder counts — `scratch/scratch` as a file is a file named after
+/// the folder, not the folder itself.
+pub fn nested_scratch_present(manifest: &WorkspaceManifest) -> bool {
+    manifest.scratch_dir.join("scratch").is_dir()
 }
 
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 300;
@@ -148,6 +162,8 @@ pub fn run_with_timeout(
         exit_code: status.code(),
         // `timeout` exits 124 only when it had to kill the command itself.
         timed_out: status.code() == Some(124),
+        // Checked after the run: a command can create the nested folder.
+        nested_scratch: nested_scratch_present(manifest),
     })
 }
 
@@ -219,6 +235,43 @@ mod tests {
         let (captured, truncated) = read_capped(&data[..], 1024);
         assert_eq!(captured, data);
         assert!(!truncated);
+    }
+
+    /// `cat > scratch/frutas.csv` from inside `scratch/` is Inkling's 29-11
+    /// slip: it creates `scratch/scratch/`. The server cannot look at this
+    /// disk, so the runner is where the folder is noticed — and it is noticed
+    /// after every run, because a command can create it as a side effect.
+    #[test]
+    fn the_nested_scratch_folder_is_noticed_where_the_disk_is() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("scratch")).unwrap();
+        let m = WorkspaceManifest {
+            surface: Some("web".into()),
+            workspace_root: dir.path().to_path_buf(),
+            repo_dir: Some(dir.path().join("repo")),
+            attachments_dir: dir.path().join("attachments"),
+            artifacts_dir: dir.path().join("artifacts"),
+            scratch_dir: dir.path().join("scratch"),
+            logs_dir: dir.path().join("logs"),
+        };
+        assert!(
+            !nested_scratch_present(&m),
+            "nothing nested before the command runs"
+        );
+
+        std::fs::create_dir_all(dir.path().join("scratch/scratch")).unwrap();
+        assert!(
+            nested_scratch_present(&m),
+            "a scratch/scratch/ folder is the slip"
+        );
+
+        // A *file* named scratch/scratch is not the folder the model repeated.
+        std::fs::remove_dir_all(dir.path().join("scratch/scratch")).unwrap();
+        std::fs::write(dir.path().join("scratch/scratch"), b"x").unwrap();
+        assert!(
+            !nested_scratch_present(&m),
+            "only the folder counts as the slip"
+        );
     }
 
     #[test]
