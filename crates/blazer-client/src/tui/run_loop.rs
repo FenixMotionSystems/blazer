@@ -1013,9 +1013,14 @@ where
         // expensive half that used to keep that message off the screen.
         while app.has_pending_turn() {
             app.start_pending_turn().await;
-            // The turn is running now: the status line and the spinner have
-            // something new to say. No `continue` — the timeout below already
-            // turns a dirty app into an immediate frame.
+            // The build is on a worker thread now: the loop keeps running (and
+            // drawing) until the agent lands.
+            needs_redraw = true;
+        }
+        // A build that has landed starts its turn here, never inside the frame
+        // the person is waiting on. Until then this is a flag check.
+        if app.has_pending_build() {
+            app.finish_pending_build().await;
             needs_redraw = true;
         }
 
@@ -1087,6 +1092,12 @@ where
         {
             timeout_duration =
                 timeout_duration.min(INPUT_REDRAW_MIN.saturating_sub(last_draw_time.elapsed()));
+        }
+        // A turn waiting on its agent: look again soon, so the turn starts
+        // within a frame or two of the build landing instead of after the idle
+        // second.
+        if app.has_pending_build() {
+            timeout_duration = timeout_duration.min(Duration::from_millis(25));
         }
         if hover_dirty && frame_need == animation::FrameNeed::Idle && !is_streaming {
             timeout_duration = timeout_duration.min(
