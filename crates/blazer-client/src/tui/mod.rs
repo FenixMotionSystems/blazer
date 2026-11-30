@@ -297,6 +297,19 @@ pub(crate) enum SubAgentView {
     SubAgentFull(String), // session_id of the focused sub-agent
 }
 
+/// A submit's heavy half, staged so the frame that paints the person's
+/// message goes out before the agent is built.
+///
+/// Only what the build needs and cannot re-derive from `self` at that later
+/// moment: the rest is read again by `start_pending_turn`.
+struct PendingTurn {
+    kind: SubmitKind,
+    user_input: String,
+    pending_images: Vec<ImageAttachment>,
+    connection_mode: String,
+    session_id: String,
+}
+
 /// Application state
 /// What started an agent run from the TUI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,6 +388,10 @@ pub struct App {
     /// in by `spawn_prompt_measure` and read by `/status`; see
     /// `app_context_measure`.
     pub(crate) prompt_measure: std::sync::Arc<std::sync::Mutex<app_context_measure::PromptMeasure>>,
+    /// The turns a submit has staged and not started yet, oldest first; see
+    /// `PendingTurn`. A queue and not a slot: one drain of peer wakes can
+    /// stage several, and the last one must not overwrite the rest.
+    pending_turns: Vec<PendingTurn>,
     /// Tokens spent since this TUI started, across every session.
     ///
     /// Not persisted and not per-session on purpose: it answers "what has this
@@ -837,6 +854,7 @@ impl Default for App {
             last_arrow_down: None,
             usage_windows: Vec::new(),
             prompt_measure: Default::default(),
+            pending_turns: Vec::new(),
             remote: Default::default(),
             remote_all: Self::remote_all_enabled(),
             deck: deck::DeckState::with_enabled(deck::preference()),
@@ -1783,7 +1801,48 @@ impl App {
             }
         }
 
-        // Create event channel shared by real agent or mock forwarder
+        // The turn is staged here and built by `start_pending_turn`, which the
+        // event loop calls right after the frame that paints this message.
+        // Building the agent — skills, tools, MCP, and the whole session read
+        // back from disk — used to run before this function returned, so the
+        // message the person had just sent did not appear until it was done;
+        // that is the hitch of 2026-11-30.
+        self.pending_turns.push(PendingTurn {
+            kind,
+            user_input,
+            pending_images,
+            connection_mode,
+            session_id,
+        });
+    }
+
+    /// Whether a submit has staged a turn whose agent is not built yet.
+    fn has_pending_turn(&self) -> bool {
+        !self.pending_turns.is_empty()
+    }
+
+    /// The heavy half of a submit: build the agent for the staged turn and
+    /// start it.
+    ///
+    /// Split from `handle_submit_kind` only to move it *after* a frame. The
+    /// timings it logs (`target: blazer::submit`) are what says which step is
+    /// worth taking off the UI thread next.
+    async fn start_pending_turn(&mut self) {
+        if self.pending_turns.is_empty() {
+            return;
+        }
+        let PendingTurn {
+            kind,
+            user_input,
+            pending_images,
+            connection_mode,
+            session_id,
+        } = self.pending_turns.remove(0);
+        let mut step = Instant::now();
+        let mut memory_ms = 0u128;
+        let mut manifest_ms = 0u128;
+        let mut mcp_ms = 0u128;
+        let turn_started = Instant::now();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentMessage>(256);
         self.server_ws_tx = None;
         let llm = match if connection_mode == "server" {
@@ -1911,6 +1970,8 @@ impl App {
             &self.memory_entries,
             claude_code_skills,
         );
+        memory_ms = step.elapsed().as_millis();
+        step = Instant::now();
         // Memory goes to the agent apart: it keeps the block the session
         // started with, so a memory saved mid-session does not move the head
         // of the cached prefix.
@@ -1945,12 +2006,16 @@ impl App {
             native_vision_supported,
             vision_configured,
         );
+        manifest_ms = step.elapsed().as_millis();
+        step = Instant::now();
         let workspace_root = session_store_dir
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| session_store_dir.clone());
         let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
         let local_mcp = self.ensure_local_mcp();
+        mcp_ms = step.elapsed().as_millis();
+        step = Instant::now();
         let user_hooks =
             blazer_core::UserConfigurableHook::new(session_id.clone(), Some(workspace_dir.clone()));
         let lsp_hook_dir = workspace_dir.clone();
@@ -2155,7 +2220,22 @@ impl App {
             .set_state(&peer_session_id, blazer_core::peer_sessions::PeerState::Working);
         builder = builder.session_peers(self.session_peers.clone(), peer_rx);
         builder = builder.swarm_events_tx(self.session_events_tx.clone());
-        match builder.build(tx) {
+        let setup_ms = step.elapsed().as_millis();
+        step = Instant::now();
+        let built = builder.build(tx);
+        let build_ms = step.elapsed().as_millis();
+        tracing::info!(
+            target: "blazer::submit",
+            memory_ms,
+            manifest_ms,
+            mcp_ms,
+            setup_ms,
+            build_ms,
+            total_ms = turn_started.elapsed().as_millis(),
+            messages = self.active_session().map_or(0, |s| s.messages.len()),
+            "turn build timings"
+        );
+        match built {
             Ok(mut agent) => {
                 // Gate that lets us silence this generation's trailing events the
                 // instant it is cancelled (see agent_run_active doc on the session).
@@ -3776,3 +3856,60 @@ mod api_key_history_tests {
         assert_eq!(session.input_history, vec!["una pregunta normal"]);
     }
 }
+
+#[cfg(test)]
+mod pending_turn_tests {
+    use super::*;
+
+    // The hitch of 2026-11-30: the message did not appear until the agent was
+    // built. A submit now stops as soon as the message is in the transcript,
+    // and what is left waits for the event loop.
+    #[tokio::test]
+    async fn a_submit_paints_the_message_and_leaves_the_build_pending() {
+        let mut app = App::default();
+        let session = app.active_session_mut().expect("a session to type into");
+        session.input = "revisa el log".into();
+        session.input_cursor = session.input.len();
+
+        app.handle_submit().await;
+
+        let session = app.active_session().expect("the session is still there");
+        assert_eq!(
+            session.messages.last().map(|message| message.content.as_str()),
+            Some("revisa el log"),
+            "the message the person sent must already be in the transcript"
+        );
+        assert!(
+            app.has_pending_turn(),
+            "the agent must not be built before the frame that shows the message"
+        );
+        assert_eq!(app.status, AppStatus::Generating);
+        assert!(app.active_session().unwrap().streaming_response.is_some());
+    }
+
+    // One build per submit: the loop asks for it once, and asking again is a
+    // no-op rather than a second turn on the same message.
+    #[tokio::test]
+    async fn the_pending_turn_is_consumed_once() {
+        let mut app = App::default();
+        let session = app.active_session_mut().expect("a session to type into");
+        session.input = "revisa el log".into();
+        session.input_cursor = session.input.len();
+        app.handle_submit().await;
+
+        // Whether the build finds a provider is the environment's business
+        // (this test must not depend on it); what it must do is take the
+        // staged turn, exactly once.
+        app.start_pending_turn().await;
+        assert!(!app.has_pending_turn());
+
+        let messages = app.active_session().unwrap().messages.len();
+        app.start_pending_turn().await;
+        assert_eq!(
+            app.active_session().unwrap().messages.len(),
+            messages,
+            "a second call must not start another turn"
+        );
+    }
+}
+

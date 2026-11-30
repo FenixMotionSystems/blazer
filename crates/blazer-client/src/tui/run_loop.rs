@@ -919,13 +919,19 @@ where
                 needs_redraw = true;
             }
         }
-        let should_draw = should_draw_now(
-            frame_need,
-            needs_redraw,
-            hover_dirty,
-            is_streaming,
-            last_draw_time.elapsed(),
-        );
+        // A staged turn forces its frame: the message is already in the
+        // transcript and the build below waits for it to be on screen, so
+        // skipping this draw would be skipping the paint the split exists for
+        // (and, with nothing else marking the app dirty, would strand it).
+        let staged_turn = app.has_pending_turn();
+        let should_draw = staged_turn
+            || should_draw_now(
+                frame_need,
+                needs_redraw,
+                hover_dirty,
+                is_streaming,
+                last_draw_time.elapsed(),
+            );
         if should_draw {
             let trace_started = trace_render.then(Instant::now);
             let was_hover_frame = hover_dirty && !needs_redraw;
@@ -1000,6 +1006,17 @@ where
             last_draw_time = Instant::now();
             needs_redraw = false;
             hover_dirty = false;
+        }
+
+        // A submit stages its turn and returns, so the frame just painted
+        // carries the person's message. Only now is the agent built — the
+        // expensive half that used to keep that message off the screen.
+        while app.has_pending_turn() {
+            app.start_pending_turn().await;
+            // The turn is running now: the status line and the spinner have
+            // something new to say. No `continue` — the timeout below already
+            // turns a dirty app into an immediate frame.
+            needs_redraw = true;
         }
 
         if app.pending_selection_copy {
