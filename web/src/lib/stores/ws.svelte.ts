@@ -29,6 +29,14 @@ import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
 import { artifactDisplayName } from '$lib/artifactLinks';
 import { placeTurnArtifactsAtEnd } from '$lib/chat/reloadedTurns';
+import { ReloadGate } from '$lib/chat/reloadGate';
+import { StopGuard } from '$lib/chat/stopGuard';
+
+/// Late frames of a turn the person already stopped.
+const _stopGuard = new StopGuard();
+
+/// Whether a `session_updated` for the open conversation needs a reload.
+const _reloadGate = new ReloadGate();
 import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
@@ -1171,7 +1179,12 @@ export function stopGeneration(): void {
   failOutbox('cancelled', ws.builderGenerating ? 'builder' : 'chat');
   if (app.isGenerating || ws.builderGenerating) {
     // What was queued for this turn stays pinned: stopping must not fire it.
-    if (!ws.builderGenerating && app.activeChatId) _stoppedSessions.add(app.activeChatId);
+    if (!ws.builderGenerating && app.activeChatId) {
+      _stoppedSessions.add(app.activeChatId);
+      // What the model still writes before the cancel reaches it must not
+      // reopen the turn this button just closed.
+      _stopGuard.stopped(app.activeChatId);
+    }
     if (conn.config.mode === 'server') {
       const activeId = ws.builderGenerating ? ws.builderSessionId : app.activeChatId;
       rawSend({ type: 'stop_generation', session_id: activeId ?? '' });
@@ -1243,7 +1256,10 @@ export function sendChatMessage(
     return;
   }
 
-  if (app.activeChatId) _stoppedSessions.delete(app.activeChatId);
+  if (app.activeChatId) {
+    _stoppedSessions.delete(app.activeChatId);
+    _stopGuard.newTurn(app.activeChatId);
+  }
   _inThinking = false; // reset thinking state for new turn
   _hadThinkingInTurn = false;
   _thinkTagBuffer = '';
@@ -1540,6 +1556,28 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
   }
 }
 
+/// Streamed frames whose routing was already logged: one DevTools line per
+/// (frame type, session, open conversation, where it went), not one per chunk.
+const _routingSeen = new Set<string>();
+const ROUTED_TYPES = new Set(['chunk', 'thinking', 'new_generation', 'tool_request', 'tool_result', 'done']);
+
+/// 30-11: with two conversations generating at once, one showed its reasoning
+/// twice and the other nothing, although llama.cpp was writing both. Where each
+/// conversation's frames land is what tells why.
+function traceRouting(type: string, sessionId: string | undefined, foreground: boolean): void {
+  if (!ROUTED_TYPES.has(type)) return;
+  const key = `${type}|${sessionId}|${app.activeChatId}|${_generatingSessionId}|${foreground}`;
+  if (_routingSeen.has(key)) return;
+  _routingSeen.add(key);
+  console.debug('[blazer] frame', {
+    type,
+    session: sessionId ?? '(none)',
+    open: app.activeChatId,
+    generatingHere: _generatingSessionId,
+    shownInOpen: foreground,
+  });
+}
+
 function handleMessage(msg: Record<string, unknown>): void {
   // run.* rides this same authenticated socket rather than one of its own.
   // Peeled off first and returned on: these frames carry no session_id, so the
@@ -1557,6 +1595,10 @@ function handleMessage(msg: Record<string, unknown>): void {
   observeCoderFrame(msg);
 
   const msgSessionId = msg.session_id as string | undefined;
+  // A turn the person stopped: what the model wrote between the stop and the
+  // cancel reaching it is dropped, before it can reopen the turn below.
+  if (_stopGuard.drops(msgSessionId, String(msg.type ?? ''))) return;
+  if (msg.type === 'done' && msgSessionId) _stopGuard.turnClosed(msgSessionId);
   const isBuilderSession = msgSessionId && msgSessionId === ws.builderSessionId;
   // A message is "foreground" if it belongs to the chat the user is currently
   // viewing OR the session we're actively generating in this tab. The second
@@ -1571,6 +1613,7 @@ function handleMessage(msg: Record<string, unknown>): void {
     || msgSessionId === app.activeChatId
     || (msgSessionId === _generatingSessionId && !app.activeChatId);
   const isActiveSession = isForegroundSession;
+  traceRouting(String(msg.type ?? ''), msgSessionId, isForegroundSession);
 
   // A run outlives the tab that started it: reload the page mid-answer and the
   // server keeps working while this tab comes back believing nothing is
@@ -1922,6 +1965,9 @@ function handleMessage(msg: Record<string, unknown>): void {
       } else {
         const last = app.messages.at(-1);
         if (last?.role === 'assistant') last.done = true;
+        // This tab saw the whole turn: the update that follows it (turn end,
+        // title) has nothing to add to what is on screen.
+        if (msgSessionId) _reloadGate.turnStreamedHere(msgSessionId);
         // The turn closed cleanly, so its artifacts belong on the final answer
         // rather than on the tool call that produced them. Only move them when
         // that final message is a different one — on a cut turn there is no
@@ -1991,6 +2037,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       const session = msg.session as WireSession | undefined;
       const messages = Array.isArray(msg.messages) ? msg.messages as WireChatMessage[] : [];
       if (!session) break;
+      _reloadGate.loaded(session.id, session.message_count);
       hydrateServerChatSession(
         mapWireSession(session),
         placeTurnArtifactsAtEnd(mapWireMessages(messages, formatClock)),
@@ -2025,8 +2072,18 @@ function handleMessage(msg: Record<string, unknown>): void {
       // would replace app.messages with the server snapshot and wipe the
       // in-progress streamed answer (it reappears only after switching away
       // and back). The title/metadata update above is enough while generating.
+      // A reload repaints every message (the flicker when the title arrives),
+      // so it only runs for messages this tab has not seen.
       if (session.id === app.activeChatId && !app.isGenerating) {
-        requestLoadSession(session.id);
+        const reload = _reloadGate.shouldReload(session.id, session.message_count);
+        console.debug('[blazer] session_updated', {
+          id: session.id,
+          name: session.name,
+          serverMessages: session.message_count,
+          onScreen: app.messages.length,
+          reload,
+        });
+        if (reload) requestLoadSession(session.id);
       }
       refreshProjectsForSessionHierarchy();
       break;
