@@ -2494,6 +2494,19 @@ fn permission_mode_for_client_mode(mode: &str) -> PermissionMode {
     }
 }
 
+/// The frame that tells the Coder form its launch was refused.
+///
+/// The tag is the draft session the form launched with: it is the only thing
+/// that lets the form claim the message. An empty tag leaves the refusal with no
+/// owner — the chat never asked for this job, so it shows nothing and the reason
+/// is lost (live 2026-11-30).
+fn coder_launch_refusal(session_id: &str, message: impl Into<String>) -> ServerMessage {
+    ServerMessage::Error {
+        message: message.into(),
+        session_id: session_id.to_string(),
+    }
+}
+
 async fn handle_client_message(
     state: &Arc<AppState>,
     msg: ClientMessage,
@@ -3186,10 +3199,10 @@ async fn handle_client_message(
         } => {
             if !blazer_core::is_safe_session_id(&session_id) {
                 let _ = tx.send(WsMessage::Text(
-                    serde_json::to_string(&ServerMessage::Error {
-                        message: format!("Invalid session id '{}'", session_id),
-                        session_id: String::new(),
-                    })?
+                    serde_json::to_string(&coder_launch_refusal(
+                        &session_id,
+                        format!("Invalid session id '{}'", session_id),
+                    ))?
                     .into(),
                 ));
                 return Ok(());
@@ -3482,11 +3495,8 @@ async fn handle_client_message(
                 }
                 Err(e) => {
                     let _ = tx.send(WsMessage::Text(
-                        serde_json::to_string(&ServerMessage::Error {
-                            message: e.to_string(),
-                            session_id: String::new(),
-                        })?
-                        .into(),
+                        serde_json::to_string(&coder_launch_refusal(&session_id, e.to_string()))?
+                            .into(),
                     ));
                 }
             }
@@ -5885,5 +5895,23 @@ mod reopen_catchup_tests {
 
         assert_eq!(frame(&mut rx)["type"], "session_loaded");
         assert!(rx.try_recv().is_err(), "nothing to catch up on");
+    }
+}
+
+#[cfg(test)]
+mod coder_launch_refusal_tests {
+    use super::{coder_launch_refusal, ServerMessage};
+
+    /// A refused launch is addressed to the draft session the form used; without
+    /// the tag the form cannot tell the error is its own and the message is lost.
+    #[test]
+    fn a_refused_launch_keeps_the_session_the_form_asked_with() {
+        match coder_launch_refusal("draft-1", "No GitHub account connected.") {
+            ServerMessage::Error { message, session_id } => {
+                assert_eq!(session_id, "draft-1");
+                assert_eq!(message, "No GitHub account connected.");
+            }
+            other => panic!("expected an error frame, got {other:?}"),
+        }
     }
 }
