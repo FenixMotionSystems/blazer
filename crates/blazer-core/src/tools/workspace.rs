@@ -835,9 +835,9 @@ fn placement_notes(relative_cwd: &str, nested_scratch: bool) -> Vec<String> {
     // naming it would invite the model to reuse it, and that path is not stable.
     if !folder.is_empty() && folder != "." && !Path::new(folder).is_absolute() {
         notes.push(format!(
-            "This command ran inside `{folder}/` (relative to the workspace root), not at the root: \
-             a bare file name like `frutas.csv` already lands there, and a path that repeats the folder you \
-             are already in lands one level too deep."
+            "cwd: `{folder}/` — this command ran inside `{folder}/` (relative to the workspace root), not at \
+             the root: a bare file name like `frutas.csv` already lands there, and a path that repeats the \
+             folder you are already in lands one level too deep."
         ));
     }
     if nested_scratch {
@@ -1366,6 +1366,18 @@ mod tests {
             out.contains("task_id"),
             "the model gets a task_id to poll, got: {out}"
         );
+    }
+
+    // The folder has to be legible at a glance: the model skims a paragraph of
+    // prose, so the first note opens with a bare `cwd:` line naming the folder
+    // the command ran in.
+    #[test]
+    fn the_folder_note_opens_with_the_cwd_line() {
+        let first = placement_notes("scratch", false)
+            .into_iter()
+            .next()
+            .expect("a cwd note");
+        assert!(first.starts_with("cwd: `scratch/`"), "got: {first}");
     }
 
     // What a caller passes as `cwd` is echoed, so a trailing slash must not
