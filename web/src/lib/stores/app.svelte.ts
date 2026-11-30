@@ -7,6 +7,7 @@ import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
 import { markSessionDeleted, isSessionDeleted } from '$lib/sessionTombstones';
 import { mergeInFlightAssistant } from '$lib/streamResume';
+import { keepLocalIds } from '$lib/chat/reloadedTurns';
 import { forgetSessionModelFor } from '$lib/stores/sessionModel.svelte';
 import { rememberTemporaryChat } from '$lib/temporaryChatResume';
 
@@ -793,11 +794,15 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
   // assistant reply — merge the locally-buffered partial back so the stream
   // stays visible and keeps growing (level-1 resume; F5 intentionally resets).
   const stillGenerating = app.generatingSessions.has(session.id);
-  const hydrated = mergeInFlightAssistant(
+  const merged = mergeInFlightAssistant(
     messages,
     app.chatMessages[session.id] ?? [],
     stillGenerating,
   );
+  // Reloading the conversation already open (its new title fires one) must
+  // not repaint it: keep the ids on screen when the lists line up.
+  const hydrated =
+    app.activeChatId === session.id ? keepLocalIds(app.messages, merged) : merged;
   app.chatMessages[session.id] = cloneMessages(hydrated);
   app.messages = cloneMessages(hydrated);
   app.canvas = rebuildCanvasFromMessages(app.messages);

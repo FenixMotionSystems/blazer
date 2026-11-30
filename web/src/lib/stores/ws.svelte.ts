@@ -28,6 +28,7 @@ import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnec
 import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
 import { artifactDisplayName } from '$lib/artifactLinks';
+import { placeTurnArtifactsAtEnd } from '$lib/chat/reloadedTurns';
 import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
@@ -1990,7 +1991,10 @@ function handleMessage(msg: Record<string, unknown>): void {
       const session = msg.session as WireSession | undefined;
       const messages = Array.isArray(msg.messages) ? msg.messages as WireChatMessage[] : [];
       if (!session) break;
-      hydrateServerChatSession(mapWireSession(session), mapWireMessages(messages, formatClock));
+      hydrateServerChatSession(
+        mapWireSession(session),
+        placeTurnArtifactsAtEnd(mapWireMessages(messages, formatClock)),
+      );
       break;
     }
 
