@@ -6279,26 +6279,40 @@ impl Agent {
                 self.permission_mode = PermissionMode::AcceptEdits;
                 true
             }
+            // The picker's `auto`: nobody asked, a High action goes to the
+            // reviewer and a Critical one still reaches the person. The tool
+            // approval rules are the same ones that already gate `switch_mode`
+            // in every other mode, so in `ask` or `default` the person sees the
+            // request before the model lands here. YOLO stays out: it is the
+            // person's own call (see `PermissionMode::Yolo`).
+            "auto" => {
+                self.permission_mode = PermissionMode::BypassPermissions;
+                true
+            }
             _ => false,
         };
 
         if !applied {
             return format!("switch_mode: unknown mode '{}'", mode);
         }
+        let applied_as = self.permission_mode.as_str().to_string();
 
         // Surfaces (TUI/web) track the mode locally — tell them it changed or
-        // their mode indicator keeps showing the old one.
+        // their mode indicator keeps showing the old one. The event carries the
+        // permission mode, which is what they map onto their own vocabulary
+        // (`bypass_permissions` is the picker's `auto`); sending the tool's own
+        // words would land `auto` in the unknown arm and paint `chat`.
         let _ = self
             .event_tx
             .send(AgentMessage::PermissionModeChanged {
-                mode: mode.to_string(),
+                mode: applied_as.clone(),
                 previous: previous.clone(),
             })
             .await;
         serde_json::json!({
             "mode": mode,
             "previous": previous,
-            "changed": previous != mode,
+            "changed": previous != applied_as,
             "reason": reason,
         })
         .to_string()
