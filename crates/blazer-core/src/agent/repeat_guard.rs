@@ -85,6 +85,103 @@ const MIN_CYCLE_REPEATS: usize = 3;
 /// leer la documentación." is 40, the live one above about 80.
 const MIN_CYCLE_BLOCK_CHARS: usize = 24;
 
+/// How much of the tail the clock check reads. Smaller than the line check's
+/// 64 KB: a repeated paragraph is a few hundred characters, and this runs on
+/// every streamed token.
+const CIRCULATING_TAIL_CHARS: usize = 4 * 1024;
+
+/// The least a repeated block must carry to count. A paragraph is the shape
+/// this catches (the live one was ~230 characters); a form with three
+/// "Firma: / Fecha:" pairs is 40 and is not a loop.
+const CIRCULATING_MIN_BLOCK_CHARS: usize = 120;
+
+/// Whole copies of the block, back to back, before it counts. Three: the model
+/// that got stuck on 30-11 was on its fifth when the person noticed, and a
+/// legitimate answer does not say the same paragraph three times in a row.
+const CIRCULATING_MIN_REPEATS: usize = 3;
+
+/// The block that ends the text, when the same one comes back again and again
+/// with only its DIGITS changed — counted as `(block chars, copies)`.
+///
+/// The line check sees nothing here: "…las 3:39…" and "…las 3:40…" are
+/// different lines, so no two adjacent lines are ever equal and the streak
+/// stays at one. What repeats is the block, and the digits inside it are the
+/// model's own churn (30-11, web chat, Inkling at `max` effort: the same
+/// paragraph with the clock ticking, ~10k tokens).
+///
+/// Every digit run folds to one `#`, so a ticking clock (3:39, 3:40) folds to
+/// the same text; whitespace is left alone, because that is where copies meet.
+pub(super) fn circulating_block_repetition(text: &str) -> Option<(usize, usize)> {
+    let flat = flatten_digits(tail_chars(text, CIRCULATING_TAIL_CHARS));
+    let total = flat.len();
+    if total < CIRCULATING_MIN_BLOCK_CHARS * CIRCULATING_MIN_REPEATS {
+        return None;
+    }
+    // Copies of a block are written one after another, so every copy boundary
+    // is a line break: those are the only block starts worth trying, newest
+    // first. The smallest block that explains the tail is the one to report.
+    let mut found: Option<(usize, usize)> = None;
+    for (index, character) in flat.iter().enumerate().rev() {
+        if *character != '\n' {
+            continue;
+        }
+        let block = total - (index + 1);
+        if block < CIRCULATING_MIN_BLOCK_CHARS {
+            continue;
+        }
+        if block * CIRCULATING_MIN_REPEATS > total {
+            continue;
+        }
+        let copies = copies_ending_at(&flat, block);
+        if copies >= CIRCULATING_MIN_REPEATS {
+            found = Some((block, copies));
+        }
+    }
+    found
+}
+
+/// The last `max_chars` characters of `text`, cut at a character boundary.
+fn tail_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().rev().nth(max_chars) {
+        Some((at, _)) => &text[at..],
+        None => text,
+    }
+}
+
+/// The text as characters, with every run of ASCII digits folded into one `#`.
+fn flatten_digits(text: &str) -> Vec<char> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut inside_digits = false;
+    for character in text.chars() {
+        if character.is_ascii_digit() {
+            if !inside_digits {
+                out.push('#');
+            }
+            inside_digits = true;
+            continue;
+        }
+        inside_digits = false;
+        out.push(character);
+    }
+    out
+}
+
+/// How many copies of the last `block` characters end `flat`, back to back.
+fn copies_ending_at(flat: &[char], block: usize) -> usize {
+    let total = flat.len();
+    let last = &flat[total - block..];
+    let mut copies = 1;
+    while (copies + 1) * block <= total {
+        let start = total - (copies + 1) * block;
+        if &flat[start..start + block] == last {
+            copies += 1;
+        } else {
+            break;
+        }
+    }
+    copies
+}
+
 /// Whether the reply has degenerated into one line written over and over, or
 /// into a short block of lines written over and over.
 ///
@@ -576,6 +673,64 @@ mod tests {
             is_degenerate_repetition(&live),
             "the real cycle must still be caught"
         );
+    }
+
+    /// 30-11, 14:17, the web chat. Asked for a long story, Inkling wrote the
+    /// same block over and over — and the only thing that changed between
+    /// copies was the clock: "3:39", "3:40", "3:41". No line was ever equal to
+    /// the one before, so the line check below never fired, and ten thousand
+    /// tokens went out before anyone stopped it.
+    ///
+    /// The block is what repeats: the digits inside it are the model's own
+    /// churn, not content.
+    #[test]
+    fn the_same_block_with_a_clock_ticking_is_a_loop() {
+        let block = "La habitación seguía igual. El reloj de la pared marcaba las 3:39 y la \
+                     lluvia no paraba de golpear la ventana. Marta contó las baldosas otra vez, \
+                     una por una, y llegó al mismo número de siempre: cuarenta y dos.";
+        assert!(block.chars().count() > 120, "a paragraph-sized block");
+        // The same paragraph six times, the clock ticking once per copy.
+        let mut text = String::new();
+        for minute in 39..45 {
+            text.push_str(&block.replace("3:39", &format!("3:{minute}")));
+            text.push_str("\n\n");
+        }
+        assert!(
+            circulating_block_repetition(&text).is_some(),
+            "the clock loop must be caught: {text}"
+        );
+    }
+
+    /// The half that keeps the check honest: a poem with a chorus repeats a
+    /// block on purpose, and verses between choruses are what tells it apart.
+    /// A guard that stops this is worse than the loop it prevents.
+    #[test]
+    fn a_poem_with_a_chorus_is_not_a_loop() {
+        let poem = [
+            "La tarde cae despacio sobre el tejado, y el aire huele a tierra recién mojada.",
+            "Quien canta, dice el refrán, espanta su mal cantando; quien calla lo guarda entero.",
+            "Una farola se enciende en la esquina y dibuja en el suelo una mancha amarilla.",
+            "Quien canta, dice el refrán, espanta su mal cantando; quien calla lo guarda entero.",
+            "El gato del portal cruza la calle sin mirar, como quien ya sabe dónde va.",
+            "Quien canta, dice el refrán, espanta su mal cantando; quien calla lo guarda entero.",
+            "Mañana será otro día, dice la vecina, y cierra la ventana con cuidado.",
+        ]
+        .join("\n\n");
+        assert!(
+            circulating_block_repetition(&poem).is_none(),
+            "a chorus between verses is not a loop: {poem}"
+        );
+        assert!(!is_degenerate_repetition(&poem), "and the line check agrees");
+        // Two copies in a row are still a poem, not a loop yet.
+        let twice = [poem.clone(), poem.clone()].join("\n\n");
+        assert!(circulating_block_repetition(&twice).is_none());
+    }
+
+    /// A form whose labels repeat is short: the block check must not count it.
+    #[test]
+    fn a_short_form_repeated_is_not_a_loop_whatever_the_numbers() {
+        let form = "Firma: 1\nFecha: 2026-11-30\n\n".repeat(4);
+        assert!(circulating_block_repetition(&form).is_none(), "{form}");
     }
 
     fn python_slice(n: usize) -> serde_json::Value {

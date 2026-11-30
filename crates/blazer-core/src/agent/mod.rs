@@ -43,7 +43,7 @@ use doom_loop::{
     should_continue_after_truncation, truncation_note_for_tool_results, turn_paused_notice,
     TRUNCATED_OUTPUT_CONTINUE_NOTE,
 };
-use repeat_guard::{is_degenerate_repetition, DEGENERATE_REPEAT_LINES};
+use repeat_guard::{circulating_block_repetition, is_degenerate_repetition, DEGENERATE_REPEAT_LINES};
 mod thinking_parser;
 pub use thinking_parser::visible_answer_text;
 use thinking_parser::ThinkingParser;
