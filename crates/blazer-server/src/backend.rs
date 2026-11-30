@@ -464,7 +464,9 @@ impl RuntimeProvider {
         self.client = Arc::new(std::sync::OnceLock::new());
     }
 
-    /// Whether this provider's client has been built already.
+    /// Whether this provider's client has been built already. Tests only: the
+    /// server never asks.
+    #[cfg(test)]
     fn client_built(&self) -> bool {
         self.client.get().is_some()
     }
