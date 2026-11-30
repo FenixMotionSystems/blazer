@@ -428,8 +428,46 @@ impl BackendRouteHandles {
 
 #[derive(Clone)]
 struct RuntimeProvider {
+    id: String,
     config: LlmConfig,
-    client: Arc<dyn LlmProvider>,
+    /// Built the first time something asks for it.
+    ///
+    /// A manager keeps one entry per provider models.dev lists — 319 of them
+    /// here — and each client is ~30 ms of TLS setup that the great majority of
+    /// those providers never gets to use. Building them all up front cost ten
+    /// seconds of every start, and of every test that makes a manager; those
+    /// tests share one global lock, so they queued and libtest printed "has
+    /// been running for over 60 seconds".
+    client: Arc<std::sync::OnceLock<Arc<dyn LlmProvider>>>,
+}
+
+impl RuntimeProvider {
+    fn new(id: &str, config: LlmConfig) -> Self {
+        Self {
+            id: id.to_string(),
+            config,
+            client: Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// This provider's client, built now if nobody asked before.
+    fn client(&self) -> Arc<dyn LlmProvider> {
+        Arc::clone(
+            self.client
+                .get_or_init(|| create_provider(self.config.to_provider_config_for(&self.id))),
+        )
+    }
+
+    /// Throw the built client away: the next request builds one from the config
+    /// as it stands now.
+    fn forget_client(&mut self) {
+        self.client = Arc::new(std::sync::OnceLock::new());
+    }
+
+    /// Whether this provider's client has been built already.
+    fn client_built(&self) -> bool {
+        self.client.get().is_some()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1118,8 +1156,7 @@ impl BackendManager {
                 config.api_key = Some(key);
             }
         }
-        let client = create_provider(config.to_provider_config_for(provider_id));
-        Ok(RuntimeProvider { config, client })
+        Ok(RuntimeProvider::new(provider_id, config))
     }
 
     /// A configured role provider that still exists, or `None`.
@@ -1154,7 +1191,7 @@ impl BackendManager {
         Ok(BackendProviderHandle {
             id: provider_id.to_string(),
             config: provider.config.clone(),
-            client: Arc::clone(&provider.client),
+            client: provider.client(),
         })
     }
 
@@ -1226,7 +1263,7 @@ impl BackendManager {
             return;
         };
         runtime.config.api_key = Some(credential.access_token);
-        runtime.client = create_provider(runtime.config.to_provider_config_for("chatgpt"));
+        runtime.forget_client();
     }
 
     pub async fn route_handles(&self) -> Result<BackendRouteHandles> {
@@ -1880,8 +1917,7 @@ impl BackendManager {
                     models.insert(0, model_name);
                 }
                 runtime.config.models = dedupe_models(models);
-                runtime.client =
-                    create_provider(runtime.config.to_provider_config_for(&provider_id));
+                runtime.forget_client();
             }
         }
 
@@ -2088,7 +2124,7 @@ impl BackendManager {
                 }
             }
 
-            runtime.client = create_provider(runtime.config.to_provider_config_for(&provider_id));
+            runtime.forget_client();
             runtime.config.clone()
         };
 
@@ -3442,6 +3478,49 @@ pub(crate) mod tests {
         catalog: &[DirectProviderCatalogEntry],
     ) -> blazer_common::models_dev::IndexedCatalog {
         blazer_common::models_dev::IndexedCatalog::new(std::sync::Arc::new(catalog.to_vec()))
+    }
+
+    /// A manager knows every provider the catalogue lists — 319 of them on this
+    /// machine — but a client is ~30 ms of TLS setup and the great majority of
+    /// those providers is never dialled. Building them all at startup cost ten
+    /// seconds, and the health-check tests, which build one manager per test
+    /// behind a single global lock, printed "has been running for over 60
+    /// seconds" while they waited for each other.
+    #[test]
+    fn a_manager_builds_no_client_until_something_asks_for_one() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-lazy-clients.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let mut config = Config::default();
+            config.backend.active_provider = Some("local".into());
+            config
+                .providers
+                .insert("local".into(), local_provider("Local", "base-model"));
+            let manager = BackendManager::new(&config).unwrap();
+
+            let providers = manager.providers.read().await;
+            assert!(
+                providers.len() > 100,
+                "the catalogue is on offer: {} providers",
+                providers.len()
+            );
+            let built = providers.values().filter(|p| p.client_built()).count();
+            assert_eq!(built, 0, "a manager must not build one client per provider");
+            drop(providers);
+
+            // Asking for a handle is what builds a client, and only that one.
+            let handle = manager.provider_handle_for("local", None).await.unwrap();
+            assert_eq!(handle.id, "local");
+            let providers = manager.providers.read().await;
+            let built = providers.values().filter(|p| p.client_built()).count();
+            assert_eq!(built, 1, "the provider that was asked for, and no other");
+        });
     }
 
     /// The relay resolves a provider on every single request. When several
