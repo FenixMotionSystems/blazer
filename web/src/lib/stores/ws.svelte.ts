@@ -29,6 +29,10 @@ import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
 import { artifactDisplayName } from '$lib/artifactLinks';
 import { placeTurnArtifactsAtEnd } from '$lib/chat/reloadedTurns';
+import { ReloadGate } from '$lib/chat/reloadGate';
+
+/// Whether a `session_updated` for the open conversation needs a reload.
+const _reloadGate = new ReloadGate();
 import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
@@ -1922,6 +1926,9 @@ function handleMessage(msg: Record<string, unknown>): void {
       } else {
         const last = app.messages.at(-1);
         if (last?.role === 'assistant') last.done = true;
+        // This tab saw the whole turn: the update that follows it (turn end,
+        // title) has nothing to add to what is on screen.
+        if (msgSessionId) _reloadGate.turnStreamedHere(msgSessionId);
         // The turn closed cleanly, so its artifacts belong on the final answer
         // rather than on the tool call that produced them. Only move them when
         // that final message is a different one — on a cut turn there is no
@@ -1991,6 +1998,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       const session = msg.session as WireSession | undefined;
       const messages = Array.isArray(msg.messages) ? msg.messages as WireChatMessage[] : [];
       if (!session) break;
+      _reloadGate.loaded(session.id, session.message_count);
       hydrateServerChatSession(
         mapWireSession(session),
         placeTurnArtifactsAtEnd(mapWireMessages(messages, formatClock)),
@@ -2025,8 +2033,18 @@ function handleMessage(msg: Record<string, unknown>): void {
       // would replace app.messages with the server snapshot and wipe the
       // in-progress streamed answer (it reappears only after switching away
       // and back). The title/metadata update above is enough while generating.
+      // A reload repaints every message (the flicker when the title arrives),
+      // so it only runs for messages this tab has not seen.
       if (session.id === app.activeChatId && !app.isGenerating) {
-        requestLoadSession(session.id);
+        const reload = _reloadGate.shouldReload(session.id, session.message_count);
+        console.debug('[blazer] session_updated', {
+          id: session.id,
+          name: session.name,
+          serverMessages: session.message_count,
+          onScreen: app.messages.length,
+          reload,
+        });
+        if (reload) requestLoadSession(session.id);
       }
       refreshProjectsForSessionHierarchy();
       break;
