@@ -22,6 +22,7 @@ import {
 import { appendBackgroundDelta, appendBackgroundToolCall, closeBackgroundReply, settleBackgroundToolCall } from '$lib/streamResume';
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
+import { toolRowStatus } from '$lib/toolRowStatus';
 import { enqueue as enqueueMessage, takeById, takeAll, mergeForResend, type QueuedMessage } from '$lib/messageQueue';
 import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
 import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
@@ -1877,7 +1878,7 @@ function handleMessage(msg: Record<string, unknown>): void {
           settleBackgroundToolCall(
             app.chatMessages[msgSessionId],
             msg.id as string,
-            msg.error ? 'error' : 'done',
+            toolRowStatus(msg),
             msg.output as string | undefined,
           );
         }
@@ -1888,8 +1889,9 @@ function handleMessage(msg: Record<string, unknown>): void {
         .reverse()
         .find((entry) => entry.role === 'assistant' && entry.toolCalls?.some(t => t.id === (msg.id as string)));
       const tc = targetMessage?.toolCalls?.find(t => t.id === (msg.id as string));
+      const rowStatus = toolRowStatus(msg);
       if (tc) {
-        tc.status = msg.error ? 'error' : 'done';
+        tc.status = rowStatus;
         tc.progress = undefined;
         if (msg.output) tc.output = msg.output as string;
         else if (msg.error) tc.output = String(msg.error);
@@ -1897,7 +1899,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       // Land the artifact on the message carrying the artifact_publish call
       // right away, so cutting the turn still leaves the download reachable,
       // and remember it so `done` can move it to the turn's final message.
-      if (tc?.name === 'artifact_publish' && !msg.error && targetMessage) {
+      if (tc?.name === 'artifact_publish' && rowStatus === 'done' && targetMessage) {
         const artifact = parsePublishedArtifact(msg.output as string | undefined);
         if (artifact) {
           targetMessage.attachments = [...(targetMessage.attachments ?? []), artifact];
