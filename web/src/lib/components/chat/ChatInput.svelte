@@ -14,6 +14,7 @@
   import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
   import { storedEffort } from '$lib/modelSelection';
   import { runSlash, type SlashDeps } from '$lib/chat/commands';
+  import { applySlashPick, moveSlashIndex, slashMenuItems, type SlashMenuItem } from '$lib/chat/slashMenu';
   import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
   import type { AttachType, Attachment } from '$lib/types';
 
@@ -83,6 +84,33 @@
     const saved = takeDraft(composerDrafts, key);
     storeDraft(composerDrafts, key, { text: saved.text, pending: change(saved.pending) });
   }
+  // The slash menu: it opens on "/" and narrows with the word being typed,
+  // listing the orders this chat runs (never the TUI's, which it does not
+  // understand). Escape closes it until the next keystroke.
+  let slashIndex = $state(0);
+  let slashDismissed = $state(false);
+  const slashItems = $derived(slashCommands ? slashMenuItems(text, app.locale) : []);
+  const slashOpen = $derived(!slashDismissed && slashItems.length > 0);
+  const slashSelected = $derived(slashOpen ? Math.min(Math.max(slashIndex, 0), slashItems.length - 1) : -1);
+
+  function pickSlash(item: SlashMenuItem) {
+    text = applySlashPick(item);
+    slashDismissed = true;
+    slashIndex = 0;
+    void tick().then(() => {
+      autoGrow();
+      taEl?.focus();
+    });
+  }
+
+  function onComposerInput() {
+    // Every keystroke is a fresh intention: the menu comes back after Escape,
+    // and the highlight returns to the first row that matches.
+    slashDismissed = false;
+    slashIndex = 0;
+    autoGrow();
+  }
+
   let uploadError = $state<string | null>(null);
   /** An attachment without a server id yet can't be sent. */
   const uploadInFlight = $derived(pending.some((att) => att.uploading));
@@ -406,6 +434,28 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
+    if (slashOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        slashIndex = moveSlashIndex(slashSelected, 1, slashItems.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        slashIndex = moveSlashIndex(slashSelected, -1, slashItems.length);
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        pickSlash(slashItems[slashSelected]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        slashDismissed = true;
+        return;
+      }
+    }
     // Anything this doesn't claim falls through to the textarea, which for
     // Enter means a newline — the only way to write one on a phone.
     if (shouldSendOnEnter(e, softKeyboard)) {
@@ -599,11 +649,29 @@
     {#if uploadError}
       <div class="upload-error">{uploadError}</div>
     {/if}
+    {#if slashOpen}
+      <div class="slash-menu" role="listbox" aria-label={copy.slashMenuLabel}>
+        {#each slashItems as item, i (item.name)}
+          <button
+            type="button"
+            class="slash-item"
+            class:sel={i === slashSelected}
+            role="option"
+            aria-selected={i === slashSelected}
+            onmousedown={(event) => { event.preventDefault(); pickSlash(item); }}
+          >
+            <span class="slash-name">{item.name}</span>
+            {#if item.args}<span class="slash-args">{item.args}</span>{/if}
+            <span class="slash-desc">{item.description}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
     <div class="input-row">
       <textarea
         bind:this={taEl}
         bind:value={text}
-        oninput={autoGrow}
+        oninput={onComposerInput}
         onkeydown={onKeydown}
         onpaste={onPaste}
         placeholder={placeholder ?? copy.askAnything}
@@ -998,6 +1066,26 @@
 .input-row {
   display: flex; align-items: flex-end;
 }
+
+/* The slash menu sits just above the box, as wide as it, and scrolls on a
+   phone where eight rows would cover the conversation. */
+.slash-menu {
+  position: absolute; left: 0; right: 0; bottom: calc(100% + 8px);
+  max-height: 288px; overflow-y: auto;
+  padding: 6px; z-index: 40;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--r); box-shadow: 0 12px 40px rgba(0,0,0,0.35);
+}
+.slash-item {
+  display: flex; align-items: baseline; gap: 8px; width: 100%;
+  padding: 7px 9px; border: none; border-radius: var(--r-sm);
+  background: transparent; color: var(--text-2); text-align: left;
+  font: inherit; font-size: 13px; cursor: pointer;
+}
+.slash-item.sel { background: var(--surface-2); color: var(--text); }
+.slash-name { color: var(--text); font-weight: 600; font-family: var(--mono, monospace); }
+.slash-args { color: var(--text-3); font-size: 12px; }
+.slash-desc { margin-left: auto; color: var(--text-3); font-size: 12px; text-align: right; }
 
 textarea {
   flex: 1; background: transparent; border: none; outline: none;
