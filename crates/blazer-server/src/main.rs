@@ -5318,6 +5318,82 @@ mod project_root_tests {
         );
     }
 
+    /// The 2026-11-15 note said moving a session to another project changed
+    /// the sidebar index and nothing else: a live agent kept working in the old
+    /// project's folder, and reopening the chat opened it there. This is the
+    /// check, on the two things that can be seen from the server: the project
+    /// the next turn resolves, and the project a reload brings back.
+    #[test]
+    fn a_moved_session_takes_its_next_turn_and_its_reopen_to_the_new_project() {
+        let (keep, state) = state_with_project("viejo");
+        std::fs::create_dir_all(keep.path().join("projects").join("nuevo")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // A saved chat born in "viejo", recorded both on its first line and in
+        // the index, the way a turn leaves it.
+        seed_chat(dir.path(), "s1", Some("viejo"));
+        blazer_core::update_session_index_in_dir(
+            dir.path(),
+            "s1",
+            Some("viejo"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (before, _) = super::load_protocol_session_with_index_workspace(dir.path(), "s1")
+            .unwrap()
+            .expect("the chat is there");
+        assert_eq!(before.workspace, "viejo");
+        // Where it is until it moves: the old project, its folder, and the old
+        // project on a reopen. This is the state each assertion below has to
+        // leave behind, so a move that does nothing cannot pass.
+        assert_eq!(
+            super::resolve_turn_project(&state, dir.path(), Some("s1"), None).as_deref(),
+            Some("viejo")
+        );
+
+        // The person moves it. Exactly what `MoveSessionToProject` does.
+        blazer_core::update_session_index_in_dir(
+            dir.path(),
+            "s1",
+            Some("nuevo"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // (a) The next turn belongs to the new project, even when the client
+        //     says nothing: the transcript's own first line still says "viejo".
+        let next_project = super::resolve_turn_project(&state, dir.path(), Some("s1"), None);
+        assert_eq!(
+            next_project.as_deref(),
+            Some("nuevo"),
+            "the next turn must work in the new project"
+        );
+        // ... and its folder is the new project's, which is the `cwd` a turn
+        // hands the tools when the surface is not the sandboxed web chat.
+        let turn_folder = super::project_root_for_slug(
+            &crate::agentes::projects_root(&state),
+            next_project.as_deref(),
+        )
+        .expect("the new project has a folder");
+        assert!(
+            turn_folder.ends_with("projects/nuevo"),
+            "the turn would work in the old folder: {}",
+            turn_folder.display()
+        );
+        // (b) Reopening the chat shows the new project.
+        let (after, _) = super::load_protocol_session_with_index_workspace(dir.path(), "s1")
+            .unwrap()
+            .expect("the chat is there");
+        assert_eq!(
+            after.workspace, "nuevo",
+            "a reopened chat must open in the project it was moved to"
+        );
+    }
+
     // Design 2026-10-31: accepting a proposal from the web saves it as
     // written; dropping it leaves it listed in the session, never saved.
     #[test]
