@@ -30,6 +30,10 @@ import { splitThinkingChunk } from '$lib/thinkStream';
 import { artifactDisplayName } from '$lib/artifactLinks';
 import { placeTurnArtifactsAtEnd } from '$lib/chat/reloadedTurns';
 import { ReloadGate } from '$lib/chat/reloadGate';
+import { StopGuard } from '$lib/chat/stopGuard';
+
+/// Late frames of a turn the person already stopped.
+const _stopGuard = new StopGuard();
 
 /// Whether a `session_updated` for the open conversation needs a reload.
 const _reloadGate = new ReloadGate();
@@ -1175,7 +1179,12 @@ export function stopGeneration(): void {
   failOutbox('cancelled', ws.builderGenerating ? 'builder' : 'chat');
   if (app.isGenerating || ws.builderGenerating) {
     // What was queued for this turn stays pinned: stopping must not fire it.
-    if (!ws.builderGenerating && app.activeChatId) _stoppedSessions.add(app.activeChatId);
+    if (!ws.builderGenerating && app.activeChatId) {
+      _stoppedSessions.add(app.activeChatId);
+      // What the model still writes before the cancel reaches it must not
+      // reopen the turn this button just closed.
+      _stopGuard.stopped(app.activeChatId);
+    }
     if (conn.config.mode === 'server') {
       const activeId = ws.builderGenerating ? ws.builderSessionId : app.activeChatId;
       rawSend({ type: 'stop_generation', session_id: activeId ?? '' });
@@ -1247,7 +1256,10 @@ export function sendChatMessage(
     return;
   }
 
-  if (app.activeChatId) _stoppedSessions.delete(app.activeChatId);
+  if (app.activeChatId) {
+    _stoppedSessions.delete(app.activeChatId);
+    _stopGuard.newTurn(app.activeChatId);
+  }
   _inThinking = false; // reset thinking state for new turn
   _hadThinkingInTurn = false;
   _thinkTagBuffer = '';
@@ -1583,6 +1595,10 @@ function handleMessage(msg: Record<string, unknown>): void {
   observeCoderFrame(msg);
 
   const msgSessionId = msg.session_id as string | undefined;
+  // A turn the person stopped: what the model wrote between the stop and the
+  // cancel reaching it is dropped, before it can reopen the turn below.
+  if (_stopGuard.drops(msgSessionId, String(msg.type ?? ''))) return;
+  if (msg.type === 'done' && msgSessionId) _stopGuard.turnClosed(msgSessionId);
   const isBuilderSession = msgSessionId && msgSessionId === ws.builderSessionId;
   // A message is "foreground" if it belongs to the chat the user is currently
   // viewing OR the session we're actively generating in this tab. The second
