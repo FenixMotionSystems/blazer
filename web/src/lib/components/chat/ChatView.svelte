@@ -375,7 +375,11 @@
           {activeSessionTitle}
         </div>
       {:else}
-        <div class="topbar-title"><MarqueeText text={activeSessionTitle} /></div>
+        <!-- Keyed by conversation: opening another one paints its title at
+             once; only a title arriving for this one is typed in. -->
+        <div class="topbar-title">
+          {#key app.activeChatId}<MarqueeText text={activeSessionTitle} typewriter />{/key}
+        </div>
       {/if}
     </div>
     {#if design.modelPlacement === 'pill'}

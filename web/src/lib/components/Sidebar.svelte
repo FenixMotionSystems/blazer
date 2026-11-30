@@ -487,7 +487,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
                 aria-label={copy.renameChat}
               />
             {:else}
-              <span class="sess-title"><MarqueeText text={sess.title} /></span>
+              <span class="sess-title"><MarqueeText text={sess.title} typewriter /></span>
             {/if}
             {#if app.generatingSessions.has(sess.id)}
               <span class="generating-dot" title={copy.generating}>●</span>
@@ -574,7 +574,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
                     aria-label={copy.renameChat}
                   />
                 {:else}
-                  <span class="sess-title"><MarqueeText text={sess.title} /></span>
+                  <span class="sess-title"><MarqueeText text={sess.title} typewriter /></span>
                 {/if}
                 {#if app.generatingSessions.has(sess.id)}
                   <span class="generating-dot" title={copy.generating}>●</span>
