@@ -328,6 +328,10 @@
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-cloud')}>{copy.blankCloud}</button>
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('chatgpt-account')}>{copy.chatgptAuthMode}</button>
       </div>
+      <!-- The subscription is wired up, but OpenAI has not agreed to another
+           client reaching it (docs/specs/2026-09-12-chatgpt-subscription-permission.md).
+           The option stays; it cannot read as released. -->
+      <p class="hint-box">{copy.chatgptExperimentalNotice}</p>
     </div>
 
     <div class="field">

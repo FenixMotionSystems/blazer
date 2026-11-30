@@ -292,6 +292,8 @@ export const I18N = {
     chatgptClickToCopy: 'Pulsa el código para copiarlo',
     chatgptNeedsDeviceAuth:
         'Si la página dice que falta habilitarlo: Ajustes de ChatGPT → Seguridad → activa «autorización con código de dispositivo para Codex», y vuelve a empezar.',
+    chatgptExperimentalNotice:
+        'Cuenta ChatGPT: experimental. OpenAI todavía no ha dado permiso para usar la suscripción desde otro cliente, así que úsala solo con tu propia cuenta.',
     chatgptExpired: 'El código caducó sin aprobarse.',
     chatgptNoServer: 'No hay servidor configurado.',
     chatgptUnreachable: 'No se pudo hablar con el servidor.',
@@ -1032,6 +1034,8 @@ export const I18N = {
     chatgptClickToCopy: 'Click the code to copy it',
     chatgptNeedsDeviceAuth:
         'If the page says it is not enabled: ChatGPT Settings → Security → turn on "device code authorization for Codex", then start again.',
+    chatgptExperimentalNotice:
+        'ChatGPT account: experimental. OpenAI has not yet given permission to use the subscription from another client, so use it only with your own account.',
     chatgptExpired: 'The code expired without being approved.',
     chatgptNoServer: 'No server configured.',
     chatgptUnreachable: 'Could not reach the server.',
