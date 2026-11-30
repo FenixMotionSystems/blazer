@@ -108,27 +108,52 @@ impl App {
         }
 
         self.active_session().map_or(Vec::new(), |s| {
-            s.messages
-                .iter()
-                .filter_map(|message| match message.role {
-                    MessageRole::User => Some(SessionEntry::User {
+            let mut entries = Vec::new();
+            for message in &s.messages {
+                match message.role {
+                    MessageRole::User => entries.push(SessionEntry::User {
                         content: message.content.clone(),
                         ts: now_ts(),
                         kind: message.kind.clone(),
                     }),
-                    MessageRole::Assistant => Some(SessionEntry::Assistant {
-                        content: message.content.clone(),
-                        thinking: None,
-                        ts: now_ts(),
-                        input_tokens: None,
-                        output_tokens: None,
-                        model: None,
-                        provider: None,
-                        kind: message.kind.clone(),
-                    }),
-                    MessageRole::System => None,
-                })
-                .collect()
+                    MessageRole::Assistant => {
+                        entries.push(SessionEntry::Assistant {
+                            content: message.content.clone(),
+                            thinking: None,
+                            ts: now_ts(),
+                            input_tokens: None,
+                            output_tokens: None,
+                            model: None,
+                            provider: None,
+                            kind: message.kind.clone(),
+                        });
+                        // What the tools did lives in the message's rows, not
+                        // in its text: without these entries the context
+                        // breakdown counted no tool traffic at all. In server
+                        // mode there is no local transcript file, so this is
+                        // the only path — and `/status` read
+                        // "herramientas (est.) 0" in every session (2026-11-30).
+                        for tool in &message.tools {
+                            let result = match (&tool.result, &tool.status) {
+                                (Some(result), _) => result.output.clone(),
+                                (None, ToolStatus::Error { message }) => {
+                                    format!("Error: {message}")
+                                }
+                                (None, ToolStatus::Rejected) => "Rejected".to_string(),
+                                (None, _) => String::new(),
+                            };
+                            entries.push(SessionEntry::ToolCall {
+                                name: tool.tool_name.clone(),
+                                args: tool.args.clone(),
+                                result,
+                                ts: now_ts(),
+                            });
+                        }
+                    }
+                    MessageRole::System => {}
+                }
+            }
+            entries
         })
     }
 

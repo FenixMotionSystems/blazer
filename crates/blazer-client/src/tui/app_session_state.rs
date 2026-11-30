@@ -712,11 +712,20 @@ impl App {
     }
 
     pub(super) fn push_system_message(&mut self, content: impl Into<String>) {
+        let content = content.into();
+        // A blank notice is a "System" row with nothing in it — seen at startup
+        // in server mode, between «Conectado al server…» and «Proveedor de esta
+        // sesión…» (2026-11-30). Callers build the text from a condition and
+        // push it unconditionally; an empty notice is not a notice, so the
+        // guard lives here rather than in each of them.
+        if content.trim().is_empty() {
+            return;
+        }
         if let Some(s) = self.active_session_mut() {
             s.messages.push(ChatMessage {
                 id: uuid::Uuid::new_v4().to_string(),
                 role: MessageRole::System,
-                content: content.into(),
+                content,
                 thinking: None,
                 tools: vec![],
                 attachments: vec![],
@@ -1641,6 +1650,32 @@ mod push_message_scroll_tests {
         }
         app.push_system_message("aviso");
         assert_eq!(app.active_session().unwrap().scroll_offset, usize::MAX);
+    }
+
+    /// 2026-11-30: at startup in server mode the transcript showed a "System"
+    /// row with nothing in it, between «Conectado al server…» and «Proveedor de
+    /// esta sesión…». Whatever pushed it built the text from a condition and
+    /// pushed it anyway; an empty notice is not a notice, so it never lands.
+    #[test]
+    fn an_empty_system_message_is_not_pushed() {
+        let mut app = App::default();
+        let before = app.active_session().unwrap().messages.len();
+        app.push_system_message("");
+        app.push_system_message("   \n\t ");
+        assert_eq!(
+            app.active_session().unwrap().messages.len(),
+            before,
+            "a blank row is noise between two real ones"
+        );
+    }
+
+    /// The other half: the guard must not swallow a real notice.
+    #[test]
+    fn a_real_system_message_still_lands() {
+        let mut app = App::default();
+        let before = app.active_session().unwrap().messages.len();
+        app.push_system_message("aviso");
+        assert_eq!(app.active_session().unwrap().messages.len(), before + 1);
     }
 }
 

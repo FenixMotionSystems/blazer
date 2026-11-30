@@ -723,6 +723,49 @@ mod tests {
         }
     }
 
+    /// 2026-11-30: in server mode `herramientas (est.)` read 0 in every
+    /// session with tool work behind it. The fallback that rebuilds the
+    /// entries from the transcript carried the user and assistant text and
+    /// dropped the tool rows, which live in `ChatMessage::tools` and not in
+    /// `content`, so there was nothing to count.
+    #[test]
+    fn server_mode_counts_the_tool_rows_of_the_transcript() {
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("server".to_string());
+        if let Some(session) = app.active_session_mut() {
+            // No local transcript file: this is the server-mode path, where
+            // the messages on screen are all this side has.
+            session.session = None;
+            session.messages.push(blazer_common::protocol::ChatMessage {
+                id: "m1".to_string(),
+                role: blazer_common::protocol::MessageRole::Assistant,
+                content: "voy a leerlo".to_string(),
+                thinking: None,
+                tools: vec![blazer_common::protocol::ToolExecution {
+                    id: "t1".to_string(),
+                    tool_name: "read_file".to_string(),
+                    args: serde_json::json!({ "path": "crates/blazer-core/src/todo.rs" }),
+                    status: blazer_common::protocol::ToolStatus::Success { duration_ms: 4 },
+                    result: Some(blazer_common::protocol::ToolExecutionResult {
+                        success: true,
+                        output: "fn main() {}".to_string(),
+                        error: None,
+                        metadata: blazer_common::protocol::ToolMetadata::default(),
+                    }),
+                }],
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Local::now().into(),
+            });
+        }
+
+        let report = app.build_status_report();
+        assert!(
+            report.tool_tokens > 0,
+            "the tool row is counted, not left at 0"
+        );
+    }
+
     #[test]
     fn the_stacked_bar_cells_add_up_to_the_width() {
         // Floor-then-distribute: the bar may never grow a cell past the
