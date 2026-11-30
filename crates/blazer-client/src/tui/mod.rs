@@ -213,7 +213,7 @@ use blazer_common::{
 use blazer_common::{expand_env_placeholders, load_dotenv_for_path};
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
-    build_away_summary, now_ts, AgentBuilder, AgentMessage, CommandPriority, CommandQueue,
+    build_away_summary, now_ts, Agent, AgentBuilder, AgentMessage, CommandPriority, CommandQueue,
     HostMessage, PermissionMode, QueuedCommand, SessionEntry, SessionIndexEntry, SessionStore,
     WorkspaceChangeHook, AWAY_SUMMARY_PREFIX,
 };
@@ -310,6 +310,30 @@ struct PendingTurn {
     session_id: String,
 }
 
+/// A turn whose agent is being built on another thread.
+///
+/// Everything here is what the turn still needs when the build lands, moved out
+/// of `start_pending_turn` so no `self` is touched while the agent is built:
+/// the builder owns its own data, and the channel's two ends travel with it.
+struct PendingBuild {
+    /// The blocking task running `AgentBuilder::build`.
+    handle: tokio::task::JoinHandle<(Result<Agent>, u128)>,
+    kind: SubmitKind,
+    user_input: String,
+    pending_images: Vec<ImageAttachment>,
+    host_tx: tokio::sync::mpsc::UnboundedSender<HostMessage>,
+    peer_session_id: String,
+    /// The agent's own event stream, read by the forwarder once it runs.
+    rx: tokio::sync::mpsc::Receiver<AgentMessage>,
+    /// Timings of the steps that ran on the UI thread, for the one log line.
+    memory_ms: u128,
+    manifest_ms: u128,
+    mcp_ms: u128,
+    setup_ms: u128,
+    /// When the submit staged this turn: `total_ms` counts from here.
+    turn_started: Instant,
+}
+
 /// Application state
 /// What started an agent run from the TUI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +416,9 @@ pub struct App {
     /// `PendingTurn`. A queue and not a slot: one drain of peer wakes can
     /// stage several, and the last one must not overwrite the rest.
     pending_turns: Vec<PendingTurn>,
+    /// The turn whose agent is building right now (one at a time: the queue of
+    /// `pending_turns` is drained in order), see `PendingBuild`.
+    pending_build: Option<PendingBuild>,
     /// Tokens spent since this TUI started, across every session.
     ///
     /// Not persisted and not per-session on purpose: it answers "what has this
@@ -855,6 +882,7 @@ impl Default for App {
             usage_windows: Vec::new(),
             prompt_measure: Default::default(),
             pending_turns: Vec::new(),
+            pending_build: None,
             remote: Default::default(),
             remote_all: Self::remote_all_enabled(),
             deck: deck::DeckState::with_enabled(deck::preference()),
@@ -2222,8 +2250,68 @@ impl App {
         builder = builder.swarm_events_tx(self.session_events_tx.clone());
         let setup_ms = step.elapsed().as_millis();
         step = Instant::now();
-        let built = builder.build(tx);
-        let build_ms = step.elapsed().as_millis();
+        // The heaviest step of the whole build (57 ms on a 400-message session,
+        // against 6 ms for the manifest and 0-8 for the rest) runs on a blocking
+        // worker: the frame with the person's message is already painted and the
+        // loop keeps handling keys while this lands. Only the ready half needs
+        // `self`, and that lives in `finish_pending_build`.
+        let handle = tokio::task::spawn_blocking(move || {
+            let step = Instant::now();
+            let built = builder.build(tx);
+            (built, step.elapsed().as_millis())
+        });
+        self.pending_build = Some(PendingBuild {
+            handle,
+            kind,
+            user_input,
+            pending_images,
+            host_tx,
+            peer_session_id,
+            rx,
+            memory_ms,
+            manifest_ms,
+            mcp_ms,
+            setup_ms,
+            turn_started,
+        });
+    }
+
+    /// Whether a built agent is still on its way (the turn has not started yet).
+    fn has_pending_build(&self) -> bool {
+        self.pending_build.is_some()
+    }
+
+    /// The other half of a submit: when the background build has landed, start
+    /// the turn. Called every pass of the event loop; it does nothing until the
+    /// build is finished, so it never waits on the UI thread.
+    async fn finish_pending_build(&mut self) {
+        let Some(pending) = self.pending_build.as_ref() else {
+            return;
+        };
+        if !pending.handle.is_finished() {
+            return;
+        }
+        let PendingBuild {
+            handle,
+            kind,
+            user_input,
+            pending_images,
+            host_tx,
+            peer_session_id,
+            mut rx,
+            memory_ms,
+            manifest_ms,
+            mcp_ms,
+            setup_ms,
+            turn_started,
+        } = self.pending_build.take().expect("just checked");
+        let (built, build_ms) = match handle.await {
+            Ok(result) => result,
+            Err(error) => (
+                Err(anyhow::anyhow!("building the agent failed: {error}")),
+                0,
+            ),
+        };
         tracing::info!(
             target: "blazer::submit",
             memory_ms,
@@ -2857,6 +2945,68 @@ fn open_image_externally(path: &str) {
 }
 
 #[cfg(test)]
+mod pending_build_tests {
+    use super::{App, AppStatus, PendingBuild, SubmitKind};
+    use std::time::Instant;
+
+    fn pending(built: Result<(), &'static str>) -> PendingBuild {
+        let (host_tx, _host_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::task::spawn_blocking(move || {
+            match built {
+                Ok(()) => {}
+                // The failure the test cares about: no agent, an error to show.
+                Err(message) => return (Err(anyhow::anyhow!(message)), 5),
+            }
+            unreachable!("only the failure case is exercised here")
+        });
+        PendingBuild {
+            handle,
+            kind: SubmitKind::Typed,
+            user_input: "hola".into(),
+            pending_images: Vec::new(),
+            host_tx,
+            peer_session_id: String::new(),
+            rx: tokio::sync::mpsc::channel::<blazer_core::AgentMessage>(8).1,
+            memory_ms: 1,
+            manifest_ms: 2,
+            mcp_ms: 3,
+            setup_ms: 4,
+            turn_started: Instant::now(),
+        }
+    }
+
+    /// The turn starts when the build lands, not before: a build still in
+    /// flight must leave the queue alone, and a build that finished wrongly must
+    /// report the error instead of leaving a turn that never begins.
+    #[tokio::test]
+    async fn a_build_that_lands_starts_or_reports_its_turn() {
+        let mut app = App::default();
+        // Nothing staged: the loop's check is free and does nothing.
+        app.finish_pending_build().await;
+        assert!(!app.has_pending_build());
+
+        app.pending_build = Some(pending(Err("no hay proveedor")));
+        // The worker may not have run yet; either way the next pass takes it.
+        for _ in 0..100 {
+            if app.pending_build.as_ref().is_some_and(|p| p.handle.is_finished()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        app.finish_pending_build().await;
+
+        assert!(
+            !app.has_pending_build(),
+            "a landed build must be taken, or the loop checks it forever"
+        );
+        match &app.status {
+            AppStatus::Error(message) => assert!(message.contains("no hay proveedor"), "{message}"),
+            other => panic!("a failed build must be reported, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod abandon_turn_tests {
     use super::{App, AppStatus};
 
@@ -3483,6 +3633,134 @@ mod swarm_panel_visibility_tests {
                 "b-later".to_string()
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod submit_hitch_measure {
+    //! The measure behind the split of `start_pending_turn`: the four steps a
+    //! turn runs before its agent exists, timed on a 400-message session.
+    //!
+    //! Run it after touching the build, on the machine where the hitch shows:
+    //! `cargo test -p blazer-client --bin blazer submit_hitch -- --ignored --nocapture`.
+    //! It is ignored because it measures, it does not assert: a timing that
+    //! fails on a busy machine teaches nothing. Both numbers and the split they
+    //! justified are in the 2026-11-30 report; the live measure is the
+    //! `blazer::submit` log line, which now lands when the build does.
+
+    use std::time::Instant;
+
+    /// A session of `messages` entries, the shape a long chat has when its next
+    /// turn rebuilds the agent and reads the whole transcript back.
+    fn seed_session(dir: &std::path::Path, id: &str, messages: usize) {
+        let mut store = blazer_core::SessionStore::new_in_dir(dir, id).expect("store");
+        for index in 0..messages {
+            let entry = if index % 2 == 0 {
+                blazer_core::SessionEntry::User {
+                    content: "una pregunta con su contexto, de longitud normal".repeat(4),
+                    ts: "2026-11-30T10:00:00Z".into(),
+                    kind: None,
+                }
+            } else {
+                blazer_core::SessionEntry::Assistant {
+                    content: "una respuesta con su explicación y algún detalle".repeat(8),
+                    thinking: None,
+                    ts: "2026-11-30T10:00:01Z".into(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                }
+            };
+            store.append(&entry).expect("append");
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement, not a check"]
+    fn the_steps_of_a_turn_build() {
+        let root = tempfile::tempdir().expect("temp");
+        let workspace = root.path().join("workspace");
+        let sessions = root.path().join("sessions");
+        let memory = root.path().join("memory");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&memory).unwrap();
+        for index in 0..40 {
+            std::fs::write(
+                memory.join(format!("note-{index}.md")),
+                format!("# Nota {index}\n\n{}\n", "detalle recordado ".repeat(30)),
+            )
+            .unwrap();
+        }
+        seed_session(&sessions, "long-session", 400);
+
+        let step = Instant::now();
+        let _prompt = super::build_memory_prompt_with_options(
+            Some(workspace.as_path()),
+            &[
+                blazer_common::MemoryRoot::new(
+                    memory.join("workspace"),
+                    blazer_common::MemoryScope::Workspace,
+                ),
+                blazer_common::MemoryRoot::new(memory.clone(), blazer_common::MemoryScope::Global),
+            ],
+            &[],
+            false,
+        );
+        println!("memory_ms={}", step.elapsed().as_millis());
+
+        let step = Instant::now();
+        let manifest = super::build_local_host_manifest(
+            &workspace,
+            &memory,
+            &sessions,
+            "long-session",
+            &[],
+            true,
+            true,
+        );
+        println!(
+            "manifest_ms={} bytes={}",
+            step.elapsed().as_millis(),
+            manifest.len()
+        );
+
+        // What `builder.build` spends before it can hand back an agent: the
+        // whole transcript of this session, read back from disk.
+        let step = Instant::now();
+        let entries = blazer_core::SessionStore::new_in_dir(&sessions, "long-session")
+            .expect("store")
+            .load()
+            .expect("load")
+            .len();
+        println!(
+            "session_read_back_ms={} entries={entries}",
+            step.elapsed().as_millis()
+        );
+
+        // The whole `builder.build`, with a provider that never talks to the
+        // network: everything it does before the first call is what the UI
+        // thread waits for.
+        let step = Instant::now();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let built = blazer_core::AgentBuilder::new()
+            .main_provider(blazer_common::llm::create_provider(
+                blazer_common::llm::ProviderConfig {
+                    provider: blazer_common::llm::ProviderKind::OpenAiCompat,
+                    base_url: "http://127.0.0.1:1".into(),
+                    api_key: None,
+                    model_name: Some("medida".into()),
+                    ..Default::default()
+                },
+            ))
+            .session_store_dir(sessions.clone())
+            .session_id("long-session".into())
+            .workspace_dir(workspace.clone())
+            .system_prompt("prompt".into())
+            .host_capabilities_manifest(manifest)
+            .build(tx);
+        println!("build_ms={} ok={}", step.elapsed().as_millis(), built.is_ok());
     }
 }
 
