@@ -1115,31 +1115,44 @@ mod tests {
 
     /// The ladders the form offers are the catalogue's own, read through the
     /// same helper `/effort` uses — not a table written in the form.
+    ///
+    /// The catalogue is built from `HOME` (this machine's `~/.blazer/models.json`
+    /// first, the baked snapshot without it), and `HOME` is process-global. The
+    /// redirecting tests take `home_lock` to serialize their `set_var`, but this
+    /// one read the real home without it, and it reads twice: a redirect landing
+    /// between the two took the model it had just picked (from the cache) away
+    /// from the second, baked-only read, and the ladder came back empty —
+    /// `302ai/MiniMax-M3.1-Flash` on Javiju's machine, 29-11. `HomeGuard` takes
+    /// that same lock and pins one home, so both reads see one catalogue.
     #[test]
     fn the_form_reads_the_real_effort_ladders_of_the_catalogue() {
+        let _home = crate::tui::test_env::HomeGuard::new();
         let catalog = blazer_common::llm::load_direct_provider_catalog(None);
-        let (provider, model) = catalog
+        let (provider, model, declared) = catalog
             .iter()
             .find_map(|entry| {
                 entry
                     .model_effort_values
                     .iter()
                     .find(|(_, values)| !values.is_empty())
-                    .map(|(model, _)| (entry.id.clone(), model.clone()))
+                    .map(|(model, values)| (entry.id.clone(), model.clone(), values.clone()))
             })
             .expect("the baked catalogue declares effort levels for some model");
 
         let ladders =
             super::effort_ladders_for(&[(provider.clone(), vec![model.clone()])], None);
-        let values = ladders
+        let shown = ladders
             .iter()
             .find(|(id, _)| id == &provider)
             .and_then(|(_, models)| models.iter().find(|(id, _)| id == &model))
-            .map(|(_, values)| values.clone());
+            .map(|(_, values)| values.clone())
+            .unwrap_or_default();
 
+        // Every level the catalogue declares must reach the form. Equality
+        // would be wrong: the form adds `none` to models it knows take it.
         assert!(
-            values.is_some_and(|values| !values.is_empty()),
-            "{provider}/{model} declares levels and the form must see them: {ladders:?}"
+            declared.iter().all(|level| shown.contains(level)),
+            "{provider}/{model} declares {declared:?} and the form must see them: {ladders:?}"
         );
     }
 

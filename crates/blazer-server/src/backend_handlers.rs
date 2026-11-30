@@ -220,12 +220,14 @@ pub(crate) fn build_candidate_models(
     base_url: &str,
     vision_only: bool,
 ) -> Vec<CandidateModel> {
-    let candidates: Vec<blazer_common::llm::DirectProviderCatalogEntry> =
-        blazer_common::models_dev::cached_entries()
-            .into_iter()
-            .chain(blazer_common::models_dev::baked_snapshot())
-            .collect();
-    let Some(entry) = backend::select_catalog_enrichment(provider_id, base_url, &candidates) else {
+    // The parsed catalogue, kept until the cache file changes. Parsing the two
+    // layers here instead (~10 MB of JSON) cost about a second, and the
+    // capabilities view asks for every workload it describes — seven times per
+    // request.
+    let candidates = blazer_common::models_dev::entries_shared();
+    let Some(entry) =
+        backend::select_catalog_enrichment(provider_id, base_url, candidates.as_slice())
+    else {
         return Vec::new();
     };
     entry
