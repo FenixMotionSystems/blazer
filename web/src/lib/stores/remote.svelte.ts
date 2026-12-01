@@ -14,7 +14,7 @@
 // Everything a frame does to the pane lives in `$lib/remote/watch` (pure and
 // tested); this file only opens sockets and keeps the store in step.
 
-import { app } from './app.svelte';
+import { app, closeRemoteSession, confirmModal } from './app.svelte';
 import { copyFor } from '$lib/i18n';
 import { conn, effectiveServerUrl, isServerMode, serverFetch, serverRemoteWatchUrl } from './connection.svelte';
 import { pushToast } from './toasts.svelte';
@@ -24,6 +24,12 @@ import {
   type RemoteSessionRow,
   type RemoteState,
 } from '$lib/remote/sessions';
+import {
+  archiveCopyOnServer,
+  deleteCopyOnServer,
+  partitionRemoteCopies,
+  type CopyOutcome,
+} from '$lib/remote/copies';
 import {
   clearQuestion,
   emptyRemoteView,
@@ -40,6 +46,9 @@ import type { Attachment } from '$lib/types';
 
 export const remoteList = $state({
   rows: [] as RemoteSessionRow[],
+  /** The copies put away on purpose (`GET /api/sessions?archived=1`). They are
+   *  hidden from the list and shown folded under it, so recovering is a click. */
+  archived: [] as RemoteSessionRow[],
   /** True once the server has answered at least once, so "no remote sessions"
    *  is a fact and not just "nothing fetched yet". */
   loaded: false,
@@ -86,19 +95,36 @@ function context(): RemoteContext {
 
 // ── The list ───────────────────────────────────────────────────────────────
 
-/** Read the remote rows out of the server's session list. */
+/** Read the remote rows out of the server's session list.
+ *
+ *  Two lists, one round trip each: the ordinary one and `?archived=1`, which is
+ *  how a copy put away is found again. The archived ones are counted even when
+ *  they are not unfolded, so «Archivadas (N)» can say how many there are.
+ */
 export async function refreshRemoteSessions(): Promise<void> {
   if (!isServerMode(conn.config)) {
     remoteList.rows = [];
+    remoteList.archived = [];
     remoteList.loaded = false;
     return;
   }
   try {
-    const res = await serverFetch(`${effectiveServerUrl()}/api/sessions`);
-    if (!res.ok) return;
-    const body = await res.json().catch(() => null);
-    const rows = remoteRowsFromSessions(body);
+    const base = effectiveServerUrl();
+    const [ordinaryRes, archivedRes] = await Promise.all([
+      serverFetch(`${base}/api/sessions`),
+      serverFetch(`${base}/api/sessions?archived=1`),
+    ]);
+    if (!ordinaryRes.ok) return;
+    const ordinary = remoteRowsFromSessions(await ordinaryRes.json().catch(() => null));
+    // A server too old to know the flag answers with the ordinary list: then
+    // nothing is archived and the section simply does not appear.
+    const archived = archivedRes.ok
+      ? remoteRowsFromSessions(await archivedRes.json().catch(() => null))
+      : [];
+    const list = partitionRemoteCopies(ordinary, archived);
+    const rows = list.visible;
     remoteList.rows = rows;
+    remoteList.archived = list.archived;
     remoteList.loaded = true;
     observeRemoteRows(rows);
     // A session that left the list has closed its TUI: a pane still open on it
@@ -338,4 +364,88 @@ export function setRemotePermissionMode(id: string, mode: RemoteMode): void {
   if (!view) return;
   if (!sendOrder(id, { type: 'set_permission_mode', mode })) return;
   remoteWatch.views[id] = withMode(view, mode);
+}
+
+// ── Putting a copy away, and throwing it out ───────────────────────────────
+//
+// The rules (which rows may, which route, what a refusal means) live in
+// `$lib/remote/copies`; this section only runs them and keeps the list in step.
+
+function copyToast(kind: 'success' | 'error', body: string): void {
+  pushToast({ kind, title: copyFor(app.locale).remoteCopiesTitle, body, sticky: false });
+}
+
+/** Why it did not happen, in the reader's language. A refusal is about the
+ *  copy's owner, and that is worth saying by name; anything else is the
+ *  server's own words, which is all there is to go on. */
+function copyRefusal(
+  outcome: Exclude<Extract<CopyOutcome, { ok: false }>, { reason: 'unconfirmed' }>,
+  machine: string,
+): string {
+  const copy = copyFor(app.locale);
+  if (outcome.reason === 'server' && outcome.status === 403) {
+    return copy.remoteCopyNotOwner.replace('{machine}', machine || copy.remoteListLabel);
+  }
+  const reason =
+    outcome.reason === 'server' ? `${outcome.status} ${outcome.message}`.trim() : '';
+  return copy.remoteCopyFailed.replace('{error}', reason || copy.remoteCopyNoAnswer);
+}
+
+function reportCopyOutcome(
+  outcome: CopyOutcome,
+  done: string,
+  machine: string,
+): void {
+  if (outcome.ok) {
+    copyToast('success', done);
+    return;
+  }
+  // Not confirmed means nothing left the browser: there is nothing to report.
+  if (outcome.reason === 'unconfirmed') return;
+  copyToast('error', copyRefusal(outcome, machine));
+}
+
+function copyRow(id: string): RemoteSessionRow | undefined {
+  return [...remoteList.rows, ...remoteList.archived].find((entry) => entry.id === id);
+}
+
+/** A row that leaves the list must not leave its pane behind: the socket would
+ *  keep retrying a session that is no longer there. */
+function closePaneIfOpen(id: string): void {
+  if (app.activeRemoteId === id) closeRemoteSession();
+}
+
+/** Archiving keeps every file and hides the row; `archived: false` is
+ *  recovering, which puts it back. */
+export async function setRemoteCopyArchived(id: string, archived: boolean): Promise<void> {
+  const row = copyRow(id);
+  const title = row?.title ?? id;
+  const copy = copyFor(app.locale);
+  const outcome = await archiveCopyOnServer(effectiveServerUrl(), id, archived, serverFetch);
+  const done = (archived ? copy.remoteArchivedDone : copy.remoteRecoveredDone).replace('{title}', title);
+  reportCopyOutcome(outcome, done, row?.machine ?? '');
+  if (outcome.ok) closePaneIfOpen(id);
+  await refreshRemoteSessions();
+}
+
+/** Deleting a copy asks first, in words that say what it costs. Nothing is
+ *  sent until the person says yes: `deleteCopyOnServer` refuses to build the
+ *  request without it. */
+export function confirmDeleteRemoteCopy(id: string): void {
+  const row = copyRow(id);
+  const title = row?.title ?? id;
+  const machine = row?.machine ?? '';
+  const copy = copyFor(app.locale);
+  confirmModal(
+    copy.remoteDeleteConfirm.replace('{title}', title),
+    () => {
+      void (async () => {
+        const outcome = await deleteCopyOnServer(effectiveServerUrl(), id, serverFetch, { confirmed: true });
+        reportCopyOutcome(outcome, copy.remoteDeletedDone.replace('{title}', title), machine);
+        if (outcome.ok) closePaneIfOpen(id);
+        await refreshRemoteSessions();
+      })();
+    },
+    copy.remoteDeleteConfirmAction,
+  );
 }

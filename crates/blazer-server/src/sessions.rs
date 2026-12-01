@@ -1,10 +1,16 @@
 // sessions.rs — REST API for session management.
 //
 // Endpoints:
-//   GET    /api/sessions              — list all sessions (index)
+//   GET    /api/sessions              — list all sessions (index); `?archived=1`
+//                                       is the ones put away (D6)
 //   DELETE /api/sessions/:id          — hard-delete a session dir + index entry
+//   POST   /api/sessions/:id/archive  — put a session away / take it back (D6)
 //   GET    /api/sessions/:id/export   — download session as .tar.gz (pull)
 //   POST   /api/sessions/import       — upload session tar.gz (push)
+//
+// A folder that is a copy of another computer's session (it has
+// `remote-copy.json`) may only be archived or deleted by that computer — a TUI
+// says who it is with `install_id`, and the web with `browser`.
 
 use axum::{
     body::Body,
@@ -57,14 +63,52 @@ pub fn session_is_archived(dir: &std::path::Path, session_id: &str) -> bool {
 pub struct OwnerQuery {
     #[serde(default)]
     pub install_id: Option<String>,
+    /// D6 from the web: a browser has no installation of its own, so it says
+    /// `?browser=1` instead of leaving `install_id` out — which is what a TUI
+    /// that forgot its identity looks like.
+    #[serde(default, deserialize_with = "query_flag")]
+    pub browser: bool,
 }
 
 /// `GET /api/sessions` (the ordinary list) and `?archived=1` (the archived
 /// ones), so recovering is a list too and not a guess.
 #[derive(Debug, Default, Deserialize)]
 pub struct ListQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "query_flag")]
     pub archived: bool,
+}
+
+/// A flag in a query string. `serde_urlencoded` only knows `true`/`false` for a
+/// `bool`, and the web writes `?archived=1` (`web/src/lib/remote/copies.ts`),
+/// so `1` and its friends are understood here on purpose.
+fn query_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Flag;
+    impl serde::de::Visitor<'_> for Flag {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("1, 0, true, false, yes, no, on or off")
+        }
+
+        fn visit_bool<E>(self, value: bool) -> Result<bool, E> {
+            Ok(value)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<bool, E> {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Ok(true),
+                "" | "0" | "false" | "no" | "off" => Ok(false),
+                _ => Err(E::invalid_value(
+                    serde::de::Unexpected::Str(value),
+                    &self,
+                )),
+            }
+        }
+    }
+    deserializer.deserialize_any(Flag)
 }
 
 /// What `POST /api/sessions/{id}/archive` accepts.
@@ -75,6 +119,9 @@ pub struct ArchiveRequest {
     /// The installation asking; checked against the copy's own marker.
     #[serde(default)]
     pub install_id: Option<String>,
+    /// The web asking: no installation, it is the account itself.
+    #[serde(default)]
+    pub browser: bool,
 }
 
 fn archived_by_default() -> bool {
@@ -83,14 +130,19 @@ fn archived_by_default() -> bool {
 
 /// The refusal for a caller that does not own this copy, if there is one.
 ///
-/// `None` means "go ahead": either the session is the server's own, or the
-/// installation asking is the one that wrote the copy.
+/// `None` means "go ahead": the session is the server's own, the installation
+/// asking is the one that wrote the copy, or the caller is a browser — which is
+/// the account itself and has no installation to compare.
 fn owner_refusal(
     dir: &std::path::Path,
     id: &str,
     caller_install: Option<&str>,
+    from_browser: bool,
 ) -> Option<Response> {
     let (_, marker) = remote_copy(dir, id)?;
+    if from_browser {
+        return None;
+    }
     let caller = caller_install.unwrap_or_default().trim();
     if caller == marker.install_id {
         return None;
@@ -386,6 +438,9 @@ fn session_rows(state: &Arc<crate::AppState>) -> Result<Vec<serde_json::Value>, 
 /// `POST /api/sessions/{id}/archive` — `{"archived": true}` takes a session out
 /// of the ordinary list, `{"archived": false}` puts it back. Nothing is
 /// deleted: every file stays in the folder, which is what makes it safe.
+///
+/// A copy of another computer's session is the owner's to archive: the TUI that
+/// wrote it says so with `install_id`, and the web with `browser`.
 pub async fn archive_session_handler(
     State(state): State<Arc<crate::AppState>>,
     Path(id): Path<String>,
@@ -399,7 +454,7 @@ pub async fn archive_session_handler(
             .into_response();
     }
     let dir = sessions_dir(&state.config);
-    if let Some(refusal) = owner_refusal(&dir, &id, body.install_id.as_deref()) {
+    if let Some(refusal) = owner_refusal(&dir, &id, body.install_id.as_deref(), body.browser) {
         return refusal;
     }
     if !session_dir(&dir, &id).is_dir() {
@@ -500,11 +555,13 @@ pub async fn delete_session_handler(
             .into_response();
     }
     // D6 — a copy belongs to the computer that wrote it: no spectator deletes
-    // somebody else's work.
+    // somebody else's work. A browser (`?browser=1`) is the account, not a
+    // computer, so the copy is its own to throw out.
     if let Some(refusal) = owner_refusal(
         &sessions_dir(&state.config),
         &id,
         owner.install_id.as_deref(),
+        owner.browser,
     ) {
         return refusal;
     }
@@ -1026,6 +1083,7 @@ mod archive_tests {
             Json(ArchiveRequest {
                 archived,
                 install_id: install.map(str::to_string),
+                browser: false,
             }),
         )
         .await
@@ -1078,6 +1136,7 @@ mod archive_tests {
             Path("s2".to_string()),
             Query(OwnerQuery {
                 install_id: Some("inst-workstation".into()),
+                ..OwnerQuery::default()
             }),
         )
         .await
@@ -1112,6 +1171,7 @@ mod archive_tests {
             Path("s3".to_string()),
             Query(OwnerQuery {
                 install_id: Some("inst-otro".into()),
+                ..OwnerQuery::default()
             }),
         )
         .await
@@ -1120,6 +1180,63 @@ mod archive_tests {
         assert!(
             sessions_dir(&state.config).join("s3/conversation.jsonl").is_file(),
             "a spectator deletes nothing"
+        );
+    }
+
+    /// The two lists the web asks for: `?archived=1` is the spelling it writes
+    /// (`web/src/lib/remote/copies.ts`), and `serde_urlencoded` only knows
+    /// `true`/`false` for a `bool`, so it has to be understood on purpose.
+    #[test]
+    fn the_archived_list_understands_the_flag_the_web_writes() {
+        let parse = |uri: &str| {
+            let uri: axum::http::Uri = uri.parse().expect("a uri");
+            let Query(query) = Query::<ListQuery>::try_from_uri(&uri).expect("the query parses");
+            query.archived
+        };
+        assert!(parse("/api/sessions?archived=1"), "the web's `1`");
+        assert!(parse("/api/sessions?archived=true"), "and the long spelling");
+        assert!(!parse("/api/sessions?archived=0"), "`0` is not archived");
+        assert!(!parse("/api/sessions?archived=false"));
+        assert!(!parse("/api/sessions"), "and no flag is the ordinary list");
+    }
+
+    /// The web is the account, not a computer: it has no installation, and says
+    /// so. The shape of the request is half of that contract, so these go
+    /// through the real deserializers.
+    #[tokio::test]
+    async fn a_browser_may_archive_and_delete_a_copy_the_way_its_owner_could() {
+        let (_dir, state) = state();
+        session(&state, "s4");
+        copy_marker(&state, "s4", "inst-workstation");
+        let dir = sessions_dir(&state.config);
+
+        let body: ArchiveRequest =
+            serde_json::from_value(serde_json::json!({ "archived": true, "browser": true }))
+                .expect("the web's archive body parses");
+        let response =
+            archive_session_handler(State(Arc::clone(&state)), Path("s4".to_string()), Json(body))
+                .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a browser is the account, not another computer"
+        );
+        assert!(session_is_archived(&dir, "s4"), "and the copy went away");
+
+        let uri: axum::http::Uri = "/api/sessions/s4?browser=1".parse().expect("a uri");
+        let Query(owner) =
+            Query::<OwnerQuery>::try_from_uri(&uri).expect("the web's delete query parses");
+        let response = delete_session_handler(
+            State(Arc::clone(&state)),
+            Path("s4".to_string()),
+            Query(owner),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !session_dir(&dir, "s4").exists(),
+            "and the browser could throw the copy out"
         );
     }
 }

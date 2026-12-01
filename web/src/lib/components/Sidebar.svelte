@@ -4,7 +4,8 @@
   import { tick } from 'svelte';
   import { canRenameSession, cleanSessionTitle, renameSessionOnServer } from '$lib/sessionRename';
 import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession, openNewCoderJob, openCoderJob, openCoderJobOnRefresh }  from '$lib/stores/app.svelte';
-import { remoteList, startRemoteListSync, stopRemoteListSync } from '$lib/stores/remote.svelte';
+import { remoteList, startRemoteListSync, stopRemoteListSync, setRemoteCopyArchived, confirmDeleteRemoteCopy } from '$lib/stores/remote.svelte';
+import { copyActionsFor } from '$lib/remote/copies';
 import { remoteStateDotClass, remoteStateLabelKey } from '$lib/remote/sessions';
 import { isProjectGenerating } from '$lib/projectGenerating';
 import { shouldPromptForAgent } from '$lib/agentPicker';
@@ -180,6 +181,10 @@ import MarqueeText from './ui/MarqueeText.svelte';
     }
     openRemoteSession(id);
   }
+
+  // The copies put away are out of the list and folded under it: the count is
+  // always there, the rows only once somebody opens the fold.
+  let showArchived = $state(false);
 
   // The remote rows change without telling anybody, so the list is polled while
   // the sidebar is there. Stopped (and restarted) with the connection.
@@ -690,11 +695,13 @@ import MarqueeText from './ui/MarqueeText.svelte';
         {#if remoteList.rows.length > 0}
           <div class="list-label">{copy.remoteListLabel}</div>
           {#each remoteList.rows as row (row.id)}
+            {@const actions = copyActionsFor(row)}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="sess-item remote-item marquee-host"
               class:active={app.activeRemoteId === row.id}
+              class:with-actions={actions.archive}
               onclick={() => openRemote(row.id)}
               title={`${row.machine || copy.remoteListLabel} · ${copy[remoteStateLabelKey(row)]}`}
             >
@@ -710,8 +717,66 @@ import MarqueeText from './ui/MarqueeText.svelte';
                 <span class="remote-machine">{row.machine || copy.remoteListLabel}</span>
                 <span class="remote-state">{copy[remoteStateLabelKey(row)]}</span>
               </span>
+              {#if actions.archive}
+                <!-- Only for a copy whose computer is not connected: a live
+                     session is being worked on, and neither of these may pull
+                     the floor from under it. -->
+                <button
+                  class="remote-action remote-archive"
+                  title={copy.remoteArchiveHint}
+                  aria-label={copy.remoteArchive}
+                  onclick={(e) => { e.stopPropagation(); void setRemoteCopyArchived(row.id, true); }}
+                >
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2.2 5.6h11.6M3.1 3h9.8l1 2.6v7.9a.9.9 0 0 1-.9.9H3a.9.9 0 0 1-.9-.9V5.6z"/>
+                    <path d="M6.2 8.2h3.6"/>
+                  </svg>
+                </button>
+                <button
+                  class="remote-action remote-del"
+                  title={copy.remoteDelete}
+                  aria-label={copy.remoteDelete}
+                  onclick={(e) => { e.stopPropagation(); confirmDeleteRemoteCopy(row.id); }}
+                >
+                  <svg viewBox="0 0 16 16" fill="currentColor">
+                    <path d="M5.5 5.5A.5.5 0 0 1 6 6v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm2.5 0a.5.5 0 0 1 .5.5v6a.5.5 0 0 1-1 0V6a.5.5 0 0 1 .5-.5zm3 .5a.5.5 0 0 0-1 0v6a.5.5 0 0 0 1 0V6z"/>
+                    <path fill-rule="evenodd" d="M14.5 3a1 1 0 0 1-1 1H13v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4h-.5a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1H6a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1h3.5a1 1 0 0 1 1 1v1zM4.118 4 4 4.059V13a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V4.059L11.882 4H4.118zM2.5 3V2h11v1h-11z"/>
+                  </svg>
+                </button>
+              {/if}
             </div>
           {/each}
+        {/if}
+
+        {#if remoteList.archived.length > 0}
+          <!-- Copies put away on purpose: folded, counted, and one click from
+               coming back. Nothing here is read-only by accident: an archived
+               copy is out of the list, so it cannot be opened from it. -->
+          <button
+            class="archived-toggle"
+            aria-expanded={showArchived}
+            onclick={() => (showArchived = !showArchived)}
+          >
+            <svg class="archived-chevron" class:open={showArchived} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 3.5 10.5 8 6 12.5"/>
+            </svg>
+            <span>{copy.remoteArchived.replace('{count}', String(remoteList.archived.length))}</span>
+          </button>
+          {#if showArchived}
+            {#each remoteList.archived as row (row.id)}
+              <div class="archived-row">
+                <div class="archived-main">
+                  <span class="sess-title"><MarqueeText text={row.title} /></span>
+                  <span class="archived-machine">{row.machine || copy.remoteListLabel}</span>
+                </div>
+                <button
+                  class="archived-recover"
+                  title={copy.remoteRecover}
+                  onclick={() => void setRemoteCopyArchived(row.id, false)}
+                >{copy.remoteRecover}</button>
+              </div>
+            {/each}
+          {/if}
         {/if}
 
         {#if app.coderJobs.length > 0}
@@ -750,7 +815,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
             </div>
             <span>{copy.coderLocked}</span>
           </div>
-        {:else if remoteList.rows.length === 0}
+        {:else if remoteList.rows.length === 0 && remoteList.archived.length === 0}
           <div class="empty-state">
             <div class="empty-icon">
               <svg viewBox="0 0 16 16" fill="currentColor">
@@ -865,6 +930,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
 .rail-btn svg { width: 18px; height: 18px; }
 @media (prefers-reduced-motion: reduce) {
   .sidebar { transition: none; }
+  .archived-chevron { transition: none; }
 }
 
 .resize-handle {
@@ -1050,6 +1116,74 @@ import MarqueeText from './ui/MarqueeText.svelte';
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
 .remote-state { white-space: nowrap; }
+
+/* A copy left behind by its computer carries its two actions on the meta line,
+   in the same place and at the same size as the chat rows' pencil and bin. */
+.remote-item.with-actions .remote-meta { padding-right: 46px; }
+.remote-action {
+  position: absolute; bottom: 6px;
+  width: 20px; height: 20px;
+  background: transparent; border: none; color: var(--text-3);
+  border-radius: 4px; cursor: pointer; opacity: 0;
+  display: flex; align-items: center; justify-content: center;
+  transition: all 0.18s;
+}
+.remote-action svg { width: 11px; height: 11px; }
+.remote-archive { right: 28px; }
+.remote-del { right: 8px; }
+.remote-item:hover .remote-action { opacity: 1; }
+.remote-archive:hover { background: rgba(99,102,241,0.15); color: var(--accent); }
+.remote-del:hover { background: rgba(248,113,113,0.15); color: var(--red); }
+/* A touch screen has no hover: on a phone these are the only way to put a copy
+   away or throw it out, so they are always visible there — like the pencil and
+   the bin of the chat rows (`bde28dd5`, `0abcae8d`). */
+@media (hover: none) {
+  .remote-item .remote-action { opacity: 1; }
+}
+
+/* 「Archivadas (N)」: a label that opens the copies put away, right under the
+   list they left. */
+.archived-toggle {
+  display: flex; align-items: center; gap: 4px;
+  width: 100%; padding: 4px 8px 5px;
+  background: transparent; border: none;
+  font-size: 10px; font-weight: 600; letter-spacing: 0.08em;
+  text-transform: uppercase; color: var(--text-3);
+  text-align: left; cursor: pointer;
+}
+.archived-toggle:hover { color: var(--text-2); }
+.archived-chevron {
+  width: 10px; height: 10px; flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+.archived-chevron.open { transform: rotate(90deg); }
+
+.archived-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 8px 5px 18px;
+  border-radius: var(--r-sm);
+}
+.archived-row:hover { background: var(--surface-2); }
+.archived-main {
+  display: flex; flex-direction: column; gap: 1px;
+  min-width: 0; flex: 1;
+}
+.archived-main .sess-title { font-size: 12px; color: var(--text-3); }
+.archived-machine {
+  font-size: 10px; color: var(--text-3);
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.archived-recover {
+  flex-shrink: 0;
+  font: inherit; font-size: 10.5px;
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+.archived-recover:hover { color: var(--accent); border-color: var(--accent); }
 
 /* Project item */
 .project-item {
