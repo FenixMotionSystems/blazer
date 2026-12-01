@@ -16,15 +16,19 @@ export function defaultAgentTab(agents: { slug: string }[]): AgentTab {
 
 /**
  * Whether an agent draft has anything worth keeping — used to decide if
- * discarding it (the tab's X) needs a confirmation. A brand-new empty draft
- * can be dropped silently; one the user (or the designer) has started filling
- * in should not vanish on a stray click.
+ * discarding it (the tab's X) needs a confirmation. A brand-new empty draft can
+ * be dropped silently; one the user (or the designer) has started filling in
+ * should not vanish on a stray click.
+ *
+ * Any message at all counts: the draft opens with a fixed greeting and no turn
+ * ("the greeting without a turn", 30-11), so message #1 in the designer chat is
+ * always something the person typed or picked from the examples.
  */
 export function draftHasContent(
   form: { name?: string; description?: string; system_prompt?: string } | null | undefined,
   messageCount: number,
 ): boolean {
-  if (messageCount > 1) return true; // more than the designer's opening hello
+  if (messageCount > 0) return true; // any real message in the designer chat
   if (!form) return false;
   return Boolean(
     form.name?.trim() || form.description?.trim() || form.system_prompt?.trim(),
