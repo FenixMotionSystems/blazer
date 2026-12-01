@@ -97,6 +97,8 @@ mod tests {
         let path = dir.path().join("routes.json");
 
         let routes = RoutesStoreFile {
+            default_provider_id: Some("alpha".into()),
+            default_model: Some("alpha-model".into()),
             active_provider_id: Some("alpha".into()),
             fim_provider_id: Some("beta".into()),
             vision_provider_id: Some("gamma".into()),
