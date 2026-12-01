@@ -43,7 +43,35 @@ export function coderLaunchErrorGoesToForm({
  *  still looking at the form and can try again. */
 export const CODER_LAUNCH_TIMEOUT_MS = 20_000;
 
-/** The wait is over: nothing came back for the launch asked at `startedAt`. */
-export function launchIsStale(startedAt: number, now: number): boolean {
-  return now - startedAt >= CODER_LAUNCH_TIMEOUT_MS;
+/** What a launch owns in the form: whether the button is still waiting, the
+ *  reason shown next to it, and the fields it will send. `App` passes its own
+ *  state object, so the form reads exactly what this writes. */
+export interface CoderLaunchWait {
+  coderLaunching: boolean;
+  coderLaunchError: string | null;
+  pendingCoderForm: unknown;
+}
+
+/** Nobody answered: the button comes back, with the reason beside it, and the
+ *  form is the person's again. Does nothing if the answer arrived meanwhile. */
+export function giveUpOnCoderLaunch(wait: CoderLaunchWait, message: string): void {
+  if (!wait.coderLaunching) return;
+  wait.coderLaunching = false;
+  wait.coderLaunchError = message;
+  wait.pendingCoderForm = null;
+}
+
+/** Arm the launch's deadline.
+ *
+ *  The timer is the only authority: the deadline used to be compared with the
+ *  system clock as well, and a clock that steps back (NTP, a laptop waking up, a
+ *  VM) made that comparison false for ever, so nothing ever gave up and the
+ *  button said "Lanzando…" until the page was reloaded (2026-12-01). A timer
+ *  that fires a millisecond early is not a thing either: it is the wait. */
+export function armCoderLaunchDeadline(
+  wait: CoderLaunchWait,
+  message: () => string,
+  timeoutMs: number = CODER_LAUNCH_TIMEOUT_MS,
+): ReturnType<typeof setTimeout> {
+  return setTimeout(() => giveUpOnCoderLaunch(wait, message()), timeoutMs);
 }
