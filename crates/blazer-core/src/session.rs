@@ -297,6 +297,10 @@ pub struct SessionStore {
     writer: Option<BufWriter<File>>,
     project_dir_hint: Option<String>,
     recorded_event_ids: Mutex<HashSet<AgentEventId>>,
+    /// The one session this store may write is the one this process owns. The
+    /// lock is taken on the first write and held for as long as the store
+    /// lives: dropping it (or the process) releases it.
+    owner: Option<crate::session_owner::SessionOwnerLock>,
 }
 
 impl SessionStore {
@@ -337,6 +341,7 @@ impl SessionStore {
             writer: None,
             project_dir_hint: project_dir.map(|p| p.to_string_lossy().to_string()),
             recorded_event_ids: Mutex::new(HashSet::new()),
+            owner: None,
         })
     }
 
@@ -354,6 +359,36 @@ impl SessionStore {
 
         let sess_dir = session_dir(&self.base_dir, &self.session_id);
         std::fs::create_dir_all(&sess_dir)?;
+        // D1 — the owner lock lives here, under every way a session is opened
+        // (the picker, `/session`, `--resume`, a sub-agent). A second process
+        // reads the session and cannot write it: its appends are refused
+        // instead of interleaving two transcripts in one file.
+        if self.owner.is_none() {
+            match crate::session_owner::claim_session_owner(&sess_dir) {
+                Ok(crate::session_owner::SessionOwnerClaim::Owned(lock)) => {
+                    self.owner = Some(lock);
+                }
+                Ok(crate::session_owner::SessionOwnerClaim::HeldElsewhere(holder)) => {
+                    let who = holder
+                        .map(|info| {
+                            format!(
+                                "pid {}, desde las {}",
+                                info.pid,
+                                info.started_at.get(11..16).unwrap_or(&info.started_at)
+                            )
+                        })
+                        .unwrap_or_else(|| "otro proceso".to_string());
+                    anyhow::bail!(
+                        "La sesión {} está abierta en otra ventana ({who}): esta no escribe en \
+                         ella.\nSession {} is open in another window ({who}): this one does not \
+                         write to it.",
+                        self.session_id,
+                        self.session_id
+                    );
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         let assets = session_assets_dir(&self.base_dir, &self.session_id);
         if let Err(e) = std::fs::create_dir_all(&assets) {
             eprintln!(
@@ -4725,5 +4760,193 @@ mod session_model_pair_tests {
         let entry = entries.iter().find(|e| e.id == "subject").unwrap();
         assert_eq!(entry.model.as_deref(), Some("last"));
         assert_eq!(entry.provider_id.as_deref(), Some("anthropic"));
+    }
+}
+
+/// D1 — the store is where the session lock belongs: every way of opening a
+/// session goes through it (the picker, `/sessions`, `--resume`).
+///
+/// The other window is a real second process here: an OS lock is only
+/// meaningful across processes, and the same process may legitimately hold one
+/// session through two handles (the panel and the agent's store). See
+/// `session_owner`'s own tests for that rule.
+#[cfg(all(test, unix))]
+mod owner_lock_tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// A process that holds the session's OS lock the way another window
+    /// would: `flock` takes exactly the same lock the claim takes. The shell
+    /// hands its descriptor to `sleep` and execs it, so this is ONE process —
+    /// killing it releases the lock, which is what the design's «muere el
+    /// primero» needs (a `flock … sleep` pair would leave the sleep holding
+    /// the descriptor).
+    fn holder(session_dir: &Path) -> Child {
+        std::fs::create_dir_all(session_dir).unwrap();
+        let path = session_dir.join(crate::session_owner::OWNER_LOCK_FILE);
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "exec 9>'{}'; flock -x 9; exec sleep 60",
+                path.display()
+            ))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("flock is available")
+    }
+
+    fn wait_until_held(session_dir: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if crate::session_owner::session_owner_is_held(session_dir).unwrap() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the other process never took the lock");
+    }
+
+    fn entry(text: &str) -> SessionEntry {
+        SessionEntry::User {
+            content: text.to_string(),
+            ts: now_ts(),
+            kind: None,
+        }
+    }
+
+    /// The design's «dos SessionStore sobre la misma carpeta: el segundo no
+    /// escribe», with the second owner being the process that owns the other
+    /// window.
+    #[test]
+    fn the_store_does_not_write_while_another_process_owns_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let session = "owned-elsewhere";
+        let session_dir = session_dir(base, session);
+
+        let mut other = holder(&session_dir);
+        wait_until_held(&session_dir);
+
+        let mut store = SessionStore::new_in_dir(base, session).unwrap();
+        let refused = store.append(&entry("must not land"));
+        assert!(
+            refused.is_err(),
+            "a store must not write a session another window owns"
+        );
+        assert!(
+            !store.path().exists() || std::fs::read_to_string(store.path()).unwrap().is_empty(),
+            "nothing may have reached the transcript"
+        );
+
+        // The owner releases it (a closed window), and the same store is now
+        // the owner: it took no lock of its own while it could not, and it
+        // does not wait for one now.
+        other.kill().unwrap();
+        other.wait().unwrap();
+        let _ = std::fs::remove_file(session_dir.join(crate::session_owner::OWNER_LOCK_FILE));
+
+        store.append(&entry("now it lands")).expect("the store writes once free");
+        let written = std::fs::read_to_string(store.path()).unwrap();
+        assert!(written.contains("now it lands"), "got: {written}");
+    }
+
+    /// The design's «muere el primero»: the holder is killed, not dropped, and
+    /// the next store takes the lock at once. The OS releases a dead process's
+    /// lock, so no heartbeat or timeout is needed.
+    #[test]
+    fn the_next_store_takes_the_lock_after_the_holder_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let session = "killed-owner";
+        let session_dir = session_dir(base, session);
+
+        let mut other = holder(&session_dir);
+        wait_until_held(&session_dir);
+
+        let mut first = SessionStore::new_in_dir(base, session).unwrap();
+        assert!(first.append(&entry("while held")).is_err());
+
+        other.kill().unwrap();
+        other.wait().unwrap();
+
+        let started = Instant::now();
+        let mut next = SessionStore::new_in_dir(base, session).unwrap();
+        next.append(&entry("after the kill")).expect("the store owns it now");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "taking a dead process's lock must not wait"
+        );
+        let written = std::fs::read_to_string(next.path()).unwrap();
+        assert!(written.contains("after the kill"), "got: {written}");
+    }
+}
+
+/// D1 on Windows: the lock is a Windows file lock, and the holder is a
+/// PowerShell process that keeps the file open with no sharing. Marked for
+/// Windows because this machine runs Linux; run it there with
+/// `cargo test -p blazer-core --lib -- --ignored windows`.
+#[cfg(all(test, windows))]
+mod owner_lock_windows_tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn holder(session_dir: &Path) -> Child {
+        std::fs::create_dir_all(session_dir).unwrap();
+        let path = session_dir.join(crate::session_owner::OWNER_LOCK_FILE);
+        Command::new("powershell")
+            .arg("-NoProfile")
+            .arg("-Command")
+            .arg(format!(
+                "$f=[System.IO.File]::Open('{}','OpenOrCreate','ReadWrite','None'); Start-Sleep -Seconds 60",
+                path.display()
+            ))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("powershell is available")
+    }
+
+    #[test]
+    #[ignore = "needs a Windows host; see the lote-20 report"]
+    fn the_next_store_takes_the_lock_after_the_holder_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let session = "killed-owner";
+        let session_dir = session_dir(base, session);
+        let mut other = holder(&session_dir);
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if crate::session_owner::session_owner_is_held(&session_dir).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let mut first = SessionStore::new_in_dir(base, session).unwrap();
+        assert!(
+            first
+                .append(&SessionEntry::User {
+                    content: "while held".into(),
+                    ts: now_ts(),
+                    kind: None,
+                })
+                .is_err(),
+            "a store must not write a session another window owns"
+        );
+
+        other.kill().unwrap();
+        other.wait().unwrap();
+
+        let mut next = SessionStore::new_in_dir(base, session).unwrap();
+        next.append(&SessionEntry::User {
+            content: "after the kill".into(),
+            ts: now_ts(),
+            kind: None,
+        })
+        .expect("the store owns it now on Windows too");
     }
 }
