@@ -19,6 +19,7 @@
 //!   interpreter is invoked on a constant path.
 //! - Output streams back as NDJSON so the server can forward it live.
 
+use crate::cgroup::{Caps, RunCgroup};
 use crate::workspace::{Kind, Store};
 use axum::{
     extract::State,
@@ -42,11 +43,10 @@ const MAX_CONCURRENT_RUNS: usize = 16;
 const DEFAULT_TIMEOUT_S: u64 = 30;
 const MAX_TIMEOUT_S: u64 = 120;
 const SNIPPET_TMPFS_BYTES: u64 = 64 * 1024 * 1024;
-const SNIPPET_MAX_PROCS: &str = "64";
+const SNIPPET_MAX_PROCS: u64 = 64;
 const SNIPPET_MEM_BYTES: u64 = 512 * 1024 * 1024;
 /// One core, cgroup v2 syntax: 100000 units per 100000 period.
 const SNIPPET_CPU_MAX: &str = "100000 100000";
-const CGROUP_ROOT: &str = "/sys/fs/cgroup/blazer-snippets";
 
 /// lang id → (interpreter, snippet file name).
 const LANGS: [(&str, &str, &str); 4] = [
@@ -79,49 +79,19 @@ pub fn supported_langs() -> Vec<&'static str> {
 
 // --- Per-run cgroup v2 (resource caps) --------------------------------------
 
-/// A per-run cgroup with pids/memory/cpu caps. Removed on drop.
-struct RunCgroup {
-    dir: std::path::PathBuf,
-}
-
-impl Drop for RunCgroup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.dir);
-    }
-}
-
-/// Create the run's cgroup and write the caps. Returns None — with a warning
-/// — anywhere the cgroupfs is not writable (dev machines, host cgroupns); the
-/// run then goes ahead WITHOUT the caps, never breaks the jail the way
-/// RLIMIT_NPROC did.
+/// The snippet profile's caps, in the shared mechanism the agent's jail also
+/// uses now (`crate::cgroup`). No network, ever, and a one-shot run gets a
+/// quarter of what an agent command gets: it exists to compute a number.
 fn setup_run_cgroup(run_id: &str) -> Option<RunCgroup> {
-    let root = Path::new(CGROUP_ROOT);
-    if std::fs::create_dir_all(root).is_err() {
-        tracing::warn!(
-            "cgroupfs not writable ({CGROUP_ROOT}); snippet runs WITHOUT pids/mem/cpu caps"
-        );
-        return None;
-    }
-    // The controllers must be enabled in OUR subtree_control before children
-    // can use them; failures here just mean they were enabled already or are
-    // unavailable — the per-cgroup writes below are what matter.
-    let _ = std::fs::write(root.join("cgroup.subtree_control"), "+pids +memory +cpu");
-    let dir = root.join(run_id);
-    if std::fs::create_dir(&dir).is_err() {
-        tracing::warn!("cannot create per-run cgroup; snippet runs without resource caps");
-        return None;
-    }
-    let _ = std::fs::write(dir.join("pids.max"), SNIPPET_MAX_PROCS);
-    let _ = std::fs::write(dir.join("memory.max"), SNIPPET_MEM_BYTES.to_string());
-    let _ = std::fs::write(dir.join("cpu.max"), SNIPPET_CPU_MAX);
-    Some(RunCgroup { dir })
-}
-
-/// Move a process into the run's cgroup (best-effort).
-fn apply_run_cgroup(cg: &RunCgroup, pid: u32) {
-    if let Err(e) = std::fs::write(cg.dir.join("cgroup.procs"), pid.to_string()) {
-        tracing::warn!("failed to move snippet pid {pid} into its cgroup: {e}");
-    }
+    RunCgroup::create(
+        "snippets",
+        run_id,
+        Caps {
+            memory_bytes: Some(SNIPPET_MEM_BYTES),
+            pids: Some(SNIPPET_MAX_PROCS),
+            cpu_max: Some(SNIPPET_CPU_MAX),
+        },
+    )
 }
 
 /// One live snippet run.
@@ -316,7 +286,7 @@ pub async fn spawn_snippet(
     // (timeout + --die-with-parent + the container's --pids-limit remain).
     let cgroup = setup_run_cgroup(&req.run_id);
     if let (Some(cg), Some(pid)) = (&cgroup, child.id()) {
-        apply_run_cgroup(cg, pid);
+        cg.apply(pid);
     }
 
     let stdin = child.stdin.take().expect("piped stdin");
@@ -537,12 +507,15 @@ mod tests {
         // On this dev box /sys/fs/cgroup is read-only for us: setup must
         // return None, never break the run. Where it IS writable (the runner
         // container, private cgroupns), the caps must actually be on disk.
+        // (On a laptop the session's own delegated cgroup is used when the
+        // root of cgroupfs belongs to root, so this can succeed outside the
+        // container.)
         match setup_run_cgroup("test-cgroup-probe") {
-            None => eprintln!("cgroupfs not writable here: degraded mode asserted"),
+            None => eprintln!("no writable cgroup here: degraded mode asserted"),
             Some(cg) => {
-                let pids = std::fs::read_to_string(cg.dir.join("pids.max")).unwrap();
+                let pids = std::fs::read_to_string(cg.dir().join("pids.max")).unwrap();
                 assert_eq!(pids.trim(), "64");
-                let mem = std::fs::read_to_string(cg.dir.join("memory.max")).unwrap();
+                let mem = std::fs::read_to_string(cg.dir().join("memory.max")).unwrap();
                 assert_eq!(mem.trim(), "536870912");
             }
         }

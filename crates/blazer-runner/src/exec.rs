@@ -3,6 +3,8 @@ use blazer_common::sandbox::{build_bwrap_command, WorkspaceManifest};
 use std::io::Read;
 use std::path::Path;
 
+use crate::cgroup::{Caps, RunCgroup};
+
 pub struct ExecOutput {
     pub stdout: String,
     pub stderr: String,
@@ -14,6 +16,104 @@ pub struct ExecOutput {
     /// (see [`nested_scratch_present`]). Reported from here because the client
     /// cannot see this disk.
     pub nested_scratch: bool,
+    /// Which of the run's caps stopped it, when one did. The jail is alive:
+    /// only this command's cgroup died with it.
+    pub limit_hit: Option<LimitHit>,
+    /// The memory cap this run actually had (None = the cap could not be
+    /// applied on this machine, or the operator lifted it).
+    pub memory_cap_bytes: Option<u64>,
+    /// The process cap this run actually had.
+    pub process_cap: Option<u64>,
+}
+
+/// Which cap a command ran into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitHit {
+    /// `memory.events` counted an OOM kill: the tree asked for more than it had.
+    Memory,
+    /// `pids.events` counted a refused fork: too many processes at once.
+    Processes,
+}
+
+impl LimitHit {
+    /// The word the caller (and the model) reads.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LimitHit::Memory => "memory",
+            LimitHit::Processes => "processes",
+        }
+    }
+}
+
+/// Memory a single jail command may use unless the operator says otherwise:
+/// 6 GiB. Measured, not guessed: a cold `cargo test -p blazer-client --bin
+/// blazer` in a fresh worktree (all dependencies, `-j4`) pinned the 4 GiB
+/// `MemoryMax` its own `cargo-safe.sh` applies — `memory.peak` sat at exactly
+/// 4294967296 — so an ordinary `cargo build` needs at least that and more
+/// headroom. 6 GiB lets it finish without letting one command take a laptop,
+/// and the runner container's own `mem_limit` still bounds it in production.
+pub const DEFAULT_EXEC_MEMORY_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+/// Processes a single jail command may have at once unless the operator says
+/// otherwise: 512, the bound the container already puts on the whole runner
+/// (`pids_limit: 512`), so it costs nothing above it. A `cargo build -j4`
+/// peaked at 31 processes; a `cargo test` with parallel tests stays in the
+/// low hundreds — a fork bomb is what this stops.
+pub const DEFAULT_EXEC_MAX_PROCS: u64 = 512;
+
+/// The caps one command of the jail runs under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecLimits {
+    /// `None` = no memory cap from us (the container's own limit stays).
+    pub memory_bytes: Option<u64>,
+    /// `None` = no process cap from us.
+    pub pids: Option<u64>,
+}
+
+impl ExecLimits {
+    /// The operator's numbers, from the environment. `0` lifts a cap on
+    /// purpose; unset or unreadable keeps the default.
+    pub fn from_env() -> Self {
+        Self::from_raw(
+            std::env::var("BLAZER_RUNNER_EXEC_MEMORY_MB").ok().as_deref(),
+            std::env::var("BLAZER_RUNNER_EXEC_MAX_PROCS").ok().as_deref(),
+        )
+    }
+
+    /// The same, from the raw strings, so the rules are testable without
+    /// touching the process environment.
+    pub fn from_raw(memory_mb: Option<&str>, max_procs: Option<&str>) -> Self {
+        Self {
+            memory_bytes: cap_bytes_from(memory_mb, DEFAULT_EXEC_MEMORY_BYTES),
+            pids: cap_count_from(max_procs, DEFAULT_EXEC_MAX_PROCS),
+        }
+    }
+}
+
+/// A MiB count from the operator: unset/invalid keeps `default`, `0` lifts the
+/// cap (`None`), a positive number is that many MiB.
+fn cap_bytes_from(raw: Option<&str>, default_bytes: u64) -> Option<u64> {
+    match raw.map(str::trim) {
+        None | Some("") => Some(default_bytes),
+        Some("0") => None,
+        Some(value) => match value.parse::<u64>() {
+            Ok(mib) if mib > 0 => Some(mib * 1024 * 1024),
+            _ => Some(default_bytes),
+        },
+    }
+}
+
+/// A process count from the operator, with the same rules as
+/// [`cap_bytes_from`].
+fn cap_count_from(raw: Option<&str>, default: u64) -> Option<u64> {
+    match raw.map(str::trim) {
+        None | Some("") => Some(default),
+        Some("0") => None,
+        Some(value) => match value.parse::<u64>() {
+            Ok(count) if count > 0 => Some(count),
+            _ => Some(default),
+        },
+    }
 }
 
 /// Whether the workspace holds a `scratch/scratch/` folder: the slip of a
@@ -114,6 +214,27 @@ pub fn run_with_timeout(
     cwd: &Path,
     timeout_secs: u64,
 ) -> Result<ExecOutput> {
+    run_with_limits(
+        manifest,
+        profile,
+        command,
+        cwd,
+        timeout_secs,
+        ExecLimits::from_env(),
+    )
+}
+
+/// Same as `run_with_timeout`, with the caps spelled out. One command, one
+/// capped cgroup: the card the snippet profile always had, now on every
+/// command of the agent's jail (F1, 30-11).
+pub fn run_with_limits(
+    manifest: &WorkspaceManifest,
+    profile: &str,
+    command: &str,
+    cwd: &Path,
+    timeout_secs: u64,
+    limits: ExecLimits,
+) -> Result<ExecOutput> {
     let scratch_home = manifest.scratch_dir.clone();
     let scratch_tmp = manifest.scratch_dir.join("tmp");
     std::fs::create_dir_all(&scratch_tmp).ok();
@@ -130,7 +251,53 @@ pub fn run_with_timeout(
     }
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
+    // The run's cgroup, created before anything is forked so the command is
+    // inside its cap from the first instruction. Where the machine does not
+    // let us create one, the run goes ahead uncapped — and says so.
+    let run_id = format!(
+        "exec-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let cgroup = RunCgroup::create(
+        "exec",
+        &run_id,
+        Caps {
+            memory_bytes: limits.memory_bytes,
+            pids: limits.pids,
+            cpu_max: None,
+        },
+    );
+    // `0` written into cgroup.procs means "this very process", which is the
+    // only race-free way to get the leader in: whatever it forks afterwards
+    // inherits the cgroup, and nothing it forked before the write can escape.
+    #[cfg(unix)]
+    let procs_file = cgroup.as_ref().and_then(|cg| cg.procs_file());
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        if let Some(fd) = procs_file.as_ref().map(AsRawFd::as_raw_fd) {
+            // SAFETY: pre_exec runs between fork and exec; `write` is
+            // async-signal-safe and the fd was opened in the parent. A failure
+            // is not worth failing the command for: the parent's own
+            // `apply` below is the backstop. The File stays alive until this
+            // function returns, so the fd is open for the whole spawn.
+            unsafe {
+                cmd.pre_exec(move || {
+                    let byte = b"0";
+                    libc::write(fd, byte.as_ptr().cast(), 1);
+                    Ok(())
+                });
+            }
+        }
+    }
     let mut child = cmd.spawn()?;
+    // Backstop for the case above: move the leader in by pid. Children it
+    // already forked would stay out, which is why the pre_exec path is first.
+    if let Some(cg) = cgroup.as_ref() {
+        cg.apply(child.id());
+    }
     // Drain both streams concurrently (not sequentially — reading stdout to
     // completion before starting stderr would deadlock a command that fills
     // the stderr pipe buffer while blazer-runner is still stuck reading
@@ -143,6 +310,17 @@ pub fn run_with_timeout(
     let status = child.wait()?;
     let (stdout_bytes, stdout_truncated) = stdout_thread.join().expect("stdout reader thread");
     let (stderr_bytes, stderr_truncated) = stderr_thread.join().expect("stderr reader thread");
+    // Read the counters before the cgroup is dropped: dropping it is what
+    // makes them unreadable.
+    let events = cgroup.as_ref().map(RunCgroup::events).unwrap_or_default();
+    let limit_hit = if events.oom_kills > 0 {
+        Some(LimitHit::Memory)
+    } else if events.pids_limit_hits > 0 {
+        Some(LimitHit::Processes)
+    } else {
+        None
+    };
+    let applied = cgroup.as_ref().map(|_| limits);
 
     let mut stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     if stdout_truncated {
@@ -164,6 +342,9 @@ pub fn run_with_timeout(
         timed_out: status.code() == Some(124),
         // Checked after the run: a command can create the nested folder.
         nested_scratch: nested_scratch_present(manifest),
+        limit_hit,
+        memory_cap_bytes: applied.and_then(|limits| limits.memory_bytes),
+        process_cap: applied.and_then(|limits| limits.pids),
     })
 }
 
@@ -388,5 +569,143 @@ mod tests {
         let out =
             run_with_timeout(&m, "general", "sleep 30", &dir.path().join("scratch"), 1).unwrap();
         assert_eq!(out.exit_code, Some(124));
+    }
+
+    fn jail_fixture() -> (tempfile::TempDir, WorkspaceManifest) {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in [
+            "repo",
+            "scratch",
+            "scratch/tmp",
+            "artifacts",
+            "logs",
+            "attachments",
+        ] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let root = dir.path().to_path_buf();
+        let m = WorkspaceManifest {
+            surface: Some("web".into()),
+            workspace_root: root.clone(),
+            repo_dir: Some(root.join("repo")),
+            attachments_dir: root.join("attachments"),
+            artifacts_dir: root.join("artifacts"),
+            scratch_dir: root.join("scratch"),
+            logs_dir: root.join("logs"),
+        };
+        (dir, m)
+    }
+
+    /// Until now the jail had a wall-clock budget and nothing else, so one
+    /// command could ask for the whole box's memory and take the runner (and
+    /// every other workspace on it) down with it (F1, 30-11). 64 MiB of cap
+    /// against 256 MiB asked: small on purpose, so a loaded machine cannot be
+    /// blamed for the result.
+    #[test]
+    fn a_command_over_its_memory_cap_dies_and_the_jail_keeps_working() {
+        if !bubblewrap_supported() {
+            eprintln!("skip: no bwrap");
+            return;
+        }
+        if !crate::cgroup::available() {
+            eprintln!(
+                "skip: this machine does not let the runner create a capped cgroup — \
+                 the memory cap is NOT checked here (no green for nothing)"
+            );
+            return;
+        }
+        let (dir, m) = jail_fixture();
+        let scratch = dir.path().join("scratch");
+        let limits = ExecLimits {
+            memory_bytes: Some(64 * 1024 * 1024),
+            pids: Some(64),
+        };
+        let alloc = "python3 -c \"x = bytearray(256 * 1024 * 1024); x[0] = 1\"";
+        let out = run_with_limits(&m, "general", alloc, &scratch, 30, limits).unwrap();
+        assert_eq!(
+            out.memory_cap_bytes,
+            Some(64 * 1024 * 1024),
+            "the cap must be in force or the test proves nothing"
+        );
+        assert_eq!(
+            out.limit_hit,
+            Some(LimitHit::Memory),
+            "exit {:?}, stderr: {}",
+            out.exit_code,
+            out.stderr
+        );
+        // The jail survives the death: the next command runs and answers.
+        let again = run_with_limits(&m, "general", "echo la jaula vive", &scratch, 30, limits)
+            .unwrap();
+        assert_eq!(again.exit_code, Some(0), "stderr: {}", again.stderr);
+        assert!(again.stdout.contains("la jaula vive"));
+        assert_eq!(again.limit_hit, None);
+    }
+
+    /// A fork bomb inside the jail is cut at the process cap instead of
+    /// starving the runner — and, like the memory cap, it leaves the jail
+    /// usable.
+    #[test]
+    fn a_process_bomb_is_cut_and_the_jail_keeps_working() {
+        if !bubblewrap_supported() {
+            eprintln!("skip: no bwrap");
+            return;
+        }
+        if !crate::cgroup::available() {
+            eprintln!(
+                "skip: this machine does not let the runner create a capped cgroup — \
+                 the process cap is NOT checked here (no green for nothing)"
+            );
+            return;
+        }
+        let (dir, m) = jail_fixture();
+        let scratch = dir.path().join("scratch");
+        let limits = ExecLimits {
+            memory_bytes: Some(64 * 1024 * 1024),
+            pids: Some(24),
+        };
+        // 300 sleeps at once, 24 allowed: the forks past the cap are refused.
+        let bomb = "for i in $(seq 1 300); do sleep 5 & done; wait";
+        let out = run_with_limits(&m, "general", bomb, &scratch, 60, limits).unwrap();
+        assert_eq!(out.process_cap, Some(24));
+        assert_eq!(
+            out.limit_hit,
+            Some(LimitHit::Processes),
+            "exit {:?}, stderr: {}",
+            out.exit_code,
+            out.stderr
+        );
+        let again = run_with_limits(&m, "general", "echo la jaula vive", &scratch, 30, limits)
+            .unwrap();
+        assert_eq!(again.exit_code, Some(0), "stderr: {}", again.stderr);
+        assert!(again.stdout.contains("la jaula vive"));
+    }
+
+    /// The operator's knobs: unset keeps a prudent default, `0` lifts a cap on
+    /// purpose, and garbage is not a way to lift it.
+    #[test]
+    fn the_operator_sets_both_caps_and_zero_lifts_them() {
+        let defaults = ExecLimits {
+            memory_bytes: Some(DEFAULT_EXEC_MEMORY_BYTES),
+            pids: Some(DEFAULT_EXEC_MAX_PROCS),
+        };
+        assert_eq!(ExecLimits::from_raw(None, None), defaults);
+        assert_eq!(ExecLimits::from_raw(Some(" "), Some("")), defaults);
+        assert_eq!(
+            ExecLimits::from_raw(Some("64"), Some("32")),
+            ExecLimits {
+                memory_bytes: Some(64 * 1024 * 1024),
+                pids: Some(32),
+            }
+        );
+        assert_eq!(
+            ExecLimits::from_raw(Some("0"), Some("0")),
+            ExecLimits {
+                memory_bytes: None,
+                pids: None,
+            }
+        );
+        // Unreadable asks for the default, not for everything.
+        assert_eq!(ExecLimits::from_raw(Some("lots"), Some("-1")), defaults);
     }
 }

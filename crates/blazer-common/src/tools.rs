@@ -4441,6 +4441,30 @@ pub fn timeout_error_message(tool: &str, timeout_ms: u64) -> String {
     )
 }
 
+/// Error message for a command the jail's memory cap killed: says how much it
+/// had and what to do about it. `cap_bytes` is the cap the runner applied, so
+/// the number the model reads is the number that killed it (F1, 30-11).
+pub fn memory_cap_error_message(tool: &str, cap_bytes: u64) -> String {
+    format!(
+        "{tool} went over its memory cap and was killed: it asked for more than \
+         {} MiB, which is what this sandbox gives one command at a time. The jail \
+         is still alive and nothing else was affected. Run it in smaller pieces, \
+         or with less parallelism (a `cargo build -j2`, a single-threaded step).",
+        cap_bytes / (1024 * 1024)
+    )
+}
+
+/// Error message for a command the jail's process cap cut: a fork bomb, a
+/// runaway server, a `-j` nobody bounded.
+pub fn process_cap_error_message(tool: &str, cap: u64) -> String {
+    format!(
+        "{tool} went over its process cap and its extra forks were refused: it tried \
+         to run more than {cap} processes at once, which is what this sandbox allows \
+         one command. The jail is still alive. Lower the number of workers \
+         (a `-j`, `--max-workers`, a pool size) or run the command in steps."
+    )
+}
+
 /// Default cap on how many PDF pages a single `render_pdf_pages` call may render,
 /// so a request can't dump a 100-page PDF as images.
 pub const MAX_RENDER_PDF_PAGES: usize = 20;
@@ -4794,6 +4818,27 @@ mod tests {
             msg.contains("background"),
             "reminds about background: {msg}"
         );
+    }
+
+    /// A command killed by the jail's memory cap has to hear which cap and how
+    /// much, in MiB — the unit the report and the operator's knob use — and
+    /// that retrying the same thing will not help (F1, 30-11).
+    #[test]
+    fn the_memory_cap_error_names_the_cap_in_mib() {
+        let msg = memory_cap_error_message("workspace_exec", 2 * 1024 * 1024 * 1024);
+        assert!(msg.contains("workspace_exec"), "{msg}");
+        assert!(msg.contains("2048 MiB"), "the cap is stated: {msg}");
+        assert!(msg.contains("killed"), "{msg}");
+        assert!(msg.contains("still alive"), "says the jail survived: {msg}");
+        assert!(msg.contains("-j2"), "says how to fit: {msg}");
+    }
+
+    #[test]
+    fn the_process_cap_error_names_the_cap_and_the_way_out() {
+        let msg = process_cap_error_message("workspace_exec", 512);
+        assert!(msg.contains("512 processes"), "the cap is stated: {msg}");
+        assert!(msg.contains("still alive"), "{msg}");
+        assert!(msg.contains("workers"), "says how to fit: {msg}");
     }
 
     #[test]
