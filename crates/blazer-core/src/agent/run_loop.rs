@@ -15,6 +15,23 @@ use crate::skill_proposals::SkillProposals;
 /// rest of the transcript is not translated either.
 pub(crate) const STOPPED_TURN_MARKER: &str = "[La persona paró la respuesta aquí.]";
 
+/// What a turn cut by a provider error ends with, after whatever it had said.
+///
+/// The turn ends with an error on screen and — until this mark — nothing in the
+/// session: reopening it showed a user message with no answer and no sign that
+/// an answer had begun (PENDIENTES 21-11).
+pub(crate) const PROVIDER_CUT_MARK: &str = "_[Turno cortado: el proveedor falló.]_";
+
+/// What a turn that spent all of its output thinking ends with. It used to
+/// leave an EMPTY assistant message on disk, which reads as a turn that said
+/// nothing rather than one that was cut.
+pub(crate) const OUTPUT_LIMIT_CUT_MARK: &str = "_[Turno cortado: se agotó la salida.]_";
+
+/// How much of a reply the loop detector cut is kept in the transcript. The
+/// first lines are the evidence (they are what repeats); the rest is the same
+/// line again, and copying thousands of them is what the brake exists to avoid.
+const DEGENERATE_KEPT_CHARS: usize = 4_000;
+
 /// Whether a finished call failed. Every branch above turns a tool's `Err`
 /// into "Error: …" text for the model; reporting those as success painted a
 /// green ✓ on calls that did nothing (2026-10-26: nine edit_file calls in a
@@ -389,6 +406,49 @@ fn approved_call(
 }
 
 impl Agent {
+    /// Write down what a cut turn managed to say, plus the mark that says why
+    /// it stopped there.
+    ///
+    /// Appended, never in place of the text: the stop mark is the LAST thing in
+    /// the turn and the bytes before it are the cached prefix. It goes into the
+    /// transcript and into the history (as the cancelled turn does), because
+    /// the next turn — in this process or after a reload — replays exactly what
+    /// the history holds.
+    fn persist_cut_turn(
+        &mut self,
+        said: &str,
+        thinking: &str,
+        mark: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) {
+        // A provider that failed before a single byte arrived has nothing to
+        // save: the person already got the error and inventing an assistant
+        // turn would say the model spoke.
+        if said.trim().is_empty() && thinking.trim().is_empty() {
+            return;
+        }
+        let visible = strip_model_internal_blocks(said);
+        let content = match visible.trim() {
+            "" => mark.to_string(),
+            text => format!("{text}\n\n{mark}"),
+        };
+        let thinking_opt = (!thinking.trim().is_empty()).then(|| thinking.to_string());
+        let _ = self.append_session_entry(&SessionEntry::Assistant {
+            content: content.clone(),
+            thinking: thinking_opt.clone(),
+            ts: now_ts(),
+            input_tokens: (input_tokens > 0).then_some(input_tokens),
+            output_tokens: (output_tokens > 0).then_some(output_tokens),
+            model: self.model_name.clone(),
+            provider: self.provider_id.clone(),
+            kind: None,
+        });
+        let mut said = ChatMessage::text("assistant", content);
+        said.thinking = thinking_opt;
+        self.push_turn_message(said);
+    }
+
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
         let loop_started = std::time::Instant::now();
         let max_iter = self.config.max_iterations;
@@ -1653,6 +1713,17 @@ impl Agent {
                                 continue 'turn;
                             }
                             self.host_rx = host_rx;
+                            // What it had said before it died stays in the
+                            // session, with a line saying the provider cut it:
+                            // without it the transcript showed a question and
+                            // no answer at all (PENDIENTES 21-11).
+                            self.persist_cut_turn(
+                                &full_response,
+                                &full_thinking,
+                                PROVIDER_CUT_MARK,
+                                last_call_input_tokens,
+                                last_call_output_tokens,
+                            );
                             // A class the prompt cannot fix carries what to do:
                             // an exhausted balance is topped up or left, a 429
                             // that outlived its retries names the wait the
@@ -1893,9 +1964,23 @@ impl Agent {
                             {} intentos.]_",
                             MAX_DEGENERATE_RETRIES
                         );
+                        // The repetition itself is the evidence somebody reads
+                        // to tell a loop from a long chain of thought, so the
+                        // start of it is kept (the note says what the rest was)
+                        // instead of throwing every line away.
+                        let kept: String = strip_model_internal_blocks(&full_response)
+                            .trim()
+                            .chars()
+                            .take(DEGENERATE_KEPT_CHARS)
+                            .collect();
+                        let content = if kept.is_empty() {
+                            msg.clone()
+                        } else {
+                            format!("{kept}\n\n{msg}")
+                        };
                         let ts = now_ts();
                         let _ = self.append_session_entry(&SessionEntry::Assistant {
-                            content: msg.clone(),
+                            content: content.clone(),
                             thinking: None,
                             ts,
                             input_tokens: (last_call_input_tokens > 0)
@@ -1906,6 +1991,7 @@ impl Agent {
                             provider: self.provider_id.clone(),
                             kind: None,
                         });
+                        self.push_turn_message(ChatMessage::text("assistant", &content));
                         let _ = self
                             .event_tx
                             .send(AgentMessage::Error {
@@ -2109,8 +2195,20 @@ impl Agent {
                 record.kept_calls = effective_native_calls.len();
                 record.continues = !tool_calls.is_empty() || will_continue_after_truncation;
                 record.write();
+                // All the output went to reasoning and the limit cut it: the
+                // content was empty, so the transcript showed a blank bubble
+                // and could not tell this from a turn that said nothing. The
+                // mark goes in the transcript only — the history keeps exactly
+                // what the model wrote, which is what a continuation needs.
+                let transcript_response = if canonical_response.trim().is_empty()
+                    && last_finish_reason.as_deref() == Some("length")
+                {
+                    OUTPUT_LIMIT_CUT_MARK.to_string()
+                } else {
+                    canonical_response.clone()
+                };
                 let _ = self.append_session_entry(&SessionEntry::Assistant {
-                    content: canonical_response.clone(),
+                    content: transcript_response,
                     thinking: thinking_opt.clone(),
                     ts,
                     input_tokens: (last_call_input_tokens > 0).then_some(last_call_input_tokens),
@@ -18161,6 +18259,271 @@ mod plan_children_tests {
         assert!(
             result.contains("plan mode"),
             "and the spawn result says its children are read-only: {result}"
+        );
+    }
+}
+
+// =============================================================================
+// A turn that is cut — by the provider, by the output limit, by the loop
+// detector — must leave a trace in the session: what arrived, plus a short mark
+// of why it stopped there. Without it, reopening the session showed an empty
+// bubble and nobody could tell a loop from a long chain of thought
+// (PENDIENTES 21-11).
+// =============================================================================
+#[cfg(test)]
+mod failed_turn_tests {
+    /// The tags the client brackets a trace with, built from pieces so no
+    /// writer can quietly eat the literal pair.
+    const THINK_OPEN: &str = concat!("<", "think", ">");
+    const THINK_CLOSE: &str = concat!("<", "/think", ">");
+    use super::native_loop_tests::{done, ScriptedProvider};
+    use super::*;
+    use crate::session::SessionEntry;
+    use crate::test_support::blazer_home_guard;
+    use blazer_common::llm::StreamEvent;
+
+    /// Written out here as the transcript has it, not taken from the constant,
+    /// which would test itself.
+    const PROVIDER_MARK: &str = "_[Turno cortado: el proveedor falló.]_";
+    const OUTPUT_LIMIT_MARK: &str = "_[Turno cortado: se agotó la salida.]_";
+
+    fn assistant_contents(entries: &[SessionEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::Assistant { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn length_cut(tokens_predicted: usize) -> StreamEvent {
+        StreamEvent::Done {
+            tokens_predicted,
+            tokens_evaluated: 12,
+            duration_ms: 5,
+            finish_reason: Some("length".into()),
+        }
+    }
+
+    /// A provider that answers with some text and then dies is the ordinary
+    /// mid-turn failure. Today the turn ends with the error in the UI and
+    /// nothing in the session, so reopening it shows a user message with no
+    /// answer at all and no sign that an answer had begun.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_the_provider_kills_mid_answer_keeps_what_it_had_said() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "El plan era revisar la caché".into(),
+            },
+            StreamEvent::Token {
+                content: " antes de tocar el índice.".into(),
+            },
+            StreamEvent::Error {
+                message: "HTTP 401 (authentication failed): invalid api key".into(),
+            },
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("provider-cut".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("¿y el plan?".into(), vec![])
+            .await
+            .expect("a failed turn is not an Err");
+
+        let persisted = assistant_contents(&agent.session.load().expect("session loads"));
+        let last = persisted.last().cloned().unwrap_or_default();
+        assert!(
+            last.starts_with("El plan era revisar la caché antes de tocar el índice."),
+            "what arrived is in the transcript: {last:?}"
+        );
+        assert!(
+            last.trim_end().ends_with(PROVIDER_MARK),
+            "and the turn says why it stopped there: {last:?}"
+        );
+    }
+
+    /// The loop detector cuts the call, and after its retries the turn ends.
+    /// Everything the model wrote was thrown away: the session kept a note
+    /// saying it had repeated itself, but not one line of the repetition — so
+    /// nobody could check what kind of loop it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_the_loop_detector_stops_keeps_the_lines_it_repeated() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let repeated: String = (0..60).map(|_| "marco 10:00\n").collect();
+        // MAX_DEGENERATE_RETRIES is 2: two retries, then the turn ends.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::Token {
+                content: repeated.clone(),
+            }],
+            vec![StreamEvent::Token {
+                content: repeated.clone(),
+            }],
+            vec![StreamEvent::Token {
+                content: repeated.clone(),
+            }],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("loop-cut".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("¿qué hora es?".into(), vec![])
+            .await
+            .expect("a stopped loop is not an Err");
+
+        let persisted = assistant_contents(&agent.session.load().expect("session loads"));
+        let last = persisted.last().cloned().unwrap_or_default();
+        assert!(
+            last.contains("marco 10:00"),
+            "the repetition is kept, so the loop can be read: {last:?}"
+        );
+        assert!(
+            last.contains("repitió"),
+            "and the note says why the turn ended: {last:?}"
+        );
+    }
+
+    /// All the output went into reasoning and the limit cut it: the turn left
+    /// an EMPTY assistant message on disk, and the nudge that follows wrote
+    /// another one. Reopening the session showed blank bubbles, which say
+    /// neither what was thought nor that the output ran out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_that_spent_the_output_thinking_says_it_was_cut() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: format!(
+                        "{THINK_OPEN} Pensando en el problema, paso a paso: 17 por 20 \
+                         son 340, más 17 por 3 son 51.{THINK_CLOSE}"
+                    ),
+                },
+                length_cut(900),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "17 × 23 = 391.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("output-limit-cut".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("piénsalo bien".into(), vec![])
+            .await
+            .expect("a cut turn is not an Err");
+
+        let persisted = assistant_contents(&agent.session.load().expect("session loads"));
+        assert_eq!(
+            persisted.first().map(|content| content.trim()),
+            Some(OUTPUT_LIMIT_MARK),
+            "the cut stub is what the transcript shows: {persisted:?}"
+        );
+    }
+
+    /// Guard: an ordinary turn carries no mark, and a truncated one with visible
+    /// text keeps exactly what it said (with no mark glued on: it continues in
+    /// the next message).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_normal_turn_carries_no_mark() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "La respuesta es 42.".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("plain-turn".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("¿la respuesta?".into(), vec![])
+            .await
+            .expect("a normal turn is not an Err");
+
+        let persisted = assistant_contents(&agent.session.load().expect("session loads"));
+        assert_eq!(
+            persisted.last().map(String::as_str),
+            Some("La respuesta es 42."),
+            "a turn that ends on its own carries no mark"
+        );
+    }
+
+    /// A provider that fails before a single byte arrived has no turn to keep:
+    /// the person already has the error on screen, and the mark alone would put
+    /// host words in the model's mouth, replayed as if it had spoken them. The
+    /// mark of batch 9 is the opposite case and stays: there the person stops
+    /// mid-conversation and the model must know the answer was cut.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_provider_cut_before_a_byte_leaves_no_assistant_turn() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![StreamEvent::Error {
+            message: "HTTP 401 (authentication failed): invalid api key".into(),
+        }]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("provider-cut-empty".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("¿hay alguien?".into(), vec![])
+            .await
+            .expect("a failed turn is not an Err");
+
+        let persisted = assistant_contents(&agent.session.load().expect("session loads"));
+        assert!(
+            persisted.is_empty(),
+            "nothing arrived, so nothing is saved: {persisted:?}"
+        );
+        assert!(
+            agent.history.iter().all(|message| message.role != "assistant"),
+            "and the model is not told it said anything: {:?}",
+            agent
+                .history
+                .iter()
+                .map(|message| message.role.clone())
+                .collect::<Vec<_>>()
         );
     }
 }
