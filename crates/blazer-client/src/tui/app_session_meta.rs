@@ -222,6 +222,17 @@ impl App {
         Some(project_dir)
     }
 
+    /// The same config folder for a project named by its path, so a session
+    /// opened from another folder keeps its metadata there. The folder is still
+    /// named after the project (not its workspace id): an existing
+    /// installation keeps finding what it wrote.
+    pub(super) fn project_config_dir_in(workspace: &Path) -> Option<std::path::PathBuf> {
+        let base = dirs::config_dir()?.join("blazer");
+        let project_dir = base.join(workspace.file_name()?.to_string_lossy().to_string());
+        std::fs::create_dir_all(&project_dir).ok()?;
+        Some(project_dir)
+    }
+
     pub(super) fn project_sessions_dir() -> Option<PathBuf> {
         let dir = Self::project_config_dir()?.join("sessions");
         std::fs::create_dir_all(&dir).ok()?;
@@ -232,8 +243,14 @@ impl App {
         Some(Self::project_config_dir()?.join("current_session.json"))
     }
 
-    pub(super) fn project_session_history_path(session_id: &str) -> Option<PathBuf> {
-        Some(Self::project_sessions_dir()?.join(format!("{}.json", session_id)))
+    /// The metadata mirror of a session that lives in `workspace`.
+    pub(super) fn project_session_history_path_in(
+        workspace: &Path,
+        session_id: &str,
+    ) -> Option<PathBuf> {
+        let dir = Self::project_config_dir_in(workspace)?.join("sessions");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir.join(format!("{}.json", session_id)))
     }
 
     pub(super) fn sync_session_metadata(&mut self) {

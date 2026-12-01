@@ -486,11 +486,27 @@ impl App {
         entry: &SessionIndexEntry,
         sessions_dir: &std::path::Path,
     ) -> anyhow::Result<String> {
-        let (session, mut messages) = if let Some((session, messages)) =
-            load_local_protocol_session(sessions_dir, &entry.id)?
-        {
+        // The project this session belongs to, worked out before anything is
+        // inserted: the metadata mirror is read from there, and the panel keeps
+        // writing there, instead of both following the folder this process was
+        // launched in.
+        let from_disk = load_local_protocol_session(sessions_dir, &entry.id)?;
+        let session_workspace = entry
+            .project_dir
+            .clone()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                from_disk
+                    .as_ref()
+                    .map(|(session, _)| std::path::PathBuf::from(session.workspace.trim()))
+                    .filter(|dir| dir.is_dir())
+            })
+            .unwrap_or_else(Self::current_workspace_dir);
+        let (session, mut messages) = if let Some((session, messages)) = from_disk {
             (session, messages)
-        } else if let Some(history_messages) = Self::load_session_history_messages(&entry.id) {
+        } else if let Some(history_messages) =
+            Self::load_session_history_messages_in(&session_workspace, &entry.id)
+        {
             let now = chrono::Utc::now();
             (
                 Session {
@@ -537,7 +553,9 @@ impl App {
             );
         };
 
-        if let Some(history_messages) = Self::load_session_history_messages(&entry.id) {
+        if let Some(history_messages) =
+            Self::load_session_history_messages_in(&session_workspace, &entry.id)
+        {
             if history_messages.len() > messages.len() {
                 messages = history_messages;
             }
@@ -581,6 +599,11 @@ impl App {
             // session stays untouched in its own slot.
             let mut state = session_state::TuiSessionState::new(entry.id.clone());
             state.mode = session.mode.clone();
+            // Where this panel's turns are written. A session opened from
+            // another project's folder keeps writing there: the folder this
+            // process was launched in already has its own conversations.
+            state.store_dir = Some(sessions_dir.to_path_buf());
+            state.workspace_dir = Some(session_workspace.clone());
             // The transcript is authoritative; the index is the mirror a
             // session downloaded from an older server may be missing.
             let stored = blazer_core::load_session_model_pair_in_dir(sessions_dir, &entry.id);
@@ -672,8 +695,12 @@ impl App {
         Ok(loaded_message)
     }
 
-    pub(super) fn load_session_history_messages(session_id: &str) -> Option<Vec<ChatMessage>> {
-        let history_path = Self::project_session_history_path(session_id)?;
+    /// The same mirror, for a session that lives in `workspace`.
+    pub(super) fn load_session_history_messages_in(
+        workspace: &std::path::Path,
+        session_id: &str,
+    ) -> Option<Vec<ChatMessage>> {
+        let history_path = Self::project_session_history_path_in(workspace, session_id)?;
         let raw = std::fs::read_to_string(history_path).ok()?;
         serde_json::from_str::<Vec<ChatMessage>>(&raw).ok()
     }

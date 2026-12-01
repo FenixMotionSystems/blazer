@@ -1072,6 +1072,32 @@ impl App {
         blazer_core::blazer_sessions_dir_for_project(workspace_dir)
     }
 
+    /// The folder the focused session's turn belongs to.
+    ///
+    /// The selector and `--resume` look in every known project, so the session
+    /// on screen may belong to a folder that is not this one. Its memory, its
+    /// `AGENTS.md` and its hooks come from there, the way they did when the
+    /// session was created.
+    pub(super) fn session_workspace_dir(&self) -> PathBuf {
+        let local = Self::current_workspace_dir();
+        self.active_session()
+            .and_then(|state| state.workspace_dir.clone())
+            .filter(|dir| dir != &local && dir.is_dir())
+            .unwrap_or(local)
+    }
+
+    /// The session store that holds the focused session.
+    ///
+    /// The folder the panel was opened from, not the one this process started
+    /// in: writing a resumed session's turn under the launch folder split one
+    /// conversation into two JSONLs.
+    pub(super) fn session_store_dir(&self) -> PathBuf {
+        self.active_session()
+            .and_then(|state| state.store_dir.clone())
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| Self::sessions_dir_for_workspace(&self.session_workspace_dir()))
+    }
+
     pub(super) fn all_known_session_dirs() -> Vec<PathBuf> {
         let mut dirs = vec![Self::local_sessions_dir()];
         let workspaces = blazer_core::blazer_workspaces_dir();
@@ -1949,7 +1975,7 @@ impl App {
         // server's answer changes with `providers.json` or
         // `set-model-tool-mode`, and a cache read at boot never saw it.
         let tool_mode = self.tool_mode_for_turn(&connection_mode, &llm.model);
-        let workspace_dir = Self::current_workspace_dir();
+        let workspace_dir = self.session_workspace_dir();
         let mode_str = self
             .active_session()
             .map_or("chat".to_string(), |s| s.mode.clone());
@@ -2008,7 +2034,7 @@ impl App {
             .then(|| self.server_api_token_snapshot())
             .flatten();
 
-        let session_store_dir = Self::sessions_dir_for_workspace(&workspace_dir);
+        let session_store_dir = self.session_store_dir();
         let vision_configured =
             Self::task_binding(&self.connection_snapshot, TaskSlot::Vision).is_some();
         let local_host_manifest = build_local_host_manifest(
