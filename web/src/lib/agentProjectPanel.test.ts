@@ -173,3 +173,20 @@ describe('defaultAgentTab', () => {
       .toEqual({ kind: 'project' });
   });
 });
+
+describe('the fields the form does and does not edit (DA3, task 4)', () => {
+  test('the form no longer offers mcp', () => {
+    // P12: an agent's `mcp` list was saved and read by nobody. The form stopped
+    // offering it, and the server keeps whatever the file already carries.
+    expect(PANEL_SOURCE).not.toContain('mcp:');
+  });
+
+  test('the form shows the step ceiling and the draft can set it', () => {
+    // «Máx. pasos» was saved and never applied; it is applied now, so it is
+    // editable. The draft calls it `max_steps`, the agent file calls it
+    // `max_iterations`: the translation lives in the frame handler.
+    expect(PANEL_SOURCE).toContain('Máx. pasos');
+    expect(PANEL_SOURCE).toContain('draft.max_steps');
+    expect(PANEL_SOURCE).toContain('max_iterations');
+  });
+});

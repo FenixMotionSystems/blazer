@@ -4437,6 +4437,15 @@ async fn handle_client_message(
                     builder = builder.permission_mode(agent.permission_mode.clone());
                 }
                 builder = builder.profile_generation_override(agent.generation.clone());
+                // P12: «Máx. pasos» was saved and never applied. The agent's own
+                // ceiling now reaches the loop, after the mode's profile so the
+                // agent's file is what wins. Two numbers from one: the batch cap
+                // (what the builder always offered) and the turn's own ceiling,
+                // which is the one that can keep the promise, because the batch
+                // cap is refilled by the outer loop while the context has room.
+                if let Some(steps) = agentes::agent_step_ceiling(Some(agent)) {
+                    builder = builder.max_iterations(steps).turn_call_ceiling(Some(steps));
+                }
             }
             // Applied after the agent profile so the turn wins: effort used to be
             // a property of the model shared by every surface, which meant the

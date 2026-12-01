@@ -401,6 +401,13 @@ pub fn manual_patch_from_form(body: &serde_json::Value) -> serde_json::Value {
     copy("recommended_model", "recommended_model", &mut patch);
     copy("tools_blocked", "tools_blocked", &mut patch);
     copy("conversation_starters", "conversation_starters", &mut patch);
+    // The form keeps the file's name for the step ceiling (`max_iterations` in
+    // a saved agent); the draft calls it `max_steps`, which is what the person
+    // reads. Both spellings are accepted here, for the same reason
+    // `system_prompt` is: the form is the one who decides.
+    if let Some(steps) = body.get("max_steps").or_else(|| body.get("max_iterations")) {
+        patch.insert("max_steps".to_string(), steps.clone());
+    }
     if let Some(instructions) = body.get("instructions").or_else(|| body.get("system_prompt")) {
         patch.insert("instructions".to_string(), instructions.clone());
     }
@@ -427,6 +434,9 @@ fn touched_fields(before: &Draft, after: &Draft) -> Vec<&'static str> {
     }
     if before.conversation_starters != after.conversation_starters {
         touched.push("conversation_starters");
+    }
+    if before.max_steps != after.max_steps {
+        touched.push("max_steps");
     }
     touched
 }

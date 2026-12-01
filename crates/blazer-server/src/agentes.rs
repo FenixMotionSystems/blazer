@@ -410,6 +410,39 @@ pub fn list_project_agents(project_dir: &Path) -> Vec<AgentSummary> {
     out
 }
 
+/// The step ceiling a turn with this agent runs under (P12).
+///
+/// `max_iterations` was saved in the file and read by nobody: the builder had
+/// the knob and the server never turned it. `None` means "whatever the profile
+/// says", which is what every agent had before, so an agent that never set one
+/// keeps behaving exactly as it did. A zero is not a ceiling: it is a form left
+/// half-filled, and an agent that cannot take a single step is a bug, not a
+/// setting.
+pub fn agent_step_ceiling(agent: Option<&AgentDefinition>) -> Option<usize> {
+    agent
+        .and_then(|agent| agent.max_iterations)
+        .filter(|steps| *steps > 0)
+}
+
+/// What the «Configurar» form does not edit survives a save.
+///
+/// The form stopped offering `mcp` in DA3 (`builder` never read an agent's MCP
+/// list, and a field nobody applies is what P12 is about). An agent file may
+/// still carry a list somebody wrote by hand, and the form sends no `mcp` at
+/// all: "the form did not mention it" must not mean "delete it". Anything the
+/// incoming save does say is kept as it comes.
+pub fn preserve_unedited_fields(
+    mut incoming: AgentDefinition,
+    existing: Option<&AgentDefinition>,
+) -> AgentDefinition {
+    if let Some(existing) = existing {
+        if incoming.mcp.is_empty() && !existing.mcp.is_empty() {
+            incoming.mcp = existing.mcp.clone();
+        }
+    }
+    incoming
+}
+
 /// Resolves one agent by slug. `None` or `Some("default")` reads the legacy
 /// `agent.md`; any other slug reads `agents/<slug>.md`.
 pub fn load_project_agent_by_slug(
@@ -2252,5 +2285,86 @@ mod tests {
         );
         // Simulate the guard: empty name + empty prompt → skip
         assert!(def.name.trim().is_empty() && def.system_prompt.trim().is_empty());
+    }
+
+    /// DA3, task 4 (P12). «Máx. pasos» was saved and read by nobody: the
+    /// builder had the knob and the server never turned it. The turn reads the
+    /// ceiling from here, so an agent that never set one keeps its profile's.
+    #[test]
+    fn the_step_ceiling_of_a_turn_comes_from_the_agents_own_file() {
+        let with_steps = |steps: Option<usize>| AgentDefinition {
+            name: "Traductor".into(),
+            description: String::new(),
+            system_prompt: "You translate.".into(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: steps,
+            generation: GenerationConfig::default(),
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+        };
+        assert_eq!(agent_step_ceiling(Some(&with_steps(Some(3)))), Some(3));
+        // No agent, no ceiling of its own, or a zero left in a half-filled file:
+        // the profile decides, which is what every agent did before.
+        assert_eq!(agent_step_ceiling(None), None);
+        assert_eq!(agent_step_ceiling(Some(&with_steps(None))), None);
+        assert_eq!(agent_step_ceiling(Some(&with_steps(Some(0)))), None);
+    }
+
+    /// DA3, task 4: `mcp` leaves the «Configurar» form. The form sends no such
+    /// field, and a save must not read that silence as "delete the list": an
+    /// agent file with MCP servers written by hand keeps them.
+    #[test]
+    fn a_save_from_the_form_does_not_wipe_the_mcp_list_the_form_no_longer_shows() {
+        let dir = tempdir().unwrap();
+        let mut stored = AgentDefinition {
+            name: "Traductor".into(),
+            description: "Traduce notas.".into(),
+            system_prompt: "You translate.".into(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: None,
+            generation: GenerationConfig::default(),
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec!["filesystem".to_string()],
+        };
+        save_project_agent_by_slug(dir.path(), "traductor", &stored).unwrap();
+
+        // What the panel sends now: the fields it shows, and no mcp at all.
+        let from_the_form = AgentDefinition {
+            name: "Traductora".into(),
+            mcp: vec![],
+            ..stored.clone()
+        };
+        let existing = load_project_agent_by_slug(dir.path(), Some("traductor"));
+        let saved = preserve_unedited_fields(from_the_form, existing.as_ref());
+        save_project_agent_by_slug(dir.path(), "traductor", &saved).unwrap();
+
+        let back = load_project_agent_by_slug(dir.path(), Some("traductor")).unwrap();
+        assert_eq!(back.name, "Traductora", "the form's edit landed");
+        assert_eq!(
+            back.mcp,
+            vec!["filesystem".to_string()],
+            "a field the form does not edit must survive a save"
+        );
+
+        // The control: a save that does name MCP servers replaces the list. It
+        // is silence that is preserved, not the field itself.
+        stored.mcp = vec!["github".to_string()];
+        let replaced = preserve_unedited_fields(stored, Some(&back));
+        assert_eq!(replaced.mcp, vec!["github".to_string()]);
+        // And an agent that never had any has none to keep.
+        let empty = preserve_unedited_fields(
+            AgentDefinition {
+                mcp: vec![],
+                ..back.clone()
+            },
+            None,
+        );
+        assert!(empty.mcp.is_empty());
     }
 }

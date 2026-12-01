@@ -23,7 +23,10 @@
     tools_blocked: string[];
     conversation_starters: string[];
     knowledge: string[];
-    mcp: string[];
+    // No `mcp`: the form stopped offering it in DA3 (nothing read an agent's
+    // MCP list, and a field nobody applies is what P12 is about). The file may
+    // still carry one and the server keeps it across a save; this form just
+    // does not pretend to edit it.
     generation: { temperature: number | null; enable_thinking: boolean | null };
   }
 
@@ -65,7 +68,6 @@
       tools_blocked: [],
       conversation_starters: [],
       knowledge: [],
-      mcp: [],
       generation: { temperature: null, enable_thinking: null },
     };
   }
@@ -100,6 +102,11 @@
       conversation_starters: Array.isArray(draft.conversation_starters)
         ? draft.conversation_starters.filter((t: any) => typeof t === 'string')
         : [],
+      // The draft calls it `max_steps`, the agent file `max_iterations`: one
+      // translation, here, next to the one for the instructions (DA3, task 4).
+      max_iterations: typeof draft.max_steps === 'number' && draft.max_steps > 0
+        ? draft.max_steps
+        : null,
     };
     form = next;
     dirty = true;
@@ -805,6 +812,26 @@
 
             <label class="field-label">Modelo recomendado
               <input type="text" bind:value={form.recommended_model} oninput={markDirty} placeholder="El usuario elige (por defecto)" />
+            </label>
+
+            <label class="field-label">Máx. pasos
+              <!-- P12: the field was saved and never applied. It is applied now
+                   (`builder.max_iterations`), so it is editable — and empty
+                   means "the profile's own ceiling", which is what every agent
+                   had before. -->
+              <input
+                type="number"
+                min="1"
+                max="200"
+                value={form.max_iterations ?? ''}
+                oninput={(e) => {
+                  const raw = (e.currentTarget as HTMLInputElement).value.trim();
+                  const parsed = Number.parseInt(raw, 10);
+                  form.max_iterations = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+                  markDirty();
+                }}
+                placeholder="El del perfil"
+              />
             </label>
 
             <div class="field-label">

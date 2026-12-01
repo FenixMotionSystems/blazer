@@ -25,17 +25,19 @@ use serde_json::{Map, Value};
 /// silence: a model that writes `knowledge` must be told the field is gone, not
 /// believe it was saved.
 ///
-/// The list is the form's, not the file format's: `max_iterations`, `mcp`,
-/// permissions and temperature exist in a saved agent but the «Configurar» form
-/// does not edit them yet, and a draft field nobody applies is the thing this
-/// whole design retires (P12). They arrive with the lot that applies them.
-pub const FIELDS: [&str; 6] = [
+/// `max_steps` joined in DA3, with the lot that applies it: an agent with a step
+/// ceiling is a thing the agent loop now honours (`builder.max_iterations`), so
+/// the designer may set it. `mcp`, permissions and temperature still exist in a
+/// saved agent and are still not editable here: nothing applies them from this
+/// form, and a field nobody applies is what this design retires (P12).
+pub const FIELDS: [&str; 7] = [
     "name",
     "description",
     "instructions",
     "recommended_model",
     "tools_blocked",
     "conversation_starters",
+    "max_steps",
 ];
 
 /// One draft, as the panel and the designer both see it.
@@ -48,6 +50,9 @@ pub struct Draft {
     pub recommended_model: Option<String>,
     pub tools_blocked: Vec<String>,
     pub conversation_starters: Vec<String>,
+    /// The most tool calls one message of this agent may take. `None` = the
+    /// profile's own ceiling, which is what every agent had before DA3.
+    pub max_steps: Option<usize>,
     /// Fields the person edited by hand since the designer last looked. The
     /// next turn tells the designer about them at the END of the user message,
     /// never in the system prompt (that would break the cache, which is the
@@ -91,6 +96,9 @@ impl Draft {
                 ),
             );
         }
+        if let Some(steps) = self.max_steps {
+            map.insert("max_steps".into(), Value::from(steps as u64));
+        }
         Value::Object(map)
     }
 
@@ -128,6 +136,11 @@ impl Draft {
             recommended_model: string("recommended_model"),
             tools_blocked: list("tools_blocked"),
             conversation_starters: list("conversation_starters"),
+            max_steps: value
+                .get("max_steps")
+                .and_then(Value::as_u64)
+                .filter(|steps| *steps > 0)
+                .map(|steps| steps as usize),
             manual_changes: list("manual_changes"),
         }
     }
@@ -139,6 +152,7 @@ impl Draft {
             && self.recommended_model.is_none()
             && self.tools_blocked.is_empty()
             && self.conversation_starters.is_empty()
+            && self.max_steps.is_none()
     }
 }
 
@@ -169,6 +183,7 @@ pub fn apply_patch(draft: &mut Draft, args: &Value) -> Result<Vec<&'static str>,
                 }
                 "mcp" => "MCP servers are not part of an agent",
                 "system_prompt" => "the field is called `instructions`",
+                "max_iterations" | "steps" => "the field is called `max_steps`",
                 _ => "it is not a field of an agent",
             };
             problems.push(format!("`{key}` was not saved: {hint}"));
@@ -227,6 +242,33 @@ pub fn apply_patch(draft: &mut Draft, args: &Value) -> Result<Vec<&'static str>,
     };
     take_list("tools_blocked", &mut draft.tools_blocked);
     take_list("conversation_starters", &mut draft.conversation_starters);
+
+    // A whole number of steps. Zero or `null` means "no ceiling of its own", the
+    // same value an agent that never set one has; a negative or fractional
+    // number is refused instead of rounded, because a step cap the model did not
+    // ask for is a bug that only shows up as a turn stopping early.
+    if let Some(value) = object.get("max_steps") {
+        if value.is_null() {
+            draft.max_steps = None;
+            changed.push("max_steps");
+        } else {
+            match value.as_u64() {
+                Some(steps) => {
+                    draft.max_steps = if steps == 0 {
+                        None
+                    } else {
+                        Some(steps as usize)
+                    };
+                    changed.push("max_steps");
+                }
+                None => problems.push(
+                    "`max_steps` was not saved: it needs a whole number of steps (0 or null = no \
+                     ceiling of its own)"
+                        .to_string(),
+                ),
+            }
+        }
+    }
 
     if problems.is_empty() {
         Ok(changed)

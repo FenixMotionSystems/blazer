@@ -392,6 +392,9 @@ impl Agent {
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
         let loop_started = std::time::Instant::now();
         let max_iter = self.config.max_iterations;
+        // The agent's own ceiling, in model calls for the whole turn. `None`
+        // leaves the turn to the batch cap above and the context budget.
+        let turn_ceiling = self.config.max_turn_calls;
 
         // A fresh per-turn control token: a pause cancels THIS turn only, and
         // the next turn starts with a new one. The lifetime token (`cancel`)
@@ -530,6 +533,35 @@ impl Agent {
                 if self.turn_pause_reason.is_some() || self.turn_aborted_by_lifetime {
                     let _ = self.set_state(AgentState::Idle).await;
                     return Ok(());
+                }
+                // The agent's own «Máx. pasos»: the turn closes here, saying so,
+                // instead of the batch cap quietly starting another batch.
+                if let Some(limit) = turn_ceiling {
+                    if call_index >= limit {
+                        let msg = format!(
+                            "_[Turno detenido: el agente tiene un tope de {limit} pasos. \
+                             Súbelo en «Máx. pasos» o escríbele para que siga.]_"
+                        );
+                        let ts = now_ts();
+                        let _ = self.append_session_entry(&SessionEntry::Assistant {
+                            content: msg.clone(),
+                            thinking: None,
+                            ts,
+                            input_tokens: (last_call_input_tokens > 0)
+                                .then_some(last_call_input_tokens),
+                            output_tokens: (last_call_output_tokens > 0)
+                                .then_some(last_call_output_tokens),
+                            model: self.model_name.clone(),
+                            provider: self.provider_id.clone(),
+                            kind: None,
+                        });
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::Error { message: msg })
+                            .await;
+                        let _ = self.set_state(AgentState::Idle).await;
+                        return Ok(());
+                    }
                 }
                 // Drain non-interrupting host messages (Reminder → pending_user_reminders,
                 // RuntimeContext → pending_system_reminders, Steer → steer_pending).
@@ -17765,6 +17797,98 @@ mod subagent_policy_tests {
         assert!(
             said.contains(&name),
             "the notice names the child: {said}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod step_ceiling_tests {
+    use super::native_loop_tests::{one_call, ScriptedProvider};
+    use super::*;
+    use std::sync::Arc;
+
+    /// A scripted turn that keeps asking for a different file every call, so
+    /// neither the repetition brake nor the degenerate-reply guard is what ends
+    /// it. `scripts` tool calls are available; `turn_ceiling` is what decides
+    /// whether the turn stops before the script runs out. A turn that survives
+    /// the whole script makes one more call — the one that answers in words.
+    async fn calls_a_turn_makes(
+        session: &str,
+        batch_cap: Option<usize>,
+        turn_ceiling: Option<usize>,
+        scripts: usize,
+    ) -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(
+            (0..scripts)
+                .map(|i| {
+                    let path = dir.path().join(format!("f{i}.txt"));
+                    std::fs::write(&path, "x").unwrap();
+                    one_call(
+                        &format!("call-{i}"),
+                        "read_file",
+                        serde_json::json!({ "path": path.display().to_string() }),
+                    )
+                })
+                .collect(),
+        ));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut builder = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session.into())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native);
+        if let Some(cap) = batch_cap {
+            builder = builder.max_iterations(cap);
+        }
+        builder = builder.turn_call_ceiling(turn_ceiling);
+        let mut agent = builder.build(event_tx).expect("agent builds");
+        let drain = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        agent
+            .run_with_images("sigue leyendo".into(), vec![])
+            .await
+            .unwrap();
+        drop(agent);
+        let _ = drain.await;
+        let calls = provider.inputs.lock().unwrap().len();
+        calls
+    }
+
+    /// DA3, task 4 (P12). «Máx. pasos» was saved in the agent's file and read by
+    /// nobody: the builder had the knob and the server never turned it, so an
+    /// agent that asked for three steps took as many as the profile allowed.
+    /// Three now mean three model calls and the turn closes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_with_three_steps_stops_after_three_calls() {
+        assert_eq!(
+            calls_a_turn_makes("three-steps", Some(3), Some(3), 8).await,
+            3,
+            "the agent's own ceiling is three model calls"
+        );
+    }
+
+    /// Why the ceiling is its own number and not `max_iterations`: that one is a
+    /// per-batch cap, and the outer loop starts another batch while the context
+    /// has room. With only the batch cap a three-step agent ran nine calls.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_batch_cap_alone_would_not_stop_the_turn() {
+        let calls = calls_a_turn_makes("batch-cap", Some(3), None, 8).await;
+        assert!(
+            calls > 3,
+            "if a batch cap stopped the turn, the ceiling would be a rename: {calls}"
+        );
+    }
+
+    /// The other control: with no ceiling of its own the same script runs to the
+    /// end, so the three above are the ceiling and not the loop giving up for
+    /// another reason (a repetition, an empty answer, a tool that fails).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_a_ceiling_of_its_own_the_turn_runs_the_whole_script() {
+        let calls = calls_a_turn_makes("no-ceiling", None, None, 5).await;
+        assert_eq!(
+            calls, 6,
+            "five tool calls and the sentence that closes them"
         );
     }
 }
