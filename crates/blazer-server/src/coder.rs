@@ -465,6 +465,20 @@ impl JobProvider {
     }
 }
 
+/// Every provider this server is configured with, as `AgentBuilder`'s catalog.
+///
+/// The chat's builder hands its agent exactly this map (main.rs), and a
+/// sub-agent whose profile pins a provider other than the parent's resolves
+/// from it. A coder job's builder got none: the child either silently ran on
+/// the parent's provider or failed to find its own (2026-11-30, §4.2).
+fn provider_catalog(config: &crate::config::Config) -> HashMap<String, ProviderConfig> {
+    config
+        .normalized_provider_configs()
+        .iter()
+        .map(|(pid, llm_cfg)| (pid.clone(), llm_cfg.to_provider_config_for(pid)))
+        .collect()
+}
+
 async fn run_coder_job_pipeline(
     state: Arc<AppState>,
     session_id: String,
@@ -696,6 +710,10 @@ async fn run_coder_job_pipeline(
                 .backend
                 .resolve_search_keys(&state.config.tools, &*state.search_tiers.read().await),
         )
+        // Every configured provider, like the chat's builder: a sub-agent whose
+        // profile pins another one has to find it here, or it silently ran on
+        // the parent's provider (2026-11-30, §4.2).
+        .provider_catalog(provider_catalog(&state.config))
         .with_hook(Arc::new(WorkspaceChangeHook::new(
             session_store_dir,
             session_id.clone(),
@@ -1589,6 +1607,34 @@ mod tests {
 
         assert_eq!(provider.context_window_tokens, 8_192);
         assert_eq!(provider.model.as_deref(), Some("kimi-k2"));
+    }
+
+    /// 2026-11-30, §4.2: the chat's builder hands its agent every configured
+    /// provider; the Coder's handed it none, so a sub-agent whose profile pins
+    /// another provider could not find it. Containment, not an exact count:
+    /// the writable provider store is another source for the same map.
+    #[test]
+    fn the_coders_builder_knows_the_providers_a_subagent_may_pin() {
+        let mut config = crate::config::Config::default();
+        let mut active = crate::config::LlmConfig::default();
+        active.base_url = "http://ornith.local:8080".into();
+        active.model_name = Some("ornith-32b".into());
+        config.providers.insert("ornith".into(), active);
+        let mut paid = crate::config::LlmConfig::default();
+        paid.base_url = "https://api.moonshot.ai/v1".into();
+        paid.model_name = Some("kimi-k2".into());
+        config.providers.insert("moonshot".into(), paid);
+
+        let catalog = provider_catalog(&config);
+
+        assert!(
+            catalog.contains_key("moonshot"),
+            "a sub-agent's own provider has to be there: {:?}",
+            catalog.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(catalog["moonshot"].model_name.as_deref(), Some("kimi-k2"));
+        assert_eq!(catalog["moonshot"].base_url, "https://api.moonshot.ai/v1");
+        assert!(catalog.contains_key("ornith"), "and the parent's too");
     }
 }
 
