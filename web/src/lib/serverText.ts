@@ -20,6 +20,7 @@ import type { Locale } from '$lib/stores/app.svelte';
 const SERVER_TEXT_KEYS = {
   coder_no_github_account: 'serverCoderNoGithubAccount',
   coder_server_restarted: 'serverCoderServerRestarted',
+  coder_unknown_provider: 'serverCoderUnknownProvider',
 } as const;
 
 export type ServerTextCode = keyof typeof SERVER_TEXT_KEYS;

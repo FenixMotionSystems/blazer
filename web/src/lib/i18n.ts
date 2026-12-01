@@ -647,6 +647,7 @@ export const I18N = {
     // English sentence is only the fallback.
     serverCoderNoGithubAccount: 'No hay ninguna cuenta de GitHub conectada. Conecta GitHub primero.',
     serverCoderServerRestarted: 'El servidor se reinició mientras este trabajo estaba en marcha: la conversación se conservó, pero el proceso ya no está conectado.',
+    serverCoderUnknownProvider: 'El proveedor elegido no existe en este servidor. Elige otro en el formulario o deja el del servidor por defecto.',
     askOptions: 'Opciones:',
     collapsePanel: 'Contraer panel',
     collapseJobPanel: 'Contraer el panel del trabajo',
@@ -1402,6 +1403,7 @@ export const I18N = {
     coderJobFailed: 'The job failed',
     serverCoderNoGithubAccount: 'No GitHub account connected. Connect GitHub first.',
     serverCoderServerRestarted: 'The server restarted while this coder job was running: the transcript was preserved, but the process is no longer attached.',
+    serverCoderUnknownProvider: 'The chosen provider does not exist on this server. Pick another one in the form, or leave it on the server default.',
     askOptions: 'Options:',
     collapsePanel: 'Collapse panel',
     collapseJobPanel: 'Collapse job panel',

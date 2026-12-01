@@ -2548,6 +2548,54 @@ fn coder_no_github_refusal(session_id: &str) -> ServerMessage {
     }
 }
 
+/// Key of "the provider the form chose does not exist here". The words live in
+/// the web's `i18n.ts` (`serverCoderUnknownProvider`); the sentence, which names
+/// the provider, is the fallback.
+const CODER_UNKNOWN_PROVIDER: &str = "coder_unknown_provider";
+
+/// Why a Coder launch cannot run on the provider the form chose.
+#[derive(Debug)]
+enum CoderProviderError {
+    /// The id is not one this server has: copy the server worded, sent with
+    /// its key so the form says it in the reader's language.
+    Unknown { provider: String },
+    /// The provider is there but could not be built: a real diagnostic, shown
+    /// as it came.
+    Unresolved { provider: String, reason: String },
+}
+
+impl std::fmt::Display for CoderProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown { provider } => write!(
+                f,
+                "Provider '{provider}' does not exist on this server. Pick another one in the form, or leave it on the server default."
+            ),
+            Self::Unresolved { provider, reason } => {
+                write!(f, "provider '{provider}' could not be resolved: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CoderProviderError {}
+
+impl CoderProviderError {
+    /// The launch refusal for the form that asked, tagged with its draft
+    /// session like every other launch refusal.
+    fn refusal(&self, session_id: &str) -> ServerMessage {
+        let code = match self {
+            Self::Unknown { .. } => Some(CODER_UNKNOWN_PROVIDER.to_string()),
+            Self::Unresolved { .. } => None,
+        };
+        ServerMessage::Error {
+            message: self.to_string(),
+            session_id: session_id.to_string(),
+            code,
+        }
+    }
+}
+
 /// The provider a Coder launch will run on, as the form asked for it.
 ///
 /// `None` is the form's "server default" and means exactly that: the coder
@@ -2559,7 +2607,7 @@ async fn coder_provider_override(
     state: &Arc<AppState>,
     provider_id: Option<&str>,
     model: Option<&str>,
-) -> Result<Option<(String, blazer_common::llm::ProviderConfig)>> {
+) -> std::result::Result<Option<(String, blazer_common::llm::ProviderConfig)>, CoderProviderError> {
     let Some(pid) = provider_id else {
         return Ok(None);
     };
@@ -2569,15 +2617,18 @@ async fn coder_provider_override(
         .await
         .contains_key(pid)
     {
-        anyhow::bail!(
-            "Provider '{pid}' does not exist on this server. Pick another one in the form, or leave it on the server default."
-        );
+        return Err(CoderProviderError::Unknown {
+            provider: pid.to_string(),
+        });
     }
     let handle = state
         .backend
         .provider_handle_for(pid, model)
         .await
-        .map_err(|e| anyhow::anyhow!("provider '{pid}' could not be resolved: {e}"))?;
+        .map_err(|e| CoderProviderError::Unresolved {
+            provider: pid.to_string(),
+            reason: e.to_string(),
+        })?;
     // The id travels with the config: the ledger groups the spend by it, and
     // the config does not carry it.
     Ok(Some((pid.to_string(), handle.config.to_provider_config_for(pid))))
@@ -3407,10 +3458,7 @@ async fn handle_client_message(
                         // to the server default would run the job on something
                         // nobody chose (2026-11-30, §4.2).
                         let _ = tx.send(WsMessage::Text(
-                            serde_json::to_string(&coder_launch_refusal(
-                                &session_id,
-                                e.to_string(),
-                            ))?
+                            serde_json::to_string(&e.refusal(&session_id))?
                             .into(),
                         ));
                         return Ok(());
@@ -6299,6 +6347,48 @@ mod coder_provider_tests {
             message.contains("does not exist"),
             "and says what is wrong with it: {message}"
         );
+    }
+
+    /// The refusal reaches the form in the reader's language: it carries the
+    /// key the web translates and the draft session the form claims, like the
+    /// GitHub refusal. Merging lote 14 into 13b left it English-only.
+    #[tokio::test]
+    async fn the_unknown_provider_refusal_carries_its_key_for_the_form() {
+        let (_keep, state) = state();
+
+        let err = coder_provider_override(&state, Some("moonshot"), None)
+            .await
+            .expect_err("an unknown provider is an error");
+
+        match err.refusal("draft-1") {
+            crate::ServerMessage::Error {
+                message,
+                session_id,
+                code,
+            } => {
+                assert_eq!(session_id, "draft-1");
+                assert_eq!(code.as_deref(), Some("coder_unknown_provider"));
+                assert!(message.contains("moonshot"), "the fallback names it: {message}");
+            }
+            other => panic!("expected an error frame, got {other:?}"),
+        }
+    }
+
+    /// A provider the server has but cannot build is a real diagnostic, not
+    /// copy: it goes out as it came, with no key.
+    #[test]
+    fn an_unresolvable_provider_refusal_is_a_diagnostic() {
+        let err = super::CoderProviderError::Unresolved {
+            provider: "moonshot".into(),
+            reason: "no api key".into(),
+        };
+        match err.refusal("draft-1") {
+            crate::ServerMessage::Error { message, code, .. } => {
+                assert_eq!(code, None);
+                assert!(message.contains("no api key"), "{message}");
+            }
+            other => panic!("expected an error frame, got {other:?}"),
+        }
     }
 
     /// The form's "server default" is not a provider id. No id means the

@@ -18,6 +18,14 @@ describe('a sentence the server worded, in the reader language', () => {
     expect(serverText('coder_server_restarted', restart, 'en')).toContain('restarted');
   });
 
+  // Lote 14 added a launch refusal of its own (a provider the server does not
+  // have) and it reached a Spanish form in English.
+  test('the provider the server does not have', () => {
+    const unknown = "Provider 'moonshot' does not exist on this server.";
+    expect(serverText('coder_unknown_provider', unknown, 'es')).toContain('no existe');
+    expect(serverText('coder_unknown_provider', unknown, 'en')).toContain('does not exist');
+  });
+
   // Nothing is lost when the two ends disagree: an older server sends no key and
   // a newer one may send one this build has not learned yet.
   test('an unknown or missing key keeps the words the server sent', () => {
