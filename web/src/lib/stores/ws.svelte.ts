@@ -26,6 +26,7 @@ import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, cl
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
 import { coderLaunchErrorGoesToForm } from '$lib/coderLaunch';
+import { pendingQuestionFromProgressLine } from '$lib/chat/coderMessages';
 import { serverText } from '$lib/serverText';
 import { toolRowStatus } from '$lib/toolRowStatus';
 import { enqueue as enqueueMessage, takeById, takeAll, mergeForResend, type QueuedMessage } from '$lib/messageQueue';
@@ -2492,10 +2493,12 @@ function handleMessage(msg: Record<string, unknown>): void {
         if (text) {
           job.agentMessages = [...job.agentMessages, text];
           // `[ask:…]` = the agent asked a question and is now blocked. Flip the
-          // input into "answer" mode so the next submit goes back as the answer.
-          if (text.startsWith('[ask:') && text.endsWith(']')) {
-            job.pendingQuestion = text.slice(5, -1);
-          }
+          // input into "answer" mode so the next submit goes back as the answer,
+          // and keep what the job is waiting on to the question alone: the same
+          // text the poll answers, so a tab that reloads and a tab that watched
+          // it agree (2026-12-01).
+          const asked = pendingQuestionFromProgressLine(text);
+          if (asked !== null) job.pendingQuestion = asked;
         }
         if (job.status === 'cloning') job.status = 'running';
       }
