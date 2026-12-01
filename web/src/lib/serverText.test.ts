@@ -26,6 +26,13 @@ describe('a sentence the server worded, in the reader language', () => {
     expect(serverText('coder_unknown_provider', unknown, 'en')).toContain('does not exist');
   });
 
+  // Lote 15: the line that says the job stopped was Spanish only.
+  test('the stop that ends a job', () => {
+    const stopped = 'Parado. Tus cambios quedan en el workspace del runner.';
+    expect(serverText('coder_stopped', stopped, 'es')).toContain('Parado');
+    expect(serverText('coder_stopped', stopped, 'en')).toContain('Stopped');
+  });
+
   // Nothing is lost when the two ends disagree: an older server sends no key and
   // a newer one may send one this build has not learned yet.
   test('an unknown or missing key keeps the words the server sent', () => {

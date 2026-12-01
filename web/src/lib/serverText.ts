@@ -21,6 +21,7 @@ const SERVER_TEXT_KEYS = {
   coder_no_github_account: 'serverCoderNoGithubAccount',
   coder_server_restarted: 'serverCoderServerRestarted',
   coder_unknown_provider: 'serverCoderUnknownProvider',
+  coder_stopped: 'serverCoderStopped',
 } as const;
 
 export type ServerTextCode = keyof typeof SERVER_TEXT_KEYS;

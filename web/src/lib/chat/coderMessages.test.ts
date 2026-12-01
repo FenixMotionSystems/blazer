@@ -153,3 +153,65 @@ describe('a failure the server worded', () => {
       .toBe('Agent error (provider: local): HTTP 401');
   });
 });
+
+// 2026-12-01, the same day the question's label was fixed: the line that says
+// the job stopped existed only in Spanish ("Parado. Tus cambios quedan…"), so an
+// English web read Spanish. It travels as data with its key now.
+describe('the line that says the job stopped', () => {
+  const line =
+    '[stopped:{"code":"coder_stopped","message":"Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir."}]';
+
+  test('the words are ours, in either language', () => {
+    const es = coderMessagesToChat([line], undefined, undefined, 'es')[0];
+    const en = coderMessagesToChat([line], undefined, undefined, 'en')[0];
+    expect(es.kind).toBe('stopped');
+    expect(es.content).toContain('Parado');
+    expect(en.kind).toBe('stopped');
+    expect(en.content).toContain('Stopped');
+    expect(en.content).not.toContain('Parado');
+  });
+
+  test('a key this build does not know keeps the sentence the server sent', () => {
+    const unknown = coderMessagesToChat(
+      ['[stopped:{"code":"coder_stopped_from_the_future","message":"Alto."}]'],
+      undefined,
+      undefined,
+      'en',
+    )[0];
+    expect(unknown.content).toBe('Alto.');
+  });
+
+  test('a line written before the change is read as the sentence it is', () => {
+    const old = coderMessagesToChat(['[stopped] Parado. Tus cambios quedan ahí.'], undefined, undefined, 'en')[0];
+    expect(old.kind).toBe('stopped');
+    expect(old.content).toBe('Parado. Tus cambios quedan ahí.');
+  });
+});
+
+// The markers a finished compaction leaves in the log were composed in the web
+// with Spanish words only ("Sesión compactada · poda de herramientas").
+describe('a compaction marker, in either language', () => {
+  test('Spanish names the rung in Spanish', () => {
+    const es = coderMessagesToChat(['[compacted:micro:90000:70000]'], undefined, undefined, 'es')[0];
+    expect(es.content).toContain('Sesión compactada');
+    expect(es.content).toContain('poda de herramientas');
+    expect(es.content).toContain('90.0k');
+    expect(es.content).toContain('70.0k');
+  });
+
+  test('English names it in English, with no Spanish left', () => {
+    const en = coderMessagesToChat(['[compacted:micro:90000:70000]'], undefined, undefined, 'en')[0];
+    expect(en.content).toContain('Session compacted');
+    expect(en.content).toContain('tool pruning');
+    expect(en.content).not.toContain('Sesión');
+    expect(en.content).not.toContain('poda');
+  });
+
+  test('the three rungs are still told apart', () => {
+    const auto = coderMessagesToChat(['[compacted:auto:1000:900]'], undefined, undefined, 'en')[0];
+    const micro = coderMessagesToChat(['[compacted:micro:1000:900]'], undefined, undefined, 'en')[0];
+    const emergency = coderMessagesToChat(['[compacted:emergency:1000:900]'], undefined, undefined, 'en')[0];
+    expect(auto.content).not.toBe(micro.content);
+    expect(micro.content).not.toBe(emergency.content);
+  });
+});

@@ -85,6 +85,10 @@ pub enum CoderJobStatus {
 /// fallback for a client that does not know the key.
 pub const CODER_SERVER_RESTARTED: &str = "coder_server_restarted";
 
+/// Key of "the person pressed Stop". The words live in the web's `i18n.ts`
+/// (`serverCoderStopped`).
+pub const CODER_STOPPED: &str = "coder_stopped";
+
 pub struct CoderManager {
     pub jobs: RwLock<HashMap<String, CoderJob>>,
     store_path: PathBuf,
@@ -1096,9 +1100,18 @@ async fn end_job_as_stopped(
     if let Err(e) = state.coder_manager.persist_snapshot().await {
         warn!("failed to persist coder job {job_id} cancelled state: {e}");
     }
-    let _ = progress_tx.send(
-        "[stopped] Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir.".to_string(),
-    );
+    let _ = progress_tx.send(stopped_progress_line());
+}
+
+/// The progress line that says the job stopped, as data with its key: the words
+/// for it live in the web's `i18n.ts`, and the sentence beside the key is the
+/// fallback for a client that does not know it.
+fn stopped_progress_line() -> String {
+    let payload = serde_json::json!({
+        "code": CODER_STOPPED,
+        "message": "Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir.",
+    });
+    format!("[stopped:{payload}]")
 }
 
 /// What the pipeline does when the agent stops to ask.
@@ -1333,6 +1346,29 @@ mod tests {
         assert!(
             !on_disk.contains("¿Y ahora?"),
             "and the store says so too: {on_disk}"
+        );
+    }
+
+    /// The person pressed Stop. The line that says so was Spanish only, and it
+    /// reaches an English UI as Spanish (2026-12-01). It now travels as data
+    /// with its key, the way the launch refusal and the restart do: the web
+    /// words it, and the sentence stays as the fallback for a client that does
+    /// not know the key.
+    #[test]
+    fn the_stopped_line_carries_its_key_so_the_web_can_word_it() {
+        let line = stopped_progress_line();
+        assert!(line.starts_with("[stopped:{"), "{line}");
+        assert!(line.ends_with(']'), "{line}");
+        let payload = &line["[stopped:".len()..line.len() - 1];
+        let value: serde_json::Value =
+            serde_json::from_str(payload).expect("the payload is data, not a sentence");
+        assert_eq!(value["code"], CODER_STOPPED);
+        assert!(
+            value["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Parado"),
+            "the fallback is the sentence the server used to write: {value}"
         );
     }
 
