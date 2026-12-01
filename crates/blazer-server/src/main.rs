@@ -2494,6 +2494,39 @@ fn permission_mode_for_client_mode(mode: &str) -> PermissionMode {
     }
 }
 
+/// The provider a Coder launch will run on, as the form asked for it.
+///
+/// `None` is the form's "server default" and means exactly that: the coder
+/// resolves the active provider itself. A provider id this server does not have
+/// is an error — the launch used to drop it and run on the default anyway, which
+/// is how a job "ran" on a provider nobody chose and a 401 from it had no way to
+/// be explained afterwards (2026-11-30, §4.2).
+async fn coder_provider_override(
+    state: &Arc<AppState>,
+    provider_id: Option<&str>,
+    model: Option<&str>,
+) -> Result<Option<blazer_common::llm::ProviderConfig>> {
+    let Some(pid) = provider_id else {
+        return Ok(None);
+    };
+    if !state
+        .backend
+        .providers_snapshot()
+        .await
+        .contains_key(pid)
+    {
+        anyhow::bail!(
+            "Provider '{pid}' does not exist on this server. Pick another one in the form, or leave it on the server default."
+        );
+    }
+    let handle = state
+        .backend
+        .provider_handle_for(pid, model)
+        .await
+        .map_err(|e| anyhow::anyhow!("provider '{pid}' could not be resolved: {e}"))?;
+    Ok(Some(handle.config.to_provider_config_for(pid)))
+}
+
 async fn handle_client_message(
     state: &Arc<AppState>,
     msg: ClientMessage,
@@ -3298,21 +3331,26 @@ async fn handle_client_message(
             // opencode-go) keep their key in auth.json, NOT the direct catalog
             // → the job failed with HTTP 401 "Missing API key" even though
             // chat through the same provider worked. (live repro 2026-07-09)
-            let provider_override = if let Some(pid) = provider_id.as_deref() {
-                match state
-                    .backend
-                    .provider_handle_for(pid, model.as_deref())
+            let provider_override =
+                match coder_provider_override(&state, provider_id.as_deref(), model.as_deref())
                     .await
                 {
-                    Ok(handle) => Some(handle.config.to_provider_config_for(pid)),
+                    Ok(choice) => choice,
                     Err(e) => {
-                        warn!("coder provider '{pid}' unresolved ({e}); using server default");
-                        None
+                        // A provider the form named that is not here stops the
+                        // launch, in the session that asked for it: falling back
+                        // to the server default would run the job on something
+                        // nobody chose (2026-11-30, §4.2).
+                        let _ = tx.send(WsMessage::Text(
+                            serde_json::to_string(&ServerMessage::Error {
+                                message: e.to_string(),
+                                session_id: session_id.clone(),
+                            })?
+                            .into(),
+                        ));
+                        return Ok(());
                     }
-                }
-            } else {
-                None
-            };
+                };
 
             match coder::launch_coder_job(
                 Arc::clone(state),
@@ -5885,5 +5923,67 @@ mod reopen_catchup_tests {
 
         assert_eq!(frame(&mut rx)["type"], "session_loaded");
         assert!(rx.try_recv().is_err(), "nothing to catch up on");
+    }
+}
+
+#[cfg(test)]
+mod coder_provider_tests {
+    use super::{coder_provider_override, Arc};
+    use crate::project_root_tests::test_state_with_worktrees_dir;
+
+    fn state() -> (tempfile::TempDir, Arc<crate::AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_worktrees_dir(dir.path()));
+        (dir, state)
+    }
+
+    /// 2026-11-30, §4.2: a provider id the form sent that this server does not
+    /// have used to be dropped in silence and the job ran on the server
+    /// default instead. That is how a job "ran" on a provider nobody chose, and
+    /// a 401 from it had no way to be explained afterwards.
+    #[tokio::test]
+    async fn a_provider_the_server_does_not_have_stops_the_launch_with_its_name() {
+        let (_keep, state) = state();
+
+        let err = coder_provider_override(&state, Some("moonshot"), None)
+            .await
+            .expect_err("an unknown provider is an error, not a silent fallback");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("moonshot"),
+            "the error names the provider that is missing: {message}"
+        );
+        assert!(
+            message.contains("does not exist"),
+            "and says what is wrong with it: {message}"
+        );
+    }
+
+    /// The form's "server default" is not a provider id. No id means the
+    /// active provider, and that has never been an error.
+    #[tokio::test]
+    async fn leaving_the_provider_on_the_server_default_is_not_an_error() {
+        let (_keep, state) = state();
+
+        let choice = coder_provider_override(&state, None, None)
+            .await
+            .expect("the server default is a valid choice");
+
+        assert!(choice.is_none(), "the coder resolves it, not the form");
+    }
+
+    /// A provider the server does have still resolves, with its own key and
+    /// model — the error above must not swallow the working path.
+    #[tokio::test]
+    async fn a_provider_the_server_has_still_resolves() {
+        let (_keep, state) = state();
+
+        let choice = coder_provider_override(&state, Some("default"), None)
+            .await
+            .expect("a configured provider resolves");
+
+        let config = choice.expect("and the coder gets it");
+        assert_eq!(config.model_name, state.backend.providers_snapshot().await["default"].model_name);
     }
 }
