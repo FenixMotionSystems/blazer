@@ -225,6 +225,7 @@ fn should_expose_in_prompt(
                     | ToolType::KnowledgeSearch
                     | ToolType::KnowledgeRead
                     | ToolType::Ocr
+                    | ToolType::ReadAttachmentPages
                     | ToolType::RenderPdfPages
                     | ToolType::PlanList
                     | ToolType::PlanRead
@@ -284,6 +285,7 @@ fn should_expose_in_prompt(
                 | ToolType::KnowledgeSearch
                 | ToolType::KnowledgeRead
                 | ToolType::Ocr
+                | ToolType::ReadAttachmentPages
                 | ToolType::RenderPdfPages
         );
     }

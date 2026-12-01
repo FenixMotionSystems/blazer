@@ -1,6 +1,9 @@
 pub mod docx;
 pub mod export;
 pub mod pdf;
+pub mod pdf_chunks;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod xlsx;
 
 /// Outcome of converting a document to text.

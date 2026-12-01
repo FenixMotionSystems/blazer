@@ -2354,6 +2354,7 @@ async fn mid_turn_attachments(
         &attachment_ids,
         crate::runner::get_binding(&worktrees_root, session_id).is_some(),
         image_analysis_available,
+        &state.config.pdf,
     )
     .await?;
     Ok((images, note))
@@ -4626,6 +4627,7 @@ async fn handle_client_message(
                     &effective_attachment_ids,
                     runner_workspace.is_some(),
                     backend_routes.image_analysis_available(),
+                    &state.config.pdf,
                 )
                 .await?
                 {

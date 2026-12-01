@@ -953,6 +953,7 @@ dependencies = [
  "csv",
  "dirs",
  "futures",
+ "lopdf",
  "mimalloc",
  "pdf-inspector",
  "pdf_oxide",

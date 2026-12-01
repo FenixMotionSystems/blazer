@@ -40,6 +40,11 @@ pub struct Config {
     #[serde(default)]
     pub research: ResearchConfig,
 
+    /// Large-PDF conversion (spec 2026-07-28, §5): page chunking, how many
+    /// chunks go to the OCR at once, and the deadline for one chunk.
+    #[serde(default)]
+    pub pdf: PdfConfig,
+
     /// User-defined agent profiles. Key = profile name.
     /// After parsing, merged into `agent.generation.profiles`.
     #[serde(default)]
@@ -50,6 +55,44 @@ pub struct Config {
 }
 
 // ---------------------------------------------------------------------------
+
+/// Knobs for converting PDFs a chunk at a time (spec 2026-07-28, §5).
+///
+/// Defaults matter more than the knobs: 50 pages sits safely under the suspected
+/// 100-page glmocr limit, three chunks at once keeps glmocr and RAM calm, and 25
+/// seconds is enough for a 50-page chunk — the number the whole-document path
+/// used to spend on a 3,200-page manual.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PdfConfig {
+    #[serde(default = "PdfConfig::default_chunk_pages")]
+    pub chunk_pages: usize,
+    #[serde(default = "PdfConfig::default_ocr_concurrency")]
+    pub ocr_concurrency: usize,
+    #[serde(default = "PdfConfig::default_per_chunk_timeout_secs")]
+    pub per_chunk_timeout_secs: u64,
+}
+
+impl PdfConfig {
+    fn default_chunk_pages() -> usize {
+        50
+    }
+    fn default_ocr_concurrency() -> usize {
+        3
+    }
+    fn default_per_chunk_timeout_secs() -> u64 {
+        25
+    }
+}
+
+impl Default for PdfConfig {
+    fn default() -> Self {
+        Self {
+            chunk_pages: Self::default_chunk_pages(),
+            ocr_concurrency: Self::default_ocr_concurrency(),
+            per_chunk_timeout_secs: Self::default_per_chunk_timeout_secs(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ToolsConfig {
@@ -2008,6 +2051,7 @@ impl Default for Config {
             agent: AgentConfig::default(),
             tools: ToolsConfig::default(),
             research: ResearchConfig::default(),
+            pdf: PdfConfig::default(),
             agents: BTreeMap::new(),
             config_dir: None,
         }

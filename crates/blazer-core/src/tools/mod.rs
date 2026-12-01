@@ -1620,6 +1620,9 @@ impl ToolExecutor {
             ToolType::Ocr => {
                 workspace::ocr(&args, effective.as_deref()).await
             }
+            ToolType::ReadAttachmentPages => {
+                workspace::read_attachment_pages(&args, effective.as_deref()).await
+            }
             ToolType::RenderPdfPages => {
                 workspace::render_pdf_pages(&args, effective.as_deref()).await
             }

@@ -287,6 +287,7 @@ fn available_host_tools_json(
             ToolType::KnowledgeSearch,
             ToolType::KnowledgeRead,
             ToolType::Ocr,
+            ToolType::ReadAttachmentPages,
             ToolType::RenderPdfPages,
             // Paid generation, and only because this surface now has the
             // card: `web/src/lib/components/chat/GenerationCard.svelte` asks
