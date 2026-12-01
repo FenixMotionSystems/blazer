@@ -9,6 +9,7 @@
 //! the document still arrives.
 //!
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
@@ -52,6 +53,8 @@ impl From<&crate::config::PdfConfig> for ChunkPlan {
 /// Where a chunk's markdown came from — the model reads it, the operator logs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkSource {
+    /// Found on disk: neither extracted nor OCR'd this time.
+    Cached,
     /// The chunk had a text layer of its own.
     Text,
     /// The chunk had no text: this is the OCR's answer.
@@ -63,6 +66,7 @@ pub enum ChunkSource {
 impl ChunkSource {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Cached => "cached",
             Self::Text => "text layer",
             Self::Ocr => "OCR",
             Self::Failed => "OCR failed",
@@ -128,8 +132,51 @@ impl ChunkedPdf {
     }
 }
 
+/// The per-chunk sidecar cache: `<file>.chunk-<start>-<end>.md` beside the PDF.
+///
+/// Beside the file, not in a hidden directory, because the whole point is that a
+/// re-run finds what an interrupted one left. `sweep_orphan_assets` and the
+/// delete path know this name too: the chunks of a live attachment are part of
+/// it, and they go when its bytes go.
+pub struct ChunkCache {
+    file: PathBuf,
+}
+
+impl ChunkCache {
+    pub fn beside(file: impl Into<PathBuf>) -> Self {
+        Self { file: file.into() }
+    }
+
+    pub fn path(&self, start: u32, end: u32) -> PathBuf {
+        let mut name = self
+            .file
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_default();
+        name.push(format!(".chunk-{start}-{end}.md"));
+        self.file.with_file_name(name)
+    }
+
+    async fn read(&self, start: u32, end: u32) -> Option<String> {
+        let cached = tokio::fs::read_to_string(self.path(start, end)).await.ok()?;
+        (!cached.trim().is_empty()).then_some(cached)
+    }
+
+    async fn write(&self, start: u32, end: u32, markdown: &str) {
+        let path = self.path(start, end);
+        if let Err(error) = tokio::fs::write(&path, markdown).await {
+            // A cache we cannot write costs time, never correctness.
+            tracing::warn!(path = %path.display(), %error, "could not cache a PDF chunk");
+        }
+    }
+}
+
 /// Convert `bytes` chunk by chunk: text first, OCR only where there is none.
-pub async fn convert(bytes: &[u8], plan: &ChunkPlan) -> Result<ChunkedPdf, String> {
+pub async fn convert(
+    bytes: &[u8],
+    cache: &ChunkCache,
+    plan: &ChunkPlan,
+) -> Result<ChunkedPdf, String> {
     let chunks = pdf::split_pages(bytes, plan.chunk_pages)?;
     let total_pages = chunks.last().map(|chunk| chunk.end).unwrap_or(0);
     let workers = plan.ocr_concurrency.max(1);
@@ -138,7 +185,7 @@ pub async fn convert(bytes: &[u8], plan: &ChunkPlan) -> Result<ChunkedPdf, Strin
     let converted = stream::iter(
         chunks
             .into_iter()
-            .map(|chunk| async move { convert_chunk(chunk, plan).await }),
+            .map(|chunk| async move { convert_chunk(chunk, cache, plan).await }),
     )
     .buffered(workers)
     .collect::<Vec<_>>()
@@ -149,7 +196,20 @@ pub async fn convert(bytes: &[u8], plan: &ChunkPlan) -> Result<ChunkedPdf, Strin
     })
 }
 
-async fn convert_chunk(chunk: pdf::PdfChunk, plan: &ChunkPlan) -> ConvertedChunk {
+async fn convert_chunk(
+    chunk: pdf::PdfChunk,
+    cache: &ChunkCache,
+    plan: &ChunkPlan,
+) -> ConvertedChunk {
+    if let Some(markdown) = cache.read(chunk.start, chunk.end).await {
+        return ConvertedChunk {
+            start: chunk.start,
+            end: chunk.end,
+            markdown,
+            source: ChunkSource::Cached,
+        };
+    }
+
     // 1. The text layer first: free, instant, and a digital document never
     //    touches the OCR at all.
     let bytes = chunk.bytes.clone();
@@ -157,6 +217,7 @@ async fn convert_chunk(chunk: pdf::PdfChunk, plan: &ChunkPlan) -> ConvertedChunk
         .await
         .unwrap_or(ConvertOutcome::NeedsOcr);
     if let ConvertOutcome::Text(text) = extracted {
+        cache.write(chunk.start, chunk.end, &text).await;
         return ConvertedChunk {
             start: chunk.start,
             end: chunk.end,
@@ -170,6 +231,7 @@ async fn convert_chunk(chunk: pdf::PdfChunk, plan: &ChunkPlan) -> ConvertedChunk
     match ocr_chunk(&chunk.bytes, plan.per_chunk_timeout).await {
         Ok(markdown) if !markdown.trim().is_empty() => {
             let markdown = markdown.trim().to_string();
+            cache.write(chunk.start, chunk.end, &markdown).await;
             ConvertedChunk {
                 start: chunk.start,
                 end: chunk.end,
@@ -183,6 +245,8 @@ async fn convert_chunk(chunk: pdf::PdfChunk, plan: &ChunkPlan) -> ConvertedChunk
 }
 
 fn failed_chunk(start: u32, end: u32, reason: &str) -> ConvertedChunk {
+    // Deliberately not cached: an OCR that failed once may work on the retry, and
+    // caching the failure would make the gap permanent.
     tracing::warn!(start, end, reason, "PDF chunk left unconverted");
     ConvertedChunk {
         start,
@@ -211,6 +275,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    fn temp_cache() -> (tempfile::TempDir, ChunkCache) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = ChunkCache::beside(dir.path().join("doc.pdf"));
+        (dir, cache)
+    }
+
     fn fast_plan(chunk_pages: usize, concurrency: usize) -> ChunkPlan {
         ChunkPlan {
             chunk_pages,
@@ -222,9 +292,10 @@ mod tests {
     #[tokio::test]
     async fn text_chunks_never_reach_the_ocr() {
         let ocr = FakeOcr::start(Arc::new(|_: &OcrCall| Reply::markdown("SHOULD-NOT-BE-CALLED"))).await;
+        let (_dir, cache) = temp_cache();
         let bytes = pdf_with_text_pages(4, &[1, 2, 3, 4]);
 
-        let converted = convert(&bytes, &fast_plan(2, 3)).await.expect("converts");
+        let converted = convert(&bytes, &cache, &fast_plan(2, 3)).await.expect("converts");
 
         assert_eq!(converted.total_pages, 4);
         assert_eq!(converted.chunks.len(), 2);
@@ -241,9 +312,10 @@ mod tests {
             Reply::markdown(format!("OCR-{}P", call.pages))
         }))
         .await;
+        let (_dir, cache) = temp_cache();
         let bytes = pdf_with_text_pages(4, &[1, 2]);
 
-        let converted = convert(&bytes, &fast_plan(2, 3)).await.expect("converts");
+        let converted = convert(&bytes, &cache, &fast_plan(2, 3)).await.expect("converts");
 
         let sources: Vec<ChunkSource> = converted.chunks.iter().map(|c| c.source).collect();
         assert_eq!(sources, vec![ChunkSource::Text, ChunkSource::Ocr]);
@@ -269,10 +341,11 @@ mod tests {
             }
         }))
         .await;
+        let (_dir, cache) = temp_cache();
         // One text chunk, then two scanned ones.
         let bytes = pdf_with_text_pages(6, &[1, 2]);
 
-        let converted = convert(&bytes, &fast_plan(2, 1)).await.expect("converts");
+        let converted = convert(&bytes, &cache, &fast_plan(2, 1)).await.expect("converts");
 
         let sources: Vec<ChunkSource> = converted.chunks.iter().map(|c| c.source).collect();
         assert_eq!(
@@ -302,6 +375,7 @@ mod tests {
             Reply::markdown("SLOW-BUT-OK").delayed(Duration::from_millis(600))
         }))
         .await;
+        let (_dir, cache) = temp_cache();
         let bytes = pdf_with_text_pages(6, &[]);
         let plan = ChunkPlan {
             chunk_pages: 2,
@@ -309,7 +383,7 @@ mod tests {
             per_chunk_timeout: Duration::from_secs(1),
         };
 
-        let converted = convert(&bytes, &plan).await.expect("converts");
+        let converted = convert(&bytes, &cache, &plan).await.expect("converts");
 
         assert_eq!(ocr.call_count(), 3);
         assert!(
@@ -331,9 +405,10 @@ mod tests {
             2,
         )
         .await;
+        let (_dir, cache) = temp_cache();
         let bytes = pdf_with_text_pages(6, &[]);
 
-        let converted = convert(&bytes, &fast_plan(2, 2)).await.expect("converts");
+        let converted = convert(&bytes, &cache, &fast_plan(2, 2)).await.expect("converts");
 
         assert_eq!(converted.chunks.len(), 3);
         assert!(ocr.max_in_flight() >= 2, "two chunks ran at once");
@@ -346,10 +421,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_stitch_carries_one_header_per_page_range_in_order() {
-        let ocr = FakeOcr::start(Arc::new(|call: &OcrCall| Reply::markdown(format!("OCR of {} pages", call.pages)))).await;
+        let _ocr = FakeOcr::start(Arc::new(|call: &OcrCall| Reply::markdown(format!("OCR of {} pages", call.pages)))).await;
+        let (_dir, cache) = temp_cache();
         let bytes = pdf_with_text_pages(6, &[1, 2]);
 
-        let converted = convert(&bytes, &fast_plan(2, 2)).await.expect("converts");
+        let converted = convert(&bytes, &cache, &fast_plan(2, 2)).await.expect("converts");
         let stitched = converted.stitched();
 
         let first = stitched.find("<!-- pages 1–2 -->").expect("first header");

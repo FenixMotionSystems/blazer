@@ -547,9 +547,11 @@ pub async fn delete_asset_reference(
     let mut blob_removed = false;
     if remaining == 0 {
         // The OCR sidecar goes with the bytes it describes, or it lingers as a
-        // file nothing can ever open.
+        // file nothing can ever open. The per-chunk cache is part of the same
+        // document and goes with it.
         let blob = Path::new(&record.absolute_path);
         let _ = fs::remove_file(blob.with_extension("ocr.md")).await;
+        remove_chunk_sidecars(blob).await;
         blob_removed = fs::remove_file(blob).await.is_ok();
     }
 
@@ -557,6 +559,32 @@ pub async fn delete_asset_reference(
         remaining_references: remaining,
         blob_removed,
     })
+}
+
+/// Remove every `<blob>.chunk-<start>-<end>.md` beside `blob`.
+///
+/// Best effort by design: a cache that outlives its document costs disk, and
+/// failing the user's delete over it would be worse. `sweep_orphan_assets`
+/// catches whatever is missed here.
+async fn remove_chunk_sidecars(blob: &Path) {
+    let (Some(dir), Some(name)) = (
+        blob.parent(),
+        blob.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return;
+    };
+    let prefix = format!("{name}.chunk-");
+    let Ok(mut entries) = fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Some(entry_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if entry_name.starts_with(&prefix) && entry_name.ends_with(".md") {
+            let _ = fs::remove_file(entry.path()).await;
+        }
+    }
 }
 
 /// Bytes in a pile that no record points at any more.
@@ -596,7 +624,12 @@ pub async fn sweep_orphan_assets(base_dir: &Path, project: Option<&str>) -> Resu
         if name.ends_with(".json") || name.ends_with(".ocr.md") {
             continue;
         }
-        if !referenced.contains(name) && fs::remove_file(&path).await.is_ok() {
+        // A chunk cache belongs to the blob its name starts with
+        // (`<blob>.chunk-<start>-<end>.md`). Taking the whole name as the owner
+        // made every chunk look orphaned, so the sweep deleted the very thing
+        // that makes a second upload instant.
+        let owner = name.split_once(".chunk-").map(|(owner, _)| owner).unwrap_or(name);
+        if !referenced.contains(owner) && fs::remove_file(&path).await.is_ok() {
             removed.push(name.to_string());
         }
     }
@@ -1166,14 +1199,17 @@ async fn inject_full_text(
 /// Convert a PDF a chunk at a time and hand back what the model can read.
 ///
 /// The stitched text also lands in the whole-document sidecar (`*.ocr.md`), so
-/// every caller that reads that file keeps working (spec §2.5).
+/// every caller that reads that file keeps working — and every chunk that was
+/// already converted is on disk beside the file, so a second run of the same
+/// attachment does no extraction and calls no OCR (spec §2.3, §2.5).
 async fn pdf_chunked_text(
     record: &SessionFileRecord,
     pdf: &crate::config::PdfConfig,
 ) -> Option<String> {
     let bytes = tokio::fs::read(&record.absolute_path).await.ok()?;
+    let cache = crate::doc_convert::pdf_chunks::ChunkCache::beside(&record.absolute_path);
     let plan = crate::doc_convert::pdf_chunks::ChunkPlan::from(pdf);
-    match crate::doc_convert::pdf_chunks::convert(&bytes, &plan).await {
+    match crate::doc_convert::pdf_chunks::convert(&bytes, &cache, &plan).await {
         Ok(converted) if !converted.chunks.is_empty() => {
             let stitched = converted.stitched();
             if stitched.trim().is_empty() {
@@ -2576,6 +2612,18 @@ mod tests {
         write_test_attachment_bytes(base, session, name, mime, body.as_bytes()).await
     }
 
+    /// The on-disk contract of the chunk cache (spec §2.3), written here by hand
+    /// so the test fails if the code ever moves the cache somewhere else.
+    fn chunk_sidecar(absolute_path: &str, start: u32, end: u32) -> PathBuf {
+        let path = Path::new(absolute_path);
+        let mut name = path
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_default();
+        name.push(format!(".chunk-{start}-{end}.md"));
+        path.with_file_name(name)
+    }
+
     async fn write_test_attachment_bytes(
         base: &Path,
         session: &str,
@@ -2867,6 +2915,176 @@ mod tests {
         assert!(
             !note.contains("OCR-TEXT-50P\nOCR-TEXT-20P"),
             "sanity: chunks are stitched, not glued: {note}"
+        );
+    }
+
+    /// §2.3: a second run of the same attachment costs nothing — every chunk is
+    /// already on disk and the OCR is not asked again.
+    #[tokio::test]
+    async fn a_second_run_reuses_the_cached_chunks_and_calls_no_ocr() {
+        use crate::doc_convert::test_support::{FakeOcr, OcrCall, Reply};
+
+        let ocr = FakeOcr::start(std::sync::Arc::new(|call: &OcrCall| {
+            Reply::markdown(format!("OCR-{}P", call.pages))
+        }))
+        .await;
+
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "88888888-8888-4888-8888-888888888888";
+        let text_pages: Vec<u32> = (1..=50).collect();
+        let pdf_bytes = crate::doc_convert::test_support::pdf_with_text_pages(120, &text_pages);
+        let id = write_test_attachment_bytes(base, session, "manual.pdf", "application/pdf", &pdf_bytes)
+            .await;
+
+        let first = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id.clone()],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
+        .await
+        .unwrap()
+        .expect("note");
+        assert_eq!(ocr.call_count(), 2, "the two scanned chunks, once each");
+        assert!(first.contains("OCR-50P") && first.contains("OCR-20P"), "{first}");
+
+        let second = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id.clone()],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
+        .await
+        .unwrap()
+        .expect("note");
+
+        assert_eq!(
+            ocr.call_count(),
+            2,
+            "the second run must not call the OCR again: {:?}",
+            ocr.calls()
+        );
+        assert!(
+            second.contains("OCR-50P") && second.contains("OCR-20P"),
+            "the cached chunks still reach the model: {second}"
+        );
+        let record = load_session_file(base, session, None, &id).await.unwrap();
+        for (start, end) in [(1, 50), (51, 100), (101, 120)] {
+            assert!(
+                chunk_sidecar(&record.absolute_path, start, end).exists(),
+                "chunk {start}-{end} is cached beside the file"
+            );
+        }
+    }
+
+    /// §2.3's resumability: a run interrupted after two chunks leaves two files,
+    /// and the next run only converts the one that is missing.
+    #[tokio::test]
+    async fn an_interrupted_run_only_converts_the_chunk_that_is_missing() {
+        use crate::doc_convert::test_support::{FakeOcr, OcrCall, Reply};
+
+        let ocr = FakeOcr::start(std::sync::Arc::new(|call: &OcrCall| {
+            Reply::markdown(format!("OCR-{}P", call.pages))
+        }))
+        .await;
+
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "99999999-9999-4999-8999-999999999999";
+        let text_pages: Vec<u32> = (1..=50).collect();
+        let pdf_bytes = crate::doc_convert::test_support::pdf_with_text_pages(120, &text_pages);
+        let id = write_test_attachment_bytes(base, session, "resumed.pdf", "application/pdf", &pdf_bytes)
+            .await;
+        let record = load_session_file(base, session, None, &id).await.unwrap();
+        // What an interrupted run leaves: the second chunk done, the third not.
+        std::fs::write(
+            chunk_sidecar(&record.absolute_path, 51, 100),
+            "CACHED-51-100",
+        )
+        .unwrap();
+
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id.clone()],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
+        .await
+        .unwrap()
+        .expect("note");
+
+        let calls = ocr.calls();
+        let pages: Vec<usize> = calls.iter().map(|call| call.pages).collect();
+        assert_eq!(
+            pages,
+            vec![20],
+            "only the chunk nobody converted goes out: {calls:?}"
+        );
+        assert!(
+            note.contains("CACHED-51-100"),
+            "the chunk from the interrupted run is reused: {note}"
+        );
+        assert!(note.contains("OCR-20P"), "{note}");
+    }
+
+    /// A chunk cache is part of an attachment. The sweep exists to remove bytes
+    /// nothing points at; a live attachment's chunks are not that.
+    #[tokio::test]
+    async fn the_orphan_sweep_keeps_the_chunk_cache_of_a_live_attachment() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let pdf_bytes = crate::doc_convert::test_support::pdf_with_text_pages(2, &[1, 2]);
+        let id = write_test_attachment_bytes(base, session, "live.pdf", "application/pdf", &pdf_bytes)
+            .await;
+        let record = load_session_file(base, session, None, &id).await.unwrap();
+        let chunk = chunk_sidecar(&record.absolute_path, 1, 2);
+        std::fs::write(&chunk, "cached chunk").unwrap();
+
+        let removed = sweep_orphan_assets(base, None).await.unwrap();
+
+        let chunk_name = chunk
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap()
+            .to_string();
+        assert!(
+            !removed.contains(&chunk_name),
+            "the sweep must not eat the cache of a live attachment: {removed:?}"
+        );
+        assert!(chunk.exists(), "the chunk cache survives the sweep");
+    }
+
+    /// And it goes with the bytes when the attachment really is deleted.
+    #[tokio::test]
+    async fn deleting_an_attachment_takes_its_chunk_cache_with_it() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let pdf_bytes = crate::doc_convert::test_support::pdf_with_text_pages(2, &[1, 2]);
+        let id = write_test_attachment_bytes(base, session, "gone.pdf", "application/pdf", &pdf_bytes)
+            .await;
+        let record = load_session_file(base, session, None, &id).await.unwrap();
+        let chunk = chunk_sidecar(&record.absolute_path, 1, 2);
+        std::fs::write(&chunk, "cached chunk").unwrap();
+
+        let outcome = delete_asset_reference(base, None, &id).await.unwrap();
+
+        assert!(outcome.blob_removed, "the bytes went");
+        assert!(
+            !chunk.exists(),
+            "the chunk cache went with the bytes: {} still exists",
+            chunk.display()
         );
     }
 
