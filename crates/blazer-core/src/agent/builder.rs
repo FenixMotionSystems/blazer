@@ -408,6 +408,15 @@ impl AgentBuilder {
         self
     }
 
+    /// The whole turn's ceiling, in model calls, when the agent itself asks for
+    /// one («Máx. pasos» in its file). Unlike [`Self::max_iterations`], this one
+    /// ends the turn: the batch cap is refilled by the outer loop while the
+    /// context has room, so it cannot keep the promise an agent's number makes.
+    pub fn turn_call_ceiling(mut self, max: Option<usize>) -> Self {
+        self.config.max_turn_calls = max.filter(|max| *max > 0);
+        self
+    }
+
     pub fn with_ask_user_tool_enabled(mut self, enabled: bool) -> Self {
         self.config.ask_user_tool_enabled = enabled;
         self

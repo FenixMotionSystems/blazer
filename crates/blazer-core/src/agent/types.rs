@@ -67,6 +67,15 @@ pub enum AgentState {
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
     pub max_iterations: usize,
+    /// Hard number of model calls one turn may make. `None` = the turn is
+    /// governed by the batch cap and the context budget.
+    ///
+    /// `max_iterations` is a *per-batch* cap: when a batch ends, the outer loop
+    /// starts another one as long as the context has room, so a model that
+    /// keeps calling tools runs past it. An agent's own «Máx. pasos» is a
+    /// promise to the person who typed it, so it lands here instead: three
+    /// steps mean three calls and the turn closes saying why.
+    pub max_turn_calls: Option<usize>,
     pub tool_timeout_seconds: u64,
     pub auto_approve_read_only: bool,
     pub ask_user_tool_enabled: bool,
@@ -93,6 +102,7 @@ impl Default for AgentConfig {
             // not a tight leash — capable models iterate over hundreds of tool
             // calls without losing the thread.
             max_iterations: 1000,
+            max_turn_calls: None,
             tool_timeout_seconds: 30,
             auto_approve_read_only: true,
             ask_user_tool_enabled: true,
