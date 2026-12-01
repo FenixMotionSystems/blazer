@@ -1486,6 +1486,19 @@ fn host_blocks(spec: &LaunchSpec) -> HostBlocks {
     }
 }
 
+/// The desktop notifier a new host starts with. In test builds it shows
+/// nothing: a test host that stops on a permission must not pop a real
+/// notification on the desktop of whoever runs the suite (seen on 01-12:
+/// «Blazer · agente-1 · Espera tu permiso para bash: curl … | sh»). Tests
+/// that want to see the notices use `with_notifier`.
+fn default_notifier() -> fn(&DesktopNotice) {
+    if cfg!(test) {
+        |_| {}
+    } else {
+        desktop_notice::deliver_native
+    }
+}
+
 impl Host {
     pub fn new(max_concurrent: usize) -> Self {
         let (broadcast, _) = broadcast::channel(512);
@@ -1513,7 +1526,7 @@ impl Host {
             peers,
             peer_wakes: Mutex::new(peer_wakes),
             peer_wake_tx,
-            notifier: Arc::new(desktop_notice::deliver_native),
+            notifier: Arc::new(default_notifier()),
         }
     }
 
