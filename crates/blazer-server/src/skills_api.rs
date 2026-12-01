@@ -5,9 +5,8 @@
 //
 // Skills live under `<scope base>/skills/<category>/<name>/SKILL.md`
 // (crates/blazer-core/src/tools/skills.rs). The global scope is
-// machine-canonical (`blazer_core::blazer_dir()`, honoring `BLAZER_HOME`) —
-// this is where the server installs the baked `agent-builder` seed on
-// startup (see main.rs). The workspace scope mirrors what memory_api.rs does
+// machine-canonical (`blazer_core::blazer_dir()`, honoring `BLAZER_HOME`).
+// The workspace scope mirrors what memory_api.rs does
 // for its own "workspace" scope: derived from `state.config.storage.worktrees_dir`
 // via `files::workspace_memory_dir`, since per skills.rs's own doc comment,
 // workspace skills live under `<workspace memory scope>/skills`.

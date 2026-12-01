@@ -1343,10 +1343,19 @@ async fn main() -> Result<()> {
         Arc::clone(&research_config),
     );
 
-    // Idempotently install the baked agent-builder seed skill
+    // The agent designer has its own prompt now (DA1, 2026-11-30), so the
+    // `agent-builder` seed skill is gone from the binary and from the startup:
+    // it used to land in <blazer_dir()>/skills and show up in the skill list of
+    // EVERY chat, where it talks about tools those chats do not have. What the
+    // old startup installed is removed here (answer 7 of the design: by code,
+    // not by hand). Idempotent: with no copy left it does nothing.
     let base = blazer_core::blazer_dir();
-    if let Err(e) = blazer_core::tools::skills::ensure_seed_skill_installed(&base) {
-        tracing::warn!("Failed to ensure seed skill is installed: {}", e);
+    match blazer_core::tools::skills::remove_legacy_agent_builder_skill(&base) {
+        Ok(removed) if removed > 0 => {
+            tracing::info!("Removed the legacy agent-builder skill the old startup installed")
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Failed to remove the legacy agent-builder skill: {}", e),
     }
 
     // Periodic skills audit: prune consistently-failing skills in background.
@@ -3964,15 +3973,14 @@ async fn handle_client_message(
             }
 
             if builder_mode {
-                let base_dir = blazer_core::blazer_dir();
-                let skill_body = blazer_core::tools::skills::agent_builder_skill_body(&base_dir)
-                    .unwrap_or_else(|| "".to_string());
+                // No skill is read from disk here any more: the designer's
+                // rules come with the prompt (DA1) and the `agent-builder`
+                // seed is gone.
                 let draft_json = agent_draft
                     .as_ref()
                     .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
                     .unwrap_or_else(|| "{}".to_string());
-                system_prompt =
-                    build_builder_system_prompt(&system_prompt, &skill_body, &draft_json);
+                system_prompt = build_builder_system_prompt(&system_prompt, &draft_json);
             }
 
             // Web chat: ensure an isolated runner workspace for this session (if a

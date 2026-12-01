@@ -1257,11 +1257,7 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
     )
 }
 
-pub fn build_builder_system_prompt(
-    base_prompt: &str,
-    skill_body: &str,
-    draft_json: &str,
-) -> String {
+pub fn build_builder_system_prompt(base_prompt: &str, draft_json: &str) -> String {
     // The base prompt is the general web-chat prompt, which advertises canvas,
     // code, file and other tools. In builder mode the model has exactly ONE tool
     // (`update_agent_draft`); the rest are NOT available. Without a hard override
@@ -1269,8 +1265,12 @@ pub fn build_builder_system_prompt(
     // SEARCH/REPLACE blocks to "write" the agent — which are ignored here, so the
     // draft never updates (the user sees raw markup and "nothing gets created").
     // These final rules win because they come last and are unambiguous.
+    //
+    // The designer used to get an `agent-builder` SKILL.md read from disk here.
+    // That is gone (DA1, 2026-11-30): the skill leaked into every chat's skill
+    // list, and the designer's own prompt replaces it.
     format!(
-        "{base}\n\n## Agent builder skill\n{skill}\n\n## Current draft\n{draft}\n\n\
+        "{base}\n\n## Current draft\n{draft}\n\n\
 ## Agent Designer — operating rules (these OVERRIDE everything above)\n\
 You are the **Agent Designer**, not a general assistant. In this mode:\n\
 - You have exactly TWO tools: `update_agent_draft` (to write/change fields) and \
@@ -1292,7 +1292,6 @@ only sees broken raw text.\n\
 short lists is fine). In the SAME turn where you have new or revised fields, call \
 `update_agent_draft`. Reply in the user's language.",
         base = base_prompt,
-        skill = skill_body,
         draft = draft_json
     )
 }
@@ -1710,18 +1709,18 @@ mod tests {
     #[test]
     fn test_build_builder_system_prompt() {
         let base = "base system prompt";
-        let skill = "builder skill body";
         let draft = "{\"name\": \"agent\"}";
-        let res = build_builder_system_prompt(base, skill, draft);
+        let res = build_builder_system_prompt(base, draft);
         assert!(res.contains(base));
-        assert!(res.contains("## Agent builder skill"));
-        assert!(res.contains(skill));
         assert!(res.contains("## Current draft"));
         assert!(res.contains(draft));
         // Hard override must be present: only update_agent_draft, no canvas.
         assert!(res.contains("update_agent_draft"));
         assert!(res.contains(":::canvasedit"));
         assert!(res.contains("OVERRIDE everything above"));
+        // The `agent-builder` skill is gone (DA1, 2026-11-30): nothing is read
+        // from disk for the designer, so the skill block must not come back.
+        assert!(!res.contains("## Agent builder skill"));
     }
 
     #[test]

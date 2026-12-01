@@ -17,10 +17,9 @@ pub struct SkillStats {
 ///
 /// Global skills are deliberately decoupled from the "global" MEMORY scope of
 /// the host manifest: memory scope dirs move between hosts (TUI vs server), but
-/// the user's skill library is canonical per machine — and this is where the
-/// server installs the baked `agent-builder` seed, so resolving global skills
-/// here makes that seed visible to the agent. Workspace skills keep living
-/// under `<workspace memory scope>/skills` (per-workspace, manifest-provided).
+/// the user's skill library is canonical per machine, so one install serves
+/// both. Workspace skills keep living under `<workspace memory scope>/skills`
+/// (per-workspace, manifest-provided).
 fn global_skills_base() -> PathBuf {
     crate::session::blazer_dir()
 }
@@ -865,8 +864,7 @@ pub const CUSTOMIZE_BLAZER_SKILL_DESCRIPTION: &str = "Use ONLY when editing or c
 /// Location reported for skills that live in code instead of on disk.
 pub const BUILTIN_SKILL_LOCATION: &str = "<built-in>";
 
-/// Body of the built-in `customize-blazer` skill (frontmatter stripped, same
-/// pattern as `ensure_seed_skill_installed`).
+/// Body of the built-in `customize-blazer` skill (frontmatter stripped).
 fn customize_blazer_skill_body() -> &'static str {
     let doc = include_str!("../../../../prompts/skills/customize-blazer.md");
     match doc.find("\n---\n") {
@@ -1011,30 +1009,6 @@ pub fn build_skills_prompt_with_options(
     ];
     lines.extend(skill_listing_lines(&skills_map));
     Some(lines.join("\n"))
-}
-
-pub fn ensure_seed_skill_installed(base: &Path) -> Result<()> {
-    if find_skill_dir(base, "agent-builder").is_none() {
-        let seed = include_str!("../../../../prompts/skills/agent-builder.md");
-        let body = if let Some(idx) = seed.find("\n---\n") {
-            &seed[idx + 5..]
-        } else {
-            seed
-        };
-        write_skill_at(
-            base,
-            "general",
-            "agent-builder",
-            "Designs custom agents by interviewing the user and filling the draft",
-            body,
-        )?;
-    }
-    Ok(())
-}
-
-pub fn agent_builder_skill_body(base: &Path) -> Option<String> {
-    let dir = find_skill_dir(base, "agent-builder")?;
-    std::fs::read_to_string(dir.join("SKILL.md")).ok()
 }
 
 /// Name of the skill the server used to install on startup. It is gone from
@@ -1766,36 +1740,6 @@ mod tests {
         let m = migrate_global_skills_tree(legacy.path(), canonical.path()).unwrap();
         assert_eq!(m, SkillsMigration::default());
         assert!(!canonical.path().join("skills").exists());
-    }
-
-    #[test]
-    fn ensure_seed_skill_installs_when_absent() {
-        let dir = tempdir().unwrap();
-        assert!(find_skill_dir(dir.path(), "agent-builder").is_none());
-        ensure_seed_skill_installed(dir.path()).unwrap();
-        assert!(find_skill_dir(dir.path(), "agent-builder").is_some());
-        let body = agent_builder_skill_body(dir.path()).unwrap();
-        assert!(body.contains("agent-builder"));
-        assert!(body.contains("Designs custom agents"));
-    }
-
-    #[test]
-    fn ensure_seed_skill_idempotent() {
-        let dir = tempdir().unwrap();
-        ensure_seed_skill_installed(dir.path()).unwrap();
-        // Modify it
-        write_skill_at(
-            dir.path(),
-            "general",
-            "agent-builder",
-            "desc",
-            "modified body",
-        )
-        .unwrap();
-        // Install again
-        ensure_seed_skill_installed(dir.path()).unwrap();
-        let body = agent_builder_skill_body(dir.path()).unwrap();
-        assert!(body.contains("modified body"));
     }
 
     // =========================================================================
