@@ -141,7 +141,7 @@ pub fn machine_name() -> String {
 ///
 /// Not `$HOSTNAME`: that is a bash variable, and zsh — the default shell on
 /// macOS and on the machine this was written on — does not set it.
-fn machine_hostname() -> Option<String> {
+pub fn machine_hostname() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         let mut buf = [0u8; 256];

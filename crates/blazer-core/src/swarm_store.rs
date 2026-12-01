@@ -389,7 +389,15 @@ impl LeaseIdentity {
 
     pub fn for_current_process() -> Self {
         let pid = std::process::id();
-        let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".to_string());
+        // Not `$HOSTNAME`: zsh — the default shell on macOS — never sets it, so
+        // every lease written from a zsh launch said "unknown-host" and no
+        // second process on the same machine could tell it was the same box.
+        // `machine_hostname` asks the OS. A lease written before this fix keeps
+        // its old `host_instance_id`; it is not this process's, so it is left
+        // to expire instead of being released, which is what a takeover
+        // already handles.
+        let host = blazer_common::client_identity::machine_hostname()
+            .unwrap_or_else(|| "unknown-host".to_string());
         let start_marker = process_start_marker(pid);
         Self::new(host, pid, start_marker)
     }
@@ -2574,8 +2582,44 @@ mod tests {
     use std::thread;
     use tempfile::TempDir;
 
+    /// Only the test below touches the process environment; holding this keeps
+    /// two runs of it from seeing each other's `$HOSTNAME`.
+    static HOSTNAME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn timestamp(seconds: i64) -> chrono::DateTime<Utc> {
         Utc.timestamp_opt(seconds, 0).unwrap()
+    }
+
+    /// The lease says which machine holds it, so two processes on one computer
+    /// have to agree on the name even when their shells disagree. zsh — the
+    /// default on macOS — does not set `$HOSTNAME`, and the lease used to be
+    /// written as "unknown-host" there.
+    #[test]
+    fn the_lease_names_this_machine_not_the_shell_variable() {
+        struct ShellVariable(Option<std::ffi::OsString>);
+        impl Drop for ShellVariable {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("HOSTNAME", value),
+                    None => std::env::remove_var("HOSTNAME"),
+                }
+            }
+        }
+
+        let _guard = HOSTNAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ShellVariable(std::env::var_os("HOSTNAME"));
+        // A lie a shell would never tell: whatever it is, it is not the name
+        // this machine answers to.
+        std::env::set_var("HOSTNAME", "not-the-machines-name");
+
+        let identity = LeaseIdentity::for_current_process();
+
+        assert_ne!(identity.host_instance_id, "not-the-machines-name");
+        assert_ne!(identity.host_instance_id, "unknown-host");
+        assert_eq!(
+            Some(identity.host_instance_id),
+            blazer_common::client_identity::machine_hostname()
+        );
     }
 
     #[test]
