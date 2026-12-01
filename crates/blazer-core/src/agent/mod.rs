@@ -50,6 +50,7 @@ use thinking_parser::ThinkingParser;
 mod todo_reminder;
 use todo_reminder::TodoReminder;
 mod helpers;
+pub mod designer;
 #[cfg(test)]
 mod prompt_inventory;
 use helpers::{
