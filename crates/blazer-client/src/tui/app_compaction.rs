@@ -320,8 +320,10 @@ impl App {
     /// shape `handle_submit` builds for a real turn — and spawns
     /// `Agent::run_manual_compaction()` instead of a real turn. That runs the
     /// SAME core `force_compaction` automatic mid-turn compaction uses
-    /// (tagged `CompactionReason::Manual`), so manual compaction now creates
-    /// a linked child session and drives the UI purely through
+    /// (tagged `CompactionReason::Manual`), so manual compaction folds the same
+    /// turns into a summary and stays in the same session — no child session,
+    /// see `AgentMessage::Compacted` in `blazer-core/src/protocol.rs` — and
+    /// drives the UI purely through
     /// `AgentMessage::Compacting`/`Compacted`/`ResponseComplete`/`Error` —
     /// the same events `session_handler.rs` already renders for automatic
     /// compaction. Non-blocking: spawned like a normal turn instead of

@@ -124,8 +124,8 @@ use blazer_extras::{contacts, figma, github, mail, storage, youtube};
 pub use ask_user::*;
 pub use bash::*;
 pub use bash_classifier::{
-    classify_bash_command, classify_bash_command_in, decision_for, is_auto_approvable,
-    risk_warning, Decision, RiskContext, RiskLevel,
+    classify_bash_command, classify_bash_command_in, decision_for, risk_warning, Decision,
+    RiskContext, RiskLevel,
 };
 pub use file::*;
 pub use image::*;
@@ -2552,10 +2552,13 @@ mod bash_classifier_integration_tests {
             bash_classifier::classify_bash_command("rm -rf /"),
             bash_classifier::RiskLevel::Forbidden
         );
-        assert!(!bash_classifier::is_auto_approvable(
-            "rm -rf /",
-            &crate::PermissionMode::BypassPermissions
-        ));
+        assert_ne!(
+            bash_classifier::decision_for(
+                bash_classifier::classify_bash_command("rm -rf /"),
+                &crate::PermissionMode::BypassPermissions
+            ),
+            bash_classifier::Decision::Pass
+        );
         assert!(bash_classifier::risk_warning(bash_classifier::RiskLevel::Critical).is_some());
     }
 }
