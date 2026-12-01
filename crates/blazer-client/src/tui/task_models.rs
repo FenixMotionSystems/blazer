@@ -2,17 +2,20 @@
 //! current connection mode. See
 //! `docs/specs/2026-08-13-tui-per-task-models-design.md`.
 
+use super::app_context_metrics::resolve_context_from_map;
 use super::models::{BlazerClientTomlConnection, BlazerClientTomlWorkloads};
 use blazer_common::llm::{DirectProviderCatalogEntry, ProviderConfig};
 use blazer_common::workload::WorkloadBinding;
 
 /// A task this TUI asks a model for.
 ///
-/// Three, derived from callers rather than from `Workload::ALL`: `llm` is
-/// owned by `/model`, `fim` and `embeddings` are never requested by the TUI,
-/// and `ocr` is deferred (spec §8). Compaction is deliberately absent — its
-/// payload is the whole conversation untruncated, so anything serving it needs
-/// a context window as large as the main model's.
+/// Derived from callers rather than from `Workload::ALL`: `llm` is owned by
+/// `/model`, `fim` and `embeddings` are never requested by the TUI, and `ocr`
+/// is deferred (spec §8). Compaction was deliberately absent until 2026-11-30:
+/// its payload is the whole conversation untruncated, so anything serving it
+/// needs a context window at least as large as the main model's. Javiju's
+/// decision that day keeps the slot and that requirement, as a check
+/// (`compaction_slot_that_fits`) instead of a missing row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskSlot {
     Title,
@@ -21,6 +24,9 @@ pub enum TaskSlot {
     /// "Where you left off" cards. A background task: runs on the model the
     /// person picked here, or on a safe default, or not at all.
     Recap,
+    /// The summary `/compact` and the automatic rung write: the model chosen
+    /// here if it can carry the conversation, else the session's.
+    Compaction,
     /// The `auto`-mode reviewer (P4): which model judges High-risk actions.
     /// Direct mode dials its provider's `/v1/systemone`; server mode posts to
     /// the server's `decision` route (`/api/decision`).
@@ -32,11 +38,12 @@ pub enum TaskSlot {
 }
 
 impl TaskSlot {
-    pub const ALL: [TaskSlot; 6] = [
+    pub const ALL: [TaskSlot; 7] = [
         TaskSlot::Title,
         TaskSlot::WebFilter,
         TaskSlot::Vision,
         TaskSlot::Recap,
+        TaskSlot::Compaction,
         TaskSlot::Decision,
         TaskSlot::Default,
     ];
@@ -47,6 +54,7 @@ impl TaskSlot {
             TaskSlot::WebFilter => "web_filter",
             TaskSlot::Vision => "vision",
             TaskSlot::Recap => "recap",
+            TaskSlot::Compaction => "compaction",
             TaskSlot::Decision => "decision",
             TaskSlot::Default => "default",
         }
@@ -62,6 +70,28 @@ impl TaskSlot {
             .into_iter()
             .find(|slot| slot.as_str() == value)
     }
+}
+
+/// The compaction slot, once the only rule that can veto it has been applied:
+/// it must be at least as wide as the session's model, because the summary
+/// reads a conversation sized for that window.
+///
+/// Returns the slot to use — `None` means "the session's model, as before" —
+/// and whether a configured slot was IGNORED for being narrower, which the
+/// caller announces. An unknown slot window is not second-guessed: the rule is
+/// "less window than the session", not "a window I cannot see".
+pub fn compaction_slot_that_fits<'a>(
+    binding: Option<&'a WorkloadBinding>,
+    slot_window: Option<usize>,
+    session_window: usize,
+) -> (Option<&'a WorkloadBinding>, bool) {
+    let (Some(binding), Some(slot_window)) = (binding, slot_window) else {
+        return (binding, false);
+    };
+    if slot_window < session_window {
+        return (None, true);
+    }
+    (Some(binding), false)
 }
 
 /// Turn a stored preference into a concrete binding for the CURRENT mode, or
@@ -337,6 +367,101 @@ impl super::App {
             }
         }
     }
+
+    /// The window this TUI knows for the model chosen for the `compaction` task,
+    /// if it knows one at all: the server's per-model figure in server mode, the
+    /// local catalogue's in direct mode.
+    ///
+    /// `None` is "not known HERE", never a made-up number: the slot is vetoed
+    /// only when its window is known to be narrower than the session's.
+    pub(super) fn compaction_slot_window(&self) -> Option<usize> {
+        let (_, config) = Self::load_client_toml_for_write().ok()?;
+        let workloads = config.workloads.as_ref()?;
+        let is_server = self.resolved_connection_mode_snapshot() == "server";
+        let pref = if is_server {
+            workloads.server.get(TaskSlot::Compaction.as_str())?
+        } else {
+            workloads.direct.get(TaskSlot::Compaction.as_str())?
+        };
+        let model = pref
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())?;
+        let provider_id = pref
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())?;
+        if is_server {
+            let state = self.server_backend_state.as_ref()?;
+            let provider = state
+                .providers
+                .iter()
+                .find(|provider| provider.id == provider_id)
+                .or_else(|| {
+                    state
+                        .providers
+                        .iter()
+                        .find(|provider| provider.models.iter().any(|m| m == model))
+                })?;
+            return resolve_context_from_map(&provider.model_context_sizes, model)
+                .or_else(|| provider.context_size.map(|v| v as usize).filter(|v| *v > 0));
+        }
+        Self::catalog_model_context_tokens(provider_id, Some(model))
+    }
+
+    /// The provider that writes this turn's summaries: the model chosen for the
+    /// `compaction` task when it can carry this session, else `None` — the
+    /// session's own model, exactly as before this slot existed.
+    ///
+    /// Javiju, 30-11: the model chosen for the task, never one picked per
+    /// message. A slot whose window is NARROWER than the session's is ignored
+    /// and announced once: the summary reads a conversation sized for the
+    /// session's window, so a smaller model would refuse the very request the
+    /// slot exists to make.
+    pub(super) fn compaction_turn_provider(&mut self) -> Option<ProviderConfig> {
+        let connection = self.connection_snapshot.clone();
+        let binding = Self::task_binding(&connection, TaskSlot::Compaction);
+        let slot = binding.as_ref()?;
+        let session_window = self.resolved_max_context_tokens();
+        let slot_window = self.compaction_slot_window();
+        let (fits, ignored) =
+            compaction_slot_that_fits(binding.as_ref(), slot_window, session_window);
+        if ignored {
+            self.announce_narrow_compaction_slot(slot.model(), slot_window, session_window);
+            return None;
+        }
+        fits.and_then(|_| Self::task_provider_config(&connection, TaskSlot::Compaction))
+    }
+
+    /// Say it once per process. It is a configuration mistake, not news to
+    /// repeat on every turn.
+    fn announce_narrow_compaction_slot(
+        &mut self,
+        model: &str,
+        slot_window: Option<usize>,
+        session_window: usize,
+    ) {
+        if self.compaction_slot_warned {
+            return;
+        }
+        self.compaction_slot_warned = true;
+        let window = slot_window.unwrap_or_default().to_string();
+        let session = session_window.to_string();
+        let text = crate::tui::i18n::t(
+            &self.lang,
+            "compact-slot-ignored",
+            &[
+                ("model", &model),
+                ("window", &window.as_str()),
+                ("session", &session.as_str()),
+            ],
+        )
+        .to_string();
+        self.toasts
+            .push(crate::tui::toast::ToastKind::Warning, "Blazer", text);
+    }
 }
 
 #[cfg(test)]
@@ -524,7 +649,77 @@ mod tests {
         for slot in TaskSlot::ALL {
             assert_eq!(TaskSlot::from_str(slot.as_str()), Some(slot));
         }
-        assert_eq!(TaskSlot::from_str("compaction"), None);
+        assert_eq!(
+            TaskSlot::from_str("compaction").map(|slot| slot.as_str()),
+            Some("compaction"),
+            "compaction is a task row now: Javiju, 30-11"
+        );
+    }
+
+    /// Javiju, 30-11: `/compact` uses the model chosen for that task when there
+    /// is one, and the session's when there is not. Never per message.
+    #[test]
+    fn a_compaction_slot_with_a_window_of_its_own_is_the_model_used() {
+        let w = workloads("server", "compaction", "local", "qwen3.6-4b");
+        let binding = resolve_task_binding(
+            Some(&w),
+            TaskSlot::Compaction,
+            "server",
+            "http://server:8181",
+            Some("tok"),
+            no_direct_providers,
+        );
+        let (chosen, ignored) = compaction_slot_that_fits(binding.as_ref(), Some(131_072), 32_768);
+        assert_eq!(
+            chosen.map(|binding| binding.model().to_string()),
+            Some("qwen3.6-4b".to_string())
+        );
+        assert!(!ignored);
+    }
+
+    #[test]
+    fn without_a_compaction_slot_the_session_model_compacts() {
+        let (chosen, ignored) = compaction_slot_that_fits(None, Some(131_072), 32_768);
+        assert!(chosen.is_none(), "nothing chosen: the caller keeps its own");
+        assert!(!ignored, "and nothing was ignored, so nothing to announce");
+    }
+
+    #[test]
+    fn a_compaction_slot_narrower_than_the_session_is_ignored_and_reported() {
+        // The summary has to read what the SESSION holds; a 8k slot cannot.
+        let w = workloads("server", "compaction", "local", "tiny");
+        let binding = resolve_task_binding(
+            Some(&w),
+            TaskSlot::Compaction,
+            "server",
+            "http://server:8181",
+            None,
+            no_direct_providers,
+        );
+        let (chosen, ignored) = compaction_slot_that_fits(binding.as_ref(), Some(8_192), 32_768);
+        assert!(
+            chosen.is_none(),
+            "a narrower window would refuse the summary it exists to make"
+        );
+        assert!(ignored, "the person has to be told it was ignored");
+    }
+
+    #[test]
+    fn a_compaction_slot_of_unknown_width_is_not_second_guessed() {
+        // Nothing says it is narrower, so it stands: the rule is «less window
+        // than the session», not «a window I cannot see».
+        let w = workloads("server", "compaction", "local", "qwen3.6-4b");
+        let binding = resolve_task_binding(
+            Some(&w),
+            TaskSlot::Compaction,
+            "server",
+            "http://server:8181",
+            None,
+            no_direct_providers,
+        );
+        let (chosen, ignored) = compaction_slot_that_fits(binding.as_ref(), None, 32_768);
+        assert!(chosen.is_some());
+        assert!(!ignored);
     }
 
     #[test]

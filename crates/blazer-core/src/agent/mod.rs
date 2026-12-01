@@ -143,6 +143,11 @@ pub struct Agent {
 
     // LLM providers
     main_provider: Arc<dyn LlmProvider>,
+    /// Who writes summaries. `None` — the default — means the session's own
+    /// provider, which is also the only one whose prompt cache the summary
+    /// request on a prefix can reuse. A surface that lets the person pick a
+    /// model for this task (the TUI's `[workloads] compaction`) sets one.
+    compaction_provider: Option<Arc<dyn LlmProvider>>,
     oracle_provider: Option<Arc<dyn LlmProvider>>,
 
     // Tool execution
@@ -4123,9 +4128,15 @@ impl Agent {
         trigger: crate::session::CompactionTrigger,
     ) -> Option<String> {
         self.trace_request(&request);
-        let mut rx = self
-            .main_provider
-            .stream_completion(request, CancellationToken::new());
+        // The person may have picked a model for this task (`[workloads]
+        // compaction`): the summary is its job, not the conversation's. Without
+        // one the session's provider answers, as it always has.
+        let provider = self
+            .compaction_provider
+            .as_ref()
+            .unwrap_or(&self.main_provider)
+            .clone();
+        let mut rx = provider.stream_completion(request, CancellationToken::new());
         let mut text = String::new();
         let mut cache_read = None;
         let mut cache_written = None;

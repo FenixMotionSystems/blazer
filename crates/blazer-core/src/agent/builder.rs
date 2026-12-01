@@ -49,6 +49,7 @@ pub struct AgentBuilder {
     plans_scope: PlansScope,
     config: AgentConfig,
     main_provider: Option<Arc<dyn LlmProvider>>,
+    compaction_provider: Option<Arc<dyn LlmProvider>>,
     oracle_provider: Option<Arc<dyn LlmProvider>>,
     system_prompt: String,
     memory_prompt: Option<String>,
@@ -113,6 +114,7 @@ impl AgentBuilder {
         Self {
             config: AgentConfig::default(),
             main_provider: None,
+            compaction_provider: None,
             oracle_provider: None,
             system_prompt: "You are a helpful coding assistant.".into(),
             memory_prompt: None,
@@ -241,6 +243,15 @@ impl AgentBuilder {
 
     pub fn main_provider(mut self, p: Arc<dyn LlmProvider>) -> Self {
         self.main_provider = Some(p);
+        self
+    }
+
+    /// Who writes the summaries, when it is not the session's own model.
+    /// Surfaces that let the person pick a model per task (the TUI's
+    /// `[workloads] compaction`) pass it here; without it every summary rides
+    /// the conversation's provider, which is what reuses its prompt cache.
+    pub fn compaction_provider(mut self, p: Arc<dyn LlmProvider>) -> Self {
+        self.compaction_provider = Some(p);
         self
     }
 
@@ -602,6 +613,7 @@ impl AgentBuilder {
         let AgentBuilder {
             config,
             main_provider,
+            compaction_provider,
             oracle_provider,
             system_prompt,
             memory_prompt,
@@ -1234,6 +1246,7 @@ impl AgentBuilder {
             cache_trace: Default::default(),
             state: AgentState::Idle,
             main_provider,
+            compaction_provider,
             oracle_provider,
             mcp_summary_hint,
             mcp_tools: agent_mcp_tools,

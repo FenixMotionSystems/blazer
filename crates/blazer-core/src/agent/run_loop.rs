@@ -10114,6 +10114,72 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// E4, 2026-12-01 (Javiju, 30-11): the summary may go to a model chosen for
+    /// that task. When one is set, the conversation's model must not be asked
+    /// to write it — and when none is, it still is, exactly as before.
+    #[tokio::test]
+    async fn a_summary_goes_to_the_task_slot_model_when_one_is_set() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let body = "palabra ".repeat(700);
+        let mut pairs = Vec::new();
+        for turn in 0..12 {
+            pairs.push(("user".to_string(), format!("pregunta {turn}: {body}")));
+            pairs.push(("assistant".to_string(), format!("respuesta {turn}: {body}")));
+        }
+        let measured = crate::compaction::estimate_conversation_tokens(&pairs);
+        let window = ((measured as f32) / 0.905) as usize;
+        let reserve = 512;
+
+        // The conversation's model answers nothing: if the summary reaches it,
+        // the test fails on the missing summary instead of passing by luck.
+        let session_model = Arc::new(ScriptedProvider::new(vec![]));
+        let slot_model = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "<BRIEF>resumen del modelo de la tarea</BRIEF>".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(session_model.clone())
+            .compaction_provider(slot_model.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("compaction-slot".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .context_window_tokens(window)
+            .output_reserve_tokens(reserve)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.history = pairs
+            .iter()
+            .map(|(role, text)| ChatMessage::text(role.as_str(), text.clone()))
+            .collect();
+
+        agent
+            .check_and_trigger_compaction()
+            .await
+            .expect("the ladder runs");
+
+        assert_eq!(
+            slot_model.inputs.lock().unwrap().len(),
+            1,
+            "the summary is the task slot's job"
+        );
+        assert!(
+            session_model.inputs.lock().unwrap().is_empty(),
+            "the conversation's model was never asked to summarise"
+        );
+        assert!(
+            agent
+                .history
+                .iter()
+                .any(|message| message.content.contains("resumen del modelo de la tarea")),
+            "and the summary it wrote is the one that landed"
+        );
+    }
+
     /// The fall-through: a summary that did not free enough hands over to the
     /// prune rung — and the prune rung does not, and cannot, run before it.
     #[tokio::test]
