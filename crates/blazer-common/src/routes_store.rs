@@ -25,6 +25,10 @@ pub struct RoutesStoreFile {
     pub web_filter_provider_id: Option<String>,
     #[serde(default)]
     pub decision_provider_id: Option<String>,
+    /// The agent designer's own route (the web builder chat): the local model
+    /// that serves Inkling by default, never the chat model by accident.
+    #[serde(default)]
+    pub designer_provider_id: Option<String>,
     #[serde(default)]
     pub embeddings_provider_id: Option<String>,
     #[serde(default)]
@@ -41,6 +45,8 @@ pub struct RoutesStoreFile {
     pub web_filter_model: Option<String>,
     #[serde(default)]
     pub decision_model: Option<String>,
+    #[serde(default)]
+    pub designer_model: Option<String>,
     /// The `auto`-mode reviewer's block threshold: a `noul` answer above this
     /// blocks the action. Stored here so setting it from any surface survives a
     /// restart, like the route it belongs to.
@@ -88,6 +94,7 @@ mod tests {
             title_provider_id: Some("gemma-title".into()),
             web_filter_provider_id: Some("cheap".into()),
             decision_provider_id: Some("d1-decision".into()),
+            designer_provider_id: Some("local".into()),
             embeddings_provider_id: Some("granite-embed".into()),
             fim_model: Some("codestral".into()),
             vision_model: Some("glm-4.6v".into()),
@@ -96,6 +103,7 @@ mod tests {
             title_model: Some("gemma-2b-title".into()),
             web_filter_model: Some("qwen3-4b".into()),
             decision_model: Some("d1-2B".into()),
+            designer_model: Some("inkling-2-mini".into()),
             decision_threshold: Some(0.6),
             embeddings_model: Some("ibm-granite/granite-embedding-311m-multilingual-r2".into()),
         };
