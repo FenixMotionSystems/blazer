@@ -882,6 +882,12 @@ where
         if app.poll_remote_take_inbox() {
             needs_redraw = true;
         }
+        // `/take` between two windows of this machine (D2): the request this
+        // window left and the one it has to answer are both in the session
+        // folder, so one cheap poll per frame keeps them in step.
+        if app.tick_local_take() {
+            needs_redraw = true;
+        }
         if app.poll_probe_inbox() {
             needs_redraw = true;
         }
