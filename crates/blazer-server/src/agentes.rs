@@ -1207,6 +1207,35 @@ pub fn knowledge_manifest(project_dir: &Path) -> Option<String> {
     Some(manifest)
 }
 
+/// The system prompt of a turn with a project agent: Blazer's own prompt for the
+/// surface, then the agent's instructions, then the documents the project has.
+///
+/// One function because the chat and the trial run (`agent_probe`, `test_agent`,
+/// «Probar») must send the same prompt. Two copies of these twelve lines is how
+/// the preview tab came to test an agent nobody had: another system prompt, no
+/// tools, no knowledge (P16). The order is the chat's, and it matters: the
+/// agent's words ride after Blazer's, and the knowledge list closes the block.
+pub fn compose_agent_system_prompt(
+    base_prompt: String,
+    agent: Option<&AgentDefinition>,
+    project_root: Option<&Path>,
+) -> String {
+    let mut system_prompt = base_prompt;
+    if let Some(agent) = agent {
+        if !agent.system_prompt.trim().is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(agent.system_prompt.trim());
+        }
+    }
+    if let Some(project_root) = project_root {
+        if let Some(manifest) = knowledge_manifest(project_root) {
+            system_prompt.push_str("\n\n## Knowledge available\n");
+            system_prompt.push_str(&manifest);
+        }
+    }
+    system_prompt
+}
+
 /// `POST /api/projects/:slug/knowledge` — upload a file to the project's knowledge dir.
 /// Converts documents to readable `.md` files; scanned PDFs route to the OCR pipeline.
 pub async fn upload_knowledge_handler(

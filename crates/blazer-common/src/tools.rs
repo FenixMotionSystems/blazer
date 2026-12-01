@@ -471,6 +471,11 @@ pub enum ToolType {
     /// second "Investigador".
     ListProjectAgents,
 
+    /// Run the draft agent with one message, for real, and report what it did:
+    /// the answer, the tools it used and the tokens it spent. The trial of
+    /// §3.4 — the designer checks its own work instead of guessing (P16).
+    TestAgent,
+
     /// Activates a Goal Mode objective — sets the agent's active goal and
     /// starts the already-built completion-check/stagnation loop.
     ActivateGoal,
@@ -611,6 +616,7 @@ impl ToolType {
             Self::ListModels => "list_models",
             Self::ListProjectKnowledge => "list_knowledge",
             Self::ListProjectAgents => "list_project_agents",
+            Self::TestAgent => "test_agent",
             Self::ActivateGoal => "activate_goal",
             Self::KnowledgeSearch => "knowledge_search",
             Self::KnowledgeRead => "knowledge_read",
@@ -769,6 +775,7 @@ impl ToolType {
                 Some(Self::ListProjectKnowledge)
             }
             "list_project_agents" | "ListProjectAgents" => Some(Self::ListProjectAgents),
+            "test_agent" | "TestAgent" | "try_agent" => Some(Self::TestAgent),
             "activate_goal" | "ActivateGoal" => Some(Self::ActivateGoal),
             "knowledge_search" | "KnowledgeSearch" => Some(Self::KnowledgeSearch),
             "knowledge_read" | "KnowledgeRead" => Some(Self::KnowledgeRead),
@@ -951,6 +958,7 @@ impl ToolType {
             Self::ListModels => "Lists the models this server serves: name, provider, context window, whether it sees images, whether it handles tool calls, its price per million tokens when there is one, and which one is the default.",
             Self::ListProjectKnowledge => "Lists the project's knowledge documents: name, size and its first line. Every agent of the project already reads them; point at a real one in the instructions when it helps.",
             Self::ListProjectAgents => "Lists the other agents this project already has: name, slug and description. Check before creating a second agent that does the same job.",
+            Self::TestAgent => "Runs the agent you are building with one message, for real: its own instructions, the model it recommends, its tools and the project's knowledge. Answers with what it said, which tools it used and what the trial cost. Calls that would leave Blazer (mail, GitHub, storage, contacts, paid image or video) are simulated: nothing is sent and nothing is paid.",
             Self::ActivateGoal => "Activates a Goal Mode objective once the user has confirmed the proposed hard conditions (real commands) and soft criteria (judged). Starts an unattended loop: each time you stop, the commands run and a judge reads the diff and your latest tool results, and you keep working until it is verifiably met, judged impossible, or you get stuck. Prefer hard conditions: they are proof. With none, the judge decides from the evidence you surfaced, so run the checks that show it.",
             Self::KnowledgeSearch => "Find WHERE something is documented in the project's knowledge base. Semantic search over document chunks; returns each chunk with the document it came from. Treat the result as a set of leads, not as the answer: when a chunk looks right, open the whole document with knowledge_read, because a chunk is a fragment and the section that actually answers you may be next to it. Two failure modes worth knowing — summaries and overview tables rank BELOW specific passages, so a broad question ('what kinds of X exist') often needs a higher top_k than a narrow one; and an exact identifier you already know (a filename, a format, an error string) is usually found faster with grep than with this tool. Finding nothing is not evidence the project lacks it: say so rather than concluding it does not exist.",
             Self::KnowledgeRead => "Read a full project knowledge document by name (as listed in the knowledge manifest), returning the ENTIRE document. Use this when semantic search chunks are not enough and you need the whole file — e.g. to summarise or fully understand a document.",
@@ -1079,6 +1087,7 @@ impl ToolType {
             Self::ListModels => "🤖",
             Self::ListProjectKnowledge => "📚",
             Self::ListProjectAgents => "👥",
+            Self::TestAgent => "🧪",
             Self::ActivateGoal => "🎯",
             Self::KnowledgeSearch => "📚",
             Self::KnowledgeRead => "📖",
@@ -1399,6 +1408,7 @@ impl ToolType {
             Self::ListModels,
             Self::ListProjectKnowledge,
             Self::ListProjectAgents,
+            Self::TestAgent,
             Self::ActivateGoal,
             Self::KnowledgeSearch,
             Self::KnowledgeRead,
@@ -3662,6 +3672,16 @@ impl ToolType {
                 "properties": {},
                 "required": []
             }),
+            Self::TestAgent => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "message": {
+                        "type": "string",
+                        "description": "What the person would say to this agent. One message: the trial answers it and stops."
+                    }
+                },
+                "required": ["message"]
+            }),
             Self::UpdateAgentDraft => serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -4347,6 +4367,7 @@ impl ToolType {
             | Self::ListModels
             | Self::ListProjectKnowledge
             | Self::ListProjectAgents => "(no arguments)",
+            Self::TestAgent => "message: str",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
@@ -4485,6 +4506,7 @@ impl ToolType {
             | Self::ListModels
             | Self::ListProjectKnowledge
             | Self::ListProjectAgents => "(no arguments)",
+            Self::TestAgent => "message: str",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
@@ -4938,6 +4960,28 @@ pub fn agent_blockable_tool_names() -> Vec<&'static str> {
         .iter()
         .flat_map(|family| family.tools.iter().map(|tool| tool.name()))
         .collect()
+}
+
+/// Whether calling this tool would make something happen outside Blazer: a mail
+/// that leaves, an issue that gets opened, a file written to the person's
+/// storage or contacts, or a picture or a video that is paid for.
+///
+/// A trial run of an agent (`test_agent`, the «Probar» tab) runs everything
+/// that only reads — web search, YouTube, the project's knowledge, the
+/// sandbox — and answers these instead of making them. Answer 3 of the design's
+/// §5: what only reads is real, what writes outwards is simulated. It is a
+/// function here and not a flag on each call site so the executor, the family
+/// table and the designer's prompt cannot drift apart.
+pub fn tool_writes_outside(tool: &ToolType) -> bool {
+    matches!(
+        tool,
+        ToolType::MailWrite
+            | ToolType::GithubWrite
+            | ToolType::StorageWrite
+            | ToolType::ContactsWrite
+            | ToolType::GenerateImage
+            | ToolType::GenerateVideo
+    )
 }
 
 #[cfg(test)]
@@ -6359,5 +6403,70 @@ mod argument_coercion_tests {
             desc.contains("reviewer"),
             "the model has to know auto goes through the reviewer: {desc}"
         );
+    }
+
+    /// DA3, task 1. «Probar» runs the draft agent for real, except the calls
+    /// that leave Blazer: a trial that sent a mail, opened a GitHub issue or
+    /// paid for an image is not a trial. The list lives here, once, so the
+    /// executor and the panel cannot disagree about what a trial touched.
+    #[test]
+    fn a_trial_run_simulates_exactly_the_calls_that_reach_outside_blazer() {
+        for writes in [
+            ToolType::MailWrite,
+            ToolType::GithubWrite,
+            ToolType::StorageWrite,
+            ToolType::ContactsWrite,
+            ToolType::GenerateImage,
+            ToolType::GenerateVideo,
+        ] {
+            assert!(
+                tool_writes_outside(&writes),
+                "`{}` writes outside Blazer and a trial must not do it",
+                writes.name()
+            );
+        }
+        // The control: reading the same services goes through, and so does
+        // everything that stays inside the session. If this list grew to
+        // "every connector", a trial would stop being a test of the agent.
+        for stays in [
+            ToolType::MailRead,
+            ToolType::GithubRead,
+            ToolType::StorageRead,
+            ToolType::ContactsRead,
+            ToolType::FigmaInspect,
+            ToolType::WebSearch,
+            ToolType::WebFetch,
+            ToolType::YoutubeSearch,
+            ToolType::KnowledgeSearch,
+            ToolType::ReadFile,
+            ToolType::WorkspaceExec,
+        ] {
+            assert!(
+                !tool_writes_outside(&stays),
+                "`{}` only reads or stays inside the session, so a trial runs it",
+                stays.name()
+            );
+        }
+    }
+
+    /// The designer's seventh tool: run the draft agent with a message and see
+    /// what it does. It takes the message, it is not a read (it spends tokens
+    /// and runs tools), and it is in `all()` like every other name.
+    #[test]
+    fn test_agent_tool_takes_the_message_and_is_not_read_only() {
+        assert_eq!(ToolType::TestAgent.name(), "test_agent");
+        assert_eq!(ToolType::from_name("test_agent"), Some(ToolType::TestAgent));
+        let schema = ToolType::TestAgent.parameters_schema();
+        assert!(schema["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("message"));
+        assert_eq!(
+            schema["required"],
+            serde_json::json!(["message"]),
+            "a trial with no message to answer is not a trial"
+        );
+        assert!(!ToolType::TestAgent.is_read_only());
+        assert!(ToolType::all().contains(&ToolType::TestAgent));
     }
 }

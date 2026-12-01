@@ -1,6 +1,6 @@
 import { describe, test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { designerOpeners, defaultAgentTab, draftHasContent } from './agentProjectPanel';
+import { designerOpeners, defaultAgentTab, draftHasContent, probeMetaLine } from './agentProjectPanel';
 import { I18N } from './i18n';
 
 const PANEL_SOURCE = readFileSync(
@@ -155,6 +155,65 @@ describe('draftHasContent', () => {
 
   test('whitespace-only fields do not count', () => {
     expect(draftHasContent({ name: '   ', description: '  ' }, 0)).toBe(false);
+  });
+});
+
+describe('the trial run (Probar)', () => {
+  test('the panel tries the real agent, not a preview prompt', () => {
+    // DA3, task 1. The tab posted the form to `/api/backend/complete` with a
+    // `[PREVIEW MODE]` system prompt: another prompt, no tools, the active
+    // model (P16). What the person saw there was not the agent they built.
+    expect(PANEL_SOURCE).not.toContain('/api/backend/complete');
+    expect(PANEL_SOURCE).not.toContain('PREVIEW MODE');
+    expect(PANEL_SOURCE).toContain('/test-agent`');
+    // The draft the trial reads is the server's copy: the debounced save is
+    // flushed first, or a keystroke 300 ms before «Probar» would be missing.
+    expect(PANEL_SOURCE).toContain('await saveDraftNow()');
+    // The pane says what a trial is, instead of claiming nothing runs.
+    expect(PANEL_SOURCE).not.toContain('Sin ejecución de herramientas');
+    expect(PANEL_SOURCE).toContain('copy.probeTrialHint');
+  });
+
+  test('what the trial used and cost is painted under the answer', () => {
+    expect(PANEL_SOURCE).toContain('testReport = report');
+    expect(PANEL_SOURCE).toContain('probeMetaLine(testReport');
+  });
+});
+
+describe('probeMetaLine', () => {
+  const copy = {
+    probeTrialTools: 'Tools used',
+    probeTrialNone: 'none',
+    probeTrialTokens: 'tokens',
+    probeTrialModel: 'Model',
+  };
+
+  test('names the tools, repeats included, the model and the tokens', () => {
+    const line = probeMetaLine(
+      {
+        answer: 'hola',
+        tools: ['read_file', 'read_file', 'knowledge_search'],
+        model: 'inkling',
+        tokens: 1940,
+      },
+      copy,
+      (value) => value.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.'),
+    );
+    expect(line).toBe('Tools used: read_file ×2, knowledge_search · Model: inkling · 1.940 tokens');
+  });
+
+  test('an agent that used no tool says so instead of showing nothing', () => {
+    // Answer 3 of the design: an agent with no tools is a perfectly good agent,
+    // and a trial of one has to read like a finished turn, not a gap.
+    const line = probeMetaLine({ answer: 'hola', tools: [], model: 'inkling', tokens: 812 }, copy);
+    expect(line).toContain('Tools used: none');
+    expect(line).toContain('812 tokens');
+  });
+
+  test('a report with no model still paints a line', () => {
+    const line = probeMetaLine({ answer: 'hola', tokens: 0 }, copy);
+    expect(line).toContain('Model: —');
+    expect(line).toContain('0 tokens');
   });
 });
 

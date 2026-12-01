@@ -8,7 +8,7 @@
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
-  import { defaultAgentTab, designerOpeners, draftHasContent, type AgentTab } from '$lib/agentProjectPanel';
+  import { defaultAgentTab, designerOpeners, draftHasContent, probeMetaLine, type AgentTab, type ProbeReport } from '$lib/agentProjectPanel';
   import type { ChatMessage } from '$lib/types';
 
   let { slug }: { slug: string } = $props();
@@ -128,18 +128,29 @@
 
   /** What the person types in «Configurar» is the newest word on a field. */
   function scheduleDraftSave(): void {
-    const sessionId = ws.builderSessionId;
-    if (!sessionId) return;
     if (draftSaveTimer) clearTimeout(draftSaveTimer);
     draftSaveTimer = setTimeout(() => {
-      void serverFetch(`/api/designer-sessions/${sessionId}/draft`, {
+      void saveDraftNow();
+    }, 400);
+  }
+
+  /**
+   * Save the form's draft right now. The trial run reads the server's copy, so
+   * a keystroke 300 ms before «Probar» has to be there: the debounced save is
+   * flushed instead of waited for.
+   */
+  async function saveDraftNow(): Promise<void> {
+    const sessionId = ws.builderSessionId;
+    if (!sessionId) return;
+    try {
+      await serverFetch(`/api/designer-sessions/${sessionId}/draft`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify($state.snapshot(form)),
-      }).catch(() => {
-        // The server keeps the last good copy; the next keystroke retries.
       });
-    }, 400);
+    } catch {
+      // The server keeps the last good copy; the next keystroke retries.
+    }
   }
 
   async function restoreDraft(sessionId: string): Promise<void> {
@@ -506,6 +517,9 @@
   let testMessages = $state<Array<{ role: 'user' | 'assistant'; content: string; thinkingContent?: string }>>([]);
   let testInput = $state('');
   let testGenerating = $state(false);
+  /** What the last trial used, on which model and what it cost (DA3). */
+  let testReport = $state<ProbeReport | null>(null);
+  let testError = $state<string | null>(null);
 
   function splitThinkBlock(raw: string): { content: string; thinkingContent?: string } {
     const match = raw.match(/^\s*<think>([\s\S]*?)<\/think>\s*([\s\S]*)$/);
@@ -513,29 +527,54 @@
     return { thinkingContent: match[1].trim(), content: match[2].trim() };
   }
 
+  /**
+   * «Probar» runs the agent being built, on the server: its own instructions,
+   * its model, its tools and the project's documents. What only reads goes
+   * through; what writes outside is simulated there, so a trial never sends a
+   * mail or pays for a video (DA3, task 1). The old preview posted the form to
+   * the plain completion endpoint with a made-up "preview mode" system prompt:
+   * another prompt, no tools, the active model (P16).
+   */
   async function sendTestMessage() {
     const text = testInput.trim();
     if (!text || testGenerating) return;
+    const sessionId = ws.builderSessionId;
+    if (!sessionId) return;
     testInput = '';
     testMessages = [...testMessages, { role: 'user', content: text }];
     testGenerating = true;
+    testError = null;
+    testReport = null;
 
     try {
-      const res = await serverFetch('/api/backend/complete', {
+      // The trial reads the server's draft: flush what was typed a moment ago.
+      await saveDraftNow();
+      const res = await serverFetch(`/api/designer-sessions/${sessionId}/test-agent`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          system: `You are ${form.name}. ${form.system_prompt}\n\n[PREVIEW MODE - tools are disabled, describe what you would do instead of executing]`,
-          prompt: text,
-          max_tokens: 1024,
-        }),
+        body: JSON.stringify({ message: text, project: slug }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        testMessages = [...testMessages, { role: 'assistant', ...splitThinkBlock(data.content ?? '') }];
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        testError = data?.error ?? `HTTP ${res.status}`;
+        testMessages = [
+          ...testMessages,
+          { role: 'assistant', content: `${copy.probeTrialFailed}: ${testError}` },
+        ];
+        return;
       }
-    } catch {
-      testMessages = [...testMessages, { role: 'assistant', content: '[Error connecting to backend]' }];
+      const report = data as ProbeReport;
+      testReport = report;
+      testMessages = [
+        ...testMessages,
+        { role: 'assistant', ...splitThinkBlock(report.answer ?? '') },
+      ];
+    } catch (e) {
+      testError = String(e);
+      testMessages = [
+        ...testMessages,
+        { role: 'assistant', content: `${copy.probeTrialFailed}: ${testError}` },
+      ];
     } finally {
       testGenerating = false;
     }
@@ -835,16 +874,25 @@
 
       <div class="builder-chat" class:hidden-mobile={builderSubTab !== 'preview'}>
         <div class="chat-header">
-          <h3>Preview</h3>
-          <span class="preview-badge">Sin ejecución de herramientas</span>
+          <h3>{copy.probeTrialTitle}</h3>
+          <span class="preview-badge">{copy.probeTrialHint}</span>
         </div>
         <ChatPane controller={previewController} showAttachments={false}>
           <div slot="header">
             {#if testMessages.length === 0}
-              <div class="chat-empty">Envía un mensaje para probar cómo responde tu agente (sin ejecutar herramientas).</div>
+              <div class="chat-empty">{copy.probeTrialEmpty}</div>
             {/if}
           </div>
         </ChatPane>
+        {#if testGenerating}
+          <div class="probe-meta">{copy.probeTrialRunning}</div>
+        {:else if testReport}
+          <!-- What the trial used and cost: a real turn spends tokens, and the
+               person has to see what it touched (DA3). -->
+          <div class="probe-meta">
+            {probeMetaLine(testReport, copy, (value) => value.toLocaleString(app.locale === 'en' ? 'en-US' : 'es-ES'))}
+          </div>
+        {/if}
       </div>
     </div>
   {/if}
@@ -1039,6 +1087,15 @@
   .preview-badge {
     font-size: 10px; padding: 3px 8px; border-radius: 10px;
     background: var(--surface-2); color: var(--text-3);
+    /* The hint is a sentence now, not a two-word badge: it explains that a
+       trial is real except for what leaves Blazer. */
+    max-width: 34rem; white-space: normal; line-height: 1.35;
+  }
+
+  /* What the trial used, on which model and what it cost. */
+  .probe-meta {
+    padding: 6px 12px; font-size: 11px;
+    color: var(--text-3); border-top: 1px solid var(--border);
   }
 
   .chat-messages {

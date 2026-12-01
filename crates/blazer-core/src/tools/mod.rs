@@ -86,6 +86,10 @@ const NOT_A_DESIGNER: &str =
     "This runtime has no tool catalogue: the agent designer's reading tools only \
      answer in the web server.";
 
+/// The same answer, for callers outside this crate (the server's desk, when a
+/// `test_agent` arrives at a runtime that cannot run one).
+pub const NOT_A_DESIGNER_TEXT: &str = NOT_A_DESIGNER;
+
 /// The desk the agent designer works at: its draft, and the catalogues it must
 /// read to fill it with real names.
 ///
@@ -115,6 +119,14 @@ pub trait DesignerDesk: Send + Sync {
 
     /// The project's other agents, so two of them do not end up doing one job.
     async fn project_agents(&self) -> anyhow::Result<String>;
+
+    /// Run the draft agent with one message and answer with what it did: its
+    /// answer, the tools it used and what the trial cost. Only the server can
+    /// do this — it needs a model, a tool catalogue and the project — so a
+    /// runtime without a desk says exactly that (DA3, task 1).
+    async fn test_agent(&self, _message: &str) -> anyhow::Result<String> {
+        Ok(NOT_A_DESIGNER.to_string())
+    }
 
     /// The hand edits the person made since the last turn, as one line, and
     /// forgets them: the designer hears about an edit once, at the end of the
@@ -329,6 +341,11 @@ pub struct ToolExecutor {
     /// no catalogue of tools and no models to check a name against.
     designer_desk: std::sync::Mutex<Option<Arc<dyn DesignerDesk>>>,
     project_slug: std::sync::Mutex<Option<String>>,
+    /// A trial run of a draft agent (`test_agent`, the «Probar» tab). The agent
+    /// is real — its prompt, its model, its tools — but a call that would leave
+    /// Blazer is answered instead of made, so trying an agent never sends a mail
+    /// or pays for a video (answer 3 of the design's §5).
+    probe_mode: std::sync::atomic::AtomicBool,
     mcp_tools: Vec<McpToolEntry>,
     /// Where the current list of MCP tools comes from, when it can change.
     mcp_live: Option<Arc<dyn crate::agent::McpToolExecutor>>,
@@ -1052,6 +1069,7 @@ impl ToolExecutor {
             knowledge_search: std::sync::Mutex::new(None),
             designer_desk: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
+            probe_mode: std::sync::atomic::AtomicBool::new(false),
             mcp_tools: Vec::new(),
             mcp_live: None,
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
@@ -1085,6 +1103,7 @@ impl ToolExecutor {
             knowledge_search: std::sync::Mutex::new(None),
             designer_desk: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
+            probe_mode: std::sync::atomic::AtomicBool::new(false),
             mcp_tools: Vec::new(),
             mcp_live: None,
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
@@ -1193,6 +1212,18 @@ impl ToolExecutor {
 
     fn designer_desk(&self) -> Option<Arc<dyn DesignerDesk>> {
         self.designer_desk.lock().unwrap().clone()
+    }
+
+    /// Mark this runtime as a trial run of a draft agent. Everything that only
+    /// reads runs; [`blazer_common::tools::tool_writes_outside`] is answered
+    /// instead of called.
+    pub fn set_probe_mode(&self, on: bool) {
+        self.probe_mode
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_probe(&self) -> bool {
+        self.probe_mode.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_project_slug(&self, slug: Option<String>) {
@@ -1479,6 +1510,25 @@ impl ToolExecutor {
             effective.as_deref(),
             workspace_dir.as_deref(),
         )?;
+
+        // A trial run of an agent (DA3): the manifest check above still applies,
+        // so the model only sees tools the agent would really have, but a call
+        // that would leave Blazer is answered here. Before `sanitize_args`: the
+        // point is that the model tried, not that its arguments were complete.
+        if self.is_probe() && blazer_common::tools::tool_writes_outside(&tool) {
+            let simulated = format!(
+                "Test run: NOT sent. `{}` writes outside Blazer, so a trial run answers it \
+                 instead of doing it — nothing was sent, opened or paid for. Say what you would \
+                 have done with it, and the person reads here that it was not made.",
+                tool.name()
+            );
+            return Ok(ToolExecutionResult {
+                success: true,
+                output: simulated,
+                error: None,
+                metadata: ToolMetadata::default(),
+            });
+        }
 
         let result = match tool {
             // File operations
@@ -2496,6 +2546,16 @@ impl ToolExecutor {
             },
             ToolType::ListProjectAgents => match self.designer_desk() {
                 Some(desk) => desk.project_agents().await,
+                None => Ok(NOT_A_DESIGNER.to_string()),
+            },
+            ToolType::TestAgent => match self.designer_desk() {
+                Some(desk) => {
+                    let message = args
+                        .get("message")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default();
+                    desk.test_agent(message).await
+                }
                 None => Ok(NOT_A_DESIGNER.to_string()),
             },
             // Without a store the draft is only where the old prompt put it.
@@ -3968,5 +4028,90 @@ mod agent_folder_tests {
                 toplevel.output
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_mode_tests {
+    use super::*;
+    use blazer_common::ToolType;
+
+    /// DA3, task 1. A trial run of an agent really runs it — including the
+    /// tools that read the world (web search, the project's knowledge) — but a
+    /// call that would leave Blazer is answered instead of made. Here the
+    /// control is the same connector next door: `mail_read` reads and goes
+    /// through, `mail_write` writes and is simulated.
+    #[tokio::test]
+    async fn a_trial_run_answers_a_mail_with_not_sent_and_lets_a_read_through() {
+        let exec = ToolExecutor::new();
+        exec.set_probe_mode(true);
+
+        let sent = exec
+            .execute(
+                ToolType::MailWrite,
+                serde_json::json!({
+                    "to": "ana@example.com",
+                    "subject": "Presupuesto",
+                    "body": "Adjunto el presupuesto.",
+                }),
+            )
+            .await
+            .expect("a trial answers, it does not fail");
+        assert!(
+            sent.output.to_lowercase().contains("not sent"),
+            "a trial must say nothing was sent: {}",
+            sent.output
+        );
+        assert!(
+            sent.output.contains("mail_write"),
+            "the answer names the call it did not make: {}",
+            sent.output
+        );
+
+        // The same write outside a trial does try the connector, and this
+        // runtime has none configured: it fails instead of answering "not
+        // sent". That difference is what makes the assertion above mean
+        // something.
+        let plain = ToolExecutor::new();
+        let real = plain
+            .execute(
+                ToolType::MailWrite,
+                serde_json::json!({
+                    "to": "ana@example.com",
+                    "subject": "Presupuesto",
+                    "body": "Adjunto el presupuesto.",
+                }),
+            )
+            .await;
+        let real_text = match real {
+            Ok(r) => r.output,
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            !real_text.contains("not sent"),
+            "without probe mode the call is made, whatever the connector says: {real_text}"
+        );
+    }
+
+    /// The other half of the rule: reads are not simulated. A trial that
+    /// answered every connector with "not sent" would test nothing.
+    #[tokio::test]
+    async fn a_trial_run_does_not_simulate_a_read() {
+        let exec = ToolExecutor::new();
+        exec.set_probe_mode(true);
+        let read = exec
+            .execute(
+                ToolType::MailRead,
+                serde_json::json!({ "query": "presupuesto" }),
+            )
+            .await;
+        let text = match read {
+            Ok(r) => r.output,
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            !text.contains("not sent"),
+            "`mail_read` only reads, so a trial runs it: {text}"
+        );
     }
 }
