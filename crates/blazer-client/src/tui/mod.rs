@@ -1106,6 +1106,31 @@ impl App {
         Self::store_dir_of(self.sessions.get(key))
     }
 
+    /// The session store that holds the transcript `session_id` — the inner
+    /// id on disk, not the panel key — focused or not.
+    ///
+    /// The auto-namer answers later, from its own task, and the person may
+    /// have moved to another panel by then. The title belongs to the panel the
+    /// conversation is in, and that panel may be in another project's folder.
+    pub(super) fn session_store_dir_of_disk_id(&self, session_id: &str) -> PathBuf {
+        Self::store_dir_of(self.state_holding_disk_id(session_id))
+    }
+
+    /// The project folder of the transcript `session_id`, found the same way:
+    /// by the inner id, across every panel.
+    pub(super) fn session_workspace_dir_of_disk_id(&self, session_id: &str) -> PathBuf {
+        Self::workspace_dir_of(self.state_holding_disk_id(session_id))
+    }
+
+    fn state_holding_disk_id(
+        &self,
+        session_id: &str,
+    ) -> Option<&session_state::TuiSessionState> {
+        self.sessions
+            .values()
+            .find(|state| state.session.as_ref().is_some_and(|entry| entry.id == session_id))
+    }
+
     fn store_dir_of(state: Option<&session_state::TuiSessionState>) -> PathBuf {
         state
             .and_then(|state| state.store_dir.clone())

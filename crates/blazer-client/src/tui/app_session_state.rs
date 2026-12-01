@@ -3418,4 +3418,134 @@ mod session_switch_tests {
 
         let _ = std::fs::remove_dir_all(&other_workspace);
     }
+
+    /// The auto-namer writes the title where the conversation lives. Written
+    /// under the launch folder it made a stub session there and the real
+    /// transcript kept its old title, so the generated title was gone the next
+    /// time the session was opened.
+    #[test]
+    fn a_session_from_another_folder_is_named_there() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-titulo");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.apply_session_metadata(&entry.id, Some("Nombre generado".to_string()), None);
+
+        let there = blazer_core::session_file_path(&other_sessions, &entry.id);
+        let text = std::fs::read_to_string(&there).expect("the session's own file");
+        assert!(
+            text.contains("Nombre generado"),
+            "the generated title never reached the session's folder: {text}"
+        );
+        assert!(
+            !App::local_sessions_dir().join(&entry.id).exists(),
+            "the launch folder got a stub of another project's session"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
+
+    /// A session from another folder that already carries a name is not the
+    /// namer's to name again. Here the person locked the old default title
+    /// (`/rename`, or Ctrl+R and Enter on a session from before titles were
+    /// generated). Read in the launch folder, where such a session has no
+    /// file, that name and that lock do not exist: the namer went after the
+    /// session on every turn until its attempt budget ran out, and with the
+    /// title written in the right folder it would have replaced the one its
+    /// owner had chosen.
+    #[tokio::test]
+    async fn the_namer_leaves_a_named_session_of_another_folder_alone() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-cerrada");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+        let mut store = SessionStore::new_in_dir(&other_sessions, &entry.id).expect("store");
+        store
+            .append_locked_title("Blazer Session")
+            .expect("the lock");
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.maybe_generate_local_session_metadata();
+
+        assert!(
+            app.session_metadata_inflight.is_empty(),
+            "the namer went after a session named in its own folder"
+        );
+        assert!(
+            app.session_title_attempts.is_empty(),
+            "the namer spent an attempt on a title that is already there"
+        );
+        assert!(
+            blazer_core::session_has_locked_title(&other_sessions, &entry.id),
+            "the lock in the session's folder is gone"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
+
+    /// `blazer attach` opens its session with `--resume`, which looks in every
+    /// known folder, and the headless agent writes into the session's own
+    /// file. Polled in the launch folder there is nothing to read, so a window
+    /// attached to another project's session never showed what the agent did.
+    #[test]
+    fn an_attached_session_from_another_folder_is_read_there() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-attach");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.attached_agent = Some("agente".to_string());
+        // The host answers in the session file, not on this window's channel.
+        let mut store = SessionStore::new_in_dir(&other_sessions, &entry.id).expect("store");
+        store
+            .append(&assistant("respuesta del host"))
+            .expect("the host's answer");
+
+        assert!(
+            app.refresh_attached_session(),
+            "the window never re-read the session's own file"
+        );
+        assert_eq!(
+            app.active_session().expect("the panel").messages.len(),
+            3,
+            "the host's answer never reached the window"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
+
+    /// The selector lists the sessions of the folder it is opened in, plus the
+    /// copies of another computer's sessions, which open read-only. It never
+    /// lists another project's folder, so a row there is always a session of
+    /// this folder and renaming or deleting it from the selector is right.
+    #[test]
+    fn the_selector_lists_only_the_folder_it_opens_in() {
+        let _home = HomeGuard::new();
+        let here = App::local_sessions_dir();
+        std::fs::create_dir_all(&here).expect("sessions dir");
+        let mine = seed_session(&here, "sesion-de-aqui", "La de aquí", "hola", "qué tal");
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-selector");
+
+        let mut app = app_with_open_session(&mine, &here);
+        assert!(
+            app.open_session_picker().is_empty(),
+            "the selector refused to open"
+        );
+        let ids: Vec<String> = match app.modal.as_ref() {
+            Some(AppModal::SessionPicker(modal)) => {
+                modal.entries.iter().map(|row| row.id.clone()).collect()
+            }
+            _ => panic!("no session picker was opened"),
+        };
+        assert!(
+            ids.contains(&mine.id),
+            "the selector does not list this folder's session"
+        );
+        assert!(
+            !ids.contains(&entry.id),
+            "the selector listed another folder's session, so its rows and this folder disagree"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
 }
