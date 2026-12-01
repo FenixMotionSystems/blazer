@@ -1462,6 +1462,8 @@ task-slot-title = Título
 task-slot-web-filter = Filtro web
 task-slot-vision = Visión
 task-slot-recap = Recap
+# El nombre de la fila del resumen que escriben /compact y el escalón automático.
+task-slot-compaction = Compactación
 task-slot-default = Por defecto
 # El nombre de la fila del revisor del modo auto en el modal de /models.
 task-slot-decision = Revisor del modo auto
@@ -1472,6 +1474,9 @@ task-models-header-direct = configuración local de esta TUI
 task-models-picker-provider = Proveedor · { $row }
 task-models-picker-model = Modelo · { $row }
 task-models-saved = Modelos por tarea guardados en { $path }
+# La ranura de compactación solo vale si puede con la conversación: una ventana
+# más pequeña se ignora y se dice una vez, donde arranca el turno.
+compact-slot-ignored = Ranura de compactación ignorada: { $model } tiene { $window } tokens de ventana y el modelo de esta sesión tiene { $session }. Compacta el de la sesión.
 
 help-cmd-agents-title = /agents, /ag
 help-cmd-agents-summary = Perfiles de agente: listar, crear, editar y borrar.

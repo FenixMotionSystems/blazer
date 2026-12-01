@@ -1463,6 +1463,8 @@ task-slot-title = Title
 task-slot-web-filter = Web filter
 task-slot-vision = Vision
 task-slot-recap = Recap
+# The /models row for the summary `/compact` and the automatic rung write.
+task-slot-compaction = Compaction
 task-slot-default = Default
 # The /models row name for the auto-mode reviewer.
 task-slot-decision = auto-mode reviewer
@@ -1473,6 +1475,9 @@ task-models-header-direct = local configuration of this TUI
 task-models-picker-provider = Provider · { $row }
 task-models-picker-model = Model · { $row }
 task-models-saved = Per-task models saved to { $path }
+# The compaction slot exists only if it can carry the conversation: a narrower
+# window is ignored and this is said, once, where the turn starts.
+compact-slot-ignored = Compaction slot ignored: { $model } has { $window } tokens of window and this session's model has { $session }. The session's model compacts.
 
 help-cmd-agents-title = /agents, /ag
 help-cmd-agents-summary = Agent profiles: list, create, edit and delete.

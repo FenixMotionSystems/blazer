@@ -198,7 +198,8 @@ use anyhow::Result;
 use blazer_common::llm::{
     create_provider, resolve_direct_provider, server_relay_base_url,
     valid_efforts_for_provider, ChatInput,
-    ChatMessage as LlmChatMessage, ImageAttachment, ProviderConfig, ProviderKind, StreamEvent,
+    ChatMessage as LlmChatMessage, ImageAttachment, LlmProvider, ProviderConfig, ProviderKind,
+    StreamEvent,
 };
 use blazer_common::ClientSurface;
 use blazer_common::{
@@ -779,6 +780,10 @@ pub struct App {
     /// it while the agent works, so `/model` or `/provider` mid-turn cannot
     /// make the bar claim the new one is already in use.
     turn_model_label: Option<String>,
+    /// The person has already been told that the `[workloads] compaction` model
+    /// is too narrow to summarise this session. Said once per process: it is a
+    /// configuration mistake, not news on every turn.
+    compaction_slot_warned: bool,
     pub(crate) backend_refresh_tx: Option<
         tokio::sync::mpsc::UnboundedSender<std::result::Result<ServerBackendStateView, String>>,
     >,
@@ -1008,6 +1013,7 @@ impl Default for App {
             cached_system_prompt_session_mode: None,
             cached_system_prompt_lang: None,
             turn_model_label: None,
+            compaction_slot_warned: false,
             backend_refresh_tx: None,
             refreshing_backend: false,
             transcript_height_cache:
@@ -2140,6 +2146,12 @@ impl App {
             }
             keys
         };
+        // Compaction is a task of its own (`/compact` and the automatic rung):
+        // the model chosen for it, when it can carry this session; otherwise
+        // the one this turn was built with, exactly as before.
+        let compaction_provider = self
+            .compaction_turn_provider()
+            .map(|config| create_provider(config) as std::sync::Arc<dyn LlmProvider>);
         let mut builder = AgentBuilder::new()
             .main_provider(provider)
             .context_window_tokens(agent_context_window)
@@ -2260,6 +2272,9 @@ impl App {
         // behaviour before P4: High passes.
         if let Some(reviewer) = self.auto_reviewer() {
             builder = builder.action_reviewer(reviewer);
+        }
+        if let Some(provider) = compaction_provider {
+            builder = builder.compaction_provider(provider);
         }
         if let Some(url) = server_tool_base_url {
             builder = builder.tool_runtime_hint(format!(

@@ -337,7 +337,10 @@ impl App {
     /// per-model size for it — callers then fall back to coarser sources. This
     /// is what surfaces e.g. mimo's true 1M context instead of a provider's
     /// flat/stale `context_size`.
-    fn catalog_model_context_tokens(provider_id: &str, model: Option<&str>) -> Option<usize> {
+    pub(super) fn catalog_model_context_tokens(
+        provider_id: &str,
+        model: Option<&str>,
+    ) -> Option<usize> {
         let model = model.map(str::trim).filter(|m| !m.is_empty())?;
         let cwd = std::env::current_dir().ok();
         let catalog = load_direct_provider_catalog(cwd.as_deref());
