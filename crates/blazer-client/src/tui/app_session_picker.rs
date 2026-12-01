@@ -453,11 +453,15 @@ impl App {
     /// file, not on this window's event channel. Polling the file is the same
     /// source of truth the picker uses, and it keeps the transcript, the tool
     /// cards and the cost panel consistent with what the agent actually wrote.
+    ///
+    /// The file is the session's own: `blazer attach` resumes an id that
+    /// `--resume` may have found in another project's folder, and polling the
+    /// launch folder found nothing there.
     pub(super) fn refresh_attached_session(&mut self) -> bool {
         let Some(id) = self.active_disk_session_id() else {
             return false;
         };
-        let sessions_dir = Self::local_sessions_dir();
+        let sessions_dir = self.session_store_dir();
         let Ok(Some((_, messages))) = load_local_protocol_session(&sessions_dir, &id) else {
             return false;
         };

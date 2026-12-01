@@ -296,7 +296,11 @@ impl App {
             tracing::warn!(target: "blazer::naming", session_id = %session_id, "apply: in-memory MISS (no session with this inner id)");
         }
 
-        match SessionStore::new_for_project(&Self::current_workspace_dir(), session_id) {
+        match SessionStore::new_in_dir_with_project(
+            &self.session_store_dir_of_disk_id(session_id),
+            session_id,
+            Some(&self.session_workspace_dir_of_disk_id(session_id)),
+        ) {
             Ok(mut store) => {
                 let result = store.append_metadata(title.as_deref(), preview.as_deref(), None);
                 tracing::warn!(target: "blazer::naming", session_id = %session_id, ok = result.is_ok(), "apply: append_metadata to disk");
@@ -394,7 +398,9 @@ impl App {
             return;
         }
 
-        let sessions_dir = Self::local_sessions_dir();
+        // The guards are the session's own file: read in the launch folder
+        // they cannot see the name a session from another project already has.
+        let sessions_dir = self.session_store_dir();
         if blazer_core::session_has_locked_title(&sessions_dir, &session_id) {
             tracing::warn!(target: "blazer::naming", session_id = %session_id, "skip: title locked");
             return;
