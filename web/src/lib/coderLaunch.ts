@@ -24,10 +24,13 @@ export function coderLaunchErrorGoesToForm({
 }: CoderLaunchError): boolean {
   if (!launching) return false;
   const tag = errorSessionId.trim();
-  // An empty tag is the defensive launch-failure arm (and every older server).
-  // While a launch is in flight it can only be about that launch.
-  if (!tag) return true;
-  return Boolean(sessionId) && tag === sessionId;
+  // Only the launch's own tag. "In flight" is not a reason to claim a message
+  // that names nobody: a socket-level failure, or another feature's complaint,
+  // would land in the form and push the launch's own reason out (2026-12-01).
+  // The server tags every refusal (`coder_launch_refusal`), and an untagged
+  // message has no owner to give it to.
+  if (!tag || !sessionId) return false;
+  return tag === sessionId;
 }
 
 /** How long the form waits for an answer to a launch before it gives up.

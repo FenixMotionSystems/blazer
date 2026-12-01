@@ -18,16 +18,26 @@ describe('coderLaunchErrorGoesToForm', () => {
     ).toBe(true);
   });
 
-  test('a refusal with no session goes to the form while a launch is in flight', () => {
-    // The launch-failure arm used to send an empty session id; an older server
-    // still does. Guessing "the chat" loses the message just the same.
+  // 2026-12-01: while a launch was in flight, ANY error without a session was
+  // painted in the form — a socket-level error, another feature's complaint —
+  // and the launch's own reason was pushed out by whatever arrived. The form
+  // claims only what carries its draft session, which the server always tags
+  // (see `coder_launch_refusal`); a message with no owner belongs to nobody.
+  test('an error with no session is not the form\'s while it launches', () => {
     expect(
       coderLaunchErrorGoesToForm({
         launching: true,
         sessionId: 'draft-1',
         errorSessionId: '',
       })
-    ).toBe(true);
+    ).toBe(false);
+    expect(
+      coderLaunchErrorGoesToForm({
+        launching: true,
+        sessionId: 'draft-1',
+        errorSessionId: '   ',
+      })
+    ).toBe(false);
   });
 
   test('another conversation\'s error stays in the chat', () => {
