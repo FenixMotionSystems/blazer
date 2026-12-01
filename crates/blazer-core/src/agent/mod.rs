@@ -64,6 +64,7 @@ pub use helpers::{extract_tool_result_images, strip_thinking_blocks};
 mod builder;
 mod ledger_hook;
 mod run_loop;
+mod subagent_policy;
 pub(crate) use run_loop::tool_result_failed;
 mod skill_reflection;
 pub use builder::{AgentBuilder, PlansScope};
@@ -344,6 +345,9 @@ pub struct Agent {
     // Tagged as (child_session_id, AgentMessage) to match session_events_tx format.
     swarm_events_tx:
         Option<tokio::sync::mpsc::UnboundedSender<(String, crate::protocol::AgentMessage)>>,
+    /// A child reports a refused call here (P2): the coordinator's own
+    /// background channel, so the notice lands in its transcript.
+    coordinator_notice_tx: Option<mpsc::UnboundedSender<BackgroundAgentEvent>>,
 
     // Active swarm context (Some only when permission_mode == Swarm)
     swarm_context: Option<crate::swarm::SwarmContext>,
@@ -918,12 +922,17 @@ enum MemberTurnInput {
 /// Structured, in-process results produced by background workers for the
 /// coordinator that spawned them. Unlike the old string markers, this cannot
 /// be mistaken for authored user input and needs no parser to recover meaning.
-enum BackgroundAgentEvent {
+#[derive(Debug)]
+pub(crate) enum BackgroundAgentEvent {
     SubagentCompletion {
         session_id: String,
         output: String,
         is_error: bool,
     },
+    /// A child's call was refused by the sub-agent policy (P2). The
+    /// coordinator reads it as a transcript line, so it knows what its child
+    /// tried and that the work is still waiting on it.
+    MemberRefusal { session_id: String, text: String },
 }
 
 /// Who writes the `Attachment` line for the images of a turn.
@@ -1561,6 +1570,19 @@ fn read_subagent_launch_sidecar(
     let raw = std::fs::read_to_string(path).ok()?;
     let value = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
     serde_json::from_value(value.get("launch")?.clone()).ok()
+}
+
+/// The name this child was born with, read from its sidecar. `None` when the
+/// sidecar is missing (a test, or a surface that built the child itself).
+fn read_subagent_name_sidecar(subagent_dir: &std::path::Path, session_id: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(subagent_dir.join(session_id).join("agent.json")).ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    value
+        .get("name")
+        .and_then(|name| name.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
 /// Read the spawn sidecar, if present. Returns (agent_type, objective).
@@ -3489,6 +3511,27 @@ impl Agent {
                     tool_name: Some("sub_agent_result".to_string()),
                 });
             }
+            BackgroundAgentEvent::MemberRefusal { session_id, text } => {
+                // A child hit the P2 list. The coordinator gets it as a tool
+                // outcome of its own, so it reads it where it will act on it
+                // — and so a turn that was idle wakes up to do the call.
+                let _ = self.append_session_entry(&SessionEntry::ToolCall {
+                    name: "sub_agent_refusal".to_string(),
+                    args: serde_json::json!({ "session_id": session_id }),
+                    result: text.clone(),
+                    ts: now_ts(),
+                });
+                self.push_turn_message(ChatMessage::text(
+                    "user",
+                    format!("[Tool: sub_agent_refusal]\n{text}"),
+                ));
+                let _ = self.event_tx.try_send(AgentMessage::SubAgentResult {
+                    session_id,
+                    output: text,
+                    status: "refused".to_string(),
+                    tool_name: Some("sub_agent_refusal".to_string()),
+                });
+            }
         }
     }
 
@@ -5187,6 +5230,8 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // P2 — a refused call is reported to the coordinator by name.
+            .coordinator_notice_tx(self.background_event_tx.clone())
             // Judged by the host's reviewer: an `auto`-mode child of any kind
             // goes through the same door as the main thread.
             .action_reviewer_opt(self.action_reviewer.clone())
@@ -5330,7 +5375,12 @@ impl Agent {
                     }
                 });
             }));
-            format!("{{\"session_id\": \"{}\", \"name\": \"{}\"}}", session_id, name)
+            format!(
+                "{{\"session_id\": \"{}\", \"name\": \"{}\", \"children_policy\": {}}}",
+                session_id,
+                name,
+                serde_json::Value::String(subagent_policy::parent_instructions())
+            )
         } else {
             // Blocking: start child on blocking thread, collect messages concurrently
             let _ = inject_tx;
@@ -5364,7 +5414,10 @@ impl Agent {
             }
             // The coordinator talks about this agent by name; the result is
             // where it learns it.
-            format!("[{name}]\n{last_msg}")
+            format!(
+                "[{name}]\n{last_msg}\n\n{}",
+                subagent_policy::parent_instructions()
+            )
         }
     }
 
@@ -5778,6 +5831,8 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // P2 — a refused call is reported to the coordinator by name.
+            .coordinator_notice_tx(self.background_event_tx.clone())
             // Judged by the host's reviewer: an `auto`-mode child of any kind
             // goes through the same door as the main thread.
             .action_reviewer_opt(self.action_reviewer.clone())
@@ -6459,6 +6514,34 @@ impl Agent {
     /// source remains `SwarmStore`; this envelope is the typed presentation
     /// bridge and is deliberately not queued in the member mailbox (a closed
     /// member must not accumulate mail it can never consume).
+    /// P2 — tell whoever spawned this child that a call was refused, by name
+    /// and with what it tried. Best effort: a child with no coordinator (or
+    /// one whose channel is gone) says it in its own result instead, and the
+    /// refusal it reads still names the way out.
+    fn report_refusal_to_coordinator(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        refusal: &subagent_policy::Refusal,
+    ) {
+        let Some(tx) = &self.coordinator_notice_tx else {
+            return;
+        };
+        let name = read_subagent_name_sidecar(self.session.base_dir(), self.session.session_id())
+            .unwrap_or_else(|| self.session.session_id().chars().take(8).collect());
+        let attempt = subagent_policy::Refusal::attempt(tool_name, args);
+        let text = format!(
+            "«{name}» intentó {attempt}: rechazado por {}. Necesita que lo hagas tú.\n\
+             «{name}» tried {attempt}: refused as {}. It needs you to do it.",
+            refusal.label_es(),
+            refusal.label_en()
+        );
+        let _ = tx.send(BackgroundAgentEvent::MemberRefusal {
+            session_id: self.session.session_id().to_string(),
+            text,
+        });
+    }
+
     fn bridge_member_lifecycle(
         &self,
         session_id: &str,
@@ -6868,6 +6951,8 @@ impl Agent {
             .workspace_dir(workspace.clone())
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
+            // P2 — a refused call is reported to the coordinator by name.
+            .coordinator_notice_tx(self.background_event_tx.clone())
             // Judged by the host's reviewer: an `auto`-mode child of any kind
             // goes through the same door as the main thread.
             .action_reviewer_opt(self.action_reviewer.clone())
@@ -7173,6 +7258,10 @@ impl Agent {
         if !spawn_errors.is_empty() {
             result["errors"] = serde_json::Value::Array(spawn_errors);
         }
+        // P2 — what the members will refuse, said here so the coordinator does
+        // it itself instead of waiting for a refusal to come back.
+        result["children_policy"] =
+            serde_json::Value::String(subagent_policy::parent_instructions());
         // Compat for single-member consumers (legacy shape returned a bare id).
         if let Some(only) = result["spawned"].as_array().and_then(|a| {
             if a.len() == 1 {
@@ -7272,6 +7361,7 @@ impl Agent {
             "agent_type": agent_type,
             "objective": member.objective,
             "members_notified": notified,
+            "children_policy": subagent_policy::parent_instructions(),
         })
         .to_string()
     }
