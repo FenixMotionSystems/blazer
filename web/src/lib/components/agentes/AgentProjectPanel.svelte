@@ -8,7 +8,7 @@
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
-  import { defaultAgentTab, draftHasContent, type AgentTab } from '$lib/agentProjectPanel';
+  import { defaultAgentTab, designerOpeners, draftHasContent, type AgentTab } from '$lib/agentProjectPanel';
   import type { ChatMessage } from '$lib/types';
 
   let { slug }: { slug: string } = $props();
@@ -138,13 +138,15 @@
     }
   });
 
-  $effect(() => {
-    // Only auto-greet inside an actual draft (not the project/agent views).
-    if (selectedTab.kind === 'draft' && builderSubTab === 'create' && ws.builderSessionId && ws.builderMessages.length === 0 && !loading) {
-      const prompt = project?.hasAgent ? copy.agentEditHello : copy.agentCreateHello;
-      sendBuilderChatMessage(prompt, $state.snapshot(form));
-    }
-  });
+  // Picking an example is the same as typing it: one real turn, on purpose.
+  // Nothing here runs on open any more — the old $effect greeted the designer
+  // with "Hola, quiero crear un nuevo agente" by itself and spent a whole turn
+  // (~5,500 prompt tokens) before anybody typed (30-11, "el saludo sin turno").
+  // agentProjectPanel.test.ts reads this file to keep it that way.
+  function sendDesignerOpener(text: string) {
+    if (!ws.builderSessionId || ws.builderGenerating) return;
+    sendBuilderChatMessage(text, $state.snapshot(form));
+  }
 
   onMount(() => {
     if (app.projects.length === 0) fetchProjects();
@@ -655,7 +657,24 @@
             <h3>Crear Agente</h3>
             <span class="chat-subtitle">Conversa con el diseñador para autoconfigurar tu agente</span>
           </div>
-          <ChatPane controller={designerController} showAttachments={false} onapprove={approveTool} onreject={rejectTool} />
+          <ChatPane controller={designerController} showAttachments={false} onapprove={approveTool} onreject={rejectTool}>
+            <!-- The fixed greeting ("el saludo sin turno"): text, not a turn.
+                 It goes away with the first message the person sends. -->
+            <div slot="header">
+              {#if ws.builderMessages.length === 0}
+                <div class="chat-empty designer-greeting">
+                  <p class="designer-greeting-text">
+                    {project?.hasAgent ? copy.agentEditHello : copy.agentCreateHello}
+                  </p>
+                  <div class="designer-openers">
+                    {#each designerOpeners(copy) as opener (opener)}
+                      <button type="button" class="designer-opener" onclick={() => sendDesignerOpener(opener)}>{opener}</button>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+            </div>
+          </ChatPane>
         </div>
       </div>
 
@@ -894,7 +913,7 @@
 
   /* Tools */
   .tools-grid { display: flex; flex-wrap: wrap; gap: 6px; }
-  .tool-toggle {
+  .tool-toggle, .designer-opener {
     padding: 5px 10px; border-radius: var(--r-sm);
     border: 1px solid var(--border); background: var(--bg);
     color: var(--text-3); font-size: 11.5px; cursor: pointer;
@@ -905,6 +924,7 @@
     color: var(--accent);
   }
   .tool-toggle:hover { border-color: var(--accent); }
+  .designer-opener:hover { border-color: var(--accent); color: var(--accent); }
   .tools-hint { font-size: 11px; color: var(--text-3); font-weight: 400; }
 
   /* Knowledge */
@@ -957,6 +977,14 @@
     flex: 1; display: flex; align-items: center; justify-content: center;
     color: var(--text-3); font-size: 13px; text-align: center; padding: 40px;
   }
+  /* The designer's fixed greeting, with the examples under it: the same empty
+     box as the preview pane, laid out as a column. */
+  .designer-greeting { flex-direction: column; gap: 14px; }
+  .designer-greeting-text {
+    margin: 0; max-width: 340px; font-size: 14px;
+    color: var(--text-2); line-height: 1.5;
+  }
+  .designer-openers { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
 
   .chat-msg { display: flex; flex-direction: column; gap: 4px; }
   .chat-msg.user { align-items: flex-end; }
