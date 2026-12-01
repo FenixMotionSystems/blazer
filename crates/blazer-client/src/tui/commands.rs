@@ -1483,7 +1483,7 @@ impl App {
                 };
                 match wanted {
                     Some(on) => {
-                        let sessions_dir = Self::local_sessions_dir();
+                        let sessions_dir = self.session_store_dir();
                         let message = self.set_coauthor_in(&sessions_dir, on);
                         self.push_system_message(message);
                     }

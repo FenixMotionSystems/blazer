@@ -3301,4 +3301,62 @@ mod session_switch_tests {
 
         let _ = std::fs::remove_dir_all(&other_workspace);
     }
+
+    /// `/coauthor off` is the conversation's answer and is kept with it. Under
+    /// the launch folder it made a second transcript for another project's
+    /// session, and reopening it there came back with the co-author on.
+    #[test]
+    fn a_session_from_another_folder_keeps_its_coauthor_there() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-coautor");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.handle_command("/coauthor off");
+
+        assert_eq!(
+            blazer_core::load_session_coauthor_in_dir(&other_sessions, &entry.id),
+            Some(false),
+            "the co-author answer never reached the session's folder"
+        );
+        assert!(
+            !App::local_sessions_dir().join(&entry.id).exists(),
+            "the launch folder got a copy of another project's session"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
+
+    /// The same switch from the `/tools` panel (Enter on «co-author») writes
+    /// to the same place as the command.
+    #[test]
+    fn a_session_from_another_folder_keeps_its_coauthor_from_the_tools_panel() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-panel");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.handle_command("/tools");
+        assert!(matches!(app.modal, Some(AppModal::Tools(_))));
+        let coauthor = app
+            .tools_switches()
+            .iter()
+            .position(|switch| switch.id == "coauthor")
+            .expect("the co-author switch");
+        app.move_tools_selection(coauthor as isize);
+        app.toggle_tools_switch();
+        assert!(!app.active_session().unwrap().coauthor, "turned off");
+
+        assert_eq!(
+            blazer_core::load_session_coauthor_in_dir(&other_sessions, &entry.id),
+            Some(false),
+            "the co-author answer never reached the session's folder"
+        );
+        assert!(
+            !App::local_sessions_dir().join(&entry.id).exists(),
+            "the launch folder got a copy of another project's session"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
 }

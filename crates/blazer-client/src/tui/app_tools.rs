@@ -100,7 +100,7 @@ impl App {
         let Some(switch) = switches.get(modal.selected) else {
             return String::new();
         };
-        let sessions_dir = Self::local_sessions_dir();
+        let sessions_dir = self.session_store_dir();
         self.toggle_tool_switch_in(&sessions_dir, switch.id, !switch.on)
     }
 
