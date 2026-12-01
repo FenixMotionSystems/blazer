@@ -133,7 +133,10 @@ impl App {
             }
             return false;
         }
-        match self.claim_session_owner(&key, &Self::local_sessions_dir(), true) {
+        // The session's own folder: one opened from another project is claimed
+        // there, where its transcript is, not under the launch folder.
+        let sessions_dir = self.session_store_dir();
+        match self.claim_session_owner(&key, &sessions_dir, true) {
             Ok(()) => true,
             Err(refusal) => {
                 if !silent {

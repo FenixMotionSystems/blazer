@@ -3104,4 +3104,50 @@ mod session_switch_tests {
 
         let _ = std::fs::remove_dir_all(&other_workspace);
     }
+    /// The owner lock follows the session too. Leaving a panel drops its lock
+    /// (`release_idle_session_owners`), and the next send claims it again: that
+    /// claim has to be on the session's own folder. Taken in the launch folder,
+    /// it made an empty directory there and "won" while another window held
+    /// the real one, so two processes appended to the same JSONL.
+    #[test]
+    fn a_session_from_another_folder_is_claimed_in_its_own_folder() {
+        use blazer_core::{claim_session_owner, session_dir, SessionOwnerClaim};
+
+        let _home = HomeGuard::new();
+        let other_workspace =
+            std::env::temp_dir().join(format!("blazer-otro-cerrojo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&other_workspace).expect("the other project");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+        std::fs::create_dir_all(&other_sessions).expect("its sessions dir");
+        let mut entry = seed_session(
+            &other_sessions,
+            "sesion-ajena-cerrojo",
+            "De otro proyecto",
+            "hola",
+            "qué tal",
+        );
+        entry.project_dir = Some(other_workspace.display().to_string());
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        // The person moved away and the idle panel let go of its lock.
+        app.active_session_mut().unwrap().owner_lock = None;
+        // Meanwhile another window opened the session from its own folder.
+        let _other_window = match claim_session_owner(&session_dir(&other_sessions, &entry.id))
+            .expect("the other window's claim")
+        {
+            SessionOwnerClaim::Owned(lock) => lock,
+            other => panic!("setup must own the session, got {other:?}"),
+        };
+
+        assert!(
+            !app.active_session_may_start_turn(true),
+            "a turn started on a session another window is writing"
+        );
+        assert!(
+            !App::local_sessions_dir().join(&entry.id).exists(),
+            "the claim made a directory for it in the folder we were launched in"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
 }
