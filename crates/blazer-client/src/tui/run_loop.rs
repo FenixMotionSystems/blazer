@@ -22,6 +22,19 @@ fn is_ctrl_c_key(key: &KeyEvent) -> bool {
     }
 }
 
+/// Ctrl+L, the chord every terminal program shares for "repaint".
+///
+/// Kept next to [`is_ctrl_c_key`] because it answers the same question: does
+/// this event mean the shortcut, or is it a character for the prompt? A miss
+/// here is not harmless — whatever the terminal sent falls through to the text
+/// arm and is typed into the message.
+fn is_repaint_shortcut(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('l' | 'L') => key.modifiers == KeyModifiers::CONTROL,
+        _ => false,
+    }
+}
+
 /// A key event that is only a modifier going down (Ctrl, Shift, Alt, AltGr…).
 /// With REPORT_ALL_KEYS_AS_ESCAPE_CODES the terminal sends these as keys of
 /// their own, and treating them as "some other key" cleared the chat selection
@@ -197,6 +210,40 @@ mod ctrl_c_event_tests {
         )));
         assert!(!is_ctrl_c_key(&KeyEvent::new(
             KeyCode::Char('c'),
+            KeyModifiers::ALT,
+        )));
+    }
+}
+
+#[cfg(test)]
+mod repaint_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_l_is_the_repaint_chord() {
+        assert!(is_repaint_shortcut(&KeyEvent::new(
+            KeyCode::Char('l'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(is_repaint_shortcut(&KeyEvent::new(
+            KeyCode::Char('L'),
+            KeyModifiers::CONTROL,
+        )));
+    }
+
+    /// The letter itself belongs to the message: only the chord repaints.
+    #[test]
+    fn a_typed_l_is_not_the_repaint_chord() {
+        assert!(!is_repaint_shortcut(&KeyEvent::new(
+            KeyCode::Char('l'),
+            KeyModifiers::NONE,
+        )));
+        assert!(!is_repaint_shortcut(&KeyEvent::new(
+            KeyCode::Char('l'),
+            KeyModifiers::SHIFT,
+        )));
+        assert!(!is_repaint_shortcut(&KeyEvent::new(
+            KeyCode::Char('l'),
             KeyModifiers::ALT,
         )));
     }
@@ -1927,7 +1974,7 @@ where
                                         needs_redraw = true;
                                     }
                                 }
-                                (KeyCode::Char('l' | 'L'), KeyModifiers::CONTROL) => {
+                                (_, _) if is_repaint_shortcut(&key) => {
                                     // Ctrl+L — the convention every terminal
                                     // program shares: repaint. Handled before
                                     // any modal/filter branch so it works from
