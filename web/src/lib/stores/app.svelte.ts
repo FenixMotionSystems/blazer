@@ -29,6 +29,9 @@ export interface Project {
   hasAgent: boolean;
   agentName: string | null;
   agentCount: number;
+  /** The project's agents, as `GET /api/projects` lists them. The empty chat
+   *  offers the conversation agent's starters (`agentStarters.ts`). */
+  agents?: { slug: string; name: string; description: string; conversationStarters?: string[] | null }[];
   sessions: ProjectSession[];
 }
 

@@ -10,6 +10,7 @@
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
   import { pickGreeting, type Greeting } from '$lib/greetings';
+  import { startersFor } from '$lib/agentStarters';
   import { sessionCost, refreshSessionCost } from '$lib/stores/sessionCost.svelte';
   import { formatSessionCost, describeSessionCost } from '$lib/sessionCost';
   import { auth } from '$lib/stores/auth.svelte';
@@ -202,6 +203,14 @@
   // Active project (agentes)
   const activeProject = $derived(
     app.activeProjectSlug ? app.projects.find(p => p.slug === app.activeProjectSlug) ?? null : null
+  );
+
+  // Conversation starters: the agent's own example sentences, as buttons under
+  // the greeting while the chat is empty (design P14). The agent is the one the
+  // next turn will run with — the picker's choice, or the project's first agent,
+  // which is the one the topbar names.
+  const starters = $derived(
+    app.messages.length === 0 ? startersFor(activeProject, app.pendingAgentSlug) : []
   );
 
   const incognitoAvailable = $derived(!app.activeChatId && app.messages.length === 0 && !app.isGenerating);
@@ -511,6 +520,15 @@
         {#key greeting.text}
           <h1 class="greeting">{greeting.text}</h1>
         {/key}
+      {/if}
+      {#if starters.length > 0}
+        <div class="starters">
+          {#each starters as starter (starter)}
+            <!-- Pressing one is sending it: same call as the composer, so the
+                 turn runs with the agent, its tools and its model. -->
+            <button class="starter" onclick={() => session.send(starter)}>{starter}</button>
+          {/each}
+        </div>
       {/if}
     </div>
   </ChatPane>
@@ -1483,6 +1501,39 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .greeting { animation: none; }
+}
+
+/* Conversation starters: the agent's own example sentences, as buttons under
+   the greeting of an empty chat. Text, not art: they read as something you
+   could have typed. */
+.starters {
+  position: relative; z-index: 1;
+  display: flex; flex-wrap: wrap; justify-content: center;
+  gap: 8px; margin-top: 22px;
+  max-width: min(680px, 100%);
+  animation: portada-rise 0.45s ease both;
+}
+.starter {
+  font: inherit; font-size: 13.5px; line-height: 1.35;
+  color: var(--text-2);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 8px 14px;
+  cursor: pointer; text-align: left;
+  transition: border-color .12s ease, color .12s ease, background .12s ease;
+}
+.starter:hover {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+.starter:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .starters { animation: none; }
 }
 
 /* Inside bubble: code blocks rendered via @html */
