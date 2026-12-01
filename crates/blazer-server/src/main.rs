@@ -259,6 +259,7 @@ async fn send_session_snapshot(
                 serde_json::to_string(&ServerMessage::Error {
                     message: format!("Session '{id}' not found"),
                     session_id: String::new(),
+                    code: None,
                 })?
                 .into(),
             ));
@@ -2504,6 +2505,22 @@ fn coder_launch_refusal(session_id: &str, message: impl Into<String>) -> ServerM
     ServerMessage::Error {
         message: message.into(),
         session_id: session_id.to_string(),
+        code: None,
+    }
+}
+
+/// Key of "connect a GitHub account first", the launch refusal people actually
+/// read. The words live in the web's `i18n.ts` (`serverCoderNoGithubAccount`),
+/// which is the only place that knows what language the reader speaks; the
+/// sentence beside it is the fallback for a client that does not know the key.
+const CODER_NO_GITHUB_ACCOUNT: &str = "coder_no_github_account";
+
+/// The launch refusal for a repo no connected account can own.
+fn coder_no_github_refusal(session_id: &str) -> ServerMessage {
+    ServerMessage::Error {
+        message: "No GitHub account connected. Connect GitHub first.".to_string(),
+        session_id: session_id.to_string(),
+        code: Some(CODER_NO_GITHUB_ACCOUNT.to_string()),
     }
 }
 
@@ -2539,6 +2556,7 @@ async fn handle_client_message(
                     serde_json::to_string(&ServerMessage::Error {
                         message: missing.to_string(),
                         session_id: String::new(),
+                        code: None,
                     })?
                     .into(),
                 ));
@@ -2561,6 +2579,7 @@ async fn handle_client_message(
                 serde_json::to_string(&ServerMessage::Error {
                     message: "this session runs on the server: send the new mode with your next message".to_string(),
                     session_id,
+                    code: None,
                 })?
                 .into(),
             ));
@@ -2580,6 +2599,7 @@ async fn handle_client_message(
                     serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
+                        code: None,
                     })?
                     .into(),
                 ));
@@ -2650,6 +2670,7 @@ async fn handle_client_message(
                     serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
+                        code: None,
                     })?
                     .into(),
                 ));
@@ -2662,6 +2683,7 @@ async fn handle_client_message(
                     serde_json::to_string(&ServerMessage::Error {
                         message: format!("Session '{}' not found", id),
                         session_id: String::new(),
+                        code: None,
                     })?
                     .into(),
                 ));
@@ -2718,6 +2740,7 @@ async fn handle_client_message(
                     serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
+                        code: None,
                     })?
                     .into(),
                 ));
@@ -2751,6 +2774,7 @@ async fn handle_client_message(
                     serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
+                        code: None,
                     })?
                     .into(),
                 ));
@@ -2762,6 +2786,7 @@ async fn handle_client_message(
                         serde_json::to_string(&ServerMessage::Error {
                             message: format!("Invalid project slug '{}'", slug),
                             session_id: id.clone(),
+                            code: None,
                         })?
                         .into(),
                     ));
@@ -2802,6 +2827,7 @@ async fn handle_client_message(
                         // Named, so a client holding the message in a queue
                         // knows the turn is over and can send it as a new one.
                         session_id,
+                        code: None,
                     })?
                     .into(),
                 ))
@@ -2934,6 +2960,7 @@ async fn handle_client_message(
                     serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", session_id),
                         session_id: String::new(),
+                        code: None,
                     })?
                     .into(),
                 ));
@@ -2954,6 +2981,7 @@ async fn handle_client_message(
                     serde_json::to_string(&ServerMessage::Error {
                         message: format!("Revert falló: {}", msg),
                         session_id: session_id.clone(),
+                        code: None,
                     })?
                     .into(),
                 ));
@@ -3151,6 +3179,7 @@ async fn handle_client_message(
                     serde_json::to_string(&ServerMessage::Error {
                         message: e.to_string(),
                         session_id: String::new(),
+                        code: None,
                     })?
                     .into(),
                 ));
@@ -3179,6 +3208,7 @@ async fn handle_client_message(
                             serde_json::to_string(&ServerMessage::Error {
                                 message: e.to_string(),
                                 session_id: String::new(),
+                                code: None,
                             })?
                             .into(),
                         ));
@@ -3225,11 +3255,7 @@ async fn handle_client_message(
 
             let Some(token) = token else {
                 let _ = tx.send(WsMessage::Text(
-                    serde_json::to_string(&ServerMessage::Error {
-                        message: "No GitHub account connected. Connect GitHub first.".into(),
-                        session_id: session_id.clone(),
-                    })?
-                    .into(),
+                    serde_json::to_string(&coder_no_github_refusal(&session_id))?.into(),
                 ));
                 return Ok(());
             };
@@ -3450,13 +3476,14 @@ async fn handle_client_message(
                                                 .into(),
                                             ));
                                         }
-                                        Some(coder::CoderJobStatus::Error { message }) => {
+                                        Some(coder::CoderJobStatus::Error { message, code }) => {
                                             let _ = tx_fwd.send(WsMessage::Text(
                                                 serde_json::to_string(
                                                     &ServerMessage::CoderJobError {
                                                         session_id: session_id_fwd,
                                                         job_id: job_id_fwd,
                                                         message,
+                                                        code,
                                                     },
                                                 )
                                                 .unwrap_or_default()
@@ -5976,16 +6003,40 @@ mod reopen_catchup_tests {
 
 #[cfg(test)]
 mod coder_launch_refusal_tests {
-    use super::{coder_launch_refusal, ServerMessage};
+    use super::{coder_launch_refusal, coder_no_github_refusal, ServerMessage};
 
     /// A refused launch is addressed to the draft session the form used; without
     /// the tag the form cannot tell the error is its own and the message is lost.
     #[test]
     fn a_refused_launch_keeps_the_session_the_form_asked_with() {
         match coder_launch_refusal("draft-1", "No GitHub account connected.") {
-            ServerMessage::Error { message, session_id } => {
+            ServerMessage::Error {
+                message,
+                session_id,
+                code,
+            } => {
                 assert_eq!(session_id, "draft-1");
                 assert_eq!(message, "No GitHub account connected.");
+                assert_eq!(code, None);
+            }
+            other => panic!("expected an error frame, got {other:?}"),
+        }
+    }
+
+    /// The one refusal people read on its own: it travels with its key, so a
+    /// Spanish web says it in Spanish. The sentence stays as the fallback for a
+    /// client that does not know the key.
+    #[test]
+    fn the_missing_github_account_refusal_carries_its_key() {
+        match coder_no_github_refusal("draft-1") {
+            ServerMessage::Error {
+                message,
+                session_id,
+                code,
+            } => {
+                assert_eq!(session_id, "draft-1");
+                assert_eq!(code.as_deref(), Some("coder_no_github_account"));
+                assert_eq!(message, "No GitHub account connected. Connect GitHub first.");
             }
             other => panic!("expected an error frame, got {other:?}"),
         }
