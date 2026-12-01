@@ -14,6 +14,25 @@ export function defaultAgentTab(agents: { slug: string }[]): AgentTab {
   return { kind: 'project' };
 }
 
+/** The copy `designerOpeners` reads. Passed in, so the list is pure and testable. */
+export interface DesignerOpenersCopy {
+  agentOpenerSummarize: string;
+  agentOpenerWriteBlog: string;
+  agentOpenerResearch: string;
+}
+
+/**
+ * The examples offered under the designer's fixed greeting.
+ *
+ * Opening a draft used to send "Hello, I want to create a new agent" by itself,
+ * spending a whole turn (~5,500 prompt tokens) before anybody typed. Now the
+ * model is called only when the person writes or picks one of these; picking
+ * one sends that text as their first message, same path as typing it.
+ */
+export function designerOpeners(copy: DesignerOpenersCopy): string[] {
+  return [copy.agentOpenerSummarize, copy.agentOpenerWriteBlog, copy.agentOpenerResearch];
+}
+
 /**
  * Whether an agent draft has anything worth keeping — used to decide if
  * discarding it (the tab's X) needs a confirmation. A brand-new empty draft can

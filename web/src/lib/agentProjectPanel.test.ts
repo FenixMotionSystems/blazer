@@ -1,5 +1,21 @@
 import { describe, test, expect } from 'bun:test';
-import { defaultAgentTab, draftHasContent } from './agentProjectPanel';
+import { designerOpeners, defaultAgentTab, draftHasContent } from './agentProjectPanel';
+import { I18N } from './i18n';
+
+describe('designerOpeners', () => {
+  // Every locale the app ships, so a third one cannot arrive with two examples
+  // or with the same example twice.
+  for (const locale of Object.keys(I18N) as (keyof typeof I18N)[]) {
+    test(`offers exactly three distinct, non-empty examples in ${locale}`, () => {
+      const openers = designerOpeners(I18N[locale]);
+      expect(openers).toHaveLength(3);
+      for (const opener of openers) {
+        expect(opener.trim().length).toBeGreaterThan(0);
+      }
+      expect(new Set(openers).size).toBe(3);
+    });
+  }
+});
 
 describe('draftHasContent', () => {
   test('a brand-new draft with no messages is discardable silently', () => {
