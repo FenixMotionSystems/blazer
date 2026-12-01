@@ -169,7 +169,11 @@ impl App {
     /// A session that has not been created yet keeps `model_pair_pending` and
     /// records it at its first turn.
     pub(super) fn persist_focused_session_pair(&mut self) {
-        self.persist_focused_session_pair_in_dir(&Self::local_sessions_dir());
+        // In the session's own folder: under the launch folder this made a
+        // second transcript for another project's conversation, and the real
+        // one kept the model it was created with.
+        let sessions_dir = self.session_store_dir();
+        self.persist_focused_session_pair_in_dir(&sessions_dir);
     }
 
     pub(super) fn persist_focused_session_pair_in_dir(&mut self, sessions_dir: &Path) {

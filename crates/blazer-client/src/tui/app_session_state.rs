@@ -3150,4 +3150,122 @@ mod session_switch_tests {
 
         let _ = std::fs::remove_dir_all(&other_workspace);
     }
+
+    /// A session opened from another folder and the folder to run these three
+    /// checks in: one conversation living in another project, this process
+    /// launched somewhere else.
+    fn a_session_from_another_folder(id: &str) -> (std::path::PathBuf, SessionIndexEntry) {
+        let other_workspace =
+            std::env::temp_dir().join(format!("blazer-otro-{}-{}", id, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&other_workspace).expect("the other project");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+        std::fs::create_dir_all(&other_sessions).expect("its sessions dir");
+        let mut entry = seed_session(
+            &other_sessions,
+            id,
+            "De otro proyecto",
+            "hola",
+            "qué tal",
+        );
+        entry.project_dir = Some(other_workspace.display().to_string());
+        (other_workspace, entry)
+    }
+
+    /// The mode a session is used in is written with the session, where the
+    /// session lives. Written under the launch folder it was silently dropped —
+    /// the file it guards on was not there — so reopening the conversation
+    /// elsewhere came back as "chat".
+    #[test]
+    fn a_session_from_another_folder_keeps_its_mode_there() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-modo");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.set_active_session_mode("edit");
+
+        let there = blazer_core::session_file_path(&other_sessions, &entry.id);
+        let text = std::fs::read_to_string(&there).expect("the session's own file");
+        assert!(
+            text.contains("\"edit\""),
+            "the mode never reached the session's folder: {text}"
+        );
+        assert!(
+            !App::local_sessions_dir().join(&entry.id).exists(),
+            "the launch folder got a copy of another project's session"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
+
+    /// The model the person picked follows the session too: written under the
+    /// launch folder, it made a second transcript for another project's
+    /// conversation and the real one kept the old model.
+    #[test]
+    fn a_session_from_another_folder_keeps_its_chosen_model_there() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-modelo");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.set_focused_session_pair(Some("local".into()), Some("qwen3-coder".into()))
+            .expect("the pair on the focused session");
+        app.persist_focused_session_pair();
+
+        let there = blazer_core::session_file_path(&other_sessions, &entry.id);
+        let text = std::fs::read_to_string(&there).expect("the session's own file");
+        assert!(
+            text.contains("qwen3-coder"),
+            "the chosen model never reached the session's folder: {text}"
+        );
+        assert!(
+            !App::local_sessions_dir().join(&entry.id).exists(),
+            "the launch folder got a copy of another project's session"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
+
+    /// `/compact undo` undoes the compaction of the conversation it is in, in
+    /// the file that holds it. Named after the launch folder it found no
+    /// emergency rung at all and said there was nothing to undo.
+    #[test]
+    fn a_session_from_another_folder_is_undone_where_it_lives() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-undo");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        // The session hit the emergency rung while it was open somewhere else.
+        {
+            let mut store = SessionStore::new_in_dir(&other_sessions, &entry.id)
+                .expect("the session's store");
+            store
+                .append(&SessionEntry::Compaction {
+                    summary: String::new(),
+                    part: 1,
+                    ts: now(),
+                    rung: Some(blazer_core::context_metrics::CompactionLevel::Emergency),
+                    trigger: None,
+                    report: None,
+                    replay_history: None,
+                })
+                .expect("the emergency the person wants back");
+        }
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.undo_last_emergency_compaction_command();
+
+        let there = blazer_core::session_file_path(&other_sessions, &entry.id);
+        let text = std::fs::read_to_string(&there).expect("the session's own file");
+        assert!(
+            text.contains("compaction_undo"),
+            "the undo never reached the session's folder: {text}"
+        );
+        assert!(
+            !App::local_sessions_dir().join(&entry.id).exists(),
+            "the launch folder got a copy of another project's session"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
 }

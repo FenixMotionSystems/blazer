@@ -150,10 +150,13 @@ impl App {
             }
         }
         // Saved with the session, or reopening it would show the creation-time
-        // mode ("chat") instead of the one it was used in.
+        // mode ("chat") instead of the one it was used in. In the session's own
+        // folder: written under the launch folder, a conversation opened from
+        // another project found no file to guard on and the mode was dropped.
         // A read-only session belongs to another window, which owns its transcript.
         if let Some(id) = session_id.filter(|_| !self.active_session_is_read_only()) {
-            super::session_mode::persist_session_mode(&Self::local_sessions_dir(), &id, new_mode);
+            let sessions_dir = self.session_store_dir();
+            super::session_mode::persist_session_mode(&sessions_dir, &id, new_mode);
         }
     }
 
