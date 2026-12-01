@@ -186,6 +186,10 @@ export const app = $state({
   // refusal is the form's to show, not the chat's.
   coderLaunching: false,
   coderLaunchError: null as string | null,
+  // The form was opened on purpose. `activeJobId === null` cannot say that on
+  // its own: a reloaded tab has no job open either, and it *does* want the
+  // newest one (see `jobToOpenOnRefresh`).
+  coderWantsNewJob: false,
 
   // GitHub / Connections
   githubAccounts: [] as GitHubAccount[],
@@ -1025,6 +1029,35 @@ export function settleCoderLaunch(): void {
   app.coderLaunchError = null;
 }
 
+/** The form, for a job that does not exist yet: the sidebar's *New job* and the
+ *  job panel's `+`. Asking for it is a choice a refresh has to respect. */
+export function openNewCoderJob(): void {
+  app.coderState = 'idle';
+  app.activeJobId = null;
+  app.coderWantsNewJob = true;
+}
+
+/** Open a job in the pane — from the list, a notice, or the job that started. */
+export function openCoderJob(id: string): void {
+  app.activeJobId = id;
+  app.coderWantsNewJob = false;
+}
+
+/** Show the job a fresh look at the Coder tab lands on: the one already open,
+ *  or the newest, unless the form was opened on purpose. Called after every
+ *  refresh of the list and when the coder tab is opened. */
+export function openCoderJobOnRefresh(): void {
+  const toOpen = jobToOpenOnRefresh({
+    mode: app.mode,
+    wantsNewJob: app.coderWantsNewJob,
+    activeJobId: app.activeJobId,
+    jobs: app.coderJobs,
+  });
+  if (!toOpen) return;
+  openCoderJob(toOpen);
+  app.coderState = 'running';
+}
+
 export function fetchCoderJobs(): void {
   serverFetch('/api/coder/jobs')
     .then(r => r.json())
@@ -1039,15 +1072,7 @@ export function fetchCoderJobs(): void {
       if (app.activeJobId && !app.coderJobs.some((job: CoderJob) => job.id === app.activeJobId)) {
         app.activeJobId = null;
       }
-      const toOpen = jobToOpenOnRefresh({
-        mode: app.mode,
-        activeJobId: app.activeJobId,
-        jobs: app.coderJobs,
-      });
-      if (toOpen) {
-        app.activeJobId = toOpen;
-        app.coderState = 'running';
-      }
+      openCoderJobOnRefresh();
       scheduleCoderPoll(app.coderJobs);
     });
 }

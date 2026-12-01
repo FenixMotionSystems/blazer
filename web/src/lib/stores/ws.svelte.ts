@@ -20,6 +20,7 @@ import {
   openResearchCanvas,
   setSettleOpenStream,
   settleCoderLaunch,
+  openCoderJob,
 } from './app.svelte';
 import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, closeBackgroundReply, settleBackgroundToolCall } from '$lib/streamResume';
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
@@ -2465,7 +2466,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       app.pendingCoderForm = null;
       settleCoderLaunch();
       app.coderJobs = [job, ...app.coderJobs];
-      app.activeJobId = job.id;
+      openCoderJob(job.id);
       app.coderState = 'running';
       break;
     }

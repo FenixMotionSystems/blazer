@@ -3,7 +3,7 @@
   import { APP_HOST } from '$lib/runtime';
   import { tick } from 'svelte';
   import { canRenameSession, cleanSessionTitle, renameSessionOnServer } from '$lib/sessionRename';
-import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession }  from '$lib/stores/app.svelte';
+import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession, openNewCoderJob, openCoderJob, openCoderJobOnRefresh }  from '$lib/stores/app.svelte';
 import { remoteList, startRemoteListSync, stopRemoteListSync } from '$lib/stores/remote.svelte';
 import { remoteStateDotClass, remoteStateLabelKey } from '$lib/remote/sessions';
 import { isProjectGenerating } from '$lib/projectGenerating';
@@ -388,10 +388,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
         onclick={() => {
           if (coderTabEnabled) {
             app.mode = 'coder';
-            if (!app.activeJobId && app.coderJobs.length > 0) {
-              app.activeJobId = app.coderJobs[0].id;
-              app.coderState = 'running';
-            }
+            openCoderJobOnRefresh();
             if (typeof window !== 'undefined' && window.innerWidth < 768) app.sidebarOpen = false;
           }
         }}
@@ -680,7 +677,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
     <div class="sessions-panel">
       {#if coderAvailable}
         <div class="panel-actions">
-          <button class="new-btn" onclick={() => { app.coderState = 'idle'; app.activeJobId = null; }}>
+          <button class="new-btn" onclick={() => openNewCoderJob()}>
             <svg viewBox="0 0 16 16" fill="currentColor">
               <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/>
             </svg>
@@ -723,7 +720,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
             <button
               class="coder-job"
               class:active={app.activeJobId === job.id}
-              onclick={() => { app.activeJobId = job.id; app.coderState = 'running'; }}
+              onclick={() => { openCoderJob(job.id); app.coderState = 'running'; }}
             >
               <div class="cj-top">
                 <span class="cj-status {jobStatusDotClass(job.status)}"></span>

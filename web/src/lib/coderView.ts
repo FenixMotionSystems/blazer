@@ -1,4 +1,4 @@
-import type { CoderJobStatus } from '$lib/types';
+import type { CoderJobStatus, Mode } from '$lib/types';
 
 /** What the Coder tab is showing. */
 export type CoderPane = 'locked' | 'form' | 'job';
@@ -29,7 +29,9 @@ export function coderPaneFor(state: CoderPaneState): CoderPane {
 
 export interface CoderRefreshState {
   /** The pane the person is in. */
-  mode: 'chat' | 'coder';
+  mode: Mode;
+  /** The form was opened on purpose (the sidebar's *New job*, the panel's +). */
+  wantsNewJob: boolean;
   /** The job already open, if any. */
   activeJobId: string | null;
   /** The server's list, as the last refresh brought it. */
@@ -41,10 +43,14 @@ export interface CoderRefreshState {
  * alone.
  *
  * With no job open the newest one is the one to show: that is what a reloaded
- * tab lands on instead of an empty form.
+ * tab lands on instead of an empty form. An empty slot is only "nothing
+ * chosen" when nobody chose it — a form opened on purpose is a choice, and a
+ * refresh that fills the slot takes the form away three seconds after it was
+ * asked for (2026-12-01).
  */
 export function jobToOpenOnRefresh(state: CoderRefreshState): string | null {
   if (state.mode !== 'coder') return null;
+  if (state.wantsNewJob) return null;
   if (state.activeJobId) return null;
   return state.jobs[0]?.id ?? null;
 }

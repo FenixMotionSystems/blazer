@@ -1,6 +1,6 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
-  import { app } from '$lib/stores/app.svelte';
+  import { app, openNewCoderJob } from '$lib/stores/app.svelte';
   import type { CoderJob, CoderJobStatus } from '$lib/types';
   import { copyFor } from '$lib/i18n';
 
@@ -52,7 +52,7 @@
       {:else if errored}✕ {copy.pipelineError}
       {:else}■ {statusLabel(job.status)}{/if}
     </span>
-    <button class="new-job-btn" onclick={() => { app.coderState = 'idle'; app.activeJobId = null; }} title={copy.newAgentJob}>
+    <button class="new-job-btn" onclick={() => openNewCoderJob()} title={copy.newAgentJob}>
       <svg viewBox="0 0 16 16" fill="currentColor">
         <path d="M8 4a.5.5 0 0 1 .5.5v3h3a.5.5 0 0 1 0 1h-3v3a.5.5 0 0 1-1 0v-3h-3a.5.5 0 0 1 0-1h3v-3A.5.5 0 0 1 8 4z"/>
       </svg>

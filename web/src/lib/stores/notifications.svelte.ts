@@ -12,7 +12,7 @@
 // store (which imports this one).
 
 import { untrack } from 'svelte';
-import { app, openRemoteSession } from './app.svelte';
+import { app, openRemoteSession, openCoderJob } from './app.svelte';
 import { copyFor } from '$lib/i18n';
 import { conn, effectiveServerUrl, isServerMode, serverFetch } from './connection.svelte';
 import {
@@ -140,7 +140,7 @@ export function openNoticeTarget(target: NoticeTarget): void {
     case 'coder':
       app.mode = 'coder';
       app.activeRemoteId = null;
-      app.activeJobId = target.id;
+      openCoderJob(target.id);
       app.coderState = 'running';
       break;
     default:
