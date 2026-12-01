@@ -80,6 +80,50 @@ pub trait KnowledgeSearch: Send + Sync {
     }
 }
 
+/// What the designer's reading tools answer when nobody set a desk: the truth,
+/// which is that this runtime has no catalogue to read.
+const NOT_A_DESIGNER: &str =
+    "This runtime has no tool catalogue: the agent designer's reading tools only \
+     answer in the web server.";
+
+/// The desk the agent designer works at: its draft, and the catalogues it must
+/// read to fill it with real names.
+///
+/// The two draft tools used to end at `{"ok":true}` and "it is above, in your
+/// instructions": the browser filled the form and the server never saw the
+/// draft (P7). The store is in `blazer-core::agent::draft`; what a value must
+/// look like — a tool name that exists, a model the server serves, a document
+/// the project has — is the server's, because only it can answer. Without one
+/// of these the tools keep saying what a runtime with no project can say.
+#[async_trait::async_trait]
+pub trait DesignerDesk: Send + Sync {
+    /// Apply one patch, save it, and answer with what the model reads: the
+    /// draft as it now stands plus whatever needs correcting.
+    async fn update(&self, args: &serde_json::Value) -> anyhow::Result<String>;
+
+    /// The draft as it now stands, for a model that wants to re-read it.
+    async fn read(&self) -> anyhow::Result<String>;
+
+    /// The tools a saved agent may use, by family, with their real names.
+    async fn tools(&self) -> anyhow::Result<String>;
+
+    /// The models this server serves, so a recommendation resolves.
+    async fn models(&self) -> anyhow::Result<String>;
+
+    /// The project's knowledge documents, so the instructions can name one.
+    async fn knowledge(&self) -> anyhow::Result<String>;
+
+    /// The project's other agents, so two of them do not end up doing one job.
+    async fn project_agents(&self) -> anyhow::Result<String>;
+
+    /// The hand edits the person made since the last turn, as one line, and
+    /// forgets them: the designer hears about an edit once, at the end of the
+    /// message it is answering (DA2, task 5).
+    async fn take_manual_note(&self) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+}
+
 // Re-export execution types from blazer-common protocol (also single source)
 pub use blazer_common::protocol::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
 
@@ -280,6 +324,10 @@ pub struct ToolExecutor {
         )>,
     >,
     knowledge_search: std::sync::Mutex<Option<Arc<dyn KnowledgeSearch>>>,
+    /// The agent draft the designer fills, when this runtime is the server
+    /// that owns it. `None` in the TUI and in tests: those have no project,
+    /// no catalogue of tools and no models to check a name against.
+    designer_desk: std::sync::Mutex<Option<Arc<dyn DesignerDesk>>>,
     project_slug: std::sync::Mutex<Option<String>>,
     mcp_tools: Vec<McpToolEntry>,
     /// Where the current list of MCP tools comes from, when it can change.
@@ -977,6 +1025,7 @@ impl ToolExecutor {
             web_fetch_dir: std::sync::Mutex::new(None),
             web_search_filter: std::sync::Mutex::new(None),
             knowledge_search: std::sync::Mutex::new(None),
+            designer_desk: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
             mcp_live: None,
@@ -1009,6 +1058,7 @@ impl ToolExecutor {
             web_fetch_dir: std::sync::Mutex::new(None),
             web_search_filter: std::sync::Mutex::new(None),
             knowledge_search: std::sync::Mutex::new(None),
+            designer_desk: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
             mcp_live: None,
@@ -1108,6 +1158,16 @@ impl ToolExecutor {
             mark_knowledge_search_available();
         }
         *self.knowledge_search.lock().unwrap() = ks;
+    }
+
+    /// Hand the designer's tools somewhere to run. Without it they answer what
+    /// they always did — DA1's text, which is what a TUI or a test gets.
+    pub fn set_designer_desk(&self, desk: Option<Arc<dyn DesignerDesk>>) {
+        *self.designer_desk.lock().unwrap() = desk;
+    }
+
+    fn designer_desk(&self) -> Option<Arc<dyn DesignerDesk>> {
+        self.designer_desk.lock().unwrap().clone()
     }
 
     pub fn set_project_slug(&self, slug: Option<String>) {
@@ -2385,19 +2445,39 @@ impl ToolExecutor {
                     edits.len()
                 ))
             }
-            ToolType::UpdateAgentDraft => Ok("{\"ok\":true}".to_string()),
-            // The live draft's source of truth is the builder pane (frontend);
-            // the server injects the current draft into the system prompt under
-            // "## Current draft". This tool exists so the designer can "read
-            // back" the draft without emitting an unknown tool call that would
-            // be dropped and hang the turn — it points the model at the copy it
-            // already has rather than plumbing frontend state back here.
-            ToolType::GetAgentDraft => {
-                Ok("The agent draft you are building is shown in full in the \
-                 '## Current draft' section of your instructions — re-read it \
-                 there. Use update_agent_draft to change any field."
-                    .to_string())
-            }
+            // The designer's two tools. With a draft store behind them (the
+            // server) the call changes the draft, is validated and answers with
+            // the draft as it now stands; without one (the TUI, a test) they
+            // keep DA1's answers, which are all a runtime with no project and
+            // no catalogue can honestly say.
+            ToolType::UpdateAgentDraft => match self.designer_desk() {
+                Some(desk) => desk.update(&args).await,
+                None => Ok("{\"ok\":true}".to_string()),
+            },
+            ToolType::ListAgentTools => match self.designer_desk() {
+                Some(desk) => desk.tools().await,
+                None => Ok(NOT_A_DESIGNER.to_string()),
+            },
+            ToolType::ListModels => match self.designer_desk() {
+                Some(desk) => desk.models().await,
+                None => Ok(NOT_A_DESIGNER.to_string()),
+            },
+            ToolType::ListProjectKnowledge => match self.designer_desk() {
+                Some(desk) => desk.knowledge().await,
+                None => Ok(NOT_A_DESIGNER.to_string()),
+            },
+            ToolType::ListProjectAgents => match self.designer_desk() {
+                Some(desk) => desk.project_agents().await,
+                None => Ok(NOT_A_DESIGNER.to_string()),
+            },
+            // Without a store the draft is only where the old prompt put it.
+            ToolType::GetAgentDraft => match self.designer_desk() {
+                Some(draft) => draft.read().await,
+                None => Ok("The agent draft you are building is shown in full in the \
+                     '## Current draft' section of your instructions — re-read it \
+                     there. Use update_agent_draft to change any field."
+                    .to_string()),
+            },
             // ActivateGoal is dispatched by Agent (sets active_goal), not here.
             ToolType::ActivateGoal => Ok("{\"ok\":true}".to_string()),
             ToolType::KnowledgeSearch => Ok(self.run_knowledge_search(&args).await),

@@ -1172,9 +1172,16 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
     // a sandbox, an isolation mode and a project root — none of which the
     // designer has — so it gets a line that is true instead (P5).
     if surface == "web" && workload == "designer" {
+        // The tool names come from the one list the turn is built with, so this
+        // line cannot go on promising a set the designer does not have (P5).
+        let tools = blazer_core::agent::designer::TOOLS
+            .iter()
+            .map(|tool| format!("`{}`", tool.name()))
+            .collect::<Vec<_>>()
+            .join(", ");
         return format!(
-            "Agent backend: {} / {}.\nYou are the agent designer for this turn: your tools are `update_agent_draft` and `get_agent_draft`. There is no workspace, no shell and no file access here.",
-            provider, model
+            "Agent backend: {} / {}.\nYou are the agent designer for this turn: your tools are {}. There is no workspace, no shell and no file access here.",
+            provider, model, tools
         );
     }
 
@@ -1294,8 +1301,45 @@ mod tests {
         for not_its in ["project root not detected", "git tools", "bubblewrap"] {
             assert!(!hint.contains(not_its), "the designer reads {not_its}: {hint}");
         }
-        assert!(hint.contains("update_agent_draft"), "{hint}");
+        // Every tool the turn is built with, by name, and no other: the hint and
+        // the manifest come from the same list now (P5).
+        for tool in blazer_core::agent::designer::TOOLS {
+            assert!(hint.contains(tool.name()), "{tool:?} is missing: {hint}");
+        }
         assert!(hint.contains("agent designer"), "{hint}");
+    }
+
+    /// DA2, task 3: every name in the one family table is a tool the web chat
+    /// really offers. A family that outlives its tool is how `file_read` got
+    /// into the form and blocked nothing (P10): the designer validates against
+    /// this table, and the chat picks from `available_host_tools_json`.
+    #[test]
+    fn every_tool_family_is_offered_by_the_web_chat() {
+        let offered = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true,
+            true,
+            false,
+            false,
+            &[],
+            false,
+        );
+        let offered: Vec<String> = offered
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(|id| id.as_str()))
+            .map(str::to_string)
+            .collect();
+        for family in blazer_common::tools::agent_tool_families() {
+            for tool in family.tools {
+                let name = tool.name();
+                assert!(
+                    offered.iter().any(|id| id == name),
+                    "family `{}` offers `{name}`, which the web chat does not have",
+                    family.key
+                );
+            }
+        }
     }
 
     /// The control: without `runtime` the same hint is the local one. That is

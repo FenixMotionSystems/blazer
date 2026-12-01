@@ -451,6 +451,22 @@ pub enum ToolType {
     /// Read back the agent draft currently under construction (no arguments).
     GetAgentDraft,
 
+    /// The tools a saved agent can use, by family, with their real names. The
+    /// designer blocks one by name; before this it invented the names (P10).
+    ListAgentTools,
+
+    /// The models this server actually serves, so a "recommended model" is a
+    /// name that resolves instead of a year-old example (P6).
+    ListModels,
+
+    /// The project's knowledge documents, so an agent's instructions can point
+    /// at a real one (P23).
+    ListProjectKnowledge,
+
+    /// The other agents of the project, so the designer does not create a
+    /// second "Investigador".
+    ListProjectAgents,
+
     /// Activates a Goal Mode objective — sets the agent's active goal and
     /// starts the already-built completion-check/stagnation loop.
     ActivateGoal,
@@ -586,6 +602,10 @@ impl ToolType {
             Self::CanvasEdit => "canvas_edit",
             Self::UpdateAgentDraft => "update_agent_draft",
             Self::GetAgentDraft => "get_agent_draft",
+            Self::ListAgentTools => "list_tools",
+            Self::ListModels => "list_models",
+            Self::ListProjectKnowledge => "list_knowledge",
+            Self::ListProjectAgents => "list_project_agents",
             Self::ActivateGoal => "activate_goal",
             Self::KnowledgeSearch => "knowledge_search",
             Self::KnowledgeRead => "knowledge_read",
@@ -735,6 +755,12 @@ impl ToolType {
             "canvas_edit" | "CanvasEdit" | "edit_canvas" => Some(Self::CanvasEdit),
             "update_agent_draft" | "UpdateAgentDraft" => Some(Self::UpdateAgentDraft),
             "get_agent_draft" | "GetAgentDraft" | "read_agent_draft" => Some(Self::GetAgentDraft),
+            "list_tools" | "list_agent_tools" | "ListAgentTools" => Some(Self::ListAgentTools),
+            "list_models" | "ListModels" => Some(Self::ListModels),
+            "list_knowledge" | "list_project_knowledge" | "ListProjectKnowledge" => {
+                Some(Self::ListProjectKnowledge)
+            }
+            "list_project_agents" | "ListProjectAgents" => Some(Self::ListProjectAgents),
             "activate_goal" | "ActivateGoal" => Some(Self::ActivateGoal),
             "knowledge_search" | "KnowledgeSearch" => Some(Self::KnowledgeSearch),
             "knowledge_read" | "KnowledgeRead" => Some(Self::KnowledgeRead),
@@ -909,7 +935,11 @@ impl ToolType {
             Self::Canvas => "Open or update the Canvas live preview panel",
             Self::CanvasEdit => "Patch an existing Canvas using streamed SEARCH/REPLACE edits",
             Self::UpdateAgentDraft => "Updates the agent draft under construction with the provided fields live in real-time.",
-            Self::GetAgentDraft => "Returns the agent draft currently under construction (its fields as they stand now) so you can review it. Takes no arguments. The same draft is also shown in the '## Current draft' section of your instructions.",
+            Self::GetAgentDraft => "Returns the agent draft as it now stands: the fields set so far, and any hand edits the person made since your last turn. Takes no arguments.",
+            Self::ListAgentTools => "Lists the tools a saved agent can use, grouped by family, with the real name of each one. Block one of these names with `tools_blocked`; an invented name blocks nothing.",
+            Self::ListModels => "Lists the models this server serves: name, provider, context window, whether it sees images, whether it handles tool calls, its price per million tokens when there is one, and which one is the default.",
+            Self::ListProjectKnowledge => "Lists the project's knowledge documents: name, size and its first line. Every agent of the project already reads them; point at a real one in the instructions when it helps.",
+            Self::ListProjectAgents => "Lists the other agents this project already has: name, slug and description. Check before creating a second agent that does the same job.",
             Self::ActivateGoal => "Activates a Goal Mode objective once the user has confirmed the proposed hard conditions (real commands) and soft criteria (judged). Starts an unattended loop: each time you stop, the commands run and a judge reads the diff and your latest tool results, and you keep working until it is verifiably met, judged impossible, or you get stuck. Prefer hard conditions: they are proof. With none, the judge decides from the evidence you surfaced, so run the checks that show it.",
             Self::KnowledgeSearch => "Find WHERE something is documented in the project's knowledge base. Semantic search over document chunks; returns each chunk with the document it came from. Treat the result as a set of leads, not as the answer: when a chunk looks right, open the whole document with knowledge_read, because a chunk is a fragment and the section that actually answers you may be next to it. Two failure modes worth knowing — summaries and overview tables rank BELOW specific passages, so a broad question ('what kinds of X exist') often needs a higher top_k than a narrow one; and an exact identifier you already know (a filename, a format, an error string) is usually found faster with grep than with this tool. Finding nothing is not evidence the project lacks it: say so rather than concluding it does not exist.",
             Self::KnowledgeRead => "Read a full project knowledge document by name (as listed in the knowledge manifest), returning the ENTIRE document. Use this when semantic search chunks are not enough and you need the whole file — e.g. to summarise or fully understand a document.",
@@ -1033,6 +1063,10 @@ impl ToolType {
             Self::CanvasEdit => "📝",
             Self::UpdateAgentDraft => "📝",
             Self::GetAgentDraft => "📋",
+            Self::ListAgentTools => "🧰",
+            Self::ListModels => "🤖",
+            Self::ListProjectKnowledge => "📚",
+            Self::ListProjectAgents => "👥",
             Self::ActivateGoal => "🎯",
             Self::KnowledgeSearch => "📚",
             Self::KnowledgeRead => "📖",
@@ -1085,6 +1119,10 @@ impl ToolType {
                 | Self::CanvasEdit
                 | Self::UpdateAgentDraft
                 | Self::GetAgentDraft
+                | Self::ListAgentTools
+                | Self::ListModels
+                | Self::ListProjectKnowledge
+                | Self::ListProjectAgents
                 | Self::KnowledgeSearch
                 | Self::KnowledgeRead
                 | Self::BrowserSnapshot
@@ -1343,6 +1381,10 @@ impl ToolType {
             Self::CanvasEdit,
             Self::UpdateAgentDraft,
             Self::GetAgentDraft,
+            Self::ListAgentTools,
+            Self::ListModels,
+            Self::ListProjectKnowledge,
+            Self::ListProjectAgents,
             Self::ActivateGoal,
             Self::KnowledgeSearch,
             Self::KnowledgeRead,
@@ -3573,7 +3615,11 @@ impl ToolType {
                 },
                 "required": ["edits"]
             }),
-            Self::GetAgentDraft => serde_json::json!({
+            Self::GetAgentDraft
+            | Self::ListAgentTools
+            | Self::ListModels
+            | Self::ListProjectKnowledge
+            | Self::ListProjectAgents => serde_json::json!({
                 "type": "object",
                 "properties": {},
                 "required": []
@@ -3606,11 +3652,6 @@ impl ToolType {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "The full array of conversation starter strings"
-                    },
-                    "knowledge": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "The full array of knowledge document titles/paths"
                     }
                 }
             }),
@@ -4257,8 +4298,12 @@ impl ToolType {
             Self::BrowserNetwork => "filter?: str",
             Self::Canvas => "action?: open|update|close, type?: html|markdown|code|slides, title?: str, content: str",
             Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, edits: [{search, replace} | {insert_after|insert_before, text}]",
-            Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str]",
-            Self::GetAgentDraft => "(no arguments)",
+            Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str]",
+            Self::GetAgentDraft
+            | Self::ListAgentTools
+            | Self::ListModels
+            | Self::ListProjectKnowledge
+            | Self::ListProjectAgents => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
@@ -4390,8 +4435,12 @@ impl ToolType {
             Self::BrowserNetwork => "filter?: str",
             Self::Canvas => "action?: open|update|close, type?: html|markdown|code|slides, title?: str, content: str",
             Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, edits: [{search, replace} | {insert_after|insert_before, text}]",
-            Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str]",
-            Self::GetAgentDraft => "(no arguments)",
+            Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str]",
+            Self::GetAgentDraft
+            | Self::ListAgentTools
+            | Self::ListModels
+            | Self::ListProjectKnowledge
+            | Self::ListProjectAgents => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
@@ -4629,9 +4678,257 @@ pub fn parse_swarm_spawn_members(
     }
 }
 
+// =============================================================================
+// Tool families — the one table
+// =============================================================================
+
+/// One family of tools a person can switch off for an agent.
+///
+/// The designer blocks a tool by its real name and the form shows families, so
+/// both read this table: the two used to be separate, and the form's list named
+/// six tools that do not exist (P10). `paid` and `reaches_outside` are here
+/// because the designer has to say what a family costs before the person turns
+/// it on — mail, storage and GitHub reach accounts outside Blazer, and images
+/// and video are paid.
+///
+/// `label` is what the model reads (English, like every other prompt string);
+/// `label_es` is what the Spanish UI shows. A family holds the names of the
+/// tools themselves, so `tools_blocked` can use them.
+pub struct AgentToolFamily {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub label_es: &'static str,
+    pub tools: &'static [ToolType],
+    pub paid: bool,
+    pub reaches_outside: bool,
+}
+
+/// Every family the web chat can offer, in the order the form shows them.
+///
+/// A tool belongs to exactly one family, and every name here must also be in the
+/// web chat's own allowlist (`available_host_tools_json`): a family the chat
+/// cannot use is a switch that blocks nothing. The server test
+/// `every_tool_family_is_offered_by_the_web_chat` holds the two together.
+pub const AGENT_TOOL_FAMILIES: &[AgentToolFamily] = &[
+    AgentToolFamily {
+        key: "internet",
+        label: "Internet search and reading",
+        label_es: "Buscar y leer en internet",
+        tools: &[ToolType::WebSearch, ToolType::WebFetch],
+        paid: false,
+        reaches_outside: true,
+    },
+    AgentToolFamily {
+        key: "youtube",
+        label: "YouTube",
+        label_es: "YouTube",
+        tools: &[
+            ToolType::YoutubeSearch,
+            ToolType::YoutubeInspect,
+            ToolType::YoutubeFrames,
+        ],
+        paid: false,
+        reaches_outside: true,
+    },
+    AgentToolFamily {
+        key: "mail",
+        label: "Mail",
+        label_es: "Correo",
+        tools: &[ToolType::MailRead, ToolType::MailWrite],
+        paid: false,
+        reaches_outside: true,
+    },
+    AgentToolFamily {
+        key: "github",
+        label: "GitHub",
+        label_es: "GitHub",
+        tools: &[ToolType::GithubRead, ToolType::GithubWrite],
+        paid: false,
+        reaches_outside: true,
+    },
+    AgentToolFamily {
+        key: "figma",
+        label: "Figma",
+        label_es: "Figma",
+        tools: &[ToolType::FigmaInspect, ToolType::FigmaExport],
+        paid: false,
+        reaches_outside: true,
+    },
+    AgentToolFamily {
+        key: "storage",
+        label: "Storage",
+        label_es: "Almacenamiento",
+        tools: &[ToolType::StorageRead, ToolType::StorageWrite],
+        paid: false,
+        reaches_outside: true,
+    },
+    AgentToolFamily {
+        key: "contacts",
+        label: "Contacts",
+        label_es: "Contactos",
+        tools: &[ToolType::ContactsRead, ToolType::ContactsWrite],
+        paid: false,
+        reaches_outside: true,
+    },
+    AgentToolFamily {
+        key: "files",
+        label: "Files in the workspace",
+        label_es: "Archivos del espacio de trabajo",
+        tools: &[
+            ToolType::ReadFile,
+            ToolType::WriteFile,
+            ToolType::EditFile,
+            ToolType::ListDir,
+            ToolType::Grep,
+            ToolType::Glob,
+        ],
+        paid: false,
+        reaches_outside: false,
+    },
+    AgentToolFamily {
+        key: "sandbox",
+        label: "Sandbox commands and workspace management",
+        label_es: "Comandos en el sandbox y gestión del espacio",
+        tools: &[
+            ToolType::WorkspaceExec,
+            ToolType::WorkspacePersist,
+            ToolType::WorkspacePutAttachment,
+            ToolType::WorkspaceManage,
+            ToolType::WorkspaceGuide,
+        ],
+        paid: false,
+        reaches_outside: false,
+    },
+    AgentToolFamily {
+        key: "artifacts",
+        label: "Artifacts and canvas",
+        label_es: "Artefactos y canvas",
+        tools: &[
+            ToolType::ArtifactList,
+            ToolType::ArtifactRead,
+            ToolType::ArtifactPublish,
+            ToolType::Canvas,
+        ],
+        paid: false,
+        reaches_outside: false,
+    },
+    AgentToolFamily {
+        key: "memory",
+        label: "Memory",
+        label_es: "Memoria",
+        tools: &[
+            ToolType::MemoryIndex,
+            ToolType::MemoryRead,
+            ToolType::MemorySave,
+        ],
+        paid: false,
+        reaches_outside: false,
+    },
+    AgentToolFamily {
+        key: "knowledge",
+        label: "The project's knowledge",
+        label_es: "Conocimiento del proyecto",
+        tools: &[ToolType::KnowledgeSearch, ToolType::KnowledgeRead],
+        paid: false,
+        reaches_outside: false,
+    },
+    AgentToolFamily {
+        key: "images",
+        label: "Reading images and documents (OCR)",
+        label_es: "Leer imágenes y documentos (OCR)",
+        tools: &[
+            ToolType::ImageAnalysis,
+            ToolType::Ocr,
+            ToolType::RenderPdfPages,
+        ],
+        paid: false,
+        reaches_outside: false,
+    },
+    AgentToolFamily {
+        key: "generation",
+        label: "Generate images and video (paid)",
+        label_es: "Generar imágenes y vídeo (de pago)",
+        tools: &[ToolType::GenerateImage, ToolType::GenerateVideo],
+        paid: true,
+        reaches_outside: true,
+    },
+    AgentToolFamily {
+        key: "skills",
+        label: "Skills",
+        label_es: "Habilidades",
+        tools: &[
+            ToolType::SkillIndex,
+            ToolType::SkillRead,
+            ToolType::SkillWrite,
+            ToolType::SkillRefine,
+            ToolType::SkillDelete,
+            ToolType::SkillProposals,
+        ],
+        paid: false,
+        reaches_outside: false,
+    },
+    AgentToolFamily {
+        key: "help",
+        label: "Tool search and asking the person",
+        label_es: "Buscar herramientas y preguntar a la persona",
+        tools: &[
+            ToolType::ToolSearch,
+            ToolType::HostCapabilities,
+            ToolType::AskUser,
+        ],
+        paid: false,
+        reaches_outside: false,
+    },
+];
+
+/// The table above, as the only function callers need.
+pub fn agent_tool_families() -> &'static [AgentToolFamily] {
+    AGENT_TOOL_FAMILIES
+}
+
+/// Every tool name a person's agent may block, family order preserved. The
+/// designer's validation reads this and the form offers the families.
+pub fn agent_blockable_tool_names() -> Vec<&'static str> {
+    agent_tool_families()
+        .iter()
+        .flat_map(|family| family.tools.iter().map(|tool| tool.name()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DA2, task 3. One table, and every name in it is a tool that exists and is
+    /// offered to the web chat. `file_read` was in the form's list and in no
+    /// enum, so blocking it blocked nothing (P10); a family that outlives its
+    /// tool would be the same bug with a nicer label.
+    #[test]
+    fn every_family_holds_real_tools_and_no_tool_twice() {
+        let mut seen: Vec<&'static str> = Vec::new();
+        for family in agent_tool_families() {
+            assert!(
+                !family.tools.is_empty(),
+                "family `{}` has no tools",
+                family.key
+            );
+            assert!(
+                !family.label.is_empty() && !family.label_es.is_empty(),
+                "family `{}` needs both labels",
+                family.key
+            );
+            for tool in family.tools {
+                let name = tool.name();
+                assert!(
+                    !seen.contains(&name),
+                    "`{name}` is in two families: {seen:?}"
+                );
+                seen.push(name);
+            }
+        }
+        // The names the designer validates against are exactly these.
+        assert_eq!(seen, agent_blockable_tool_names());
+    }
 
     #[test]
     fn workspace_guide_is_a_registered_tool_with_a_closed_section_list() {
@@ -5308,7 +5605,15 @@ mod tests {
         assert!(props.contains_key("recommended_model"));
         assert!(props.contains_key("tools_blocked"));
         assert!(props.contains_key("conversation_starters"));
-        assert!(props.contains_key("knowledge"));
+        // The per-agent knowledge list is retired (the project owns its
+        // documents), so the schema must not advertise it: a field the form
+        // does not have and the server does not read is exactly what P12/P21
+        // were about, and the model only writes what it sees here.
+        assert!(
+            !props.contains_key("knowledge"),
+            "a retired field must not be in the schema: {props:?}"
+        );
+        assert_eq!(props.len(), 6, "six fields, and no more: {props:?}");
     }
 
     #[test]
@@ -5326,6 +5631,34 @@ mod tests {
         assert!(schema["properties"].as_object().unwrap().is_empty());
         // Read-only (no approval gate) — like update_agent_draft.
         assert!(ToolType::GetAgentDraft.is_read_only());
+    }
+
+    /// DA2, task 3. The four tools the designer reads its facts with. They are
+    /// no-argument and read-only: a read that needs an approval click is a read
+    /// nobody uses.
+    #[test]
+    fn the_designers_reading_tools_roundtrip_and_take_no_args() {
+        for (tool, name) in [
+            (ToolType::ListAgentTools, "list_tools"),
+            (ToolType::ListModels, "list_models"),
+            (ToolType::ListProjectKnowledge, "list_knowledge"),
+            (ToolType::ListProjectAgents, "list_project_agents"),
+        ] {
+            assert_eq!(tool.name(), name);
+            assert_eq!(ToolType::from_name(name), Some(tool.clone()));
+            assert!(
+                tool.parameters_schema()["properties"]
+                    .as_object()
+                    .unwrap()
+                    .is_empty(),
+                "{name} takes no arguments"
+            );
+            assert!(tool.is_read_only(), "{name} only reads");
+            assert!(
+                ToolType::all().contains(&tool),
+                "{name} is missing from all()"
+            );
+        }
     }
 
     #[test]

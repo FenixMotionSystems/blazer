@@ -106,8 +106,6 @@ pub enum ClientMessage {
         model: Option<String>,
         #[serde(default)]
         builder_mode: bool,
-        #[serde(default)]
-        agent_draft: Option<serde_json::Value>,
         /// Project slug this turn belongs to (project-agent chats). Resolves the
         /// knowledge manifest + scopes `knowledge_search` to this project.
         /// None = global chat (no project knowledge), unchanged behaviour.
@@ -484,6 +482,27 @@ pub enum ServerMessage {
         percent: u8,
         message: String,
         session_id: String,
+    },
+
+    // The agent draft changed, so the panel redraws its form —
+    // { "type": "agent_draft", "session_id": "...", "draft": {...},
+    // "warnings": ["..."] }. The draft no longer travels in every message the
+    // panel sends nor in the designer's system prompt: the server holds it, the
+    // tool that changes it runs here, and this frame is how the form hears
+    // about it (DA2). A draft whose data did not change is still sent when the
+    // warnings did — that is the validation's whole point.
+    AgentDraft {
+        session_id: String,
+        /// The draft exactly as stored: only the fields that are set.
+        draft: serde_json::Value,
+        /// What needs correcting, in the person's own words. Empty when the
+        /// patch was accepted whole.
+        warnings: Vec<String>,
+        /// Which caller changed it: `designer` when the model wrote a field,
+        /// `person` when the «Configurar» form saved one by hand. The panel
+        /// uses it to know whether it must repaint its own inputs.
+        #[serde(default)]
+        source: String,
     },
 
     // Generation complete — { "type": "done", "tokens_used": 123, "duration_ms": 456, "tokens_per_sec": 7.8, "estimated_context_tokens": 2048, ..., "session_id": "..." }
@@ -1107,7 +1126,6 @@ mod tests {
             provider_id: None,
             model: None,
             builder_mode: false,
-            agent_draft: None,
             project: None,
             agent_slug: None,
             reasoning_effort: None,

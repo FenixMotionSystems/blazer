@@ -83,7 +83,13 @@ export const ws = $state({
   /// In-memory only (lost on full reload), reset when a different project opens.
   agentDrafts: [] as Array<{ id: string; form: any; messages: ChatMessage[]; sessionId: string }>,
   builderGenerating: false,
-  onUpdateAgentDraft: null as ((args: any) => boolean) | null,
+  /// The server changed the designer's draft and sent `agent_draft`. The panel
+  /// paints its form from it; nothing here patches a draft of its own any more
+  /// (DA2): the server owns it, validates it and answers the model.
+  onAgentDraft: null as ((draft: any, warnings: string[], source: string) => void) | null,
+  /// What the last change complained about, for the panel to show. Empty is the
+  /// normal state.
+  agentDraftWarnings: [] as string[],
   /// True while the in-flight turn was sent with the Deep Research toggle on.
   /// Drives the "Investigando…" affordance on the pending message (spec §B1).
   pendingDeepResearch: false,
@@ -1695,6 +1701,18 @@ function handleMessage(msg: Record<string, unknown>): void {
       break;
     }
 
+    // The designer's draft changed on the server. This frame is the only way
+    // the form hears about it now: the draft is not in any message the panel
+    // sends, and the tool that changes it runs where the catalogues live.
+    case 'agent_draft': {
+      if (!isBuilderSession) break;
+      const warnings = Array.isArray(msg.warnings) ? (msg.warnings as string[]) : [];
+      const source = (msg.source as string) ?? 'designer';
+      ws.agentDraftWarnings = warnings;
+      ws.onAgentDraft?.(msg.draft, warnings, source);
+      break;
+    }
+
     case 'thinking': {
       // Background thinking used to be dropped here, so returning to a chat that
       // was thinking while you were in another one showed no thinking box.
@@ -1808,23 +1826,9 @@ function handleMessage(msg: Record<string, unknown>): void {
           requires_approval: false,
         });
         
-        if (msg.name === 'update_agent_draft') {
-          const args = msg.args as any;
-          const applied = args ? (ws.onUpdateAgentDraft?.(args) ?? false) : false;
-          // An empty/unrecognized call must FAIL loudly: answering success to
-          // `{}` taught the model nothing and it looped re-calling the tool
-          // every ~2s (live finding 2026-07-08, aura logs: 4× keys=[]).
-          sendSocketMessage({
-            type: 'tool_result',
-            id: msg.id,
-            output: applied
-              ? 'Agent draft updated.'
-              : 'No recognized fields — nothing was updated. Pass at least one of: name, description, instructions, recommended_model, tools_blocked, conversation_starters, knowledge. Send the ACTUAL values in this same call.',
-            is_error: !applied,
-            approval_origin: 'builder',
-            session_id: msgSessionId ?? ws.builderSessionId ?? '',
-          });
-        }
+        // `update_agent_draft` is not answered here any more: the server runs
+        // it, saves the draft, validates it and sends `agent_draft` back, so a
+        // client-side ack would be a second, older truth (DA2).
         last.done = true;
         _inThinking = false;
         _needsAssistantRollover = true;
@@ -2807,7 +2811,7 @@ export function rejectTool(id: string): void {
   if (tc) { tc.status = 'error'; tc.requires_approval = false; }
 }
 
-export function sendBuilderChatMessage(content: string, agentDraft: any): void {
+export function sendBuilderChatMessage(content: string, projectSlug: string): void {
   // The socket state is no longer a reason to bail: it used to return here and
   // the designer's message vanished without a word. Only a missing session is
   // fatal now — there is nothing to address the turn to.
@@ -2843,7 +2847,10 @@ export function sendBuilderChatMessage(content: string, agentDraft: any): void {
       workload: 'chat',
       ephemeral: true,
       builder_mode: true,
-      agent_draft: agentDraft,
+      // The project is how the designer reads the documents and the agents it
+      // has to talk about (`list_knowledge`, `list_project_agents`). The draft
+      // is not sent: the server holds it (DA2).
+      project: projectSlug,
     },
   });
 }

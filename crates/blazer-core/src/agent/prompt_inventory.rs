@@ -209,20 +209,22 @@ fn render() -> String {
         }),
     );
 
-    // The agent designer (DA1): its own prompt, its own manifest, two tools.
-    // The server hands it these pieces directly — no `AgentBuilder` — so they
-    // are reproduced here the way it composes them, which is what makes the
-    // figures in §1.3 of `2026-11-30-disenador-de-agentes.md` checkable.
+    // The agent designer (DA1, DA2): its own prompt, its own manifest, and the
+    // six tools it has — the draft's two and the four it reads the server's
+    // catalogues with. The server hands it these pieces directly — no
+    // `AgentBuilder` for the prompt — so they are reproduced here the way it
+    // composes them, which is what makes the figures in §1.3 of
+    // `2026-11-30-disenador-de-agentes.md` checkable.
     section(
         &mut out,
-        "Ensamblado · Diseñador de agentes (DA1, borrador vacío)",
-        "agent/designer.rs · prompts/designer/agent-designer.md + el borrador",
-        &crate::agent::designer::system_prompt("{}"),
+        "Ensamblado · Diseñador de agentes (DA2, sin borrador)",
+        "agent/designer.rs · prompts/designer/agent-designer.md",
+        &crate::agent::designer::system_prompt(),
     );
     section(
         &mut out,
         "Ensamblado · Diseñador de agentes · bloque de herramientas",
-        "tools/system_prompt.rs · solo update_agent_draft y get_agent_draft",
+        "tools/system_prompt.rs · los seis del diseñador, con sus esquemas",
         &crate::tools::build_tool_definitions_for_mode_on(
             None,
             &crate::agent::designer::TOOLS,

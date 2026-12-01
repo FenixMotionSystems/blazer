@@ -80,35 +80,90 @@
 
   let newStarter = $state('');
 
-  function applyAgentDraftPatch(targetForm: AgentDef, args: any): boolean {
-    if (!args || typeof args !== 'object') return false;
-    let updated = false;
+  // --- The draft lives on the server (DA2) ----------------------------------
+  // The panel no longer applies the model's patch itself: the server runs
+  // `update_agent_draft`, validates it and sends the draft back in an
+  // `agent_draft` frame. This is the one place that frame becomes form state.
+  function applyServerDraft(draft: any): void {
+    if (!draft || typeof draft !== 'object') return;
+    const next: AgentDef = {
+      ...form,
+      // A field the frame does not carry is a field the draft does not have:
+      // clearing it in the designer must clear it here too.
+      name: typeof draft.name === 'string' ? draft.name : '',
+      description: typeof draft.description === 'string' ? draft.description : '',
+      system_prompt: typeof draft.instructions === 'string' ? draft.instructions : '',
+      recommended_model: typeof draft.recommended_model === 'string' ? draft.recommended_model : null,
+      tools_blocked: Array.isArray(draft.tools_blocked)
+        ? draft.tools_blocked.filter((t: any) => typeof t === 'string')
+        : [],
+      conversation_starters: Array.isArray(draft.conversation_starters)
+        ? draft.conversation_starters.filter((t: any) => typeof t === 'string')
+        : [],
+    };
+    form = next;
+    dirty = true;
+    ws.agentDraft = $state.snapshot(next);
+  }
 
-    if (typeof args.name === 'string') { targetForm.name = args.name; updated = true; }
-    if (typeof args.description === 'string') { targetForm.description = args.description; updated = true; }
-    const instructions = typeof args.instructions === 'string'
-      ? args.instructions
-      : (typeof args.system_prompt === 'string' ? args.system_prompt : null);
-    if (instructions !== null) { targetForm.system_prompt = instructions; updated = true; }
-    if (typeof args.recommended_model === 'string') { targetForm.recommended_model = args.recommended_model || null; updated = true; }
-    if (Array.isArray(args.tools_blocked)) {
-      targetForm.tools_blocked = args.tools_blocked.filter((t: any) => typeof t === 'string');
-      updated = true;
+  /** The designer session id for this project, so a reload reads its draft back. */
+  function storedSessionId(): string | null {
+    try {
+      return localStorage.getItem(`blazer.designer-session.${slug}`);
+    } catch {
+      return null;
     }
-    if (Array.isArray(args.conversation_starters)) {
-      targetForm.conversation_starters = args.conversation_starters.filter((t: any) => typeof t === 'string');
-      updated = true;
+  }
+
+  function rememberSession(id: string | null): void {
+    try {
+      if (id) localStorage.setItem(`blazer.designer-session.${slug}`, id);
+      else localStorage.removeItem(`blazer.designer-session.${slug}`);
+    } catch {
+      // A browser with no storage still gets the in-memory draft.
     }
-    if (Array.isArray(args.knowledge)) {
-      targetForm.knowledge = args.knowledge.filter((t: any) => typeof t === 'string');
-      updated = true;
+  }
+
+  let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** What the person types in «Configurar» is the newest word on a field. */
+  function scheduleDraftSave(): void {
+    const sessionId = ws.builderSessionId;
+    if (!sessionId) return;
+    if (draftSaveTimer) clearTimeout(draftSaveTimer);
+    draftSaveTimer = setTimeout(() => {
+      void serverFetch(`/api/designer-sessions/${sessionId}/draft`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify($state.snapshot(form)),
+      }).catch(() => {
+        // The server keeps the last good copy; the next keystroke retries.
+      });
+    }, 400);
+  }
+
+  async function restoreDraft(sessionId: string): Promise<void> {
+    try {
+      const res = await serverFetch(`/api/designer-sessions/${sessionId}/draft`);
+      if (!res.ok) return;
+      const body = await res.json();
+      const draft = body?.draft ?? {};
+      if (!draft || Object.keys(draft).length === 0) return;
+      const id = crypto.randomUUID().slice(0, 8);
+      ws.agentDrafts.push({
+        id,
+        form: { ...emptyAgentDef() },
+        messages: [],
+        sessionId,
+      });
+      hasUserNavigated = true;
+      selectedTab = { kind: 'draft', id };
+      selectedAgentSlug = id;
+      builderSubTab = 'create';
+      applyServerDraft(draft);
+    } catch {
+      // No draft yet is the normal first visit, not an error to show.
     }
-    if (updated) {
-      dirty = true;
-      // Keep the global copy fresh so the draft survives panel remounts.
-      ws.agentDraft = $state.snapshot(targetForm);
-    }
-    return updated;
   }
 
   $effect(() => {
@@ -118,11 +173,17 @@
     // the component ("el borrador se ha perdido", 2026-07-08).
     if (slug && ws.builderSlug !== slug) {
       ws.builderSlug = slug;
-      ws.builderSessionId = crypto.randomUUID();
+      // Reloading the page used to lose the agent with the tab (P17): the
+      // session id is kept per project, and its draft is read back from the
+      // server below.
+      const stored = storedSessionId();
+      ws.builderSessionId = stored ?? crypto.randomUUID();
+      rememberSession(ws.builderSessionId);
       ws.builderMessages = [];
       ws.builderGenerating = false;
       ws.agentDraft = null;
       ws.agentDrafts = []; // a different project's drafts don't carry over
+      if (stored) void restoreDraft(stored);
     } else if (slug && !hasUserNavigated) {
       // Same project remount → resume the draft that was active (matched by its
       // chat session), so leaving a tab and coming back doesn't lose it.
@@ -145,14 +206,19 @@
   // agentProjectPanel.test.ts reads this file to keep it that way.
   function sendDesignerOpener(text: string) {
     if (!ws.builderSessionId || ws.builderGenerating) return;
-    sendBuilderChatMessage(text, $state.snapshot(form));
+    sendBuilderChatMessage(text, slug);
   }
 
   onMount(() => {
     if (app.projects.length === 0) fetchProjects();
     loadAgentList();
 
-    ws.onUpdateAgentDraft = (args) => applyAgentDraftPatch(form, args);
+    ws.onAgentDraft = (draft, _warnings, source) => {
+      // The person's own edit already drew the form; repainting it from the
+      // echo would fight the cursor.
+      if (source === 'person') return;
+      applyServerDraft(draft);
+    };
 
     return () => {
       // Leaving the panel mid-generation must CANCEL the designer's stream:
@@ -163,7 +229,7 @@
       // in the global store — the panel resumes them on remount (the reset
       // happens only when a different project's builder opens). Snapshot the
       // active draft so its parked copy is current when the user comes back.
-      ws.onUpdateAgentDraft = null;
+      ws.onAgentDraft = null;
       parkActiveDraft();
       ws.agentDraft = $state.snapshot(form);
     };
@@ -271,6 +337,7 @@
     form = { ...emptyAgentDef(), ...draft.form };
     ws.builderMessages = [...draft.messages];
     ws.builderSessionId = draft.sessionId;
+    rememberSession(draft.sessionId);
     ws.agentDraft = $state.snapshot(form);
     selectedAgentSlug = draft.id;
     builderSubTab = 'create';
@@ -289,6 +356,7 @@
     ws.agentDrafts.push(draft);
     selectedTab = { kind: 'draft', id: draft.id };
     loadDraftIntoActive(draft);
+    rememberSession(draft.sessionId);
   }
 
   function selectDraft(id: string) {
@@ -349,6 +417,7 @@
       }
       dirty = false;
       ws.agentDraft = null; // saved — nothing left to resume
+      rememberSession(null);
       await fetchProjects();
       await loadAgentList();
       if (isDraft) {
@@ -367,6 +436,9 @@
     dirty = true;
     // Manual edits survive panel remounts too, same as designer patches.
     ws.agentDraft = $state.snapshot(form);
+    // And they reach the server, so the designer reads them as the newest word
+    // on those fields instead of writing over them from memory (DA2, task 5).
+    scheduleDraftSave();
   }
 
   async function deleteAgent(agentSlug: string, name: string) {
@@ -469,7 +541,7 @@
     }
   }
 
-  const designerController = createBuilderDesignerController(() => $state.snapshot(form));
+  const designerController = createBuilderDesignerController(() => slug);
 
   const previewController = createBuilderPreviewController({
     getMessages: () => testMessages.map((m, idx) => ({
