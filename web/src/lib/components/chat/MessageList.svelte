@@ -360,6 +360,7 @@
               <button
                 class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
                 class:att-chip-img={showThumb}
+                data-artifact-id={att.id}
                 onclick={() => clickAtt(att)}
                 title={att.name}
               >
@@ -1043,8 +1044,10 @@
   overflow: hidden;
 }
 
-/* Arrived from Settings → Files: say which card is the one. */
-.artifact-card.artifact-focus {
+/* Arrived from Settings → Files: say which card is the one. An upload's chip
+   is its card, so a chip gets the same signal. */
+.artifact-card.artifact-focus,
+.att-chip.artifact-focus {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
   animation: artifact-focus-pulse 0.8s ease-in-out 2;
