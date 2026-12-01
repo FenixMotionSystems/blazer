@@ -30,7 +30,11 @@ fn is_ctrl_c_key(key: &KeyEvent) -> bool {
 /// arm and is typed into the message.
 fn is_repaint_shortcut(key: &KeyEvent) -> bool {
     match key.code {
-        KeyCode::Char('l' | 'L') => key.modifiers == KeyModifiers::CONTROL,
+        // Some terminals surface the ASCII form feed instead of naming the
+        // chord, the way Ctrl+C arrives as ETX, and others keep the Shift that
+        // came with the uppercase letter. Both are the chord.
+        KeyCode::Char('\u{c}') => true,
+        KeyCode::Char('l' | 'L') => key.modifiers.contains(KeyModifiers::CONTROL),
         _ => false,
     }
 }
@@ -245,6 +249,21 @@ mod repaint_shortcut_tests {
         assert!(!is_repaint_shortcut(&KeyEvent::new(
             KeyCode::Char('l'),
             KeyModifiers::ALT,
+        )));
+    }
+
+    /// Terminals do not agree on the shape of Ctrl+L any more than they do on
+    /// Ctrl+C, and everything this misses is typed into the prompt: a form feed
+    /// in the middle of a message, or a chord that does nothing at all.
+    #[test]
+    fn accepts_the_terminal_variants_of_ctrl_l() {
+        assert!(is_repaint_shortcut(&KeyEvent::new(
+            KeyCode::Char('\u{c}'),
+            KeyModifiers::NONE,
+        )));
+        assert!(is_repaint_shortcut(&KeyEvent::new(
+            KeyCode::Char('L'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
         )));
     }
 }
