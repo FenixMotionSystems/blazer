@@ -270,7 +270,7 @@ async fn a_command_that_does_not_exist_is_not_retried() {
 #[tokio::test]
 async fn a_transport_we_do_not_have_says_so_at_once() {
     let (name, mut config) = script_config("remote", String::new());
-    config.server_type = "http".to_string();
+    config.server_type = "websocket".to_string();
     let mgr = McpConnectionManager::new(HashMap::from([(name, config)]));
     let mut events = mgr.subscribe();
     mgr.connect_all().await.unwrap();
@@ -458,4 +458,156 @@ async fn the_agent_is_told_of_changes_once() {
     let back = hook.pre_turn(None).unwrap().expect("report of the return");
     assert!(back.contains("Back up: `phoenix`"), "{back}");
     assert!(hook.pre_turn(None).unwrap().is_none());
+}
+
+/// A remote server that says nothing for a while and then comes back is a lost
+/// connection that recovers, on its own, like a process that died: the call
+/// that failed costs its caller only that call.
+#[tokio::test]
+async fn a_remote_that_goes_quiet_is_lost_and_then_recovered() {
+    let state = FakeRemote::default();
+    let url = state.spawn().await;
+
+    let config = McpServerConfig {
+        name: "remote".to_string(),
+        server_type: "http".to_string(),
+        url: Some(url),
+        command: None,
+        args: vec![],
+        env: HashMap::new(),
+        tool_timeout_secs: None,
+    };
+    let mgr = McpConnectionManager::with_limits(
+        HashMap::from([("remote".to_string(), config)]),
+        McpLimits {
+            connect: Duration::from_secs(1),
+            ping: Duration::from_millis(200),
+            tool_call: Duration::from_millis(200),
+            foreground: Duration::from_secs(30),
+            // Long enough to set the server back on while it recovers.
+            recovery_delays: vec![Duration::from_millis(300); 5],
+        },
+    );
+    let mut events = mgr.subscribe();
+    mgr.connect_all().await.unwrap();
+    wait_for("the remote to connect", Duration::from_secs(3), || {
+        is_connected(&mgr, "remote")
+    })
+    .await;
+
+    // It stops answering without closing anything: the usual way a container
+    // behind a proxy goes away.
+    state.answer.store(false, std::sync::atomic::Ordering::SeqCst);
+    let error = mgr
+        .call_mcp_tool("remote", "echo", serde_json::json!({}))
+        .await
+        .expect_err("a server that says nothing cannot have answered");
+    assert!(error.to_string().contains("no answer"), "{error}");
+
+    let lost = next_event(&mut events).await;
+    assert!(
+        matches!(lost, McpEvent::Lost { .. }),
+        "expected the loss to be announced, got {lost:?}"
+    );
+    assert!(
+        !is_connected(&mgr, "remote"),
+        "a server that stopped answering is still shown as connected"
+    );
+
+    state.answer.store(true, std::sync::atomic::Ordering::SeqCst);
+    let back = next_event(&mut events).await;
+    assert!(
+        matches!(back, McpEvent::Recovered { .. }),
+        "expected it to come back, got {back:?}"
+    );
+    wait_for("the remote to answer again", Duration::from_secs(3), || {
+        is_connected(&mgr, "remote")
+    })
+    .await;
+
+    let answer = mgr
+        .call_mcp_tool("remote", "echo", serde_json::json!({}))
+        .await
+        .expect("the recovered remote still cannot run a tool");
+    assert_eq!(answer, "hi");
+}
+
+/// A stand-in remote MCP server. While `answer` is true it speaks the
+/// handshake, lists one tool and runs it; while it is false it says nothing at
+/// all, which is what a server that went away looks like from here.
+#[derive(Clone, Default)]
+struct FakeRemote {
+    answer: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FakeRemote {
+    async fn spawn(&self) -> String {
+        self.answer
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let state = self.clone();
+        let app = axum::Router::new()
+            .route("/mcp", axum::routing::post(remote_answer))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("no local port");
+        let address = listener.local_addr().expect("no address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{address}/mcp")
+    }
+}
+
+async fn remote_answer(
+    axum::extract::State(state): axum::extract::State<FakeRemote>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !state.answer.load(std::sync::atomic::Ordering::SeqCst) {
+        // Silent, and the request stays open: nothing closes the connection.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+    let id = body["id"].clone();
+    match body["method"].as_str().unwrap_or("") {
+        "initialize" => axum::Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "remote", "version": "1" }
+            }
+        }))
+        .into_response(),
+        "notifications/initialized" => axum::http::StatusCode::ACCEPTED.into_response(),
+        "tools/list" => axum::Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [{
+                    "name": "echo",
+                    "description": "Says hi",
+                    "inputSchema": { "type": "object" }
+                }]
+            }
+        }))
+        .into_response(),
+        "tools/call" => axum::Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{ "type": "text", "text": "hi" }],
+                "isError": false
+            }
+        }))
+        .into_response(),
+        "ping" => axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+            .into_response(),
+        other => (
+            axum::http::StatusCode::NOT_FOUND,
+            format!("no such method: {other}"),
+        )
+            .into_response(),
+    }
 }

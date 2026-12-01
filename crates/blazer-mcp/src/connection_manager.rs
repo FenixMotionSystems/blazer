@@ -148,8 +148,12 @@ impl Inner {
         let attempt = async {
             match config.server_type.as_str() {
                 "stdio" => McpClient::connect_stdio(config).await,
+                // `sse` is what an older Blazer wrote for a remote server. Its
+                // url speaks the streamable transport too, so it is the same
+                // connection under the name that config already carries.
+                "http" | "sse" => McpClient::connect_http(config).await,
                 other => Err(anyhow::Error::new(PermanentConnectError(format!(
-                    "MCP transport '{other}' is not supported yet; only stdio servers work"
+                    "MCP transport '{other}' is not supported; a server is either stdio or http"
                 )))),
             }
         };
