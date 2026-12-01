@@ -14,6 +14,7 @@
   import { formatSessionCost, describeSessionCost } from '$lib/sessionCost';
   import { auth } from '$lib/stores/auth.svelte';
   import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
+  import { conversationAgentName } from '$lib/conversationAgent';
   import { app, ensureCanvasState, requestChatSearchFocus, awaitingUserGate, confirmModal } from '$lib/stores/app.svelte';
   import { askToSaveTemporaryChat } from '$lib/saveTemporaryChat';
   import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration, toggleIncognitoSessionPersistence } from '$lib/stores/ws.svelte';
@@ -204,6 +205,14 @@
     app.activeProjectSlug ? app.projects.find(p => p.slug === app.activeProjectSlug) ?? null : null
   );
 
+  // Whose conversation this is (P15). The session records the agent it was
+  // opened with, and the header names that one — not the project's first agent,
+  // which is what it used to do for every chat.
+  const conversationAgent = $derived(conversationAgentName(
+    activeProject,
+    app.chatSessions.find(s => s.id === app.activeChatId)?.agentSlug ?? null,
+  ));
+
   const incognitoAvailable = $derived(!app.activeChatId && app.messages.length === 0 && !app.isGenerating);
 
   // Canvas
@@ -368,8 +377,8 @@
         <div class="topbar-title">
           {activeProject.name}
           <span class="topbar-sep">·</span>
-          {#if activeProject.hasAgent}
-            <span class="agent-name-badge">{activeProject.agentName ?? activeProject.name}</span>
+          {#if conversationAgent}
+            <span class="agent-name-badge">{conversationAgent}</span>
             <span class="topbar-sep">·</span>
           {/if}
           {activeSessionTitle}

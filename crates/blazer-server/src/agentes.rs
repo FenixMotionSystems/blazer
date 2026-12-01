@@ -361,6 +361,36 @@ fn save_project_agent(workspace_root: &Path, def: &AgentDefinition) -> anyhow::R
 
 pub const DEFAULT_AGENT_SLUG: &str = "default";
 
+/// Which agent a turn talks to: the slug the client named, else the one the
+/// session was started with (P15).
+///
+/// The web picks an agent when it opens the conversation and then stops sending
+/// it. The server used to read the message alone, so every turn after the first
+/// lost the agent: with one specialist it happened to work (the
+/// single-specialist guess), with two or more it quietly ran the generic prompt.
+/// A slug named now still wins, because that is the person changing their mind.
+pub fn turn_agent_slug(named: Option<&str>, recorded: Option<&str>) -> Option<String> {
+    let clean = |slug: Option<&str>| {
+        slug.map(str::trim)
+            .filter(|slug| !slug.is_empty())
+            .map(str::to_string)
+    };
+    clean(named).or_else(|| clean(recorded))
+}
+
+/// The agent a session was started with, read from the session index.
+///
+/// `None` for a session the index does not know (the first turn of a new chat)
+/// and for one that never named an agent, which is what keeps a project with a
+/// single specialist working the way it did.
+pub fn recorded_agent_slug(sessions_dir: &Path, session_id: &str) -> Option<String> {
+    blazer_core::load_session_index_in_dir(sessions_dir)
+        .ok()?
+        .into_iter()
+        .find(|entry| entry.id == session_id)
+        .and_then(|entry| entry.agent_slug)
+}
+
 /// A specialist agent's identity for list views — not the full definition.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -841,6 +871,9 @@ pub struct ProjectInfo {
     pub has_agent: bool,
     pub agent_name: Option<String>,
     pub agent_count: usize,
+    /// Every agent of the project, so a chat header can say whose conversation
+    /// it is instead of always showing the first one (P15, DA3 task 2).
+    pub agents: Vec<AgentSummary>,
     pub sessions: Vec<ProjectSessionInfo>,
 }
 
@@ -926,6 +959,7 @@ pub async fn list_projects_handler(
                 has_agent,
                 agent_name,
                 agent_count,
+                agents,
                 sessions,
             });
         }
@@ -2252,5 +2286,80 @@ mod tests {
         );
         // Simulate the guard: empty name + empty prompt → skip
         assert!(def.name.trim().is_empty() && def.system_prompt.trim().is_empty());
+    }
+
+    /// DA3, task 2 (P15). The web names an agent when it opens the chat and then
+    /// stops sending it. The server read only the message, so in a project with
+    /// two specialists every turn after the first ran with the generic prompt:
+    /// the agent's instructions, its tools and its model simply stopped
+    /// applying, and nothing said so.
+    #[test]
+    fn the_agent_a_conversation_started_with_holds_for_its_later_turns() {
+        let project = tempdir().unwrap();
+        for (slug, name) in [("traductor", "Traductor"), ("revisor", "Revisor")] {
+            let def = AgentDefinition {
+                name: name.into(),
+                description: String::new(),
+                system_prompt: format!("You are {name}."),
+                permission_mode: PermissionMode::Default,
+                max_iterations: None,
+                recommended_model: None,
+                tools_blocked: vec![],
+                conversation_starters: vec![],
+                knowledge: vec![],
+                mcp: vec![],
+                generation: GenerationConfig::default(),
+            };
+            save_project_agent_by_slug(project.path(), slug, &def).unwrap();
+        }
+        let sessions = tempdir().unwrap();
+        blazer_core::update_session_index_in_dir(
+            sessions.path(),
+            "s1",
+            Some("proj"),
+            None,
+            None,
+            Some("revisor"),
+        )
+        .unwrap();
+
+        // The first message named the agent; that is the record the rest of the
+        // conversation rides on.
+        let recorded = recorded_agent_slug(sessions.path(), "s1");
+        assert_eq!(recorded.as_deref(), Some("revisor"));
+        assert_eq!(turn_agent_slug(Some("revisor"), None).as_deref(), Some("revisor"));
+
+        // A later message carries no slug: the conversation's agent still
+        // applies, and it is the one with the instructions.
+        let later = turn_agent_slug(None, recorded.as_deref());
+        assert_eq!(
+            later.as_deref(),
+            Some("revisor"),
+            "the second turn forgot the agent"
+        );
+        let agent = load_project_agent_by_slug(project.path(), later.as_deref())
+            .expect("the conversation's agent");
+        assert_eq!(agent.system_prompt, "You are Revisor.");
+
+        // The control: with no record this project has two specialists and no
+        // right guess, which is exactly what the second turn used to run on.
+        assert!(
+            load_project_agent_by_slug(project.path(), None).is_none(),
+            "the fixture needs two specialists for the control to mean anything"
+        );
+
+        // A slug named now still wins (the person changed their mind), and a
+        // blank one is not a name.
+        assert_eq!(
+            turn_agent_slug(Some("traductor"), recorded.as_deref()).as_deref(),
+            Some("traductor")
+        );
+        assert_eq!(
+            turn_agent_slug(Some("   "), recorded.as_deref()).as_deref(),
+            Some("revisor")
+        );
+        // A session the index never saw resolves to nothing, not to an empty
+        // string that would be looked up as an agent file.
+        assert_eq!(recorded_agent_slug(sessions.path(), "never-seen"), None);
     }
 }
