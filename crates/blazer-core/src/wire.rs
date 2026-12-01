@@ -166,11 +166,13 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             tool_id,
             percent,
             message,
+            tool_name,
         } => ServerMessage::ToolProgress {
             id: tool_id,
             percent,
             message,
             session_id: sid,
+            tool_name,
         },
         AgentMessage::AskUserQuestion {
             question,
@@ -289,10 +291,13 @@ mod tests {
                     error: None,
                 },
             },
+            // No name on purpose: the golden frame below is the one a server
+            // from before this field wrote, and the two have to stay equal.
             AgentMessage::ToolProgress {
                 tool_id: "t1".into(),
                 percent: 40,
                 message: "mitad".into(),
+                tool_name: None,
             },
             AgentMessage::AskUserQuestion {
                 question: "¿?".into(),
@@ -384,6 +389,27 @@ mod tests {
             json!({ "type": "skill_notice", "text": "parado", "session_id": "s1" }),
         ];
         assert_eq!(got, expected);
+    }
+
+    /// And when the sender does know the name, it travels: that is the whole
+    /// reason the field exists.
+    #[test]
+    fn a_tool_progress_carries_the_name_when_the_sender_knows_it() {
+        let named = frames(translate_agent_message(
+            &ctx(false, None),
+            AgentMessage::ToolProgress {
+                tool_id: "t1".into(),
+                percent: 40,
+                message: "mitad".into(),
+                tool_name: Some("grep".into()),
+            },
+        ));
+        assert_eq!(
+            named,
+            vec![json!({ "type": "tool_progress", "id": "t1", "percent": 40,
+                         "message": "mitad", "session_id": "s1",
+                         "tool_name": "grep" })]
+        );
     }
 
     /// A call the turn refused is an outcome, not a request: a surface that

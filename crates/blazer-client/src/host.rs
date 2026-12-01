@@ -3408,6 +3408,7 @@ impl Host {
                 tool_id: _,
                 percent,
                 message,
+                ..
             } => {
                 if percent < 100 {
                     self.trace(name, "tool_progress", None, short_text(&message));

@@ -3118,6 +3118,7 @@ impl Agent {
                                         tool_id: tool_id.clone(),
                                         percent: 0,
                                         message: "Aprobado; ejecutando herramienta".into(),
+                                        tool_name: Some(call.name.clone()),
                                     })
                                     .await;
                             }
@@ -3137,6 +3138,7 @@ impl Agent {
                                         tool_id: tool_id.clone(),
                                         percent: 0,
                                         message: "Aprobado; ejecutando herramienta".into(),
+                                        tool_name: Some(call.name.clone()),
                                     })
                                     .await;
                             }
@@ -3344,6 +3346,7 @@ impl Agent {
                                             tool_id: tool_id.clone(),
                                             percent: 0,
                                             message: "Esperando respuesta del usuario".into(),
+                                            tool_name: Some(call.name.clone()),
                                         })
                                         .await;
                                     match self
@@ -3392,6 +3395,7 @@ impl Agent {
                                         tool_id: tool_id.clone(),
                                         percent: 0,
                                         message: "Esperando la aprobación del plan".into(),
+                                        tool_name: Some(call.name.clone()),
                                     })
                                     .await;
                                 let question = format!(

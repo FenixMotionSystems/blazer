@@ -1790,6 +1790,7 @@ function handleMessage(msg: Record<string, unknown>): void {
               name: msg.name as string,
               args: JSON.stringify(msg.args),
               status: 'running',
+              startedAt: Date.now(),
               requires_approval: (msg.requires_approval as boolean) ?? false,
             },
             () => ({ id: crypto.randomUUID(), role: 'assistant', content: '', timestamp: now(), done: false }),
@@ -1823,6 +1824,7 @@ function handleMessage(msg: Record<string, unknown>): void {
           name:              msg.name as string,
           args:              JSON.stringify(msg.args),
           status:            'running',
+          startedAt:         Date.now(),
           requires_approval: false,
         });
         
@@ -1910,6 +1912,7 @@ function handleMessage(msg: Record<string, unknown>): void {
         name:              msg.name as string,
         args:              JSON.stringify(msg.args),
         status:            'running',
+        startedAt:         Date.now(),
         requires_approval: isCanvasTool ? false : ((msg.requires_approval as boolean) ?? false),
         risk_warning:      (msg.riskWarning as string) ?? undefined,
       });

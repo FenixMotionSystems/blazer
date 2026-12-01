@@ -224,6 +224,11 @@ pub enum AgentMessage {
         tool_id: String,
         percent: u8,
         message: String,
+        /// Which tool this progress belongs to. Optional so an old client (and
+        /// an old log) parses: the id alone does not name the tool and the web
+        /// shows the name while a long call runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
     },
 
     /// The agent needs an answer from the host/user before continuing.

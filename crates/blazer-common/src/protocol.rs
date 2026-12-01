@@ -482,6 +482,11 @@ pub enum ServerMessage {
         percent: u8,
         message: String,
         session_id: String,
+        /// The tool's name, when the sender knows it. Optional on purpose: a
+        /// client from before this field ignores it, and a server from before
+        /// it simply omits it — the web falls back to the call it already has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_name: Option<String>,
     },
 
     // The agent draft changed, so the panel redraws its form —
@@ -1025,6 +1030,33 @@ mod tests {
             artifact_download_name(Some("   "), "uuid-report.pdf"),
             "uuid-report.pdf",
         );
+    }
+
+    // The web names the tool while it runs. The field was added to a frame
+    // that already existed, so it has to be optional in both directions: a
+    // server that does not send it still parses here, and a client that does
+    // not know it must ignore it rather than fail the whole message.
+    #[test]
+    fn tool_progress_names_the_tool_without_breaking_the_old_frame() {
+        let frame = ServerMessage::ToolProgress {
+            id: "t1".into(),
+            percent: 40,
+            message: "mitad".into(),
+            session_id: "sess".into(),
+            tool_name: Some("grep".into()),
+        };
+        let json = serde_json::to_string(&frame).expect("serialise a named tool");
+        assert!(json.contains("\"tool_name\":\"grep\""));
+        assert!(json.contains("\"type\":\"tool_progress\""));
+
+        let old: ServerMessage = serde_json::from_str(
+            r#"{"type":"tool_progress","id":"t1","percent":40,"message":"mitad","session_id":"sess"}"#,
+        )
+        .expect("a frame from a server that did not send the name");
+        match old {
+            ServerMessage::ToolProgress { tool_name, .. } => assert!(tool_name.is_none()),
+            other => panic!("not a tool_progress: {other:?}"),
+        }
     }
 
     #[test]
