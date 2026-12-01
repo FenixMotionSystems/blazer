@@ -12,6 +12,7 @@ import { forgetSessionModelFor } from '$lib/stores/sessionModel.svelte';
 import { rememberTemporaryChat } from '$lib/temporaryChatResume';
 import { coderJobsFromApi } from '$lib/coderJobs';
 import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
+import { jobToOpenOnRefresh } from '$lib/coderView';
 
 export type Locale = 'es' | 'en';
 
@@ -1038,8 +1039,13 @@ export function fetchCoderJobs(): void {
       if (app.activeJobId && !app.coderJobs.some((job: CoderJob) => job.id === app.activeJobId)) {
         app.activeJobId = null;
       }
-      if (app.mode === 'coder' && !app.activeJobId && app.coderJobs.length > 0) {
-        app.activeJobId = app.coderJobs[0].id;
+      const toOpen = jobToOpenOnRefresh({
+        mode: app.mode,
+        activeJobId: app.activeJobId,
+        jobs: app.coderJobs,
+      });
+      if (toOpen) {
+        app.activeJobId = toOpen;
         app.coderState = 'running';
       }
       scheduleCoderPoll(app.coderJobs);

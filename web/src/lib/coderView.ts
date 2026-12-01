@@ -26,3 +26,25 @@ export function coderPaneFor(state: CoderPaneState): CoderPane {
   if (!state.activeJob) return state.coderAvailable ? 'form' : 'locked';
   return 'job';
 }
+
+export interface CoderRefreshState {
+  /** The pane the person is in. */
+  mode: 'chat' | 'coder';
+  /** The job already open, if any. */
+  activeJobId: string | null;
+  /** The server's list, as the last refresh brought it. */
+  jobs: { id: string }[];
+}
+
+/**
+ * The job a refresh of the list opens by itself, or `null` to leave the pane
+ * alone.
+ *
+ * With no job open the newest one is the one to show: that is what a reloaded
+ * tab lands on instead of an empty form.
+ */
+export function jobToOpenOnRefresh(state: CoderRefreshState): string | null {
+  if (state.mode !== 'coder') return null;
+  if (state.activeJobId) return null;
+  return state.jobs[0]?.id ?? null;
+}
