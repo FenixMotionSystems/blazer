@@ -449,7 +449,8 @@ impl McpConnectionManager {
             server = %name,
             transport = %config.server_type,
             command = ?config.command,
-            url = ?config.url,
+            // The URL names the server; the key inside it is not for the log.
+            url = ?config.url.as_deref().map(crate::types::mask_url),
             "Connecting to MCP server"
         );
 
