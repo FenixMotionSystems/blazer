@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test';
-import { effortOptions, effortLabel, reasoningModelFor, storedEffort, modelRefFor, refsForMode } from './modelSelection';
+import { effortOptions, effortLabel, reasoningModelFor, seedManualModel, storedEffort, modelRefFor, refsForMode } from './modelSelection';
 
 const copy = {
   reasoningEffortAuto: 'Auto', reasoningEffortOff: 'Off', reasoningEffortOn: 'On',
@@ -31,6 +31,20 @@ describe('reasoningModelFor / storedEffort', () => {
     expect(storedEffort({ m: 'high' }, 'm')).toBe('high');
     expect(storedEffort(undefined, 'm')).toBe('');
     expect(storedEffort({ m: 'high' }, '')).toBe('');
+  });
+});
+
+describe('seedManualModel', () => {
+  test('a provider with no model leaves the box empty', () => {
+    // The box used to be seeded from the pill's text, which is the label
+    // «Elige un modelo» when the provider has nothing: pressing Aplicar then
+    // saved that sentence as a model id.
+    expect(seedManualModel(undefined)).toBe('');
+    expect(seedManualModel(null)).toBe('');
+    expect(seedManualModel('   ')).toBe('');
+  });
+  test('the model in force, trimmed', () => {
+    expect(seedManualModel(' qwen3.6-35b ')).toBe('qwen3.6-35b');
   });
 });
 
