@@ -3,6 +3,7 @@
   import { APP_HOST } from '$lib/runtime';
   import { tick } from 'svelte';
   import { canRenameSession, cleanSessionTitle, renameSessionOnServer } from '$lib/sessionRename';
+  import { recentSessions } from '$lib/sessionTitle';
 import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, setChatSessionMetadata, fetchProjects, enterProject, leaveProject, confirmModal, openRemoteSession, openNewCoderJob, openCoderJob, openCoderJobOnRefresh }  from '$lib/stores/app.svelte';
 import { remoteList, startRemoteListSync, stopRemoteListSync } from '$lib/stores/remote.svelte';
 import { remoteStateDotClass, remoteStateLabelKey } from '$lib/remote/sessions';
@@ -112,11 +113,16 @@ import MarqueeText from './ui/MarqueeText.svelte';
   });
 
   // Loose/general sessions = top-level sessions not inside any project.
-  // (At the top level there is no active project; we exclude any session that
-  // belongs to a project so it isn't duplicated under "Recientes".)
+  // (At the top level there is no active project; `recentSessions` leaves out
+  // any session that belongs to a project so it isn't duplicated under
+  // "Recientes", and the ones nobody has written in yet — except the chat on
+  // screen, which stays while you type.)
   const looseSessions = $derived.by(() => {
     const inProject = new Set(app.projects.flatMap((p) => p.sessions.map((s) => s.id)));
-    return filteredChatSessions.filter((s) => !inProject.has(s.id) && !s.projectSlug);
+    return recentSessions(filteredChatSessions, {
+      activeId: app.activeChatId,
+      projectSessionIds: inProject,
+    });
   });
 
   // Sessions running on the person's own computer are listed in the Coder tab,
