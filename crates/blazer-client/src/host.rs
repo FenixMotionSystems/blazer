@@ -35,6 +35,7 @@ use blazer_core::{AgentBuilder, AgentMessage, HostMessage, PermissionMode};
 
 use crate::agents_proto::*;
 use crate::server_agent;
+use crate::tui::desktop_notice::{self, DesktopNotice};
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 3;
 const TRACE_LIMIT: usize = 5_000;
@@ -653,6 +654,15 @@ struct ClientToml {
     connection: Option<ConnectionToml>,
     /// Only the one switch: the rest of `[ui]` is the TUI's business.
     ui: Option<UiToml>,
+    /// `[notify] desktop = false` turns the agent-stop notices off.
+    notify: Option<NotifyToml>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct NotifyToml {
+    /// Whether a stop that waits for a person may reach the desktop. Absent
+    /// means yes; `BLAZER_NOTIFY=off` turns it off for every surface.
+    desktop: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1315,6 +1325,10 @@ pub struct HostState {
     live: usize,
     max_concurrent: usize,
     broadcast: broadcast::Sender<HostEvent>,
+    /// The id of the last stop this host announced on the desktop, by agent.
+    /// Reading a stop again (a late `watch`, a repeated `agent_wait`) replays
+    /// it from the queue; that is not a new stop and must not buzz twice.
+    noticed_stops: HashMap<String, String>,
 }
 
 /// One session a publisher says it has, as the host shows it.
@@ -1421,6 +1435,11 @@ pub struct Host {
     /// Wakes that arrived for an agent of this host that was stopped.
     peer_wakes: Mutex<mpsc::UnboundedReceiver<blazer_core::peer_sessions::PeerMessage>>,
     peer_wake_tx: mpsc::UnboundedSender<blazer_core::peer_sessions::PeerMessage>,
+    /// How a stop that waits for a person reaches that person. The TUI checks
+    /// whether its own window is in front; a host agent has no window, so the
+    /// default goes straight to the desktop's notifier. Tests swap it for a
+    /// recorder.
+    notifier: Arc<dyn Fn(&DesktopNotice) + Send + Sync>,
 }
 
 /// The blocks a headless session sends about itself, kept out of
@@ -1485,6 +1504,7 @@ impl Host {
                 live: 0,
                 max_concurrent: max_concurrent.max(1),
                 broadcast,
+                noticed_stops: HashMap::new(),
             })),
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
             sessions_root: None,
@@ -1493,7 +1513,17 @@ impl Host {
             peers,
             peer_wakes: Mutex::new(peer_wakes),
             peer_wake_tx,
+            notifier: Arc::new(desktop_notice::deliver_native),
         }
+    }
+
+    /// Tests only: watch the notices instead of showing them.
+    pub fn with_notifier(
+        mut self,
+        notifier: impl Fn(&DesktopNotice) + Send + Sync + 'static,
+    ) -> Self {
+        self.notifier = Arc::new(notifier);
+        self
     }
 
     /// The registry this host's agents answer in. Tests use it to write to a
@@ -3819,7 +3849,40 @@ impl Host {
         state.announce(name);
         // Queued and broadcast under the same lock: `next_stop` subscribes
         // before reading the queue, so it sees the stop in one or the other.
-        let _ = state.broadcast.send(HostEvent::Stop(event));
+        let _ = state.broadcast.send(HostEvent::Stop(event.clone()));
+        drop(state);
+        // A stop that waits for a person is also news outside this process
+        // (F3, 30-11): the TUI has a window to check, a host agent has none.
+        self.announce_waiting(name, &event);
+    }
+
+    /// Say on the desktop that `name` is parked on a person, once per stop.
+    ///
+    /// Two things keep it to one: only `emit_stop` announces (a stop is queued
+    /// and broadcast exactly once), and the id of the last announced stop is
+    /// remembered per agent for the case a stop is re-emitted.
+    fn announce_waiting(&self, name: &str, event: &StopEvent) {
+        let Some(notice) = notice_for_stop(name, &event.body) else {
+            return;
+        };
+        let cwd = self
+            .lock()
+            .agents
+            .get(name)
+            .map(|slot| slot.spec.cwd.clone());
+        let Some(cwd) = cwd else { return };
+        if !desktop_notice_enabled(&cwd) {
+            return;
+        }
+        let id = stop_id(&event.body);
+        {
+            let mut state = self.lock();
+            if state.noticed_stops.get(name) == Some(&id) {
+                return;
+            }
+            state.noticed_stops.insert(name.to_string(), id);
+        }
+        (self.notifier)(&notice);
     }
 
     fn finish_slot(&self, name: &str, body: StopKind) {
@@ -3983,6 +4046,85 @@ fn host_agent_name(requested: &str, taken: impl Fn(&str) -> bool) -> String {
         .map(|n| format!("{requested}-{n}"))
         .find(|candidate| !taken(candidate))
         .expect("an unbounded range always yields a free name")
+}
+
+/// The id of a stop that waits for a person, and nothing for one that does
+/// not: only those two interrupt anyone.
+fn stop_id(kind: &StopKind) -> String {
+    match kind {
+        StopKind::Permission {
+            id,
+            answerable: true,
+            ..
+        } => id.clone(),
+        StopKind::Question {
+            id,
+            answerable: true,
+            ..
+        } => id.clone(),
+        _ => String::new(),
+    }
+}
+
+/// What the desktop notice says for this stop, in the language the person
+/// reads. `None` for every stop that is not waiting for someone: a finished
+/// turn, a budget cut, or a permission nobody could answer (the host already
+/// refused it) is not an interruption.
+fn notice_for_stop(name: &str, kind: &StopKind) -> Option<DesktopNotice> {
+    let lang = crate::tui::i18n::resolve_lang();
+    let body = match kind {
+        StopKind::Permission {
+            tool,
+            args,
+            answerable: true,
+            ..
+        } => {
+            // The same key the TUI uses, so a notice says the same thing on
+            // both surfaces. The target is the shortest line that tells the
+            // person what the tool would touch.
+            let what = ["command", "path", "file_path", "url"]
+                .iter()
+                .find_map(|key| args.get(*key).and_then(Value::as_str))
+                .map(|target| format!(": {}", desktop_notice::summary_line(target, 100)))
+                .unwrap_or_default();
+            crate::tui::i18n::t(
+                &lang,
+                "notice-needs-permission",
+                &[("tool", tool), ("what", &what)],
+            )
+            .into_owned()
+        }
+        StopKind::Question {
+            question,
+            answerable: true,
+            ..
+        } => {
+            let asked = desktop_notice::summary_line(question, 160);
+            crate::tui::i18n::t(&lang, "notice-question", &[("question", &asked)]).into_owned()
+        }
+        _ => return None,
+    };
+    Some(DesktopNotice {
+        title: format!("Blazer · {name}"),
+        body,
+        urgent: true,
+    })
+}
+
+/// Whether a notice may be shown. Either switch turns it off:
+/// `BLAZER_NOTIFY=off` (the variable the TUI already honoured) and
+/// `[notify] desktop = false` in the client config that governs this
+/// workspace. Absent means on.
+fn desktop_notice_enabled(cwd: &Path) -> bool {
+    desktop_notice::enabled() && client_notice_switch(cwd).unwrap_or(true)
+}
+
+fn client_notice_switch(cwd: &Path) -> Option<bool> {
+    find_client_config_path(cwd)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| toml::from_str::<ClientToml>(&text).ok())
+        .and_then(|config| config.notify)
+        .and_then(|notify| notify.desktop)
 }
 
 fn stop_status(kind: &StopKind) -> &'static str {
@@ -9232,6 +9374,25 @@ mod tests {
         .await
     }
 
+    /// Wait until the notice recorder holds `count` notices, then hand back
+    /// what it has. The notice is delivered from the turn's task, so a status
+    /// change and the notice are not the same instant.
+    async fn wait_notices(
+        notices: &Arc<Mutex<Vec<crate::tui::desktop_notice::DesktopNotice>>>,
+        count: usize,
+    ) -> Vec<crate::tui::desktop_notice::DesktopNotice> {
+        wait_for(async {
+            loop {
+                if notices.lock().unwrap().len() >= count {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        notices.lock().unwrap().clone()
+    }
+
     /// 15-11: `inventario-i18n` read 34.9M tokens, 34.6M of them from
     /// DeepSeek's cache, and really cost about $0.20. The host priced every
     /// token fresh, showed $5.28 and stopped it for passing a $2 cap.
@@ -10087,5 +10248,236 @@ mod tests {
 
         shutdown.cancel();
         let _ = server.await;
+    }
+
+    // ------------------------------------------------------------------
+    // A stop that waits for a person reaches that person (F3, 30-11)
+    // ------------------------------------------------------------------
+
+    /// A host agent has no window to be watched: the only notice in the
+    /// product was the TUI's, so a Claude session driving Blazer through MCP,
+    /// or a `blazer agents` run, parked on a permission in silence.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_agent_waiting_for_a_permission_says_so_on_the_desktop() {
+        let dir = tempfile::tempdir().unwrap();
+        // The notice is on unless the workspace's own config says otherwise:
+        // say it here so the person's own ~/.blazer/client.toml cannot decide
+        // whether this test passes.
+        std::fs::write(
+            dir.path().join("blazer-client.toml"),
+            "[notify]\ndesktop = true\n",
+        )
+        .unwrap();
+        // `bash` in auto mode may run a permitted command without asking;
+        // `skill_write` always asks, which is the stop this test is about.
+        let call = "<tool_call>{\"name\": \"skill_write\", \"arguments\": {\"name\": \"prueba\", \"description\": \"x\", \"body\": \"# prueba\"}}</tool_call>";
+        let provider = ScriptedProvider::new(vec![text(call), text("no publico")]);
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let sink = notices.clone();
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_notifier(move |notice| {
+                    sink.lock().unwrap().push(notice.clone());
+                }),
+        );
+        let mut launch = spec(dir.path(), "publica");
+        launch.wait_replies = true;
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "fake", "fake-model")
+            .unwrap();
+        assert!(wait_status(&host, &name, "waiting_permission").await);
+
+        let first = wait_notices(&notices, 1).await;
+        assert_eq!(first.len(), 1, "one notice for one stop: {first:?}");
+        assert!(first[0].urgent, "a permission is not news: {first:?}");
+        assert!(
+            first[0].title.contains(&name),
+            "the notice names the agent: {first:?}"
+        );
+        assert!(
+            first[0].body.contains("skill_write"),
+            "the notice says what waits: {first:?}"
+        );
+
+        // Reading the stop again (a `watch` that arrives late, an `agent_wait`
+        // that repeats) is not a new stop and must not buzz twice.
+        let _ = host
+            .next_stop(&[name.clone()], Some(Duration::from_secs(5)))
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            notices.lock().unwrap().len(),
+            1,
+            "the same stop was announced twice"
+        );
+    }
+
+    /// The switch the person has: `[notify] desktop = false` next to the
+    /// agent's workspace. A host agent has no window to look at, so without it
+    /// the only way out would be an environment variable nobody remembers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_config_switch_silences_the_host_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("blazer-client.toml"),
+            "[notify]\ndesktop = false\n",
+        )
+        .unwrap();
+        // `bash` in auto mode may run a permitted command without asking;
+        // `skill_write` always asks, which is the stop this test is about.
+        let call = "<tool_call>{\"name\": \"skill_write\", \"arguments\": {\"name\": \"prueba\", \"description\": \"x\", \"body\": \"# prueba\"}}</tool_call>";
+        let provider = ScriptedProvider::new(vec![text(call), text("no publico")]);
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let sink = notices.clone();
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_notifier(move |notice| {
+                    sink.lock().unwrap().push(notice.clone());
+                }),
+        );
+        let mut launch = spec(dir.path(), "publica");
+        launch.wait_replies = true;
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "fake", "fake-model")
+            .unwrap();
+        assert!(wait_status(&host, &name, "waiting_permission").await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            notices.lock().unwrap().is_empty(),
+            "the switch has to be obeyed: {:?}",
+            notices.lock().unwrap()
+        );
+    }
+
+    /// Only a stop that waits for a person is an interruption. An agent that
+    /// finishes, or a permission nobody could answer (already refused), is not
+    /// worth a toast.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_that_ends_is_not_a_desktop_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = ScriptedProvider::new(vec![text("listo, nada que preguntar")]);
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let sink = notices.clone();
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_notifier(move |notice| {
+                    sink.lock().unwrap().push(notice.clone());
+                }),
+        );
+        let (name, _, _) = host
+            .start_with_test_provider(spec(dir.path(), "x"), provider, "fake", "fake-model")
+            .unwrap();
+        assert!(wait_status(&host, &name, "finished").await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(notices.lock().unwrap().is_empty());
+    }
+
+    fn permission_stop(answerable: bool) -> StopKind {
+        StopKind::Permission {
+            id: "t-1".into(),
+            tool: "bash".into(),
+            args: json!({"command": "cargo publish"}),
+            risk_warning: None,
+            answerable,
+        }
+    }
+
+    /// Only a stop that waits for a person is an interruption: the wording of
+    /// the notice, the agent it names, and the states that get none.
+    #[test]
+    fn only_a_stop_that_waits_for_a_person_gets_a_notice() {
+        let notice = notice_for_stop("agente-1", &permission_stop(true)).expect("a notice");
+        assert!(notice.urgent);
+        assert!(notice.title.contains("agente-1"), "{notice:?}");
+        assert!(notice.body.contains("bash"), "{notice:?}");
+        assert!(
+            notice.body.contains("cargo publish"),
+            "says what it would run: {notice:?}"
+        );
+        assert_eq!(
+            stop_id(&permission_stop(true)),
+            "t-1",
+            "the stop is identified by its own id"
+        );
+
+        // Nobody could answer this one and the host already refused it.
+        assert!(notice_for_stop("agente-1", &permission_stop(false)).is_none());
+        assert_eq!(stop_id(&permission_stop(false)), "");
+
+        let question = StopKind::Question {
+            id: "q-1".into(),
+            question: "¿Borro la rama vieja?".into(),
+            options: vec!["sí".into()],
+            allow_freeform: false,
+            answerable: true,
+        };
+        let notice = notice_for_stop("agente-2", &question).expect("a notice");
+        assert!(notice.body.contains("¿Borro la rama vieja?"), "{notice:?}");
+
+        // A turn that ends is not an interruption.
+        assert!(notice_for_stop("agente-1", &StopKind::Stopped).is_none());
+    }
+
+    /// Both keys the host uses exist in both locales: a missing one renders as
+    /// `{missing: …}` in the notice, which is worse than no notice at all.
+    #[test]
+    fn the_host_notice_wording_exists_in_both_languages() {
+        // `&dyn Display` needs a sized value behind it: a `&str` is a fat
+        // pointer already, so the values are bound first.
+        let tool = "bash".to_string();
+        let what = ": ls".to_string();
+        let asked = "¿sigo?".to_string();
+        for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
+            let permission = crate::tui::i18n::t(
+                &lang,
+                "notice-needs-permission",
+                &[("tool", &tool), ("what", &what)],
+            )
+            .into_owned();
+            assert!(!permission.contains("missing"), "{permission}");
+            assert!(permission.contains("bash"), "{permission}");
+            let question =
+                crate::tui::i18n::t(&lang, "notice-question", &[("question", &asked)]).into_owned();
+            assert!(!question.contains("missing"), "{question}");
+            assert!(question.contains("¿sigo?"), "{question}");
+        }
+    }
+
+    /// The config switch is one line in the file the client already reads;
+    /// absent means the notices are on.
+    #[test]
+    fn the_notice_switch_is_read_from_the_client_config() {
+        let dir = tempfile::tempdir().unwrap();
+        // A config with other sections and no [notify] leaves the notices on.
+        // The file has to exist here: without one the lookup walks up to the
+        // real ~/.blazer/client.toml and the test would read the machine.
+        std::fs::write(
+            dir.path().join("blazer-client.toml"),
+            "[ui]\nlang = \"en\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            client_notice_switch(dir.path()),
+            None,
+            "no [notify] section, no opinion: on"
+        );
+        std::fs::write(
+            dir.path().join("blazer-client.toml"),
+            "[notify]\ndesktop = false\n",
+        )
+        .unwrap();
+        assert_eq!(client_notice_switch(dir.path()), Some(false));
+        std::fs::write(
+            dir.path().join("blazer-client.toml"),
+            "[notify]\ndesktop = true\n",
+        )
+        .unwrap();
+        assert_eq!(client_notice_switch(dir.path()), Some(true));
     }
 }
