@@ -39,7 +39,7 @@
           {:else if app.modal.type === 'code'} {app.modal.name}
           {:else if app.modal.type === 'newProject'} {copy.newProject}
           {:else if app.modal.type === 'confirm'} {copy.confirmTitle}
-          {:else if app.modal.type === 'agentProject'} Proyecto y agente
+          {:else if app.modal.type === 'agentProject'} {copy.projectAndAgent}
           {:else if app.modal.type === 'moveSessionToProject'} {copy.moveToProject ?? 'Mover a proyecto'}
           {:else if app.modal.type === 'newAgentUnbound'} {copy.newAgent ?? 'Nuevo agente'}
           {:else if app.modal.type === 'settings'} {copy.settings}
