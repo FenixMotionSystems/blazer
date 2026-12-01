@@ -157,6 +157,8 @@ mod app_server_access;
 mod app_session_meta;
 mod app_session_model;
 mod app_session_owner;
+#[cfg(test)]
+pub(crate) mod test_other_window;
 mod app_session_picker;
 mod app_session_spend;
 mod app_session_state;
