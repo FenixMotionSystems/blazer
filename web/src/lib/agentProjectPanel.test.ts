@@ -8,6 +8,8 @@ const PANEL_SOURCE = readFileSync(
   'utf8',
 );
 
+const WS_SOURCE = readFileSync(new URL('./stores/ws.svelte.ts', import.meta.url), 'utf8');
+
 /**
  * Every `$effect(...)` call in a component, source order.
  *
@@ -72,6 +74,45 @@ describe('opening a draft', () => {
     // The click path is still there, so the guard cannot pass by the send
     // having been removed from the panel altogether.
     expect(PANEL_SOURCE).toContain('sendBuilderChatMessage');
+  });
+});
+
+describe('the draft lives on the server', () => {
+  test('the designer chat does not send the draft with every message', () => {
+    // DA2: the draft used to ride in each message (`agent_draft`), which is what
+    // kept the system prompt changing and the model server re-reading the whole
+    // conversation (P2). The server holds it now.
+    expect(WS_SOURCE).not.toContain('agent_draft:');
+    // The project goes instead: it is how the designer reads the documents and
+    // the agents it has to talk about.
+    expect(WS_SOURCE).toContain('project: projectSlug');
+    expect(WS_SOURCE).toContain('export function sendBuilderChatMessage(content: string, projectSlug: string)');
+  });
+
+  test('the panel paints its form from the agent_draft frame', () => {
+    // The server runs `update_agent_draft` now; the form is filled from the
+    // frame it emits, not from a patch this client applies on its own.
+    expect(WS_SOURCE).toContain("case 'agent_draft':");
+    expect(PANEL_SOURCE).toContain('ws.onAgentDraft =');
+    expect(PANEL_SOURCE).toContain('applyServerDraft(');
+    expect(PANEL_SOURCE).not.toContain('applyAgentDraftPatch');
+    // And the old client-side answer to the tool is gone: two truths were one
+    // too many.
+    expect(WS_SOURCE).not.toContain('Agent draft updated.');
+  });
+
+  test('a hand edit in Configurar is saved to the server', () => {
+    // Task 5: what the person types by hand is the newest word on a field, and
+    // the designer hears about it at the end of its next message.
+    expect(PANEL_SOURCE).toContain('scheduleDraftSave()');
+    expect(PANEL_SOURCE).toContain('/api/designer-sessions/${sessionId}/draft');
+    expect(PANEL_SOURCE).toContain("method: 'PUT'");
+  });
+
+  test('reloading reads the draft back instead of losing it', () => {
+    // P17: the draft and the designer chat died with the tab.
+    expect(PANEL_SOURCE).toContain('blazer.designer-session.');
+    expect(PANEL_SOURCE).toContain('restoreDraft(');
   });
 });
 

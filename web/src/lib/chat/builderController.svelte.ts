@@ -2,7 +2,7 @@ import { ws, sendBuilderChatMessage, stopGeneration } from '$lib/stores/ws.svelt
 import type { ChatController } from './types';
 import type { ChatMessage, Attachment } from '$lib/types';
 
-export function createBuilderDesignerController(getDraft: () => any): ChatController {
+export function createBuilderDesignerController(getProject: () => string): ChatController {
   return {
     get messages() { return ws.builderMessages as ChatMessage[]; },
     get status() { return ws.builderGenerating ? 'running' : 'idle'; },
@@ -10,7 +10,8 @@ export function createBuilderDesignerController(getDraft: () => any): ChatContro
     get canSend() { return !ws.builderGenerating; },
     pendingQuestion: null,
     send(text: string, _a: Attachment[] = []) {
-      sendBuilderChatMessage(text, getDraft());
+      // The project, not the draft: the draft is the server's since DA2.
+      sendBuilderChatMessage(text, getProject());
     },
     stop() { stopGeneration(); },
   };
