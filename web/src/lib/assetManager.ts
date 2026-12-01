@@ -35,6 +35,29 @@ export interface ProjectAssetSummary {
   newestAt: string | null;
 }
 
+/** One file inside a chat's group: a published artifact or an upload. */
+export interface ChatAssetItem {
+  id: string;
+  sessionId: string;
+  name: string;
+  storedName: string;
+  mimeType: string;
+  kind: string;
+  sizeBytes: number;
+  createdAt: string;
+  /** `model` for something the agent published, `user` for an upload. */
+  origin: 'model' | 'user';
+}
+
+/** A chat without a project, with everything it has produced or received. */
+export interface ChatAssetGroup {
+  sessionId: string;
+  title: string;
+  sizeBytes: number;
+  newestAt: string | null;
+  items: ChatAssetItem[];
+}
+
 export type AssetRow =
   | { type: 'file'; key: string; name: string; sizeBytes: number; at: string; file: AssetFile }
   | {
@@ -44,6 +67,14 @@ export type AssetRow =
       sizeBytes: number;
       at: string;
       summary: ProjectAssetSummary;
+    }
+  | {
+      type: 'chat';
+      key: string;
+      name: string;
+      sizeBytes: number;
+      at: string;
+      chat: ChatAssetGroup;
     };
 
 export type AssetSort = 'recent' | 'largest';
@@ -85,6 +116,7 @@ export function buildAssetRows(
   files: AssetFile[],
   projects: ProjectAssetSummary[],
   sort: AssetSort = 'recent',
+  chats: ChatAssetGroup[] = [],
 ): AssetRow[] {
   const rows: AssetRow[] = [
     ...files.map(
@@ -107,12 +139,37 @@ export function buildAssetRows(
         summary,
       }),
     ),
+    // A chat with nothing inside is not a row worth showing (the server
+    // already drops them; this is the guard for a stale response).
+    ...chats
+      .filter((chat) => chat.items.length > 0)
+      .map(
+        (chat): AssetRow => ({
+          type: 'chat',
+          key: `chat:${chat.sessionId}`,
+          name: chatRowName(chat),
+          sizeBytes: chat.sizeBytes ?? 0,
+          at: chat.newestAt ?? '',
+          chat,
+        }),
+      ),
   ];
 
   rows.sort((a, b) =>
     sort === 'largest' ? b.sizeBytes - a.sizeBytes : b.at.localeCompare(a.at),
   );
   return rows;
+}
+
+/** The name of a chat row. A conversation with no title still needs one to
+ *  click, and the empty string would leave a blank row. */
+export function chatRowName(group: ChatAssetGroup, untitled = 'Sin título'): string {
+  return group.title.trim() || untitled;
+}
+
+/** Which side made an item. The web says it in words; this is the stable key. */
+export function describeAssetOrigin(origin: ChatAssetItem['origin']): 'generated' | 'uploaded' {
+  return origin === 'model' ? 'generated' : 'uploaded';
 }
 
 /** What a project row says under its name. */

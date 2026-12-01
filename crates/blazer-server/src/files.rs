@@ -477,6 +477,119 @@ pub async fn collect_shared_assets(base_dir: &Path) -> Result<Vec<SessionFileRec
     Ok(files)
 }
 
+/// One file in a chat's trail: a published artifact or an upload.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAssetItem {
+    pub id: String,
+    pub session_id: String,
+    pub name: String,
+    pub stored_name: String,
+    pub mime_type: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+    /// `model` for what the agent published (`artifact_publish`), `user` for
+    /// something the person uploaded. The web badges the two differently:
+    /// ChatGPT shows one list and does not tell them apart.
+    pub origin: &'static str,
+}
+
+/// A chat without a project, with everything it has published or received.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAssetGroup {
+    pub session_id: String,
+    pub title: String,
+    pub size_bytes: u64,
+    pub newest_at: Option<String>,
+    pub items: Vec<ChatAssetItem>,
+}
+
+/// The loose chats' file trails, grouped by conversation.
+///
+/// `/api/assets` knew the shared pile and the projects but not the chats in
+/// between: a chat with no project published artifacts and received uploads
+/// that only showed up — the uploads — as anonymous rows, if at all. A project
+/// is one row because drilling in is a click; a chat is one row because the
+/// title is the only thing that tells two conversations apart.
+///
+/// Only top-level sessions: a subagent's artifacts belong to the chat that
+/// spawned it, and a session with no files is not a row.
+pub async fn collect_chat_assets(
+    base_dir: &Path,
+    sessions_dir: &Path,
+) -> Result<Vec<ChatAssetGroup>> {
+    let index = blazer_core::load_session_index_in_dir(sessions_dir).unwrap_or_default();
+    let uploads = collect_shared_assets(base_dir).await.unwrap_or_default();
+
+    let mut groups = Vec::new();
+    for entry in index {
+        if entry
+            .project_dir
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|slug| !slug.is_empty())
+        {
+            continue;
+        }
+        if entry.parent_session_id.is_some() || !blazer_core::is_safe_session_id(&entry.id) {
+            continue;
+        }
+
+        let mut items: Vec<ChatAssetItem> = Vec::new();
+        for artifact in list_session_artifacts(base_dir, &entry.id)
+            .await
+            .unwrap_or_default()
+        {
+            items.push(ChatAssetItem {
+                id: artifact.id,
+                session_id: entry.id.clone(),
+                name: artifact
+                    .label
+                    .filter(|label| !label.trim().is_empty())
+                    .unwrap_or(artifact.original_name),
+                stored_name: artifact.stored_name,
+                mime_type: artifact.mime_type,
+                kind: artifact.kind,
+                size_bytes: artifact.size_bytes,
+                created_at: artifact.created_at,
+                origin: "model",
+            });
+        }
+        for upload in uploads.iter().filter(|file| file.session_id == entry.id) {
+            items.push(ChatAssetItem {
+                id: upload.id.clone(),
+                session_id: entry.id.clone(),
+                name: upload.original_name.clone(),
+                stored_name: upload.stored_name.clone(),
+                mime_type: upload.mime_type.clone(),
+                kind: upload.kind.clone(),
+                size_bytes: upload.size_bytes,
+                created_at: upload.created_at.clone(),
+                origin: "user",
+            });
+        }
+
+        if items.is_empty() {
+            continue;
+        }
+        items.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        let size_bytes = items.iter().map(|item| item.size_bytes).sum();
+        let newest_at = items.first().map(|item| item.created_at.clone());
+        groups.push(ChatAssetGroup {
+            session_id: entry.id,
+            title: entry.title.unwrap_or_default(),
+            size_bytes,
+            newest_at,
+            items,
+        });
+    }
+
+    groups.sort_by(|left, right| right.newest_at.cmp(&left.newest_at));
+    Ok(groups)
+}
+
 /// What happened when a reference was dropped.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1762,6 +1875,98 @@ mod tests {
             parse_status: "parsed_pdf".into(),
             content_sha256: Some(sha.into()),
         }
+    }
+
+    /// The global view listed what is stored, but a chat without a project had
+    /// no group of its own: its artifacts and uploads were invisible from
+    /// Settings → Files. The group is per conversation and tells the model's
+    /// published file from the person's upload.
+    #[tokio::test]
+    async fn chat_assets_group_a_loose_chats_artifacts_and_uploads() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("index.json"),
+            serde_json::json!([
+                { "id": "chat-a", "title": "Fotos del viaje", "preview": null,
+                  "project_dir": null, "created_at": "2026-12-01T10:00:00Z",
+                  "last_updated": "2026-12-01T10:00:00Z" },
+                { "id": "child", "title": "Subagente", "preview": null,
+                  "project_dir": null, "parent_session_id": "chat-a",
+                  "created_at": "2026-12-01T10:05:00Z",
+                  "last_updated": "2026-12-01T10:05:00Z" },
+                { "id": "proj-session", "title": "Dentro del proyecto", "preview": null,
+                  "project_dir": "viajes", "created_at": "2026-12-01T09:00:00Z",
+                  "last_updated": "2026-12-01T09:00:00Z" }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        // What the model published in the loose chat, through the same path
+        // `artifact_publish` uses (so the stored name is `<id>-<name>`).
+        let published = publish_artifact_from_bytes(base, "chat-a", "reporte.md", b"# listo\n", None)
+            .await
+            .unwrap();
+        assert_eq!(published.original_name, "reporte.md");
+        // Same shape inside a project: it belongs to the project row, not here.
+        let project_artifacts = artifacts_dir(base, "proj-session");
+        std::fs::create_dir_all(&project_artifacts).unwrap();
+        std::fs::write(project_artifacts.join("bbb-proyecto.md"), "# proyecto\n").unwrap();
+
+        // What the person uploaded in the loose chat.
+        let pile = project_assets_dir(base, None);
+        std::fs::create_dir_all(&pile).unwrap();
+        let upload = pile.join("upl-1-foto.png");
+        std::fs::write(&upload, b"png").unwrap();
+        let mut record = record_for("chat-a", "sha", &upload);
+        record.id = "upl-1".into();
+        record.original_name = "foto.png".into();
+        record.stored_name = "upl-1-foto.png".into();
+        record.created_at = "2026-12-01T11:00:00Z".into();
+        std::fs::write(
+            pile.join("upl-1.json"),
+            serde_json::to_string(&record).unwrap(),
+        )
+        .unwrap();
+
+        let groups = collect_chat_assets(base, &sessions).await.unwrap();
+        assert_eq!(groups.len(), 1, "one loose chat with something: {groups:?}");
+        let chat = &groups[0];
+        assert_eq!(chat.session_id, "chat-a");
+        assert_eq!(chat.title, "Fotos del viaje");
+        assert_eq!(chat.items.len(), 2, "the artifact and the upload: {:?}", chat.items);
+        let origins: Vec<&str> = chat.items.iter().map(|item| item.origin).collect();
+        assert!(origins.contains(&"model"), "the published file: {origins:?}");
+        assert!(origins.contains(&"user"), "the uploaded file: {origins:?}");
+        // Newest first. The artifact's timestamp is its file's mtime, so the
+        // test only checks the order, not which of the two came first.
+        let created: Vec<&str> = chat.items.iter().map(|item| item.created_at.as_str()).collect();
+        let mut newest_first = created.clone();
+        newest_first.sort_by(|left, right| right.cmp(left));
+        assert_eq!(created, newest_first, "newest first: {created:?}");
+        assert!(
+            chat.items.iter().any(|item| item.name == "reporte.md"),
+            "the published artifact keeps its own name: {:?}",
+            chat.items
+        );
+        assert!(
+            chat.items.iter().any(|item| item.name == "foto.png"),
+            "the upload is named as uploaded: {:?}",
+            chat.items
+        );
+        assert!(chat.newest_at.is_some());
+
+        // The shape the web reads: camelCase keys, the chat's id and title,
+        // and each item's origin.
+        let json = serde_json::to_value(chat).unwrap();
+        assert_eq!(json["sessionId"], "chat-a");
+        assert_eq!(json["title"], "Fotos del viaje");
+        let items = json["items"].as_array().unwrap();
+        assert!(items.iter().any(|item| item["origin"] == "model"));
+        assert!(items.iter().any(|item| item["origin"] == "user"));
     }
 
     /// The store is one shared pile: the same bytes must resolve to the same blob

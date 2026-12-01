@@ -260,12 +260,16 @@ pub(crate) async fn list_assets_handler(State(state): State<Arc<AppState>>) -> i
     let shared = crate::files::collect_shared_assets(&worktrees_dir)
         .await
         .unwrap_or_default();
+    let chats = crate::files::collect_chat_assets(&worktrees_dir, &sessions)
+        .await
+        .unwrap_or_default();
     match crate::files::summarise_projects(&worktrees_dir, &sessions).await {
         Ok(projects) => (
             StatusCode::OK,
             axum::Json(serde_json::json!({
                 "shared": { "files": shared },
                 "projects": projects,
+                "chats": chats,
             })),
         ),
         Err(e) => (

@@ -2,11 +2,14 @@ import { describe, test, expect } from 'bun:test';
 import {
   assetSessionLabel,
   buildAssetRows,
+  chatRowName,
+  describeAssetOrigin,
   describeDeleteImpact,
   describeProject,
   formatSize,
   type AssetFile,
   type ProjectAssetSummary,
+  type ChatAssetGroup,
 } from './assetManager';
 
 function file(over: Partial<AssetFile> = {}): AssetFile {
@@ -129,5 +132,53 @@ describe('the loose file subtitle', () => {
     expect(assetSessionLabel('6f1c2b7a-un-uuid', titles)).toBe('6f1c2b7a-un-uuid');
     expect(assetSessionLabel('otra-sesion', { 'otra-sesion': '   ' })).toBe('otra-sesion');
     expect(assetSessionLabel('', {})).toBe('');
+  });
+});
+
+describe('chats without a project', () => {
+  const chat = (over: Partial<ChatAssetGroup> = {}): ChatAssetGroup => ({
+    sessionId: 'chat-a',
+    title: 'Fotos del viaje',
+    sizeBytes: 3000,
+    newestAt: '2026-08-04T12:00:00Z',
+    items: [
+      { id: 'upl-1', sessionId: 'chat-a', name: 'foto.png', storedName: 'upl-1-foto.png',
+        mimeType: 'image/png', kind: 'image', sizeBytes: 2000,
+        createdAt: '2026-08-04T12:00:00Z', origin: 'user' },
+      { id: 'art-1', sessionId: 'chat-a', name: 'reporte.md', storedName: 'art-1-reporte.md',
+        mimeType: 'text/markdown', kind: 'markdown', sizeBytes: 1000,
+        createdAt: '2026-08-04T11:00:00Z', origin: 'model' },
+    ],
+    ...over,
+  });
+
+  test('a chat competes for position like a project, named by its title', () => {
+    const rows = buildAssetRows(
+      [file({ id: 'old', createdAt: '2026-08-01T00:00:00Z' })],
+      [project({ newestAt: '2026-08-02T00:00:00Z' })],
+      'recent',
+      [chat({ newestAt: '2026-08-05T00:00:00Z' })],
+    );
+    expect(rows[0].type).toBe('chat');
+    expect(rows[0].name).toBe('Fotos del viaje');
+    expect(rows[1].type).toBe('project');
+  });
+
+  test('an untitled chat still has a name to click', () => {
+    expect(chatRowName(chat({ title: '   ' }))).toBe('Sin título');
+  });
+
+  test('a chat with nothing inside is not a row', () => {
+    const rows = buildAssetRows([], [], 'recent', [chat({ items: [] })]);
+    expect(rows).toEqual([]);
+  });
+
+  test('each item keeps its origin so the row can say who made it', () => {
+    const rows = buildAssetRows([], [], 'recent', [chat()]);
+    const row = rows[0];
+    if (row.type !== 'chat') throw new Error('not a chat row');
+    expect(row.chat.items.map((item) => item.origin)).toEqual(['user', 'model']);
+    expect(describeAssetOrigin('model')).toBe('generated');
+    expect(describeAssetOrigin('user')).toBe('uploaded');
   });
 });

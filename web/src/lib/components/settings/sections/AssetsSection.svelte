@@ -22,19 +22,26 @@
     deleteAsset,
   } from '$lib/stores/settingsData.svelte';
   import { app } from '$lib/stores/app.svelte';
+  import { copyFor } from '$lib/i18n';
+  import { requestLoadSession } from '$lib/stores/ws.svelte';
+  import { effectiveServerUrl, serverAssetUrl } from '$lib/stores/connection.svelte';
   import {
     assetSessionLabel,
     buildAssetRows,
+    chatRowName,
     describeDeleteImpact,
     describeProject,
     formatSize,
     type AssetFile,
     type AssetSort,
+    type ChatAssetGroup,
+    type ChatAssetItem,
   } from '$lib/assetManager';
 
   let sort = $state<AssetSort>('recent');
   let pending = $state<{ file: AssetFile; impact: string } | null>(null);
   let busy = $state(false);
+  const copy = $derived(copyFor(app.locale));
 
   // id → title for the loose rows' subtitle. The client already lists the
   // sessions it knows; an asset from a session it does not (a project-scoped
@@ -46,7 +53,7 @@
   );
 
   const rows = $derived(
-    buildAssetRows(settingsData.assetsShared, settingsData.assetsProjects, sort),
+    buildAssetRows(settingsData.assetsShared, settingsData.assetsProjects, sort, settingsData.assetsChats),
   );
 
   const scopeRows = $derived(
@@ -61,6 +68,34 @@
     if (!value) return '';
     const d = new Date(value);
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString();
+  }
+
+  /** A chat row opens the conversation; an item asks its card to reveal
+   *  itself. The Settings modal closes: a chat is not a drawer in here. */
+  function openChat(sessionId: string, artifactId?: string) {
+    app.modal = null;
+    app.mode = 'chat';
+    app.focusArtifact = artifactId ? { sessionId, artifactId } : null;
+    requestLoadSession(sessionId);
+  }
+
+  function chatSummary(chat: ChatAssetGroup): string {
+    const generated = chat.items.filter((item) => item.origin === 'model').length;
+    const uploaded = chat.items.length - generated;
+    return copy.assetChatSummary
+      .replace('{count}', String(chat.items.length))
+      .replace('{generated}', String(generated))
+      .replace('{uploaded}', String(uploaded));
+  }
+
+  /** Same routes the chat's own cards use: a published artifact lives under
+   *  `/api/artifacts`, an upload under `/api/files`. */
+  function download(item: ChatAssetItem) {
+    const route = item.origin === 'model' ? 'artifacts' : 'files';
+    const a = document.createElement('a');
+    a.href = serverAssetUrl(`${effectiveServerUrl()}/api/${route}/download/${item.sessionId}/${item.id}`);
+    a.download = item.name;
+    a.click();
   }
 
   /** Never delete before showing who else holds the bytes. */
@@ -116,7 +151,7 @@
     {:else}
       <ul class="list">
         {#each shown as row (row.key)}
-          <li class="row" class:group={row.type === 'project'}>
+          <li class="row" class:group={row.type === 'project' || row.type === 'chat'}>
             {#if row.type === 'project'}
               <button class="main" onclick={() => fetchProjectAssets(row.summary.slug)}>
                 <span class="icon" aria-hidden="true"><Icon name="folder" size={13} /></span>
@@ -128,6 +163,35 @@
                 <span class="when">{shortDate(row.at)}</span>
                 <span class="chev" aria-hidden="true">›</span>
               </button>
+            {:else if row.type === 'chat'}
+              <!-- A chat without a project: its title is the only handle two
+                   conversations give you, and the click goes to the chat. -->
+              <button class="main" onclick={() => openChat(row.chat.sessionId)} title={copy.assetOpenCard}>
+                <span class="icon" aria-hidden="true"><Icon name="bot" size={13} /></span>
+                <span class="body">
+                  <span class="name">{row.name}</span>
+                  <span class="meta">{chatSummary(row.chat)}</span>
+                </span>
+                <span class="size">{formatSize(row.sizeBytes)}</span>
+                <span class="when">{shortDate(row.at)}</span>
+                <span class="chev" aria-hidden="true">›</span>
+              </button>
+              <ul class="chat-items">
+                {#each row.chat.items as item (item.id)}
+                  <li class="chat-item">
+                    <button class="item-main" onclick={() => openChat(row.chat.sessionId, item.id)} title={copy.assetOpenCard}>
+                      <span class="origin" class:model={item.origin === 'model'} class:user={item.origin === 'user'}>
+                        {item.origin === 'model' ? copy.assetGenerated : copy.assetUploaded}
+                      </span>
+                      <span class="item-name">{item.name}</span>
+                      <span class="item-size">{formatSize(item.sizeBytes)}</span>
+                    </button>
+                    <button class="item-dl" onclick={() => download(item)} title={copy.assetDownload} aria-label={copy.assetDownload}>
+                      <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
+                    </button>
+                  </li>
+                {/each}
+              </ul>
             {:else}
               <div class="main">
                 <span class="icon" aria-hidden="true"><Icon name="file" size={13} /></span>
@@ -205,6 +269,31 @@
     flex-shrink: 0;
   }
   .del:hover { color: var(--red); border-color: var(--red); }
+
+  /* A chat's files, indented under its title. Two origins, two colours: the
+     model's published file and the person's upload are not the same thing. */
+  .chat-items { list-style: none; margin: 0 0 4px; padding: 0 10px 0 33px; display: flex; flex-direction: column; gap: 1px; }
+  .chat-item { display: flex; align-items: center; gap: 6px; border-radius: var(--r-sm); }
+  .chat-item:hover { background: var(--surface); }
+  .item-main {
+    flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0;
+    background: none; border: none; color: inherit; font: inherit; text-align: left;
+    padding: 3px 4px; border-radius: var(--r-sm); cursor: pointer;
+  }
+  .item-name { font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .item-size { font-size: 11px; color: var(--text-3); font-family: var(--font-mono); flex-shrink: 0; }
+  .origin {
+    font-size: 10px; padding: 1px 6px; border-radius: 9px; flex-shrink: 0;
+    border: 1px solid var(--border); color: var(--text-3);
+  }
+  .origin.model { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  .origin.user { color: var(--text-2); border-color: var(--border-2); background: var(--surface); }
+  .item-dl {
+    background: none; border: none; color: var(--text-3); cursor: pointer;
+    padding: 2px 5px; flex-shrink: 0;
+  }
+  .item-dl svg { width: 12px; height: 12px; }
+  .item-dl:hover { color: var(--accent); }
 
   .confirm {
     margin-top: 6px; padding: 10px 12px;
