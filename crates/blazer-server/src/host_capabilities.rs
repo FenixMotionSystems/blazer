@@ -1165,6 +1165,17 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         )
     };
 
+    // The agent designer is not a local agent and has no workspace: it writes
+    // one agent's draft with two tools. The paragraphs below describe artifacts,
+    // a sandbox, an isolation mode and a project root — none of which the
+    // designer has — so it gets a line that is true instead (P5).
+    if surface == "web" && workload == "designer" {
+        return format!(
+            "Agent backend: {} / {}.\nYou are the agent designer for this turn: your tools are `update_agent_draft` and `get_agent_draft`. There is no workspace, no shell and no file access here.",
+            provider, model
+        );
+    }
+
     if is_local {
         let project_root = workspace
             .get("projectRoot")
@@ -1257,46 +1268,6 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
     )
 }
 
-pub fn build_builder_system_prompt(
-    base_prompt: &str,
-    skill_body: &str,
-    draft_json: &str,
-) -> String {
-    // The base prompt is the general web-chat prompt, which advertises canvas,
-    // code, file and other tools. In builder mode the model has exactly ONE tool
-    // (`update_agent_draft`); the rest are NOT available. Without a hard override
-    // the model imitates the base prompt and emits `:::canvas`/`:::canvasedit`
-    // SEARCH/REPLACE blocks to "write" the agent — which are ignored here, so the
-    // draft never updates (the user sees raw markup and "nothing gets created").
-    // These final rules win because they come last and are unambiguous.
-    format!(
-        "{base}\n\n## Agent builder skill\n{skill}\n\n## Current draft\n{draft}\n\n\
-## Agent Designer — operating rules (these OVERRIDE everything above)\n\
-You are the **Agent Designer**, not a general assistant. In this mode:\n\
-- You have exactly TWO tools: `update_agent_draft` (to write/change fields) and \
-`get_agent_draft` (to read the current draft back). You do NOT have canvas, code \
-execution, file, web, or any other tool — ignore any capability the text above implied. \
-Never call a tool other than these two; an unknown tool call does nothing and stalls you.\n\
-- The current draft is ALREADY shown above under '## Current draft'. You normally don't \
-need `get_agent_draft` at all — just read that section. Only call `get_agent_draft` if you \
-genuinely need to re-confirm the fields; it takes no arguments.\n\
-- To set or change ANY field of the agent (name, description, instructions/system_prompt, \
-recommended_model, tools_blocked, conversation_starters, knowledge) you MUST call \
-`update_agent_draft`. That tool call is the ONLY way changes reach the draft and the \
-live preview. If you don't call it, nothing is created.\n\
-- NEVER express the agent definition as prose, fenced code, JSON, or canvas. \
-Specifically NEVER emit `:::canvas`, `:::canvasedit`, `<<<<<<< SEARCH`, \
-`>>>>>>> REPLACE`, or any markup/patch blocks — they do nothing here and the user \
-only sees broken raw text.\n\
-- Speak to the user in plain conversational prose (light Markdown for emphasis or \
-short lists is fine). In the SAME turn where you have new or revised fields, call \
-`update_agent_draft`. Reply in the user's language.",
-        base = base_prompt,
-        skill = skill_body,
-        draft = draft_json
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1309,6 +1280,32 @@ mod tests {
     /// length, so two turns of a session can be compared in the log. Needed
     /// for the 29-11 cache miss: the 2nd turn re-read all 16.7k tokens, which
     /// means something near the start of the prompt changed.
+    /// 30-11 (DA1): the designer's manifest carried no `runtime`, so this hint
+    /// treated it as a local agent and told it to "use file and git tools
+    /// directly against projectRoot" — a project root that does not exist, plus
+    /// artifacts, a sandbox and an isolation mode it has nothing to do with
+    /// (P5). What it reads now is what it is: a web session that writes one
+    /// agent's draft.
+    #[test]
+    fn the_designer_is_told_what_it_is_and_not_where_its_project_root_would_be() {
+        let hint = build_host_capabilities_prompt_hint(&blazer_core::agent::designer::manifest());
+        for not_its in ["project root not detected", "git tools", "bubblewrap"] {
+            assert!(!hint.contains(not_its), "the designer reads {not_its}: {hint}");
+        }
+        assert!(hint.contains("update_agent_draft"), "{hint}");
+        assert!(hint.contains("agent designer"), "{hint}");
+    }
+
+    /// The control: without `runtime` the same hint is the local one. That is
+    /// what the designer used to read, and why the manifest needed the key.
+    #[test]
+    fn a_manifest_without_a_runtime_is_still_read_as_a_local_agent() {
+        let manifest = serde_json::json!({ "tools": { "available": [] } });
+        let hint = build_host_capabilities_prompt_hint(&manifest);
+        assert!(hint.contains("project root not detected"), "{hint}");
+        assert!(hint.contains("git tools"), "{hint}");
+    }
+
     #[test]
     fn the_prompt_fingerprint_changes_only_for_the_part_that_changed() {
         let a = prompt_fingerprint(&[("system", "base"), ("hint", "ws v1")]);
@@ -1705,23 +1702,6 @@ mod tests {
         let without = tool_ids(ClientSurface::Tui, PromptWorkload::Chat, false, false);
         assert!(!without.iter().any(|id| id == ToolType::OracleCall.name()));
         assert!(!without.iter().any(|id| id == ToolType::McpCall.name()));
-    }
-
-    #[test]
-    fn test_build_builder_system_prompt() {
-        let base = "base system prompt";
-        let skill = "builder skill body";
-        let draft = "{\"name\": \"agent\"}";
-        let res = build_builder_system_prompt(base, skill, draft);
-        assert!(res.contains(base));
-        assert!(res.contains("## Agent builder skill"));
-        assert!(res.contains(skill));
-        assert!(res.contains("## Current draft"));
-        assert!(res.contains(draft));
-        // Hard override must be present: only update_agent_draft, no canvas.
-        assert!(res.contains("update_agent_draft"));
-        assert!(res.contains(":::canvasedit"));
-        assert!(res.contains("OVERRIDE everything above"));
     }
 
     #[test]

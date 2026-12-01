@@ -209,6 +209,37 @@ fn render() -> String {
         }),
     );
 
+    // The agent designer (DA1): its own prompt, its own manifest, two tools.
+    // The server hands it these pieces directly — no `AgentBuilder` — so they
+    // are reproduced here the way it composes them, which is what makes the
+    // figures in §1.3 of `2026-11-30-disenador-de-agentes.md` checkable.
+    section(
+        &mut out,
+        "Ensamblado · Diseñador de agentes (DA1, borrador vacío)",
+        "agent/designer.rs · prompts/designer/agent-designer.md + el borrador",
+        &crate::agent::designer::system_prompt("{}"),
+    );
+    section(
+        &mut out,
+        "Ensamblado · Diseñador de agentes · bloque de herramientas",
+        "tools/system_prompt.rs · solo update_agent_draft y get_agent_draft",
+        &crate::tools::build_tool_definitions_for_mode_on(
+            None,
+            &crate::agent::designer::TOOLS,
+            blazer_common::llm::ToolMode::Text,
+            "2026-01-01",
+        ),
+    );
+    // The manifest's hint is built in blazer-server
+    // (`build_host_capabilities_prompt_hint`); it is one line, and a copy here
+    // would go stale the moment that line changes.
+    let _ = writeln!(
+        out,
+        "\n_El servidor añade además la pista del manifiesto del diseñador \
+         (`host_capabilities.rs`, una línea: backend + qué herramientas tiene), y nada más: \
+         sin prompt del chat web, sin skill, sin espacio en el runner, sin conocimiento.\n_"
+    );
+
     // ---- Pieces --------------------------------------------------------
     let _ = writeln!(out, "\n# Parte 2 — Piezas sueltas\n");
 
