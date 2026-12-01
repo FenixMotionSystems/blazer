@@ -118,8 +118,7 @@ use files::{
     save_base64_uploads, session_workspace_dir, workspace_memory_dir, workspace_sessions_dir,
 };
 use host_capabilities::{
-    build_builder_system_prompt, build_host_capabilities_manifest,
-    build_host_capabilities_prompt_hint,
+    build_host_capabilities_manifest, build_host_capabilities_prompt_hint,
 };
 use live_sinks::LiveSinks;
 use mcp_handlers::{
@@ -2469,6 +2468,22 @@ fn append_runtime_context(mut system_prompt: String, runtime_context: Option<&st
     system_prompt
 }
 
+/// Whether this turn gets a runner workspace: the bubblewrap jail, its guide
+/// and the attachments catalog that goes with it.
+///
+/// The agent designer runs on the same surface as the web chat and under the
+/// same default workload, but it has no workspace tool to use a jail with, so
+/// a designer session used to open one and leave it empty (P4).
+fn turn_owns_workspace(
+    surface: ClientSurface,
+    workload: PromptWorkload,
+    builder_mode: bool,
+) -> bool {
+    matches!(surface, ClientSurface::Web)
+        && matches!(workload, PromptWorkload::Chat)
+        && !builder_mode
+}
+
 fn normalize_client_mode(mode: Option<&str>) -> String {
     match mode
         .map(str::trim)
@@ -3955,24 +3970,29 @@ async fn handle_client_message(
                     system_prompt.push_str(agent.system_prompt.trim());
                 }
             }
-            // Inject knowledge manifest so the agent knows what knowledge is available
-            if let Some(proj_root) = current_project_root.as_ref() {
-                if let Some(manifest) = agentes::knowledge_manifest(proj_root) {
-                    system_prompt.push_str("\n\n## Knowledge available\n");
-                    system_prompt.push_str(&manifest);
+            // Inject knowledge manifest so the agent knows what knowledge is available.
+            // Not for the agent designer: its turn carries no project, and it has no
+            // knowledge tool to read a document with (P23).
+            if !builder_mode {
+                if let Some(proj_root) = current_project_root.as_ref() {
+                    if let Some(manifest) = agentes::knowledge_manifest(proj_root) {
+                        system_prompt.push_str("\n\n## Knowledge available\n");
+                        system_prompt.push_str(&manifest);
+                    }
                 }
             }
 
             if builder_mode {
-                let base_dir = blazer_core::blazer_dir();
-                let skill_body = blazer_core::tools::skills::agent_builder_skill_body(&base_dir)
-                    .unwrap_or_else(|| "".to_string());
+                // The designer's own prompt (prompts/designer/agent-designer.md)
+                // with the draft it is filling. Not the web chat's: that one
+                // advertises canvas, files and a sandbox the designer does not
+                // have, and needed a section at the end telling it to ignore
+                // all of it (P1).
                 let draft_json = agent_draft
                     .as_ref()
                     .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
                     .unwrap_or_else(|| "{}".to_string());
-                system_prompt =
-                    build_builder_system_prompt(&system_prompt, &skill_body, &draft_json);
+                system_prompt = blazer_core::agent::designer::system_prompt(&draft_json);
             }
 
             // Web chat: ensure an isolated runner workspace for this session (if a
@@ -3980,7 +4000,14 @@ async fn handle_client_message(
             // Profile hint: if the (first) user message looks like document/PDF
             // work, create or re-profile the workspace as `docs` so md2pdf and
             // the docs guidance are available from the start.
-            let runner_workspace = if restrict_web_chat {
+            // ...but not for the agent designer: same surface, own workload, and
+            // no workspace tool to use a jail with. A designer session used to
+            // open one and leave it empty (P4).
+            let runner_workspace = if turn_owns_workspace(
+                resolved_surface,
+                resolved_workload,
+                builder_mode,
+            ) {
                 let bindings_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
                 let profile_hint = runner::profile_hint_for_message(&content);
                 runner::ensure_workspace_for_session(&session_id, &bindings_dir, profile_hint).await
@@ -4037,23 +4064,11 @@ async fn handle_client_message(
                 )
             });
             let host_capabilities_manifest = if builder_mode {
-                serde_json::json!({
-                    "schema": "blazer.host_capabilities/v1",
-                    "tools": {
-                        "available": [
-                            {
-                                "id": "update_agent_draft",
-                                "summary": "Updates the agent draft under construction with the provided fields live in real-time.",
-                                "schemaHint": "update_agent_draft(name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str])",
-                            },
-                            {
-                                "id": "get_agent_draft",
-                                "summary": "Returns the agent draft currently under construction so you can review its fields. Takes no arguments.",
-                                "schemaHint": "get_agent_draft()",
-                            }
-                        ]
-                    }
-                })
+                // A web session under the `designer` workload with exactly the
+                // two draft tools: its own runtime is what keeps the generic
+                // hint from reading it as a local agent (P5), and it is what
+                // keeps both tools in the prompt (system_prompt.rs).
+                blazer_core::agent::designer::manifest()
             } else {
                 build_host_capabilities_manifest(
                     &state.config,
@@ -5067,6 +5082,44 @@ pub(crate) mod test_env {
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+}
+
+#[cfg(test)]
+mod turn_workspace_tests {
+    use super::turn_owns_workspace;
+    use blazer_common::{ClientSurface, PromptWorkload};
+
+    /// 30-11 (DA1): a designer turn is a web turn with the chat workload, so it
+    /// was indistinguishable from a web chat here and opened a runner workspace
+    /// on every session — a jail with no tool to use it (P4).
+    #[test]
+    fn the_agent_designer_gets_no_runner_workspace() {
+        assert!(!turn_owns_workspace(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true
+        ));
+    }
+
+    /// The web chat keeps its workspace, and nothing else gains one.
+    #[test]
+    fn the_web_chat_keeps_its_workspace_and_the_tui_never_had_one() {
+        assert!(turn_owns_workspace(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            false
+        ));
+        assert!(!turn_owns_workspace(
+            ClientSurface::Tui,
+            PromptWorkload::Coding,
+            false
+        ));
+        assert!(!turn_owns_workspace(
+            ClientSurface::Web,
+            PromptWorkload::Autonomous,
+            false
+        ));
     }
 }
 
