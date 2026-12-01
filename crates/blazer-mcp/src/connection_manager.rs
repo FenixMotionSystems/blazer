@@ -662,6 +662,8 @@ mod tests {
                         command: Some("echo".to_string()),
                         args: vec![],
                         env: std::collections::HashMap::new(),
+                        headers: std::collections::HashMap::new(),
+                        bearer_token_env: None,
                         url: None,
                         server_type: "stdio".to_string(),
                         tool_timeout_secs: None,

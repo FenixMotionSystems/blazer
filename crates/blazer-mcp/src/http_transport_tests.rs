@@ -151,6 +151,8 @@ fn remote_config(url: String) -> McpServerConfig {
         command: None,
         args: vec![],
         env: HashMap::new(),
+        headers: HashMap::new(),
+        bearer_token_env: None,
         tool_timeout_secs: None,
     }
 }
