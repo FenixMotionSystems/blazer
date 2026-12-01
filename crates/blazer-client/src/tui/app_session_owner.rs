@@ -217,6 +217,7 @@ impl App {
 #[cfg(test)]
 mod owner_tests {
     use super::*;
+    use crate::tui::test_other_window::OtherWindow;
     use blazer_core::SessionOwnerLock;
 
     #[test]
@@ -224,12 +225,8 @@ mod owner_tests {
         let sessions_dir = tempfile::tempdir().unwrap();
         let id = "held-elsewhere";
         let dir = session_dir(sessions_dir.path(), id);
-        std::fs::create_dir_all(&dir).unwrap();
-        // Stands in for the other TUI process: it owns the directory.
-        let _other = match claim_session_owner(&dir).unwrap() {
-            SessionOwnerClaim::Owned(lock) => lock,
-            other => panic!("setup must own the session, got {other:?}"),
-        };
+        // Stands in for the other TUI window: a process that owns the directory.
+        let _other = OtherWindow::holding(&dir);
 
         let mut app = App::default();
         let mut state = session_state::TuiSessionState::new(id.to_string());
@@ -254,6 +251,15 @@ mod owner_tests {
         let state = app.sessions.get(id).unwrap();
         assert!(state.read_only);
         assert!(state.owner_lock.is_none());
+    }
+
+    /// A transcript on disk for `id`, and its owner lock held by another
+    /// process, which stands in for another TUI window.
+    fn held_by_other_window(sessions_dir: &Path, id: &str) -> OtherWindow {
+        let mut store = blazer_core::SessionStore::new_in_dir(sessions_dir, id).unwrap();
+        store.ensure_open().unwrap();
+        drop(store);
+        OtherWindow::holding(&session_dir(sessions_dir, id))
     }
 
     /// A transcript on disk for `id`, and the directory's owner lock held by
@@ -288,7 +294,7 @@ mod owner_tests {
     async fn a_session_held_by_another_window_opens_read_only_and_refuses_a_send() {
         let sessions_dir = tempfile::tempdir().unwrap();
         let id = "held-by-other-window";
-        let _other = held_transcript(sessions_dir.path(), id);
+        let _other = held_by_other_window(sessions_dir.path(), id);
 
         let mut app = App::default();
         app.sessions.clear();

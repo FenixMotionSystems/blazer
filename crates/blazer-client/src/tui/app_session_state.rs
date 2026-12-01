@@ -3111,7 +3111,8 @@ mod session_switch_tests {
     /// the real one, so two processes appended to the same JSONL.
     #[test]
     fn a_session_from_another_folder_is_claimed_in_its_own_folder() {
-        use blazer_core::{claim_session_owner, session_dir, SessionOwnerClaim};
+        use blazer_core::session_dir;
+        use crate::tui::test_other_window::OtherWindow;
 
         let _home = HomeGuard::new();
         let other_workspace =
@@ -3131,13 +3132,9 @@ mod session_switch_tests {
         let mut app = app_with_open_session(&entry, &other_sessions);
         // The person moved away and the idle panel let go of its lock.
         app.active_session_mut().unwrap().owner_lock = None;
-        // Meanwhile another window opened the session from its own folder.
-        let _other_window = match claim_session_owner(&session_dir(&other_sessions, &entry.id))
-            .expect("the other window's claim")
-        {
-            SessionOwnerClaim::Owned(lock) => lock,
-            other => panic!("setup must own the session, got {other:?}"),
-        };
+        // Meanwhile another window (a process of its own) opened the session
+        // from its own folder.
+        let _other_window = OtherWindow::holding(&session_dir(&other_sessions, &entry.id));
 
         assert!(
             !app.active_session_may_start_turn(true),
