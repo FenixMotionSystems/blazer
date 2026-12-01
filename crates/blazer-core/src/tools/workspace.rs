@@ -261,6 +261,32 @@ pub(crate) async fn execute_via_runner(
             blazer_common::tools::timeout_error_message("workspace_exec", timeout_ms)
         );
     }
+    // The runner puts every command in a capped cgroup; when one of those caps
+    // stopped it, the answer says which. A bare exit code would read as "the
+    // command failed on its own" and the model would retry it as is (F1, 30-11).
+    match payload.get("limit_exceeded").and_then(|v| v.as_str()) {
+        Some("memory") => bail!(
+            "{}",
+            blazer_common::tools::memory_cap_error_message(
+                "workspace_exec",
+                payload
+                    .get("memory_cap_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            )
+        ),
+        Some("processes") => bail!(
+            "{}",
+            blazer_common::tools::process_cap_error_message(
+                "workspace_exec",
+                payload
+                    .get("process_cap")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            )
+        ),
+        _ => {}
+    }
     let mut exit_code = payload.get("exit_code").and_then(|v| v.as_i64());
     // Honest exit: if the command wrapped itself with `echo EXIT=$?` (or similar)
     // and the shell exit is 0 because of the trailing echo, prefer the real code
