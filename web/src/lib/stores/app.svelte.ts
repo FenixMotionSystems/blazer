@@ -13,6 +13,7 @@ import { rememberTemporaryChat } from '$lib/temporaryChatResume';
 import { coderJobsFromApi } from '$lib/coderJobs';
 import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
 import { jobToOpenOnRefresh } from '$lib/coderView';
+import { CODER_LAUNCH_TIMEOUT_MS, launchIsStale } from '$lib/coderLaunch';
 
 export type Locale = 'es' | 'en';
 
@@ -1007,6 +1008,13 @@ function scheduleCoderPoll(jobs: CoderJob[]): void {
   }, CODER_POLL_MS);
 }
 
+let coderLaunchTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearCoderLaunchTimer(): void {
+  if (coderLaunchTimer) clearTimeout(coderLaunchTimer);
+  coderLaunchTimer = null;
+}
+
 // The Coder form launched a job and is waiting for `coder_job_started` or an
 // `error`. Keeping this state here (not in the form) means the answer lands even
 // if the form is unmounted meanwhile, and the button can stop accepting clicks.
@@ -1014,17 +1022,29 @@ export function startCoderLaunch(form: NonNullable<typeof app.pendingCoderForm>)
   app.pendingCoderForm = form;
   app.coderLaunching = true;
   app.coderLaunchError = null;
+  // A launch that is never answered is not a launch in progress: the frame is
+  // dropped when the socket is down, and nothing else would ever end the wait.
+  const startedAt = Date.now();
+  clearCoderLaunchTimer();
+  coderLaunchTimer = setTimeout(() => {
+    coderLaunchTimer = null;
+    if (!app.coderLaunching) return;
+    if (!launchIsStale(startedAt, Date.now())) return;
+    failCoderLaunch(copyFor(app.locale).coderLaunchNoAnswer);
+  }, CODER_LAUNCH_TIMEOUT_MS);
 }
 
 // The launch was refused. The form keeps the message next to its button: the
 // chat never saw the request, so it has nothing to show and nothing to retry.
 export function failCoderLaunch(message: string): void {
+  clearCoderLaunchTimer();
   app.coderLaunching = false;
   app.coderLaunchError = message;
   app.pendingCoderForm = null;
 }
 
 export function settleCoderLaunch(): void {
+  clearCoderLaunchTimer();
   app.coderLaunching = false;
   app.coderLaunchError = null;
 }
