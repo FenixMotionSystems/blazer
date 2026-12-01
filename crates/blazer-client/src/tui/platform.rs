@@ -27,6 +27,14 @@ pub fn set_terminal_title(title: &str) -> bool {
 /// spawn it directly always fails. `rundll32` invokes the shell file-protocol
 /// handler without routing an untrusted URL through command-line parsing.
 pub fn open_external(target: &str) -> bool {
+    // A test build never opens the person's browser. Seen on 01-12: the
+    // ChatGPT modal tests opened two real «auth.openai.com … continuar en
+    // Codex» login tabs on the desktop of whoever ran the suite. Report
+    // «opened» so the code under test takes its normal path.
+    if cfg!(test) {
+        let _ = target;
+        return true;
+    }
     #[cfg(target_os = "windows")]
     let mut command = {
         use std::os::windows::process::CommandExt;
