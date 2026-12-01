@@ -2535,7 +2535,7 @@ async fn coder_provider_override(
     state: &Arc<AppState>,
     provider_id: Option<&str>,
     model: Option<&str>,
-) -> Result<Option<blazer_common::llm::ProviderConfig>> {
+) -> Result<Option<(String, blazer_common::llm::ProviderConfig)>> {
     let Some(pid) = provider_id else {
         return Ok(None);
     };
@@ -2554,7 +2554,9 @@ async fn coder_provider_override(
         .provider_handle_for(pid, model)
         .await
         .map_err(|e| anyhow::anyhow!("provider '{pid}' could not be resolved: {e}"))?;
-    Ok(Some(handle.config.to_provider_config_for(pid)))
+    // The id travels with the config: the ledger groups the spend by it, and
+    // the config does not carry it.
+    Ok(Some((pid.to_string(), handle.config.to_provider_config_for(pid))))
 }
 
 async fn handle_client_message(
@@ -6208,7 +6210,8 @@ mod coder_provider_tests {
             .await
             .expect("a configured provider resolves");
 
-        let config = choice.expect("and the coder gets it");
+        let (id, config) = choice.expect("and the coder gets it");
+        assert_eq!(id, "default", "the ledger books it under the id the form chose");
         assert_eq!(config.model_name, state.backend.providers_snapshot().await["default"].model_name);
     }
 }
