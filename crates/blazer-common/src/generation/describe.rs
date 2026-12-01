@@ -188,7 +188,26 @@ pub fn tier_options(tier: &GenerationTierConfig, kind: GenerationKind) -> TierOp
 /// What `model` accepts, by name: a family ("muse"), a fal endpoint id or an
 /// `openrouter:` id. `provider_hint` names the provider when nothing else does.
 pub fn model_options(model: &str, kind: GenerationKind, provider_hint: &str) -> TierOptions {
-    let catalog = GenerationCatalog::load();
+    model_options_in(
+        &GenerationCatalog::load(),
+        model,
+        kind,
+        provider_hint,
+        &super::schema::FalSchemaReader::default_cache_dir(),
+    )
+}
+
+/// `model_options` with the catalog and the folder of downloaded schemas
+/// given. A model added by its fal id has no bundled schema: what it accepts
+/// is the schema cached next to `generation-models.json`, which is what
+/// `schema_cache` points at.
+pub fn model_options_in(
+    catalog: &GenerationCatalog,
+    model: &str,
+    kind: GenerationKind,
+    provider_hint: &str,
+    schema_cache: &std::path::Path,
+) -> TierOptions {
     let model = model.trim();
     if let Some(family) = catalog.find(model).filter(|f| f.kind == kind) {
         let mut options = TierOptions {
@@ -198,7 +217,7 @@ pub fn model_options(model: &str, kind: GenerationKind, provider_hint: &str) -> 
             ..Default::default()
         };
         for endpoint in family.endpoints.values() {
-            if let Some(schema) = bundled_parsed(endpoint) {
+            if let Some(schema) = schema_for(endpoint, schema_cache) {
                 options.known = true;
                 read_schema(&mut options, kind, &schema);
             }
@@ -206,7 +225,7 @@ pub fn model_options(model: &str, kind: GenerationKind, provider_hint: &str) -> 
         return options;
     }
     let bare = model.strip_prefix("fal:").unwrap_or(model);
-    if let Some(schema) = bundled_parsed(bare) {
+    if let Some(schema) = schema_for(bare, schema_cache) {
         let mut options = TierOptions {
             display_name: bare.to_string(),
             provider: GenerationProvider::Fal.as_str().to_string(),
@@ -229,6 +248,16 @@ pub fn model_options(model: &str, kind: GenerationKind, provider_hint: &str) -> 
         .to_string(),
         ..Default::default()
     }
+}
+
+/// An endpoint's schema: the one that ships inside Blazer, or — for a model
+/// added by its fal id — the one the import cached next to the JSON.
+fn schema_for(endpoint: &str, schema_cache: &std::path::Path) -> Option<ExtractedFalSchema> {
+    bundled_parsed(endpoint).or_else(|| {
+        super::schema::FalSchemaReader::new(schema_cache)
+            .cached_text(endpoint)
+            .and_then(|text| super::schema::FalSchemaReader::parse_schema_str(&text).ok())
+    })
 }
 
 fn tier_line(tier: &GenerationTierConfig, kind: GenerationKind) -> String {
@@ -361,6 +390,58 @@ pub fn describe_tier_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The point of adding a model by its fal id: the tier modal offers the
+    // qualities fal publishes for it, read from the schema cached next to the
+    // JSON, exactly as a bundled model does.
+    #[test]
+    fn a_model_added_from_fal_offers_the_qualities_of_its_cached_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("generation-models.json");
+        std::fs::write(
+            &path,
+            r#"{"families": [{
+                "id": "microsoft/mai-image-2.7",
+                "display_name": "Mai Image 2.7",
+                "provider": "fal",
+                "kind": "image",
+                "endpoints": {
+                    "create_image": "microsoft/mai-image-2.7/text-to-image",
+                    "edit_image": "microsoft/mai-image-2.7/edit"
+                }
+            }]}"#,
+        )
+        .unwrap();
+        let cache = dir.path().join("generation-schemas");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("microsoft__mai-image-2.7__text-to-image.json"),
+            include_str!(
+                "../../fixtures/fal_schemas/openai__gpt-image-2.6__flare__text-to-image.json"
+            ),
+        )
+        .unwrap();
+
+        let catalog = GenerationCatalog::load_from(&path);
+        let options = model_options_in(
+            &catalog,
+            "microsoft/mai-image-2.7",
+            GenerationKind::Image,
+            "fal",
+            &cache,
+        );
+
+        assert!(
+            options.known,
+            "a cached schema is a known schema: {options:?}"
+        );
+        assert!(
+            options.efforts.contains(&"xhigh".to_string()),
+            "the qualities come from the cached schema: {:?}",
+            options.efforts
+        );
+        assert_eq!(options.display_name, "Mai Image 2.7");
+    }
 
     #[test]
     fn wans_own_switches_are_listed_and_the_ones_the_card_owns_are_not() {

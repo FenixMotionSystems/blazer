@@ -54,7 +54,7 @@ impl ModelFamily {
 
     /// What is wrong with a family read from JSON, if anything. One bad entry
     /// is skipped; the rest of the catalog keeps working.
-    fn problem(&self) -> Option<String> {
+    pub fn problem(&self) -> Option<String> {
         if self.id.trim().is_empty() {
             return Some("sin id".to_string());
         }

@@ -52,6 +52,9 @@ pub struct FalSchemaReader {
     cache_ttl: Duration,
     offline_only: bool,
     http_client: Option<reqwest::Client>,
+    /// Where the schemas are published. fal itself, or a stand-in: a test
+    /// server (and anyone mirroring the API) reach the same reader.
+    base_url: String,
 }
 
 impl FalSchemaReader {
@@ -69,6 +72,7 @@ impl FalSchemaReader {
                     .build()
                     .unwrap_or_default(),
             ),
+            base_url: "https://fal.ai".to_string(),
         }
     }
 
@@ -79,6 +83,7 @@ impl FalSchemaReader {
             cache_ttl: Duration::from_secs(u64::MAX / 2),
             offline_only: true,
             http_client: None,
+            base_url: "https://fal.ai".to_string(),
         }
     }
 
@@ -87,14 +92,27 @@ impl FalSchemaReader {
         self
     }
 
+    /// Point the reader at another host: a local stand-in in tests, a mirror in
+    /// production. Trailing slashes are dropped so the path joins cleanly.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
     }
 
-    /// Default system cache directory for fal schemas (~/.blazer/cache/fal_schemas).
+    /// Default cache directory for fal schemas: next to `generation-models.json`
+    /// (`~/.blazer/generation-schemas`), so an imported model and the schemas
+    /// that give it qualities travel together.
     pub fn default_cache_dir() -> PathBuf {
-        let home = crate::llm::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        home.join(".blazer").join("cache").join("fal_schemas")
+        super::catalog::GenerationCatalog::home_path()
+            .map(|path| super::import::schemas_dir(&path))
+            .unwrap_or_else(|| {
+                let home = crate::llm::home_dir().unwrap_or_else(|| PathBuf::from("."));
+                home.join(".blazer").join("generation-schemas")
+            })
     }
 
     /// Helper to convert endpoint ID to a safe filename (e.g. "minimax/h3-max" -> "minimax__h3-max.json").
@@ -355,7 +373,8 @@ impl FalSchemaReader {
 
         // Fetch schema from fal API
         let url = format!(
-            "https://fal.ai/api/openapi/queue/openapi.json?endpoint_id={}",
+            "{}/api/openapi/queue/openapi.json?endpoint_id={}",
+            self.base_url,
             urlencoding::encode(endpoint_id)
         );
 
@@ -415,5 +434,44 @@ impl FalSchemaReader {
         fs::write(&tmp_path, content)?;
         fs::rename(tmp_path, target_path)?;
         Ok(())
+    }
+
+    /// The schema text already on disk for `endpoint`, without the network.
+    /// Callers that only want to know what a model accepts (the tier modal,
+    /// the prompt) read this instead of paying a download.
+    pub fn cached_text(&self, endpoint_id: &str) -> Option<String> {
+        let path = self.cache_file_path(endpoint_id);
+        fs::read_to_string(path).ok()
+    }
+
+    /// The schema text fal publishes for `endpoint`, and deliberately only the
+    /// text: `Ok(None)` means fal has no such endpoint (404), which is how a
+    /// model id is turned into the list of operations it can do. Nothing is
+    /// cached here; the caller decides after every schema has been read.
+    pub async fn published_text(&self, endpoint_id: &str) -> Result<Option<String>> {
+        if self.offline_only {
+            return Err(anyhow!("offline mode is enabled"));
+        }
+        let client = self
+            .http_client
+            .as_ref()
+            .ok_or_else(|| anyhow!("no HTTP client available"))?;
+        let url = format!(
+            "{}/api/openapi/queue/openapi.json?endpoint_id={}",
+            self.base_url,
+            urlencoding::encode(endpoint_id)
+        );
+        let response = client.get(&url).send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(anyhow!(
+                "fal schema API returned HTTP {} for '{}'",
+                response.status(),
+                endpoint_id
+            ));
+        }
+        Ok(Some(response.text().await?))
     }
 }
