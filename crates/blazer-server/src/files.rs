@@ -1066,6 +1066,7 @@ pub async fn attachment_context_note(
     attachment_ids: &[String],
     runner_backed: bool,
     image_analysis_available: bool,
+    pdf: &crate::config::PdfConfig,
 ) -> Result<Option<String>> {
     if attachment_ids.is_empty() {
         return Ok(None);
@@ -1117,7 +1118,7 @@ pub async fn attachment_context_note(
             ));
         }
 
-        if let Some(text) = inject_full_text(&record).await {
+        if let Some(text) = inject_full_text(&record, pdf).await {
             lines.push(format!("  Extracted text:\n{}", text));
         } else if let Some(preview) = record
             .text_preview
@@ -1144,9 +1145,13 @@ pub async fn attachment_context_note(
 
 /// For text-bearing document kinds, re-run the shared converter and return the FULL
 /// text, bounded. Returns None for non-text kinds or when extraction yields nothing.
-async fn inject_full_text(record: &SessionFileRecord) -> Option<String> {
+async fn inject_full_text(
+    record: &SessionFileRecord,
+    pdf: &crate::config::PdfConfig,
+) -> Option<String> {
     match record.kind.as_str() {
-        "pdf" | "docx" | "spreadsheet" | "text" | "markdown" | "code" => {}
+        "pdf" => return pdf_chunked_text(record, pdf).await,
+        "docx" | "spreadsheet" | "text" | "markdown" | "code" => {}
         _ => return None,
     }
     let bytes = tokio::fs::read(&record.absolute_path).await.ok()?;
@@ -1154,10 +1159,45 @@ async fn inject_full_text(record: &SessionFileRecord) -> Option<String> {
         crate::doc_convert::ConvertOutcome::Text(t) if !t.trim().is_empty() => {
             Some(bound_injected_text(&t))
         }
-        crate::doc_convert::ConvertOutcome::NeedsOcr if record.kind == "pdf" => {
-            pdf_ocr_text(record, &bytes).await
-        }
         _ => None,
+    }
+}
+
+/// Convert a PDF a chunk at a time and hand back what the model can read.
+///
+/// The stitched text also lands in the whole-document sidecar (`*.ocr.md`), so
+/// every caller that reads that file keeps working (spec §2.5).
+async fn pdf_chunked_text(
+    record: &SessionFileRecord,
+    pdf: &crate::config::PdfConfig,
+) -> Option<String> {
+    let bytes = tokio::fs::read(&record.absolute_path).await.ok()?;
+    let plan = crate::doc_convert::pdf_chunks::ChunkPlan::from(pdf);
+    match crate::doc_convert::pdf_chunks::convert(&bytes, &plan).await {
+        Ok(converted) if !converted.chunks.is_empty() => {
+            let stitched = converted.stitched();
+            if stitched.trim().is_empty() {
+                return None;
+            }
+            let _ = tokio::fs::write(ocr_sidecar_path(record), &stitched).await;
+            Some(bound_injected_text(&stitched))
+        }
+        Ok(_) => None,
+        Err(error) => {
+            // A PDF we cannot split (encrypted, unusual page tree) keeps the
+            // old whole-document behaviour instead of losing its text.
+            tracing::warn!(
+                file = %record.original_name,
+                %error,
+                "chunked PDF conversion failed; falling back to the whole document"
+            );
+            match crate::doc_convert::convert(&bytes, &record.original_name) {
+                crate::doc_convert::ConvertOutcome::Text(text) if !text.trim().is_empty() => {
+                    Some(bound_injected_text(&text))
+                }
+                _ => pdf_ocr_text(record, &bytes, pdf).await,
+            }
+        }
     }
 }
 
@@ -1167,7 +1207,11 @@ fn ocr_sidecar_path(record: &SessionFileRecord) -> std::path::PathBuf {
 
 /// OCR a scanned/image-only PDF via glmocr, caching the markdown in a sidecar so
 /// the same attachment is never OCR'd twice. None if glmocr is unreachable/empty.
-async fn pdf_ocr_text(record: &SessionFileRecord, bytes: &[u8]) -> Option<String> {
+async fn pdf_ocr_text(
+    record: &SessionFileRecord,
+    bytes: &[u8],
+    pdf: &crate::config::PdfConfig,
+) -> Option<String> {
     let sidecar = ocr_sidecar_path(record);
     if let Ok(cached) = tokio::fs::read_to_string(&sidecar).await {
         if !cached.trim().is_empty() {
@@ -1178,7 +1222,7 @@ async fn pdf_ocr_text(record: &SessionFileRecord, bytes: &[u8]) -> Option<String
         .await
         .ok()?;
     let result = tokio::time::timeout(
-        std::time::Duration::from_secs(25),
+        std::time::Duration::from_secs(pdf.per_chunk_timeout_secs.max(1)),
         crate::ocr_handlers::glmocr_parse(vec![url]),
     )
     .await;
@@ -2557,7 +2601,15 @@ mod tests {
         let body = "LINEA UNO ".repeat(60); // ~600 chars, well over the 400-char preview cap
         let id = write_test_attachment(base, session, "notas.md", "text/markdown", &body).await;
 
-        let note = attachment_context_note(base, session, None, &[id.clone()], true, true)
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id.clone()],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
             .await
             .unwrap()
             .expect("note");
@@ -2583,7 +2635,15 @@ mod tests {
         let session = "22222222-2222-4222-8222-222222222222";
         let id = write_test_attachment(base, session, "a.txt", "text/plain", "hello world").await;
 
-        let note = attachment_context_note(base, session, None, &[id.clone()], false, true)
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id.clone()],
+            false,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
             .await
             .unwrap()
             .expect("note");
@@ -2605,7 +2665,15 @@ mod tests {
         let session = "55555555-5555-4555-8555-555555555555";
         let id = write_test_attachment(base, session, "foto.png", "image/png", "png").await;
 
-        let note = attachment_context_note(base, session, None, &[id.clone()], false, false)
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id.clone()],
+            false,
+            false,
+            &crate::config::PdfConfig::default(),
+        )
             .await
             .unwrap()
             .expect("note");
@@ -2615,7 +2683,15 @@ mod tests {
             "an unconfigured tool must not appear anywhere in the note: {note}"
         );
         // …and the available path still guides it when the tool IS there.
-        let with_tool = attachment_context_note(base, session, None, &[id], false, true)
+        let with_tool = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id],
+            false,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
             .await
             .unwrap()
             .expect("note");
@@ -2634,7 +2710,15 @@ mod tests {
         let body: String = (0..500).map(|i| format!("linea-{i}\n")).collect();
         let id = write_test_attachment(base, session, "temario.md", "text/markdown", &body).await;
 
-        let note = attachment_context_note(base, session, None, &[id], true, true)
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
             .await
             .unwrap()
             .expect("note");
@@ -2658,7 +2742,15 @@ mod tests {
         let body = "x".repeat(20_000); // over the 12k cap
         let id = write_test_attachment(base, session, "big.txt", "text/plain", &body).await;
 
-        let note = attachment_context_note(base, session, None, &[id], true, true)
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
             .await
             .unwrap()
             .expect("note");
@@ -2670,6 +2762,111 @@ mod tests {
         assert!(
             note.contains("workspace_put_attachment"),
             "and how to get the rest: {note}"
+        );
+    }
+
+    /// A digital 120-page PDF reaches the model with a header per page range,
+    /// not as one undifferentiated wall: the headers are what make a page
+    /// window reachable later (spec §2.5 and §3).
+    #[tokio::test]
+    async fn a_pdf_is_injected_with_a_header_per_page_range() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "66666666-6666-4666-8666-666666666666";
+        let all_pages: Vec<u32> = (1..=120).collect();
+        let pdf_bytes = crate::doc_convert::test_support::pdf_with_text_pages(120, &all_pages);
+        let id = write_test_attachment_bytes(base, session, "manual.pdf", "application/pdf", &pdf_bytes)
+            .await;
+
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
+            .await
+            .unwrap()
+            .expect("note");
+
+        assert!(
+            note.contains("<!-- pages 1–50 -->"),
+            "first chunk header: {note}"
+        );
+        assert!(
+            note.contains("<!-- pages 51–100 -->"),
+            "second chunk header: {note}"
+        );
+        assert!(
+            note.contains("<!-- pages 101–120 -->"),
+            "last chunk header: {note}"
+        );
+    }
+
+    /// Only the chunks with no text layer reach the OCR, and each one is a chunk
+    /// (50 pages here), never the document: the 25 s whole-document deadline
+    /// becomes a deadline per chunk (spec §2.2).
+    #[tokio::test]
+    async fn only_the_chunks_without_text_reach_the_ocr() {
+        use crate::doc_convert::test_support::{FakeOcr, OcrCall, Reply};
+
+        let ocr = FakeOcr::start(std::sync::Arc::new(|call: &OcrCall| {
+            Reply::markdown(format!("OCR-TEXT-{}P", call.pages))
+        }))
+        .await;
+        assert!(
+            ocr.base_url.starts_with("http://127.0.0.1:"),
+            "the fake replaces glmocr: {}",
+            ocr.base_url
+        );
+
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "77777777-7777-4777-8777-777777777777";
+        // Pages 1-50 digital, 51-120 a scan. A half-scanned manual, which today
+        // gets its text pages inlined and the scanned half silently dropped.
+        let text_pages: Vec<u32> = (1..=50).collect();
+        let pdf_bytes = crate::doc_convert::test_support::pdf_with_text_pages(120, &text_pages);
+        let id = write_test_attachment_bytes(base, session, "half-scan.pdf", "application/pdf", &pdf_bytes)
+            .await;
+
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
+            .await
+            .unwrap()
+            .expect("note");
+
+        let calls = ocr.calls();
+        // Two chunks are converted at a time, so the calls finish in whatever
+        // order the OCR answers — what matters is which documents went out, and
+        // that the stitched text keeps page order (checked below).
+        let mut pages: Vec<usize> = calls.iter().map(|call| call.pages).collect();
+        pages.sort_unstable();
+        assert_eq!(
+            pages,
+            vec![20, 50],
+            "the OCR must see the two scanned chunks, not the whole document: {calls:?}"
+        );
+        assert!(
+            note.contains("OCR-TEXT-50P") && note.contains("OCR-TEXT-20P"),
+            "both scanned chunks are in the note: {note}"
+        );
+        assert!(
+            note.contains("Page 50"),
+            "the digital chunk is the text layer, not the OCR: {note}"
+        );
+        assert!(
+            !note.contains("OCR-TEXT-50P\nOCR-TEXT-20P"),
+            "sanity: chunks are stitched, not glued: {note}"
         );
     }
 
@@ -2709,7 +2906,15 @@ startxref
             .await
             .unwrap();
 
-        let note = attachment_context_note(base, session, None, &[id], true, true)
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
             .await
             .unwrap()
             .expect("note");
