@@ -29,6 +29,9 @@ export interface Project {
   hasAgent: boolean;
   agentName: string | null;
   agentCount: number;
+  /** Every agent of the project: the chat header says whose conversation it is
+   *  with this, instead of always showing the first one (DA3, task 2). */
+  agents?: { slug: string; name: string; description: string }[];
   sessions: ProjectSession[];
 }
 

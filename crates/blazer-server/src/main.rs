@@ -3781,6 +3781,19 @@ async fn handle_client_message(
             let current_project_root =
                 project_root_for_slug(&agentes::projects_root(&state), project.as_deref())
                     .or_else(current_project_root);
+            // The agent of a whole conversation, not of one message (P15). The
+            // web names the agent when it opens the chat and then stops sending
+            // it, so every turn after the first used to fall back to the
+            // project's default — or, with two specialists, to the generic
+            // prompt. The session's own record is what holds it.
+            let session_store_dir_for_agent =
+                sessions_dir_for_surface(&state.config, Some(resolved_surface));
+            let agent_slug = {
+                let recorded = session_id
+                    .as_deref()
+                    .and_then(|id| agentes::recorded_agent_slug(&session_store_dir_for_agent, id));
+                agentes::turn_agent_slug(agent_slug.as_deref(), recorded.as_deref())
+            };
             let project_agent = current_project_root
                 .as_ref()
                 .and_then(|p| agentes::load_project_agent_by_slug(p, agent_slug.as_deref()));
@@ -4035,14 +4048,16 @@ async fn handle_client_message(
                 // The web client often creates the session UUID before the first
                 // turn, so the server does not enter the "generated session id"
                 // branch above. Bind the resolved session id here as the common
-                // path so F5/reconnect still groups it under the project.
+                // path so F5/reconnect still groups it under the project — and
+                // record its agent, which is what makes P15's fix hold: the next
+                // turn reads it back from here when the message carries none.
                 let _ = blazer_core::update_session_index_in_dir(
                     &session_store_dir,
                     &session_id,
                     Some(&slug),
                     None,
                     None,
-                    None,
+                    agent_slug.as_deref(),
                 );
             }
             let session_worktree_dir = worktrees_root.join("sessions").join(&session_id);
