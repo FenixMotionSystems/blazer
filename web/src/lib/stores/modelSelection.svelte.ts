@@ -2,6 +2,7 @@ import { conn, isServerMode, persistConfig, probeServer, selectBackend, updateMo
 import { noteModelUsed } from '$lib/stores/modelFavorites.svelte';
 import { modelRefFor } from '$lib/modelSelection';
 import { pickSessionModelToApply } from '$lib/sessionModel';
+import { agentModelToApply } from '$lib/agentModel';
 import { app } from '$lib/stores/app.svelte';
 import { rememberSessionModelFor, rememberedSessionModel } from '$lib/stores/sessionModel.svelte';
 
@@ -51,8 +52,10 @@ export async function applyModelSelection(model: string, providerId?: string | n
 
 /**
  * Al abrir una sesión, pone el modelo con el que se habló en ella, si difiere del
- * seleccionado. Sin recuerdo, o si el proveedor ya no existe, deja la selección
- * como estaba. Nunca lanza: un fallo aquí no debe romper la apertura del chat.
+ * seleccionado. Sin recuerdo propio, el agente de esa conversación trae el suyo:
+ * abrir un chat con un agente pone la píldora en su modelo, y en cuanto la
+ * cambias ese cambio es el que manda para esa conversación (respuesta 1 del §5).
+ * Nunca lanza: un fallo aquí no debe romper la apertura del chat.
  */
 export async function restoreSessionModel(sessionId: string): Promise<void> {
   const server = isServerMode(conn.config);
@@ -60,12 +63,68 @@ export async function restoreSessionModel(sessionId: string): Promise<void> {
     ? { providerId: conn.backend?.activeProviderId, model: conn.backend?.activeModel }
     : { model: conn.config.model };
   const availableProviderIds = server && conn.backend ? conn.backend.providers.map((provider) => provider.id) : null;
-  const target = pickSessionModelToApply(rememberedSessionModel(sessionId), current, server, availableProviderIds);
+  const remembered = rememberedSessionModel(sessionId);
+  const target =
+    pickSessionModelToApply(remembered, current, server, availableProviderIds) ??
+    agentModelFor(sessionId, current);
   if (!target) return;
   try {
     await applyModelOnly(target.model, target.providerId);
   } catch (error) {
     console.warn('No se pudo restaurar el modelo de la sesión', sessionId, error);
+  }
+}
+
+/**
+ * El modelo que trae el agente de esta conversación, si la persona no ha elegido
+ * otro en ella. Devuelve null en un chat sin agente, con un agente que no
+ * recomienda modelo, o cuando la píldora ya está donde tiene que estar.
+ */
+function agentModelFor(
+  sessionId: string | null | undefined,
+  current: { providerId?: string | null; model?: string | null },
+): { model: string; providerId?: string } | null {
+  if (sessionId && rememberedSessionModel(sessionId)) return null;
+  const agentSlug =
+    (sessionId ? app.chatSessions.find((session) => session.id === sessionId)?.agentSlug : null) ??
+    app.pendingAgentSlug;
+  const project = app.projects.find(
+    (entry) =>
+      entry.slug ===
+      (app.activeProjectSlug ??
+        (sessionId ? app.chatSessions.find((session) => session.id === sessionId)?.projectSlug : null)),
+  );
+  return agentModelToApply({
+    agentSlug,
+    project,
+    providers: conn.backend?.providers ?? [],
+    hasOwnModel: Boolean(sessionId && rememberedSessionModel(sessionId)),
+    current,
+  });
+}
+
+/**
+ * Abrir un chat nuevo con un agente pone la píldora en su modelo, antes de que
+ * exista sesión: es el mismo camino que al abrir una vieja (DA3, tarea 3).
+ */
+export async function applyAgentModelForNewChat(agentSlug: string | null | undefined): Promise<void> {
+  const server = isServerMode(conn.config);
+  const current = server
+    ? { providerId: conn.backend?.activeProviderId, model: conn.backend?.activeModel }
+    : { model: conn.config.model };
+  const project = app.projects.find((entry) => entry.slug === app.activeProjectSlug);
+  const target = agentModelToApply({
+    agentSlug,
+    project,
+    providers: conn.backend?.providers ?? [],
+    hasOwnModel: false,
+    current,
+  });
+  if (!target) return;
+  try {
+    await applyModelOnly(target.model, target.providerId);
+  } catch (error) {
+    console.warn('No se pudo aplicar el modelo del agente', agentSlug, error);
   }
 }
 

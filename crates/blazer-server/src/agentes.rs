@@ -368,6 +368,10 @@ pub struct AgentSummary {
     pub slug: String,
     pub name: String,
     pub description: String,
+    /// The model the agent recommends, so the chat can put the pill on it when
+    /// the conversation is opened with this agent (P11, answer 1 of the design's
+    /// §5). Free text, as the file holds it: `provider/model` or a bare name.
+    pub recommended_model: Option<String>,
 }
 
 pub fn agents_dir(project_dir: &Path) -> PathBuf {
@@ -385,6 +389,7 @@ pub fn list_project_agents(project_dir: &Path) -> Vec<AgentSummary> {
             slug: DEFAULT_AGENT_SLUG.to_string(),
             name: def.name,
             description: def.description,
+            recommended_model: def.recommended_model,
         });
     }
     if let Ok(entries) = std::fs::read_dir(agents_dir(project_dir)) {
@@ -402,6 +407,7 @@ pub fn list_project_agents(project_dir: &Path) -> Vec<AgentSummary> {
                         slug: slug.to_string(),
                         name: def.name,
                         description: def.description,
+                        recommended_model: def.recommended_model,
                     });
                 }
             }
@@ -2252,5 +2258,47 @@ mod tests {
         );
         // Simulate the guard: empty name + empty prompt → skip
         assert!(def.name.trim().is_empty() && def.system_prompt.trim().is_empty());
+    }
+
+    /// DA3, task 3 (P11). The pill goes to the agent's model when the chat is
+    /// opened with it, and the pill is web-side: it can only do that if the
+    /// listing carries the name the agent recommends. It used to carry the name
+    /// and nothing else, so the only way to know the model was to open the
+    /// agent's file one by one.
+    #[test]
+    fn the_agent_listing_carries_the_model_each_agent_recommends() {
+        let dir = tempdir().unwrap();
+        let def = AgentDefinition {
+            name: "Traductor".into(),
+            description: "Traduce notas.".into(),
+            system_prompt: "You translate.".into(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: None,
+            recommended_model: Some("local/inkling".into()),
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+            generation: GenerationConfig::default(),
+        };
+        save_project_agent_by_slug(dir.path(), "traductor", &def).unwrap();
+        // And one that recommends nothing: an empty model must stay empty, not
+        // become the project's default and move the pill on its own.
+        let mut silent = def.clone();
+        silent.name = "Revisor".into();
+        silent.recommended_model = None;
+        save_project_agent_by_slug(dir.path(), "revisor", &silent).unwrap();
+
+        let listed = list_project_agents(dir.path());
+        let traductor = listed
+            .iter()
+            .find(|agent| agent.slug == "traductor")
+            .expect("the traductor");
+        let revisor = listed
+            .iter()
+            .find(|agent| agent.slug == "revisor")
+            .expect("the revisor");
+        assert_eq!(traductor.recommended_model.as_deref(), Some("local/inkling"));
+        assert_eq!(revisor.recommended_model, None);
     }
 }

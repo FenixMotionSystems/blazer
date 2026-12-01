@@ -29,6 +29,9 @@ export interface Project {
   hasAgent: boolean;
   agentName: string | null;
   agentCount: number;
+  /** Every agent of the project, with the model each one recommends: opening a
+   *  chat with one puts the pill on that model (DA3, task 3). */
+  agents?: { slug: string; name: string; description: string; recommendedModel?: string | null }[];
   sessions: ProjectSession[];
 }
 
