@@ -1,5 +1,5 @@
 //! Desktop notices: the TUI tells the person when it needs them or is done,
-//! but only when its window is not in front of them.
+//! but only when the session the news is about is not in front of them.
 //!
 //! Javiju's rule (15-11): an agent that finishes or needs something tells
 //! whoever drives it, through that one's channel. Someone looking at the TUI
@@ -125,11 +125,19 @@ pub(crate) fn deliver_native(notice: &DesktopNotice) {
 }
 
 impl crate::tui::App {
-    /// Queue a notice about `session_id` if the person is not looking at the
-    /// TUI. `body` says what happened; the title names the swarm member when
-    /// it is one, so «needs a permission» says whose.
+    /// Queue a notice about `session_id` if the person is not looking at that
+    /// session. `body` says what happened; the title names the swarm member
+    /// when it is one, so «needs a permission» says whose.
+    ///
+    /// Not looking means either the window lost focus, or the window has
+    /// focus but shows a different session: a background session's turn end
+    /// would otherwise sit unseen until the person switches back. Only the
+    /// session that is both on screen and focused stays silent.
     pub(super) fn queue_desktop_notice(&mut self, session_id: &str, body: String, urgent: bool) {
-        if self.terminal_focused || !enabled() {
+        if !enabled() {
+            return;
+        }
+        if self.terminal_focused && self.active_session_id.as_deref() == Some(session_id) {
             return;
         }
         let member = self
@@ -196,6 +204,47 @@ mod tests {
         app.terminal_focused = true;
         permission_request(&mut app, &sid);
         assert!(app.pending_desktop_notices.is_empty());
+    }
+
+    /// A session that is not the one on screen is a background session even
+    /// when the window has focus: its turn end would otherwise sit unseen
+    /// until the person switches back.
+    fn app_with_background_session() -> (App, String, String) {
+        let (mut app, active) = unfocused_app();
+        app.terminal_focused = true;
+        let background = "bg-1".to_string();
+        app.sessions.insert(
+            background.clone(),
+            crate::tui::session_state::TuiSessionState::new(background.clone()),
+        );
+        (app, active, background)
+    }
+
+    #[test]
+    fn a_background_sessions_turn_end_queues_a_notice_even_when_the_window_has_focus() {
+        let (mut app, _active, background) = app_with_background_session();
+        app.handle_session_agent_message(&background, turn_complete());
+        let notice = app.pending_desktop_notices.last().expect("a notice");
+        assert!(!notice.urgent);
+    }
+
+    #[test]
+    fn a_background_sessions_permission_queues_a_notice_even_when_the_window_has_focus() {
+        let (mut app, _active, background) = app_with_background_session();
+        permission_request(&mut app, &background);
+        let notice = app.pending_desktop_notices.first().expect("a notice");
+        assert!(notice.urgent);
+    }
+
+    #[test]
+    fn a_background_session_still_queues_when_the_window_has_no_focus() {
+        let (mut app, _active, background) = app_with_background_session();
+        app.terminal_focused = false;
+        app.handle_session_agent_message(&background, turn_complete());
+        assert!(
+            !app.pending_desktop_notices.is_empty(),
+            "unfocused, as today"
+        );
     }
 
     #[test]
