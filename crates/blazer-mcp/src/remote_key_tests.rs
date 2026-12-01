@@ -207,3 +207,93 @@ fn the_saved_config_holds_the_variable_name_and_not_the_key() {
         Some(format!("Bearer {KEY_VALUE}").as_str())
     );
 }
+
+/// The other place a remote server's key hides: inside its URL. A URL from a
+/// dashboard often reads `...?api_key=…` or `https://user:key@host/…`, and both
+/// reached the logs and the errors whole.
+mod a_key_written_into_the_url {
+    use super::*;
+    use crate::types::mask_url;
+
+    const IN_THE_QUERY: &str = "https://mcp.example.com/mcp?api_key=s3cret-value-that-must-not-travel&x=1";
+    const IN_THE_USERINFO: &str =
+        "https://someone:s3cret-value-that-must-not-travel@mcp.example.com/mcp";
+
+    #[test]
+    fn a_query_value_is_masked_and_its_name_kept() {
+        let masked = mask_url(IN_THE_QUERY);
+        assert!(!masked.contains(KEY_VALUE), "{masked}");
+        assert_eq!(
+            masked,
+            "https://mcp.example.com/mcp?api_key=***&x=***"
+        );
+    }
+
+    #[test]
+    fn the_password_between_user_and_host_is_masked() {
+        let masked = mask_url(IN_THE_USERINFO);
+        assert!(!masked.contains(KEY_VALUE), "{masked}");
+        assert_eq!(masked, "https://someone:***@mcp.example.com/mcp");
+    }
+
+    /// A bare userinfo may be the token itself: nothing there is worth keeping.
+    #[test]
+    fn a_bare_userinfo_is_masked_whole() {
+        let masked = mask_url("https://s3cret-value-that-must-not-travel@mcp.example.com/mcp");
+        assert!(!masked.contains(KEY_VALUE), "{masked}");
+        assert_eq!(masked, "https://***@mcp.example.com/mcp");
+    }
+
+    #[test]
+    fn a_url_with_no_secret_is_left_as_it_is() {
+        assert_eq!(
+            mask_url("https://mcp.example.com/mcp"),
+            "https://mcp.example.com/mcp"
+        );
+    }
+
+    /// The log line the manager prints when it connects.
+    #[test]
+    fn a_logged_config_masks_the_url_it_carries() {
+        let config = McpServerConfig {
+            url: Some(IN_THE_QUERY.to_string()),
+            ..remote_reading_its_key_from("http://127.0.0.1:1/mcp", "BLAZER_TEST_NONE")
+        };
+        let printed = format!("{config:?}");
+        assert!(!printed.contains(KEY_VALUE), "a logged config printed the key: {printed}");
+        assert!(printed.contains("api_key=***"), "{printed}");
+    }
+
+    /// And the errors: a server that cannot be reached says which one, without
+    /// handing the key to whoever reads the log.
+    #[tokio::test]
+    async fn a_failed_connection_does_not_write_the_key_into_its_error() {
+        let config = McpServerConfig {
+            name: "private".to_string(),
+            server_type: "http".to_string(),
+            url: Some(
+                "http://127.0.0.1:1/mcp?api_key=s3cret-value-that-must-not-travel".to_string(),
+            ),
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            bearer_token_env: None,
+            tool_timeout_secs: None,
+        };
+        let error = match McpClient::connect_http(&expand_server_config(&config)).await {
+            Ok(_) => panic!("nothing listens on port 1"),
+            Err(error) => error,
+        };
+
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains(KEY_VALUE),
+            "the error carries the key: {message}"
+        );
+        assert!(
+            message.contains("api_key=***"),
+            "the error says which server: {message}"
+        );
+    }
+}
