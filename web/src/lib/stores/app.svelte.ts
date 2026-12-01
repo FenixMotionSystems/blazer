@@ -13,7 +13,7 @@ import { rememberTemporaryChat } from '$lib/temporaryChatResume';
 import { coderJobsFromApi } from '$lib/coderJobs';
 import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
 import { jobToOpenOnRefresh } from '$lib/coderView';
-import { CODER_LAUNCH_TIMEOUT_MS, launchIsStale } from '$lib/coderLaunch';
+import { armCoderLaunchDeadline } from '$lib/coderLaunch';
 
 export type Locale = 'es' | 'en';
 
@@ -1024,14 +1024,12 @@ export function startCoderLaunch(form: NonNullable<typeof app.pendingCoderForm>)
   app.coderLaunchError = null;
   // A launch that is never answered is not a launch in progress: the frame is
   // dropped when the socket is down, and nothing else would ever end the wait.
-  const startedAt = Date.now();
+  // The timer is the whole authority on it (see `armCoderLaunchDeadline`).
   clearCoderLaunchTimer();
-  coderLaunchTimer = setTimeout(() => {
+  coderLaunchTimer = armCoderLaunchDeadline(app, () => {
     coderLaunchTimer = null;
-    if (!app.coderLaunching) return;
-    if (!launchIsStale(startedAt, Date.now())) return;
-    failCoderLaunch(copyFor(app.locale).coderLaunchNoAnswer);
-  }, CODER_LAUNCH_TIMEOUT_MS);
+    return copyFor(app.locale).coderLaunchNoAnswer;
+  });
 }
 
 // The launch was refused. The form keeps the message next to its button: the

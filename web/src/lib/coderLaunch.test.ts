@@ -1,5 +1,10 @@
-import { describe, expect, test } from 'bun:test';
-import { coderLaunchErrorGoesToForm, CODER_LAUNCH_TIMEOUT_MS, launchIsStale } from './coderLaunch';
+import { describe, expect, jest, test } from 'bun:test';
+import {
+  armCoderLaunchDeadline,
+  coderLaunchErrorGoesToForm,
+  CODER_LAUNCH_TIMEOUT_MS,
+  type CoderLaunchWait,
+} from './coderLaunch';
 
 // A launch is asked for by the Coder form, not by the chat: the session is a
 // draft id no conversation owns. The server tags its refusal with that session
@@ -65,16 +70,70 @@ describe('a launch nobody answers does not keep the button busy', () => {
   // 2026-12-01: launching with the connection down left the button on
   // "Lanzando…" until the page was reloaded — the send is dropped by the
   // socket (`sendSocketMessage` does not queue a launch) and nothing gave up.
-  test('the form gives up after the wait, not before', () => {
-    expect(launchIsStale(1_000, 1_000 + CODER_LAUNCH_TIMEOUT_MS - 1)).toBe(false);
-    expect(launchIsStale(1_000, 1_000 + CODER_LAUNCH_TIMEOUT_MS)).toBe(true);
-    expect(launchIsStale(1_000, 1_000 + 10 * CODER_LAUNCH_TIMEOUT_MS)).toBe(true);
-  });
-
   // Long enough for a server that is thinking, short enough that the person is
   // still looking at the form when the button comes back.
   test('the deadline is seconds, not a blink and not a coffee', () => {
     expect(CODER_LAUNCH_TIMEOUT_MS).toBeGreaterThanOrEqual(5_000);
     expect(CODER_LAUNCH_TIMEOUT_MS).toBeLessThanOrEqual(30_000);
+  });
+});
+
+// 2026-12-01, second pass: the deadline was compared with the system clock as
+// well as timed. A clock that steps back (NTP, a laptop waking up, a VM) made
+// the comparison false for ever, and nothing else ever tried: the button said
+// "Lanzando…" with no way out. The timer is the only authority now.
+describe('the launch deadline, as the button and the error see it', () => {
+  const nobodyAnswered = () => 'Nadie contestó al lanzamiento.';
+
+  function waiting(overrides: Partial<CoderLaunchWait> = {}): CoderLaunchWait {
+    return { coderLaunching: true, coderLaunchError: null, pendingCoderForm: { prompt: 'x' }, ...overrides };
+  }
+
+  test('the button comes back and the reason is shown, with no answer', () => {
+    jest.useFakeTimers();
+    const wait = waiting();
+    armCoderLaunchDeadline(wait, nobodyAnswered);
+    // Still launching: the button is busy and no reason is painted.
+    expect(wait.coderLaunching).toBe(true);
+    expect(wait.coderLaunchError).toBeNull();
+
+    jest.advanceTimersByTime(CODER_LAUNCH_TIMEOUT_MS);
+
+    expect(wait.coderLaunching).toBe(false);
+    expect(wait.coderLaunchError).toBe('Nadie contestó al lanzamiento.');
+    expect(wait.pendingCoderForm).toBeNull();
+    jest.useRealTimers();
+  });
+
+  test('a clock that steps back does not leave the form waiting for ever', () => {
+    jest.useFakeTimers();
+    const wait = waiting();
+    // The machine's clock steps back an hour while the launch is in flight.
+    // (Bun's fake timers do not move `Date.now`, so the clock is the spy.)
+    let clock = 1_000_000;
+    const spy = jest.spyOn(Date, 'now').mockImplementation(() => clock);
+    armCoderLaunchDeadline(wait, nobodyAnswered);
+    clock -= 60 * 60_000;
+
+    jest.advanceTimersByTime(CODER_LAUNCH_TIMEOUT_MS);
+
+    expect(wait.coderLaunching).toBe(false);
+    expect(wait.coderLaunchError).toBe('Nadie contestó al lanzamiento.');
+    spy.mockRestore();
+    jest.useRealTimers();
+  });
+
+  test('an answer that arrived first is not overwritten by the deadline', () => {
+    jest.useFakeTimers();
+    const wait = waiting();
+    armCoderLaunchDeadline(wait, nobodyAnswered);
+    // `settleCoderLaunch` / `failCoderLaunch` already ended the wait.
+    wait.coderLaunching = false;
+    wait.coderLaunchError = null;
+
+    jest.advanceTimersByTime(CODER_LAUNCH_TIMEOUT_MS);
+
+    expect(wait.coderLaunchError).toBeNull();
+    jest.useRealTimers();
   });
 });
