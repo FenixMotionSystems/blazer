@@ -42,6 +42,8 @@ fn script_config(name: &str, script: String) -> (String, McpServerConfig) {
             command: Some("sh".to_string()),
             args: vec!["-c".to_string(), script],
             env: HashMap::new(),
+            headers: std::collections::HashMap::new(),
+            bearer_token_env: None,
             tool_timeout_secs: None,
         },
     )
@@ -475,6 +477,8 @@ async fn a_remote_that_goes_quiet_is_lost_and_then_recovered() {
         command: None,
         args: vec![],
         env: HashMap::new(),
+        headers: std::collections::HashMap::new(),
+        bearer_token_env: None,
         tool_timeout_secs: None,
     };
     let mgr = McpConnectionManager::with_limits(

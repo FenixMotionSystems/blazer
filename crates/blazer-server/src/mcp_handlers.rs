@@ -286,6 +286,8 @@ pub(crate) async fn mcp_config_upsert_handler(
             command,
             args: request.args.unwrap_or_default(),
             env: request.env.unwrap_or_default(),
+            headers: std::collections::HashMap::new(),
+            bearer_token_env: None,
             tool_timeout_secs,
         },
     );
