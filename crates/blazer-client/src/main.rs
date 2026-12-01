@@ -189,17 +189,10 @@ async fn main() -> Result<()> {
         .unwrap_or_else(std::env::temp_dir)
         .join(".blazer")
         .join("tui.log");
-    if let Some(parent) = log_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     // Debug-level logging grows without bound (488MB observed); keep at most
-    // one ~10MB previous generation.
-    logrotate::rotate_if_large(&log_path, 10 * 1024 * 1024);
-    if let Ok(log_file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-    {
+    // one ~10MB previous generation, rotated on the way in AND as the session
+    // writes — see `logrotate`.
+    if let Ok(log_file) = logrotate::RotatingLogWriter::open(&log_path, 10 * 1024 * 1024) {
         // Default to "debug" so logs appear without needing RUST_LOG set, but
         // with the loud dependencies pulled down to warn — see log_filter for
         // the measurements. Override the lot with RUST_LOG.
@@ -208,7 +201,7 @@ async fn main() -> Result<()> {
         tracing_subscriber::registry()
             .with(
                 fmt::layer()
-                    .with_writer(std::sync::Mutex::new(log_file))
+                    .with_writer(log_file)
                     .with_ansi(false),
             )
             .with(filter)
