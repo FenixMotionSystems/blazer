@@ -862,7 +862,7 @@ impl ToolType {
             Self::ProposePlan => "Put the research plan you just wrote in front of the user for approval, and wait for their verdict",
             Self::MemoryIndex => "Build a JSON index of memory files with section headers and line ranges for a scope",
             Self::MemoryRead => "Read a memory file, optionally scoped to a specific section by header text",
-            Self::MemorySave => "Write or update a markdown file in a memory scope. Choose the scope by who the fact is for: user (this person, every project), project (this repository, committed), local (this project on this machine, not committed), workspace (this project on this host), platform (this Blazer install), global (every surface and project). Save durable facts, decisions and preferences — not transient state or anything re-derivable from the code. Run memory_index first and update an existing file rather than writing a near-duplicate",
+            Self::MemorySave => "Write or update a markdown file in a memory scope. Choose the scope by who the fact is for: project (this project's notes, kept in ~/.blazer/workspaces/<project>/memory/, never inside the repository), platform (this Blazer install's preferences), global (notes that belong to every project). Save durable facts, decisions and preferences — not transient state or anything re-derivable from the code. Run memory_index first and update an existing file rather than writing a near-duplicate",
             Self::SkillIndex => "Build an index of available skills in a given scope",
             Self::SkillRead => "Read the full contents of a skill by name",
             Self::SkillWrite => "Write or overwrite a skill procedural markdown file",
@@ -4721,6 +4721,23 @@ mod tests {
             path.contains("root of each memory folder") && path.contains("subfolder"),
             "a subpath has to say it stays out of the prompt index: {path}"
         );
+    }
+
+    /// The text the model reads for `memory_save` is the tool's `description`,
+    /// and it must teach the same three levels as the schema: global, platform,
+    /// project. The old six names (user, local, workspace, ...) are not offered.
+    #[test]
+    fn memory_save_description_teaches_only_the_three_levels() {
+        let desc = ToolType::MemorySave.description();
+        for needle in ["global (", "platform (", "project ("] {
+            assert!(desc.contains(needle), "description lacks {needle:?}: {desc}");
+        }
+        for old in ["user (", "local (", "workspace (", "committed"] {
+            assert!(
+                !desc.contains(old),
+                "description still teaches an old scope {old:?}: {desc}"
+            );
+        }
     }
 
     #[test]
