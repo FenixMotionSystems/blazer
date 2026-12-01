@@ -682,24 +682,27 @@ async fn run_coder_job_pipeline(
     }
 
     // The pipeline must not finish while the agent can still be woken by a
-    // child, so the agent task says when it is truly done.
-    let (agent_done_tx, mut agent_done_rx) = tokio::sync::oneshot::channel::<()>();
+    // child, so the agent task says when it is truly done — and says so when
+    // it never got started, so the job can end in error instead of "done".
+    let (agent_done_tx, mut agent_done_rx) = tokio::sync::oneshot::channel::<AgentReport>();
     tokio::spawn(async move {
-        match builder.build(agent_tx) {
+        let report = match builder.build(agent_tx) {
             Ok(mut agent) => {
                 let context = format!("[Autonomous task on {} branch {}]\n{}\n\nThe repo is already cloned at {repo} and you are on branch {branch}. Read and edit files DIRECTLY with your normal file tools (read_file/edit_file/write_file/list_dir/grep) using paths under {repo} — they work on the repo, do NOT copy it to scratch. Use bash (it runs in the same sandbox) for shell things like running `cargo test` (cd into {repo} first). When done, FINISH by: commit your changes, `git push -u origin {branch}`, and open a pull request with `gh pr create` (clear title + detailed body of what you changed and how you verified it). Auth for git and gh is already set up.", repo_c2, agent_branch_c2, prompt_c2, repo = repo_dir_clone.display(), branch = agent_branch_c2);
-                if let Err(e) = agent.run_autonomous_loop(context).await {
-                    warn!("Agent loop failed: {}", e);
-                } else if let Err(e) = agent.serve_wakes_until_settled().await {
-                    // Sub-agents still working (or results waiting) after the
-                    // first turn: wake this agent for each, instead of leaving
-                    // their reports unread until someone types.
-                    warn!("Agent wake loop failed: {}", e);
+                match agent.run_autonomous_loop(context).await {
+                    Ok(()) => match agent.serve_wakes_until_settled().await {
+                        // Sub-agents still working (or results waiting) after
+                        // the first turn: wake this agent for each, instead of
+                        // leaving their reports unread until someone types.
+                        Ok(()) => AgentReport::Finished,
+                        Err(e) => AgentReport::Failed(format!("Agent wake loop failed: {e}")),
+                    },
+                    Err(e) => AgentReport::Failed(format!("Agent loop failed: {e}")),
                 }
             }
-            Err(e) => warn!("Failed to build agent: {}", e),
-        }
-        let _ = agent_done_tx.send(());
+            Err(e) => AgentReport::Failed(format!("Failed to build agent: {e}")),
+        };
+        let _ = agent_done_tx.send(report);
     });
 
     // Drain agent events and broadcast progress, waiting for completion.
@@ -725,6 +728,7 @@ async fn run_coder_job_pipeline(
         buf.clear();
     };
     let mut agent_done = false;
+    let mut agent_report: Option<AgentReport> = None;
     loop {
         let msg = if agent_done {
             // Everything the agent sent before finishing is already queued.
@@ -738,7 +742,10 @@ async fn run_coder_job_pipeline(
                     Some(msg) => msg,
                     None => break,
                 },
-                _ = &mut agent_done_rx => {
+                report = &mut agent_done_rx => {
+                    // `Err` means the task died without reporting (a panic);
+                    // the job keeps the old "done, no PR" ending for now.
+                    agent_report = report.ok();
                     agent_done = true;
                     continue;
                 }
@@ -858,6 +865,20 @@ async fn run_coder_job_pipeline(
         return Ok(());
     }
 
+    // The agent never got built, or its loop fell over. Nothing was proposed
+    // because nothing ran: the job ends in `Error` with the reason instead of
+    // going on to look for a PR the agent could not have opened
+    // (2026-11-30, §4.1 step 7).
+    if let Some(AgentReport::Failed(message)) = agent_report {
+        warn!("Coder job {} failed: {message}", job_id);
+        record_agent_failure(&state.coder_manager, &job_id, &message).await;
+        if let Err(e) = state.coder_manager.persist_snapshot().await {
+            warn!("failed to persist coder job {} error state: {e}", job_id);
+        }
+        let _ = progress_tx.send(format!("[ERROR] {message}"));
+        return Ok(());
+    }
+
     // The AGENT owns git now: inside the jail it commits, pushes, and opens the PR
     // itself with `gh pr create` (a richer, agent-authored PR than a templated one).
     // The pipeline no longer runs git — that double-handling is exactly what produced
@@ -923,6 +944,42 @@ async fn run_coder_job_pipeline(
         let _ = progress_tx.send(no_pr_message(commits_ahead));
     }
     Ok(())
+}
+
+/// What the agent task reports back when it stops.
+///
+/// It used to report nothing (a bare `()`), so a build failure or a loop that
+/// fell over lived only in the log: the pipeline went on to look for a PR and
+/// ended the job as `Done { pr_url: None }`, which reads as a job that worked
+/// (2026-11-30, §4.1 step 7).
+#[derive(Debug)]
+enum AgentReport {
+    /// The loop reached its end and its sub-agents settled.
+    Finished,
+    /// The agent never got built, or its loop/wake loop failed, with the reason.
+    Failed(String),
+}
+
+/// The job's terminal state when the agent task reports a failure: `Error`
+/// with the reason, the feed released, and nothing left to wait on.
+///
+/// Returns whether there was a job to record it on.
+async fn record_agent_failure(manager: &CoderManager, job_id: &str, message: &str) -> bool {
+    let mut jobs = manager.jobs.write().await;
+    match jobs.get_mut(job_id) {
+        Some(job) => {
+            job.status = CoderJobStatus::Error {
+                message: message.to_string(),
+            };
+            // A job that failed is not waiting for an answer any more.
+            job.pending_question = None;
+            // Let the broadcast channel close: the WS forwarder only flips the
+            // tab out of "running" on RecvError::Closed.
+            job.progress_tx = None;
+            true
+        }
+        None => false,
+    }
 }
 
 /// What the pipeline does when the agent stops to ask.
@@ -1337,6 +1394,51 @@ mod tests {
         let result = manager.delete_job("job-run").await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Cancel"));
+    }
+
+    /// 2026-11-30, §4.1 step 7: an agent that never got built — or whose loop
+    /// fell over — only reached the server log, and the pipeline went on to
+    /// look for a PR an agent that never ran could not have opened. The job
+    /// ended as "done, no PR", which reads as a job that worked. It has to end
+    /// as `Error`, carrying the reason.
+    #[tokio::test]
+    async fn an_agent_that_never_builds_ends_the_job_in_error_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CoderManager::new(dir.path().join("coder_jobs").join("index.json"));
+        let (tx, mut rx) = broadcast::channel::<String>(8);
+        manager
+            .jobs
+            .write()
+            .await
+            .insert("job-1".into(), sample_job(tx.clone()));
+        drop(tx); // the job's own sender is the last one
+
+        let recorded =
+            record_agent_failure(&manager, "job-1", "Failed to build agent: no main provider")
+                .await;
+
+        assert!(recorded, "there was a job to record it on");
+        let jobs = manager.jobs.read().await;
+        let job = jobs.get("job-1").expect("the job is kept");
+        match &job.status {
+            CoderJobStatus::Error { message } => assert!(
+                message.contains("no main provider"),
+                "the reason travels with the failure: {message}"
+            ),
+            other => panic!("a failed start is an error, not {other:?}"),
+        }
+        assert_eq!(
+            job.pending_question, None,
+            "an agent that never ran waits for no answer"
+        );
+        drop(jobs);
+
+        // The WS forwarder only flips the tab out of "running" when the feed
+        // closes, so the failure must let go of the job's own sender.
+        assert!(matches!(
+            rx.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ));
     }
 }
 
