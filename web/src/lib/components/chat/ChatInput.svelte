@@ -8,7 +8,7 @@
   import ModelChip          from '$lib/components/chat/ModelChip.svelte';
   import { design } from '$lib/stores/design.svelte';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
-  import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
+  import { requestCompact, sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
   import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat } from '$lib/stores/app.svelte';
   import { conn, serverAssetUrl, serverFetch, effectiveServerUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, selectBackend } from '$lib/stores/connection.svelte';
   import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
@@ -494,6 +494,7 @@
         // the server that served this page), which is the right default.
         persistConfig();
       },
+      compactSession: () => requestCompact(),
       newChat: () => startNewChat(),
       isBusy: () => app.isGenerating,
     };
@@ -541,7 +542,10 @@
       const result = await runSlash(text.trim(), slashDeps(), app.locale);
       if (result.kind !== 'passthrough') {
         if (result.kind === 'answer') pushSystemNote(result.text, text.trim());
-        else openModelModal();
+        else if (result.kind === 'compact') {
+          // Nothing to paint: the server answers with `compacting` and then
+          // `compacted`, which the transcript already knows how to show.
+        } else openModelModal();
         // Only the command text goes: attachments waiting in the composer stay.
         text = '';
         if (taEl) taEl.style.height = 'auto';

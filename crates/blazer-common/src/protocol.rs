@@ -128,6 +128,14 @@ pub enum ClientMessage {
         /// the message; the client re-sends it on every message.
         #[serde(default)]
         deep_research: Option<bool>,
+        /// `/compact` for THIS message: not a turn. The server builds the same
+        /// agent a turn would (the session's own provider and model, or the
+        /// compaction slot when one is declared) and runs the manual compaction
+        /// on it instead of calling the model with a prompt, so `content` is
+        /// ignored and nothing is written as a user message. The frames are the
+        /// ordinary `compacting` and `compacted` ones.
+        #[serde(default)]
+        compact: bool,
     },
 
     /// Inject a user message into an already-running agent session.
@@ -1162,6 +1170,7 @@ mod tests {
             agent_slug: None,
             reasoning_effort: None,
             deep_research: Some(true),
+            compact: false,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["deep_research"], true);
@@ -1171,6 +1180,24 @@ mod tests {
                 assert_eq!(deep_research, Some(true));
             }
             other => panic!("expected Message, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn message_compact_flag_roundtrips_and_defaults_to_false() {
+        // `/compact` rides on a message with a flag: the web has no other way
+        // to ask for a compaction, and a client that never heard of it sends
+        // nothing — which must parse as "a turn", not an error.
+        let json = r#"{"type":"message","content":"/compact","session_id":"s1","ephemeral":false,"builder_mode":false,"compact":true}"#;
+        let back: ClientMessage = serde_json::from_str(json).unwrap();
+        match back {
+            ClientMessage::Message { compact, .. } => assert!(compact),
+            other => panic!("expected Message, got {other:?}"),
+        }
+        let plain = r#"{"type":"message","content":"hola","session_id":"s1","ephemeral":false,"builder_mode":false}"#;
+        match serde_json::from_str(plain).unwrap() {
+            ClientMessage::Message { compact, .. } => assert!(!compact),
+            other => panic!("expected Message, got {other:?}"),
         }
     }
 

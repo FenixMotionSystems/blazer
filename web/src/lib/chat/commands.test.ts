@@ -14,6 +14,7 @@ function deps(overrides: Partial<SlashDeps> = {}): SlashDeps & { calls: string[]
     currentEffort: () => '',
     setEffort: async (v) => void calls.push(`setEffort(${v})`),
     setConnectionMode: (m) => void calls.push(`setConnectionMode(${m})`),
+    compactSession: () => void calls.push('compactSession'),
     newChat: () => void calls.push('newChat'),
     isBusy: () => false,
     ...overrides,
@@ -166,5 +167,27 @@ describe('runSlash', () => {
   test('a plain message is passthrough', async () => {
     const r = await runSlash('explica el IRS2092', deps());
     expect(r.kind).toBe('passthrough');
+  });
+});
+
+describe('runSlash /compact', () => {
+  test('compact asks the server to compact this chat, and says nothing to the model', async () => {
+    const d = deps();
+    const r = await runSlash('/compact', d);
+    expect(r.kind).toBe('compact');
+    expect(d.calls).toEqual(['compactSession']);
+  });
+
+  test('direct mode has no session on a server to compact', async () => {
+    const d = deps({ isServerMode: () => false });
+    const r = await runSlash('/compact', d);
+    expect(r.kind).toBe('answer');
+    expect((r as { text: string }).text).toContain('servidor');
+    expect(d.calls).toEqual([]);
+  });
+
+  test('help names /compact', async () => {
+    const text = ((await runSlash('/help', deps())) as { text: string }).text;
+    expect(text).toContain('/compact');
   });
 });

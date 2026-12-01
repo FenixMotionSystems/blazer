@@ -15,6 +15,9 @@ import type { Locale } from '$lib/stores/app.svelte';
 
 export type SlashResult =
   | { kind: 'answer'; text: string }
+  /** `/compact`: an order to the server, not a turn. No message enters the
+   *  transcript; the server answers with `compacting` and `compacted`. */
+  | { kind: 'compact' }
   | { kind: 'open-model' }
   | { kind: 'passthrough' };
 
@@ -33,6 +36,8 @@ export interface SlashDeps {
   /** '' clears the level (auto). Server mode only. */
   setEffort(value: string): Promise<void>;
   setConnectionMode(mode: 'direct' | 'server'): void;
+  /** Ask the server to compact this chat with the session's own model. */
+  compactSession(): void;
   newChat(): void;
   isBusy(): boolean;
 }
@@ -54,6 +59,7 @@ const T = {
       '/model <modelo> — cambiar de modelo (siguiente turno); sin nombre abre el selector',
       '/effort <none|minimal|low|medium|high|xhigh|max|auto> — esfuerzo de razonamiento; cada modelo admite los suyos',
       '/provider <id> — cambiar de proveedor (modo server); sin id abre el selector',
+      '/compact — compactar esta conversación con el modelo de la sesión',
       '/server | /direct — modo de conexión',
       '/clear, /new — chat nuevo',
       '/help — esto',
@@ -68,6 +74,7 @@ const T = {
     providerUsage: 'Uso: /provider <id>  (sin argumento abre el selector)',
     providerDirect: 'En modo directo no hay proveedor del server que cambiar.',
     modeOk: (m: string) => `Modo de conexión: ${m}`,
+    compactDirect: 'Compactar es cosa del servidor: en modo directo no hay sesión que compactar.',
     newChat: 'Chat nuevo listo.',
     unknown: (c: string) => `Comando desconocido: ${c}  —  /help lista los que hay.`,
   },
@@ -77,6 +84,7 @@ const T = {
       '/model <model> — switch model (next turn); with no name it opens the picker',
       '/effort <none|minimal|low|medium|high|xhigh|max|auto> — reasoning effort; each model takes its own',
       '/provider <id> — switch provider (server mode); with no id it opens the picker',
+      '/compact — compact this conversation with the session\'s model',
       '/server | /direct — connection mode',
       '/clear, /new — new chat',
       '/help — this',
@@ -91,6 +99,7 @@ const T = {
     providerUsage: 'Usage: /provider <id>  (no argument opens the picker)',
     providerDirect: 'Direct mode has no server provider to switch.',
     modeOk: (m: string) => `Connection mode: ${m}`,
+    compactDirect: 'Compacting is the server\'s job: direct mode has no session to compact.',
     newChat: 'New chat ready.',
     unknown: (c: string) => `Unknown command: ${c}  —  /help lists what exists.`,
   },
@@ -164,6 +173,13 @@ export async function runSlash(
       await deps.setServerProvider(provider);
       return answer(whenBusy(t.providerOk(provider)));
     }
+
+    // `/compact` does not answer here: it asks the server, which owns the
+    // transcript, and the `compacting`/`compacted` frames are the answer.
+    case '/compact':
+      if (!deps.isServerMode()) return answer(t.compactDirect);
+      deps.compactSession();
+      return { kind: 'compact' };
 
     case '/server':
       deps.setConnectionMode('server');
