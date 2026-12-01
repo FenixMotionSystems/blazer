@@ -9,6 +9,7 @@ use axum::{
 use std::net::SocketAddr;
 
 mod api;
+mod cgroup;
 mod clone;
 mod exec;
 mod profiles;
