@@ -467,7 +467,10 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
                 }
             }
             if let Some(idx) = build_scope(ws_dir) {
-                result.insert("workspace".into(), serde_json::to_value(idx)?);
+                // The level is called `project` now, and `all` is the answer a
+                // model reads to learn the names. `workspace` still answers when
+                // a session asks for it by that name.
+                result.insert("project".into(), serde_json::to_value(idx)?);
             }
             if let Some(idx) = build_scope(plat_dir) {
                 result.insert("platform".into(), serde_json::to_value(idx)?);
@@ -533,7 +536,9 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
             }
         }
         other => bail!(
-            "unknown scope '{}', use: workspace | platform | global | user | project | local | project_config | all",
+            // Three levels are what a model is taught; the older local names
+            // still answer when a session asks for them.
+            "unknown scope '{}', use: global | platform | project",
             other
         ),
     }
@@ -851,9 +856,7 @@ fn is_remote_scope(scope: &str, remote: &Option<RemoteMemory>) -> bool {
 
 pub async fn memory_save(args: &Value, manifest: Option<&str>) -> Result<String> {
     let scope = args.get("scope").and_then(|s| s.as_str()).ok_or_else(|| {
-        anyhow::anyhow!(
-            "missing 'scope' argument (workspace | platform | global | user | project | local)"
-        )
+        anyhow::anyhow!("missing 'scope' argument (global | platform | project)")
     })?;
 
     let rel_path = args
@@ -1540,5 +1543,125 @@ mod project_scope_tests {
     fn a_project_scope_without_a_project_is_an_error_not_a_guess() {
         assert!(project_memory_dir(None, None).is_err());
         assert!(local_scope_dir("project", None).is_err(), "never a repo path");
+    }
+
+    // ---- the three levels, and the old names out of the way (lote 15) ----
+
+    /// A manifest naming each of the three folders, the way a local runtime
+    /// builds it.
+    fn manifest_of_three_levels(workspace: &Path, platform: &Path, global: &Path) -> String {
+        serde_json::json!({
+            "memory": {
+                "workspace": workspace.display().to_string(),
+                "platform": platform.display().to_string(),
+                "global": global.display().to_string(),
+            }
+        })
+        .to_string()
+    }
+
+    fn a_note_in(dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), format!("# {name}\n\nAlgo.\n")).unwrap();
+    }
+
+    /// `all` is what the model asks for by default, so it is the answer that
+    /// teaches the names. It said `workspace`, the old name of the level the
+    /// instructions call `project` (2026-12-01).
+    #[tokio::test]
+    async fn memory_index_all_names_the_three_levels_as_they_are_taught() {
+        // A plain tempdir: the manifest names every folder, so nothing here has
+        // to touch `HOME` (and steal it from a test running at once).
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().join("memo");
+        let (workspace, platform, global) = (
+            dir.join("workspace"),
+            dir.join("platform"),
+            dir.join("global"),
+        );
+        a_note_in(&workspace, "del-proyecto.md");
+        a_note_in(&platform, "de-la-instalacion.md");
+        a_note_in(&global, "de-todas.md");
+
+        let manifest = manifest_of_three_levels(&workspace, &platform, &global);
+        let out = memory_index(&serde_json::json!({ "scope": "all" }), Some(&manifest))
+            .await
+            .expect("memory_index should succeed");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        assert!(
+            v.get("project").is_some(),
+            "the project's own notes have to answer to their level: {out}"
+        );
+        assert!(
+            v.get("workspace").is_none(),
+            "the old name is still a section of its own: {out}"
+        );
+        assert!(v.get("platform").is_some(), "{out}");
+        assert!(v.get("global").is_some(), "{out}");
+    }
+
+    /// The input still accepts the old names (a session that asks for
+    /// `workspace` gets the project's notes); what changes is what is offered.
+    #[tokio::test]
+    async fn memory_index_still_reads_the_old_name_when_asked_for_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dir.path().join("memo-vieja");
+        let (workspace, platform, global) = (
+            dir.join("workspace"),
+            dir.join("platform"),
+            dir.join("global"),
+        );
+        a_note_in(&workspace, "del-proyecto.md");
+
+        let manifest = manifest_of_three_levels(&workspace, &platform, &global);
+        let out = memory_index(&serde_json::json!({ "scope": "workspace" }), Some(&manifest))
+            .await
+            .expect("an old name is still a name");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            v.get("workspace").is_some(),
+            "a session asking for the old name found nothing: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_index_rejects_an_unknown_scope_with_the_three_levels() {
+        let manifest = serde_json::json!({}).to_string();
+        let err = memory_index(&serde_json::json!({ "scope": "bogus" }), Some(&manifest))
+            .await
+            .expect_err("an unknown scope is an error");
+        let msg = err.to_string();
+        assert!(msg.contains("bogus"), "{msg}");
+        for scope in ["global", "platform", "project"] {
+            assert!(msg.contains(scope), "the error does not offer {scope}: {msg}");
+        }
+        for old in ["workspace", "user", "local", "project_config"] {
+            assert!(
+                !msg.contains(old),
+                "a name that is no longer taught is still offered ({old}): {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_save_without_a_scope_offers_the_three_levels() {
+        let manifest = serde_json::json!({}).to_string();
+        let err = memory_save(
+            &serde_json::json!({ "path": "x.md", "content": "hi" }),
+            Some(&manifest),
+        )
+        .await
+        .expect_err("a save with no scope is an error");
+        let msg = err.to_string();
+        for scope in ["global", "platform", "project"] {
+            assert!(msg.contains(scope), "the error does not offer {scope}: {msg}");
+        }
+        for old in ["workspace", "user", "local"] {
+            assert!(
+                !msg.contains(old),
+                "a name that is no longer taught is still offered ({old}): {msg}"
+            );
+        }
     }
 }
