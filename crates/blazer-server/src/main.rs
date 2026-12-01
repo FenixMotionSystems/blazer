@@ -3304,7 +3304,9 @@ async fn handle_client_message(
                     .provider_handle_for(pid, model.as_deref())
                     .await
                 {
-                    Ok(handle) => Some(handle.config.to_provider_config_for(pid)),
+                    // The id travels with the config: the ledger groups the
+                    // spend by it, and the config does not carry it.
+                    Ok(handle) => Some((pid.to_string(), handle.config.to_provider_config_for(pid))),
                     Err(e) => {
                         warn!("coder provider '{pid}' unresolved ({e}); using server default");
                         None

@@ -260,7 +260,9 @@ pub async fn launch_coder_job(
     task: String,
     prompt: String,
     token: String,
-    provider_override: Option<ProviderConfig>,
+    // The provider the form chose, with the id it chose it by: the ledger
+    // groups by that id, and `ProviderConfig` alone does not carry it.
+    provider_override: Option<(String, ProviderConfig)>,
     // The account that asked for the job: its spend lands on its own page of
     // the ledger, exactly like a chat turn's.
     account: Option<String>,
@@ -375,6 +377,49 @@ pub async fn launch_coder_job(
     Ok((job_id, progress_rx))
 }
 
+/// Which provider a job runs on, as the ledger and the session metadata name
+/// it: the id the spend is grouped by, the model, and the context window the
+/// compaction ladder budgets against.
+///
+/// The pipeline read all three off the server's ACTIVE provider even when the
+/// form sent the job to another one: the spend landed on the wrong page, the
+/// model named was not the one answering, and the compaction ladder budgeted
+/// against a window this conversation did not have (2026-11-30, §4.2).
+struct JobProvider {
+    id: String,
+    model: Option<String>,
+    context_window_tokens: usize,
+}
+
+impl JobProvider {
+    /// The provider the form chose — with the id it chose it by — or the
+    /// server's active one when the form chose none.
+    ///
+    /// A chosen provider that never declared a window falls back to the active
+    /// one's: it is the only number there is, and zero would budget nothing.
+    fn resolve(
+        chosen: Option<(String, ProviderConfig)>,
+        active_id: &str,
+        active_model: Option<String>,
+        active_context_window_tokens: usize,
+    ) -> Self {
+        match chosen {
+            Some((id, config)) => Self {
+                id,
+                model: config.model_name,
+                context_window_tokens: config
+                    .context_window_tokens
+                    .unwrap_or(active_context_window_tokens),
+            },
+            None => Self {
+                id: active_id.to_string(),
+                model: active_model,
+                context_window_tokens: active_context_window_tokens,
+            },
+        }
+    }
+}
+
 async fn run_coder_job_pipeline(
     state: Arc<AppState>,
     session_id: String,
@@ -385,7 +430,9 @@ async fn run_coder_job_pipeline(
     agent_branch: String,
     prompt: String,
     token: String,
-    provider_override: Option<ProviderConfig>,
+    // The provider the form chose, with the id it chose it by: the ledger
+    // groups by that id, and `ProviderConfig` alone does not carry it.
+    provider_override: Option<(String, ProviderConfig)>,
     progress_tx: broadcast::Sender<String>,
     cancel: CancellationToken,
     injection_rx: mpsc::UnboundedReceiver<String>,
@@ -480,13 +527,13 @@ async fn run_coder_job_pipeline(
 
     // Which provider and model run the job, named in its error: a bare
     // "HTTP 401 Missing API key" (2026-11-02) left no way to tell which one.
-    let (provider, provider_label) = if let Some(cfg) = provider_override {
+    let (provider, provider_label) = if let Some((_, cfg)) = &provider_override {
         let label = format!(
             "{} · {}",
             cfg.base_url,
             cfg.model_name.as_deref().unwrap_or("default model")
         );
-        (create_provider(cfg), label)
+        (create_provider(cfg.clone()), label)
     } else {
         let backend_routes = state.backend.route_handles().await?;
         let label = format!("server default «{}»", backend_routes.agent.id);
@@ -512,6 +559,14 @@ async fn run_coder_job_pipeline(
     };
     // Still need backend_routes for vision — fetch separately if override was used
     let backend_routes = state.backend.route_handles().await?;
+    // The provider, model and window this job books: the chosen one when the
+    // form chose, the active one otherwise.
+    let job_provider = JobProvider::resolve(
+        provider_override,
+        &backend_routes.agent.id,
+        backend_routes.agent.config.model_name.clone(),
+        backend_routes.agent.config.context_size_for_active_model() as usize,
+    );
 
     let surface = blazer_common::ClientSurface::Web;
     let workload = PromptWorkload::Autonomous;
@@ -572,7 +627,7 @@ async fn run_coder_job_pipeline(
         // this one surface.
         .skills_enabled(*state.skills_enabled.read().await)
         .main_provider(provider)
-        .context_window_tokens(backend_routes.agent.config.context_size_for_active_model() as usize)
+        .context_window_tokens(job_provider.context_window_tokens)
         .session_store_dir(session_store_dir.clone())
         .workspace_dir(repo_dir.clone())
         // A coder job's plans belong to the job, never to a shared pile.
@@ -612,10 +667,10 @@ async fn run_coder_job_pipeline(
     // as the interactive web agent does (main.rs). Without these a coder job's
     // calls land in the ledger as "unknown"/"unknown", unpriced and
     // ungroupable (2026-10-21 cost modal).
-    if let Some(mn) = backend_routes.agent.config.model_name.clone() {
+    if let Some(mn) = job_provider.model.clone() {
         builder = builder.model_name(mn);
     }
-    builder = builder.provider_id(backend_routes.agent.id.clone());
+    builder = builder.provider_id(job_provider.id.clone());
     if backend_routes
         .vision
         .config
@@ -1167,6 +1222,61 @@ mod tests {
         let result = manager.delete_job("job-run").await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Cancel"));
+    }
+
+    /// 2026-11-30, §4.2: the ledger, the model and the context window were the
+    /// server's ACTIVE provider's even when the form sent the job to another
+    /// one. The spend landed on the wrong page, the model named was not the one
+    /// running, and the compaction ladder budgeted against a window this
+    /// conversation did not have.
+    #[test]
+    fn the_job_books_the_provider_the_form_chose() {
+        let mut chosen = blazer_common::llm::ProviderConfig::default();
+        chosen.base_url = "https://api.moonshot.ai/v1".into();
+        chosen.model_name = Some("kimi-k2".into());
+        chosen.context_window_tokens = Some(262_144);
+
+        let provider = JobProvider::resolve(
+            Some(("moonshot".into(), chosen)),
+            "ornith",
+            Some("ornith-32b".into()),
+            8_192,
+        );
+
+        assert_eq!(
+            provider.id, "moonshot",
+            "the ledger groups the spend by the provider that spent it"
+        );
+        assert_eq!(provider.model.as_deref(), Some("kimi-k2"));
+        assert_eq!(
+            provider.context_window_tokens, 262_144,
+            "the window is the chosen model's, not the active provider's"
+        );
+    }
+
+    /// No provider in the form still means the server's active one: that path
+    /// had the right answer and must keep it.
+    #[test]
+    fn a_job_left_on_the_server_default_books_the_active_provider() {
+        let provider = JobProvider::resolve(None, "ornith", Some("ornith-32b".into()), 8_192);
+
+        assert_eq!(provider.id, "ornith");
+        assert_eq!(provider.model.as_deref(), Some("ornith-32b"));
+        assert_eq!(provider.context_window_tokens, 8_192);
+    }
+
+    /// A configured provider that never declared a window: the active one's is
+    /// the only number there is, and it beats zero.
+    #[test]
+    fn a_chosen_provider_without_a_declared_window_falls_back_to_the_active_one() {
+        let mut chosen = blazer_common::llm::ProviderConfig::default();
+        chosen.model_name = Some("kimi-k2".into());
+        chosen.context_window_tokens = None;
+
+        let provider = JobProvider::resolve(Some(("moonshot".into(), chosen)), "ornith", None, 8_192);
+
+        assert_eq!(provider.context_window_tokens, 8_192);
+        assert_eq!(provider.model.as_deref(), Some("kimi-k2"));
     }
 }
 
