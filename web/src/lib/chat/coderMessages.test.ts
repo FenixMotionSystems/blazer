@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test';
-import { askFromProgressLine, coderMessagesToChat, coderIsCompacting } from './coderMessages';
+import { askFromProgressLine, coderMessagesToChat, coderIsCompacting, pendingQuestionFromProgressLine } from './coderMessages';
 
 // Design point E (2026-09-28, compaction redesign): the coder used to drop
 // `Compacting`/`Compacted` events entirely (`_ => {}` in coder.rs), so a job
@@ -127,6 +127,40 @@ describe('the question an agent asks, in either language', () => {
 
   test('a line that is not a question is not one', () => {
     expect(askFromProgressLine('[tool:bash] {}')).toBeNull();
+  });
+});
+
+// The live frame and the poll have to leave the job waiting on the same thing.
+// The poll answers `pending_question` (the question, nothing else); the live
+// `[ask:…]` line stored its raw payload instead, so the tab that watched the
+// question and a reloaded one disagreed.
+describe('the question a live line leaves the job waiting on', () => {
+  const line =
+    '[ask:{"question":"¿Keep a Changelog o formato libre?","options":["Keep a Changelog","Formato libre"]}]';
+
+  test('the question alone, with none of the line scaffolding', () => {
+    expect(pendingQuestionFromProgressLine(line)).toBe('¿Keep a Changelog o formato libre?');
+  });
+
+  test('it is what the poll would have answered for the same question', () => {
+    const asked = pendingQuestionFromProgressLine(line);
+    expect(asked).not.toContain('{');
+    expect(asked).not.toContain('options');
+    expect(asked).not.toContain('Opciones:');
+  });
+
+  test('a question with no options is still the question', () => {
+    expect(pendingQuestionFromProgressLine('[ask:{"question":"¿Sigo?","options":[]}]')).toBe('¿Sigo?');
+  });
+
+  // A line written before the payload: the sentence is all there is.
+  test('an older line leaves the sentence it carries', () => {
+    expect(pendingQuestionFromProgressLine('[ask:¿Y ahora?]')).toBe('¿Y ahora?');
+  });
+
+  test('any other line leaves nothing to wait on', () => {
+    expect(pendingQuestionFromProgressLine('[tool:bash] {}')).toBeNull();
+    expect(pendingQuestionFromProgressLine('texto del agente')).toBeNull();
   });
 });
 

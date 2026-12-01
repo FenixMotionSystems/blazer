@@ -115,6 +115,16 @@ export function askFromProgressLine(line: string): { question: string; options: 
   return { question: payload.trim(), options: [] };
 }
 
+/** The question a live `[ask:…]` line leaves the job waiting on: the question
+ *  alone, with none of the line's own scaffolding. The poll (`GET
+ *  /api/coder/jobs`) answers `pending_question`, which is the question and
+ *  nothing else; the live frame used to store the raw payload instead, so a
+ *  reloaded tab showed one question and the tab that watched it showed JSON
+ *  (or the old sentence with its label baked in). */
+export function pendingQuestionFromProgressLine(line: string): string | null {
+  return askFromProgressLine(line)?.question ?? null;
+}
+
 /** The question as the ask card shows it: the words are ours, the list is data. */
 function askText(ask: { question: string; options: string[] }, copy: { askOptions: string }): string {
   if (ask.options.length === 0) return ask.question;
