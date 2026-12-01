@@ -1875,6 +1875,7 @@ mod diagnostics_tests {
             title_provider_id: title.map(ToOwned::to_owned),
             web_filter_provider_id: None,
             decision_provider_id: None,
+            designer_provider_id: None,
             fim_model: None,
             vision_model: None,
             oracle_model: None,
@@ -1882,6 +1883,7 @@ mod diagnostics_tests {
             title_model: None,
             web_filter_model: None,
             decision_model: None,
+            designer_model: None,
             decision_threshold: None,
         }
     }
