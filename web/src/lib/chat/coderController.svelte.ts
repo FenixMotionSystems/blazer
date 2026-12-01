@@ -21,9 +21,11 @@ export function createCoderJobController(job: CoderJob): ChatController {
     get canSend() { return job.status === 'running' || job.status === 'cloning'; },
     get pendingQuestion() { return job.pendingQuestion ?? null; },
     send(text: string, _a: Attachment[] = []) {
-      if (job.pendingQuestion) answerCoderQuestion(job.session_id, text);
-      else steerCoderJob(job.session_id, text);
+      // By job, not by session: two jobs can share a session, and the order has
+      // to land on the one on screen (2026-11-30, §4.1 step 6).
+      if (job.pendingQuestion) answerCoderQuestion(job.id, text);
+      else steerCoderJob(job.id, text);
     },
-    stop() { cancelCoderJob(job.session_id); },
+    stop() { cancelCoderJob(job.id); },
   };
 }
