@@ -1428,6 +1428,10 @@ pub struct BackendConfig {
     /// unset means no reviewer at all.
     #[serde(default)]
     pub decision_provider_id: Option<String>,
+    /// Dedicated provider for the agent designer (the web builder chat). Unset
+    /// means "the local model that serves Inkling", else the active provider.
+    #[serde(default)]
+    pub designer_provider: Option<String>,
     /// Per-workload model overrides — when set, the workload targets this
     /// specific model on the routed provider instead of the provider's default.
     #[serde(default)]
@@ -1444,6 +1448,10 @@ pub struct BackendConfig {
     pub web_filter_model: Option<String>,
     #[serde(default)]
     pub decision_model: Option<String>,
+    /// Model override for the designer route: when unset the routed provider's
+    /// own model is used.
+    #[serde(default)]
+    pub designer_model: Option<String>,
     /// Block threshold for the `auto`-mode reviewer: a `noul` answer above this
     /// blocks the action. Unset means `blazer_core::reviewer::DEFAULT_BLOCK_THRESHOLD`.
     /// A value set at runtime is persisted in `routes.json` and wins over this.
@@ -1473,6 +1481,7 @@ impl Default for BackendConfig {
             title_provider: None,
             web_filter_provider: None,
             decision_provider_id: None,
+            designer_provider: None,
             fim_model: None,
             vision_model: None,
             oracle_model: None,
@@ -1480,6 +1489,7 @@ impl Default for BackendConfig {
             title_model: None,
             web_filter_model: None,
             decision_model: None,
+            designer_model: None,
             decision_threshold: None,
             auth_namespace: Some("server".into()),
             allow_outbound_api: false,
@@ -1845,6 +1855,10 @@ impl Config {
         self.resolve_provider_id(self.backend.decision_provider_id.as_deref())
     }
 
+    pub fn designer_provider_id(&self) -> Option<String> {
+        self.resolve_provider_id(self.backend.designer_provider.as_deref())
+    }
+
     pub fn vision_model(&self) -> Option<String> {
         self.backend.vision_model.clone()
     }
@@ -1865,6 +1879,9 @@ impl Config {
     }
     pub fn decision_model(&self) -> Option<String> {
         self.backend.decision_model.clone()
+    }
+    pub fn designer_model(&self) -> Option<String> {
+        self.backend.designer_model.clone()
     }
     /// Block threshold for the `auto`-mode reviewer, as configured (no
     /// default substitution here — the reviewer falls back to
