@@ -2167,13 +2167,13 @@ impl BackendManager {
 
     /// Ask every CONFIGURED provider for its live model list, one at a time.
     ///
-    /// `refresh_models` keeps what it fetches in memory only; `providers.json`
-    /// holds just the configured models. So after every restart a provider
-    /// showed only those (Mistral: `codestral-2508`, without the DeepSeek it
-    /// also serves) until someone opened the web picker — and agents started
-    /// through the MCP could not pick the rest (Javiju, 27-11). This runs once
-    /// at startup, off the startup path. A provider that is down or slow costs
-    /// at most `per_provider` and does not hold up the others.
+    /// A provider used to show only the models `providers.json` declared until
+    /// someone opened the web picker (Mistral: `codestral-2508`, without the
+    /// DeepSeek it also serves), and agents started through the MCP could not
+    /// pick the rest (Javiju, 27-11). This runs once at startup, off the
+    /// startup path, and `refresh_models` now saves what it fetches, so the
+    /// list also survives the restart after this one. A provider that is down
+    /// or slow costs at most `per_provider` and does not hold up the others.
     ///
     /// "Configured" is `configured_provider_ids`, not the keys of `providers`:
     /// that map also carries every models.dev entry the catalogue knows, and
@@ -2227,7 +2227,7 @@ impl BackendManager {
         let fetched_models = fetch_openai_compat_models(&provider_handle).await?;
         let published = record_published_prices(&provider_id, &provider_handle).await;
 
-        {
+        let refreshed_config = {
             let mut providers = self.providers.write().await;
             let runtime = providers
                 .get_mut(&provider_id)
@@ -2240,7 +2240,15 @@ impl BackendManager {
             );
             fill_metadata_gaps_indexed(&provider_id, &mut runtime.config, &models_dev_candidates());
             apply_published_metadata(&mut runtime.config, &published);
-        }
+            runtime.config.clone()
+        };
+
+        // Save what was fetched. Without this the live list lived only in
+        // memory and the next restart went back to `providers.json` — the
+        // reason a deploy left mistral-1/mistral-2 announcing a single model
+        // (PENDIENTES 24-11).
+        persist_provider_config(&provider_id, &refreshed_config)?;
+        self.note_providers_file_written().await;
 
         self.snapshot().await
     }
@@ -4524,6 +4532,88 @@ pub(crate) mod tests {
         assert!(
             models.iter().any(|m| m == "blazer-test-live-only"),
             "the live list reached the provider: {models:?}"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// «Refrescar modelos» changed `runtime.config.models` in memory and wrote
+    /// nothing, so after a deploy every provider went back to the models the
+    /// file declared (mistral-1/mistral-2 announced only `codestral-2508`,
+    /// PENDIENTES 24-11). The refresh has to write what it fetched, or the
+    /// person refreshes again after every restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_is_written_to_the_file_so_a_restart_keeps_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = r#"{"object":"list","data":[{"id":"blazer-test-configured","object":"model"},{"id":"blazer-test-refreshed","object":"model"}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                let reply = if asked.starts_with("GET /v1/models") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-refresh-persists.json");
+        let auth_path = unique_temp_path("auth-refresh-persists.json");
+        let routes_path = unique_temp_path("routes-refresh-persists.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("test-live".into());
+        let mut live = local_provider("Live", "blazer-test-configured");
+        live.base_url = format!("http://{addr}/v1");
+        config.providers.insert("test-live".into(), live);
+
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .refresh_models(RefreshModelsRequest {
+                provider_id: "test-live".into(),
+            })
+            .await
+            .unwrap();
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted
+            .iter()
+            .find(|e| e.id == "test-live")
+            .expect("the refreshed provider is in the file");
+        assert!(
+            entry.models.iter().any(|m| m == "blazer-test-refreshed"),
+            "the live list reached providers.json: {:?}",
+            entry.models
+        );
+
+        // A restart reads providers.json: the refreshed model must survive it.
+        let restarted = BackendManager::new(&config).unwrap();
+        let view = restarted.snapshot().await.unwrap();
+        let models = &view
+            .providers
+            .iter()
+            .find(|p| p.id == "test-live")
+            .unwrap()
+            .models;
+        assert!(
+            models.iter().any(|m| m == "blazer-test-refreshed"),
+            "the restart still knows the refreshed model: {models:?}"
         );
 
         let _ = std::fs::remove_file(providers_path);
