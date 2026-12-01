@@ -6085,6 +6085,7 @@ impl Agent {
                 tool_id: tool_id.to_string(),
                 percent: 0,
                 message: "Consulting oracle...".into(),
+                tool_name: Some("oracle_call".into()),
             })
             .await;
 

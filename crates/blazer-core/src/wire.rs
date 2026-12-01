@@ -166,11 +166,13 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
             tool_id,
             percent,
             message,
+            tool_name,
         } => ServerMessage::ToolProgress {
             id: tool_id,
             percent,
             message,
             session_id: sid,
+            tool_name,
         },
         AgentMessage::AskUserQuestion {
             question,
@@ -293,6 +295,7 @@ mod tests {
                 tool_id: "t1".into(),
                 percent: 40,
                 message: "mitad".into(),
+                tool_name: Some("grep".into()),
             },
             AgentMessage::AskUserQuestion {
                 question: "¿?".into(),

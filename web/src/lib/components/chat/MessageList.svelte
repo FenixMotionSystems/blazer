@@ -14,6 +14,7 @@
   import { prettyToolArgs, toolOutputForDisplay } from '$lib/toolDetail';
   import { skillLoadName } from '$lib/skillNotes';
   import { extractCitations } from '$lib/citations';
+  import { runningToolCall, formatToolProgress, secondsSince } from '$lib/toolProgress';
   import Citations from './Citations.svelte';
   import GenerationCard from './GenerationCard.svelte';
   import { isGenerationTool } from '$lib/generationCard';
@@ -50,6 +51,20 @@
     if (!next.delete(key)) next.add(key);
     openTools = next;
   }
+
+  /** The tool the live card should name. It reads the transcript the component
+   *  already has, so no extra server event is needed to know what runs. */
+  const runningTool = $derived(runningToolCall(messages));
+
+  /** A clock that only ticks while a tool runs: an interval on every chat would
+   *  wake the tab for nothing. */
+  let nowMs = $state(Date.now());
+  $effect(() => {
+    if (!runningTool) return;
+    nowMs = Date.now();
+    const timer = setInterval(() => { nowMs = Date.now(); }, 1000);
+    return () => clearInterval(timer);
+  });
 
   const CHIP_COLOR: Record<string, string> = {
     img:  'chip-green', pdf:  'chip-yellow',
@@ -606,6 +621,13 @@
           <span class="researching-spinner"></span>
           <span>{copy.researching}</span>
         </div>
+      {:else if runningTool}
+        <!-- The TUI names the running tool and counts the seconds; the dots
+             alone say nothing during a long call. -->
+        <div class="tool-running-note">
+          <span class="tool-running-spinner"></span>
+          <span>{formatToolProgress(runningTool.name, secondsSince(runningTool.startedAt, nowMs), copy)}</span>
+        </div>
       {:else}
         <div class="typing-indicator">
           <span class="typing-dot"></span>
@@ -742,6 +764,20 @@
   animation: compacting-spin 0.7s linear infinite;
 }
 @keyframes compacting-spin { to { transform: rotate(360deg); } }
+
+/* A tool running — its name and the seconds it has been at it (the TUI's
+   footer reading, in the web). Same geometry as the notes above. */
+.tool-running-note {
+  display: inline-flex; align-items: center; gap: 9px;
+  padding: 9px 15px; border-radius: 12px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  font-size: 12.5px; color: var(--text-2);
+}
+.tool-running-spinner {
+  width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+  border: 2px solid var(--border); border-top-color: var(--accent);
+  animation: compacting-spin 0.7s linear infinite;
+}
 
 /* Compaction marker — distinct, overlaid on the background (NOT a chat bubble). */
 .compaction-marker {

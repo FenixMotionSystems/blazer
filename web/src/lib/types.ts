@@ -189,6 +189,10 @@ export interface ToolCall {
   status: 'running' | 'done' | 'error';
   output?: string;
   progress?: string; // latest word from a long call, until its result arrives
+  /** Client clock when this call started, for the seconds in the live card.
+   *  Absent on a call that came from a session file: the transcript keeps the
+   *  row but not the clock. */
+  startedAt?: number;
   requires_approval?: boolean; // if true, show approve/deny buttons
   risk_warning?: string; // risk warning to display on approval prompt
 }
