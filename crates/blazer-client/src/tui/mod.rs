@@ -1072,6 +1072,16 @@ impl App {
         blazer_core::blazer_sessions_dir_for_project(workspace_dir)
     }
 
+    /// The folder the focused session's turn belongs to.
+    pub(super) fn session_workspace_dir(&self) -> PathBuf {
+        Self::current_workspace_dir()
+    }
+
+    /// The session store that holds the focused session.
+    pub(super) fn session_store_dir(&self) -> PathBuf {
+        Self::sessions_dir_for_workspace(&self.session_workspace_dir())
+    }
+
     pub(super) fn all_known_session_dirs() -> Vec<PathBuf> {
         let mut dirs = vec![Self::local_sessions_dir()];
         let workspaces = blazer_core::blazer_workspaces_dir();
@@ -1949,7 +1959,7 @@ impl App {
         // server's answer changes with `providers.json` or
         // `set-model-tool-mode`, and a cache read at boot never saw it.
         let tool_mode = self.tool_mode_for_turn(&connection_mode, &llm.model);
-        let workspace_dir = Self::current_workspace_dir();
+        let workspace_dir = self.session_workspace_dir();
         let mode_str = self
             .active_session()
             .map_or("chat".to_string(), |s| s.mode.clone());
@@ -2008,7 +2018,7 @@ impl App {
             .then(|| self.server_api_token_snapshot())
             .flatten();
 
-        let session_store_dir = Self::sessions_dir_for_workspace(&workspace_dir);
+        let session_store_dir = self.session_store_dir();
         let vision_configured =
             Self::task_binding(&self.connection_snapshot, TaskSlot::Vision).is_some();
         let local_host_manifest = build_local_host_manifest(
