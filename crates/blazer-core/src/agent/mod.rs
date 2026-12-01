@@ -51,6 +51,7 @@ mod todo_reminder;
 use todo_reminder::TodoReminder;
 mod helpers;
 pub mod designer;
+pub mod draft;
 #[cfg(test)]
 mod prompt_inventory;
 use helpers::{

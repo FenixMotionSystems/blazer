@@ -1139,7 +1139,7 @@ pub async fn rag_engine_for(state: &crate::AppState) -> Option<RagEngine> {
 }
 
 /// Knowledge directory for a project: `<project>/.blazer/knowledge/`.
-fn knowledge_dir(workspace_root: &Path) -> PathBuf {
+pub(crate) fn knowledge_dir(workspace_root: &Path) -> PathBuf {
     workspace_root.join(".blazer").join("knowledge")
 }
 

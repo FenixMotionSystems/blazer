@@ -712,6 +712,28 @@ pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
     .collect()
 }
 
+/// `GET /api/agent-tools` — the families a person's agent can switch off.
+///
+/// One table, in `blazer_common::tools`, shared with the designer's `list_tools`
+/// and with the form (DA4). The route exists now so the form has something to
+/// read when it stops hard-coding `file_read` and friends (P10).
+pub(crate) async fn agent_tools_handler() -> impl IntoResponse {
+    let families = blazer_common::tools::agent_tool_families()
+        .iter()
+        .map(|family| {
+            serde_json::json!({
+                "key": family.key,
+                "label": family.label,
+                "label_es": family.label_es,
+                "paid": family.paid,
+                "reaches_outside": family.reaches_outside,
+                "tools": family.tools.iter().map(|tool| tool.name()).collect::<Vec<_>>(),
+            })
+        })
+        .collect::<Vec<_>>();
+    axum::Json(serde_json::json!({ "families": families }))
+}
+
 pub(crate) async fn tools_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let tools = available_server_tools(&state).await;
     axum::Json(serde_json::json!({

@@ -12,13 +12,23 @@
 
 use crate::tools::ToolType;
 
-/// The two tools the designer can call: write a field of the draft, and read
-/// the draft back.
+/// The tools the designer can call: write a field of the draft, read it back,
+/// and read the facts it must not invent — which tools exist, which models this
+/// server serves, what the project's documents are called, and which other
+/// agents the project already has.
 ///
-/// Both go through the web, in `AgentProjectPanel`: the server acknowledges the
-/// call and the browser is what fills the form (DA2 moves that into the
-/// server).
-pub const TOOLS: [ToolType; 2] = [ToolType::UpdateAgentDraft, ToolType::GetAgentDraft];
+/// The draft tools run in the server since DA2, and the frame they emit is what
+/// fills the form in `AgentProjectPanel`; the reading tools exist because the
+/// designer used to guess (`file_read`, `gemma2`) and blocking an invented name
+/// blocked nothing (P6, P10, P23).
+pub const TOOLS: [ToolType; 6] = [
+    ToolType::UpdateAgentDraft,
+    ToolType::GetAgentDraft,
+    ToolType::ListAgentTools,
+    ToolType::ListModels,
+    ToolType::ListProjectKnowledge,
+    ToolType::ListProjectAgents,
+];
 
 /// The designer's own prompt, without the draft.
 pub const PROMPT: &str = include_str!("../../../../prompts/designer/agent-designer.md");
@@ -52,15 +62,17 @@ pub fn manifest() -> serde_json::Value {
     })
 }
 
-/// The system prompt the designer's turn sends: its own file plus the draft it
-/// is filling.
+/// The system prompt the designer's turn sends: its own file, and nothing that
+/// changes while the conversation goes on.
 ///
-/// The draft still rides in the system prompt in DA1. That is the cache cost
-/// P2 describes, and DA2 takes it out (a server-side draft the model reads with
-/// its tools), which is why the composition lives here and not in the server:
-/// it is the one thing the two of them must agree on.
-pub fn system_prompt(draft_json: &str) -> String {
-    format!("{}\n\n## Current draft\n{}", PROMPT.trim_end(), draft_json)
+/// In DA1 the draft still rode here, and that is the cache cost P2 describes:
+/// the draft changed in almost every turn, so the model server re-read the rest
+/// of the prompt and the whole conversation behind it. Since DA2 the draft is a
+/// file the server holds, the designer reads it with `get_agent_draft` and
+/// writes it with `update_agent_draft`, so this string is the same on the first
+/// turn and on the twentieth.
+pub fn system_prompt() -> String {
+    PROMPT.trim_end().to_string()
 }
 
 #[cfg(test)]
@@ -89,7 +101,7 @@ mod tests {
             );
         }
 
-        let prompt = system_prompt("{}");
+        let prompt = system_prompt();
         for from_the_web_chat in ["artifact_publish", "read_file", "SuperShell", "OVERRIDE"] {
             assert!(
                 !prompt.contains(from_the_web_chat),
@@ -109,7 +121,7 @@ mod tests {
     /// Blazer's own prompt (the one thing that stops it writing "sé honesto").
     #[test]
     fn the_designer_says_what_an_agent_is_and_where_its_words_go() {
-        let prompt = system_prompt("{}");
+        let prompt = system_prompt();
         for must_say in [
             "agent designer",
             "update_agent_draft",
@@ -141,18 +153,23 @@ mod tests {
         );
     }
 
-    /// The draft the panel sends is shown to the model verbatim, and the prompt
-    /// above it stays identical between turns: DA2 removes it from here, so
-    /// until then this test is the reminder of what the cache pays.
+    /// DA2, task 1: the draft used to ride in the system prompt, so it changed
+    /// in almost every turn and the model server re-read the whole prompt and
+    /// the conversation behind it (P2). The designer's prompt is now the same
+    /// string on the first turn and on the twentieth, whatever the draft says.
+    ///
+    /// Kept as `prompt_is_the_same_whatever_the_draft_holds` rather than a
+    /// fingerprint test, because the fingerprint of a constant string is a
+    /// constant: this asserts the constant, and the server test asserts that
+    /// two turns compose it the same way.
     #[test]
-    fn the_draft_rides_after_the_prompt_untouched() {
-        let draft = r#"{"name":"Traductor","instructions":"Traduce al inglés."}"#;
-        let prompt = system_prompt(draft);
-        assert!(prompt.ends_with(draft), "{prompt}");
-        assert!(prompt.contains("## Current draft"));
-        assert_eq!(
-            prompt.len() - system_prompt("{}").len(),
-            draft.len() - "{}".len()
+    fn the_prompt_is_the_same_whatever_the_draft_holds() {
+        let now = system_prompt();
+        assert_eq!(now, system_prompt());
+        assert!(
+            !now.contains("Current draft") && !now.contains("## Current draft"),
+            "the draft must not ride in the prompt any more: {now}"
         );
+        assert_eq!(now, PROMPT.trim_end());
     }
 }

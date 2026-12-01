@@ -49,6 +49,7 @@ use tracing::{debug, error, info, warn};
 
 use axum::http::HeaderValue;
 
+mod agent_draft;
 mod agentes;
 mod api_auth;
 mod auth_handlers;
@@ -93,7 +94,7 @@ use auth_handlers::{
 };
 use backend::BackendManager;
 use backend_handlers::{
-    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler,
+    add_provider_handler, agent_tools_handler, backend_complete_handler, backend_handler, backend_title_handler,
     capabilities_handler, delete_exa_key_handler, delete_search_key_handler, diagnostics_handler,
     get_exa_key_handler, get_search_keys_handler, health_handler, model_metadata_handler,
     provider_catalog_handler, provider_models_handler, refresh_models_handler, remove_model_handler,
@@ -1675,6 +1676,13 @@ async fn main() -> Result<()> {
         .route("/api/provider-catalog", get(provider_catalog_handler))
         .route("/v1/chat/completions", post(relay::relay_chat_completions))
         .route("/api/tools", get(tools_handler))
+        .route("/api/agent-tools", get(agent_tools_handler))
+        // The designer's draft: what a reload reads back, and where the
+        // «Configurar» form saves what the person typed by hand.
+        .route(
+            "/api/designer-sessions/{session_id}/draft",
+            get(agent_draft::draft_get_handler).put(agent_draft::draft_put_handler),
+        )
         .route("/api/tools/schema", get(tool_schema_handler))
         .route("/api/mcp", get(mcp_overview_handler))
         .route("/api/mcp/config", get(mcp_config_path_handler))
@@ -3715,7 +3723,6 @@ async fn handle_client_message(
             provider_id,
             model,
             builder_mode,
-            agent_draft,
             project,
             agent_slug,
             reasoning_effort,
@@ -4148,16 +4155,15 @@ async fn handle_client_message(
 
             if builder_mode {
                 // The designer's own prompt (prompts/designer/agent-designer.md)
-                // with the draft it is filling. Not the web chat's: that one
-                // advertises canvas, files and a sandbox the designer does not
-                // have, and needed a section at the end telling it to ignore
-                // all of it (P1). No skill is read from disk any more: the
-                // `agent-builder` seed is gone.
-                let draft_json = agent_draft
-                    .as_ref()
-                    .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
-                    .unwrap_or_else(|| "{}".to_string());
-                system_prompt = blazer_core::agent::designer::system_prompt(&draft_json);
+                // and NOTHING else. Not the web chat's: that one advertises
+                // canvas, files and a sandbox the designer does not have, and
+                // needed a section at the end telling it to ignore all of it
+                // (P1). No skill is read from disk any more: the `agent-builder`
+                // seed is gone. And no draft: it used to ride here, so the
+                // prompt changed with it in almost every turn and the model
+                // server re-read the whole conversation behind it (P2). The
+                // draft is a file now, read with `get_agent_draft`.
+                system_prompt = blazer_core::agent::designer::system_prompt();
             }
 
             // Web chat: ensure an isolated runner workspace for this session (if a
@@ -4290,6 +4296,51 @@ async fn handle_client_message(
                     .or_else(|| current_project_root.clone())
             };
 
+            // The designer's draft lives here now, not in the browser: the tools
+            // that change it run on this side, so `update_agent_draft` really
+            // changes the agent, `get_agent_draft` reads the same copy back, and
+            // the prompt no longer carries it (P2, P7, P17).
+            let designer_desk: Option<std::sync::Arc<dyn blazer_core::tools::DesignerDesk>> =
+                if builder_mode {
+                    // Built with the three catalogues only the server has: the
+                    // models it serves, the project's documents, and the agents
+                    // the project already saved. Without them the designer
+                    // guesses names, which is what it used to do (P6, P23).
+                    let mut catalog = agent_draft::DesignerCatalog::default();
+                    if let Ok(snapshot) = state.backend.snapshot().await {
+                        catalog.models = agent_draft::catalog_models(&snapshot);
+                    }
+                    if let Some(slug) = project.as_deref() {
+                        let project_dir = agentes::project_dir(state, slug);
+                        catalog.documents = agent_draft::catalog_documents(&project_dir);
+                        catalog.agents = agent_draft::catalog_agents(&project_dir);
+                    }
+                    Some(std::sync::Arc::new(
+                        agent_draft::ServerDesignerDesk::new(
+                            session_store_dir.clone(),
+                            session_id.clone(),
+                            state.live_sinks.clone(),
+                        )
+                        .with_catalog(catalog),
+                    ))
+                } else {
+                    None
+                };
+
+            // What the person typed by hand in «Configurar» reaches the designer
+            // as a line at the END of this message, once, and never in the system
+            // prompt: the prompt is the one thing the model server caches from
+            // turn to turn (P2, DA2 task 5).
+            let content = if builder_mode {
+                let note = match designer_desk.as_ref() {
+                    Some(desk) => desk.take_manual_note().await.ok().flatten(),
+                    None => None,
+                };
+                blazer_core::agent::draft::with_manual_note(&content, note.as_deref())
+            } else {
+                content
+            };
+
             let mut builder = AgentBuilder::new()
                 .main_provider(provider)
                 // Every call this turn makes is the account's spend, so the book
@@ -4400,6 +4451,12 @@ async fn handle_client_message(
             // Tool-calling mode resolved for (active provider, active model):
             // catalog per-model override > TOML default > Auto+catalog flag > text.
             builder = builder.tool_mode(active_backend.config.tool_mode_for_active_model());
+            // The designer's two draft tools run here from now on. Everything
+            // else keeps the DA1 answer, which is all a runtime with no project
+            // and no catalogue can honestly say.
+            if let Some(desk) = designer_desk.clone() {
+                builder = builder.designer_desk(desk);
+            }
             // Enable ImageAnalysis only when the vision route explicitly supports vision
             // AND the main agent model does NOT have native vision (or a dedicated vision
             // provider is configured). If the agent already handles images natively there

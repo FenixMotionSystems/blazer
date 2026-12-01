@@ -100,6 +100,9 @@ pub struct AgentBuilder {
     /// logged: the executor only sends it as a bearer.
     server_auth_token: Option<String>,
     knowledge_search: Option<Arc<dyn crate::KnowledgeSearch>>,
+    /// The agent draft the designer writes, when this build is the server's.
+    /// `None` everywhere else: the TUI and the tests have no project.
+    designer_desk: Option<Arc<dyn crate::tools::DesignerDesk>>,
     project_slug: Option<String>,
     swarm_events_tx: Option<mpsc::UnboundedSender<(String, AgentMessage)>>,
     provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
@@ -153,6 +156,7 @@ impl AgentBuilder {
             server_tool_base_url: None,
             server_auth_token: None,
             knowledge_search: None,
+            designer_desk: None,
             project_slug: None,
             swarm_events_tx: None,
             provider_catalog: std::collections::HashMap::new(),
@@ -424,6 +428,13 @@ impl AgentBuilder {
         self
     }
 
+    /// Where the designer's tools run. Only the server sets it; without it they
+    /// answer as they did in DA1.
+    pub fn designer_desk(mut self, desk: Arc<dyn crate::tools::DesignerDesk>) -> Self {
+        self.designer_desk = Some(desk);
+        self
+    }
+
     pub fn project_slug(mut self, slug: String) -> Self {
         self.project_slug = Some(slug);
         self
@@ -642,6 +653,7 @@ impl AgentBuilder {
             server_tool_base_url,
             server_auth_token,
             knowledge_search,
+            designer_desk,
             project_slug,
             swarm_events_tx,
             provider_catalog,
@@ -1267,6 +1279,7 @@ impl AgentBuilder {
                 te.set_server_tool_base_url(server_tool_base_url);
                 te.set_server_auth_token(server_auth_token);
                 te.set_knowledge_search(knowledge_search);
+                te.set_designer_desk(designer_desk);
                 te.set_project_slug(project_slug);
                 te.set_mcp_tools(mcp_tools);
                 te.set_mcp_live(mcp_executor.clone());
