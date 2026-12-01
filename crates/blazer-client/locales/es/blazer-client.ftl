@@ -1858,6 +1858,17 @@ generation-accepts = admite { $efforts }
 generation-options-at-call = opciones las comprueba el proveedor al llamar
 generation-typing-hint = Escribe un endpoint de fal (con «/») u «openrouter:<modelo>» para usar uno que no está en la lista.
 generation-tiers-saved = Niveles de generación guardados en { $path }. Las conversaciones abiertas reciben un aviso del cambio en su siguiente turno.
+generation-add-hint = «+» pega el id de un modelo de fal para añadirlo: baja su esquema (que es gratis), lee qué sabe hacer y lo apunta en generation-models.json.
+generation-add-prompt = Modelo de fal:
+generation-add-downloading = Bajando el esquema de { $id }…
+generation-model-added = Añadido { $id }: { $operations }. Ya se puede elegir en los niveles.
+generation-model-add-failed = No se pudo añadir: { $error }
+gen-op-t2i = crear imagen
+gen-op-edit = editar imagen
+gen-op-t2v = texto a vídeo
+gen-op-i2v = imagen a vídeo
+gen-op-ref = referencias a vídeo
+gen-op-v2v = editar vídeo
 
 # /usage
 usage-title = Uso — { $provider } · { $model }
