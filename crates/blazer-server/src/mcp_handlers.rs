@@ -267,8 +267,10 @@ fn config_from_request(
                 .clone()
                 .ok_or_else(|| "a remote MCP server needs its url".to_string())?;
             if !url.starts_with("http://") && !url.starts_with("https://") {
+                // A url can carry its key in the query or as `user:key@`: name it without the key.
                 return Err(format!(
-                    "'{url}' is not an http or https address, so no server can be reached there"
+                    "'{}' is not an http or https address, so no server can be reached there",
+                    blazer_mcp::mask_url(&url)
                 ));
             }
         }
@@ -781,6 +783,19 @@ mod tests {
         };
         let error = config_from_request(&request, None).expect_err("a url that cannot be reached");
         assert!(error.contains("http"), "{error}");
+    }
+
+    /// A url refused for its scheme is still a url with a key in its query;
+    /// the error names the server and must not print that key.
+    #[test]
+    fn a_refused_url_does_not_print_its_key_in_the_error() {
+        let request = McpConfigUpsertRequest {
+            url: Some("ftp://host/x?api_key=SECRETO123".to_string()),
+            ..request("http")
+        };
+        let error = config_from_request(&request, None).expect_err("a url that cannot be reached");
+        assert!(error.contains("http"), "{error}");
+        assert!(!error.contains("SECRETO123"), "the error prints the key: {error}");
     }
 
     #[test]
