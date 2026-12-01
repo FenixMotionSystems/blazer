@@ -53,3 +53,49 @@ export function draftHasContent(
     form.name?.trim() || form.description?.trim() || form.system_prompt?.trim(),
   );
 }
+
+/** What one trial run of the draft answers (`POST …/test-agent`). */
+export interface ProbeReport {
+  answer: string;
+  tools?: string[];
+  model?: string;
+  tokens?: number;
+}
+
+/** The copy `probeMetaLine` reads. Passed in, so the line is pure and testable. */
+export interface ProbeCopy {
+  probeTrialTools: string;
+  probeTrialNone: string;
+  probeTrialTokens: string;
+  probeTrialModel: string;
+}
+
+/**
+ * The line under a trial answer: what the agent used, on which model, and what
+ * it cost. A trial is a real turn, so the person has to see that it spent
+ * something and what it touched — the preview pane used to say "sin ejecución
+ * de herramientas" and show a reply no chat would ever produce (P16).
+ *
+ * Repeats are counted (`read_file ×2`), because two reads is a different answer
+ * from one and the panel is where the person judges whether the agent is
+ * thrashing.
+ */
+export function probeMetaLine(
+  report: ProbeReport,
+  copy: ProbeCopy,
+  formatNumber: (value: number) => string = (value) => String(value),
+): string {
+  const counts = new Map<string, number>();
+  for (const tool of report.tools ?? []) {
+    if (!tool) continue;
+    counts.set(tool, (counts.get(tool) ?? 0) + 1);
+  }
+  const tools = counts.size
+    ? [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(', ')
+    : copy.probeTrialNone;
+  return [
+    `${copy.probeTrialTools}: ${tools}`,
+    `${copy.probeTrialModel}: ${report.model?.trim() || '—'}`,
+    `${formatNumber(report.tokens ?? 0)} ${copy.probeTrialTokens}`,
+  ].join(' · ');
+}
