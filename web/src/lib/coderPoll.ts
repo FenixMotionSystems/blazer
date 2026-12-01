@@ -29,12 +29,18 @@ export function mergeCoderJobs(local: CoderJob[], polled: CoderJob[]): CoderJob[
   return polled.map(fresh => {
     const mine = local.find(job => job.id === fresh.id);
     if (!mine) return fresh;
+    // A question this tab learned from the live feed is on a list the poll has
+    // not reached yet (the `[ask:…]` line is the last of the two): only then
+    // can the poll be older than the question, and only then does its silence
+    // mean nothing. Otherwise the server is the truth — it keeps the question
+    // in the job, and the tab that answered it in another window is not the
+    // tab that should keep asking (2026-12-01).
+    const pollIsBehind = !isPrefix(mine.agentMessages, fresh.agentMessages);
     return {
       ...fresh,
       agentMessages: furthestProgress(mine.agentMessages, fresh.agentMessages),
-      // A refresh cannot answer a question: when the server says nothing, the
-      // question this tab already knows stays.
-      pendingQuestion: fresh.pendingQuestion ?? mine.pendingQuestion ?? null,
+      pendingQuestion: fresh.pendingQuestion
+        ?? (pollIsBehind ? mine.pendingQuestion ?? null : null),
     };
   });
 }
