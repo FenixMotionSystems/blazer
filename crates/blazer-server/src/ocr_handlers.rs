@@ -457,6 +457,72 @@ pub(crate) async fn handle_ocr_tool(
     }
 }
 
+/// Read a page window of a session attachment as Markdown.
+///
+/// The conversion itself lives in `files::read_attachment_pages`, next to the
+/// chunk cache and the file store. This validates the request and maps a
+/// failure to something the model can read and act on.
+pub(crate) async fn handle_read_attachment_pages_tool(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    let args = &request.args;
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let attachment_id = args
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let start = args.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
+    let end = args.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
+    if session_id.is_empty() || attachment_id.is_empty() || start == 0 || end < start {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(
+                    "read_attachment_pages needs session_id, attachment_id and 1-based pages with start <= end"
+                        .to_string(),
+                ),
+            }),
+        );
+    }
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    let pages = start as u32;
+    let last = end.min(u32::MAX as u64) as u32;
+    match crate::files::read_attachment_pages(
+        &worktrees_dir,
+        session_id,
+        crate::runner::project_scope_for_session(&state.config, session_id).as_deref(),
+        attachment_id,
+        pages,
+        last,
+        &state.config.pdf,
+    )
+    .await
+    {
+        Ok(text) => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output: text,
+                error: None,
+            }),
+        ),
+        Err(error) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(format!("cannot read those pages: {error}")),
+            }),
+        ),
+    }
+}
+
 /// Sanitise an attachment's original file name into a shell- and
 /// filesystem-safe basename (keep `[A-Za-z0-9._-]`, collapse everything else to
 /// `_`). We pass this exact name to the runner's put-file endpoint AND reuse it
@@ -1324,6 +1390,10 @@ pub(crate) async fn remote_tool_execute_handler(
 
     if tool_type == ToolType::Ocr {
         return handle_ocr_tool(&state, &request).await;
+    }
+
+    if tool_type == ToolType::ReadAttachmentPages {
+        return handle_read_attachment_pages_tool(&state, &request).await;
     }
 
     if tool_type == ToolType::RenderPdfPages {

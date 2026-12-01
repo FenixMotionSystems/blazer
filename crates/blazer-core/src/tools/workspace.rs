@@ -524,6 +524,83 @@ pub async fn ocr(args: &Value, manifest: Option<&str>) -> Result<String> {
         .to_string())
 }
 
+/// Read a page window of a session attachment, server-side.
+///
+/// Like `ocr`, the conversion lives where the file does: the server owns the
+/// session file store, the chunk cache and the OCR. This only validates the
+/// request early and forwards it.
+pub async fn read_attachment_pages(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let attachment_id = args
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("read_attachment_pages requires an attachment_id"))?;
+    let start = args
+        .get("start")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("read_attachment_pages requires a start page"))?;
+    let end = args
+        .get("end")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("read_attachment_pages requires an end page"))?;
+    if start == 0 || end < start {
+        bail!("read_attachment_pages needs 1-based pages with start <= end");
+    }
+
+    let value: Value = serde_json::from_str(manifest.unwrap_or("{}"))?;
+    let session_id = value
+        .get("workspace")
+        .and_then(|w| w.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("read_attachment_pages: sessionId not found in manifest"))?;
+
+    let server_base = std::env::var("BLAZER_SERVER_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server for read_attachment_pages")
+        })?;
+
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "tool_name": "read_attachment_pages",
+        "args": {
+            "session_id": session_id,
+            "attachment_id": attachment_id,
+            "start": start,
+            "end": end,
+        }
+    });
+    let mut request = client
+        .post(format!("{server_base}/api/tools/execute"))
+        .timeout(Duration::from_secs(180))
+        .json(&body);
+    if let Some(token) = crate::tools::internal_server_token() {
+        request = request.bearer_auth(token);
+    }
+    let resp = request
+        .send()
+        .await
+        .context("failed to reach server for read_attachment_pages")?;
+    let status = resp.status();
+    let payload: Value = resp.json().await.context("server returned non-JSON")?;
+    if !status.is_success() {
+        let err = payload
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown server error");
+        bail!("read_attachment_pages failed: {err}");
+    }
+    Ok(payload
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or("done")
+        .to_string())
+}
+
 /// Render a page range of a PDF attachment to PNGs so a vision model can *see*
 /// them. Unlike `ocr`, the rasteriser (poppler `pdftoppm`) lives in the runner,
 /// not the server — so this REQUIRES a runner-backed workspace. The heavy lifting

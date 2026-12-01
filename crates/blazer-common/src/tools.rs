@@ -115,6 +115,10 @@ pub enum ToolType {
     /// text as Markdown. Read-only.
     Ocr,
 
+    /// Read a page window of an uploaded PDF attachment as Markdown, converting
+    /// only the chunks that window covers. Read-only.
+    ReadAttachmentPages,
+
     /// Render a page range of an uploaded PDF attachment to PNG images (via the
     /// runner's poppler `pdftoppm`) so a vision-capable model can *see* the
     /// figures/scans on those pages. Returns the workspace-relative PNG paths.
@@ -501,6 +505,7 @@ impl ToolType {
             Self::WorkspacePersist => "workspace_persist",
             Self::WorkspacePutAttachment => "workspace_put_attachment",
             Self::Ocr => "ocr",
+            Self::ReadAttachmentPages => "read_attachment_pages",
             Self::RenderPdfPages => "render_pdf_pages",
             Self::WorkspaceManage => "workspace_manage",
             Self::WorkspaceGuide => "workspace_guide",
@@ -634,6 +639,9 @@ impl ToolType {
                 Some(Self::WorkspacePutAttachment)
             }
             "ocr" | "Ocr" | "ocr_pdf" => Some(Self::Ocr),
+            "read_attachment_pages" | "ReadAttachmentPages" | "read_pdf_pages" => {
+                Some(Self::ReadAttachmentPages)
+            }
             "render_pdf_pages" | "RenderPdfPages" | "render_pages" | "pdf_to_images" => {
                 Some(Self::RenderPdfPages)
             }
@@ -790,6 +798,9 @@ impl ToolType {
             }
             Self::Ocr => {
                 "Runs OCR (glmocr) on an uploaded attachment (PDF) and returns its text as Markdown. Use for scanned/image-only PDFs that have no extractable text layer, or when the user explicitly asks for an OCR of a document. Argument: attachment_id (from the available_attachments catalog)."
+            }
+            Self::ReadAttachmentPages => {
+                "Reads a page window of an uploaded PDF attachment as Markdown. Long documents are converted and cached in page chunks, so this returns the chunks covering start..=end — a window inside one chunk returns that whole chunk. Arguments: attachment_id (from the available_attachments catalog), start and end (1-based, inclusive)."
             }
             Self::RenderPdfPages => {
                 "Renders specific pages of an uploaded PDF attachment to PNG images (poppler pdftoppm at 150 DPI, in the runner) so you can SEE their figures, diagrams, charts or scanned layout. Use when the text layer is not enough and you need to look at the pages. Then view each produced PNG with image_analysis (or, if the chat model has native vision, they are delivered directly). Arguments: attachment_id (from the available_attachments catalog) and pages like \"6-10,13\" (max 20 pages per call)."
@@ -962,6 +973,7 @@ impl ToolType {
             Self::WorkspacePersist => "📌",
             Self::WorkspacePutAttachment => "📎",
             Self::Ocr => "🔤",
+            Self::ReadAttachmentPages => "📄",
             Self::RenderPdfPages => "📑",
             Self::WorkspaceManage => "🧰",
             Self::WorkspaceGuide => "📒",
@@ -1130,6 +1142,7 @@ impl ToolType {
                 | Self::SwarmList
                 | Self::ListSessions
                 | Self::Ocr
+                | Self::ReadAttachmentPages
                 | Self::RenderPdfPages
         )
     }
@@ -1280,6 +1293,7 @@ impl ToolType {
             Self::WorkspacePersist,
             Self::WorkspacePutAttachment,
             Self::Ocr,
+            Self::ReadAttachmentPages,
             Self::RenderPdfPages,
             Self::WorkspaceManage,
             Self::WorkspaceGuide,
@@ -1565,6 +1579,25 @@ impl ToolType {
                     }
                 },
                 "required": ["attachment_id"]
+            }),
+
+            Self::ReadAttachmentPages => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "attachment_id": {
+                        "type": "string",
+                        "description": "The id of the PDF attachment, from the available_attachments catalog."
+                    },
+                    "start": {
+                        "type": "integer",
+                        "description": "First page of the window, 1-based."
+                    },
+                    "end": {
+                        "type": "integer",
+                        "description": "Last page of the window, 1-based and inclusive."
+                    }
+                },
+                "required": ["attachment_id", "start", "end"]
             }),
 
             Self::RenderPdfPages => serde_json::json!({
@@ -4209,6 +4242,7 @@ impl ToolType {
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
             Self::Ocr => "attachment_id: str",
+            Self::ReadAttachmentPages => "attachment_id: str, start: int, end: int",
             Self::RenderPdfPages => "attachment_id: str, pages: str",
             Self::WorkspaceManage => "action: list|attach|reset|clone, template?: str, workspace_id?: str, name?: str, url?: str, branch?: str",
             Self::WorkspaceGuide => "action: read|edit, old_string?: str, new_string?: str, append?: str, section?: str",
@@ -4340,6 +4374,7 @@ impl ToolType {
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
             Self::Ocr => "attachment_id: str",
+            Self::ReadAttachmentPages => "attachment_id: str, start: int, end: int",
             Self::RenderPdfPages => "attachment_id: str, pages: str (e.g. \"6-10,13\", max 20 pages)",
             Self::WorkspaceManage => "action: list|attach|reset|clone, template?: str, workspace_id?: str, name?: str, url?: str, branch?: str",
             Self::WorkspaceGuide => "action: read|edit, old_string?: str, new_string?: str, append?: str, section?: str",
@@ -4839,6 +4874,7 @@ pub const AGENT_TOOL_FAMILIES: &[AgentToolFamily] = &[
         tools: &[
             ToolType::ImageAnalysis,
             ToolType::Ocr,
+            ToolType::ReadAttachmentPages,
             ToolType::RenderPdfPages,
         ],
         paid: false,

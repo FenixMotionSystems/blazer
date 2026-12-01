@@ -686,6 +686,7 @@ pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::McpCall,
         ToolType::KnowledgeSearch,
         ToolType::Ocr,
+        ToolType::ReadAttachmentPages,
         ToolType::RenderPdfPages,
     ]
     .iter()

@@ -68,6 +68,58 @@ pub fn pdf_with_text_pages(pages: u32, text_pages: &[u32]) -> Vec<u8> {
     out
 }
 
+/// A PDF whose text pages carry `filler_chars` characters each, so a document
+/// can be made to overflow the injection cap without shipping a fixture.
+pub fn pdf_with_long_pages(pages: u32, text_pages: &[u32], filler_chars: usize) -> Vec<u8> {
+    use lopdf::{dictionary, Object, Stream};
+
+    let mut doc = lopdf::Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let resources = dictionary! {
+        "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+    };
+    let filler = "lorem ipsum dolor sit amet ".repeat(filler_chars / 26 + 1);
+    let filler = &filler[..filler_chars];
+    let mut kids = Vec::new();
+    for page in 1..=pages {
+        let content = if text_pages.contains(&page) {
+            format!("BT /F1 12 Tf 72 720 Td (Page {page} {filler}) Tj ET")
+        } else {
+            String::new()
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => resources.clone(),
+        });
+        kids.push(Object::Reference(page_id));
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => pages as i64,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => Object::Reference(pages_id),
+    });
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("build the fixture pdf");
+    out
+}
+
 /// What the fake answers for one chunk.
 #[derive(Debug, Clone)]
 pub struct Reply {

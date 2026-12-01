@@ -333,7 +333,7 @@ mod tests {
     async fn a_failing_chunk_leaves_a_marker_and_the_rest_still_converts() {
         let served = Arc::new(AtomicUsize::new(0));
         let counter = served.clone();
-        let ocr = FakeOcr::start(Arc::new(move |_: &OcrCall| {
+        let _ocr = FakeOcr::start(Arc::new(move |_: &OcrCall| {
             if counter.fetch_add(1, Ordering::SeqCst) == 0 {
                 Reply::failing(axum::http::StatusCode::BAD_GATEWAY)
             } else {

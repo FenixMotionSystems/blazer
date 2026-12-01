@@ -1216,7 +1216,7 @@ async fn pdf_chunked_text(
                 return None;
             }
             let _ = tokio::fs::write(ocr_sidecar_path(record), &stitched).await;
-            Some(bound_injected_text(&stitched))
+            Some(bound_chunked_pdf_injection(&converted, record))
         }
         Ok(_) => None,
         Err(error) => {
@@ -1235,6 +1235,121 @@ async fn pdf_chunked_text(
             }
         }
     }
+}
+
+/// What a chunked PDF sends the model when its text does not fit: the head, the
+/// index of page ranges, and how to ask for one of them (spec §3).
+///
+/// The plain `bound_injected_text` cut was the whole problem in miniature: a
+/// model handed 12k of a 3,200-page manual with "pull the file" learns nothing
+/// about what it did not see. The page index costs a few hundred characters and
+/// tells it exactly which windows exist; `read_attachment_pages` fetches one.
+fn bound_chunked_pdf_injection(
+    converted: &crate::doc_convert::pdf_chunks::ChunkedPdf,
+    record: &SessionFileRecord,
+) -> String {
+    let stitched = converted.stitched();
+    let total = stitched.chars().count();
+    if total <= ATTACHMENT_TEXT_INJECTION_CAP {
+        return stitched.trim().to_string();
+    }
+    let cap_bytes = stitched
+        .char_indices()
+        .nth(ATTACHMENT_TEXT_INJECTION_CAP)
+        .map(|(i, _)| i)
+        .unwrap_or(stitched.len());
+    let head = blazer_rag::truncate_on_boundary(&stitched, cap_bytes);
+    let failed = converted.failed_chunks();
+    let missing = if failed == 0 {
+        String::new()
+    } else {
+        format!(", {failed} chunk(s) could not be OCR'd")
+    };
+    format!(
+        "{}\n…[truncated; {total} chars over {} pages{missing} — the full text is saved beside the attachment]\n\nPage ranges:\n{}\n\nAsk for one of those ranges with read_attachment_pages(attachment_id=\"{}\", start=<first page>, end=<last page>); the answer is the chunk(s) covering it. Pull the whole file with workspace_put_attachment only if you need to run tools on it.",
+        head.trim(),
+        converted.total_pages,
+        converted.page_index(),
+        record.id
+    )
+}
+
+/// Pages `start..=end` (1-based) of an attachment, as Markdown.
+///
+/// Chunk-granular on purpose: the OCR and the cache work in chunks, so a window
+/// inside one returns that whole chunk under its page header instead of
+/// pretending to split it. The answer is bounded by the same cap as the
+/// injection and says so when it has to cut.
+pub async fn read_attachment_pages(
+    base_dir: &Path,
+    session_id: &str,
+    project: Option<&str>,
+    attachment_id: &str,
+    start: u32,
+    end: u32,
+    pdf: &crate::config::PdfConfig,
+) -> Result<String> {
+    if start == 0 || end < start {
+        anyhow::bail!("pages must be 1-based with start <= end (got {start}-{end})");
+    }
+    let record = load_session_file(base_dir, session_id, project, attachment_id).await?;
+    if record.kind != "pdf" {
+        anyhow::bail!(
+            "read_attachment_pages only reads PDFs; {} is a {}",
+            record.original_name,
+            record.kind
+        );
+    }
+    let bytes = fs::read(&record.absolute_path)
+        .await
+        .with_context(|| format!("cannot read attachment {}", record.original_name))?;
+    let cache = crate::doc_convert::pdf_chunks::ChunkCache::beside(&record.absolute_path);
+    let plan = crate::doc_convert::pdf_chunks::ChunkPlan::from(pdf);
+    let converted = crate::doc_convert::pdf_chunks::convert(&bytes, &cache, &plan)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let end = end.min(converted.total_pages);
+    let selected: Vec<_> = converted
+        .chunks
+        .iter()
+        .filter(|chunk| chunk.end >= start && chunk.start <= end)
+        .collect();
+    if selected.is_empty() {
+        anyhow::bail!(
+            "pages {start}-{end} are outside {} ({} pages)",
+            record.original_name,
+            converted.total_pages
+        );
+    }
+    let mut out = format!(
+        "{}: pages {start}-{end} requested; chunks are {} pages, so a window inside one returns the whole chunk.\n\n",
+        record.original_name, plan.chunk_pages
+    );
+    for chunk in selected {
+        out.push_str(&chunk.header());
+        out.push('\n');
+        out.push_str(chunk.markdown.trim());
+        out.push_str("\n\n");
+    }
+    Ok(bound_tool_output(out))
+}
+
+/// Cap a tool's answer the same way the injection is capped.
+fn bound_tool_output(text: String) -> String {
+    let total = text.chars().count();
+    if total <= ATTACHMENT_TEXT_INJECTION_CAP {
+        return text;
+    }
+    let cap_bytes = text
+        .char_indices()
+        .nth(ATTACHMENT_TEXT_INJECTION_CAP)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let head = blazer_rag::truncate_on_boundary(&text, cap_bytes);
+    format!(
+        "{}\n…[truncated; {total} chars — ask for a narrower page window]",
+        head.trim()
+    )
 }
 
 fn ocr_sidecar_path(record: &SessionFileRecord) -> std::path::PathBuf {
@@ -3085,6 +3200,116 @@ mod tests {
             !chunk.exists(),
             "the chunk cache went with the bytes: {} still exists",
             chunk.display()
+        );
+    }
+
+    /// §3: the injection stays bounded, but a bound that silently drops the
+    /// rest is not good enough. The model must get the beginning, the index of
+    /// page ranges, and how to ask for one of them.
+    #[tokio::test]
+    async fn a_pdf_over_the_injection_cap_keeps_the_head_the_page_index_and_the_way_to_ask() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let all_pages: Vec<u32> = (1..=120).collect();
+        // ~300 chars per page → ~36k chars stitched, three times the 12k cap.
+        let pdf_bytes = crate::doc_convert::test_support::pdf_with_long_pages(120, &all_pages, 300);
+        let id = write_test_attachment_bytes(base, session, "manual.pdf", "application/pdf", &pdf_bytes)
+            .await;
+
+        let note = attachment_context_note(
+            base,
+            session,
+            None,
+            &[id.clone()],
+            true,
+            true,
+            &crate::config::PdfConfig::default(),
+        )
+        .await
+        .unwrap()
+        .expect("note");
+
+        assert!(note.contains("Page 1 "), "the head is there: {note}");
+        assert!(
+            note.contains("<!-- pages 1–50 -->"),
+            "the page index starts at the first chunk: {note}"
+        );
+        assert!(
+            note.contains("<!-- pages 101–120 -->"),
+            "and reaches the last one, so the model knows what is missing: {note}"
+        );
+        assert!(
+            note.contains("read_attachment_pages"),
+            "how to ask for a range: {note}"
+        );
+        assert!(
+            note.contains(&id),
+            "and which attachment to ask about: {note}"
+        );
+        assert!(
+            note.chars().count() < super::ATTACHMENT_TEXT_INJECTION_CAP * 2,
+            "the note is still bounded ({} chars)",
+            note.chars().count()
+        );
+    }
+
+    /// The affordance the note points at, end to end through the tool dispatcher:
+    /// asking for pages 51-60 returns the chunk that covers them, not the file.
+    #[tokio::test]
+    async fn read_attachment_pages_answers_with_the_chunk_that_covers_the_range() {
+        use axum::extract::State;
+        use axum::Json;
+
+        let dir = tempdir().unwrap();
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(dir.path());
+        let base = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+        let session = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        // Fully digital: this test is about the slice, and a scanned chunk would
+        // pull the OCR into it for no reason.
+        let all_pages: Vec<u32> = (1..=120).collect();
+        let pdf_bytes = crate::doc_convert::test_support::pdf_with_text_pages(120, &all_pages);
+        let id = write_test_attachment_bytes(&base, session, "manual.pdf", "application/pdf", &pdf_bytes)
+            .await;
+
+        let request = crate::RemoteToolExecuteRequest {
+            tool_name: "read_attachment_pages".to_string(),
+            args: serde_json::json!({
+                "session_id": session,
+                "attachment_id": id,
+                "start": 51,
+                "end": 60,
+            }),
+            project: None,
+            session_id: Some(session.to_string()),
+            research_run: None,
+        };
+        use axum::response::IntoResponse;
+        let response = crate::ocr_handlers::remote_tool_execute_handler(
+            State(std::sync::Arc::new(state)),
+            Json(request),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let output = payload["output"].as_str().unwrap_or_default().to_string();
+
+        assert_eq!(status, axum::http::StatusCode::OK, "payload: {payload}");
+        assert!(
+            output.contains("<!-- pages 51–100 -->"),
+            "the covering chunk is named: {output}"
+        );
+        assert!(
+            output.contains("Page 51") && output.contains("Page 100"),
+            "and its text arrives: {output}"
+        );
+        assert!(
+            !output.contains("Page 1 "),
+            "the first chunk is not dragged in: {output}"
         );
     }
 
