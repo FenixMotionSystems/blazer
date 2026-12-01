@@ -2934,6 +2934,92 @@ fn native_tool_call_to_openai(call: &NativeToolCall) -> ChatCompletionMessageToo
 // Supports: LM Studio, Ollama, vLLM, SGLang, Lemonade, llama.cpp /v1, …
 // =============================================================================
 
+/// One piece of an OpenAI-compatible `content` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContentPart {
+    /// The model's trace: it belongs on the reasoning channel, never in the
+    /// answer.
+    Thinking(String),
+    /// Answer text.
+    Text(String),
+}
+
+/// Split an OpenAI-compatible `content` value into its pieces.
+///
+/// Chat Completions says a plain string, and every ordinary provider keeps it
+/// that way — splitting a string would be a no-op and must stay one. Mistral's
+/// reasoning models answer with a LIST of chunks instead
+/// (`docs.mistral.ai/capabilities/reasoning`, checked 01-12):
+///
+/// ```text
+/// message.content: [ {"type":"thinking","thinking":[{"type":"text","text":…}]},
+///                    {"type":"text","text":…} ]
+/// ```
+///
+/// and while streaming `delta.content` goes through the same list — a list
+/// carrying the trace while it thinks, one list carrying the closing
+/// ThinkChunk AND the first TextChunk at the transition, and a plain string
+/// once the answer is underway. Nothing in the list is dropped, and order is
+/// kept: the trace of a delta is always emitted before its answer text.
+fn openai_compat_content_parts(value: &serde_json::Value) -> Vec<ContentPart> {
+    match value {
+        serde_json::Value::String(text) if !text.is_empty() => {
+            vec![ContentPart::Text(text.clone())]
+        }
+        serde_json::Value::Array(chunks) => {
+            let mut parts = Vec::new();
+            for chunk in chunks {
+                match chunk.get("type").and_then(|v| v.as_str()) {
+                    Some("thinking") => {
+                        let text = chunk
+                            .get("thinking")
+                            .map(think_chunk_text)
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            parts.push(ContentPart::Thinking(text));
+                        }
+                    }
+                    Some("text") => {
+                        if let Some(text) = chunk
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .filter(|text| !text.is_empty())
+                        {
+                            parts.push(ContentPart::Text(text.to_string()));
+                        }
+                    }
+                    // A chunk type Blazer does not know is skipped rather
+                    // than guessed at.
+                    _ => {}
+                }
+            }
+            parts
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The text inside a ThinkChunk: a list of `{"type":"text","text":…}` parts,
+/// concatenated in order. A bare string is taken as it comes — some relays
+/// skip the inner wrapping.
+fn think_chunk_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                if part.get("type").and_then(|v| v.as_str()) == Some("text") {
+                    if let Some(piece) = part.get("text").and_then(|v| v.as_str()) {
+                        text.push_str(piece);
+                    }
+                }
+            }
+            text
+        }
+        _ => String::new(),
+    }
+}
+
 /// Token counts read from one provider usage blob, kept apart wherever the
 /// provider keeps them apart.
 ///
@@ -3889,11 +3975,17 @@ impl LlmProvider for OpenAiCompatClient {
                     // `reasoning_content`. Alignment is by role scan, not by
                     // index — `build_messages` can skip a message whose builder
                     // failed, and prepends the system message.
+                    //
+                    // Not to a host that 422s on fields it never declared:
+                    // Mistral replays its trace inside `message.content` as
+                    // ThinkChunks, and `reasoning_content` is not in its
+                    // schema, so sending it would cost the whole call.
                     if crate::reasoning::plain_replay_allowed(
                         preserve_reasoning,
                         reasoning_style,
                         &reasoning_caps,
-                    ) {
+                    ) && !crate::reasoning::endpoint_rejects_unknown_fields(&endpoint_base)
+                    {
                         if let Some(messages) =
                             body.get_mut("messages").and_then(|m| m.as_array_mut())
                         {
@@ -4223,13 +4315,37 @@ impl LlmProvider for OpenAiCompatClient {
                                     if let Some(choices) = value.get("choices").and_then(|v| v.as_array()) {
                                         for choice in choices {
                                             let delta = choice.get("delta").unwrap_or(&serde_json::Value::Null);
-                                            let reasoning = delta
+                                            // The trace this delta carries. `reasoning_content`
+                                            // (and its two aliases) is the plain Chat
+                                            // Completions field; Mistral's reasoning models
+                                            // say the same thing in `content`, as a list of
+                                            // chunks (`{"type":"thinking",…}` for the trace,
+                                            // `{"type":"text",…}` for the answer). Both take
+                                            // the reasoning branch below, so the trace reaches
+                                            // the reasoning channel and the answer the text one.
+                                            let mut reasoning_deltas: Vec<String> = delta
                                                 .get("reasoning_content")
                                                 .or_else(|| delta.get("reasoning_text"))
                                                 .or_else(|| delta.get("reasoning"))
                                                 .and_then(|v| v.as_str())
-                                                .filter(|text| !text.is_empty());
-                                            if let Some(reasoning) = reasoning {
+                                                .filter(|text| !text.is_empty())
+                                                .map(str::to_string)
+                                                .into_iter()
+                                                .collect();
+                                            let mut content_deltas: Vec<String> = Vec::new();
+                                            if let Some(content) = delta.get("content") {
+                                                for part in openai_compat_content_parts(content) {
+                                                    match part {
+                                                        ContentPart::Thinking(text) => {
+                                                            reasoning_deltas.push(text)
+                                                        }
+                                                        ContentPart::Text(text) => {
+                                                            content_deltas.push(text)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            for reasoning in reasoning_deltas {
                                                 // A new summary heading starts its own
                                                 // paragraph.
                                                 //
@@ -4249,7 +4365,7 @@ impl LlmProvider for OpenAiCompatClient {
                                                     && !plain_reasoning.ends_with('\n');
                                                 let separator = if starts_heading { "\n\n" } else { "" };
                                                 plain_reasoning.push_str(separator);
-                                                plain_reasoning.push_str(reasoning);
+                                                plain_reasoning.push_str(&reasoning);
                                                 // Reasoning that arrives AFTER the answer has
                                                 // started never reaches the token stream.
                                                 //
@@ -4277,11 +4393,7 @@ impl LlmProvider for OpenAiCompatClient {
                                                 }
                                             }
 
-                                            let content = delta
-                                                .get("content")
-                                                .and_then(|v| v.as_str())
-                                                .filter(|text| !text.is_empty());
-                                            if let Some(content) = content {
+                                            for content in content_deltas {
                                                 emitted_text = true;
                                                 if reasoning_open {
                                                     let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
@@ -4290,7 +4402,7 @@ impl LlmProvider for OpenAiCompatClient {
                                                 if !got_server_usage {
                                                     tok_pred += 1;
                                                 }
-                                                let _ = tx.send(StreamEvent::Token { content: content.to_string() }).await;
+                                                let _ = tx.send(StreamEvent::Token { content }).await;
                                             }
                                             // Native function-calling deltas: id/name arrive on
                                             // the first chunk of each index; arguments is a
@@ -5986,6 +6098,10 @@ impl LlmProvider for AnthropicCompatClient {
 
 #[cfg(test)]
 mod native_tool_tests {
+    /// The two tags the client brackets a trace with, built from pieces so no
+    /// writer, formatter or diff can quietly eat the literal pair.
+    const THINK_OPEN: &str = concat!("<", "think", ">");
+    const THINK_CLOSE: &str = concat!("<", "/think", ">");
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -7701,6 +7817,114 @@ mod native_tool_tests {
             ReasoningTrace::Plain {
                 text: "check the cache first".into()
             }
+        );
+    }
+
+    /// Mistral's reasoning models answer `delta.content` as a LIST of chunks
+    /// while they think (`{"type":"thinking","thinking":[{"type":"text",…}]}`),
+    /// then a list carrying the closing ThinkChunk plus the first TextChunk,
+    /// then a plain string (docs.mistral.ai/capabilities/reasoning, 01-12).
+    /// Before this, only `reasoning_content` was read and a list `content` was
+    /// silently dropped: the trace never reached the reasoning channel and the
+    /// first answer chunk was lost with it.
+    const MISTRAL_THINKING_SSE: &str = concat!(
+        r#"data: {"choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"17*20 is 340,"}]}]}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":" plus 51."}]},{"type":"text","text":"391"}]}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{"content":" times 3 is 1173."}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[tokio::test]
+    async fn mistral_thinking_chunks_reach_the_reasoning_channel_and_the_text_the_answer() {
+        let (base_url, _server) = spawn_sse_server(MISTRAL_THINKING_SSE).await;
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "what is 17*23*3?")],
+            ..Default::default()
+        };
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        // The trace renders inside the thinking block and the answer outside it,
+        // exactly as a `reasoning_content` stream does.
+        let tokens: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Token { content } => Some(content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(
+            tokens,
+            format!("{THINK_OPEN}17*20 is 340, plus 51.{THINK_CLOSE}391 times 3 is 1173.")
+        );
+
+        // The replayable artefact is the trace alone: no answer text in it.
+        let trace = events
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::Reasoning(trace) => Some(trace.clone()),
+                _ => None,
+            })
+            .expect("the thinking list produces a Plain trace");
+        assert_eq!(
+            trace,
+            ReasoningTrace::Plain {
+                text: "17*20 is 340, plus 51.".into()
+            }
+        );
+        assert!(matches!(
+            events.last(),
+            Some(StreamEvent::Done {
+                finish_reason: Some(reason),
+                ..
+            }) if reason == "stop"
+        ));
+    }
+
+    /// The documented shape of a whole (non-streamed) `message.content`: the
+    /// same chunk list, with the trace and the answer as two entries. Blazer
+    /// reads every provider turn through the streaming loop, so this is the
+    /// parser-level guard for that shape.
+    #[test]
+    fn a_non_streamed_message_content_list_is_split_the_same_way() {
+        let content = serde_json::json!([
+            {"type": "thinking", "thinking": [{"type": "text", "text": "First, "},
+                                              {"type": "text", "text": "the plan."}]},
+            {"type": "text", "text": "Whale: 391."}
+        ]);
+        assert_eq!(
+            openai_compat_content_parts(&content),
+            vec![
+                ContentPart::Thinking("First, the plan.".into()),
+                ContentPart::Text("Whale: 391.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_plain_string_content_stays_one_piece() {
+        // Nothing changes for every ordinary provider: a string is the answer,
+        // and an empty one produces nothing at all.
+        assert_eq!(
+            openai_compat_content_parts(&serde_json::json!("Hello")),
+            vec![ContentPart::Text("Hello".into())]
+        );
+        assert!(openai_compat_content_parts(&serde_json::json!("")).is_empty());
+        assert!(openai_compat_content_parts(&serde_json::json!(null)).is_empty());
+        // And a list that is only text chunks is still just the answer.
+        assert_eq!(
+            openai_compat_content_parts(&serde_json::json!([
+                {"type": "text", "text": "one "},
+                {"type": "text", "text": "two"}
+            ])),
+            vec![ContentPart::Text("one ".into()), ContentPart::Text("two".into())]
         );
     }
 

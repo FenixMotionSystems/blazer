@@ -368,13 +368,22 @@ pub fn say_none_if_catalogue_vouches(body: &mut Value, style: ReasoningStyle, vo
     }
 }
 
+/// Whether this endpoint answers a field it does not know with a 422.
+///
+/// Mistral does (`extra_forbidden`), and its own trace travels back inside
+/// `message.content` as ThinkChunks, not as Chat Completions'
+/// `reasoning_content`. A host like this must not be handed fields it never
+/// declared, however harmless they are to the permissive ones.
+pub fn endpoint_rejects_unknown_fields(base_url: &str) -> bool {
+    base_url.to_ascii_lowercase().contains("api.mistral.ai")
+}
+
 /// Some hosts validate the body strictly and answer an unknown field with a 422.
 /// Mistral is one: it serves DeepSeek models but refuses DeepSeek's own
 /// `thinking` switch, which `apply_reasoning` adds by model name. Called after
 /// it, with the endpoint the request goes to.
 pub fn drop_fields_the_endpoint_rejects(body: &mut Value, base_url: &str) {
-    let host = base_url.to_ascii_lowercase();
-    if host.contains("api.mistral.ai") {
+    if endpoint_rejects_unknown_fields(base_url) {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("thinking");
         }
@@ -995,6 +1004,19 @@ mod tests {
         let mut native = turned_off("deepseek-v4-pro", &ReasoningCaps::default());
         drop_fields_the_endpoint_rejects(&mut native, "https://api.deepseek.com/v1");
         assert_eq!(native["thinking"], json!({"type": "disabled"}));
+    }
+
+    /// The trace a Mistral reasoning model gives us rides back inside
+    /// `message.content` as ThinkChunks, not as `reasoning_content`: that word
+    /// is not in its schema, and this API refuses what it does not know. The
+    /// request builder asks this before replaying a Plain trace.
+    #[test]
+    fn only_the_strict_hosts_refuse_the_plain_replay_field() {
+        assert!(endpoint_rejects_unknown_fields("https://api.mistral.ai/v1"));
+        assert!(!endpoint_rejects_unknown_fields(
+            "https://api.deepseek.com/v1"
+        ));
+        assert!(!endpoint_rejects_unknown_fields("http://127.0.0.1:8080/v1"));
     }
 
     #[test]
