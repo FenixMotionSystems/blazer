@@ -1796,9 +1796,10 @@ mod tests {
 
         // Listed, by the ordinary listing, as a session of another computer
         // that is not connected — and only once, not twice.
-        let response = crate::sessions::list_sessions_handler(axum::extract::State(
-            Arc::clone(&state),
-        ))
+        let response = crate::sessions::list_sessions_handler(
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Query(crate::sessions::ListQuery::default()),
+        )
         .await;
         let body = axum::body::to_bytes(response.into_response().into_body(), usize::MAX)
             .await
@@ -2152,9 +2153,10 @@ mod tests {
         state.remote.announce(info(RemoteSessionState::Working), tx);
         let state = Arc::new(state);
 
-        let response = crate::sessions::list_sessions_handler(axum::extract::State(Arc::clone(
-            &state,
-        )))
+        let response = crate::sessions::list_sessions_handler(
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Query(crate::sessions::ListQuery::default()),
+        )
         .await;
         let body = axum::body::to_bytes(response.into_response().into_body(), usize::MAX)
             .await
@@ -2171,9 +2173,10 @@ mod tests {
         assert_eq!(remote_row["state"], "working");
 
         state.remote.unregister("s1");
-        let response = crate::sessions::list_sessions_handler(axum::extract::State(Arc::clone(
-            &state,
-        )))
+        let response = crate::sessions::list_sessions_handler(
+            axum::extract::State(Arc::clone(&state)),
+            axum::extract::Query(crate::sessions::ListQuery::default()),
+        )
         .await;
         let body = axum::body::to_bytes(response.into_response().into_body(), usize::MAX)
             .await
