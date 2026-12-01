@@ -104,6 +104,9 @@ pub struct AgentBuilder {
     /// The agent draft the designer writes, when this build is the server's.
     /// `None` everywhere else: the TUI and the tests have no project.
     designer_desk: Option<Arc<dyn crate::tools::DesignerDesk>>,
+    /// A trial run of a draft agent: its tools are real, but a call that would
+    /// leave Blazer is answered instead of made.
+    probe_mode: bool,
     project_slug: Option<String>,
     swarm_events_tx: Option<mpsc::UnboundedSender<(String, AgentMessage)>>,
     /// Where a child reports a refusal to whoever spawned it (P2). The
@@ -163,6 +166,7 @@ impl AgentBuilder {
             server_auth_token: None,
             knowledge_search: None,
             designer_desk: None,
+            probe_mode: false,
             project_slug: None,
             swarm_events_tx: None,
             coordinator_notice_tx: None,
@@ -451,6 +455,14 @@ impl AgentBuilder {
         self
     }
 
+    /// Build the trial run of a draft agent («Probar», `test_agent`): the same
+    /// prompt, model and tools, with every call that would leave Blazer
+    /// answered instead of made.
+    pub fn probe_mode(mut self, on: bool) -> Self {
+        self.probe_mode = on;
+        self
+    }
+
     pub fn project_slug(mut self, slug: String) -> Self {
         self.project_slug = Some(slug);
         self
@@ -681,6 +693,7 @@ impl AgentBuilder {
             server_auth_token,
             knowledge_search,
             designer_desk,
+            probe_mode,
             project_slug,
             swarm_events_tx,
             coordinator_notice_tx,
@@ -1332,6 +1345,7 @@ impl AgentBuilder {
                 te.set_knowledge_search(knowledge_search);
                 te.set_designer_desk(designer_desk);
                 te.set_project_slug(project_slug);
+                te.set_probe_mode(probe_mode);
                 te.set_mcp_tools(mcp_tools);
                 te.set_mcp_live(mcp_executor.clone());
                 te

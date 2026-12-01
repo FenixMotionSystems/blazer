@@ -2,10 +2,11 @@
 //! agent's draft with the person, field by field.
 //!
 //! It is a web session with a workload of its own (`designer`), its own prompt
-//! and exactly two tools. Nothing here is a general assistant: the prompt says
-//! what an agent's instructions are added to, and the manifest says which two
-//! tools exist, so the prompt the model reads and the tools it can call come
-//! from the same place.
+//! and seven tools: the draft in both directions, four ways to read the facts it
+//! must not invent, and `test_agent` to try the agent it is building. Nothing
+//! here is a general assistant: the prompt says what an agent's instructions are
+//! added to, and the manifest says which tools exist, so the prompt the model
+//! reads and the tools it can call come from the same place.
 //!
 //! The text lives in `prompts/designer/agent-designer.md` and is compiled into
 //! the binary like the rest of `prompts/`.
@@ -13,21 +14,24 @@
 use crate::tools::ToolType;
 
 /// The tools the designer can call: write a field of the draft, read it back,
-/// and read the facts it must not invent — which tools exist, which models this
+/// read the facts it must not invent — which tools exist, which models this
 /// server serves, what the project's documents are called, and which other
-/// agents the project already has.
+/// agents the project already has — and run the draft agent once to see what it
+/// does.
 ///
 /// The draft tools run in the server since DA2, and the frame they emit is what
 /// fills the form in `AgentProjectPanel`; the reading tools exist because the
 /// designer used to guess (`file_read`, `gemma2`) and blocking an invented name
-/// blocked nothing (P6, P10, P23).
-pub const TOOLS: [ToolType; 6] = [
+/// blocked nothing (P6, P10, P23). `test_agent` is DA3: the designer checks its
+/// work by running it, instead of describing what the agent would do (P16).
+pub const TOOLS: [ToolType; 7] = [
     ToolType::UpdateAgentDraft,
     ToolType::GetAgentDraft,
     ToolType::ListAgentTools,
     ToolType::ListModels,
     ToolType::ListProjectKnowledge,
     ToolType::ListProjectAgents,
+    ToolType::TestAgent,
 ];
 
 /// The designer's own prompt, without the draft.
