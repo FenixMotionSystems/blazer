@@ -59,12 +59,29 @@ describe('coder progress after a reload', () => {
     expect(mergeCoderJobs(local, polled).map(j => j.id)).toEqual(['a', 'b']);
   });
 
-  // Task 2's question has to survive the refresh: the poll must not clear what
-  // the tab knows while the server has not said anything about it.
-  test('a question the tab already knows is not dropped by a refresh', () => {
+  // The question lives in the job (`pending_question`, lote 13 task 2), so the
+  // server is also the truth about it: when the poll names another one, that is
+  // the one the agent is waiting on.
+  test('the question the server has is the one that stays', () => {
     const local = [job('a', 'running', ['[ask:¿y ahora?]'], '¿y ahora?')];
-    expect(mergeCoderJobs(local, [job('a', 'running', ['[ask:¿y ahora?]'])])[0].pendingQuestion).toBe('¿y ahora?');
     expect(mergeCoderJobs(local, [job('a', 'running', [], 'otra')])[0].pendingQuestion).toBe('otra');
+  });
+
+  // 2026-12-01: answered in tab A, tab B went on saying "Responde al agente…"
+  // and the next thing typed there went out as the answer to a question that
+  // no longer existed — so the agent took it as the clarification it was not.
+  test('the tab that did not answer stops waiting too', () => {
+    const local = [job('a', 'running', ['[ask:¿y ahora?]'], '¿y ahora?')];
+    const polled = [job('a', 'running', ['[ask:¿y ahora?]'])];
+    expect(mergeCoderJobs(local, polled)[0].pendingQuestion).toBeNull();
+  });
+
+  // A poll that left before the question arrived carries a list that is behind
+  // this tab's own feed. It cannot answer for a question it has not seen.
+  test('a refresh older than the question does not drop it', () => {
+    const local = [job('a', 'running', ['[tool:read_file]', '[ask:¿y ahora?]'], '¿y ahora?')];
+    const polled = [job('a', 'running', ['[tool:read_file]'])];
+    expect(mergeCoderJobs(local, polled)[0].pendingQuestion).toBe('¿y ahora?');
   });
 
   // Three seconds is "a few seconds while it runs": often enough to watch a
