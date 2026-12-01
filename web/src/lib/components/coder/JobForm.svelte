@@ -2,7 +2,7 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import type { IconName } from '$lib/components/ui/Icon.svelte';
   import { formatModelLabel } from '$lib/modelLabel';
-  import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos } from '$lib/stores/app.svelte';
+  import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos, startCoderLaunch } from '$lib/stores/app.svelte';
   import { conn, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import { sendSocketMessage } from '$lib/stores/ws.svelte';
   import { onMount } from 'svelte';
@@ -71,14 +71,15 @@
   });
 
   function launch() {
-    if (!prompt.trim()) return;
-    app.pendingCoderForm = {
+    if (!prompt.trim() || app.coderLaunching) return;
+    startCoderLaunch({
+      session_id: draftSessionId,
       repo,
       base_branch: branch,
       prompt,
       provider_id: providerId || undefined,
       model: model || undefined,
-    };
+    });
     sendSocketMessage({
       type: 'launch_coder_job',
       session_id: draftSessionId,
@@ -367,11 +368,19 @@
     </div>
   </div>
 
-  <button class="launch-btn" onclick={launch} disabled={!prompt.trim() || uploading}>
+  {#if app.coderLaunchError}
+    <p class="launch-error" role="alert">{app.coderLaunchError}</p>
+  {/if}
+
+  <button
+    class="launch-btn"
+    onclick={launch}
+    disabled={!prompt.trim() || uploading || app.coderLaunching}
+  >
     <svg viewBox="0 0 16 16" fill="currentColor">
       <path d="M11.596 8.697l-6.363 3.692c-.54.313-1.233-.066-1.233-.697V4.308c0-.63.692-1.01 1.233-.696l6.363 3.692a.802.802 0 0 1 0 1.393"/>
     </svg>
-    {copy.launchAgent}
+    {app.coderLaunching ? copy.launching : copy.launchAgent}
   </button>
 </div>
 
@@ -452,6 +461,17 @@
 .att-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* Launch */
+.launch-error {
+  margin-top: 10px;
+  padding: 8px 11px;
+  border: 1px solid rgba(248,113,113,0.35);
+  border-radius: var(--r-sm);
+  background: rgba(248,113,113,0.08);
+  color: var(--red);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
 .launch-btn {
   width: 100%; padding: 10px; margin-top: 10px;
   background: var(--accent); border: none; color: #fff;

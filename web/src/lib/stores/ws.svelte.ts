@@ -6,6 +6,7 @@ import type { Attachment, ChatMessage, CanvasState } from '$lib/types';
 import { CanvasParser, patchesFromEdits, type ParsedCanvasEditState, type ParsedCanvasState } from '$lib/canvas-parser';
 import {
   app,
+  failCoderLaunch,
   fetchCoderJobs,
   fetchGithubAccounts,
   hydrateServerChatSession,
@@ -18,10 +19,12 @@ import {
   syncResearchCanvas,
   openResearchCanvas,
   setSettleOpenStream,
+  settleCoderLaunch,
 } from './app.svelte';
 import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, closeBackgroundReply, settleBackgroundToolCall } from '$lib/streamResume';
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
+import { coderLaunchErrorGoesToForm } from '$lib/coderLaunch';
 import { toolRowStatus } from '$lib/toolRowStatus';
 import { enqueue as enqueueMessage, takeById, takeAll, mergeForResend, type QueuedMessage } from '$lib/messageQueue';
 import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
@@ -2320,6 +2323,20 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'error': {
+      // A launch the Coder form asked for. The request never reached a
+      // conversation, so the chat cannot show or retry it: the refusal goes back
+      // to the form, next to the button that asked (live 2026-11-30: "connect a
+      // GitHub account first" landed nowhere and the reason was lost).
+      if (
+        coderLaunchErrorGoesToForm({
+          launching: app.coderLaunching,
+          sessionId: app.pendingCoderForm?.session_id ?? null,
+          errorSessionId: msgSessionId ?? '',
+        })
+      ) {
+        failCoderLaunch((msg.message as string) || copyFor(app.locale).modelReturnedError);
+        break;
+      }
       // The temporary chat remembered across a reload was swept by the server.
       if (
         typeof localStorage !== 'undefined'
@@ -2446,6 +2463,7 @@ function handleMessage(msg: Record<string, unknown>): void {
         agentMessages: [],
       };
       app.pendingCoderForm = null;
+      settleCoderLaunch();
       app.coderJobs = [job, ...app.coderJobs];
       app.activeJobId = job.id;
       app.coderState = 'running';
