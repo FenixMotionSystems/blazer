@@ -7,6 +7,7 @@
   import ChatPane   from '$lib/components/chat/ChatPane.svelte';
   import { createCoderJobController } from '$lib/chat/coderController.svelte';
   import { coderIsCompacting } from '$lib/chat/coderMessages';
+  import { coderPaneFor } from '$lib/coderView';
   import GithubModal from './GithubModal.svelte';
   import { copyFor } from '$lib/i18n';
 
@@ -23,6 +24,11 @@
     isServerConnectionMode(conn.config)
       && (conn.status !== 'connected' || conn.caps.coder)
   );
+
+  // Which pane shows is decided by the job in front of you, never by whether a
+  // turn is being written: see `coderView.ts`. A job that ends while you watch
+  // it stays on screen with its result (or its error).
+  const pane = $derived(coderPaneFor({ coderAvailable, activeJob }));
 
   const coderController = $derived(activeJob ? createCoderJobController(activeJob) : null);
 
@@ -84,15 +90,15 @@
     <ModelSelector tone="coder" />
   </div>
 
-  {#if !coderAvailable && !activeJob}
+  {#if pane === 'locked'}
     <div class="idle-wrap">
       <div class="locked-card">{copy.coderLocked}</div>
     </div>
-  {:else if app.coderState === 'idle' || !activeJob}
+  {:else if pane === 'form'}
     <div class="idle-wrap">
       <JobForm />
     </div>
-  {:else}
+  {:else if activeJob}
     <div class="running-wrap">
       {#if pipelineOpen}
         <Pipeline job={activeJob} onclose={() => pipelineOpen = false} />
