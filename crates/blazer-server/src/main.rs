@@ -132,8 +132,8 @@ use ocr_handlers::{
 };
 use session_manager::{AgentHandle, SessionManager};
 use sessions::{
-    delete_session_handler, export_session_handler, import_session_handler, list_sessions_handler,
-    rename_session_handler,
+    archive_session_handler, delete_session_handler, export_session_handler,
+    import_session_handler, list_sessions_handler, rename_session_handler,
 };
 use util::*;
 
@@ -1705,6 +1705,12 @@ async fn main() -> Result<()> {
             post(remote::take_session_handler),
         )
         .route("/api/sessions/{id}", delete(delete_session_handler))
+        // D6 — out of the list, every file still there; `{"archived": false}`
+        // brings it back. `?archived=1` lists the archived ones.
+        .route(
+            "/api/sessions/{id}/archive",
+            post(archive_session_handler),
+        )
         .route("/api/sessions/{id}/export", get(export_session_handler))
         .route(
             "/api/export/docx",

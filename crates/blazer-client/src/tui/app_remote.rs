@@ -106,6 +106,12 @@ pub(super) enum RemoteRequest {
     /// `/remote folder [ruta]`: where to continue a copy whose own folder is
     /// not on this computer.
     Folder { path: Option<String> },
+    /// `/remote archive [off]`: the server copy stops appearing in the list
+    /// (D6). `off` brings it back; nothing is deleted either way.
+    Archive { archived: bool },
+    /// `/remote delete [yes]`: delete the server copy (D6). The yes is the
+    /// confirmation: there is no undo and no copy left anywhere.
+    Delete { confirm: bool },
     Usage,
 }
 
@@ -241,6 +247,14 @@ pub(super) fn parse_remote_request(args: &[&str]) -> RemoteRequest {
         ["take", "yes"] | ["take", "si"] | ["take", "sí"] => {
             RemoteRequest::Take { confirm: true }
         }
+        // `/remote archive` takes the server copy out of the list; `off` puts
+        // it back. Deleting is separate and asks first.
+        ["archive"] => RemoteRequest::Archive { archived: true },
+        ["archive", "off"] | ["archive", "no"] => RemoteRequest::Archive { archived: false },
+        ["delete"] | ["borrar"] => RemoteRequest::Delete { confirm: false },
+        ["delete", "yes"] | ["delete", "si"] | ["delete", "sí"] | ["borrar", "si"] => {
+            RemoteRequest::Delete { confirm: true }
+        }
         ["folder", rest @ ..] => {
             let path = rest.join(" ").trim().to_string();
             RemoteRequest::Folder {
@@ -262,6 +276,8 @@ impl App {
             RemoteRequest::AllOff => self.remote_all_off(),
             RemoteRequest::Keep => self.remote_offer_kept(),
             RemoteRequest::Take { confirm } => self.remote_take_command(confirm),
+            RemoteRequest::Archive { archived } => self.remote_archive_command(archived),
+            RemoteRequest::Delete { confirm } => self.remote_delete_command(confirm),
             RemoteRequest::Folder { path } => self.remote_folder_command(path),
             RemoteRequest::Usage => crate::tr!(self, "cmd-remote-usage").to_string(),
         }
@@ -404,6 +420,97 @@ impl App {
                 .cloned()
         });
         RemoteFolder::Ask { proposed }
+    }
+
+    /// `/remote archive [off]`: this session's copy on the server stops
+    /// appearing in the list, or comes back. Nothing is deleted either way —
+    /// every file stays in the copy's folder (D6).
+    fn remote_archive_command(&mut self, archived: bool) -> String {
+        let Some(id) = self.active_disk_session_id() else {
+            return crate::tr!(self, "remote-take-nothing").to_string();
+        };
+        let Some((url, token)) = self.remote_endpoint() else {
+            return crate::tr!(self, "cmd-remote-no-server").to_string();
+        };
+        let base = blazer_common::normalize_http_base_url(&url);
+        let client = crate::server_agent::http_client(Some(&token));
+        let endpoint = format!("{base}/api/sessions/{id}/archive");
+        let body = serde_json::json!({
+            "archived": archived,
+            // Only the computer that owns the copy may archive it; the server
+            // checks this against the copy's own marker.
+            "install_id": blazer_common::client_identity::install_id(),
+        });
+        let answer = crate::server_agent::block_on(async move {
+            client
+                .post(&endpoint)
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+        });
+        match answer {
+            Ok(response) if response.status().is_success() => {
+                if archived {
+                    crate::tr!(self, "remote-archive-done").to_string()
+                } else {
+                    crate::tr!(self, "remote-archive-restored").to_string()
+                }
+            }
+            Ok(response) => {
+                let status = response.status().as_u16().to_string();
+                crate::tr!(self, "remote-archive-failed", status = status).to_string()
+            }
+            Err(error) => {
+                crate::tr!(self, "remote-archive-failed", status = error.to_string()).to_string()
+            }
+        }
+    }
+
+    /// `/remote delete [yes]`: delete this session's copy on the server. It asks
+    /// first, because there is no undo and no other copy.
+    fn remote_delete_command(&mut self, confirm: bool) -> String {
+        let Some(id) = self.active_disk_session_id() else {
+            return crate::tr!(self, "remote-take-nothing").to_string();
+        };
+        if !confirm {
+            return crate::tr!(self, "remote-delete-confirm", id = id).to_string();
+        }
+        let Some((url, token)) = self.remote_endpoint() else {
+            return crate::tr!(self, "cmd-remote-no-server").to_string();
+        };
+        let base = blazer_common::normalize_http_base_url(&url);
+        let client = crate::server_agent::http_client(Some(&token));
+        let endpoint = format!("{base}/api/sessions/{id}");
+        let install = blazer_common::client_identity::install_id();
+        let answer = crate::server_agent::block_on(async move {
+            client
+                .delete(&endpoint)
+                .query(&[("install_id", install.as_str())])
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await
+        });
+        match answer {
+            Ok(response) if response.status().is_success() => {
+                // The copy is gone from the server: this window keeps reading
+                // the local transcript it still has, and says which one went.
+                if let Some(key) = self.active_session_id.clone() {
+                    if let Some(session) = self.sessions.get_mut(&key) {
+                        session.read_only = true;
+                        session.remote_machine = None;
+                    }
+                }
+                crate::tr!(self, "remote-delete-done").to_string()
+            }
+            Ok(response) => {
+                let status = response.status().as_u16().to_string();
+                crate::tr!(self, "remote-delete-failed", status = status).to_string()
+            }
+            Err(error) => {
+                crate::tr!(self, "remote-delete-failed", status = error.to_string()).to_string()
+            }
+        }
     }
 
     /// `/remote folder [ruta]`: where to continue a copy whose own folder is
@@ -2324,6 +2431,21 @@ mod tests {
         assert!(!app.sessions.values().any(|session| session.read_only));
     }
 
+    /// D6 — `/remote delete` asks first: with no `yes` nothing is sent, and
+    /// what comes back is the confirmation, not a complaint about a missing
+    /// server.
+    #[test]
+    fn deleting_a_copy_asks_before_it_does_anything() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let id = app.active_disk_session_id().expect("a session");
+        assert_eq!(
+            app.remote_command(&["delete"]),
+            crate::tui::i18n::t(&app.lang, "remote-delete-confirm", &[("id", &id)]).to_string()
+        );
+    }
+
     #[test]
     fn the_order_speaks_one_vocabulary() {
         assert_eq!(parse_remote_request(&[]), RemoteRequest::Status);
@@ -2353,6 +2475,24 @@ mod tests {
             }
         );
         assert_eq!(parse_remote_request(&["keep", "x"]), RemoteRequest::Usage);
+        // D6: archiving is reversible and deleting asks first. Both are
+        // subcommands of `/remote`, never new orders.
+        assert_eq!(
+            parse_remote_request(&["archive"]),
+            RemoteRequest::Archive { archived: true }
+        );
+        assert_eq!(
+            parse_remote_request(&["archive", "off"]),
+            RemoteRequest::Archive { archived: false }
+        );
+        assert_eq!(
+            parse_remote_request(&["delete"]),
+            RemoteRequest::Delete { confirm: false }
+        );
+        assert_eq!(
+            parse_remote_request(&["delete", "yes"]),
+            RemoteRequest::Delete { confirm: true }
+        );
         assert_eq!(parse_remote_request(&["inventado"]), RemoteRequest::Usage);
     }
 

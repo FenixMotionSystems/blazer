@@ -8,7 +8,7 @@
 
 use axum::{
     body::Body,
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -32,6 +32,79 @@ pub(crate) const REMOTE_COPY_FILE: &str = "remote-copy.json";
 
 pub fn remote_copy_marker_path(dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
     session_dir(dir, session_id).join(REMOTE_COPY_FILE)
+}
+
+/// D6 — the marker an archived session leaves in its own folder.
+///
+/// Archiving is not deleting: every file stays where it is and the session
+/// simply stops appearing in the list. `{"archived": false}` takes the marker
+/// away and it comes back, which is what makes it safe to offer.
+pub(crate) const ARCHIVED_FILE: &str = "archived.json";
+
+pub fn archived_marker_path(dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+    session_dir(dir, session_id).join(ARCHIVED_FILE)
+}
+
+/// Whether this session is archived (out of the ordinary list).
+pub fn session_is_archived(dir: &std::path::Path, session_id: &str) -> bool {
+    archived_marker_path(dir, session_id).is_file()
+}
+
+/// Which installation is asking. A copy belongs to the computer that wrote it,
+/// and only that one may archive or delete it; a session of the server's own
+/// has no such marker and belongs to whoever is logged in.
+#[derive(Debug, Default, Deserialize)]
+pub struct OwnerQuery {
+    #[serde(default)]
+    pub install_id: Option<String>,
+}
+
+/// `GET /api/sessions` (the ordinary list) and `?archived=1` (the archived
+/// ones), so recovering is a list too and not a guess.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// What `POST /api/sessions/{id}/archive` accepts.
+#[derive(Debug, Deserialize)]
+pub struct ArchiveRequest {
+    #[serde(default = "archived_by_default")]
+    pub archived: bool,
+    /// The installation asking; checked against the copy's own marker.
+    #[serde(default)]
+    pub install_id: Option<String>,
+}
+
+fn archived_by_default() -> bool {
+    true
+}
+
+/// The refusal for a caller that does not own this copy, if there is one.
+///
+/// `None` means "go ahead": either the session is the server's own, or the
+/// installation asking is the one that wrote the copy.
+fn owner_refusal(
+    dir: &std::path::Path,
+    id: &str,
+    caller_install: Option<&str>,
+) -> Option<Response> {
+    let (_, marker) = remote_copy(dir, id)?;
+    let caller = caller_install.unwrap_or_default().trim();
+    if caller == marker.install_id {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "only the computer that owns this copy can do that",
+                "owner_install": marker.install_id,
+            })),
+        )
+            .into_response(),
+    )
 }
 
 /// The marker a copy of a session owned by another computer leaves in its
@@ -220,67 +293,144 @@ pub(crate) fn is_safe_archive_entry(entry_path: &std::path::Path) -> bool {
 /// Sessions whose owner is another computer are not on disk here: they come
 /// from the remote registry, live, and they leave the list when their owner
 /// disconnects (live mode keeps nothing).
-pub async fn list_sessions_handler(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {
-    let dir = sessions_dir(&state.config);
-    match load_session_index_in_dir(&dir) {
-        Ok(mut entries) => {
-            // The on-disk index predates ephemeral sessions and can contain
-            // stale incognito entries. Protocol loading is authoritative and
-            // deliberately excludes ephemeral sessions.
-            if let Ok(visible_sessions) = load_protocol_sessions(&dir) {
-                let visible_ids = visible_sessions
-                    .into_iter()
-                    .map(|session| session.id)
-                    .collect::<std::collections::HashSet<_>>();
-                entries.retain(|entry| visible_ids.contains(&entry.id));
-            }
-            entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
-            let mut sessions = serde_json::to_value(&entries)
-                .ok()
-                .and_then(|value| value.as_array().cloned())
-                .unwrap_or_default();
-            // A copy of a session that lives on somebody else's computer is an
-            // ordinary entry here, and the live registry publishes the same
-            // session while its owner is connected: one row, not two, and the
-            // live one wins because it knows what the session is doing.
-            let known = state.remote.known_ids();
-            for row in sessions.iter_mut() {
-                let Some(id) = row.get("id").and_then(|id| id.as_str()).map(str::to_string)
-                else {
-                    continue;
-                };
-                if known.contains(&id) {
-                    *row = serde_json::Value::Null;
-                    continue;
-                }
-                if row.get("origin").and_then(|origin| origin.as_str()) != Some(REMOTE_ORIGIN) {
-                    continue;
-                }
-                if let Some((_, marker)) = remote_copy(&dir, &id) {
-                    row["machine"] = json!(marker.machine);
-                    // Its owner is not connected: that is what makes the web
-                    // draw it grey and read-only.
-                    row["connected"] = json!(false);
-                    row["state"] = json!(RemoteSessionState::Idle.as_str());
-                    row["workspace"] = json!(marker.workspace);
-                    // What another computer needs to list it as something it
-                    // could bring: whose it is, that there is a copy, and when
-                    // it last came up.
-                    row["install_id"] = json!(marker.install_id);
-                    row["has_copy"] = json!(true);
-                    row["uploaded_at"] = match remote_copy_uploaded_at(&dir, &id, &marker) {
-                        Some(uploaded_at) => json!(uploaded_at),
-                        None => serde_json::Value::Null,
-                    };
-                }
-            }
-            sessions.retain(|row| !row.is_null());
-            sessions.extend(state.remote.list());
+pub async fn list_sessions_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Query(query): Query<ListQuery>,
+) -> impl IntoResponse {
+    match session_rows(&state) {
+        Ok(rows) => {
+            let dir = sessions_dir(&state.config);
+            let sessions: Vec<serde_json::Value> = rows
+                .into_iter()
+                .filter(|row| row_is_archived(&dir, row) == query.archived)
+                .collect();
             Json(json!({ "sessions": sessions })).into_response()
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Whether a listing row is archived. Only the filesystem knows: the marker
+/// lives in the session's own folder, so it survives a restart and travels with
+/// the session.
+fn row_is_archived(dir: &std::path::Path, row: &serde_json::Value) -> bool {
+    row.get("id")
+        .and_then(|id| id.as_str())
+        .is_some_and(|id| session_is_archived(dir, id))
+}
+
+/// Every session row the server would show, before archived ones are chosen
+/// between: the disk's index with the copies' own data folded in, and the live
+/// remote sessions on top.
+fn session_rows(state: &Arc<crate::AppState>) -> Result<Vec<serde_json::Value>, String> {
+    let dir = sessions_dir(&state.config);
+    let mut entries = load_session_index_in_dir(&dir).map_err(|e| e.to_string())?;
+    // The on-disk index predates ephemeral sessions and can contain
+    // stale incognito entries. Protocol loading is authoritative and
+    // deliberately excludes ephemeral sessions.
+    if let Ok(visible_sessions) = load_protocol_sessions(&dir) {
+        let visible_ids = visible_sessions
+            .into_iter()
+            .map(|session| session.id)
+            .collect::<std::collections::HashSet<_>>();
+        entries.retain(|entry| visible_ids.contains(&entry.id));
+    }
+    entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
+    let mut sessions = serde_json::to_value(&entries)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default();
+    // A copy of a session that lives on somebody else's computer is an
+    // ordinary entry here, and the live registry publishes the same
+    // session while its owner is connected: one row, not two, and the
+    // live one wins because it knows what the session is doing.
+    let known = state.remote.known_ids();
+    for row in sessions.iter_mut() {
+        let Some(id) = row.get("id").and_then(|id| id.as_str()).map(str::to_string) else {
+            continue;
+        };
+        if known.contains(&id) {
+            *row = serde_json::Value::Null;
+            continue;
+        }
+        if row.get("origin").and_then(|origin| origin.as_str()) != Some(REMOTE_ORIGIN) {
+            continue;
+        }
+        if let Some((_, marker)) = remote_copy(&dir, &id) {
+            row["machine"] = json!(marker.machine);
+            // Its owner is not connected: that is what makes the web
+            // draw it grey and read-only.
+            row["connected"] = json!(false);
+            row["state"] = json!(RemoteSessionState::Idle.as_str());
+            row["workspace"] = json!(marker.workspace);
+            // What another computer needs to list it as something it
+            // could bring: whose it is, that there is a copy, and when
+            // it last came up.
+            row["install_id"] = json!(marker.install_id);
+            row["has_copy"] = json!(true);
+            row["uploaded_at"] = match remote_copy_uploaded_at(&dir, &id, &marker) {
+                Some(uploaded_at) => json!(uploaded_at),
+                None => serde_json::Value::Null,
+            };
+        }
+    }
+    sessions.retain(|row| !row.is_null());
+    sessions.extend(state.remote.list());
+    Ok(sessions)
+}
+
+/// `POST /api/sessions/{id}/archive` — `{"archived": true}` takes a session out
+/// of the ordinary list, `{"archived": false}` puts it back. Nothing is
+/// deleted: every file stays in the folder, which is what makes it safe.
+pub async fn archive_session_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<ArchiveRequest>,
+) -> Response {
+    if !is_safe_session_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid session id" })),
+        )
+            .into_response();
+    }
+    let dir = sessions_dir(&state.config);
+    if let Some(refusal) = owner_refusal(&dir, &id, body.install_id.as_deref()) {
+        return refusal;
+    }
+    if !session_dir(&dir, &id).is_dir() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no such session" })),
+        )
+            .into_response();
+    }
+    let marker = archived_marker_path(&dir, &id);
+    let outcome = if body.archived {
+        std::fs::write(
+            &marker,
+            serde_json::to_vec(&json!({
+                "archived_at": blazer_core::session::now_ts(),
+                "install_id": body.install_id,
+            }))
+            .unwrap_or_default(),
+        )
+    } else {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    };
+    match outcome {
+        Ok(()) => Json(json!({ "id": id, "archived": body.archived })).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("could not archive: {error}") })),
         )
             .into_response(),
     }
@@ -340,6 +490,7 @@ pub async fn delete_session_files(
 pub async fn delete_session_handler(
     State(state): State<Arc<crate::AppState>>,
     Path(id): Path<String>,
+    Query(owner): Query<OwnerQuery>,
 ) -> impl IntoResponse {
     if !is_safe_session_id(&id) {
         return (
@@ -347,6 +498,15 @@ pub async fn delete_session_handler(
             Json(json!({ "error": "invalid session id" })),
         )
             .into_response();
+    }
+    // D6 — a copy belongs to the computer that wrote it: no spectator deletes
+    // somebody else's work.
+    if let Some(refusal) = owner_refusal(
+        &sessions_dir(&state.config),
+        &id,
+        owner.install_id.as_deref(),
+    ) {
+        return refusal;
     }
     match delete_session_files(&state, &id).await {
         Ok(()) => (StatusCode::OK, Json(json!({ "deleted": id }))).into_response(),
@@ -778,5 +938,188 @@ mod tests {
         assert!(is_safe_archive_entry(Path::new(&format!(
             "{id}/memory/m.md"
         ))));
+    }
+}
+
+/// D6 — archiving, recovering and deleting a session (a copy of another
+/// computer's included), and who is allowed to do it.
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use axum::extract::{Path, Query, State};
+
+    fn state() -> (tempfile::TempDir, Arc<crate::AppState>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(dir.path());
+        (dir, Arc::new(state))
+    }
+
+    /// A session the server lists: a real transcript in the store, which also
+    /// writes its index entry.
+    fn session(state: &Arc<crate::AppState>, id: &str) {
+        let dir = sessions_dir(&state.config);
+        let mut store = blazer_core::SessionStore::new_in_dir(&dir, id).expect("a store");
+        store
+            .append(&blazer_core::SessionEntry::SessionStart {
+                session_id: id.to_string(),
+                project_dir: None,
+                ts: blazer_core::session::now_ts(),
+            })
+            .expect("the session starts");
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "hola".into(),
+                ts: blazer_core::session::now_ts(),
+                kind: None,
+            })
+            .expect("a message");
+    }
+
+    /// The marker that says the folder belongs to another computer. Its owner
+    /// is the installation that wrote it, and only that one may touch it.
+    fn copy_marker(state: &Arc<crate::AppState>, id: &str, install: &str) {
+        let marker = RemoteCopyMarker {
+            machine: "workstation".into(),
+            install_id: install.into(),
+            title: "una copia".into(),
+            workspace: "/home/user/proyectos/blazer".into(),
+            permission_mode: "auto".into(),
+            owner_epoch: 3,
+            uploaded_at: String::new(),
+            messages: Vec::new(),
+        };
+        std::fs::write(
+            remote_copy_marker_path(&sessions_dir(&state.config), id),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .expect("the copy marker");
+    }
+
+    async fn listed(state: &Arc<crate::AppState>, archived: bool) -> Vec<String> {
+        let response = list_sessions_handler(
+            State(Arc::clone(state)),
+            Query(ListQuery { archived }),
+        )
+        .await
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        let listing: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        listing["sessions"]
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter_map(|row| row["id"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    async fn archive(
+        state: &Arc<crate::AppState>,
+        id: &str,
+        archived: bool,
+        install: Option<&str>,
+    ) -> StatusCode {
+        archive_session_handler(
+            State(Arc::clone(state)),
+            Path(id.to_string()),
+            Json(ArchiveRequest {
+                archived,
+                install_id: install.map(str::to_string),
+            }),
+        )
+        .await
+        .status()
+    }
+
+    #[tokio::test]
+    async fn archiving_takes_a_copy_out_of_the_list_and_recovering_brings_it_back() {
+        let (_dir, state) = state();
+        session(&state, "s1");
+        copy_marker(&state, "s1", "inst-workstation");
+        assert_eq!(listed(&state, false).await, vec!["s1".to_string()]);
+
+        assert_eq!(archive(&state, "s1", true, Some("inst-workstation")).await, StatusCode::OK);
+        assert!(
+            listed(&state, false).await.is_empty(),
+            "an archived copy stops appearing in the ordinary list"
+        );
+        assert_eq!(
+            listed(&state, true).await,
+            vec!["s1".to_string()],
+            "and it is in the archived list, so it can be recovered"
+        );
+        assert!(
+            sessions_dir(&state.config).join("s1/conversation.jsonl").is_file(),
+            "archiving deletes nothing"
+        );
+
+        assert_eq!(
+            archive(&state, "s1", false, Some("inst-workstation")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            listed(&state, false).await,
+            vec!["s1".to_string()],
+            "recovering puts it back where it was"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_copy_leaves_no_files_behind() {
+        let (_dir, state) = state();
+        session(&state, "s2");
+        copy_marker(&state, "s2", "inst-workstation");
+        let dir = sessions_dir(&state.config);
+        assert!(dir.join("s2/conversation.jsonl").is_file());
+
+        let response = delete_session_handler(
+            State(Arc::clone(&state)),
+            Path("s2".to_string()),
+            Query(OwnerQuery {
+                install_id: Some("inst-workstation".into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        assert!(!session_dir(&dir, "s2").exists(), "the folder is gone");
+        assert!(
+            !archived_marker_path(&dir, "s2").exists(),
+            "and its markers with it"
+        );
+        assert!(
+            listed(&state, false).await.is_empty(),
+            "nothing is left to list"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_computer_that_owns_a_copy_may_archive_or_delete_it() {
+        let (_dir, state) = state();
+        session(&state, "s3");
+        copy_marker(&state, "s3", "inst-workstation");
+
+        assert_eq!(
+            archive(&state, "s3", true, Some("inst-otro")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(!session_is_archived(&sessions_dir(&state.config), "s3"));
+
+        let response = delete_session_handler(
+            State(Arc::clone(&state)),
+            Path("s3".to_string()),
+            Query(OwnerQuery {
+                install_id: Some("inst-otro".into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            sessions_dir(&state.config).join("s3/conversation.jsonl").is_file(),
+            "a spectator deletes nothing"
+        );
     }
 }
