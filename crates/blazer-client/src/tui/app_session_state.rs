@@ -3007,4 +3007,101 @@ mod session_switch_tests {
         };
         assert_eq!(rows, 6, "the selector does not list every session");
     }
+    /// `--resume` and the selector look in **every** folder, so a session that
+    /// belongs to another project can be open in this process. Its turn is
+    /// written where the session lives: writing it under the folder the TUI was
+    /// launched in left one conversation split in two JSONLs (audit 30-11, C2).
+    #[test]
+    fn a_session_from_another_folder_keeps_its_turn_in_its_own_folder() {
+        let _home = HomeGuard::new();
+        // A project that is not the one this test process was started in.
+        let other_workspace =
+            std::env::temp_dir().join(format!("blazer-otro-proyecto-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&other_workspace).expect("the other project");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+        std::fs::create_dir_all(&other_sessions).expect("its sessions dir");
+        let mut entry = seed_session(
+            &other_sessions,
+            "sesion-ajena",
+            "De otro proyecto",
+            "hola",
+            "qué tal",
+        );
+        // The index row of a real session names the project it belongs to.
+        entry.project_dir = Some(other_workspace.display().to_string());
+
+        let app = app_with_open_session(&entry, &other_sessions);
+
+        // The turn's store: the session's folder, not the launch folder.
+        assert_eq!(
+            app.session_store_dir(),
+            other_sessions,
+            "the turn would be written into the folder we were launched in"
+        );
+        assert_ne!(app.session_store_dir(), App::local_sessions_dir());
+
+        // Written the way the agent writes a turn.
+        let mut store =
+            SessionStore::new_in_dir(&app.session_store_dir(), &entry.id).expect("store");
+        store
+            .append(&SessionEntry::User {
+                content: "otra pregunta".to_string(),
+                ts: now(),
+                kind: None,
+            })
+            .expect("append the turn");
+
+        let written = other_sessions.join(&entry.id).join("conversation.jsonl");
+        assert!(written.exists(), "the turn never reached the session's folder");
+        assert!(
+            !App::local_sessions_dir().join(&entry.id).exists(),
+            "a second JSONL appeared in the folder we were launched in"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
+    /// The metadata mirror follows the session as well. Written here, it was a
+    /// second copy of another project's conversation under this one.
+    #[test]
+    fn a_session_from_another_folder_keeps_its_metadata_there_too() {
+        let _home = HomeGuard::new();
+        let other_workspace =
+            std::env::temp_dir().join(format!("blazer-otro-meta-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&other_workspace).expect("the other project");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+        std::fs::create_dir_all(&other_sessions).expect("its sessions dir");
+        let mut entry = seed_session(
+            &other_sessions,
+            "sesion-ajena-meta",
+            "De otro proyecto",
+            "hola",
+            "qué tal",
+        );
+        entry.project_dir = Some(other_workspace.display().to_string());
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.save_history();
+
+        let there =
+            App::project_session_history_path_in(&other_workspace, &entry.id).expect("its path");
+        let here = App::project_session_history_path_in(&App::current_workspace_dir(), &entry.id)
+            .expect("the launch folder's path");
+        // `save_history` writes from a background thread.
+        for _ in 0..100 {
+            if there.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            there.exists(),
+            "the metadata never reached the session's folder"
+        );
+        assert!(
+            !here.exists(),
+            "the launch folder got a copy of another project's session"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
 }

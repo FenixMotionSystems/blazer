@@ -1073,13 +1073,29 @@ impl App {
     }
 
     /// The folder the focused session's turn belongs to.
+    ///
+    /// The selector and `--resume` look in every known project, so the session
+    /// on screen may belong to a folder that is not this one. Its memory, its
+    /// `AGENTS.md` and its hooks come from there, the way they did when the
+    /// session was created.
     pub(super) fn session_workspace_dir(&self) -> PathBuf {
-        Self::current_workspace_dir()
+        let local = Self::current_workspace_dir();
+        self.active_session()
+            .and_then(|state| state.workspace_dir.clone())
+            .filter(|dir| dir != &local && dir.is_dir())
+            .unwrap_or(local)
     }
 
     /// The session store that holds the focused session.
+    ///
+    /// The folder the panel was opened from, not the one this process started
+    /// in: writing a resumed session's turn under the launch folder split one
+    /// conversation into two JSONLs.
     pub(super) fn session_store_dir(&self) -> PathBuf {
-        Self::sessions_dir_for_workspace(&self.session_workspace_dir())
+        self.active_session()
+            .and_then(|state| state.store_dir.clone())
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| Self::sessions_dir_for_workspace(&self.session_workspace_dir()))
     }
 
     pub(super) fn all_known_session_dirs() -> Vec<PathBuf> {

@@ -12,6 +12,15 @@ use super::models::{PendingApproval, PendingUserQuestion, StreamingResponse, Too
 pub struct TuiSessionState {
     pub id: String,
     pub session: Option<blazer_core::SessionIndexEntry>,
+    /// The sessions folder this panel was opened from, when it is not the
+    /// folder this process was launched in (`--resume` and the selector look
+    /// in every known project). `None` means "this project's own folder", and
+    /// then the paths are resolved when they are needed.
+    pub store_dir: Option<std::path::PathBuf>,
+    /// The project this panel was opened from, when it is not the one this
+    /// process was launched in. Its memory, its `AGENTS.md` and the config
+    /// folder its metadata goes to are that project's.
+    pub workspace_dir: Option<std::path::PathBuf>,
     /// The owner lock on this session's directory. Held while this process
     /// has the session open or is running it; released when it is idle and
     /// the user has moved away. `None` for sessions this process does not own.
@@ -150,6 +159,8 @@ impl TuiSessionState {
         Self {
             id,
             session: None,
+            store_dir: None,
+            workspace_dir: None,
             owner_lock: None,
             read_only: false,
             read_only_owner: None,

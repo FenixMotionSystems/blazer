@@ -28,9 +28,14 @@ impl App {
                     .map(|json| (path, json))
             });
 
-        // Serialise sessions/{uuid}.json metadata payload (sync, trivial cost)
+        // Serialise sessions/{uuid}.json metadata payload (sync, trivial cost).
+        // It follows the session into the folder it belongs to: a resumed
+        // session's metadata written under the launch folder is a second copy
+        // of a conversation that lives elsewhere.
+        let session_workspace = self.session_workspace_dir();
+        let metadata_path = Self::project_session_history_path_in(&session_workspace, &session.id);
         let write_metadata: Option<(std::path::PathBuf, String)> =
-            Self::project_session_history_path(&session.id).and_then(|metadata_path| {
+            metadata_path.and_then(|metadata_path| {
                 let updated_at = chrono::DateTime::parse_from_rfc3339(&session.last_updated)
                     .map(|dt| dt.with_timezone(&chrono::Utc))
                     .unwrap_or_else(|_| chrono::Utc::now());
