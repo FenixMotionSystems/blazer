@@ -1,0 +1,40 @@
+import { copyFor } from '$lib/i18n';
+// Type-only: erased at run time, so this module stays usable without the store.
+import type { Locale } from '$lib/stores/app.svelte';
+
+/**
+ * A sentence the SERVER worded, said in the language of the person reading it.
+ *
+ * The server has no language of its own: it does not know who is on the other
+ * side of the socket. Any copy it writes reaches half the people in the wrong
+ * language — the launch refusal said "No GitHub account connected. Connect
+ * GitHub first." with the web in Spanish, and the question label "Opciones:"
+ * only ever existed in Spanish (2026-12-01). So a message the server authored
+ * travels with a `code`, and the words for it live here, in `i18n.ts`, next to
+ * every other string the person reads.
+ *
+ * `message` is still the fallback: an older server sends no code, a newer one
+ * may send a code this build has never heard of, and losing the reason in
+ * either case is worse than reading it in English.
+ */
+const SERVER_TEXT_KEYS = {
+  coder_no_github_account: 'serverCoderNoGithubAccount',
+  coder_server_restarted: 'serverCoderServerRestarted',
+} as const;
+
+export type ServerTextCode = keyof typeof SERVER_TEXT_KEYS;
+
+/** The message to show: our words when we have them, the server's otherwise. */
+export function serverText(
+  code: string | null | undefined,
+  fallback: string,
+  locale: Locale,
+  copy: Record<string, unknown> | undefined = undefined,
+): string {
+  const key = code ? SERVER_TEXT_KEYS[code as ServerTextCode] : undefined;
+  // `copy` is passed in where it is already at hand (a component's `$derived`
+  // copy); reading the locale here keeps the two in step either way.
+  const words = (copy ?? copyFor(locale)) as Record<string, string>;
+  const translated = key ? words[key] : undefined;
+  return translated?.trim() ? translated : fallback;
+}

@@ -3,6 +3,7 @@
   import { app } from '$lib/stores/app.svelte';
   import type { CoderJob, CoderJobStatus } from '$lib/types';
   import { copyFor } from '$lib/i18n';
+  import { serverText } from '$lib/serverText';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -29,7 +30,12 @@
     ?? (typeof job.status === 'object' && job.status.type === 'done' ? job.status.pr_url : undefined),
   );
   const errorMsg = $derived(
-    typeof job.status === 'object' && job.status.type === 'error' ? job.status.message : undefined,
+    typeof job.status === 'object' && job.status.type === 'error'
+      // A sentence the server worded (a job cut short by a restart) is said in
+      // the reader's language; a real error string from the agent is shown as
+      // it came, because it is a diagnostic, not copy.
+      ? serverText(job.status.code, job.status.message, app.locale, copy)
+      : undefined,
   );
 </script>
 

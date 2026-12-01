@@ -20,7 +20,12 @@ export function coderJobFromApi(raw: any): CoderJob {
   } else if (rawStatus?.type === 'done') {
     status = { type: 'done', pr_url: rawStatus.pr_url ?? rawStatus.prUrl };
   } else if (rawStatus?.type === 'error') {
-    status = { type: 'error', message: rawStatus.message ?? 'Coder job failed' };
+    status = {
+      type: 'error',
+      message: rawStatus.message ?? 'Coder job failed',
+      // The key of a sentence the server worded, when it sent one.
+      code: typeof rawStatus.code === 'string' ? rawStatus.code : undefined,
+    };
   }
 
   const question = raw?.pendingQuestion ?? raw?.pending_question ?? null;

@@ -1,6 +1,7 @@
 import type { ChatController } from './types';
 import type { CoderJob, Attachment } from '$lib/types';
 import { cancelCoderJob, steerCoderJob, answerCoderQuestion } from '$lib/stores/ws.svelte';
+import { app } from '$lib/stores/app.svelte';
 
 // The progress-string → ChatMessage mapping lives in the plain (non-rune)
 // `coderMessages.ts` so it can be unit-tested without pulling in `ws.svelte`
@@ -9,7 +10,7 @@ import { coderMessagesToChat } from './coderMessages';
 
 export function createCoderJobController(job: CoderJob): ChatController {
   return {
-    get messages() { return coderMessagesToChat(job.agentMessages, job.task, job.status); },
+    get messages() { return coderMessagesToChat(job.agentMessages, job.task, job.status, app.locale); },
     get status() {
       const s = job.status;
       if (s === 'cloning' || s === 'running') return 'running';
