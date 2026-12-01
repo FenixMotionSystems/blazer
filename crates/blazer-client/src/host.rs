@@ -13,7 +13,7 @@
 //!   rejected with a reason the model can read, and the reason is kept for the
 //!   final report.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,32 @@ use crate::server_agent;
 use crate::tui::desktop_notice::{self, DesktopNotice};
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 3;
+
+/// Where a machine declares its per-provider ceilings: `local=1,mistral=2`.
+///
+/// Off by default — unset or empty means no ceiling for any provider, which is
+/// exactly the host of yesterday. It is read when `agents serve` starts, so a
+/// running daemon keeps the numbers it was started with.
+pub const PROVIDER_LIMITS_ENV: &str = "BLAZER_AGENT_PROVIDER_LIMITS";
+
+/// The provider ceilings this process was started with, from
+/// [`PROVIDER_LIMITS_ENV`].
+pub fn provider_limits_from_env() -> BTreeMap<String, usize> {
+    provider_limits_from_str(&std::env::var(PROVIDER_LIMITS_ENV).unwrap_or_default())
+}
+
+/// `local=1,mistral=2` as a map. A pair nobody can read is skipped instead of
+/// taking the daemon down: a typo must not cost the host its start.
+pub fn provider_limits_from_str(raw: &str) -> BTreeMap<String, usize> {
+    raw.split(',')
+        .filter_map(|pair| {
+            let (provider, limit) = pair.split_once('=')?;
+            let provider = provider.trim();
+            let limit: usize = limit.trim().parse().ok()?;
+            (!provider.is_empty() && limit > 0).then(|| (provider.to_string(), limit))
+        })
+        .collect()
+}
 const TRACE_LIMIT: usize = 5_000;
 /// How many trace lines a record keeps for `show` after a restart. The file is
 /// rewritten on every state change, so it holds the tail, not the whole run:
@@ -1324,6 +1350,15 @@ pub struct HostState {
     next_name: u64,
     live: usize,
     max_concurrent: usize,
+    /// How many agents of ONE provider may run at the same time, by provider
+    /// id. Empty by default: no ceiling, exactly as before. A provider that is
+    /// under its own ceiling still waits in the queue, never a refusal — a
+    /// local llama.cpp has as many slots as it has, and Mistral serves some
+    /// models at half a request per second.
+    provider_limits: BTreeMap<String, usize>,
+    /// Turns running right now, by provider id. Only the providers with a
+    /// ceiling get an entry; the rest are not counted at all.
+    provider_live: HashMap<String, usize>,
     broadcast: broadcast::Sender<HostEvent>,
     /// The id of the last stop this host announced on the desktop, by agent.
     /// Reading a stop again (a late `watch`, a repeated `agent_wait`) replays
@@ -1414,6 +1449,25 @@ impl HostState {
     /// Whether any agent or published session already answers to this name.
     fn name_taken(&self, name: &str) -> bool {
         self.agents.contains_key(name) || self.published.values().any(|s| s.summary.name == name)
+    }
+}
+
+/// One turn's hold on its provider's ceiling.
+///
+/// Dropped when the turn ends, whichever door it leaves by — which is what
+/// hands the slot to the agent waiting behind it. Nothing else may touch
+/// `provider_live`: a count with two writers is a count that drifts.
+struct ProviderRoomGuard {
+    state: Arc<Mutex<HostState>>,
+    provider: String,
+}
+
+impl Drop for ProviderRoomGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(live) = state.provider_live.get_mut(&self.provider) {
+            *live = live.saturating_sub(1);
+        }
     }
 }
 
@@ -1516,6 +1570,8 @@ impl Host {
                 next_name: 1,
                 live: 0,
                 max_concurrent: max_concurrent.max(1),
+                provider_limits: BTreeMap::new(),
+                provider_live: HashMap::new(),
                 broadcast,
                 noticed_stops: HashMap::new(),
             })),
@@ -1598,6 +1654,68 @@ impl Host {
 
     pub fn max_concurrent(&self) -> usize {
         self.lock().max_concurrent
+    }
+
+    /// A ceiling on how many agents of ONE provider run at the same time.
+    ///
+    /// Off by default — an empty map means "no ceiling", exactly what this
+    /// host did before. A provider that is at its ceiling puts the next agent
+    /// in the queue (the same queue the global limit uses), never a refusal:
+    /// a local llama.cpp has as many slots as it has, and Mistral serves some
+    /// models at half a request per second, so waiting is the point.
+    pub fn with_provider_limits(mut self, limits: BTreeMap<String, usize>) -> Self {
+        let limits: BTreeMap<String, usize> = limits
+            .into_iter()
+            .filter(|(provider, limit)| !provider.trim().is_empty() && *limit > 0)
+            .map(|(provider, limit)| (provider.trim().to_string(), limit))
+            .collect();
+        self.lock().provider_limits = limits;
+        self
+    }
+
+    /// Take one of this provider's slots for the turn.
+    ///
+    /// `already_counted` says the start path already took it (an agent that was
+    /// not queued); either way the guard gives it back when the turn ends, on
+    /// every door it can leave by. `Ok(None)` means the provider has no
+    /// ceiling. `Err` only when the turn was stopped while it was in the queue:
+    /// waiting out a ceiling is a queue, and a queue must still answer a stop.
+    async fn take_provider_room(
+        &self,
+        provider: &str,
+        already_counted: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ProviderRoomGuard>> {
+        if !self.lock().provider_limits.contains_key(provider) {
+            return Ok(None);
+        }
+        if already_counted {
+            return Ok(Some(ProviderRoomGuard {
+                state: Arc::clone(&self.state),
+                provider: provider.to_string(),
+            }));
+        }
+        // The queue. A short poll instead of a wake-up channel: the queue is a
+        // handful of turns and a missed wake-up would park an agent forever,
+        // which is worse than 40 checks a second on a mutex nobody holds.
+        loop {
+            {
+                let mut state = self.lock();
+                let limit = state.provider_limits.get(provider).copied().unwrap_or(0);
+                let live = state.provider_live.get(provider).copied().unwrap_or(0);
+                if live < limit {
+                    *state.provider_live.entry(provider.to_string()).or_insert(0) += 1;
+                    return Ok(Some(ProviderRoomGuard {
+                        state: Arc::clone(&self.state),
+                        provider: provider.to_string(),
+                    }));
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                _ = cancel.cancelled() => return Err(anyhow!("en cola del proveedor: parado")),
+            }
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HostState> {
@@ -1840,9 +1958,29 @@ impl Host {
         };
         let session_id = uuid::Uuid::new_v4().to_string();
         let now = blazer_core::now_ts();
-        let queued = state.live >= state.max_concurrent;
+        // A ceiling of its own takes one slot now, so the agent that comes
+        // behind this one sees it taken (a semaphore read was a race: the
+        // permit was not acquired until the turn task ran).
+        let provider_ceiling = state
+            .provider_limits
+            .get(&resolved.provider_id)
+            .copied()
+            .unwrap_or(0);
+        let provider_live = state
+            .provider_live
+            .get(&resolved.provider_id)
+            .copied()
+            .unwrap_or(0);
+        let queued = state.live >= state.max_concurrent
+            || (provider_ceiling > 0 && provider_live >= provider_ceiling);
         if !queued {
             state.live += 1;
+            if provider_ceiling > 0 {
+                *state
+                    .provider_live
+                    .entry(resolved.provider_id.clone())
+                    .or_insert(0) += 1;
+            }
         }
         let cancel = CancellationToken::new();
         let summary = AgentSummary {
@@ -2461,7 +2599,10 @@ impl Host {
         let host = Arc::clone(self);
         let name = name.to_string();
         tokio::spawn(async move {
-            host.run_agent_with_prompt(&name, spec.prompt).await;
+            // `false`: this turn takes its provider's slot itself. The start
+            // path only counts the agents it did not queue, and a resumed turn
+            // is not one of them.
+            host.run_agent_with_prompt(&name, spec.prompt, false).await;
         });
         Ok(())
     }
@@ -2727,17 +2868,30 @@ impl Host {
     // -------------------------------------------------------------------------
 
     async fn run_agent(self: Arc<Self>, name: &str) {
-        let prompt = {
+        let (prompt, provider_counted) = {
             let state = self.lock();
             match state.agents.get(name) {
-                Some(slot) => slot.spec.prompt.clone(),
+                // The start path took this agent's provider slot when it did
+                // not queue it; the turn must not take it a second time.
+                Some(slot) => (slot.spec.prompt.clone(), !slot.summary.queued),
                 None => return,
             }
         };
-        self.run_agent_with_prompt(name, prompt).await;
+        self.run_agent_with_prompt(name, prompt, provider_counted)
+            .await;
     }
 
-    async fn run_agent_with_prompt(self: Arc<Self>, name: &str, prompt: String) {
+    /// `provider_counted` says whether the provider's slot for this turn is
+    /// already held: the start path takes it, and a resumed turn takes its own.
+    /// Getting this one backwards does not fail loudly — the guard simply hands
+    /// back a slot nobody took, and that provider's ceiling erodes a turn at a
+    /// time.
+    async fn run_agent_with_prompt(
+        self: Arc<Self>,
+        name: &str,
+        prompt: String,
+        provider_counted: bool,
+    ) {
         let (spec, resolved, cancel, queued) = {
             let state = self.lock();
             let Some(slot) = state.agents.get(name) else {
@@ -2776,6 +2930,13 @@ impl Host {
 
         // A queued agent holds no permit and no session yet: it waits here so
         // the limit is a concurrency limit, not a rejection.
+        //
+        // The provider's own ceiling is a second gate, held for the whole turn
+        // and released when it ends: with `local = 1` two agents of that
+        // provider run one behind the other, and an agent of another provider
+        // does not wait for them (PENDIENTES 21-11, the 30-agent bench against
+        // a four-slot llama.cpp).
+        let _provider_room: Option<ProviderRoomGuard>;
         if queued {
             let permit = tokio::select! {
                 permit = self.permits.clone().acquire_owned() => permit.ok(),
@@ -2785,6 +2946,14 @@ impl Host {
                 self.finish_slot(name, StopKind::Stopped);
                 return;
             };
+            let Ok(provider_room) = self
+                .take_provider_room(&resolved.provider_id, false, &cancel)
+                .await
+            else {
+                self.finish_slot(name, StopKind::Stopped);
+                return;
+            };
+            _provider_room = provider_room;
             let mut state = self.lock();
             if let Some(slot) = state.agents.get_mut(name) {
                 slot.summary.queued = false;
@@ -2799,6 +2968,17 @@ impl Host {
             // We took a live slot at start; acquiring the permit is a no-op
             // unless another path already filled the quota.
             let _ = self.permits.clone().acquire_owned().await;
+            // A resumed turn arrives here with `provider_counted` false: it
+            // takes its own slot, waiting in the queue if that provider is at
+            // its ceiling, exactly as a fresh agent does.
+            let Ok(provider_room) = self
+                .take_provider_room(&resolved.provider_id, provider_counted, &cancel)
+                .await
+            else {
+                self.finish_slot(name, StopKind::Stopped);
+                return;
+            };
+            _provider_room = provider_room;
         }
 
         let sessions_dir = self
@@ -8490,6 +8670,181 @@ mod tests {
         assert!(names[3].1, "the fourth is the queued one");
         provider.release();
         for (name, _) in &names {
+            let _ = host.stop(name);
+        }
+    }
+
+    #[test]
+    fn the_provider_ceilings_are_read_the_way_a_machine_writes_them() {
+        let limits = provider_limits_from_str("local=1, mistral=2");
+        assert_eq!(limits.get("local"), Some(&1));
+        assert_eq!(limits.get("mistral"), Some(&2));
+        // Off by default, and a pair nobody can read is skipped rather than
+        // taking the daemon down.
+        assert!(provider_limits_from_str("").is_empty());
+        assert!(provider_limits_from_str("local").is_empty());
+        assert!(provider_limits_from_str("local=0").is_empty());
+        assert!(provider_limits_from_str("=3,otro=x").is_empty());
+    }
+
+    /// 21-11: 30 agents started against a four-slot llama.cpp and 26 ran at
+    /// once. The host only had one global ceiling, so a provider's own limit
+    /// (llama.cpp's slots, Mistral's half a request per second) could not be
+    /// respected. With a ceiling of 1 the second agent of that provider waits
+    /// in the queue, and an agent of another provider runs straight away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_provider_ceiling_queues_its_own_agents_and_not_another_provider_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = BTreeMap::from([("local".to_string(), 1usize)]);
+        let host = Arc::new(
+            Host::new(3)
+                .with_provider_limits(limits)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime")),
+        );
+        let local = Arc::new(BlockingProvider::new());
+        let (first, _, first_queued) = host
+            .start_with_test_provider(spec(dir.path(), "uno"), local.clone(), "local", "m")
+            .unwrap();
+        assert!(!first_queued, "the first one takes the only slot");
+        let (second, _, second_queued) = host
+            .start_with_test_provider(spec(dir.path(), "dos"), local.clone(), "local", "m")
+            .unwrap();
+        assert!(
+            second_queued,
+            "the second agent of the same provider waits in the queue"
+        );
+
+        let other = Arc::new(BlockingProvider::new());
+        let (third, _, third_queued) = host
+            .start_with_test_provider(spec(dir.path(), "tres"), other.clone(), "otro", "m")
+            .unwrap();
+        assert!(
+            !third_queued,
+            "another provider's ceiling is not this one's: it does not wait"
+        );
+
+        async fn until(provider: &BlockingProvider, expected: usize) -> bool {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if provider.started() >= expected {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or(false)
+        }
+        assert!(
+            until(&local, 1).await && until(&other, 1).await,
+            "one agent per provider is in flight: local={} other={}",
+            local.started(),
+            other.started()
+        );
+        // The queued one really has not reached its provider while the slot is
+        // taken.
+        assert_eq!(
+            local.started(),
+            1,
+            "the second agent of the capped provider must not have called it"
+        );
+
+        // Hand the slot over: the first turn ends, the queued one starts.
+        local.release();
+        assert!(
+            until(&local, 2).await,
+            "the queued agent starts once the slot is free: {}",
+            local.started()
+        );
+
+        other.release();
+        for name in [&first, &second, &third] {
+            let _ = host.stop(name);
+        }
+    }
+
+    /// A resumed turn is a new turn, so it takes its provider's slot again.
+    /// Taking it as if the start path had already done it made the guard hand
+    /// back a slot nobody had taken: one resume per ceiling breach, and the
+    /// provider ran more agents than its own limit allowed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resumed_turn_takes_its_provider_slot_again() {
+        fn held(host: &Arc<Host>) -> usize {
+            host.lock()
+                .provider_live
+                .get("local")
+                .copied()
+                .unwrap_or(0)
+        }
+        async fn until(mut done: impl FnMut() -> bool) -> bool {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let limits = BTreeMap::from([("local".to_string(), 1usize)]);
+        let host = Arc::new(
+            Host::new(3)
+                .with_provider_limits(limits)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime")),
+        );
+        // A turn that ends at once: this agent is resumable right after it.
+        let scripted = ScriptedProvider::new(vec![text("listo"), text("otra vez listo")]);
+        let (first, _, queued) = host
+            .start_with_test_provider(spec(dir.path(), "uno"), scripted.clone(), "local", "m")
+            .unwrap();
+        assert!(!queued, "the first one takes the only slot");
+        let _ = host
+            .wait_stop(&[first.clone()], Some(Duration::from_secs(15)))
+            .await;
+        assert!(
+            until(|| held(&host) == 0).await,
+            "a turn that ends gives its slot back: {}",
+            held(&host)
+        );
+
+        // This one keeps the slot while the other is resumed behind it.
+        let blocker = Arc::new(BlockingProvider::new());
+        let (second, _, queued) = host
+            .start_with_test_provider(spec(dir.path(), "dos"), blocker.clone(), "local", "m")
+            .unwrap();
+        assert!(!queued, "the slot was free, so the second one takes it");
+        assert!(
+            until(|| blocker.started() > 0).await,
+            "the second agent is in flight"
+        );
+
+        host.send(&first, "otra").expect("resume the finished agent");
+        // The resumed turn either waits in the queue (right) or runs and ends:
+        // it is the ending that gives back the slot it never took.
+        let ran_again = tokio::time::timeout(Duration::from_secs(2), async {
+            while scripted.inputs.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            !ran_again,
+            "the resumed turn must wait for the slot instead of taking it again"
+        );
+        // A wrong turn, already ended, has had time to hand back what it took.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            held(&host),
+            1,
+            "the second agent still holds the provider's only slot"
+        );
+
+        blocker.release();
+        for name in [&first, &second] {
             let _ = host.stop(name);
         }
     }
