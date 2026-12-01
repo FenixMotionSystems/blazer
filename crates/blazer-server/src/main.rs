@@ -3611,6 +3611,22 @@ async fn handle_client_message(
                     .map_err(|error| {
                         anyhow::anyhow!("requested model/provider did not resolve: {error}")
                     })?
+            } else if builder_mode {
+                // The designer of agents is a workload of its own: its route is
+                // `designer_provider`, else the configured provider that serves
+                // Inkling, else the active provider — which is what the builder
+                // chat used before the route existed, and what it still gets if
+                // the route cannot be resolved.
+                match state.backend.designer_provider_handle().await {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "designer route unresolved; using the active provider"
+                        );
+                        backend_routes.agent.clone()
+                    }
+                }
             } else if let Some(ref agent) = project_agent {
                 if let Some(ref rec_model) = agent.recommended_model {
                     // recommended_model is a free-text MODEL name (the agent
