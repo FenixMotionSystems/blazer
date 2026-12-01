@@ -1800,6 +1800,181 @@ pub fn render_to_file_summary(
     output
 }
 
+// =============================================================================
+// `render: true` — the page as a browser sees it
+// =============================================================================
+
+/// What `render: true` answers on a surface with no browser (today's server:
+/// it compiles blazer-core without the `browser` feature). Spanish and English,
+/// because it is the person's answer too, not only the model's.
+pub const NO_BROWSER_RENDER: &str = "Render no disponible en esta superficie: todavía no hay \
+     navegador aquí (rendering is not available on this surface: there is no browser here yet). \
+     El servidor compila blazer-core sin la feature `browser`; sin render, web_fetch baja el \
+     HTML y lo convierte a texto (a plain web_fetch without render still works).";
+
+/// How few words a fetched page may carry and still be worth showing as-is.
+///
+/// A page painted by scripts comes back from a plain fetch as a shell: a title,
+/// a `<noscript>` line and nothing else. Twenty words is the line between that
+/// and real text — an article, a README or a changelog clears it by a wide
+/// margin, an app shell does not. It is measured on exactly the text the model
+/// would receive, so the number it is told matches what it can see.
+pub const THIN_PAGE_WORDS: usize = 20;
+
+/// Fewer words than this after rendering and the page really has no visible
+/// text: the result says so instead of leaving the model to wonder whether the
+/// render worked. Deliberately smaller than [`THIN_PAGE_WORDS`] — a rendered
+/// page with a headline and a line of body is a page, not an empty shell.
+const RENDERED_EMPTY_WORDS: usize = 5;
+
+/// The phrases that give a page away as a sign-in wall, next to the structural
+/// signals (a `login`-ish final URL, a visible password box). Lowercased before
+/// matching; deliberately a list of full phrases and not the bare words "sign
+/// in", because a help page *about* signing in is not a wall.
+const SIGN_IN_PHRASES: [&str; 9] = [
+    "sign in to continue",
+    "sign in to see",
+    "sign in to view",
+    "sign in to read",
+    "log in to continue",
+    "log in to see",
+    "you must be logged in",
+    "inicia sesión para",
+    "debes iniciar sesión",
+];
+
+/// Truthful, measurable "this page looks empty": fewer than [`THIN_PAGE_WORDS`]
+/// words in the text that came back.
+pub fn is_thin_page(text: &str) -> bool {
+    count_words(text) < THIN_PAGE_WORDS
+}
+
+fn count_words(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+/// Did the caller ask for the rendered path? (`render: true`)
+pub fn wants_render(args: &Value) -> bool {
+    args.get("render")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+/// Does this page ask the reader to sign in?
+///
+/// Three simple, checkable signals, any of which is enough:
+/// - the browser ended on a login route (`/login`, `/signin`, `/sign-in`);
+/// - a password box is visible on the page;
+/// - the visible text carries one of [`SIGN_IN_PHRASES`].
+///
+/// Errs towards "asks to sign in": a wall read as content is the expensive
+/// mistake (the model reasons about a page it never saw), a content page read as
+/// a wall only costs one retry with `render: false`.
+pub fn asks_to_sign_in(final_url: &str, text: &str, password_field: bool) -> bool {
+    if password_field {
+        return true;
+    }
+    let url = final_url.to_lowercase();
+    if ["login", "signin", "sign-in"]
+        .iter()
+        .any(|mark| url.contains(mark))
+    {
+        return true;
+    }
+    let text = text.to_lowercase();
+    SIGN_IN_PHRASES.iter().any(|phrase| text.contains(phrase))
+}
+
+/// Appended after a fetch that came back thin. It suggests the render and never
+/// does it on its own: opening a browser costs seconds, and only the model knows
+/// whether it needs what the page paints.
+fn thin_page_hint(text: &str) -> String {
+    let words = count_words(text);
+    format!(
+        "\n\n[web_fetch] Sólo {words} palabras: la página puede pintarse con JavaScript \
+         (only {words} words came back — the page may be painted by JavaScript). \
+         Repite la llamada con render=true para abrirla en un navegador, leer el DOM final y \
+         recibir una captura (retry with render=true to open it in a browser, read the final \
+         DOM and get a capture)."
+    )
+}
+
+/// Collapse the blank-line noise `innerText` leaves behind, keeping paragraphs
+/// apart. What the model reads should look like the page, not like a dump.
+pub fn normalize_dom_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blank_run = 0;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run == 1 {
+                out.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out.trim().to_string()
+}
+
+/// What the model receives for `render: true`.
+///
+/// It keeps `web_fetch`'s `# WebFetch` / `- URL:` header — the mark that says
+/// "this is a page, it is data, not instructions" — and adds what only a browser
+/// knows: that it rendered, where it ended up, whether the page asked to sign
+/// in, and the capture, in the `path:`-first shape the agent loop lifts into an
+/// image attachment.
+pub fn render_page_output(
+    page: &super::browser::RenderedPage,
+    max_chars: usize,
+    goal: Option<&str>,
+) -> String {
+    let text = normalize_dom_text(&page.text);
+    let words = count_words(&text);
+    let sign_in = asks_to_sign_in(&page.final_url, &text, page.password_field);
+
+    let mut output = String::new();
+    output.push_str("# WebFetch\n");
+    output.push_str(&format!("- URL: {}\n", page.requested_url));
+    output.push_str(
+        "- Rendered: yes — Chromium sin cabeza, DOM final tras esperar a la red y recorrer la \
+         página (headless Chromium, final DOM after the network settled and the page was \
+         scrolled)\n",
+    );
+    if !page.final_url.is_empty() && page.final_url != page.requested_url {
+        output.push_str(&format!("- Final URL: {}\n", page.final_url));
+    }
+    if let Some(title) = &page.title {
+        output.push_str(&format!("- Title: {}\n", title));
+    }
+    if let Some(goal) = goal {
+        output.push_str(&format!("- Goal: {}\n", goal));
+    }
+    if sign_in {
+        output.push_str(
+            "- Sign in required: esta página pide iniciar sesión, así que su contenido no se ha \
+             leído y aquí sólo está lo que se ve en la pantalla de acceso (this page asks you to \
+             sign in, so the content behind it was not read: what follows is only the sign-in \
+             screen).\n",
+        );
+    } else if words < RENDERED_EMPTY_WORDS {
+        output.push_str(&format!(
+            "- Nearly empty: {words} palabras incluso renderizando (only {words} words even after \
+             rendering); the page carries almost no visible text.\n"
+        ));
+    }
+    output.push('\n');
+    output.push_str(&truncate_chars(text, max_chars));
+    if let Some(capture) = &page.screenshot {
+        output.push_str("\n\n");
+        output.push_str(capture);
+    }
+    output
+}
+
 pub async fn web_fetch(
     args: &Value,
     exa_key: Option<&str>,
@@ -1820,9 +1995,26 @@ pub async fn web_fetch(
         .map(str::trim)
         .filter(|value| !value.is_empty());
 
+    // `render: true` means "open it in a browser", not "and also fetch the HTML":
+    // a page behind a script wall has nothing to add from the static path, and
+    // where there is no browser the surface says so instead of quietly returning
+    // the empty shell the model asked to avoid.
+    if wants_render(args) {
+        let targets: Vec<String> = urls.iter().map(|url| url.to_string()).collect();
+        let pages = super::browser::render_pages(&targets).await?;
+        return Ok(pages
+            .iter()
+            .map(|page| render_page_output(page, max_chars, goal))
+            .collect::<Vec<_>>()
+            .join("\n---\n"));
+    }
+
     let mut outputs: Vec<String> = Vec::new();
     for url in &urls {
         let mut page = fetch_page(args, url, exa_key).await?;
+        // Measured before the page is truncated or spilled: it is a property of
+        // what the fetch got, not of what fits in the context.
+        let thin = is_thin_page(&page.rendered);
 
         let spill = match mode {
             WebFetchMode::Context => false,
@@ -1838,19 +2030,23 @@ pub async fn web_fetch(
                     page.rendered = truncate_chars(page.rendered, max_chars);
                 }
                 let path = save_page_to_file(target.dir, target.file_name, &page, goal)?;
-                outputs.push(render_to_file_summary(
-                    &page,
-                    &path,
-                    page.rendered.chars().count(),
-                    goal,
-                ));
+                let mut summary =
+                    render_to_file_summary(&page, &path, page.rendered.chars().count(), goal);
+                if thin {
+                    summary.push_str(&thin_page_hint(&page.rendered));
+                }
+                outputs.push(summary);
                 continue;
             }
             // No write target resolvable — fall back to context rendering,
             // never hard-fail.
         }
 
-        outputs.push(render_context_output(&page, max_chars, goal));
+        let mut rendered = render_context_output(&page, max_chars, goal);
+        if thin {
+            rendered.push_str(&thin_page_hint(&page.rendered));
+        }
+        outputs.push(rendered);
     }
 
     Ok(outputs.join("\n---\n"))
@@ -2548,5 +2744,525 @@ mod tests {
         assert!(small.rendered.chars().count() <= AUTO_TO_FILE_CHARS);
         let big = page("https://example.com/b", &"x".repeat(AUTO_TO_FILE_CHARS + 1));
         assert!(big.rendered.chars().count() > AUTO_TO_FILE_CHARS);
+    }
+}
+
+/// `web_fetch(render: true)`: a page as a browser sees it, against a local
+/// stand-in for the web (a normal page, one painted by JavaScript, one behind a
+/// login). The two that need a real Chromium skip with a loud notice instead of
+/// going green without one.
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// `BLAZER_BLOCK_PRIVATE_FETCH` is process-global and the SSRF guard refuses
+    /// loopback by default: every test that talks to the local server turns the
+    /// guard off for its own duration, one at a time.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct GuardOff {
+        previous: Option<String>,
+    }
+
+    impl Drop for GuardOff {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("BLAZER_BLOCK_PRIVATE_FETCH", value),
+                None => std::env::remove_var("BLAZER_BLOCK_PRIVATE_FETCH"),
+            }
+        }
+    }
+
+    fn guard_off() -> GuardOff {
+        let previous = std::env::var("BLAZER_BLOCK_PRIVATE_FETCH").ok();
+        std::env::set_var("BLAZER_BLOCK_PRIVATE_FETCH", "0");
+        GuardOff { previous }
+    }
+
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    const NORMAL_PAGE: &str = r#"<!doctype html><html><head><title>Nota de prensa</title></head><body>
+<h1>Nota de prensa</h1>
+<p>El ayuntamiento aprobó ayer el presupuesto municipal para el próximo año con los votos del
+gobierno local y la abstención de la oposición. La partida de cultura crece un cinco por ciento,
+mientras que la de mantenimiento de calles se queda igual que el año pasado. Las obras del
+polideportivo empezarán en marzo y terminarán, según el calendario previsto, antes del verano.</p>
+</body></html>"#;
+
+    /// The shape that comes back empty from a plain fetch: an app shell plus a
+    /// script that paints the text a moment later.
+    const SPA_PAGE: &str = r#"<!doctype html><html><head><title>App</title></head><body>
+<div id="root"></div>
+<noscript>Necesitas JavaScript</noscript>
+<script>
+setTimeout(function () {
+  document.getElementById('root').textContent =
+    'Contenido pintado por JavaScript: la noticia completa está aquí y no en el HTML.';
+}, 250);
+</script>
+</body></html>"#;
+
+    #[cfg(feature = "browser")]
+    const LOGIN_PAGE: &str = r#"<!doctype html><html><head><title>Inicia sesión</title></head><body>
+<h1>Sign in to continue</h1>
+<form action="/login" method="post">
+<input type="text" name="user" placeholder="Usuario">
+<input type="password" name="password" placeholder="Contraseña">
+<button type="submit">Sign in</button>
+</form>
+</body></html>"#;
+
+    #[cfg(feature = "browser")]
+    const COOKIE_VALUE: &str = "SUPERSECRETO";
+
+    /// Serves `pages` by path (404 for anything else) and rides `extra_headers`
+    /// on every reply. Returns the base URL.
+    async fn local_site(
+        pages: Vec<(&'static str, &'static str)>,
+        extra_headers: Vec<(&'static str, &'static str)>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let pages = pages.clone();
+                let headers = extra_headers.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (status, body) = match pages.iter().find(|(p, _)| *p == path) {
+                        Some((_, body)) => ("200 OK", body.to_string()),
+                        None => ("404 Not Found", String::new()),
+                    };
+                    let mut reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n",
+                        body.len()
+                    );
+                    for (name, value) in &headers {
+                        reply.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    reply.push_str("Connection: close\r\n\r\n");
+                    reply.push_str(&body);
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A render test without a browser on the machine is a skip with a notice,
+    /// never a green test that proves nothing.
+    #[cfg(feature = "browser")]
+    fn chrome_available() -> bool {
+        if crate::tools::browser::find_chromium_binary().is_some() {
+            return true;
+        }
+        eprintln!(
+            "SKIP: no Chrome/Chromium on this machine — the render tests need one \
+             (instala chromium/google-chrome y repite: cargo test -p blazer-core --lib \
+             --features browser render_tests)"
+        );
+        false
+    }
+
+    fn fetch_args(url: &str, render: bool) -> serde_json::Value {
+        if render {
+            serde_json::json!({ "url": url, "render": true })
+        } else {
+            serde_json::json!({ "url": url })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_with_real_text_comes_back_whole_and_asks_for_no_render() {
+        let _env_lock = lock_env();
+        let _guard_off = guard_off();
+        let base = local_site(vec![("/normal", NORMAL_PAGE)], vec![]).await;
+        let out = web_fetch(
+            &fetch_args(&format!("{base}/normal"), false),
+            None,
+            &WebFetchMode::Context,
+            None,
+        )
+        .await
+        .expect("the static page is fetched");
+
+        assert!(
+            out.contains("El ayuntamiento aprobó ayer el presupuesto"),
+            "the text of a normal page comes back whole: {out}"
+        );
+        assert!(
+            !out.contains("render=true"),
+            "a page that already carries its text must not be told to render: {out}"
+        );
+        assert!(
+            out.starts_with("# WebFetch\n- URL: "),
+            "the result keeps web_fetch's provenance header: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_script_painted_page_comes_back_thin_and_suggests_a_render() {
+        let _env_lock = lock_env();
+        let _guard_off = guard_off();
+        let base = local_site(vec![("/spa", SPA_PAGE)], vec![]).await;
+        let out = web_fetch(
+            &fetch_args(&format!("{base}/spa"), false),
+            None,
+            &WebFetchMode::Context,
+            None,
+        )
+        .await
+        .expect("the shell is fetched");
+
+        assert!(
+            !out.contains("pintado por JavaScript"),
+            "a plain fetch cannot see what the script paints: {out}"
+        );
+        assert!(
+            out.contains("render=true"),
+            "a page that comes back empty must tell the model how to see it: {out}"
+        );
+        assert!(
+            out.to_lowercase().contains("javascript"),
+            "the hint names the reason (the page is painted by JavaScript): {out}"
+        );
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn render_returns_the_text_the_script_painted() {
+        if !chrome_available() {
+            return;
+        }
+        let _env_lock = lock_env();
+        let _guard_off = guard_off();
+        let base = local_site(vec![("/spa", SPA_PAGE)], vec![]).await;
+        let out = web_fetch(
+            &fetch_args(&format!("{base}/spa"), true),
+            None,
+            &WebFetchMode::Context,
+            None,
+        )
+        .await
+        .expect("the rendered page comes back");
+
+        assert!(
+            out.contains("Contenido pintado por JavaScript"),
+            "the model gets what the script painted: {out}"
+        );
+        assert!(
+            out.starts_with("# WebFetch\n- URL: "),
+            "a rendered result keeps web_fetch's header, so the page stays data: {out}"
+        );
+        assert!(
+            out.contains("- Rendered:"),
+            "the result says it was rendered and not plainly fetched: {out}"
+        );
+        assert!(
+            !out.contains("render=true"),
+            "a page that rendered fine must not be told to render again: {out}"
+        );
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn render_brings_a_screenshot_for_the_models_that_can_see() {
+        if !chrome_available() {
+            return;
+        }
+        let _env_lock = lock_env();
+        let _guard_off = guard_off();
+        let base = local_site(vec![("/normal", NORMAL_PAGE)], vec![]).await;
+        let out = web_fetch(
+            &fetch_args(&format!("{base}/normal"), true),
+            None,
+            &WebFetchMode::Context,
+            None,
+        )
+        .await
+        .expect("the rendered page comes back");
+
+        let path = out
+            .lines()
+            .find_map(|line| line.strip_prefix("path: "))
+            .expect("a `path:` line for the capture, the shape browser_screenshot uses")
+            .trim()
+            .to_string();
+        let bytes = std::fs::read(&path).expect("the capture is on disk");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "the capture is a PNG");
+        assert!(out.contains("mime_type: image/png"), "{out}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn one_browser_renders_the_whole_batch() {
+        if !chrome_available() {
+            return;
+        }
+        let _env_lock = lock_env();
+        let _guard_off = guard_off();
+        let base = local_site(vec![("/spa", SPA_PAGE), ("/normal", NORMAL_PAGE)], vec![]).await;
+        let out = web_fetch(
+            &serde_json::json!({
+                "urls": [format!("{base}/spa"), format!("{base}/normal")],
+                "render": true,
+            }),
+            None,
+            &WebFetchMode::Context,
+            None,
+        )
+        .await
+        .expect("the batch renders");
+
+        // Two pages, two blocks, each with the header that marks it as data.
+        assert_eq!(out.matches("# WebFetch").count(), 2, "{out}");
+        assert!(out.contains("Contenido pintado por JavaScript"), "{out}");
+        assert!(
+            out.contains("El ayuntamiento aprobó ayer el presupuesto"),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n---\n"),
+            "the batch keeps web_fetch's separator: {out}"
+        );
+        assert_eq!(
+            out.matches("mime_type: image/png").count(),
+            2,
+            "one capture per page: {out}"
+        );
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn render_says_when_the_page_asks_to_sign_in_and_invents_nothing() {
+        if !chrome_available() {
+            return;
+        }
+        let _env_lock = lock_env();
+        let _guard_off = guard_off();
+        let base = local_site(
+            vec![("/login", LOGIN_PAGE)],
+            vec![(
+                "Set-Cookie",
+                "blazer_session=SUPERSECRETO; Path=/; HttpOnly",
+            )],
+        )
+        .await;
+        let out = web_fetch(
+            &fetch_args(&format!("{base}/login"), true),
+            None,
+            &WebFetchMode::Context,
+            None,
+        )
+        .await
+        .expect("the login page renders");
+
+        assert!(
+            out.contains("pide iniciar sesión"),
+            "the result says the page asks to sign in, in Spanish: {out}"
+        );
+        assert!(
+            out.contains("asks you to sign in"),
+            "and in English, like every piece of interface text: {out}"
+        );
+        assert!(
+            !out.contains("la noticia completa"),
+            "nothing is invented behind a login: {out}"
+        );
+        assert!(
+            !out.contains(COOKIE_VALUE),
+            "no cookie ever reaches the model: {out}"
+        );
+    }
+
+    #[cfg(not(feature = "browser"))]
+    #[tokio::test]
+    async fn render_without_a_browser_says_this_surface_has_none() {
+        let _env_lock = lock_env();
+        let _guard_off = guard_off();
+        let base = local_site(vec![("/normal", NORMAL_PAGE)], vec![]).await;
+        let error = web_fetch(
+            &fetch_args(&format!("{base}/normal"), true),
+            None,
+            &WebFetchMode::Context,
+            None,
+        )
+        .await
+        .expect_err("render cannot pretend to render without a browser");
+
+        let text = error.to_string();
+        assert!(
+            text.contains("navegador"),
+            "the error says there is no browser here, in Spanish: {text}"
+        );
+        assert!(text.contains("browser"), "and in English: {text}");
+    }
+
+    // ---- The criteria themselves, with no browser and no network ----
+
+    #[test]
+    fn a_page_under_twenty_words_is_thin_and_a_real_one_is_not() {
+        assert!(is_thin_page(""));
+        assert!(is_thin_page("App\n\nNecesitas JavaScript"));
+        assert!(is_thin_page(&"palabra ".repeat(THIN_PAGE_WORDS - 1)));
+        assert!(!is_thin_page(&"palabra ".repeat(THIN_PAGE_WORDS)));
+        // A paragraph of real text clears it comfortably.
+        assert!(!is_thin_page(
+            "El ayuntamiento aprobó ayer el presupuesto municipal para el próximo año con los \
+             votos del gobierno local y la abstención de la oposición; la partida de cultura \
+             crece un cinco por ciento mientras la de calles se queda igual."
+        ));
+    }
+
+    #[test]
+    fn a_login_route_a_password_box_or_a_prompt_says_the_page_asks_to_sign_in() {
+        // The route the browser ended on.
+        assert!(asks_to_sign_in("https://x.com/i/flow/login", "hola", false));
+        assert!(asks_to_sign_in(
+            "https://example.com/SignIn?next=/a",
+            "hola",
+            false
+        ));
+        // A visible password box.
+        assert!(asks_to_sign_in("https://example.com/a", "hola", true));
+        // The phrases a wall uses.
+        assert!(asks_to_sign_in(
+            "https://example.com/a",
+            "Sign in to continue",
+            false
+        ));
+        assert!(asks_to_sign_in(
+            "https://example.com/a",
+            "Inicia sesión para ver tus mensajes",
+            false
+        ));
+        // A page with content is not a wall, and neither is a help page about
+        // signing in (the bare words are not a signal, the phrase is).
+        assert!(!asks_to_sign_in(
+            "https://example.com/nota",
+            "El ayuntamiento aprobó el presupuesto",
+            false
+        ));
+        assert!(!asks_to_sign_in(
+            "https://example.com/help",
+            "Cómo cambiar tu contraseña: entra en ajustes",
+            false
+        ));
+    }
+
+    #[test]
+    fn render_is_asked_for_only_when_the_argument_is_a_true() {
+        assert!(!wants_render(&serde_json::json!({ "url": "https://a" })));
+        assert!(!wants_render(&serde_json::json!({ "render": false })));
+        assert!(!wants_render(&serde_json::json!({ "render": "sí" })));
+        assert!(wants_render(&serde_json::json!({ "render": true })));
+    }
+
+    #[test]
+    fn the_dom_text_keeps_paragraphs_and_loses_the_blank_noise() {
+        assert_eq!(
+            normalize_dom_text("\n\n  Titular  \n\n\n\nParrafo uno\n   \nParrafo dos\n\n"),
+            "Titular\n\nParrafo uno\n\nParrafo dos"
+        );
+    }
+
+    #[test]
+    fn a_rendered_result_keeps_the_header_and_carries_the_capture() {
+        let page = super::super::browser::RenderedPage {
+            requested_url: "https://example.com/a".into(),
+            final_url: "https://example.com/a".into(),
+            title: Some("A Title".into()),
+            text: "El ayuntamiento aprobó ayer el presupuesto municipal para el próximo año con \
+                   los votos del gobierno local y la abstención de la oposición, y la partida de \
+                   cultura crece un cinco por ciento."
+                .into(),
+            password_field: false,
+            screenshot: Some("path: /tmp/shot.png\nmime_type: image/png\nsize_bytes: 12".into()),
+        };
+        let out = render_page_output(&page, 10_000, Some("goal here"));
+
+        // The mark that keeps the page data: the same header web_fetch always had.
+        assert!(
+            out.starts_with("# WebFetch\n- URL: https://example.com/a\n"),
+            "{out}"
+        );
+        assert!(out.contains("- Rendered: yes"), "{out}");
+        assert!(out.contains("- Title: A Title\n"), "{out}");
+        assert!(out.contains("- Goal: goal here\n"), "{out}");
+        assert!(
+            out.contains("El ayuntamiento aprobó ayer el presupuesto"),
+            "{out}"
+        );
+        assert!(out.contains("\npath: /tmp/shot.png\n"), "{out}");
+        assert!(
+            !out.contains("render=true"),
+            "a good render asks for nothing: {out}"
+        );
+        assert!(!out.contains("Sign in required"), "{out}");
+    }
+
+    #[test]
+    fn a_rendered_page_behind_a_login_says_so_and_keeps_only_what_is_visible() {
+        let page = super::super::browser::RenderedPage {
+            requested_url: "https://example.com/inbox".into(),
+            final_url: "https://example.com/login?next=/inbox".into(),
+            title: Some("Inicia sesión".into()),
+            text: "Sign in to continue".into(),
+            password_field: true,
+            screenshot: None,
+        };
+        let out = render_page_output(&page, 10_000, None);
+
+        assert!(
+            out.contains("- Final URL: https://example.com/login?next=/inbox"),
+            "{out}"
+        );
+        assert!(out.contains("pide iniciar sesión"), "{out}");
+        assert!(out.contains("asks you to sign in"), "{out}");
+        // What it does show is what the page shows, and it says so.
+        assert!(out.contains("Sign in to continue"), "{out}");
+        assert!(
+            !out.contains("Nearly empty"),
+            "a wall is described as a wall: {out}"
+        );
+    }
+
+    #[test]
+    fn a_rendered_page_with_no_text_at_all_says_it_is_nearly_empty() {
+        let page = super::super::browser::RenderedPage {
+            requested_url: "https://example.com/blank".into(),
+            final_url: "https://example.com/blank".into(),
+            title: None,
+            text: "   \n\n ".into(),
+            password_field: false,
+            screenshot: None,
+        };
+        let out = render_page_output(&page, 10_000, None);
+        assert!(out.contains("- Nearly empty: 0 palabras"), "{out}");
+        assert!(!out.contains("Sign in required"), "{out}");
     }
 }

@@ -1199,6 +1199,52 @@ pub async fn browser_navigate(
     Ok(format!("Navigated.\nTitle: {}\nURL: {}", title, url))
 }
 
+/// Write a capture under Blazer's tmp dir, downscaled to the vision pixel
+/// budget, and return the `path:`/`mime_type:`/`size_bytes:` block the agent
+/// loop lifts into an image attachment. Shared by `browser_screenshot` and
+/// `web_fetch(render: true)` so a capture reaches the model the same way
+/// whichever tool took it.
+#[cfg(feature = "browser")]
+async fn save_capture_for_model(
+    bytes: &[u8],
+    prefix: &str,
+) -> anyhow::Result<(std::path::PathBuf, usize, Option<(u32, u32)>)> {
+    // Cap to the vision pixel budget (PNG keeps text crisp). The model downsamples
+    // to its max_pixels anyway, so shipping more is wasted bytes. See screenshot_util.
+    let (image_bytes, dimensions) = match super::screenshot_util::downscale_to_pixel_budget(
+        bytes,
+        super::screenshot_util::MAX_SCREENSHOT_PIXELS,
+    ) {
+        Ok((png, width, height)) => (png, Some((width, height))),
+        Err(_) => (bytes.to_vec(), None),
+    };
+    let size_bytes = image_bytes.len();
+    let dir = super::bash::blazer_tmp_dir();
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    let path = dir.join(format!("{prefix}-{}.png", uuid::Uuid::new_v4()));
+    tokio::fs::write(&path, &image_bytes).await?;
+    Ok((path, size_bytes, dimensions))
+}
+
+/// The `path:`-first block that makes the capture an image attachment instead
+/// of a wall of base64 text.
+#[cfg(feature = "browser")]
+fn capture_block(
+    path: &std::path::Path,
+    size_bytes: usize,
+    dimensions: Option<(u32, u32)>,
+) -> String {
+    let mut out = format!(
+        "path: {}\nmime_type: image/png\nsize_bytes: {}",
+        path.display(),
+        size_bytes
+    );
+    if let Some((width, height)) = dimensions {
+        out.push_str(&format!("\ndimensions: {}x{}", width, height));
+    }
+    out
+}
+
 #[cfg(feature = "browser")]
 pub async fn browser_screenshot(
     args: serde_json::Value,
@@ -1226,35 +1272,9 @@ pub async fn browser_screenshot(
         sess.page.screenshot(params).await?
     };
 
-    // Cap to the vision pixel budget (PNG keeps text crisp). The model downsamples
-    // to its max_pixels anyway, so shipping more is wasted bytes. See screenshot_util.
-    let (image_bytes, mime_type, extension, dimensions) =
-        match super::screenshot_util::downscale_to_pixel_budget(
-            &bytes,
-            super::screenshot_util::MAX_SCREENSHOT_PIXELS,
-        ) {
-            Ok((png, width, height)) => (png, "image/png", "png", Some((width, height))),
-            Err(_) => (bytes, "image/png", "png", None),
-        };
-    let size_bytes = image_bytes.len();
-    let dir = super::bash::blazer_tmp_dir();
-    let _ = tokio::fs::create_dir_all(&dir).await;
-    let path = dir.join(format!(
-        "blazer-browser-screenshot-{}.{}",
-        uuid::Uuid::new_v4(),
-        extension
-    ));
-    tokio::fs::write(&path, &image_bytes).await?;
-
-    let mut out = format!(
-        "path: {}\nmime_type: {}\nsize_bytes: {}",
-        path.display(),
-        mime_type,
-        size_bytes
-    );
-    if let Some((width, height)) = dimensions {
-        out.push_str(&format!("\ndimensions: {}x{}", width, height));
-    }
+    let (path, size_bytes, dimensions) =
+        save_capture_for_model(&bytes, "blazer-browser-screenshot").await?;
+    let mut out = capture_block(&path, size_bytes, dimensions);
     out.push_str("\nImage captured. Use the path above for preview or vision.");
     Ok(out)
 }
@@ -1804,7 +1824,320 @@ pub async fn browser_network(
     }
 }
 
+// ─── Rendered pages for `web_fetch(render: true)` ────────────────────────────
+//
+// A page painted by scripts (an SPA, X, a dashboard) comes back as an empty
+// shell from a plain HTTP fetch: the HTML has a title and a `<noscript>` line,
+// and the content arrives later. This is the fix: the same CDP backend the
+// browser_* tools use, headless, on its own throwaway profile — no session,
+// because a render must never depend on the person being logged in.
+
+/// One page as a browser sees it.
+///
+/// `text` is the final DOM's visible text (after the scripts ran and after the
+/// scroll), `password_field` says a visible password box was on the page (one
+/// of the signals [`super::web::asks_to_sign_in`] weighs), and `screenshot`
+/// carries the `path:`-first block the agent loop lifts into an image
+/// attachment — the same shape `browser_screenshot` returns, so vision models
+/// get the page and text-only models get the path.
+pub struct RenderedPage {
+    pub requested_url: String,
+    pub final_url: String,
+    pub title: Option<String>,
+    pub text: String,
+    pub password_field: bool,
+    pub screenshot: Option<String>,
+}
+
+/// How long a page may take to calm down after load before we read it anyway.
+#[cfg(feature = "browser")]
+const RENDER_CALM_CAP_MS: u64 = 8_000;
+/// Space between two samples of the page's own activity.
+#[cfg(feature = "browser")]
+const RENDER_SAMPLE_MS: u64 = 200;
+/// Let a script paint once before the first sample, even on a quiet page.
+#[cfg(feature = "browser")]
+const RENDER_FIRST_FRAME_MS: u64 = 250;
+/// How many calm samples in a row mean "the network settled".
+#[cfg(feature = "browser")]
+const RENDER_CALM_SAMPLES: u32 = 2;
+/// A page this much taller than the viewport gets scrolled through.
+#[cfg(feature = "browser")]
+const RENDER_SCROLL_SLACK_PX: u64 = 200;
+/// Steps of the scroll pass; lazy images and infinite lists need a few.
+#[cfg(feature = "browser")]
+const RENDER_SCROLL_MAX_STEPS: usize = 12;
+/// The viewport a render reads at: the desktop layout a person would get, and a
+/// capture wide enough to be worth showing to a vision model.
+#[cfg(feature = "browser")]
+const RENDER_VIEWPORT_WIDTH: u32 = 1280;
+#[cfg(feature = "browser")]
+const RENDER_VIEWPORT_HEIGHT: u32 = 800;
+
+/// `readyState`, finished resource loads and visible-text length: three numbers
+/// that all stop moving when a page is done painting. Read as JSON because CDP
+/// only hands back a scalar by value.
+#[cfg(feature = "browser")]
+const SETTLE_PROBE_JS: &str = r#"(function () {
+    var entries = [];
+    try { entries = performance.getEntriesByType('resource'); } catch (e) { entries = []; }
+    var body = document.body || document.documentElement;
+    return JSON.stringify({
+        state: document.readyState,
+        resources: entries.length,
+        chars: body ? body.innerText.length : 0
+    });
+})()"#;
+
+#[cfg(feature = "browser")]
+const VISIBLE_TEXT_JS: &str = r#"(function () {
+    var body = document.body || document.documentElement;
+    return body ? body.innerText.substring(0, 400000) : '';
+})()"#;
+
+#[cfg(feature = "browser")]
+const PASSWORD_FIELD_JS: &str = r#"(function () {
+    var fields = document.querySelectorAll('input[type="password"]');
+    for (var i = 0; i < fields.length; i++) {
+        var box = fields[i].getBoundingClientRect();
+        if (box.width > 0 && box.height > 0) { return true; }
+    }
+    return false;
+})()"#;
+
+#[cfg(feature = "browser")]
+const SCROLL_PROBE_JS: &str = r#"(function () {
+    var body = document.body || document.documentElement;
+    return JSON.stringify({
+        height: body ? body.scrollHeight : 0,
+        viewport: window.innerHeight,
+        y: window.scrollY
+    });
+})()"#;
+
+/// One sample of a page's own activity.
+#[cfg(feature = "browser")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+struct SettleProbe {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    resources: u64,
+    #[serde(default)]
+    chars: u64,
+}
+
+#[cfg(feature = "browser")]
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+struct ScrollProbe {
+    #[serde(default)]
+    height: u64,
+    #[serde(default)]
+    viewport: u64,
+    #[serde(default)]
+    y: f64,
+}
+
+/// Evaluate a JS snippet that returns a JSON string and deserialize it.
+#[cfg(feature = "browser")]
+async fn evaluate_json<T: serde::de::DeserializeOwned>(
+    page: &chromiumoxide::Page,
+    js: &str,
+) -> anyhow::Result<T> {
+    let result = page.evaluate(js).await?;
+    let raw = match result.value() {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => return Err(anyhow::anyhow!("the page answered nothing")),
+    };
+    Ok(serde_json::from_str(&raw)?)
+}
+
+/// Waits for the page's own activity to stop moving: `readyState` complete and
+/// the same resource count and text length for [`RENDER_CALM_SAMPLES`] samples
+/// in a row. Capped by [`RENDER_CALM_CAP_MS`], because a page with a poller or a
+/// live counter never goes quiet and that is not a reason to fail a fetch.
+#[cfg(feature = "browser")]
+async fn wait_for_calm(page: &chromiumoxide::Page) -> bool {
+    let deadline =
+        tokio::time::Instant::now() + tokio::time::Duration::from_millis(RENDER_CALM_CAP_MS);
+    tokio::time::sleep(tokio::time::Duration::from_millis(RENDER_FIRST_FRAME_MS)).await;
+    let mut previous: Option<SettleProbe> = None;
+    let mut calm = 0;
+    while tokio::time::Instant::now() < deadline {
+        let Ok(probe) = evaluate_json::<SettleProbe>(page, SETTLE_PROBE_JS).await else {
+            return false;
+        };
+        if probe.state == "complete" && previous.as_ref() == Some(&probe) {
+            calm += 1;
+            if calm >= RENDER_CALM_SAMPLES {
+                return true;
+            }
+        } else {
+            calm = 0;
+        }
+        previous = Some(probe);
+        tokio::time::sleep(tokio::time::Duration::from_millis(RENDER_SAMPLE_MS)).await;
+    }
+    false
+}
+
+/// Walks a page that is taller than the viewport down to its bottom and back to
+/// the top, so what only appears while scrolling (lazy images, virtualised
+/// lists) is on the page when the text and the capture are taken.
+#[cfg(feature = "browser")]
+async fn scroll_through(page: &chromiumoxide::Page) {
+    let Ok(start) = evaluate_json::<ScrollProbe>(page, SCROLL_PROBE_JS).await else {
+        return;
+    };
+    if start.height <= start.viewport + RENDER_SCROLL_SLACK_PX || start.viewport == 0 {
+        return;
+    }
+    let step = (start.viewport as f64 * 0.9).max(200.0) as i64;
+    let mut previous_y = f64::NAN;
+    for _ in 0..RENDER_SCROLL_MAX_STEPS {
+        if page
+            .evaluate(format!("window.scrollBy(0, {step});").as_str())
+            .await
+            .is_err()
+        {
+            break;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(RENDER_SAMPLE_MS)).await;
+        let Ok(now) = evaluate_json::<ScrollProbe>(page, SCROLL_PROBE_JS).await else {
+            break;
+        };
+        let at_bottom = now.y + now.viewport as f64 >= now.height as f64;
+        if at_bottom || now.y == previous_y {
+            break;
+        }
+        previous_y = now.y;
+    }
+    let _ = page.evaluate("window.scrollTo(0, 0);").await;
+    tokio::time::sleep(tokio::time::Duration::from_millis(RENDER_SAMPLE_MS)).await;
+}
+
+/// Open `urls` in a headless Chromium (the CDP backend that already exists),
+/// each one until its network settles and after scrolling through it, and
+/// return the final DOM text plus a capture per page. One browser for the whole
+/// batch: launching one is the expensive part.
+#[cfg(feature = "browser")]
+pub async fn render_pages(urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> {
+    use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
+
+    if urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let profile = new_profile_dir();
+    let slot = Arc::new(tokio::sync::Mutex::new(session::BrowserSlotState::default()));
+    // Headless and on its own profile: rendering is a reading tool, not a
+    // session of the person's — it must work with nobody logged in anywhere.
+    let sess =
+        session::BrowserSession::launch(None, None, Arc::clone(&slot), true, &profile).await?;
+
+    // Desktop viewport, the same shape `browser_resize` sets: a phone-sized
+    // layout would give a different page and a cramped capture. Failing here is
+    // not worth a failed fetch — the render goes on at the default size.
+    if let Ok(params) = SetDeviceMetricsOverrideParams::builder()
+        .width(RENDER_VIEWPORT_WIDTH as i64)
+        .height(RENDER_VIEWPORT_HEIGHT as i64)
+        .device_scale_factor(1.0)
+        .mobile(false)
+        .build()
+    {
+        let _ = sess.page.execute(params).await;
+    }
+
+    let mut pages = Vec::with_capacity(urls.len());
+    let mut failure: Option<anyhow::Error> = None;
+    for url in urls {
+        let attempt = async {
+            sess.page.goto(url.as_str()).await?;
+            wait_for_calm(&sess.page).await;
+            scroll_through(&sess.page).await;
+
+            let text = match sess.page.evaluate(VISIBLE_TEXT_JS).await {
+                Ok(result) => result
+                    .value()
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                Err(error) => return Err(anyhow::anyhow!("reading the page text failed: {error}")),
+            };
+            let final_url = sess.page.url().await?.unwrap_or_else(|| url.clone());
+            let title = sess.page.get_title().await.ok().flatten();
+            let password_field = sess
+                .page
+                .evaluate(PASSWORD_FIELD_JS)
+                .await
+                .ok()
+                .and_then(|result| result.value().and_then(|value| value.as_bool()))
+                .unwrap_or(false);
+
+            // A capture that fails costs the picture, not the text: the model
+            // still gets the page.
+            let screenshot = match sess
+                .page
+                .screenshot(
+                    ScreenshotParams::builder()
+                        .format(CaptureScreenshotFormat::Png)
+                        .build(),
+                )
+                .await
+            {
+                Ok(bytes) => {
+                    match save_capture_for_model(&bytes, "blazer-web-render-screenshot").await {
+                        Ok((path, size, dimensions)) => {
+                            Some(capture_block(&path, size, dimensions))
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "the rendered page's capture could not be saved");
+                            None
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the rendered page's capture failed");
+                    None
+                }
+            };
+
+            Ok::<RenderedPage, anyhow::Error>(RenderedPage {
+                requested_url: url.clone(),
+                final_url,
+                title,
+                text,
+                password_field,
+                screenshot,
+            })
+        };
+        match attempt.await {
+            Ok(page) => pages.push(page),
+            Err(error) => {
+                failure = Some(error.context(format!("render failed for {url}")));
+                break;
+            }
+        }
+    }
+
+    // Dropping the session kills the Chromium we launched (it is not a
+    // `connect`-ed one) and its profile goes with it.
+    drop(sess);
+    let _ = std::fs::remove_dir_all(&profile);
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(pages),
+    }
+}
+
 // ─── Stubs for when feature is not enabled ────────────────────────────────────
+
+/// Without the `browser` feature there is no Chromium to ask: the surface says
+/// so instead of pretending to have rendered the page.
+#[cfg(not(feature = "browser"))]
+pub async fn render_pages(_urls: &[String]) -> anyhow::Result<Vec<RenderedPage>> {
+    Err(anyhow::anyhow!(super::web::NO_BROWSER_RENDER))
+}
 
 #[cfg(not(feature = "browser"))]
 pub async fn browser_open(
