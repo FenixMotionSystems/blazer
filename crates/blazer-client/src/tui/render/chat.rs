@@ -339,6 +339,22 @@ fn tool_result_image_path(tool: &ToolExecution) -> Option<String> {
         .and_then(|result| crate::tui::text_utils::detect_result_image_path(&result.output))
 }
 
+/// Whether a tool's result is prose written FOR THE PERSON — a sub-agent's
+/// report, or a document the tool read for them. Its preview reads as
+/// markdown (headings, lists, tables, code), like the model's own messages.
+///
+/// The list is by tool NAME, never by the text: a `#` in a script or a
+/// `**kwargs` in a grep line is content, not markdown, and a command's
+/// output, a source file, a diff or a JSON payload must stay exactly as it
+/// came. `read_file` keeps its own rule (markdown only for `.md` paths):
+/// the same document in the wrong tool is still code.
+fn tool_result_is_prose_for_the_person(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "sub_agent_result" | "swarm_member_result" | "memory_read" | "skill_read"
+    )
+}
+
 /// The "view image" affordance for a tool whose result names an image.
 ///
 /// The settled transcript and the live tail render tool cards through
@@ -818,6 +834,43 @@ fn build_message_lines(
                     tool.tool_name.as_str(),
                     "sub_agent_result" | "swarm_member_result"
                 ) {
+                    // The report IS prose for the person: it reads as markdown
+                    // right here, capped like every preview, and the full
+                    // report stays one click away.
+                    if let Some(result) = &tool.result {
+                        let preview = preview_text_block(&result.output, READ_ONLY_TOOL_PREVIEW_LINES);
+                        for rendered_line in render_markdown_prefixed(
+                            &preview.visible_text,
+                            inner.width as usize,
+                            "  │ ",
+                            Style::default().fg(theme.bg_alt),
+                            Style::default().fg(theme.fg_dim),
+                            theme,
+                        ) {
+                            current_y += visual_height_of(&rendered_line, inner.width as usize);
+                            lines.push(rendered_line);
+                        }
+                        if preview.hidden_lines() > 0 {
+                            let cut_line = Line::from(vec![
+                                Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                                Span::styled(
+                                    i18n::t(
+                                        &app.lang,
+                                        "preview-hint",
+                                        &[
+                                            ("shown", &preview.shown_lines.to_string()),
+                                            ("total", &preview.total_lines.to_string()),
+                                        ],
+                                    ),
+                                    Style::default()
+                                        .fg(theme.fg_dim)
+                                        .add_modifier(Modifier::ITALIC),
+                                ),
+                            ]);
+                            current_y += visual_height_of(&cut_line, inner.width as usize);
+                            lines.push(cut_line);
+                        }
+                    }
                     let l = Line::from(vec![
                         Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                         Span::styled(
@@ -857,6 +910,41 @@ fn build_message_lines(
                         });
                         current_y += visual_height_of(&indicator_line, inner.width as usize);
                         lines.push(indicator_line);
+                    } else if tool_result_is_prose_for_the_person(&tool.tool_name) {
+                        // A document the tool read for the person: markdown,
+                        // with the same generous cap the file previews get.
+                        let preview = preview_text_block(&result.output, READ_ONLY_TOOL_PREVIEW_LINES);
+                        for rendered_line in render_markdown_prefixed(
+                            &preview.visible_text,
+                            inner.width as usize,
+                            "  │ ",
+                            Style::default().fg(theme.bg_alt),
+                            Style::default().fg(theme.fg_dim),
+                            theme,
+                        ) {
+                            current_y += visual_height_of(&rendered_line, inner.width as usize);
+                            lines.push(rendered_line);
+                        }
+                        if preview.hidden_lines() > 0 {
+                            let cut_line = Line::from(vec![
+                                Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
+                                Span::styled(
+                                    i18n::t(
+                                        &app.lang,
+                                        "preview-hint",
+                                        &[
+                                            ("shown", &preview.shown_lines.to_string()),
+                                            ("total", &preview.total_lines.to_string()),
+                                        ],
+                                    ),
+                                    Style::default()
+                                        .fg(theme.fg_dim)
+                                        .add_modifier(Modifier::ITALIC),
+                                ),
+                            ]);
+                            current_y += visual_height_of(&cut_line, inner.width as usize);
+                            lines.push(cut_line);
+                        }
                     } else {
                         // Other tools: generic output preview (Bash, Search, etc.)
                         let preview = preview_text_block(
@@ -4385,6 +4473,135 @@ mod trailing_blank_lines_tests {
         assert!(
             blank_rows.is_empty(),
             "blank lines under a settled answer:\n{rows:#?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tool_result_markdown_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// A report for the person: bold, a table and a code block, the three
+    /// things raw syntax used to bury.
+    const REPORT: &str = "\
+## Informe
+
+El resultado final es **correcto**.
+
+| pieza | estado |
+| --- | --- |
+| cola | lista |
+
+```rust
+fn main() { println!(\"hola\"); }
+```
+";
+
+    fn tool(name: &str, path: &str, output: &str) -> blazer_common::ToolExecution {
+        blazer_common::ToolExecution {
+            id: "t-1".into(),
+            tool_name: name.into(),
+            args: serde_json::json!({ "path": path }),
+            status: ToolStatus::Success { duration_ms: 3 },
+            result: Some(blazer_common::ToolExecutionResult {
+                success: true,
+                output: output.into(),
+                error: None,
+                metadata: blazer_common::ToolMetadata::default(),
+            }),
+        }
+    }
+
+    fn draw_chat(app: &mut App) -> String {
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 60)).unwrap();
+        terminal
+            .draw(|frame| render_chat_area(frame, frame.area(), app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn chat_with_tool(tool: blazer_common::ToolExecution) -> App {
+        let mut app = App::default();
+        app.lang = "es".parse().expect("valid locale");
+        let msg = ChatMessage {
+            id: "tool-msg".into(),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            thinking: None,
+            tools: vec![tool],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        };
+        app.active_session_mut().unwrap().messages.push(msg);
+        app.active_session_mut().unwrap().scroll_offset = usize::MAX;
+        app
+    }
+
+    #[test]
+    fn a_sub_agents_report_reads_as_markdown_in_the_card() {
+        let mut app = chat_with_tool(tool("sub_agent_result", "", REPORT));
+        let screen = draw_chat(&mut app);
+        assert!(
+            !screen.contains("**correcto**"),
+            "the bold syntax must be consumed by the renderer:\n{screen}"
+        );
+        assert!(screen.contains("correcto"), "the words stay:\n{screen}");
+        assert!(
+            screen.contains("── "),
+            "the code fence renders as its rule line:\n{screen}"
+        );
+        assert!(
+            screen.contains("pieza"),
+            "the table's header survives:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn a_read_document_tool_reads_as_markdown_in_the_card() {
+        let mut app = chat_with_tool(tool("memory_read", "notas/MEMORY.md", REPORT));
+        let screen = draw_chat(&mut app);
+        assert!(
+            !screen.contains("**correcto**"),
+            "a markdown document is not shown as raw syntax:\n{screen}"
+        );
+        assert!(screen.contains("── "), "code fence rendered:\n{screen}");
+    }
+
+    #[test]
+    fn a_bash_result_stays_exactly_as_it_came() {
+        let mut app = chat_with_tool(tool(
+            "bash",
+            "",
+            "grep '**kwargs' main.py\n# done, 2 matches\n",
+        ));
+        let screen = draw_chat(&mut app);
+        assert!(
+            screen.contains("**kwargs"),
+            "shell output is literal — markdown would eat the stars:\n{screen}"
+        );
+        assert!(screen.contains("# done, 2 matches"));
+    }
+
+    #[test]
+    fn a_source_file_stays_exactly_as_it_came() {
+        let mut app = chat_with_tool(tool(
+            "read_file",
+            "src/main.rs",
+            "fn main() {\n    // **not** markdown\n}\n",
+        ));
+        let screen = draw_chat(&mut app);
+        assert!(
+            screen.contains("**not** markdown"),
+            "code stays literal:\n{screen}"
         );
     }
 }
