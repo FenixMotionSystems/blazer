@@ -496,6 +496,9 @@ function mapWireSession(session: WireSession) {
     projectSlug,
     agentSlug: session.agent_slug ?? undefined,
     ephemeral: session.ephemeral ?? false,
+    // The server's own count. "Recientes" uses it to leave out the chats nobody
+    // has written in yet (PENDIENTES 21-11), and an unknown count stays listed.
+    messageCount: session.message_count,
   };
 }
 
