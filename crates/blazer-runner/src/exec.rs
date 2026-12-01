@@ -46,12 +46,13 @@ impl LimitHit {
 }
 
 /// Memory a single jail command may use unless the operator says otherwise:
-/// 4 GiB. Measured, not guessed: building this workspace (`cargo build -j4`,
-/// the same flags the project's own `cargo-safe.sh` uses) peaks at about
-/// 2.8 GiB, and 4 GiB is the ceiling that script already puts on itself. A
-/// tighter cap would kill an ordinary `cargo build`, which is the one thing
-/// the web chat's runner exists to do.
-pub const DEFAULT_EXEC_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// 6 GiB. Measured, not guessed: a cold `cargo test -p blazer-client --bin
+/// blazer` in a fresh worktree (all dependencies, `-j4`) pinned the 4 GiB
+/// `MemoryMax` its own `cargo-safe.sh` applies — `memory.peak` sat at exactly
+/// 4294967296 — so an ordinary `cargo build` needs at least that and more
+/// headroom. 6 GiB lets it finish without letting one command take a laptop,
+/// and the runner container's own `mem_limit` still bounds it in production.
+pub const DEFAULT_EXEC_MEMORY_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
 /// Processes a single jail command may have at once unless the operator says
 /// otherwise: 512, the bound the container already puts on the whole runner
