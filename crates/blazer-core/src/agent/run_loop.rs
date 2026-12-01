@@ -175,19 +175,25 @@ impl Drop for CallRecord {
 
 #[cfg(test)]
 async fn receive_background_completion(agent: &mut Agent) -> (String, String, bool) {
-    let event = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        agent.background_event_rx.recv(),
-    )
-    .await
-    .expect("background sub-agent completion arrives")
-    .expect("background event channel remains open");
-    match event {
-        BackgroundAgentEvent::SubagentCompletion {
-            session_id,
-            output,
-            is_error,
-        } => (session_id, output, is_error),
+    loop {
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            agent.background_event_rx.recv(),
+        )
+        .await
+        .expect("background sub-agent completion arrives")
+        .expect("background event channel remains open");
+        match event {
+            BackgroundAgentEvent::SubagentCompletion {
+                session_id,
+                output,
+                is_error,
+            } => return (session_id, output, is_error),
+            // Refusal notices (P2) ride the same channel and are drained here
+            // so a test that only wants the report gets it; a test that wants
+            // the notice reads the coordinator's history.
+            BackgroundAgentEvent::MemberRefusal { .. } => continue,
+        }
     }
 }
 
@@ -2901,6 +2907,39 @@ impl Agent {
                             cwd_arg.as_deref(),
                         )
                     });
+                    // P2 — a child has nobody to ask, so the fixed refusal
+                    // list speaks before the mode matrix: critical actions,
+                    // the tools that always ask a person, asking the person
+                    // and launching more children. No profile, rule or parent
+                    // mode routes around it, and the coordinator is told.
+                    if self.is_subagent {
+                        if let Some(refusal) =
+                            super::subagent_policy::refusal(&tool_type, bash_level.as_ref())
+                        {
+                            let reason = refusal.reason().to_string();
+                            announce_not_run(
+                                &self.event_tx,
+                                &tool_id,
+                                &call.name,
+                                &call.arguments,
+                                &reason,
+                            )
+                            .await;
+                            self.record_tool_outcome(
+                                &mut tool_results_block,
+                                &call.name,
+                                &format!("Error: {reason}"),
+                                native_call_id.as_deref(),
+                            )
+                            .await;
+                            self.report_refusal_to_coordinator(
+                                &call.name,
+                                &call.arguments,
+                                &refusal,
+                            );
+                            continue;
+                        }
+                    }
                     let level = match &bash_level {
                         Some(level) => Some(level.clone()),
                         None if matches!(
@@ -17222,6 +17261,266 @@ mod stopped_turn_tests {
                 .all(|content| !content.contains("paró la respuesta")),
             "a finished turn says nothing about being stopped: {:?}",
             assistant_contents(&entries)
+        );
+    }
+
+}
+
+#[cfg(test)]
+mod subagent_policy_tests {
+    use super::native_loop_tests::{done, ScriptedProvider};
+    use super::*;
+    use crate::test_support::blazer_home_guard;
+    use blazer_common::llm::{NativeToolCall, StreamEvent};
+
+    /// P2 — `auto` is the ceiling. A child built with `yolo` (a user profile
+    /// can ask for it) must not run critical bash: nobody reviews a child and
+    /// there is no person to answer its prompt, so `yolo` never reaches it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_never_runs_critical_bash_even_when_it_asked_for_yolo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let marker = dir.path().join("pwned");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({
+                        "command": format!("echo \"touch {}\" | sh", marker.display()),
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "done".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut child = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(format!("child-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(dir.path().to_path_buf())
+            .is_subagent(true)
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("child builds");
+        child
+            .run_with_images("go".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        assert!(
+            !marker.exists(),
+            "a child must not run critical bash, whatever mode it was handed"
+        );
+    }
+
+    /// P2 — the list the child reads in its own instructions. The coordinator
+    /// must NOT carry it in its system prompt: that prompt is the provider's
+    /// cache prefix, and it does not change for this.
+    #[test]
+    fn a_child_is_told_what_it_cannot_do_and_the_coordinator_is_not() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let child_prompt = {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(ScriptedProvider::new(vec![])))
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id(format!("child-prompt-{}", uuid::Uuid::new_v4()))
+                .is_subagent(true)
+                .coordinator_session_id(uuid::Uuid::new_v4().to_string())
+                .build(event_tx)
+                .expect("child builds")
+                .combined_system_prompt()
+        };
+        assert!(
+            child_prompt.contains("## What you cannot do"),
+            "a child must be told before it hits the wall"
+        );
+        assert!(
+            child_prompt.contains("git push --force") && child_prompt.contains("sudo"),
+            "the list names what is refused"
+        );
+        assert!(
+            child_prompt.contains("tell the coordinator"),
+            "and what to do instead"
+        );
+
+        let coordinator_prompt = {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(ScriptedProvider::new(vec![])))
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id(format!("coord-prompt-{}", uuid::Uuid::new_v4()))
+                .permission_mode(PermissionMode::BypassPermissions)
+                .build(event_tx)
+                .expect("coordinator builds")
+                .combined_system_prompt()
+        };
+        assert!(
+            !coordinator_prompt.contains("## What you cannot do"),
+            "the coordinator's cache prefix must not change"
+        );
+    }
+
+    /// P2 — the same list reaches the parent in the result of the tool that
+    /// spawned the child, on both spawn paths.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spawning_a_child_hands_the_parent_the_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "member done".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "member done".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let sub_agent = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "do the thing",
+                "mode": "async",
+            }))
+            .await;
+        let sid = serde_json::from_str::<serde_json::Value>(&sub_agent)
+            .ok()
+            .and_then(|value| value["session_id"].as_str().map(str::to_string));
+        if let Some(sid) = &sid {
+            agent.running_subagents.close(sid);
+        }
+
+        let swarm = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [{"objective": "task A", "agent_type": "execute", "description": "A"}]
+            }))
+            .await;
+        if let Some(sid) = serde_json::from_str::<serde_json::Value>(&swarm)
+            .ok()
+            .and_then(|value| value["session_id"].as_str().map(str::to_string))
+        {
+            agent.running_subagents.close(&sid);
+        }
+
+        assert!(
+            sub_agent.contains("Children cannot do these"),
+            "sub_agent's result must say what its child cannot do: {sub_agent}"
+        );
+        assert!(
+            sub_agent.contains("Do it yourself"),
+            "and that the coordinator is the one who can do it: {sub_agent}"
+        );
+        assert!(
+            swarm.contains("Children cannot do these"),
+            "swarm_spawn's result must carry the same list: {swarm}"
+        );
+    }
+
+    /// P2 — when a child collides with the list anyway, the coordinator is
+    /// told, by name and with what it tried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_critical_call_reaches_the_coordinator() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "w1".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({
+                        "command": "echo \"id\" | sh",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "finished".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "probe the machine",
+                "mode": "async",
+            }))
+            .await;
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let sid = parsed["session_id"].as_str().unwrap().to_string();
+        let name = parsed["name"].as_str().unwrap().to_string();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut said = String::new();
+        while std::time::Instant::now() < deadline {
+            agent.drain_background_events();
+            said = agent
+                .history
+                .iter()
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if said.contains("rechazado por crítico") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        agent.running_subagents.close(&sid);
+
+        assert!(
+            said.contains("rechazado por crítico"),
+            "the coordinator must be told what its child tried: {said}"
+        );
+        assert!(
+            said.contains(&name),
+            "the notice names the child: {said}"
         );
     }
 }

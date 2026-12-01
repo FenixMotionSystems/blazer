@@ -105,6 +105,10 @@ pub struct AgentBuilder {
     designer_desk: Option<Arc<dyn crate::tools::DesignerDesk>>,
     project_slug: Option<String>,
     swarm_events_tx: Option<mpsc::UnboundedSender<(String, AgentMessage)>>,
+    /// Where a child reports a refusal to whoever spawned it (P2). The
+    /// coordinator's own background channel, so the notice arrives as a note
+    /// in its transcript and wakes it if it is idle.
+    coordinator_notice_tx: Option<mpsc::UnboundedSender<super::BackgroundAgentEvent>>,
     provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
     profile_generation_override: Option<GenerationConfig>,
     resolved_generation: Option<GenerationConfig>,
@@ -159,6 +163,7 @@ impl AgentBuilder {
             designer_desk: None,
             project_slug: None,
             swarm_events_tx: None,
+            coordinator_notice_tx: None,
             provider_catalog: std::collections::HashMap::new(),
             profile_generation_override: None,
             resolved_generation: None,
@@ -562,6 +567,16 @@ impl AgentBuilder {
         self
     }
 
+    /// Where this child sends the notice of a refused call (P2). The spawn
+    /// paths hand it the coordinator's own background channel.
+    pub(crate) fn coordinator_notice_tx(
+        mut self,
+        tx: mpsc::UnboundedSender<super::BackgroundAgentEvent>,
+    ) -> Self {
+        self.coordinator_notice_tx = Some(tx);
+        self
+    }
+
     pub fn provider_catalog(
         mut self,
         catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
@@ -656,6 +671,7 @@ impl AgentBuilder {
             designer_desk,
             project_slug,
             swarm_events_tx,
+            coordinator_notice_tx,
             provider_catalog,
             profile_generation_override,
             resolved_generation,
@@ -938,6 +954,14 @@ impl AgentBuilder {
             .as_ref()
             .map(|definition| definition.permission_mode.clone())
             .unwrap_or_else(|| config.permission_mode.clone());
+        // P2 — `auto` is the ceiling. A user profile (or a surface) can hand a
+        // child `yolo`, but nothing reviews a child and nobody answers its
+        // prompt, so `yolo` must not reach it. Read-only stays read-only.
+        let permission_mode = if is_subagent {
+            super::subagent_policy::ceiling_mode(&permission_mode)
+        } else {
+            permission_mode
+        };
         let mode_block = Agent::permission_mode_system_prompt(&permission_mode);
         // General to specific: who you are and how to work, then the role this
         // agent plays, then what it may do. The tool block goes after all of it
@@ -968,6 +992,20 @@ impl AgentBuilder {
                 )
             }
             _ => format!("{}\n\n{}", system_prompt.trim(), mode_block),
+        };
+
+        // P2 — a child is told, before it hits the wall, what it cannot do and
+        // whom to ask instead. It goes into the CHILD's instructions, never
+        // into the coordinator's: the coordinator's prompt is the provider's
+        // cache prefix, and it carries the same list in the spawn result.
+        let system_prompt = if is_subagent {
+            format!(
+                "{}\n\n{}",
+                system_prompt,
+                super::subagent_policy::child_instructions(coordinator_session_id.is_some())
+            )
+        } else {
+            system_prompt
         };
 
         // Inject profile listing into coordinator system prompt (not for sub-agents)
@@ -1369,6 +1407,7 @@ impl AgentBuilder {
                 crate::swarm_registry::registry_for_session(&sid)
             },
             swarm_events_tx,
+            coordinator_notice_tx,
             swarm_context: None,
             model_name,
             provider_id,
