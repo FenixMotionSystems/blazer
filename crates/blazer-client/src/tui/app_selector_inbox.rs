@@ -25,6 +25,10 @@ pub(super) enum SelectorOutcome {
         close_modal: bool,
         message: String,
     },
+    /// `/generacion`: a model added by its fal id. The sentence is shown in the
+    /// modal it was typed in (or in the transcript when that modal is gone),
+    /// because that is where the person is looking.
+    GenerationModelImported { outcome: Result<String, String> },
     /// `/models` against the server: open the picker with this provider's
     /// models.
     ServerModelPicker {
@@ -98,6 +102,29 @@ impl App {
                     self.close_modal();
                 }
                 self.push_system_message(message);
+            }
+            SelectorOutcome::GenerationModelImported { outcome } => {
+                if !matches!(self.modal, Some(AppModal::GenerationTiers(_))) {
+                    // The modal was closed while fal was answering: the model
+                    // was still added (or still was not), so say it where the
+                    // person can see it.
+                    self.push_system_message(match outcome {
+                        Ok(message) | Err(message) => message,
+                    });
+                    return;
+                }
+                let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() else {
+                    return;
+                };
+                modal.importing = false;
+                match outcome {
+                    Ok(message) => {
+                        modal.import = None;
+                        modal.error = None;
+                        modal.note = Some(message);
+                    }
+                    Err(message) => modal.error = Some(message),
+                }
             }
             SelectorOutcome::ServerModelPicker { state, provider_id } => {
                 self.update_server_backend_cache(state.clone());

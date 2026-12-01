@@ -65,6 +65,7 @@ mod events;
 mod file_handlers;
 mod files;
 mod generation_card;
+mod generation_settings;
 mod github;
 mod host_capabilities;
 mod knowledge_search_impl;
@@ -1563,6 +1564,15 @@ async fn main() -> Result<()> {
         .route(
             "/api/generation/card",
             post(generation_card::generation_card_handler),
+        )
+        // Ajustes → Generación: the models this server generates with, and
+        // adding one by its fal id. The schemas are downloaded and the
+        // operations read from them, so nobody edits generation-models.json by
+        // hand.
+        .route(
+            "/api/generation/models",
+            get(generation_settings::models_handler)
+                .post(generation_settings::add_model_handler),
         )
         .route("/api/diagnostics", get(diagnostics_handler))
         .route("/api/ledger", get(ledger_handler::ledger_handler))

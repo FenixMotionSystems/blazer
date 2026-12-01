@@ -25,6 +25,7 @@
   import AssetsSection from './sections/AssetsSection.svelte';
   import ResearchSection from './sections/ResearchSection.svelte';
   import DesignSection from './sections/DesignSection.svelte';
+  import GenerationSection from './sections/GenerationSection.svelte';
   import ConnectorsSection from './sections/ConnectorsSection.svelte';
   import PermissionsSection from './sections/PermissionsSection.svelte';
   import NotificationsSection from './sections/NotificationsSection.svelte';
@@ -39,6 +40,7 @@
     deleteMemoryFile,
     fetchSkills,
     fetchSkillsSettings,
+    fetchGenerationModels,
     setSkillsEnabled,
     fetchMcpOverview,
     upsertMcpServer,
@@ -264,7 +266,7 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'signature' | 'notifications' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets' | 'costs';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'generation' | 'general' | 'design' | 'signature' | 'notifications' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets' | 'costs';
   let activeSection = $state<SettingsSection>(lastSection as SettingsSection);
   $effect(() => {
     lastSection = activeSection;
@@ -289,6 +291,7 @@
       { id: 'routing'     as SettingsSection, label: copy.routing, group: 'Modelos' },
       { id: 'research'    as SettingsSection, label: copy.researchSettingsTitle, group: 'Modelos' },
       { id: 'capabilities' as SettingsSection, label: copy.capabilities, group: 'Modelos' },
+      { id: 'generation'  as SettingsSection, label: copy.generationSettingsTitle, group: 'Modelos' },
       { id: 'connection'  as SettingsSection, label: copy.connection, group: 'Cuenta' },
       { id: 'costs'       as SettingsSection, label: copy.spendCostsTitle, group: 'Cuenta' },
       { id: 'account'     as SettingsSection, label: copy.account, group: 'Cuenta' },
@@ -324,6 +327,12 @@
   $effect(() => {
     if (activeSection === 'skills' && isServerMode && !settingsData.skillsSettingsFetched) {
       fetchSkillsSettings();
+    }
+  });
+
+  $effect(() => {
+    if (activeSection === 'generation' && isServerMode && !settingsData.generationFetched) {
+      fetchGenerationModels();
     }
   });
 
@@ -399,6 +408,10 @@
 
     {#if activeSection === 'capabilities' && isServerMode}
       <CapabilitiesSection />
+    {/if}
+
+    {#if activeSection === 'generation' && isServerMode}
+      <GenerationSection />
     {/if}
 
     {#if activeSection === 'connectors' && isServerMode}

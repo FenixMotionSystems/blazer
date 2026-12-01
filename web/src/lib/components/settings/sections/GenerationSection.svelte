@@ -1,0 +1,158 @@
+<script lang="ts">
+  import { copyFor } from '$lib/i18n';
+  import { app } from '$lib/stores/app.svelte';
+  import {
+    addGenerationModel,
+    fetchGenerationModels,
+    settingsData,
+  } from '$lib/stores/settingsData.svelte';
+  import { falIdProblem, GENERATION_OPERATIONS, type GenerationFamily } from '$lib/generationModels';
+
+  const copy = $derived(copyFor(app.locale));
+
+  let falId = $state('');
+  /** What the last attempt said, in the person's language, under the box. */
+  let problem = $state<string | null>(null);
+
+  const generations = $derived(settingsData.generationModels);
+
+  function operationLabel(operation: string): string {
+    const key = `genOp_${operation}` as keyof typeof copy;
+    return (copy[key] as string | undefined) ?? operation;
+  }
+
+  function operationsOf(family: GenerationFamily): string {
+    const named = family.operations.filter((operation) =>
+      (GENERATION_OPERATIONS as readonly string[]).includes(operation),
+    );
+    if (named.length === 0) return copy.generationNoOperations;
+    return named.map(operationLabel).join(' · ');
+  }
+
+  function problemText(reason: 'empty' | 'spaces' | 'no-slash'): string {
+    if (reason === 'empty') return copy.generationProblemEmpty;
+    if (reason === 'spaces') return copy.generationProblemSpaces;
+    return copy.generationProblemNoSlash;
+  }
+
+  async function add() {
+    const reason = falIdProblem(falId);
+    if (reason) {
+      problem = problemText(reason);
+      return;
+    }
+    problem = null;
+    const added = await addGenerationModel(falId);
+    if (added) falId = '';
+  }
+
+  function reload() {
+    void fetchGenerationModels();
+  }
+</script>
+
+<section class="card">
+  <div class="card-label">{copy.generationSettingsTitle}</div>
+  <p class="hint-box" style="margin:0">{copy.generationIntro}</p>
+
+  <div class="field">
+    <label class="flabel" for="generation-fal-id">{copy.generationFalIdLabel}</label>
+    <div class="fal-row">
+      <input
+        id="generation-fal-id"
+        class="finput"
+        type="text"
+        spellcheck="false"
+        autocomplete="off"
+        bind:value={falId}
+        placeholder={copy.generationFalIdPlaceholder}
+        disabled={settingsData.generationBusy}
+        onkeydown={(event) => {
+          if (event.key === 'Enter') void add();
+        }}
+      />
+      <button
+        class="preset-btn"
+        type="button"
+        disabled={settingsData.generationBusy}
+        onclick={() => void add()}
+      >
+        {settingsData.generationBusy ? copy.generationAdding : copy.generationAdd}
+      </button>
+    </div>
+    <div class="hint-box" style="margin-top:4px">{copy.generationAddHint}</div>
+    {#if problem}
+      <div class="conn-status s-err">{problem}</div>
+    {/if}
+    {#if settingsData.generationAddError}
+      <div class="conn-status s-err">
+        {copy.generationAddFailed.replace('{error}', settingsData.generationAddError)}
+      </div>
+    {/if}
+    {#if settingsData.generationAdded && !settingsData.generationAddError}
+      <div class="conn-status s-ok">
+        {copy.generationAdded.replace('{id}', settingsData.generationAdded)}
+      </div>
+    {/if}
+  </div>
+
+  {#if settingsData.generationLoading && !settingsData.generationFetched}
+    <div class="conn-status">{copy.connectorsLoading}</div>
+  {:else if settingsData.generationError && generations.families.length === 0}
+    <div class="conn-status s-err">
+      {copy.generationLoadError}: {settingsData.generationError}
+    </div>
+  {:else if generations.families.length === 0}
+    <div class="conn-status">{copy.generationEmpty}</div>
+  {:else}
+    <div class="provider-list">
+      {#each generations.families as family (family.id)}
+        <div class="provider-row">
+          <div class="prov-id-cell">
+            <div>
+              <div class="prov-name">{family.displayName}
+                <span class="prov-badge">{family.kind === 'video' ? copy.generationKindVideo : copy.generationKindImage}</span>
+              </div>
+              <div class="prov-endpoint">{family.id}</div>
+              <div class="prov-warning">{operationsOf(family)}</div>
+            </div>
+          </div>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  <div class="field">
+    <button class="preset-btn" type="button" disabled={settingsData.generationBusy} onclick={reload}>
+      {settingsData.generationLoading ? copy.connectorsLoading : copy.spendReload}
+    </button>
+  </div>
+
+  {#if generations.warnings.length > 0}
+    <div class="field">
+      <span class="flabel">{copy.generationWarnings}</span>
+      {#each generations.warnings as warning}
+        <div class="prov-warning">{warning}</div>
+      {/each}
+    </div>
+  {/if}
+
+  {#if generations.file}
+    <div class="hint-box" style="margin:0">
+      {copy.generationFiles
+        .replace('{file}', generations.file)
+        .replace('{cacheDir}', generations.cacheDir ?? '-')}
+    </div>
+  {/if}
+</section>
+
+<style>
+  .fal-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .fal-row .finput {
+    flex: 1;
+  }
+</style>

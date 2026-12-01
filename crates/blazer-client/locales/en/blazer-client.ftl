@@ -1859,6 +1859,17 @@ generation-accepts = accepts { $efforts }
 generation-options-at-call = options are checked by the provider on the call
 generation-typing-hint = Type a fal endpoint (with «/») or «openrouter:<model>» to use one that is not in the list.
 generation-tiers-saved = Generation tiers saved to { $path }. Open conversations get a note about the change on their next turn.
+generation-add-hint = «+» pastes a model's fal id to add it: it downloads its schema (which is free), reads what it can do and writes it into generation-models.json.
+generation-add-prompt = fal model:
+generation-add-downloading = Downloading the schema of { $id }…
+generation-model-added = Added { $id }: { $operations }. It can be picked in the tiers now.
+generation-model-add-failed = Could not add it: { $error }
+gen-op-t2i = create image
+gen-op-edit = edit image
+gen-op-t2v = text to video
+gen-op-i2v = image to video
+gen-op-ref = references to video
+gen-op-v2v = edit video
 
 # /usage
 usage-title = Usage — { $provider } · { $model }

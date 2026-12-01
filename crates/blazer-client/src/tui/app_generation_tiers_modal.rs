@@ -7,6 +7,7 @@
 //! a conversation already running hears about the change as a note on its
 //! next turn (see `Agent::note_generation_tier_changes`).
 
+use super::app_selector_inbox::SelectorOutcome;
 use super::i18n;
 use super::modals::hints;
 use super::modals::{centered_rect, AppModal};
@@ -44,6 +45,13 @@ pub struct GenerationTiersModal {
     /// `openrouter:<model>`), committed on Enter or when leaving the row.
     pub typing: Option<String>,
     pub error: Option<String>,
+    /// A fal id being typed to add the model to `generation-models.json`.
+    /// `Some("")` is the empty box, opened with `+`.
+    pub import: Option<String>,
+    /// The id has been sent and its schemas are being downloaded.
+    pub importing: bool,
+    /// What the last add did, said under the tiers.
+    pub note: Option<String>,
 }
 
 fn kind_of(row: usize) -> GenerationKind {
@@ -61,6 +69,33 @@ fn family_ids(kind: GenerationKind) -> Vec<String> {
         .collect()
 }
 
+/// The translation key for one operation, so the sentence that says what a new
+/// model can do reads in the person's language.
+fn operation_key(operation: blazer_common::generation::GenerationOperation) -> &'static str {
+    use blazer_common::generation::GenerationOperation::*;
+    match operation {
+        CreateImage => "gen-op-t2i",
+        EditImage => "gen-op-edit",
+        TextToVideo => "gen-op-t2v",
+        ImageToVideo => "gen-op-i2v",
+        ReferenceToVideo => "gen-op-ref",
+        EditVideo => "gen-op-v2v",
+    }
+}
+
+/// «crear imagen · editar imagen», in the person's language.
+fn operations_text(
+    lang: &unic_langid::LanguageIdentifier,
+    family: &blazer_common::generation::ModelFamily,
+) -> String {
+    family
+        .operations()
+        .iter()
+        .map(|operation| i18n::t_simple(lang, operation_key(*operation)).to_string())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 impl GenerationTiersModal {
     pub fn new(tiers: GenerationTiersConfig) -> Self {
         Self {
@@ -69,6 +104,9 @@ impl GenerationTiersModal {
             column: TierColumn::Model,
             typing: None,
             error: None,
+            import: None,
+            importing: false,
+            note: None,
         }
     }
 
@@ -183,19 +221,52 @@ impl GenerationTiersModal {
     }
 
     pub fn type_char(&mut self, c: char) {
+        // A fal id is typed into the import box once `+` opened it. Everything
+        // is kept, `/` and `.` included, so the id arrives as fal publishes it.
+        if let Some(text) = self.import.as_mut() {
+            text.push(c);
+            return;
+        }
+        // `+` cannot be the start of an endpoint or a model id, so it is free
+        // to mean "add a model". The hint line says so.
+        if c == '+' {
+            self.import = Some(String::new());
+            self.error = None;
+            self.note = None;
+            return;
+        }
         self.column = TierColumn::Model;
         self.typing.get_or_insert_with(String::new).push(c);
     }
 
-    /// Paste into the model cell. An endpoint is one token with no spaces, and a
-    /// paste often drags a newline or a trailing space along.
+    /// Paste into the model cell, or into the import box when it is open. An
+    /// endpoint is one token with no spaces, and a paste often drags a newline
+    /// or a trailing space along.
     pub fn paste(&mut self, text: &str) {
         let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         if clean.is_empty() {
             return;
         }
-        self.column = TierColumn::Model;
-        self.typing.get_or_insert_with(String::new).push_str(&clean);
+        match self.import.as_mut() {
+            Some(id) => id.push_str(&clean),
+            None => {
+                self.column = TierColumn::Model;
+                self.typing.get_or_insert_with(String::new).push_str(&clean);
+            }
+        }
+    }
+
+    /// Backspace in the import box. Returns false when the box was not open,
+    /// so the key keeps its meaning on the tiers.
+    pub fn import_backspace(&mut self) -> bool {
+        let Some(text) = self.import.as_mut() else {
+            return false;
+        };
+        text.pop();
+        if text.is_empty() {
+            self.import = None;
+        }
+        true
     }
 
     /// Backspace: delete a typed character, or put the row back to its
@@ -240,6 +311,30 @@ impl App {
     /// Keys while the modal is open; true when consumed.
     pub(super) fn handle_generation_tiers_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
         use crossterm::event::KeyCode;
+        // While a fal id is being typed, the box owns Enter, Esc and Backspace:
+        // Escaping out of it must not save and close the tiers.
+        if matches!(&self.modal, Some(AppModal::GenerationTiers(modal)) if modal.import.is_some()) {
+            return match key.code {
+                KeyCode::Enter => self.start_generation_model_import(),
+                KeyCode::Esc => {
+                    if let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() {
+                        modal.import = None;
+                        modal.error = None;
+                    }
+                    true
+                }
+                KeyCode::Backspace => {
+                    if let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() {
+                        modal.import_backspace();
+                    }
+                    true
+                }
+                // Moving the selection would take the person away from the box
+                // they are typing in.
+                KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right | KeyCode::Tab => true,
+                _ => false,
+            };
+        }
         let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() else {
             return false;
         };
@@ -271,6 +366,51 @@ impl App {
         if let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() {
             modal.type_char(c);
         }
+    }
+
+    /// Send the fal id in the import box: the schemas are downloaded and the
+    /// model lands in `generation-models.json`. The answer comes back through
+    /// the selector inbox, like every other round trip, so the TUI keeps
+    /// drawing while fal answers.
+    pub(super) fn start_generation_model_import(&mut self) -> bool {
+        let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.importing {
+            return true;
+        }
+        let Some(id) = modal.import.as_ref().map(|text| text.trim().to_string()) else {
+            return true;
+        };
+        if id.is_empty() {
+            modal.import = None;
+            return true;
+        }
+        modal.importing = true;
+        modal.error = None;
+        modal.note = None;
+        let lang = self.lang.clone();
+        self.spawn_selector(async move {
+            let outcome = match blazer_common::generation::add_fal_model(&id).await {
+                Ok(family) => Ok(i18n::t(
+                    &lang,
+                    "generation-model-added",
+                    &[
+                        ("id", &family.id),
+                        ("operations", &operations_text(&lang, &family)),
+                    ],
+                )
+                .to_string()),
+                Err(error) => {
+                    Err(
+                        i18n::t(&lang, "generation-model-add-failed", &[("error", &error)])
+                            .to_string(),
+                    )
+                }
+            };
+            SelectorOutcome::GenerationModelImported { outcome }
+        });
+        true
     }
 
     /// Esc saves and closes, like `/models`: every change is reversible with
@@ -327,6 +467,7 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
             ("←→", "cambiar"),
             ("Enter", "modelo/esfuerzo"),
             ("escribir", "otro modelo"),
+            ("+", "añadir de fal"),
             ("⌫", "por defecto"),
             ("Esc", "guardar"),
         ],
@@ -344,6 +485,7 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
         constraints.push(Constraint::Length(2));
     }
     constraints.extend([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(2),
         Constraint::Min(0),
@@ -442,10 +584,35 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
             .style(Style::default().fg(theme.fg_dim)),
         chunks[foot],
     );
+    // The fal id box, or the line that says how to open it.
+    let add_line = match (&modal.import, modal.importing) {
+        (Some(id), true) => {
+            i18n::t(&app.lang, "generation-add-downloading", &[("id", id)]).to_string()
+        }
+        (Some(id), false) => format!(
+            "{} {id}▏",
+            i18n::t_simple(&app.lang, "generation-add-prompt")
+        ),
+        (None, _) => i18n::t_simple(&app.lang, "generation-add-hint").to_string(),
+    };
+    f.render_widget(
+        Paragraph::new(add_line).style(if modal.import.is_some() {
+            Style::default().fg(theme.primary)
+        } else {
+            Style::default().fg(theme.fg_dim)
+        }),
+        chunks[foot + 1],
+    );
+    if let Some(note) = modal.note.clone() {
+        f.render_widget(
+            Paragraph::new(note).style(Style::default().fg(theme.fg)),
+            chunks[foot + 2],
+        );
+    }
     if let Some(error) = modal.error.clone() {
         f.render_widget(
             Paragraph::new(error).style(Style::default().fg(theme.error)),
-            chunks[foot + 1],
+            chunks[foot + 2],
         );
     }
 }
@@ -456,6 +623,160 @@ mod tests {
 
     fn modal() -> GenerationTiersModal {
         GenerationTiersModal::new(GenerationTiersConfig::default())
+    }
+
+    /// The model Javiju asked for (23-11), as an added family.
+    fn added_family() -> blazer_common::generation::ModelFamily {
+        blazer_common::generation::ModelFamily {
+            id: "microsoft/mai-image-2.7".into(),
+            display_name: "Mai Image 2.7".into(),
+            provider: GenerationProvider::Fal,
+            kind: GenerationKind::Image,
+            endpoints: [
+                (
+                    blazer_common::generation::GenerationOperation::CreateImage,
+                    "microsoft/mai-image-2.7/text-to-image".to_string(),
+                ),
+                (
+                    blazer_common::generation::GenerationOperation::EditImage,
+                    "microsoft/mai-image-2.7/edit".to_string(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            aliases: vec!["mai-image-2.7".into()],
+            price: None,
+            price_by_quality: Default::default(),
+        }
+    }
+
+    // `+` opens the box; everything after it is the fal id, not the tier's
+    // model. Typing the id into the tier cell would have set a model that does
+    // not exist in the catalogue (the report of 23-11: the phone call that
+    // ended in hand-editing JSON).
+    #[test]
+    fn plus_opens_the_import_box_and_the_id_never_lands_in_the_tier() {
+        let mut m = modal();
+        for c in "+microsoft/mai-image-2.7".chars() {
+            m.type_char(c);
+        }
+        assert_eq!(m.import.as_deref(), Some("microsoft/mai-image-2.7"));
+        assert_eq!(m.typing, None, "the tier's model cell was not touched");
+        assert_eq!(
+            m.tier(0).unwrap(),
+            &GenerationTiersConfig::default().image[0]
+        );
+    }
+
+    // Esc in the box closes the box. It must not reach the tiers, where Esc
+    // means "save and close".
+    #[test]
+    fn escaping_out_of_the_import_box_leaves_the_tiers_open() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("generation.json");
+        std::env::set_var("BLAZER_GENERATION_FILE", &file);
+        let mut app = App::default();
+        app.open_generation_tiers_modal();
+        app.generation_tiers_type_char('+');
+        for c in "microsoft/mai-image-2.7".chars() {
+            app.generation_tiers_type_char(c);
+        }
+        assert!(app.handle_generation_tiers_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        std::env::remove_var("BLAZER_GENERATION_FILE");
+        let Some(AppModal::GenerationTiers(modal)) = app.modal.as_ref() else {
+            panic!("the tiers modal must stay open");
+        };
+        assert_eq!(modal.import, None, "the box closed");
+        assert!(!file.exists(), "nothing was saved by that Esc");
+    }
+
+    #[test]
+    fn emptying_the_box_closes_it_without_restoring_a_default() {
+        let mut m = modal();
+        m.type_char('+');
+        assert_eq!(m.import.as_deref(), Some(""));
+        assert!(m.import_backspace());
+        assert_eq!(m.import, None);
+        assert_eq!(
+            m.tier(0).unwrap(),
+            &GenerationTiersConfig::default().image[0],
+            "⌫ on the tiers restores a default; closing the box must not"
+        );
+        assert!(!m.import_backspace(), "with no box the key is the tiers'");
+    }
+
+    #[test]
+    fn the_new_models_operations_are_said_in_the_persons_language() {
+        let family = added_family();
+        assert_eq!(
+            operations_text(&i18n::lang_es(), &family),
+            "crear imagen · editar imagen"
+        );
+        assert_eq!(
+            operations_text(&i18n::lang_en(), &family),
+            "create image · edit image"
+        );
+    }
+
+    // The answer arrives on the selector inbox, like every other round trip;
+    // the person typed the id here, so the sentence belongs here.
+    #[test]
+    fn the_answer_from_fal_lands_in_the_modal_it_was_typed_in() {
+        let mut app = App::default();
+        app.open_generation_tiers_modal();
+        if let Some(AppModal::GenerationTiers(modal)) = app.modal.as_mut() {
+            modal.import = Some("microsoft/mai-image-2.7".into());
+            modal.importing = true;
+        }
+        app.selector_inbox
+            .lock()
+            .unwrap()
+            .push(SelectorOutcome::GenerationModelImported {
+                outcome: Ok("Añadido microsoft/mai-image-2.7".into()),
+            });
+        assert!(app.poll_selector_inbox());
+        let Some(AppModal::GenerationTiers(modal)) = app.modal.as_ref() else {
+            panic!("the modal stays open");
+        };
+        assert!(!modal.importing);
+        assert_eq!(modal.import, None, "the box emptied itself");
+        assert_eq!(
+            modal.note.as_deref(),
+            Some("Añadido microsoft/mai-image-2.7")
+        );
+        assert_eq!(modal.error, None);
+    }
+
+    #[test]
+    fn a_refused_id_is_an_error_in_the_modal_and_not_a_transcript_line() {
+        let mut app = App::default();
+        app.open_generation_tiers_modal();
+        if let Some(AppModal::GenerationTiers(modal)) = app.modal.as_mut() {
+            modal.import = Some("microsoft/nope".into());
+            modal.importing = true;
+        }
+        app.selector_inbox
+            .lock()
+            .unwrap()
+            .push(SelectorOutcome::GenerationModelImported {
+                outcome: Err("fal no publica ningún endpoint para «microsoft/nope»".into()),
+            });
+        assert!(app.poll_selector_inbox());
+        let Some(AppModal::GenerationTiers(modal)) = app.modal.as_ref() else {
+            panic!("the modal stays open");
+        };
+        assert!(!modal.importing);
+        assert_eq!(
+            modal.import.as_deref(),
+            Some("microsoft/nope"),
+            "the typed id stays so it can be corrected"
+        );
+        assert!(modal
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("microsoft/nope"));
     }
 
     #[test]

@@ -63,6 +63,9 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   // A repo path is an address, not prose: it is typed the same in both
   // languages (the field around it says "Repositorio"/"Repository").
   repoPlaceholder: 'github.com/user/repo',
+  // A fal model id is an address too, and the field's label around it is
+  // translated ("Id del modelo en fal" / "Model id on fal").
+  generationFalIdPlaceholder: 'microsoft/mai-image-2.7',
 };
 
 /** Keys whose Spanish value is still the English copy and are not justified. */

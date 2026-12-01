@@ -11,6 +11,11 @@
 import { serverFetch } from '$lib/stores/connection.svelte';
 import { parseSkillsSettings } from '$lib/skillsSettings';
 import { parseCoauthorSetting } from '$lib/coauthorSettings';
+import {
+  errorFromBody,
+  parseGenerationModels,
+  type GenerationModels,
+} from '$lib/generationModels';
 import type { AssetFile, ChatAssetGroup, ProjectAssetSummary } from '$lib/assetManager';
 
 export interface MemoryIndexEntry {
@@ -83,6 +88,23 @@ export const settingsData = $state({
   mcpLoading: false,
   mcpFetched: false,
   mcpError: null as string | null,
+
+  // Ajustes → Generación: the models this server can generate with, and the id
+  // being added. Empty until the server answers, never a made-up list.
+  generationModels: {
+    file: null,
+    cacheDir: null,
+    families: [],
+    warnings: [],
+  } as GenerationModels,
+  generationLoading: false,
+  generationFetched: false,
+  generationBusy: false,
+  generationError: null as string | null,
+  /** A refused add, kept apart from the list error: they are two answers. */
+  generationAddError: null as string | null,
+  /** The last model added, so the section can say which one it was. */
+  generationAdded: null as string | null,
 
   // Asset manager. `assetsScope` is null for the global view and a slug once the
   // user drills into a project — the modal never changes the app's active
@@ -428,5 +450,51 @@ export async function fetchMcpOverview(): Promise<void> {
   } finally {
     settingsData.mcpLoading = false;
     settingsData.mcpFetched = true;
+  }
+}
+
+/** GET /api/generation/models — what this server can generate with
+ *  (crates/blazer-server/src/generation_settings.rs). */
+export async function fetchGenerationModels(): Promise<void> {
+  settingsData.generationLoading = true;
+  settingsData.generationError = null;
+  try {
+    const res = await serverFetch('/api/generation/models');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    settingsData.generationModels = parseGenerationModels(await res.json());
+  } catch (e) {
+    settingsData.generationError = String(e);
+  } finally {
+    settingsData.generationLoading = false;
+    settingsData.generationFetched = true;
+  }
+}
+
+/** POST /api/generation/models — the server downloads the model's fal schemas,
+ *  reads its operations and writes them into generation-models.json. Answered
+ *  with the server's own reason, so a refused id explains itself. */
+export async function addGenerationModel(falId: string): Promise<boolean> {
+  settingsData.generationBusy = true;
+  settingsData.generationAddError = null;
+  settingsData.generationAdded = null;
+  try {
+    const res = await serverFetch('/api/generation/models', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ falId }),
+    });
+    const body: unknown = await res.json().catch(() => null);
+    if (!res.ok) {
+      settingsData.generationAddError = errorFromBody(body) ?? `HTTP ${res.status}`;
+      return false;
+    }
+    settingsData.generationAdded = falId.trim();
+    await fetchGenerationModels();
+    return true;
+  } catch (e) {
+    settingsData.generationAddError = String(e);
+    return false;
+  } finally {
+    settingsData.generationBusy = false;
   }
 }
