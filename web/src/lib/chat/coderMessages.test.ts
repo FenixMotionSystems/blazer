@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test';
-import { coderMessagesToChat, coderIsCompacting } from './coderMessages';
+import { askFromProgressLine, coderMessagesToChat, coderIsCompacting } from './coderMessages';
 
 // Design point E (2026-09-28, compaction redesign): the coder used to drop
 // `Compacting`/`Compacted` events entirely (`_ => {}` in coder.rs), so a job
@@ -85,5 +85,71 @@ describe('coderMessagesToChat — the job error', () => {
   test('a done job adds no error line', () => {
     const messages = coderMessagesToChat(['hola'], 'Arregla la suma', { type: 'done' });
     expect(messages.some((m) => m.kind === 'error')).toBe(false);
+  });
+});
+
+// 2026-12-01: the label the server wrote around a question's options existed
+// only in Spanish ("Opciones:"), so an English web read Spanish. The line now
+// carries the question and its options as data and the card words the list.
+describe('the question an agent asks, in either language', () => {
+  const line =
+    '[ask:{"question":"¿Keep a Changelog o formato libre?","options":["Keep a Changelog","Formato libre"]}]';
+
+  test('the options are data, not a sentence with a label', () => {
+    expect(askFromProgressLine(line)).toEqual({
+      question: '¿Keep a Changelog o formato libre?',
+      options: ['Keep a Changelog', 'Formato libre'],
+    });
+  });
+
+  test('the card says "Opciones:" in Spanish and "Options:" in English', () => {
+    const es = coderMessagesToChat([line], undefined, undefined, 'es')[0];
+    const en = coderMessagesToChat([line], undefined, undefined, 'en')[0];
+    expect(es.content).toContain('¿Keep a Changelog o formato libre?');
+    expect(es.content).toContain('Opciones: Keep a Changelog · Formato libre');
+    expect(en.content).toContain('Options: Keep a Changelog · Formato libre');
+  });
+
+  test('a question with no options stays the question', () => {
+    expect(coderMessagesToChat(['[ask:{"question":"¿Sigo?","options":[]}]'], undefined, undefined, 'en')[0].content)
+      .toBe('¿Sigo?');
+  });
+
+  // Lines written before the change, and every line the server already wrote to
+  // a transcript on disk: a sentence with the old label inside. Shown as it is.
+  test('an older line is read as the sentence it is', () => {
+    const old = '[ask:¿Y ahora?\n\nOpciones: Keep a Changelog · Formato libre]';
+    expect(askFromProgressLine(old)).toEqual({
+      question: '¿Y ahora?\n\nOpciones: Keep a Changelog · Formato libre',
+      options: [],
+    });
+  });
+
+  test('a line that is not a question is not one', () => {
+    expect(askFromProgressLine('[tool:bash] {}')).toBeNull();
+  });
+});
+
+// The same for a job cut short by a restart: the sentence is the server's, the
+// words are ours.
+describe('a failure the server worded', () => {
+  const restart = {
+    type: 'error' as const,
+    message: 'Server restarted while this coder job was running; the transcript was preserved, but the process is no longer attached.',
+    code: 'coder_server_restarted',
+  };
+
+  test('the conversation says it in the reader language', () => {
+    const es = coderMessagesToChat([], undefined, restart, 'es').at(-1);
+    const en = coderMessagesToChat([], undefined, restart, 'en').at(-1);
+    expect(es?.content).toContain('El servidor se reinició');
+    expect(en?.content).toContain('The server restarted');
+    expect(es?.kind).toBe('error');
+  });
+
+  test('a real agent error is shown as it came, whatever the language', () => {
+    const agent = { type: 'error' as const, message: 'Agent error (provider: local): HTTP 401' };
+    expect(coderMessagesToChat([], undefined, agent, 'es').at(-1)?.content)
+      .toBe('Agent error (provider: local): HTTP 401');
   });
 });

@@ -26,6 +26,7 @@ import { appendBackgroundDelta, appendBackgroundToolCall, applyStreamCatchup, cl
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
 import { coderLaunchErrorGoesToForm } from '$lib/coderLaunch';
+import { serverText } from '$lib/serverText';
 import { toolRowStatus } from '$lib/toolRowStatus';
 import { enqueue as enqueueMessage, takeById, takeAll, mergeForResend, type QueuedMessage } from '$lib/messageQueue';
 import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
@@ -2335,7 +2336,13 @@ function handleMessage(msg: Record<string, unknown>): void {
           errorSessionId: msgSessionId ?? '',
         })
       ) {
-        failCoderLaunch((msg.message as string) || copyFor(app.locale).modelReturnedError);
+        failCoderLaunch(
+          serverText(
+            msg.code as string | undefined,
+            (msg.message as string) || copyFor(app.locale).modelReturnedError,
+            app.locale,
+          ),
+        );
         break;
       }
       // The temporary chat remembered across a reload was swept by the server.
@@ -2503,7 +2510,11 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'coder_job_error': {
       const job = app.coderJobs.find(j => j.id === (msg.job_id as string));
       if (job) {
-        job.status = { type: 'error', message: msg.message as string };
+        job.status = {
+          type: 'error',
+          message: msg.message as string,
+          code: typeof msg.code === 'string' ? msg.code : undefined,
+        };
         job.pendingQuestion = null;
       }
       if (app.activeJobId === (msg.job_id as string)) app.coderState = 'idle';

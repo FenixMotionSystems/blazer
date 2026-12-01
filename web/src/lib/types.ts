@@ -154,7 +154,8 @@ export type CoderJobStatus =
   | 'cloning'
   | 'running'
   | { type: 'done'; pr_url?: string }
-  | { type: 'error'; message: string }
+  // `code`: the key of a sentence the server worded (see `serverText.ts`).
+  | { type: 'error'; message: string; code?: string }
   | 'cancelled';
 
 export type AttachType = 'img' | 'pdf' | 'aud' | 'doc' | 'xls' | 'ppt' | 'code' | 'md';

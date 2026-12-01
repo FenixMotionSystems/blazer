@@ -531,10 +531,17 @@ pub enum ServerMessage {
         mode: String,
     },
 
-    // Error — { "type": "error", "message": "...", "session_id": "..." }
+    // Error — { "type": "error", "message": "...", "session_id": "...",
+    // "code": "..." }. `code` is the key of a message the SERVER worded: the
+    // web translates it into the reader's language and falls back to `message`
+    // when it does not know the key or an older server sent none. The server
+    // speaks no language of its own, and a sentence written here reaches half
+    // the people in the wrong one (2026-12-01).
     Error {
         message: String,
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
 
     // ─── Mid-session injection ───────────────────────────────────────────────
@@ -565,11 +572,15 @@ pub enum ServerMessage {
         pr_url: Option<String>,
         branch: String,
     },
-    /// Job failed or was cancelled.
+    /// Job failed or was cancelled. `code` is the same key `Error` carries: the
+    /// server's own wording (a job cut short by a restart), translated by the
+    /// web, with `message` as the fallback.
     CoderJobError {
         session_id: String,
         job_id: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
 
     // ─── GitHub OAuth (Device Flow) ──────────────────────────────────────────

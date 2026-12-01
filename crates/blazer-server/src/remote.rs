@@ -1039,6 +1039,7 @@ async fn handle_copy_watch(
             message: "the session's owner is not connected: its copy can only be read"
                 .to_string(),
             session_id: session_id.clone(),
+            code: None,
         };
         let _ = order;
         if let Ok(text) = serde_json::to_string(&answer) {
@@ -1088,6 +1089,7 @@ async fn handle_watch_socket(socket: WebSocket, session_id: String, state: Arc<c
                         let _ = watcher_tx.send(ServerMessage::Error {
                             message: "the session's owner is not connected".to_string(),
                             session_id: session_id.clone(),
+                            code: None,
                         });
                     }
                 }

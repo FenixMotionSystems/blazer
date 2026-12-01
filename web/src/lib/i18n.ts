@@ -642,6 +642,12 @@ export const I18N = {
     jobPullRequestOpened: 'PR abierta',
     viewPrOnGithubJob: 'Ver la PR en GitHub',
     coderJobFailed: 'El trabajo falló',
+    // Sentences the server worded: it sends a key, the words live here (see
+    // `serverText.ts`). The Spanish is what the person reads; the server's own
+    // English sentence is only the fallback.
+    serverCoderNoGithubAccount: 'No hay ninguna cuenta de GitHub conectada. Conecta GitHub primero.',
+    serverCoderServerRestarted: 'El servidor se reinició mientras este trabajo estaba en marcha: la conversación se conservó, pero el proceso ya no está conectado.',
+    askOptions: 'Opciones:',
     collapsePanel: 'Contraer panel',
     collapseJobPanel: 'Contraer el panel del trabajo',
     // CoderView
@@ -1391,6 +1397,9 @@ export const I18N = {
     jobPullRequestOpened: 'Pull Request opened',
     viewPrOnGithubJob: 'View PR on GitHub',
     coderJobFailed: 'The job failed',
+    serverCoderNoGithubAccount: 'No GitHub account connected. Connect GitHub first.',
+    serverCoderServerRestarted: 'The server restarted while this coder job was running: the transcript was preserved, but the process is no longer attached.',
+    askOptions: 'Options:',
     collapsePanel: 'Collapse panel',
     collapseJobPanel: 'Collapse job panel',
     // CoderView

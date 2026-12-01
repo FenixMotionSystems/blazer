@@ -69,9 +69,21 @@ pub enum CoderJobStatus {
     Cloning,
     Running,
     Done { pr_url: Option<String> },
-    Error { message: String },
+    Error {
+        message: String,
+        /// Key of a message the server worded (the transcript on disk, the
+        /// web's `i18n.ts` has the words). Absent for a real error string from
+        /// the provider or the agent, which is a diagnostic, not copy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
     Cancelled,
 }
+
+/// Key of "the server restarted under this job". The words live in the web's
+/// `i18n.ts` (`serverCoderServerRestarted`); the sentence in the status is the
+/// fallback for a client that does not know the key.
+pub const CODER_SERVER_RESTARTED: &str = "coder_server_restarted";
 
 pub struct CoderManager {
     pub jobs: RwLock<HashMap<String, CoderJob>>,
@@ -102,6 +114,7 @@ impl CoderManager {
                         ) {
                             job.status = CoderJobStatus::Error {
                                 message: "Server restarted while this coder job was running; the transcript was preserved, but the process is no longer attached.".to_string(),
+                                code: Some(CODER_SERVER_RESTARTED.to_string()),
                             };
                             // Nobody is waiting on an answer any more: the
                             // process that asked is gone with the restart.
@@ -383,6 +396,7 @@ pub async fn launch_coder_job(
             if let Some(j) = w.get_mut(&job_id_c) {
                 j.status = CoderJobStatus::Error {
                     message: e.to_string(),
+                    code: None,
                 };
                 j.pending_question = None;
                 // Drop the job's own sender so the broadcast channel actually
@@ -941,14 +955,16 @@ async fn note_question(
     options: &[String],
     progress_tx: &broadcast::Sender<String>,
 ) -> String {
-    let mut text = question.to_string();
-    if !options.is_empty() {
-        text.push_str("\n\nOpciones: ");
-        text.push_str(&options.join(" · "));
-    }
-    let _ = progress_tx.send(format!("[ask:{text}]"));
-    manager.set_pending_question(job_id, Some(text.clone())).await;
-    text
+    // The question travels as data, not as a sentence with a label: the feed
+    // line carries `{"question", "options"}` and the web words the list in the
+    // reader's language ("Opciones:", "Options:"). The label was Spanish-only
+    // and reached the English UI as Spanish (2026-12-01).
+    let payload = serde_json::json!({ "question": question, "options": options });
+    let _ = progress_tx.send(format!("[ask:{payload}]"));
+    // What the job is waiting on is the question itself: the answer comes back
+    // as free text, and the list is how it is painted, not what it waits for.
+    manager.set_pending_question(job_id, Some(question.to_string())).await;
+    question.to_string()
 }
 
 /// Message shown when the pipeline found no PR. `commits_ahead` is the number
@@ -1064,19 +1080,30 @@ mod tests {
         )
         .await;
 
+        let line = rx.try_recv().expect("the feed still carries it");
+        // The question and its options travel as data: the label — and the
+        // language it is written in — belongs to the surface that paints it.
+        let payload: serde_json::Value = serde_json::from_str(
+            line.strip_prefix("[ask:")
+                .and_then(|rest| rest.strip_suffix(']'))
+                .expect("an ask line"),
+        )
+        .expect("the payload is JSON");
+        assert_eq!(payload["question"], "¿Keep a Changelog?");
         assert_eq!(
-            rx.try_recv().expect("the feed still carries it"),
-            format!("[ask:{text}]")
+            payload["options"],
+            serde_json::json!(["Keep a Changelog", "Formato libre"])
         );
         assert!(
-            text.contains("Opciones: Keep a Changelog · Formato libre"),
-            "the options travel with the question: {text}"
+            !line.contains("Opciones"),
+            "the server words nothing the surface can say itself: {line}"
         );
         assert_eq!(
             pending_question(&manager).await.as_deref(),
-            Some(text.as_str()),
+            Some("¿Keep a Changelog?"),
             "a tab that reloads reads the question off the job"
         );
+        assert_eq!(text, "¿Keep a Changelog?");
     }
 
     /// Answered is not waiting. Left behind, the question would turn the input
@@ -1127,6 +1154,16 @@ mod tests {
             "a job whose process died is an error: {:?}",
             reloaded.status
         );
+        // The sentence the server wrote travels with its key: the web says it in
+        // the reader's language, and a client that does not know the key still
+        // reads the English fallback (2026-12-01).
+        match &reloaded.status {
+            CoderJobStatus::Error { code, message } => {
+                assert_eq!(code.as_deref(), Some("coder_server_restarted"));
+                assert!(message.contains("Server restarted"), "{message}");
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
         assert_eq!(reloaded.pending_question, None);
         drop(jobs);
 

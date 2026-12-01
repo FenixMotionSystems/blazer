@@ -189,6 +189,7 @@ pub fn translate_agent_message(ctx: &WireContext<'_>, msg: AgentMessage) -> Vec<
         AgentMessage::Error { message } => ServerMessage::Error {
             message,
             session_id: sid,
+            code: None,
         },
         AgentMessage::SkillNotice { text } => ServerMessage::SkillNotice {
             text,
