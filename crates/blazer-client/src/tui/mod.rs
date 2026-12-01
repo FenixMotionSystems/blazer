@@ -27,7 +27,7 @@ mod app_client_config;
 mod app_command_menu;
 mod commands;
 pub(crate) mod rehome;
-mod desktop_notice;
+pub(crate) mod desktop_notice;
 mod input_trace;
 mod run_loop;
 mod session_handler;

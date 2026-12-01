@@ -83,6 +83,17 @@ pub(crate) fn deliver(notice: &DesktopNotice) {
         let _ = out.flush();
         return;
     }
+    deliver_native(notice);
+}
+
+/// The same notice, through the desktop's own notifier only — never through
+/// the terminal.
+///
+/// The host (MCP, `blazer agents`) owns its stdout: it carries JSON-RPC lines
+/// or a report. Writing an OSC sequence there would put terminal escapes in
+/// the middle of the protocol, so a child agent's notice goes to notify-send
+/// (or osascript) and nowhere else.
+pub(crate) fn deliver_native(notice: &DesktopNotice) {
     #[cfg(target_os = "macos")]
     {
         let script = format!(
@@ -106,6 +117,10 @@ pub(crate) fn deliver(notice: &DesktopNotice) {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
+    }
+    #[cfg(not(any(unix, target_os = "macos")))]
+    {
+        let _ = notice;
     }
 }
 
