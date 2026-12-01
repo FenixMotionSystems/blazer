@@ -1489,11 +1489,11 @@ impl App {
                         stored_id = s.session.as_ref().map(|entry| entry.id.clone());
                     }
                     if let Some(id) = stored_id {
-                        super::session_mode::persist_session_mode(
-                            &Self::local_sessions_dir(),
-                            &id,
-                            tui_mode,
-                        );
+                        // The session's own folder: this mode change is the
+                        // conversation's, and a session opened from another
+                        // project does not live here.
+                        let sessions_dir = self.session_store_dir();
+                        super::session_mode::persist_session_mode(&sessions_dir, &id, tui_mode);
                     }
                 }
                 let msg = tr!(self, "mode-changed-to", mode = tui_mode).into_owned();

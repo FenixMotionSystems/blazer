@@ -294,10 +294,11 @@ impl App {
             self.push_system_message(tr!(self, "compact-undo-no-session").to_string());
             return;
         };
-        match blazer_core::session::undo_last_emergency_compaction(
-            &Self::local_sessions_dir(),
-            &session_id,
-        ) {
+        // The file that holds the conversation, not one named after the folder
+        // this TUI was started in: there, no emergency was ever found and the
+        // undo said there was nothing to undo.
+        let sessions_dir = self.session_store_dir();
+        match blazer_core::session::undo_last_emergency_compaction(&sessions_dir, &session_id) {
             Ok(Some(report)) => {
                 let parts = report
                     .parts
