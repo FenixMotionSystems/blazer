@@ -187,6 +187,34 @@ mod tests {
         .expect("the server's answer parses")
     }
 
+    /// The server's answer for a provider added with no model: `activeModel`
+    /// null and an empty list. The server does not make it the active one, so
+    /// this is only reachable by picking it — which the picker offers.
+    fn state_with_a_model_less_provider() -> ServerBackendStateView {
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": "aura",
+            "activeProviderLabel": "Aura",
+            "activeModel": "inkling-2-mini",
+            "providers": [
+                {
+                    "id": "aura", "label": "Aura", "provider": "custom",
+                    "baseUrl": "http://server:8181",
+                    "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini"],
+                    "contextSize": 350000, "configured": true,
+                },
+                {
+                    "id": "fresh", "label": "Fresh", "provider": "openai_compat",
+                    "baseUrl": "http://192.168.1.50:8081/v1",
+                    "activeModel": null,
+                    "models": [],
+                    "contextSize": null, "configured": true,
+                }
+            ],
+        }))
+        .expect("a provider with no model parses")
+    }
+
     fn session_on(app: &mut App, provider: &str, model: &str) {
         app.active_session_mut().unwrap().provider_id = Some(provider.into());
         app.active_session_mut().unwrap().model = Some(model.into());
@@ -252,6 +280,29 @@ mod tests {
             Some("deepseek-v4.1-flash"),
             "the session's model is the highlighted row"
         );
+    }
+
+    /// A provider added with no model has nothing to list. `/model` on it must
+    /// say so and point at the refresh instead of opening an empty picker —
+    /// and it must not crash on the empty list while getting there.
+    #[test]
+    fn the_models_answer_for_a_provider_with_no_models_asks_for_a_refresh() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.selector_inbox
+            .lock()
+            .unwrap()
+            .push(SelectorOutcome::ServerModelPicker {
+                state: state_with_a_model_less_provider(),
+                provider_id: "fresh".into(),
+            });
+
+        assert!(app.poll_selector_inbox());
+        assert!(
+            app.modal.is_none(),
+            "an empty model list opens no picker"
+        );
+        assert_eq!(last_message(&app), "sin modelos todavía: refresca");
     }
 
     /// [ACTIVO] is the provider the session is on. It used to be the server's

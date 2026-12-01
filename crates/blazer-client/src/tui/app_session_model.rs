@@ -155,7 +155,15 @@ impl App {
             return Err("no such session".to_string());
         };
         if let Some(provider) = provider_id.clone() {
+            // A model id means nothing on another endpoint. Moving to a
+            // provider with no model picked yet (a custom one added empty)
+            // used to keep the previous provider's model here, and the next
+            // turn asked the new endpoint for a model it had never heard of.
+            let changed = session.provider_id.as_deref() != Some(provider.as_str());
             session.provider_id = Some(provider);
+            if changed && model.is_none() {
+                session.model = None;
+            }
         }
         if let Some(model) = model.clone() {
             session.model = Some(model);
@@ -768,6 +776,49 @@ mod tests {
             !config_path.exists(),
             "a session change must not create a client.toml under HOME"
         );
+    }
+
+    /// A model id means nothing on another endpoint, and a provider added with
+    /// no model has none to offer. `/provider fresh` used to keep the previous
+    /// provider's model on the session, so the next turn asked the new
+    /// endpoint for a model it had never heard of.
+    #[test]
+    fn switching_to_a_provider_with_no_model_drops_the_previous_model() {
+        let mut app = direct_app_with_connection();
+        app.active_session_mut().unwrap().provider_id = Some("custom".into());
+        app.active_session_mut().unwrap().model = Some("process-model".into());
+
+        app.set_session_pair_in(
+            &app.active_session_id.clone().unwrap(),
+            Some("fresh".into()),
+            None,
+        )
+        .expect("the session takes the new provider");
+
+        assert_eq!(app.session_model_pair().1.as_deref(), Some("fresh"));
+        assert_eq!(
+            app.session_model_pair().0,
+            None,
+            "the old provider's model must not travel to the new endpoint"
+        );
+    }
+
+    /// The same call when nothing changed keeps the model: `/provider` on the
+    /// provider already in use must not wipe the session's model.
+    #[test]
+    fn picking_the_same_provider_again_keeps_its_model() {
+        let mut app = direct_app_with_connection();
+        app.active_session_mut().unwrap().provider_id = Some("custom".into());
+        app.active_session_mut().unwrap().model = Some("process-model".into());
+
+        app.set_session_pair_in(
+            &app.active_session_id.clone().unwrap(),
+            Some("custom".into()),
+            None,
+        )
+        .expect("same provider");
+
+        assert_eq!(app.session_model_pair().0.as_deref(), Some("process-model"));
     }
 
     #[test]

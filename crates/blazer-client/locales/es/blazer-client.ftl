@@ -473,7 +473,7 @@ cmd-server-access-error = Cloudflare Access: no se pudo guardar: { $error }
 # ==============================================================================
 # Model picker (app_model_picker.rs)
 # ==============================================================================
-model-picker-no-models = El provider actual no anunció modelos para mostrar.
+model-picker-no-models = sin modelos todavía: refresca
 model-picker-opened-hint = Selector de modelos abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.
 model-picker-server-models-title = Modelos de { $provider }
 model-picker-server-subtitle-cached = Server { $url }  │  { $provider }  │  lista cacheada

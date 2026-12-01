@@ -120,6 +120,70 @@ impl App {
         i18n::t_simple(&self.lang, "model-picker-opened-hint").into()
     }
 
+    /// The provider config `/model` asks for its list, in direct mode.
+    ///
+    /// Not `active_provider_config_snapshot`: that one is `llm_from_env_for`,
+    /// which needs a model and, without one, falls back to `tui.toml` /
+    /// `blazer-server.toml` — it would list a different endpoint's models. A
+    /// provider added with no model has none chosen yet, and `/model` is how
+    /// the person picks the first one, so here the endpoint and the credential
+    /// come from this connection (or its catalogue entry) and the model may be
+    /// absent. `None` when there is no endpoint to ask at all.
+    pub(super) fn model_picker_provider_config_for(
+        connection: &BlazerClientTomlConnection,
+        catalog_base_dir: Option<&std::path::Path>,
+    ) -> Option<ProviderConfig> {
+        let provider_id = Self::current_client_direct_provider_id_for(connection);
+        let entry =
+            provider_id
+                .as_deref()
+                .and_then(|id| resolve_direct_provider(catalog_base_dir, id));
+        let endpoint = expand_env_placeholders(
+            &connection
+                .base_url
+                .clone()
+                .or_else(|| entry.as_ref().map(|entry| entry.base_url.clone()))?,
+        )
+        .trim()
+        .to_string();
+        if endpoint.is_empty() {
+            return None;
+        }
+        let model = connection
+            .model
+            .clone()
+            .or_else(|| connection.model_name.clone())
+            .or_else(|| entry.as_ref().and_then(|entry| entry.default_model.clone()))
+            .map(|value| expand_env_placeholders(&value).trim().to_string())
+            .filter(|value| !value.is_empty());
+        let llm = ResolvedLlmConfig {
+            endpoint,
+            model: model.unwrap_or_default(),
+            api_key: Self::resolve_api_key(
+                provider_id.as_deref(),
+                connection.auth_namespace.as_deref().or(Some("tui")),
+                connection.api_key.clone(),
+                connection
+                    .api_key_env
+                    .clone()
+                    .or_else(|| entry.as_ref().and_then(|entry| entry.api_key_env.clone())),
+            ),
+            reasoning_effort: None,
+            preserve_reasoning: None,
+        };
+        let mut config = Self::resolved_direct_provider_config_for(connection, &llm);
+        // `/models` sends no model, and an empty one would read as a model
+        // named "": the picker asks for a list, not for that model.
+        if config
+            .model_name
+            .as_deref()
+            .is_some_and(|model| model.trim().is_empty())
+        {
+            config.model_name = None;
+        }
+        Some(config)
+    }
+
     /// Open the model list for this turn's provider.
     ///
     /// Neither arm waits for the network on the UI thread any more: the list
@@ -172,46 +236,61 @@ impl App {
                 )
                 .to_string()
             }
-            _ => match self.active_provider_config_snapshot() {
-                Ok(provider_config) => {
-                    let title =
-                        i18n::t_simple(&self.lang, "model-picker-direct-title").to_string();
-                    let base_url = provider_config.base_url.clone();
-                    let current = provider_config.model_name.clone();
-                    let lang = self.lang.clone();
-                    let announced = base_url.clone();
-                    self.spawn_selector(async move {
-                        match fetch_openai_compat_models_with_context(&provider_config).await {
-                            Ok((models, contexts)) => SelectorOutcome::DirectModelPicker {
-                                title,
-                                subtitle: base_url,
-                                models,
-                                current,
-                                contexts,
-                            },
-                            Err(error) => SelectorOutcome::Settled {
-                                state: None,
-                                remember_selection: false,
-                                close_modal: false,
-                                message: i18n::t(
-                                    &lang,
-                                    "model-picker-fetch-models-error",
-                                    &[("error", &error)],
-                                )
-                                .to_string(),
-                            },
-                        }
-                    });
-                    i18n::t(&self.lang, "model-picker-direct-fetching", &[("url", &announced)])
+            _ => {
+                let base_dir = Self::client_config_path_for_write()
+                    .ok()
+                    .and_then(|path| path.parent().map(|dir| dir.to_path_buf()));
+                match Self::model_picker_provider_config_for(
+                    &self.session_connection_snapshot(),
+                    base_dir.as_deref(),
+                ) {
+                    Some(provider_config) => {
+                        let title =
+                            i18n::t_simple(&self.lang, "model-picker-direct-title").to_string();
+                        let base_url = provider_config.base_url.clone();
+                        let current = provider_config.model_name.clone();
+                        let lang = self.lang.clone();
+                        let announced = base_url.clone();
+                        self.spawn_selector(async move {
+                            match fetch_openai_compat_models_with_context(&provider_config).await {
+                                Ok((models, contexts)) => SelectorOutcome::DirectModelPicker {
+                                    title,
+                                    subtitle: base_url,
+                                    models,
+                                    current,
+                                    contexts,
+                                },
+                                Err(error) => SelectorOutcome::Settled {
+                                    state: None,
+                                    remember_selection: false,
+                                    close_modal: false,
+                                    message: i18n::t(
+                                        &lang,
+                                        "model-picker-fetch-models-error",
+                                        &[("error", &error)],
+                                    )
+                                    .to_string(),
+                                },
+                            }
+                        });
+                        i18n::t(
+                            &self.lang,
+                            "model-picker-direct-fetching",
+                            &[("url", &announced)],
+                        )
                         .to_string()
+                    }
+                    None => i18n::t(
+                        &self.lang,
+                        "model-picker-configure-provider-first",
+                        &[(
+                            "error",
+                            &i18n::t_simple(&self.lang, "llm-config-hint-detail").to_string(),
+                        )],
+                    )
+                    .to_string(),
                 }
-                Err(error) => i18n::t(
-                    &self.lang,
-                    "model-picker-configure-provider-first",
-                    &[("error", &error)],
-                )
-                .to_string(),
-            },
+            }
         }
     }
 
@@ -310,5 +389,77 @@ impl App {
             self.push_system_message(hint);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A provider can be added with no model, and one that has just been added
+    /// has no list to show yet. The selector says that in the words the task
+    /// asked for — «sin modelos todavía: refresca» / «No models yet: refresh» —
+    /// and does not open an empty modal with nothing to pick.
+    #[test]
+    fn an_empty_model_list_says_so_and_asks_for_a_refresh() {
+        assert_eq!(
+            i18n::t_simple(&i18n::lang_es(), "model-picker-no-models"),
+            "sin modelos todavía: refresca"
+        );
+        assert_eq!(
+            i18n::t_simple(&i18n::lang_en(), "model-picker-no-models"),
+            "No models yet: refresh"
+        );
+
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        let message = app.open_model_picker_modal("Modelos", "http://x:8081/v1", Vec::new(), None);
+        assert_eq!(message, "sin modelos todavía: refresca");
+        assert!(
+            app.modal.is_none(),
+            "an empty list opens no picker: there is nothing to pick"
+        );
+    }
+
+    /// `/model` is how the first model of a provider is picked, so the direct
+    /// branch cannot need one to build the request: it reads the endpoint and
+    /// the credential from the connection and asks `/models`, which names no
+    /// model at all.
+    #[test]
+    fn the_model_picker_can_ask_a_provider_that_has_no_model_yet() {
+        let connection = BlazerClientTomlConnection {
+            mode: Some("direct".into()),
+            provider: Some("fresh".into()),
+            base_url: Some("http://192.168.1.50:8081/v1".into()),
+            ..Default::default()
+        };
+
+        let config = App::model_picker_provider_config_for(&connection, None)
+            .expect("a connection with an endpoint has models to ask for");
+        assert_eq!(config.base_url, "http://192.168.1.50:8081/v1");
+        assert_eq!(
+            config.model_name, None,
+            "no model is named, and certainly not an empty one"
+        );
+
+        // With a model it resolves to that model, as `/model` always did.
+        let named = BlazerClientTomlConnection {
+            model: Some("qwen3.6-35b".into()),
+            ..connection
+        };
+        let config = App::model_picker_provider_config_for(&named, None)
+            .expect("the same endpoint, now with a model");
+        assert_eq!(config.model_name.as_deref(), Some("qwen3.6-35b"));
+    }
+
+    /// No endpoint anywhere is still the actionable answer, not a panic.
+    #[test]
+    fn without_an_endpoint_the_model_picker_still_says_to_configure_one() {
+        let connection = BlazerClientTomlConnection {
+            mode: Some("direct".into()),
+            provider: Some("fresh".into()),
+            ..Default::default()
+        };
+        assert!(App::model_picker_provider_config_for(&connection, None).is_none());
     }
 }
