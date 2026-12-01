@@ -651,6 +651,14 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct ClientToml {
     connection: Option<ConnectionToml>,
+    /// Only the one switch: the rest of `[ui]` is the TUI's business.
+    ui: Option<UiToml>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct UiToml {
+    #[serde(default)]
+    claude_code_skills_enabled: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -822,6 +830,19 @@ fn read_connection(cwd: &Path) -> Option<ConnectionToml> {
     toml::from_str::<ClientToml>(&text)
         .ok()
         .and_then(|config| config.connection)
+}
+
+/// `[ui].claude_code_skills_enabled` from the same config, absent meaning on.
+/// The TUI reads this field to decide whether `~/.claude/CLAUDE.md` rides in
+/// the prompt; a host agent that ignored it would put Claude's user memory in
+/// front of the model after the person turned it off.
+fn claude_memory_enabled(cwd: &Path) -> bool {
+    find_client_config_path(cwd)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| toml::from_str::<ClientToml>(&text).ok())
+        .and_then(|config| config.ui)
+        .and_then(|ui| ui.claude_code_skills_enabled)
+        .unwrap_or(true)
 }
 
 fn find_client_config_path(cwd: &Path) -> Option<PathBuf> {
@@ -1400,6 +1421,50 @@ pub struct Host {
     /// Wakes that arrived for an agent of this host that was stopped.
     peer_wakes: Mutex<mpsc::UnboundedReceiver<blazer_core::peer_sessions::PeerMessage>>,
     peer_wake_tx: mpsc::UnboundedSender<blazer_core::peer_sessions::PeerMessage>,
+}
+
+/// The blocks a headless session sends about itself, kept out of
+/// `run_agent_with_prompt` so a test can read them without running a turn.
+struct HostBlocks {
+    system_prompt: String,
+    memory_prompt: String,
+    host_manifest: String,
+}
+
+fn host_blocks(spec: &LaunchSpec) -> HostBlocks {
+    let memory = crate::memory_dirs::MemoryDirs::for_workspace(&spec.cwd);
+    memory.create_all();
+    // Memory left out of the base prompt: the block below is where the
+    // instructions and the notes index go, exactly as in the TUI. Asking for
+    // both would send `AGENTS.md` twice.
+    let system_prompt = blazer_common::build_system_prompt_with_options(
+        &blazer_common::PromptProfile {
+            assistant_name: "Blazer".into(),
+            surface: blazer_common::ClientSurface::Tui,
+            workload: blazer_common::PromptWorkload::Coding,
+            execution_mode: blazer_common::PromptExecutionMode::Direct,
+            additional_instructions: Some(format!(
+                "You are running with no screen, launched from {}. Nobody is watching a \
+                 terminal. When a tool needs a person, say exactly what and why in your final \
+                 report. Your working folder is {}.",
+                spec.origin,
+                spec.cwd.display()
+            )),
+        },
+        Some(&spec.cwd),
+        false,
+    );
+    HostBlocks {
+        system_prompt,
+        memory_prompt: memory.prompt(&spec.cwd, claude_memory_enabled(&spec.cwd)),
+        // Only the memory section: a manifest is also what confines a
+        // session's file tools, and a host agent keeps the whole machine, as
+        // it always has.
+        host_manifest: serde_json::json!({
+            "memory": memory.manifest_section(&spec.cwd),
+        })
+        .to_string(),
+    }
 }
 
 impl Host {
@@ -2741,22 +2806,7 @@ impl Host {
         };
         self.lock().announce(name);
 
-        let system_prompt = blazer_common::build_system_prompt_with_workspace(
-            &blazer_common::PromptProfile {
-                assistant_name: "Blazer".into(),
-                surface: blazer_common::ClientSurface::Tui,
-                workload: blazer_common::PromptWorkload::Coding,
-                execution_mode: blazer_common::PromptExecutionMode::Direct,
-                additional_instructions: Some(format!(
-                    "You are running with no screen, launched from {}. Nobody is watching a \
-                     terminal. When a tool needs a person, say exactly what and why in your final \
-                     report. Your working folder is {}.",
-                    spec.origin,
-                    spec.cwd.display()
-                )),
-            },
-            Some(&spec.cwd),
-        );
+        let blocks = host_blocks(&spec);
 
         let mut builder = AgentBuilder::new()
             .main_provider(resolved.provider.clone())
@@ -2765,7 +2815,9 @@ impl Host {
                     .context_window
                     .unwrap_or_else(|| agent_context_window(&spec)),
             )
-            .system_prompt(system_prompt)
+            .system_prompt(blocks.system_prompt)
+            .memory_prompt(blocks.memory_prompt)
+            .host_capabilities_manifest(blocks.host_manifest)
             .tool_runtime_hint(format!(
                 "Current workspace root: {}. Work inside it unless the prompt says otherwise.",
                 spec.cwd.display()
@@ -5390,6 +5442,90 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start order with nothing on it but the folder and the origin: what
+    /// `blazer run` and the MCP send.
+    fn spec_in(cwd: &Path) -> LaunchSpec {
+        LaunchSpec {
+            prompt: "revisa el log".into(),
+            cwd: cwd.to_path_buf(),
+            model: None,
+            provider: None,
+            mode: "chat".into(),
+            profile: None,
+            connection: None,
+            name: None,
+            max_cost: None,
+            max_steps: None,
+            origin: "cli".into(),
+            wait_replies: false,
+            coauthor: true,
+        }
+    }
+
+    /// 30-11: a host agent carried the instructions but not the notes — no
+    /// `memory_prompt`, no manifest — so a note saved in the TUI was invisible
+    /// to it and `memory_save global` answered "not available". Same machine,
+    /// same person: it loads what the TUI loads.
+    #[test]
+    fn a_host_agent_carries_this_machine_notes_in_its_prompt() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).expect("create the project");
+        let global = home.path().join(".blazer").join("memory");
+        std::fs::create_dir_all(&global).expect("create the global folder");
+        std::fs::write(
+            global.join("aprendido.md"),
+            "# Lo aprendido\n\nQue las notas llegan.\n",
+        )
+        .expect("write the note");
+
+        let blocks = host_blocks(&spec_in(&project));
+
+        assert!(
+            blocks.memory_prompt.contains("aprendido.md"),
+            "the notes of this machine are missing from the host's prompt:\n{}",
+            blocks.memory_prompt
+        );
+        // One copy, from the memory block: asking for the base prompt with
+        // memory inside is the double copy the TUI had.
+        assert_eq!(
+            blocks.system_prompt.matches("Lo aprendido").count(),
+            0,
+            "the base prompt must not carry the notes"
+        );
+    }
+
+    /// The other half: what the tools resolve their scopes against.
+    #[tokio::test]
+    async fn a_host_agent_can_save_a_note_in_the_global_scope() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).expect("create the project");
+
+        let blocks = host_blocks(&spec_in(&project));
+        let saved = blazer_core::tools::memory::memory_save(
+            &serde_json::json!({
+                "scope": "global",
+                "path": "desde-el-anfitrion.md",
+                "content": "# Desde el anfitrion\n\nGuardado sin pantalla.\n",
+            }),
+            Some(&blocks.host_manifest),
+        )
+        .await
+        .expect("memory_save global must work for a host agent");
+
+        let written = home
+            .path()
+            .join(".blazer")
+            .join("memory")
+            .join("desde-el-anfitrion.md");
+        assert!(
+            written.is_file(),
+            "expected {}\nanswer was: {saved}",
+            written.display()
+        );
+    }
 
     // 17-11, Windows: the report listed INFORME.md and other files inside the
     // agent's own folder as "outside", because the comparison did not

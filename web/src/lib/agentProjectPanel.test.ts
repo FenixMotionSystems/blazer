@@ -1,26 +1,119 @@
 import { describe, test, expect } from 'bun:test';
-import { defaultAgentTab, draftHasContent } from './agentProjectPanel';
+import { readFileSync } from 'node:fs';
+import { designerOpeners, defaultAgentTab, draftHasContent } from './agentProjectPanel';
+import { I18N } from './i18n';
+
+const PANEL_SOURCE = readFileSync(
+  new URL('./components/agentes/AgentProjectPanel.svelte', import.meta.url),
+  'utf8',
+);
+
+/**
+ * Every `$effect(...)` call in a component, source order.
+ *
+ * Hand-rolled because a regex stops at the first `)` and a `//` note with a
+ * parenthesis would end a block early. Quotes and comments are tracked so the
+ * scan cannot be fooled by them; the test then checks that the scan found as
+ * many blocks as the file has `$effect(`, so a shape it cannot parse fails
+ * loudly instead of passing vacuously.
+ */
+function effectBlocks(source: string): string[] {
+  const blocks: string[] = [];
+  const needle = '$effect(';
+  let from = 0;
+  for (;;) {
+    const start = source.indexOf(needle, from);
+    if (start < 0) return blocks;
+    let depth = 0;
+    let quote: '"' | "'" | '`' | null = null;
+    let i = start + needle.length - 1; // on the opening parenthesis
+    for (; i < source.length; i += 1) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') i += 1;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+        continue;
+      }
+      if (ch === '/' && source[i + 1] === '/') {
+        const end = source.indexOf('\n', i);
+        i = end < 0 ? source.length : end;
+        continue;
+      }
+      if (ch === '/' && source[i + 1] === '*') {
+        const end = source.indexOf('*/', i + 2);
+        i = end < 0 ? source.length : end + 1;
+        continue;
+      }
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    blocks.push(source.slice(start, i + 1));
+    from = i + 1;
+  }
+}
+
+describe('opening a draft', () => {
+  test('sends no message by itself: no $effect calls the designer', () => {
+    // The regression this guards: an $effect greeted the designer with
+    // "Hello, I want to create a new agent" on open, which spent a whole turn
+    // (~5,500 prompt tokens) before anybody typed. The model is called only
+    // when the person writes or picks an example.
+    const blocks = effectBlocks(PANEL_SOURCE);
+
+    expect(blocks).toHaveLength(PANEL_SOURCE.split('$effect(').length - 1);
+    expect(blocks.filter((b) => /sendBuilderChatMessage|designerController\.send\(/.test(b))).toEqual([]);
+    // The click path is still there, so the guard cannot pass by the send
+    // having been removed from the panel altogether.
+    expect(PANEL_SOURCE).toContain('sendBuilderChatMessage');
+  });
+});
+
+describe('designerOpeners', () => {
+  // Every locale the app ships, so a third one cannot arrive with two examples
+  // or with the same example twice.
+  for (const locale of Object.keys(I18N) as (keyof typeof I18N)[]) {
+    test(`offers exactly three distinct, non-empty examples in ${locale}`, () => {
+      const openers = designerOpeners(I18N[locale]);
+      expect(openers).toHaveLength(3);
+      for (const opener of openers) {
+        expect(opener.trim().length).toBeGreaterThan(0);
+      }
+      expect(new Set(openers).size).toBe(3);
+    });
+  }
+});
 
 describe('draftHasContent', () => {
-  test('an empty draft with only the designer greeting is discardable silently', () => {
-    expect(draftHasContent({ name: '', description: '', system_prompt: '' }, 1)).toBe(false);
+  test('a brand-new draft with no messages is discardable silently', () => {
+    expect(draftHasContent({ name: '', description: '', system_prompt: '' }, 0)).toBe(false);
     expect(draftHasContent(null, 0)).toBe(false);
-    expect(draftHasContent({}, 1)).toBe(false);
+    expect(draftHasContent({}, 0)).toBe(false);
   });
 
-  test('a filled field counts as content', () => {
-    expect(draftHasContent({ name: 'Agente X' }, 1)).toBe(true);
-    expect(draftHasContent({ description: 'hace algo' }, 0)).toBe(true);
-    expect(draftHasContent({ system_prompt: 'Eres...' }, 1)).toBe(true);
-  });
-
-  test('a real back-and-forth with the designer counts as content', () => {
-    // More than the single opening hello means the user engaged.
+  test('the first real message counts as content', () => {
+    // The designer no longer greets with a turn of its own: the greeting is
+    // fixed text and never becomes a chat message, so message #1 is always
+    // something the person typed or picked.
+    expect(draftHasContent({}, 1)).toBe(true);
+    expect(draftHasContent({ name: '', description: '', system_prompt: '' }, 1)).toBe(true);
     expect(draftHasContent({}, 3)).toBe(true);
   });
 
+  test('a filled field counts as content', () => {
+    expect(draftHasContent({ name: 'Agente X' }, 0)).toBe(true);
+    expect(draftHasContent({ description: 'hace algo' }, 0)).toBe(true);
+    expect(draftHasContent({ system_prompt: 'Eres...' }, 0)).toBe(true);
+  });
+
   test('whitespace-only fields do not count', () => {
-    expect(draftHasContent({ name: '   ', description: '  ' }, 1)).toBe(false);
+    expect(draftHasContent({ name: '   ', description: '  ' }, 0)).toBe(false);
   });
 });
 

@@ -118,8 +118,7 @@ use files::{
     save_base64_uploads, session_workspace_dir, workspace_memory_dir, workspace_sessions_dir,
 };
 use host_capabilities::{
-    build_builder_system_prompt, build_host_capabilities_manifest,
-    build_host_capabilities_prompt_hint,
+    build_host_capabilities_manifest, build_host_capabilities_prompt_hint,
 };
 use live_sinks::LiveSinks;
 use mcp_handlers::{
@@ -1344,10 +1343,19 @@ async fn main() -> Result<()> {
         Arc::clone(&research_config),
     );
 
-    // Idempotently install the baked agent-builder seed skill
+    // The agent designer has its own prompt now (DA1, 2026-11-30), so the
+    // `agent-builder` seed skill is gone from the binary and from the startup:
+    // it used to land in <blazer_dir()>/skills and show up in the skill list of
+    // EVERY chat, where it talks about tools those chats do not have. What the
+    // old startup installed is removed here (answer 7 of the design: by code,
+    // not by hand). Idempotent: with no copy left it does nothing.
     let base = blazer_core::blazer_dir();
-    if let Err(e) = blazer_core::tools::skills::ensure_seed_skill_installed(&base) {
-        tracing::warn!("Failed to ensure seed skill is installed: {}", e);
+    match blazer_core::tools::skills::remove_legacy_agent_builder_skill(&base) {
+        Ok(removed) if removed > 0 => {
+            tracing::info!("Removed the legacy agent-builder skill the old startup installed")
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Failed to remove the legacy agent-builder skill: {}", e),
     }
 
     // Periodic skills audit: prune consistently-failing skills in background.
@@ -2468,6 +2476,22 @@ fn append_runtime_context(mut system_prompt: String, runtime_context: Option<&st
         system_prompt.push_str("\n</runtime_context>");
     }
     system_prompt
+}
+
+/// Whether this turn gets a runner workspace: the bubblewrap jail, its guide
+/// and the attachments catalog that goes with it.
+///
+/// The agent designer runs on the same surface as the web chat and under the
+/// same default workload, but it has no workspace tool to use a jail with, so
+/// a designer session used to open one and leave it empty (P4).
+fn turn_owns_workspace(
+    surface: ClientSurface,
+    workload: PromptWorkload,
+    builder_mode: bool,
+) -> bool {
+    matches!(surface, ClientSurface::Web)
+        && matches!(workload, PromptWorkload::Chat)
+        && !builder_mode
 }
 
 fn normalize_client_mode(mode: Option<&str>) -> String {
@@ -3700,6 +3724,22 @@ async fn handle_client_message(
                     .map_err(|error| {
                         anyhow::anyhow!("requested model/provider did not resolve: {error}")
                     })?
+            } else if builder_mode {
+                // The designer of agents is a workload of its own: its route is
+                // `designer_provider`, else the configured provider that serves
+                // Inkling, else the active provider — which is what the builder
+                // chat used before the route existed, and what it still gets if
+                // the route cannot be resolved.
+                match state.backend.designer_provider_handle().await {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "designer route unresolved; using the active provider"
+                        );
+                        backend_routes.agent.clone()
+                    }
+                }
             } else if let Some(ref agent) = project_agent {
                 if let Some(ref rec_model) = agent.recommended_model {
                     // recommended_model is a free-text MODEL name (the agent
@@ -4044,24 +4084,30 @@ async fn handle_client_message(
                     system_prompt.push_str(agent.system_prompt.trim());
                 }
             }
-            // Inject knowledge manifest so the agent knows what knowledge is available
-            if let Some(proj_root) = current_project_root.as_ref() {
-                if let Some(manifest) = agentes::knowledge_manifest(proj_root) {
-                    system_prompt.push_str("\n\n## Knowledge available\n");
-                    system_prompt.push_str(&manifest);
+            // Inject knowledge manifest so the agent knows what knowledge is available.
+            // Not for the agent designer: its turn carries no project, and it has no
+            // knowledge tool to read a document with (P23).
+            if !builder_mode {
+                if let Some(proj_root) = current_project_root.as_ref() {
+                    if let Some(manifest) = agentes::knowledge_manifest(proj_root) {
+                        system_prompt.push_str("\n\n## Knowledge available\n");
+                        system_prompt.push_str(&manifest);
+                    }
                 }
             }
 
             if builder_mode {
-                let base_dir = blazer_core::blazer_dir();
-                let skill_body = blazer_core::tools::skills::agent_builder_skill_body(&base_dir)
-                    .unwrap_or_else(|| "".to_string());
+                // The designer's own prompt (prompts/designer/agent-designer.md)
+                // with the draft it is filling. Not the web chat's: that one
+                // advertises canvas, files and a sandbox the designer does not
+                // have, and needed a section at the end telling it to ignore
+                // all of it (P1). No skill is read from disk any more: the
+                // `agent-builder` seed is gone.
                 let draft_json = agent_draft
                     .as_ref()
                     .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
                     .unwrap_or_else(|| "{}".to_string());
-                system_prompt =
-                    build_builder_system_prompt(&system_prompt, &skill_body, &draft_json);
+                system_prompt = blazer_core::agent::designer::system_prompt(&draft_json);
             }
 
             // Web chat: ensure an isolated runner workspace for this session (if a
@@ -4069,7 +4115,14 @@ async fn handle_client_message(
             // Profile hint: if the (first) user message looks like document/PDF
             // work, create or re-profile the workspace as `docs` so md2pdf and
             // the docs guidance are available from the start.
-            let runner_workspace = if restrict_web_chat {
+            // ...but not for the agent designer: same surface, own workload, and
+            // no workspace tool to use a jail with. A designer session used to
+            // open one and leave it empty (P4).
+            let runner_workspace = if turn_owns_workspace(
+                resolved_surface,
+                resolved_workload,
+                builder_mode,
+            ) {
                 let bindings_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
                 let profile_hint = runner::profile_hint_for_message(&content);
                 runner::ensure_workspace_for_session(&session_id, &bindings_dir, profile_hint).await
@@ -4126,23 +4179,11 @@ async fn handle_client_message(
                 )
             });
             let host_capabilities_manifest = if builder_mode {
-                serde_json::json!({
-                    "schema": "blazer.host_capabilities/v1",
-                    "tools": {
-                        "available": [
-                            {
-                                "id": "update_agent_draft",
-                                "summary": "Updates the agent draft under construction with the provided fields live in real-time.",
-                                "schemaHint": "update_agent_draft(name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str])",
-                            },
-                            {
-                                "id": "get_agent_draft",
-                                "summary": "Returns the agent draft currently under construction so you can review its fields. Takes no arguments.",
-                                "schemaHint": "get_agent_draft()",
-                            }
-                        ]
-                    }
-                })
+                // A web session under the `designer` workload with exactly the
+                // two draft tools: its own runtime is what keeps the generic
+                // hint from reading it as a local agent (P5), and it is what
+                // keeps both tools in the prompt (system_prompt.rs).
+                blazer_core::agent::designer::manifest()
             } else {
                 build_host_capabilities_manifest(
                     &state.config,
@@ -4406,18 +4447,18 @@ async fn handle_client_message(
                     ),
                 })
                 .await;
-            // Registering this handle dropped the previous one's host_tx. The
-            // agent behind it survives that now (a closed host channel is no
-            // longer read as a cancellation), but a session being re-registered
-            // while its agent is still live means something reconnected or
-            // double-sent, and that used to silently kill turns — so say so.
+            // Registering this handle cancelled the previous one (see
+            // `SessionManager::insert`): one conversation, one generation, even
+            // if something reconnected or double-sent. A handle that is still
+            // registered when a turn ends is removed by the forwarding task, so
+            // one coming back here means a turn arrived for a session that was
+            // still answering — worth a line, since until 30-11 it left both
+            // running on the provider and neither was cancelled.
             if let Some(previous) = displaced {
-                if !previous.cancel.is_cancelled() {
-                    tracing::warn!(
-                        session_id = %previous.session_id,
-                        "re-registered a session whose agent was still live"
-                    );
-                }
+                tracing::warn!(
+                    session_id = %previous.session_id,
+                    "a turn was registered while the previous generation was still live; it has been cancelled"
+                );
             }
             // Server-hosted core: give knowledge_search direct RAG access for this project.
             if let Some(engine) = crate::agentes::rag_engine_for(&state).await {
@@ -5165,6 +5206,44 @@ pub(crate) mod test_env {
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+}
+
+#[cfg(test)]
+mod turn_workspace_tests {
+    use super::turn_owns_workspace;
+    use blazer_common::{ClientSurface, PromptWorkload};
+
+    /// 30-11 (DA1): a designer turn is a web turn with the chat workload, so it
+    /// was indistinguishable from a web chat here and opened a runner workspace
+    /// on every session — a jail with no tool to use it (P4).
+    #[test]
+    fn the_agent_designer_gets_no_runner_workspace() {
+        assert!(!turn_owns_workspace(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true
+        ));
+    }
+
+    /// The web chat keeps its workspace, and nothing else gains one.
+    #[test]
+    fn the_web_chat_keeps_its_workspace_and_the_tui_never_had_one() {
+        assert!(turn_owns_workspace(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            false
+        ));
+        assert!(!turn_owns_workspace(
+            ClientSurface::Tui,
+            PromptWorkload::Coding,
+            false
+        ));
+        assert!(!turn_owns_workspace(
+            ClientSurface::Web,
+            PromptWorkload::Autonomous,
+            false
+        ));
     }
 }
 
@@ -6037,6 +6116,42 @@ mod reopen_catchup_tests {
 
         assert_eq!(frame(&mut rx)["type"], "session_loaded");
         assert!(rx.try_recv().is_err(), "nothing to catch up on");
+    }
+
+    /// Reopening a session is not a new turn. It moves the run's stream to the
+    /// new connection (`live_sinks`) and has to leave the generation alone:
+    /// cancelling it here would make every F5 kill the answer it came back for.
+    #[tokio::test]
+    async fn reopening_a_session_leaves_its_live_turn_running() {
+        let (_worktrees, state) = state_with_a_live_turn().await;
+        let (injection_tx, _injection_rx) = mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        state
+            .session_manager
+            .insert(blazer_core::session_manager::AgentHandle {
+                injection_tx,
+                cancel: cancel.clone(),
+                session_id: "s1".into(),
+                host_tx: None,
+                client_executes_tools: false,
+                forward_tool_tx: None,
+                built_with: (String::new(), String::new(), 0),
+                injection_box: Default::default(),
+            })
+            .await;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(
+            send_session_snapshot(&state, "s1", Some(ClientSurface::Web), &tx)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(frame(&mut rx)["type"], "session_loaded");
+        assert!(
+            !cancel.is_cancelled(),
+            "reopening the session cancelled the run it reopened"
+        );
     }
 }
 

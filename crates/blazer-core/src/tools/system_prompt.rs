@@ -425,6 +425,21 @@ fn workload_from_host_manifest(manifest: &str) -> Option<PromptWorkload> {
         })
 }
 
+/// The `runtime.workload` the manifest declares, verbatim.
+///
+/// [`workload_from_host_manifest`] parses it into a [`PromptWorkload`], whose
+/// variants are the four surfaces have always named; anything else — the agent
+/// designer's `designer` — comes back as `None`, which the allowlists below
+/// then read as "chat". The designer is not a chat, so the raw name is what
+/// those decisions need.
+fn workload_name_from_host_manifest(manifest: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(manifest)
+        .ok()
+        .and_then(|value| value.get("runtime").cloned())
+        .and_then(|value| value.get("workload").cloned())
+        .and_then(|value| value.as_str().map(str::to_string))
+}
+
 /// True when the manifest flags a Deep Research turn (`runtime.research`).
 fn research_from_host_manifest(manifest: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(manifest)
@@ -456,6 +471,17 @@ pub(crate) fn prompt_tools_from_host_manifest_for(
     let surface = surface_from_host_manifest(manifest);
     let workload = workload_from_host_manifest(manifest);
     let research_turn = research_from_host_manifest(manifest);
+
+    // The agent designer is its own workload, and its tools are the only two
+    // that read and write the draft. Every allowlist below is about an agent
+    // that works on a machine; the web chat's knows `update_agent_draft` but
+    // not `get_agent_draft`, so reading the designer as "chat" hid one of its
+    // two tools from the model (DA1).
+    if surface.as_deref() == Some("web")
+        && workload_name_from_host_manifest(manifest).as_deref() == Some("designer")
+    {
+        return crate::agent::designer::TOOLS.to_vec();
+    }
 
     let parsed = serde_json::from_str::<serde_json::Value>(manifest)
         .ok()
@@ -548,6 +574,15 @@ pub fn build_tool_definitions_for_mode_on(
         available_tools.to_vec()
     };
     let native = matches!(mode, ToolMode::Native);
+    // The agent designer is not a working agent: two tools about one draft, no
+    // files, no shell, no machine to plan or escalate in. "Using tools" is
+    // about SuperShell, git and reading files; "Modes & escalation" invites
+    // planning and delegation it cannot do. Both are left out when the
+    // designer's two tools are all it has (P1, DA1).
+    let is_the_designer = !tool_list.is_empty()
+        && tool_list
+            .iter()
+            .all(|tool| crate::agent::designer::TOOLS.contains(tool));
     let canvas_rules = if tool_list.iter().any(is_canvas_tool) {
         r#"
 ## Canvas (live preview panel)
@@ -668,7 +703,11 @@ You are the parent agent — work subagent-first to keep your own context small.
         modes_body.push_str("- Genuinely parallel / multi-role work (independent exploration + implementation + review, or several subsystems at once) → propose SWARM. Say so explicitly and let the user choose rather than quietly doing it all inline.\n");
     }
     modes_body.push_str("- Routine, well-scoped change → just do it; no ceremony.\n- When unsure whether to plan / delegate / just act, state the trade-off in one line and let the user pick inline vs delegated.\n");
-    let modes_rules = modes_body;
+    let modes_rules = if is_the_designer {
+        String::new()
+    } else {
+        modes_body
+    };
 
     // A download or an install is the person's decision, so the agent asks
     // before one. Only where it can happen: a local shell to run it, and
@@ -692,6 +731,14 @@ You are the parent agent — work subagent-first to keep your own context small.
         .map(|value| format!("\n## Host Runtime Hints\n{}\n", value))
         .unwrap_or_default();
 
+    // The example call is the first thing a text-protocol model imitates, so it
+    // names a tool that exists in this turn: `read_file` for an agent with
+    // files, the draft tool for the designer, which has none (DA1).
+    let example_call = if is_the_designer {
+        r#"<tool_call>{"name": "update_agent_draft", "arguments": {"name": "Traductor"}}</tool_call>"#
+    } else {
+        r#"<tool_call>{"name": "read_file", "arguments": {"path": "src/main.rs"}}</tool_call>"#
+    };
     // The tool-calling convention differs per mode: the text protocol teaches
     // the <tool_call> syntax and lists the tools in prose; native mode defers
     // to the provider's function-calling API and only states the convention.
@@ -714,7 +761,7 @@ sentence alongside the call is fine; a sentence that only announces the action
 
 To call a tool, write a `<tool_call>` block with the JSON on one line:
 
-<tool_call>{{"name": "read_file", "arguments": {{"path": "src/main.rs"}}}}</tool_call>
+{example_call}
 
 Use exactly this tag. Other wrappers (special tokens, `<function=…>`, fenced JSON)
 are not recognised and run nothing. You may write several blocks in one reply to
@@ -756,16 +803,14 @@ Tools available here:
         ""
     };
 
-    format!(
-        r#"## Runtime Context
-Current local date: {today}
-
-## Environment
-{env}
-{runtime_hint_block}
-
-{tools_section}
-
+    // One paragraph of the working agent's rules — how to call, when to look
+    // narrowly, who signs commits — plus the reminder that a reply without a
+    // call ends the turn. None of it describes the designer's two tools.
+    let using_tools_rules = if is_the_designer {
+        String::new()
+    } else {
+        format!(
+            r#"
 ## Using tools
 - Give every call a `description` argument: one short sentence saying what this call does and why ({{"command": "cargo build", "description": "Build to check the change compiles"}}). It is the only part of the call the person sees in the interface, so write it for them.
 - Prefer a dedicated tool to the shell when one fits (read_file, grep, glob, edit_file, git); keep the shell for what only a shell can do. Commits go through `git`, never `git commit` in the shell: only the tool signs them.
@@ -778,7 +823,20 @@ Current local date: {today}
 - SuperShell is sequential: call `super_shell_spawn` alone, wait for its `shell_id`, then `super_shell_write`, then `super_shell_read` before deciding the next write.
 - `read_task_output`, `wait_task` and `kill_task` take background task ids, not sub-agent session ids. Sub-agent results arrive on their own as notifications; do not poll for them.
 {final_reminder}
-{install_rules}
+{install_rules}"#
+        )
+    };
+
+    format!(
+        r#"## Runtime Context
+Current local date: {today}
+
+## Environment
+{env}
+{runtime_hint_block}
+
+{tools_section}
+{using_tools_rules}
 {canvas_rules}
 {specialized_tool_guides}
 {plan_rules}
@@ -924,6 +982,56 @@ mod tests {
             prompt.contains("## Generating images and video"),
             "tiers described"
         );
+    }
+
+    // 30-11 (DA1): the designer's manifest had no `runtime`, so this filter
+    // read it as an unknown surface and left only `update_agent_draft` out of
+    // the two tools the panel advertises — the model was told about one tool
+    // while the browser offered it two. And the block it got was the working
+    // agent's: "Using tools" with SuperShell, files and git, plus "Modes &
+    // escalation", about a designer that has no machine at all (P1, P5).
+    #[test]
+    fn the_designer_gets_its_two_tools_and_none_of_the_working_agents_rules() {
+        let manifest = crate::agent::designer::manifest().to_string();
+        let tools = prompt_tools_from_host_manifest(Some(&manifest));
+        assert_eq!(tools, crate::agent::designer::TOOLS.to_vec(), "{tools:?}");
+
+        let prompt = build_tool_definitions_for_mode_on(
+            None,
+            &tools,
+            ToolMode::Text,
+            "2026-01-01",
+        );
+        assert!(prompt.contains("update_agent_draft"), "{prompt}");
+        assert!(prompt.contains("get_agent_draft"), "{prompt}");
+        for not_ours in [
+            "## Using tools",
+            "## Modes & escalation",
+            "SuperShell",
+            "read_file",
+            "artifact_publish",
+        ] {
+            assert!(
+                !prompt.contains(not_ours),
+                "the designer's tool block still carries {not_ours}"
+            );
+        }
+    }
+
+    // The general agent keeps every rule it had: the designer exception is the
+    // two draft tools and nothing else.
+    #[test]
+    fn a_working_agent_still_gets_using_tools_and_modes() {
+        let prompt = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::Bash]);
+        assert!(prompt.contains("## Using tools"), "{prompt}");
+        assert!(prompt.contains("## Modes & escalation"), "{prompt}");
+        // Moving "Using tools" into its own raw string must not change a byte
+        // of it: the example call is plain JSON, not JSON with escaped quotes.
+        assert!(
+            prompt.contains(r#"({"command": "cargo build", "description": "Build to check the change compiles"})"#),
+            "{prompt}"
+        );
+        assert!(!prompt.contains(r#"\""#), "{prompt}");
     }
 
     // A browser or a screen means acting in the person's name: planted

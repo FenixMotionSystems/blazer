@@ -688,9 +688,8 @@ impl App {
     }
 
     fn current_system_prompt_for_metrics_uncached(&self) -> Option<String> {
-        let connection_mode = self.resolved_connection_mode_snapshot();
         let cwd = std::env::current_dir().ok();
-        let profile = Self::current_prompt_profile(connection_mode.as_str());
+        let profile = Self::current_prompt_profile();
         let base_prompt = build_system_prompt_with_workspace(&profile, cwd.as_deref());
         let permission_mode = super::session_mode::permission_mode_for(
             self.active_session()

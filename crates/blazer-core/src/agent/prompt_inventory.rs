@@ -39,25 +39,47 @@ fn tui_manifest() -> String {
     .to_string()
 }
 
-/// The base the TUI hands every agent it builds, before the core adds tools,
-/// permission mode and role.
-fn tui_base_prompt(server_extras: Option<&str>) -> String {
-    let profile = blazer_common::PromptProfile {
-        assistant_name: "Blazer".into(),
-        surface: blazer_common::ClientSurface::Tui,
-        workload: blazer_common::PromptWorkload::Coding,
-        execution_mode: blazer_common::PromptExecutionMode::Direct,
-        additional_instructions: server_extras.map(str::to_string),
-        ..Default::default()
-    };
-    blazer_common::build_system_prompt_with_workspace(&profile, None)
+/// The memory folders the TUI hands `build_memory_prompt_with_options`: the
+/// workspace's own note folder, the TUI's platform folder and the global one,
+/// in that order. Mirrors the block above `base_system_prompt` in
+/// `tui/mod.rs`.
+fn tui_memory_roots(workspace: &std::path::Path) -> Vec<blazer_common::MemoryRoot> {
+    let global_memory_dir = dirs::home_dir()
+        .map(|h| h.join(".blazer").join("memory"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".blazer/memory"));
+    let workspace_memory_dir = crate::blazer_workspaces_dir()
+        .join(crate::workspace_id_from_path(workspace))
+        .join("memory");
+    vec![
+        blazer_common::MemoryRoot::new(
+            workspace_memory_dir,
+            blazer_common::MemoryScope::Workspace,
+        ),
+        blazer_common::MemoryRoot::new(
+            global_memory_dir.join("platform").join("tui"),
+            blazer_common::MemoryScope::Platform,
+        ),
+        blazer_common::MemoryRoot::new(global_memory_dir, blazer_common::MemoryScope::Global),
+    ]
 }
 
-/// Build an agent the way the TUI does and return the prompt it would send.
-fn assembled(
-    configure: impl FnOnce(AgentBuilder) -> AgentBuilder,
-    server_extras: Option<&str>,
-) -> String {
+/// The block the TUI hands `.memory_prompt(..)`: the instruction files and this
+/// machine's notes index. `claude_memory` is
+/// `App::claude_code_skills_enabled`.
+fn tui_memory_prompt(workspace: &std::path::Path, claude_memory: bool) -> String {
+    blazer_common::build_memory_prompt_with_options(
+        Some(workspace),
+        &tui_memory_roots(workspace),
+        &[],
+        claude_memory,
+    )
+}
+
+/// What an agent the TUI builds sends to the model, assembled the way
+/// `AgentBuilder` does it: the base prompt, then the memory block, then the
+/// tool block. This is the shape the double copy of `AGENTS.md` lives in, so
+/// the tests below read it whole instead of reading either half.
+fn tui_agent_prompt(workspace: &std::path::Path, claude_memory: bool) -> String {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let (event_tx, _event_rx) = mpsc::channel(8);
     let builder = AgentBuilder::new()
@@ -66,7 +88,48 @@ fn assembled(
         )))
         .session_store_dir(dir.path().to_path_buf())
         .session_id("prompt-inventory".into())
-        .system_prompt(tui_base_prompt(server_extras))
+        .system_prompt(tui_base_prompt(Some(workspace)))
+        .memory_prompt(tui_memory_prompt(workspace, claude_memory))
+        .host_capabilities_manifest(tui_manifest());
+    builder
+        .build(event_tx)
+        .expect("agent builds")
+        .combined_system_prompt()
+}
+
+/// The base the TUI hands every agent it builds, before the core adds tools,
+/// permission mode and role. Mirrors `tui/mod.rs`'s `base_system_prompt`, with
+/// the workspace the test needs: memory left out, because the memory block
+/// arrives on its own through `.memory_prompt(..)`.
+///
+/// No host extras: server mode only relays the LLM call and the TUI runs its
+/// own tools in both modes, so the paragraph that used to live here is gone
+/// (B1). With it went the copy this file had to keep in step with
+/// `blazer-client`'s — core cannot call the client, and a copy of a text that
+/// should not exist is the wrong thing to maintain.
+fn tui_base_prompt(workspace: Option<&std::path::Path>) -> String {
+    let profile = blazer_common::PromptProfile {
+        assistant_name: "Blazer".into(),
+        surface: blazer_common::ClientSurface::Tui,
+        workload: blazer_common::PromptWorkload::Coding,
+        execution_mode: blazer_common::PromptExecutionMode::Direct,
+        additional_instructions: None,
+        ..Default::default()
+    };
+    blazer_common::build_system_prompt_with_options(&profile, workspace, false)
+}
+
+/// Build an agent the way the TUI does and return the prompt it would send.
+fn assembled(configure: impl FnOnce(AgentBuilder) -> AgentBuilder) -> String {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let (event_tx, _event_rx) = mpsc::channel(8);
+    let builder = AgentBuilder::new()
+        .main_provider(Arc::new(crate::test_support::RecordingProvider::new(
+            "prompt-inventory",
+        )))
+        .session_store_dir(dir.path().to_path_buf())
+        .session_id("prompt-inventory".into())
+        .system_prompt(tui_base_prompt(None))
         .host_capabilities_manifest(tui_manifest());
     let agent = configure(builder).build(event_tx).expect("agent builds");
     agent.combined_system_prompt()
@@ -84,18 +147,6 @@ fn section(out: &mut String, title: &str, where_: &str, body: &str) {
     let _ = writeln!(out, "````text\n{}\n````", body.trim_end());
 }
 
-/// The server-mode paragraph lives in blazer-client, which blazer-core cannot
-/// call. Kept verbatim from `app_client_config.rs::current_prompt_profile`; if
-/// that text changes, this copy goes stale — which is the whole argument for
-/// deleting the paragraph rather than maintaining it (see PENDING_FIXES).
-const TUI_SERVER_EXTRAS: &str =
-    "LLM relay: your provider API calls are proxied through a Blazer server. \
-This is transparent to you — all tools still run locally in the TUI.\n\
-Server extras available on top of local capabilities:\n\
-- Shared memory: memory files are synced with the web UI and other connected clients.\n\
-- Shadow-git: sessions are tracked in a git-backed store on the server for cross-device access.\n\
-These extras are additive. Prefer local tools for all file and workspace operations.";
-
 #[tokio::test]
 #[ignore = "writes a report for a person; run on purpose with BLAZER_PROMPT_DUMP"]
 async fn prompt_inventory() {
@@ -103,6 +154,18 @@ async fn prompt_inventory() {
         panic!("set BLAZER_PROMPT_DUMP to the file to write");
     };
     let _home = crate::test_support::blazer_home_guard();
+    let out = render();
+    std::fs::write(&path, &out).expect("write the prompt inventory");
+    println!(
+        "wrote {} bytes to {}",
+        out.len(),
+        std::path::Path::new(&path).display()
+    );
+}
+
+/// The whole report as a string, so a test can read what a person reads
+/// without writing a file first.
+fn render() -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -116,49 +179,65 @@ async fn prompt_inventory() {
 
     section(
         &mut out,
-        "Ensamblado · Agente principal de la TUI (modo chat, directo)",
-        "AgentBuilder con la base de la TUI + manifiesto de la TUI",
-        &assembled(|b| b.permission_mode(PermissionMode::Default), None),
-    );
-    section(
-        &mut out,
-        "Ensamblado · Agente principal de la TUI (modo chat, SERVER)",
-        "igual que el anterior + el párrafo de relay de app_client_config.rs",
-        &assembled(
-            |b| b.permission_mode(PermissionMode::Default),
-            Some(TUI_SERVER_EXTRAS),
-        ),
+        "Ensamblado · Agente principal de la TUI",
+        "AgentBuilder con la base de la TUI + manifiesto de la TUI (la misma en los dos modos de conexión)",
+        &assembled(|b| b.permission_mode(PermissionMode::Default)),
     );
     section(
         &mut out,
         "Ensamblado · Coordinador de swarm",
         "PermissionMode::Swarm",
-        &assembled(|b| b.permission_mode(PermissionMode::Swarm), None),
+        &assembled(|b| b.permission_mode(PermissionMode::Swarm)),
     );
     section(
         &mut out,
         "Ensamblado · Subagente (`sub_agent`, sin swarm)",
         "is_subagent(true)",
-        &assembled(
-            |b| {
-                b.is_subagent(true)
-                    .permission_mode(PermissionMode::BypassPermissions)
-            },
-            None,
-        ),
+        &assembled(|b| {
+            b.is_subagent(true)
+                .permission_mode(PermissionMode::BypassPermissions)
+        }),
     );
     section(
         &mut out,
         "Ensamblado · Miembro de swarm",
         "is_subagent(true) + coordinator_session_id",
-        &assembled(
-            |b| {
-                b.is_subagent(true)
-                    .coordinator_session_id("00000000-0000-0000-0000-000000000000".into())
-                    .permission_mode(PermissionMode::BypassPermissions)
-            },
+        &assembled(|b| {
+            b.is_subagent(true)
+                .coordinator_session_id("00000000-0000-0000-0000-000000000000".into())
+                .permission_mode(PermissionMode::BypassPermissions)
+        }),
+    );
+
+    // The agent designer (DA1): its own prompt, its own manifest, two tools.
+    // The server hands it these pieces directly — no `AgentBuilder` — so they
+    // are reproduced here the way it composes them, which is what makes the
+    // figures in §1.3 of `2026-11-30-disenador-de-agentes.md` checkable.
+    section(
+        &mut out,
+        "Ensamblado · Diseñador de agentes (DA1, borrador vacío)",
+        "agent/designer.rs · prompts/designer/agent-designer.md + el borrador",
+        &crate::agent::designer::system_prompt("{}"),
+    );
+    section(
+        &mut out,
+        "Ensamblado · Diseñador de agentes · bloque de herramientas",
+        "tools/system_prompt.rs · solo update_agent_draft y get_agent_draft",
+        &crate::tools::build_tool_definitions_for_mode_on(
             None,
+            &crate::agent::designer::TOOLS,
+            blazer_common::llm::ToolMode::Text,
+            "2026-01-01",
         ),
+    );
+    // The manifest's hint is built in blazer-server
+    // (`build_host_capabilities_prompt_hint`); it is one line, and a copy here
+    // would go stale the moment that line changes.
+    let _ = writeln!(
+        out,
+        "\n_El servidor añade además la pista del manifiesto del diseñador \
+         (`host_capabilities.rs`, una línea: backend + qué herramientas tiene), y nada más: \
+         sin prompt del chat web, sin skill, sin espacio en el runner, sin conocimiento.\n_"
     );
 
     // ---- Pieces --------------------------------------------------------
@@ -203,11 +282,90 @@ async fn prompt_inventory() {
         &super::doom_loop::turn_paused_notice(244_800, 272_000),
     );
 
-    let written = std::fs::write(&path, &out);
-    written.expect("write the prompt inventory");
-    println!(
-        "wrote {} bytes to {}",
-        out.len(),
-        std::path::Path::new(&path).display()
+    out
+}
+
+/// What the inventory says the TUI sends has to be what the TUI sends.
+///
+/// The report used to carry a second TUI entry for server mode, holding a
+/// verbatim copy of the relay paragraph from `app_client_config.rs` — a copy
+/// core could never check, kept in step by hand. The paragraph is gone, so the
+/// copy is gone with it, and one TUI prompt is all there is (B1).
+#[test]
+fn the_inventory_shows_one_tui_prompt_and_no_relay_paragraph() {
+    let _home = crate::test_support::blazer_home_guard();
+    let report = render();
+    assert!(
+        !report.contains("LLM relay"),
+        "the inventory still describes the relay to the model"
+    );
+    assert_eq!(
+        report
+            .matches("Ensamblado · Agente principal de la TUI")
+            .count(),
+        1,
+        "the TUI has one prompt, not one per connection mode"
+    );
+}
+
+/// A project with an `AGENTS.md` and a home with `~/.claude/CLAUDE.md`: one
+/// file for the copy that was doubled, one for the switch that only turned off
+/// half of it.
+fn project_and_home(home: &std::path::Path) -> tempfile::TempDir {
+    let project = tempfile::TempDir::new().expect("project dir");
+    std::fs::write(
+        project.path().join("AGENTS.md"),
+        "# Rules\n\nKeep the suite green.\n",
+    )
+    .expect("write AGENTS.md");
+    std::fs::create_dir_all(home.join(".claude")).expect("create ~/.claude");
+    std::fs::write(
+        home.join(".claude").join("CLAUDE.md"),
+        "# Claude rules\n\nBe brief.\n",
+    )
+    .expect("write ~/.claude/CLAUDE.md");
+    project
+}
+
+fn copies_of(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+/// The TUI asked for the base prompt with memory inside and then handed the
+/// memory block again, so `AGENTS.md` reached the model twice — and only one of
+/// the two copies obeyed the `~/.claude/CLAUDE.md` switch.
+#[test]
+fn the_tui_prompt_carries_the_instructions_file_once() {
+    let home = crate::test_support::home_guard();
+    let project = project_and_home(home.path());
+    let heading = format!(
+        "Instructions from {}",
+        project.path().join("AGENTS.md").display()
+    );
+
+    let prompt = tui_agent_prompt(project.path(), true);
+
+    assert_eq!(
+        copies_of(&prompt, &heading),
+        1,
+        "AGENTS.md should reach the model once, from the memory block:\n{prompt}"
+    );
+}
+
+#[test]
+fn the_claude_memory_switch_reaches_the_whole_tui_prompt() {
+    let home = crate::test_support::home_guard();
+    let project = project_and_home(home.path());
+
+    let on = tui_agent_prompt(project.path(), true);
+    let off = tui_agent_prompt(project.path(), false);
+
+    assert!(
+        on.contains(".claude/CLAUDE.md"),
+        "with the switch on the user memory must be in the prompt"
+    );
+    assert!(
+        !off.contains(".claude/CLAUDE.md"),
+        "with the switch off no copy of `~/.claude/CLAUDE.md` may survive:\n{off}"
     );
 }

@@ -1,24 +1,20 @@
 use super::*;
 
 impl App {
-    pub(super) fn current_prompt_profile(connection_mode: &str) -> PromptProfile {
-        // TUI always executes tools locally regardless of connection mode.
-        // "server" mode only proxies the LLM call — it does not move tool execution server-side.
-        let server_extras = (connection_mode == "server").then(|| {
-            "LLM relay: your provider API calls are proxied through a Blazer server. \
-This is transparent to you — all tools still run locally in the TUI.\n\
-Server extras available on top of local capabilities:\n\
-- Shared memory: memory files are synced with the web UI and other connected clients.\n\
-- Shadow-git: sessions are tracked in a git-backed store on the server for cross-device access.\n\
-These extras are additive. Prefer local tools for all file and workspace operations."
-                .to_string()
-        });
+    /// The profile every agent this TUI builds starts from.
+    ///
+    /// Server mode adds nothing to it. The TUI executes its own tools in both
+    /// modes; the relay only forwards the model call, so describing it to the
+    /// model cost a paragraph on every turn (and the model read it as part of
+    /// its identity — B1, 2026-11-30). What the relay does is the server's
+    /// business, and the model loses nothing by not being told.
+    pub(super) fn current_prompt_profile() -> PromptProfile {
         PromptProfile {
             assistant_name: "Blazer".into(),
             surface: ClientSurface::Tui,
             workload: PromptWorkload::Coding,
             execution_mode: PromptExecutionMode::Direct,
-            additional_instructions: server_extras,
+            additional_instructions: None,
         }
     }
 
@@ -659,5 +655,28 @@ mod omen_alpha_tests {
 
         // A's header must still say llama3 — its own model, not B's.
         assert_eq!(app_a.active_model_provider_label(), "llama3");
+    }
+}
+
+#[cfg(test)]
+mod prompt_profile_tests {
+    use super::*;
+
+    /// Server mode only relays the LLM call; every tool still runs in the TUI,
+    /// so the prompt must be the same one as in direct mode. It used to grow a
+    /// paragraph about the relay on every turn, and the model read it as part
+    /// of its identity.
+    #[test]
+    fn the_prompt_carries_no_relay_paragraph() {
+        let prompt =
+            blazer_common::build_system_prompt_with_workspace(&App::current_prompt_profile(), None);
+        assert!(
+            !prompt.contains("LLM relay"),
+            "the model must not be told about the relay:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("Additional host instructions"),
+            "the TUI's base prompt has no host extras:\n{prompt}"
+        );
     }
 }

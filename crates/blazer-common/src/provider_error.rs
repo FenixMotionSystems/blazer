@@ -302,11 +302,51 @@ pub fn describe(kind: ProviderErrorKind) -> &'static str {
 /// What the person can do about a class their prompt cannot fix. `None` when
 /// the provider's own words already say everything (`describe` is the label,
 /// this is the instruction).
-pub fn advice(kind: ProviderErrorKind) -> Option<&'static str> {
+///
+/// The rate limit names the seconds the provider asked for, when it said them:
+/// `retry_hint_prefix` writes the header's `Retry-After` in front of the body as
+/// `Retry in Ns.`, and `parse_retry_after_in_body` reads it back. By the time
+/// this is asked the loop has already spent its retries, so the bare 429 is no
+/// longer enough — the person needs the two ways out, wait or change model.
+///
+/// A request that is too large points at compacting or at a fresh session.
+/// Both readings of a 413 land here: a body of bytes and a full window are
+/// different causes but the same dead end for the person holding the chat.
+///
+/// Auth, server errors and first-byte stalls keep saying nothing: the provider
+/// names the problem and the loop already retried what could be retried, so a
+/// sermon there is noise on top of a message that is already complete.
+///
+/// Two languages in one string, like the reviewer's block reason: the TUI and
+/// the web show the same text, and neither translates what the core writes.
+pub fn advice(kind: ProviderErrorKind, message: &str) -> Option<String> {
     match kind {
         ProviderErrorKind::InsufficientBalance => Some(
             "El saldo de la cuenta del proveedor está agotado: recárgala, o elige otro \
-             proveedor o modelo con /model. Reintentar no lo arregla.",
+             proveedor o modelo con /model. Reintentar no lo arregla. / The provider account \
+             is out of balance: top it up, or pick another provider or model with /model. \
+             Retrying does not fix it."
+                .to_string(),
+        ),
+        ProviderErrorKind::RateLimit => {
+            let wait = crate::retry::parse_retry_after_in_body(message)
+                .map(|wait| wait.as_secs().max(1));
+            Some(match wait {
+                Some(secs) => format!(
+                    "El proveedor limita el ritmo: espera {secs} s o cambia de modelo con /model. \
+                     / The provider is rate-limiting: wait {secs} s, or switch model with /model."
+                ),
+                None => "El proveedor limita el ritmo: espera un poco o cambia de modelo con \
+                         /model. / The provider is rate-limiting: wait a moment, or switch model \
+                         with /model."
+                    .to_string(),
+            })
+        }
+        ProviderErrorKind::ContextOverflow | ProviderErrorKind::RequestTooLarge => Some(
+            "La petición es demasiado grande para el proveedor: compacta la sesión \
+             (/session compact) o abre otra. / The request is too large for the provider: \
+             compact the session (/session compact) or open another one."
+                .to_string(),
         ),
         _ => None,
     }
@@ -354,11 +394,70 @@ mod tests {
         // No reintentar: el saldo no vuelve solo.
         assert!(!is_retryable(ProviderErrorKind::InsufficientBalance));
         let instruction =
-            advice(ProviderErrorKind::InsufficientBalance).expect("an instruction");
+            advice(ProviderErrorKind::InsufficientBalance, "HTTP 402: payment required")
+                .expect("an instruction");
         assert!(instruction.contains("saldo"), "{instruction}");
         assert!(instruction.contains("/model"), "{instruction}");
-        // Las clases que ya se explican solas no llevan sermón.
-        assert_eq!(advice(ProviderErrorKind::RateLimit), None);
+        // Las clases que ya se explican solas no llevan sermón: una clave mala
+        // o un 500 del proveedor se leen enteros sin que nadie les añada nada.
+        assert_eq!(advice(ProviderErrorKind::Auth, "HTTP 401: bad key"), None);
+        assert_eq!(
+            advice(ProviderErrorKind::ServerError, "HTTP 503: down"),
+            None
+        );
+    }
+
+    /// Un 429 decía cuánto se había esperado antes de reintentar, pero al
+    /// agotarse los reintentos el turno paraba sin decir qué hacer. Tiene que
+    /// llevar las dos salidas: esperar (los segundos que el proveedor nombró, si
+    /// los nombró) o cambiar de modelo.
+    #[test]
+    fn a_rate_limit_says_how_long_to_wait_or_to_change_model() {
+        // `retry_hint_prefix` deja el Retry-After al principio del mensaje. El
+        // tope del parser (30 s) es el mismo que espera el bucle: aconsejar más
+        // de lo que Blazer mismo espera sería aconsejar de menos.
+        let with_hint = advice(
+            ProviderErrorKind::RateLimit,
+            "Retry in 12s. HTTP 429 (rate limit / quota): slow down",
+        )
+        .expect("a 429 tells the person what to do");
+        assert!(with_hint.contains("espera 12 s"), "{with_hint}");
+        assert!(with_hint.contains("/model"), "{with_hint}");
+        // La mitad en inglés, porque la web lee el mismo texto que la TUI.
+        assert!(with_hint.contains("wait 12 s"), "{with_hint}");
+
+        let without = advice(ProviderErrorKind::RateLimit, "HTTP 429: too many requests")
+            .expect("a 429 without a hint still says what to do");
+        assert!(without.contains("espera un poco"), "{without}");
+        assert!(without.contains("/model"), "{without}");
+        assert!(
+            !without.contains("47"),
+            "a hint the provider never gave must not be invented: {without}"
+        );
+    }
+
+    /// Un 413 es «demasiado grande», y el 413 del proveedor puede llegar como
+    /// cuerpo enorme o como ventana llena. Los dos caminos dicen lo mismo:
+    /// compactar o abrir otra sesión.
+    #[test]
+    fn a_request_that_is_too_large_points_at_compacting_or_another_session() {
+        for message in [
+            "HTTP 413: request body too large",
+            "the request exceeds the context window",
+        ] {
+            let kind = classify(Some(413), message);
+            assert!(
+                matches!(
+                    kind,
+                    ProviderErrorKind::RequestTooLarge | ProviderErrorKind::ContextOverflow
+                ),
+                "{message} classified as {kind:?}"
+            );
+            let said = advice(kind, message).expect("a 413 says what to do");
+            assert!(said.contains("/session compact"), "{said}");
+            assert!(said.contains("abre otra"), "{said}");
+            assert!(said.contains("open another one"), "{said}");
+        }
     }
 
     /// Mistral's 422 for a field it does not take says `extra_forbidden`. The

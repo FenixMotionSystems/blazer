@@ -58,13 +58,21 @@ impl SessionManager {
 
     /// Register `handle`, returning the one it displaced, if any.
     ///
-    /// Displacing a handle drops its `host_tx`, and an agent still streaming on
-    /// the other end reads that closed channel as "no host left". Handing the
-    /// old handle back keeps that consequence in the caller's hands instead of
-    /// letting a re-registration quietly disturb its own live generation.
+    /// A conversation has one generation. A turn that arrives while the
+    /// previous one is still generating used to leave it running: the old
+    /// handle was only handed back, so the provider kept both (two llama.cpp
+    /// slots, two answers racing into the same transcript). Registering the new
+    /// turn cancels the one it displaces.
+    ///
+    /// Reopening a session does not come through here — that moves the stream
+    /// (`live_sinks`) and has to leave the run alone.
     pub async fn insert(&self, handle: AgentHandle) -> Option<Arc<AgentHandle>> {
         let id = handle.session_id.clone();
-        self.sessions.lock().await.insert(id, Arc::new(handle))
+        let displaced = self.sessions.lock().await.insert(id, Arc::new(handle));
+        if let Some(previous) = &displaced {
+            previous.cancel.cancel();
+        }
+        displaced
     }
 
     pub async fn get(&self, session_id: &str) -> Option<Arc<AgentHandle>> {
@@ -213,6 +221,39 @@ mod tests {
         assert!(
             token.is_cancelled(),
             "the session's own token must be cancelled"
+        );
+    }
+
+    /// Two turns in a row on one conversation (E1): the second was registered
+    /// while the first was still generating and the old handle was only handed
+    /// back, so the provider kept two generations alive for one chat — two
+    /// llama.cpp slots and two answers racing into the same transcript. A turn
+    /// stops the one it displaces.
+    #[tokio::test]
+    async fn a_second_turn_cancels_the_generation_it_displaces() {
+        let manager = SessionManager::new();
+        let (first, _first_rx) = live_handle("sess-two-turns");
+        let first_token = first.cancel.clone();
+        assert!(
+            manager.insert(first).await.is_none(),
+            "there is nothing to displace yet"
+        );
+
+        let (second, _second_rx) = live_handle("sess-two-turns");
+        let displaced = manager
+            .insert(second)
+            .await
+            .expect("the displaced handle still comes back to the caller");
+        assert!(
+            first_token.is_cancelled(),
+            "the turn this one displaced is still generating"
+        );
+        assert!(displaced.cancel.is_cancelled(), "the same handle, cancelled");
+
+        let live = manager.get("sess-two-turns").await.expect("the new turn");
+        assert!(
+            !live.cancel.is_cancelled(),
+            "the turn being registered has to stay alive"
         );
     }
 

@@ -205,10 +205,9 @@ use blazer_common::{
     store_provider_api_key,
 };
 use blazer_common::{
-    build_memory_prompt_with_options, build_system_prompt_with_workspace, ChatMessage,
-    ClientMessage, MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile,
-    PromptWorkload, Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus,
-    ToolType,
+    build_system_prompt_with_options, ChatMessage, ClientMessage, MessageRole,
+    PromptExecutionMode, PromptProfile, PromptWorkload, Session, ToolExecution,
+    ToolExecutionResult, ToolMetadata, ToolStatus, ToolType,
 };
 use blazer_common::{expand_env_placeholders, load_dotenv_for_path};
 use blazer_core::lsp::hook::LspDiagnosticsHook;
@@ -628,7 +627,6 @@ pub struct App {
     sync_folders: Vec<blazer_common::session_sync::SyncFolder>,
 
     // Shared-memory index entries fetched from the server's /api/memory
-    memory_entries: Vec<blazer_common::RemoteMemoryEntry>,
 
     // Approval panel navigation (0=Allow once, 1=Allow session, 2=Deny)
     approval_selected: usize,
@@ -949,7 +947,6 @@ impl Default for App {
             server_backend_state: None,
             server_backend_fetched_at: None,
             sync_folders: Vec::new(),
-            memory_entries: Vec::new(),
             approval_selected: 0,
             deny_input: None,
             deny_input_cursor: 0,
@@ -1964,19 +1961,20 @@ impl App {
         } else {
             session_mode::permission_mode_for(mode_str.as_str())
         };
-        // Set up memory directories
-        let global_memory_dir = dirs::home_dir()
-            .map(|h| h.join(".blazer").join("memory"))
-            .unwrap_or_else(|| std::path::PathBuf::from(".blazer/memory"));
-        let _ = std::fs::create_dir_all(&global_memory_dir);
-        let workspace_memory_dir = blazer_core::blazer_workspaces_dir()
-            .join(blazer_core::workspace_id_from_path(&workspace_dir))
-            .join("memory");
-        let _ = std::fs::create_dir_all(&workspace_memory_dir);
+        // The same three folders every local surface uses, so a note saved by
+        // `blazer run` or an MCP agent is in this prompt too.
+        let memory_dirs = crate::memory_dirs::MemoryDirs::for_workspace(&workspace_dir);
+        memory_dirs.create_all();
 
-        let base_system_prompt = build_system_prompt_with_workspace(
-            &Self::current_prompt_profile(connection_mode.as_str()),
+        // Without memory: the instructions and the notes index ride on the
+        // memory block below, which is frozen per session so a note saved
+        // mid-conversation does not move the head of the cached prefix. Asking
+        // for them here as well sent `AGENTS.md` to the model twice, and only
+        // the block's copy obeyed the `~/.claude/CLAUDE.md` switch.
+        let base_system_prompt = build_system_prompt_with_options(
+            &Self::current_prompt_profile(),
             Some(workspace_dir.as_path()),
+            false,
         );
 
         // Build memory prompt from all memory roots
@@ -1985,19 +1983,7 @@ impl App {
         // every submitted turn, so `/skills off` takes effect on the next turn
         // without a restart.
         let skills_enabled = Self::skills_enabled();
-        let memory_prompt = build_memory_prompt_with_options(
-            Some(workspace_dir.as_path()),
-            &[
-                MemoryRoot::new(workspace_memory_dir.clone(), MemoryScope::Workspace),
-                MemoryRoot::new(
-                    global_memory_dir.join("platform").join("tui"),
-                    MemoryScope::Platform,
-                ),
-                MemoryRoot::new(global_memory_dir.clone(), MemoryScope::Global),
-            ],
-            &self.memory_entries,
-            claude_code_skills,
-        );
+        let memory_prompt = memory_dirs.prompt(&workspace_dir, claude_code_skills);
         memory_ms = step.elapsed().as_millis();
         step = Instant::now();
         // Memory goes to the agent apart: it keeps the block the session
@@ -2027,7 +2013,7 @@ impl App {
             Self::task_binding(&self.connection_snapshot, TaskSlot::Vision).is_some();
         let local_host_manifest = build_local_host_manifest(
             &workspace_dir,
-            &global_memory_dir,
+            &memory_dirs,
             &session_store_dir,
             &session_id,
             &pending_images,
@@ -2535,17 +2521,16 @@ fn should_advertise_image_analysis(vision_configured: bool, native_vision_suppor
 
 fn build_local_host_manifest(
     workspace_dir: &std::path::Path,
-    global_memory_dir: &std::path::Path,
+    memory_dirs: &crate::memory_dirs::MemoryDirs,
     session_store_dir: &std::path::Path,
     session_id: &str,
     pending_images: &[blazer_common::llm::ImageAttachment],
     native_vision_supported: bool,
     vision_configured: bool,
 ) -> String {
-    let workspace_memory = blazer_core::blazer_workspaces_dir()
-        .join(blazer_core::workspace_id_from_path(workspace_dir))
-        .join("memory");
-    let platform_memory = global_memory_dir.join("platform").join("tui");
+    let workspace_memory = &memory_dirs.workspace;
+    let platform_memory = &memory_dirs.platform;
+    let global_memory_dir = &memory_dirs.global;
     let session_dir = session_store_dir.join(session_id);
     let assets_dir = session_dir.join("assets");
     let attachment_entries = pending_images
@@ -2663,12 +2648,7 @@ fn build_local_host_manifest(
                 "Use host_capabilities('multimodal') or host_capabilities('attachments') for image-delivery details."
             ]
         },
-        "memory": {
-            "workspace": workspace_memory.display().to_string(),
-            "platform": platform_memory.display().to_string(),
-            "global": global_memory_dir.display().to_string(),
-            "project_root": workspace_dir.display().to_string(),
-        },
+        "memory": memory_dirs.manifest_section(workspace_dir),
         "multimodal": {
             "nativeVisionInput": native_vision_supported,
             "imageInput": native_vision_supported,
@@ -3695,25 +3675,19 @@ mod submit_hitch_measure {
         }
         seed_session(&sessions, "long-session", 400);
 
+        let memory_dirs = crate::memory_dirs::MemoryDirs {
+            workspace: memory.join("workspace"),
+            platform: memory.join("platform"),
+            global: memory.clone(),
+        };
         let step = Instant::now();
-        let _prompt = super::build_memory_prompt_with_options(
-            Some(workspace.as_path()),
-            &[
-                blazer_common::MemoryRoot::new(
-                    memory.join("workspace"),
-                    blazer_common::MemoryScope::Workspace,
-                ),
-                blazer_common::MemoryRoot::new(memory.clone(), blazer_common::MemoryScope::Global),
-            ],
-            &[],
-            false,
-        );
+        let _prompt = memory_dirs.prompt(&workspace, false);
         println!("memory_ms={}", step.elapsed().as_millis());
 
         let step = Instant::now();
         let manifest = super::build_local_host_manifest(
             &workspace,
-            &memory,
+            &memory_dirs,
             &sessions,
             "long-session",
             &[],
@@ -3766,10 +3740,18 @@ mod submit_hitch_measure {
 
 #[cfg(test)]
 mod memory_manifest_tests {
+    fn memory_dirs_for_test() -> crate::memory_dirs::MemoryDirs {
+        crate::memory_dirs::MemoryDirs {
+            workspace: std::path::PathBuf::from("/tmp/global_memory/workspaces/workspace/memory"),
+            platform: std::path::PathBuf::from("/tmp/global_memory/platform/tui"),
+            global: std::path::PathBuf::from("/tmp/global_memory"),
+        }
+    }
+
     fn build_local_host_manifest_for_test(vision_configured: bool, native_vision: bool) -> String {
         super::build_local_host_manifest(
             std::path::Path::new("/tmp/workspace"),
-            std::path::Path::new("/tmp/global_memory"),
+            &memory_dirs_for_test(),
             std::path::Path::new("/tmp/sessions"),
             "session-123",
             &[],
@@ -3828,11 +3810,78 @@ mod memory_manifest_tests {
         }
     }
 
+    /// Nothing moved (30-11): the three folders come out of the same formula
+    /// they always did, so the notes a person saved with the TUI are still
+    /// found where they were — and now the host looks in the same place.
+    #[test]
+    fn the_memory_folders_of_a_session_are_the_ones_they_always_were() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).expect("create the project");
+
+        let dirs = crate::memory_dirs::MemoryDirs::for_workspace(&project);
+
+        assert_eq!(dirs.global, home.path().join(".blazer").join("memory"));
+        assert_eq!(dirs.platform, dirs.global.join("platform").join("tui"));
+        assert_eq!(
+            dirs.workspace,
+            blazer_core::blazer_workspaces_dir()
+                .join(blazer_core::workspace_id_from_path(&project))
+                .join("memory"),
+            "workspace memory lives under ~/.blazer, keyed by the folder's path"
+        );
+        assert!(!dirs.workspace.starts_with(&project));
+    }
+
+    /// The block's shape, in order: this session's notes, then the platform's,
+    /// then the global ones. The `~/.claude/CLAUDE.md` switch still reaches it.
+    #[test]
+    fn the_memory_prompt_indexes_workspace_then_platform_then_global() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).expect("create the project");
+        let dirs = crate::memory_dirs::MemoryDirs::for_workspace(&project);
+        dirs.create_all();
+        for (dir, title) in [
+            (&dirs.workspace, "Nota del proyecto"),
+            (&dirs.platform, "Nota de la plataforma"),
+            (&dirs.global, "Nota global"),
+        ] {
+            std::fs::write(dir.join("nota.md"), format!("# {title}\n\nCuerpo.\n"))
+                .expect("write the note");
+        }
+        std::fs::create_dir_all(home.path().join(".claude")).expect("create ~/.claude");
+        std::fs::write(
+            home.path().join(".claude").join("CLAUDE.md"),
+            "# Reglas de Claude\n\nBreve.\n",
+        )
+        .expect("write the Claude memory");
+
+        let prompt = dirs.prompt(&project, true);
+        let workspace = prompt.find("[workspace]").expect("workspace notes");
+        let platform = prompt.find("[platform]").expect("platform notes");
+        let global = prompt.find("[global]").expect("global notes");
+        assert!(
+            workspace < platform && platform < global,
+            "the index must run from this session outwards:\n{prompt}"
+        );
+        assert!(
+            prompt.contains(".claude/CLAUDE.md"),
+            "switch on: the Claude memory must be in the block"
+        );
+
+        let off = dirs.prompt(&project, false);
+        assert!(
+            !off.contains(".claude/CLAUDE.md"),
+            "switch off: the Claude memory must be gone"
+        );
+    }
+
     #[test]
     fn build_local_host_manifest_json_has_memory_and_attachments_sections() {
         let manifest = super::build_local_host_manifest(
             std::path::Path::new("/tmp/workspace"),
-            std::path::Path::new("/tmp/global_memory"),
+            &memory_dirs_for_test(),
             std::path::Path::new("/tmp/sessions"),
             "session-123",
             &[blazer_common::llm::ImageAttachment::from_path(
@@ -3870,6 +3919,39 @@ mod memory_manifest_tests {
         assert_eq!(
             v["memory"]["global"].as_str().unwrap(),
             "/tmp/global_memory"
+        );
+    }
+}
+
+#[cfg(test)]
+mod memory_prompt_tests {
+    use super::*;
+
+    fn note(path: &std::path::Path, body: &str) {
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("create the folder");
+        std::fs::write(path, body).expect("write the note");
+    }
+
+    /// `memory_read` opens files on this machine and nothing else, so a server
+    /// note named in the prompt is a file the model will try to open and fail
+    /// to. The block still has to index what it can open: hence both halves.
+    #[test]
+    fn the_memory_block_never_names_a_server_note_the_tool_cannot_open() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let workspace = home.path().join("project");
+        std::fs::create_dir_all(&workspace).expect("create the workspace");
+        let global_memory = home.path().join(".blazer").join("memory");
+        note(&global_memory.join("aprendido.md"), "# Lo aprendido\n\nLocal.\n");
+
+        let prompt = crate::memory_dirs::MemoryDirs::for_workspace(&workspace).prompt(&workspace, true);
+
+        assert!(
+            prompt.contains("aprendido.md"),
+            "the notes of this machine must still reach the model:\n{prompt}"
+        );
+        assert!(
+            !prompt.contains("/api/memory/") && !prompt.contains("de-la-web.md"),
+            "the prompt names server notes `memory_read` cannot open:\n{prompt}"
         );
     }
 }

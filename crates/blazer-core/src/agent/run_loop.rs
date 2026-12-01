@@ -273,7 +273,8 @@ fn request_too_large_notice(
         }
     };
     let advice = "Para bajar el peso de verdad, lee en trozos (read_after, offset/limit, grep) en \
-                  vez de volcar la salida entera.";
+                  vez de volcar la salida entera, o abre una sesión nueva: un chat que empieza \
+                  limpio no arrastra lo que ya pesa.";
     let opening = format!(
         "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}); no es la \
          ventana de contexto, son los bytes.{what_the_provider_said}",
@@ -1647,12 +1648,15 @@ impl Agent {
                             }
                             self.host_rx = host_rx;
                             // A class the prompt cannot fix carries what to do:
-                            // an exhausted balance is topped up or left, never
-                            // retried. The provider's own words stay in front.
-                            let message = match blazer_common::provider_error::advice(kind) {
-                                Some(advice) => format!("{message}\n\n{advice}"),
-                                None => message,
-                            };
+                            // an exhausted balance is topped up or left, a 429
+                            // that outlived its retries names the wait the
+                            // provider asked for and the way out, a 413 points at
+                            // compacting. The provider's own words stay in front.
+                            let message =
+                                match blazer_common::provider_error::advice(kind, &message) {
+                                    Some(advice) => format!("{message}\n\n{advice}"),
+                                    None => message,
+                                };
                             let _ = self
                                 .event_tx
                                 .send(AgentMessage::Error {
@@ -8670,6 +8674,47 @@ pub(crate) mod native_loop_tests {
             assert!(out.contains("unknown mode"), "{mode}: {out}");
             assert_eq!(agent.permission_mode, PermissionMode::Default);
         }
+    }
+
+    /// The model may ask for `auto` — the mode the picker offers, where a High
+    /// action goes to the reviewer — but never for YOLO, which is the person's
+    /// alone. The order reaches the code as the tool argument `auto`; the event
+    /// carries the permission mode underneath it, which the surfaces paint.
+    #[tokio::test]
+    async fn the_model_can_ask_for_auto_but_yolo_stays_the_persons_call() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("self-auto".into())
+            .permission_mode(PermissionMode::Default)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let out = agent
+            .handle_switch_mode(&serde_json::json!({ "mode": "auto", "reason": "trabajo largo" }))
+            .await;
+        assert!(!out.contains("unknown mode"), "{out}");
+        assert_eq!(agent.permission_mode, PermissionMode::BypassPermissions);
+        let mut changed = None;
+        while let Ok(message) = event_rx.try_recv() {
+            if let AgentMessage::PermissionModeChanged { mode, .. } = message {
+                changed = Some(mode);
+            }
+        }
+        assert_eq!(
+            changed.as_deref(),
+            Some("bypass_permissions"),
+            "surfaces map the permission name onto their own vocabulary"
+        );
+
+        let out = agent
+            .handle_switch_mode(&serde_json::json!({ "mode": "yolo" }))
+            .await;
+        assert!(out.contains("unknown mode"), "{out}");
+        assert_eq!(agent.permission_mode, PermissionMode::BypassPermissions);
     }
 
     /// Guardrails hold in YOLO exactly as in bypass: the most permissive mode
@@ -15778,6 +15823,10 @@ mod too_large_notice_tests {
         assert!(
             text.contains("se compactó (resumen)"),
             "and it says the summary ran: {text}"
+        );
+        assert!(
+            text.contains("abre una sesión nueva"),
+            "and it gives a way out when the chat is as light as it goes: {text}"
         );
     }
 

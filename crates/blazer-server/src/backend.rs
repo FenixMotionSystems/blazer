@@ -575,6 +575,9 @@ pub struct BackendRoutesView {
     pub oracle: BackendRouteView,
     pub ocr: BackendRouteView,
     pub title: BackendRouteView,
+    /// The agent designer's route (the web builder chat): its own provider and
+    /// model, which by default is the local Inkling model.
+    pub designer: BackendRouteView,
     /// Dedicated embeddings (RAG) route. `None` when no embeddings provider is
     /// configured — embeddings has no chat fallback, so it can be absent.
     pub embeddings: Option<BackendRouteView>,
@@ -632,6 +635,7 @@ pub struct BackendStateView {
     pub configured_title_provider_id: Option<String>,
     pub configured_web_filter_provider_id: Option<String>,
     pub configured_decision_provider_id: Option<String>,
+    pub configured_designer_provider_id: Option<String>,
     /// The reviewer's block threshold in force (`None` = the core default), so
     /// a client judging with the server's route uses the same bar the server
     /// does instead of its own fallback.
@@ -644,6 +648,7 @@ pub struct BackendStateView {
     pub configured_title_model: Option<String>,
     pub configured_web_filter_model: Option<String>,
     pub configured_decision_model: Option<String>,
+    pub configured_designer_model: Option<String>,
     pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
     /// For every provider that reserved llama-server slots: who holds each one,
@@ -819,6 +824,8 @@ pub struct UpdateBackendRoutesRequest {
     #[serde(default)]
     pub decision_provider_id: Option<String>,
     #[serde(default)]
+    pub designer_provider_id: Option<String>,
+    #[serde(default)]
     pub fim_model: Option<String>,
     #[serde(default)]
     pub vision_model: Option<String>,
@@ -832,6 +839,8 @@ pub struct UpdateBackendRoutesRequest {
     pub web_filter_model: Option<String>,
     #[serde(default)]
     pub decision_model: Option<String>,
+    #[serde(default)]
+    pub designer_model: Option<String>,
     /// Block threshold for the `auto`-mode reviewer (P4): a `noul` answer above
     /// this blocks the action. `None` leaves the current one; `Some(x)` sets it,
     /// and it is persisted in `routes.json` like the route it belongs to.
@@ -858,6 +867,7 @@ pub struct BackendManager {
     title_provider_id: RwLock<Option<String>>,
     web_filter_provider_id: RwLock<Option<String>>,
     decision_provider_id: RwLock<Option<String>>,
+    designer_provider_id: RwLock<Option<String>>,
     fim_model: RwLock<Option<String>>,
     vision_model: RwLock<Option<String>>,
     oracle_model: RwLock<Option<String>>,
@@ -865,6 +875,7 @@ pub struct BackendManager {
     title_model: RwLock<Option<String>>,
     web_filter_model: RwLock<Option<String>>,
     decision_model: RwLock<Option<String>>,
+    designer_model: RwLock<Option<String>>,
     decision_threshold: RwLock<Option<f64>>,
     embeddings_provider_id: RwLock<Option<String>>,
     embeddings_model: RwLock<Option<String>>,
@@ -907,6 +918,7 @@ impl BackendManager {
         configured_provider_ids.extend(config.title_provider_id());
         configured_provider_ids.extend(config.web_filter_provider_id());
         configured_provider_ids.extend(config.decision_provider_id());
+        configured_provider_ids.extend(config.designer_provider_id());
         let auth_namespaces = config.auth_namespaces();
         let auth_primary_namespace = config
             .backend
@@ -983,6 +995,12 @@ impl BackendManager {
                     .clone()
                     .or_else(|| config.decision_provider_id()),
             ),
+            designer_provider_id: RwLock::new(
+                stored_routes
+                    .designer_provider_id
+                    .clone()
+                    .or_else(|| config.designer_provider_id()),
+            ),
             fim_model: RwLock::new(
                 stored_routes
                     .fim_model
@@ -1024,6 +1042,12 @@ impl BackendManager {
                     .decision_model
                     .clone()
                     .or_else(|| config.decision_model()),
+            ),
+            designer_model: RwLock::new(
+                stored_routes
+                    .designer_model
+                    .clone()
+                    .or_else(|| config.designer_model()),
             ),
             decision_threshold: RwLock::new(
                 stored_routes
@@ -1666,6 +1690,74 @@ impl BackendManager {
         self.web_filter_provider_id.read().await.is_some()
     }
 
+    /// Resolve the provider used by the agent designer (the web builder chat),
+    /// in this order:
+    ///
+    /// 1. the dedicated `designer_provider` when it is set, with
+    ///    `designer_model` when that is set too, the provider's own model
+    ///    otherwise;
+    /// 2. otherwise the first configured provider that serves a model whose
+    ///    name contains "inkling" (lowercased), with that model. Inkling is the
+    ///    local model: it never runs out of API credit, and designing an agent
+    ///    is a short conversation that should not be the one that fails for
+    ///    want of a balance;
+    /// 3. otherwise the active provider, which is what the designer used
+    ///    before it had a route of its own.
+    pub async fn designer_provider_handle(&self) -> Result<BackendProviderHandle> {
+        let active_id = self.active_provider_id.read().await.clone();
+        let configured_designer = self.designer_provider_id.read().await.clone();
+        let designer_model = self.designer_model.read().await.clone();
+        let providers = self.providers.read().await;
+
+        let (resolved, model) = match configured_designer {
+            Some(provider_id) => (provider_id, designer_model.filter(|m| !m.is_empty())),
+            None => {
+                let configured = self.configured_provider_ids.read().await.clone();
+                match Self::inkling_route(&providers, &configured) {
+                    Some((provider_id, model)) => (provider_id, Some(model)),
+                    None => (active_id, None),
+                }
+            }
+        };
+
+        let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
+        if let Some(model) = model.filter(|m| handle.config.model_name.as_deref() != Some(m)) {
+            handle.config.model_name = Some(model.clone());
+            // The model is baked into the client when it is created, so the
+            // same reason `provider_handle_for` rebuilds it applies here: a
+            // handle that says Inkling while its client posts the provider's
+            // own model sends every design turn to the wrong model and says
+            // nothing about it.
+            let config = handle.config.clone();
+            handle.client = self.client_for_model(&resolved, &model, &config).await;
+        }
+        Ok(handle)
+    }
+
+    /// The first configured provider that serves a model whose name contains
+    /// "inkling" (lowercased), with the model id as the provider spells it.
+    ///
+    /// Configured only: the catalogue lists providers the person never set up,
+    /// and sending a design conversation to one of those would be spending an
+    /// account nobody offered.
+    fn inkling_route(
+        providers: &BTreeMap<String, RuntimeProvider>,
+        configured: &HashSet<String>,
+    ) -> Option<(String, String)> {
+        providers
+            .iter()
+            .filter(|(id, _)| configured.contains(*id))
+            .find_map(|(id, runtime)| {
+                let config = &runtime.config;
+                config
+                    .model_name
+                    .iter()
+                    .chain(config.models.iter())
+                    .find(|model| model.to_lowercase().contains("inkling"))
+                    .map(|model| (id.clone(), model.clone()))
+            })
+    }
+
     /// Resolve the provider used by the `auto`-mode decision model (P4).
     /// Unlike title/OCR this has NO fallback to the active provider: the
     /// reviewer must be a cheap dedicated model, and judging risk with the chat
@@ -1726,6 +1818,7 @@ impl BackendManager {
         let configured_title_provider_id = self.title_provider_id.read().await.clone();
         let configured_web_filter_provider_id = self.web_filter_provider_id.read().await.clone();
         let configured_decision_provider_id = self.decision_provider_id.read().await.clone();
+        let configured_designer_provider_id = self.designer_provider_id.read().await.clone();
         let configured_fim_model = self.fim_model.read().await.clone();
         let configured_vision_model = self.vision_model.read().await.clone();
         let configured_oracle_model = self.oracle_model.read().await.clone();
@@ -1733,6 +1826,7 @@ impl BackendManager {
         let configured_title_model = self.title_model.read().await.clone();
         let configured_web_filter_model = self.web_filter_model.read().await.clone();
         let configured_decision_model = self.decision_model.read().await.clone();
+        let configured_designer_model = self.designer_model.read().await.clone();
 
         let views = providers
             .iter()
@@ -1816,6 +1910,13 @@ impl BackendManager {
                 routes.agent.clone()
             }
         };
+        let designer_handle = match self.designer_provider_handle().await {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::warn!(%error, "designer route unresolved; showing the active provider");
+                routes.agent.clone()
+            }
+        };
         // Embeddings has no chat fallback: absent when unconfigured.
         let configured_embeddings_provider_id = self.embeddings_provider_id.read().await.clone();
         let embeddings_handle = self.embeddings_provider_handle().await.ok();
@@ -1843,6 +1944,11 @@ impl BackendManager {
             ),
             ocr: Self::route_view("ocr", configured_ocr_provider_id.clone(), &ocr_handle),
             title: Self::route_view("title", configured_title_provider_id.clone(), &title_handle),
+            designer: Self::route_view(
+                "designer",
+                configured_designer_provider_id.clone(),
+                &designer_handle,
+            ),
             embeddings: embeddings_handle.as_ref().map(|h| {
                 Self::route_view("embeddings", configured_embeddings_provider_id.clone(), h)
             }),
@@ -1868,6 +1974,7 @@ impl BackendManager {
             configured_title_provider_id,
             configured_web_filter_provider_id,
             configured_decision_provider_id,
+            configured_designer_provider_id,
             configured_fim_model,
             configured_vision_model,
             configured_oracle_model,
@@ -1875,6 +1982,7 @@ impl BackendManager {
             configured_title_model,
             configured_web_filter_model,
             configured_decision_model,
+            configured_designer_model,
             decision_threshold: *self.decision_threshold.read().await,
             routes: routes_view,
             providers: views,
@@ -2191,6 +2299,7 @@ impl BackendManager {
         let current_title_provider_id = self.title_provider_id.read().await.clone();
         let current_web_filter_provider_id = self.web_filter_provider_id.read().await.clone();
         let current_decision_provider_id = self.decision_provider_id.read().await.clone();
+        let current_designer_provider_id = self.designer_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
         let next_active_provider_id = match request.active_provider_id {
@@ -2312,6 +2421,21 @@ impl BackendManager {
             None => current_decision_provider_id,
         };
 
+        let next_designer_provider_id = match request.designer_provider_id {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if !providers.contains_key(&trimmed) {
+                        return Err(anyhow!("provider '{}' is not configured", trimmed));
+                    }
+                    Some(trimmed)
+                }
+            }
+            None => current_designer_provider_id,
+        };
+
         drop(providers);
 
         if let Some(active_provider_id) = next_active_provider_id {
@@ -2324,6 +2448,7 @@ impl BackendManager {
         *self.title_provider_id.write().await = next_title_provider_id;
         *self.web_filter_provider_id.write().await = next_web_filter_provider_id;
         *self.decision_provider_id.write().await = next_decision_provider_id;
+        *self.designer_provider_id.write().await = next_designer_provider_id;
 
         // Apply per-workload model overrides.
         // Some("") means clear (None), Some("value") means set, None means leave unchanged.
@@ -2355,6 +2480,10 @@ impl BackendManager {
             let trimmed = value.trim().to_string();
             *self.decision_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
         }
+        if let Some(value) = request.designer_model {
+            let trimmed = value.trim().to_string();
+            *self.designer_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
+        }
         // Some(x) sets the reviewer's block threshold; None leaves it. Unlike
         // the routes there is no "clear" shape for a float, and clearing would
         // mean the same as setting the default. Persisted with the route below.
@@ -2380,6 +2509,7 @@ impl BackendManager {
                 title_provider_id: self.title_provider_id.read().await.clone(),
                 web_filter_provider_id: self.web_filter_provider_id.read().await.clone(),
                 decision_provider_id: self.decision_provider_id.read().await.clone(),
+                designer_provider_id: self.designer_provider_id.read().await.clone(),
                 fim_model: self.fim_model.read().await.clone(),
                 vision_model: self.vision_model.read().await.clone(),
                 oracle_model: self.oracle_model.read().await.clone(),
@@ -2387,6 +2517,7 @@ impl BackendManager {
                 title_model: self.title_model.read().await.clone(),
                 web_filter_model: self.web_filter_model.read().await.clone(),
                 decision_model: self.decision_model.read().await.clone(),
+                designer_model: self.designer_model.read().await.clone(),
                 decision_threshold: *self.decision_threshold.read().await,
                 embeddings_provider_id: self.embeddings_provider_id.read().await.clone(),
                 embeddings_model: self.embeddings_model.read().await.clone(),
@@ -2806,6 +2937,7 @@ impl BackendManager {
                 (&self.title_provider_id, &self.title_model),
                 (&self.web_filter_provider_id, &self.web_filter_model),
                 (&self.decision_provider_id, &self.decision_model),
+                (&self.designer_provider_id, &self.designer_model),
                 (&self.embeddings_provider_id, &self.embeddings_model),
             ] {
                 let mut r = role.write().await;
@@ -5964,7 +6096,9 @@ pub(crate) mod tests {
                 title_model: None,
                 web_filter_model: None,
                 decision_provider_id: None,
+                designer_provider_id: None,
                 decision_model: None,
+                designer_model: None,
                 decision_threshold: None,
             })
             .await
@@ -5989,7 +6123,9 @@ pub(crate) mod tests {
                 title_model: None,
                 web_filter_model: None,
                 decision_provider_id: None,
+                designer_provider_id: None,
                 decision_model: None,
+                designer_model: None,
                 decision_threshold: None,
             })
             .await
@@ -6014,7 +6150,9 @@ pub(crate) mod tests {
                 title_model: None,
                 web_filter_model: None,
                 decision_provider_id: None,
+                designer_provider_id: None,
                 decision_model: None,
+                designer_model: None,
                 decision_threshold: None,
             })
             .await
@@ -6098,7 +6236,9 @@ pub(crate) mod tests {
                 title_model: None,
                 web_filter_model: None,
                 decision_provider_id: None,
+                designer_provider_id: None,
                 decision_model: None,
+                designer_model: None,
                 decision_threshold: None,
             })
             .await
@@ -6127,7 +6267,9 @@ pub(crate) mod tests {
                 title_model: None,
                 web_filter_model: None,
                 decision_provider_id: None,
+                designer_provider_id: None,
                 decision_model: None,
+                designer_model: None,
                 decision_threshold: None,
             })
             .await
@@ -6177,6 +6319,7 @@ pub(crate) mod tests {
                 title_provider_id: Some("alpha".into()),
                 web_filter_provider_id: None,
                 decision_provider_id: Some("beta".into()),
+                designer_provider_id: None,
                 fim_model: None,
                 vision_model: Some("glm-4.6v".into()),
                 oracle_model: None,
@@ -6184,6 +6327,7 @@ pub(crate) mod tests {
                 title_model: Some("gemma-title".into()),
                 web_filter_model: None,
                 decision_model: Some("d1-2B".into()),
+                designer_model: None,
                 decision_threshold: Some(0.6),
             })
             .await
@@ -6217,6 +6361,199 @@ pub(crate) mod tests {
             .expect("a configured decision route shows in the routes view");
         assert_eq!(decision_row.provider_id, "beta");
         assert_eq!(decision_row.model.as_deref(), Some("d1-2B"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The designer of agents (the web builder chat) is its own workload now: a
+    /// `designer_provider` set on purpose wins over the local Inkling default
+    /// and over the active provider, exactly like the title route.
+    #[tokio::test]
+    async fn a_configured_designer_route_wins_over_inkling_and_the_active_provider() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-designer-route.json");
+        let auth_path = unique_temp_path("auth-designer-route.json");
+        let routes_path = unique_temp_path("routes-designer-route.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config.backend.designer_provider = Some("beta".into());
+        config.backend.designer_model = Some("beta-drafter".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "ornith-1.0-35b"));
+        let mut local = local_provider("Local", "ornith-1.0-35b");
+        local.models = vec!["ornith-1.0-35b".into(), "inkling-2-mini".into()];
+        config.providers.insert("local".into(), local);
+        let mut beta = local_provider("Beta", "beta-model");
+        beta.models = vec!["beta-model".into(), "beta-drafter".into()];
+        config.providers.insert("beta".into(), beta);
+
+        let manager = BackendManager::new(&config).unwrap();
+        let handle = manager.designer_provider_handle().await.unwrap();
+        assert_eq!(handle.id, "beta", "the configured designer provider wins");
+        assert_eq!(
+            handle.config.model_name.as_deref(),
+            Some("beta-drafter"),
+            "the configured designer model wins too"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// With no designer route the designer goes to the local Inkling model even
+    /// when the server's active provider is a paid one: Inkling is local, it
+    /// never runs out of API credit, and the design conversation is short.
+    #[tokio::test]
+    async fn without_a_designer_route_the_designer_goes_to_inkling_not_to_the_active_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-designer-inkling.json");
+        let auth_path = unique_temp_path("auth-designer-inkling.json");
+        let routes_path = unique_temp_path("routes-designer-inkling.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "ornith-1.0-35b"));
+        let mut local = local_provider("Local", "ornith-1.0-35b");
+        local.models = vec!["ornith-1.0-35b".into(), "inkling-2-mini".into()];
+        config.providers.insert("local".into(), local);
+
+        let manager = BackendManager::new(&config).unwrap();
+        let handle = manager.designer_provider_handle().await.unwrap();
+        assert_eq!(
+            handle.id, "local",
+            "the provider that serves Inkling takes the designer turn"
+        );
+        assert_eq!(handle.config.model_name.as_deref(), Some("inkling-2-mini"));
+        assert_eq!(
+            manager.snapshot().await.unwrap().active_provider_id,
+            "alpha",
+            "routing the designer must not move the server's active provider"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// No designer route and no Inkling anywhere: the designer falls back to the
+    /// active provider, which is what it used before this route existed.
+    #[tokio::test]
+    async fn without_any_inkling_the_designer_falls_back_to_the_active_provider() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-designer-no-inkling.json");
+        let auth_path = unique_temp_path("auth-designer-no-inkling.json");
+        let routes_path = unique_temp_path("routes-designer-no-inkling.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("beta".into(), local_provider("Beta", "beta-model"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        let handle = manager.designer_provider_handle().await.unwrap();
+        assert_eq!(handle.id, "alpha");
+        assert_eq!(handle.config.model_name.as_deref(), Some("alpha-model"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The designer row travels in the state view and is set by the SAME routes
+    /// request as the title row, then persisted to `routes.json` like every
+    /// other route — a value that did not survive a restart would send the next
+    /// morning's design conversation somewhere else.
+    #[tokio::test]
+    async fn the_designer_route_travels_in_the_state_view_and_round_trips() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-designer-view.json");
+        let auth_path = unique_temp_path("auth-designer-view.json");
+        let routes_path = unique_temp_path("routes-designer-view.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("beta".into(), local_provider("Beta", "beta-model"));
+
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                title_provider_id: Some("alpha".into()),
+                title_model: Some("gemma-title".into()),
+                designer_provider_id: Some("beta".into()),
+                designer_model: Some("inkling-2-mini".into()),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        assert_eq!(view.configured_designer_provider_id.as_deref(), Some("beta"));
+        assert_eq!(
+            view.configured_designer_model.as_deref(),
+            Some("inkling-2-mini")
+        );
+        let designer_row = &view.routes.designer;
+        assert_eq!(designer_row.provider_id, "beta");
+        assert_eq!(
+            designer_row.configured_provider_id.as_deref(),
+            Some("beta")
+        );
+        assert_eq!(designer_row.model.as_deref(), Some("inkling-2-mini"));
+
+        // The same request set the title row: one request, both workloads.
+        assert_eq!(view.configured_title_provider_id.as_deref(), Some("alpha"));
+
+        // A fresh manager reads the writable store, exactly as after a restart.
+        let restarted = BackendManager::new(&config).unwrap();
+        let view = restarted.snapshot().await.unwrap();
+        assert_eq!(view.configured_designer_provider_id.as_deref(), Some("beta"));
+        assert_eq!(
+            view.configured_designer_model.as_deref(),
+            Some("inkling-2-mini")
+        );
+
+        // An empty string clears it, and the row falls back to the active route.
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                designer_provider_id: Some(String::new()),
+                designer_model: Some(String::new()),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+        let view = manager.snapshot().await.unwrap();
+        assert_eq!(view.configured_designer_provider_id, None);
+        assert_eq!(view.configured_designer_model, None);
+        assert_eq!(view.routes.designer.provider_id, "alpha");
+        assert_eq!(view.routes.designer.configured_provider_id, None);
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
@@ -6372,6 +6709,10 @@ pub(crate) mod tests {
             oracle: route_view("oracle-model"),
             ocr: route_view("ocr-only-model"),
             title: route_view("title-only-model"),
+            // The designer route is not a chat-selectability rule: when it is
+            // unset it IS the active provider, and a local model that serves
+            // Inkling is a chat model like any other.
+            designer: route_view("main-agent"),
             embeddings: Some(route_view("embeddings-only-model")),
             decision: Some(route_view("decision-only-model")),
         };
