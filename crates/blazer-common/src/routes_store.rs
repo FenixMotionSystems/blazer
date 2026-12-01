@@ -9,6 +9,17 @@ use std::path::{Path, PathBuf};
 // equality non-reflexive. Nothing keys or hashes this file.
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutesStoreFile {
+    /// The server's DEFAULT pair: the provider and model a request that names
+    /// neither of them gets. Chosen from any surface (`select` /
+    /// `POST /api/backend/default`), and the only thing a restart has to bring
+    /// back — a session that names its own model never reads this.
+    #[serde(default)]
+    pub default_provider_id: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Mirror of `default_provider_id`, written so an older server still finds
+    /// the provider it used to call "active". It is never read to decide
+    /// anything: on load, `default_provider_id` falls back to it.
     #[serde(default)]
     pub active_provider_id: Option<String>,
     #[serde(default)]
@@ -86,6 +97,8 @@ mod tests {
         let path = dir.path().join("routes.json");
 
         let routes = RoutesStoreFile {
+            default_provider_id: Some("alpha".into()),
+            default_model: Some("alpha-model".into()),
             active_provider_id: Some("alpha".into()),
             fim_provider_id: Some("beta".into()),
             vision_provider_id: Some("gamma".into()),

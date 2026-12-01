@@ -1581,6 +1581,11 @@ async fn main() -> Result<()> {
         // inherits the same bearer-token auth.
         .merge(events::router(state.events.clone()))
         .route("/api/backend", get(backend_handler))
+        // The default pair a request that names neither provider nor model
+        // gets. `select` is the name it went by before a session could carry
+        // its own pair, and stays as a deprecated alias: same handler, same
+        // effect, one place that writes it.
+        .route("/api/backend/default", post(select_backend_handler))
         .route("/api/backend/select", post(select_backend_handler))
         .route("/api/backend/update", post(update_backend_handler))
         .route("/api/backend/routes", post(update_backend_routes_handler))
