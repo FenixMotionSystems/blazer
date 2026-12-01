@@ -2,13 +2,23 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
-  import { app, fetchProjects, deleteProject } from '$lib/stores/app.svelte';
+  import { app, fetchProjects, deleteProject, confirmModal } from '$lib/stores/app.svelte';
   import { serverFetch, conn } from '$lib/stores/connection.svelte';
   import { ws, sendBuilderChatMessage, approveTool, rejectTool, stopGeneration } from '$lib/stores/ws.svelte';
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
-  import { defaultAgentTab, designerOpeners, draftHasContent, probeMetaLine, type AgentTab, type ProbeReport } from '$lib/agentProjectPanel';
+  import {
+    defaultAgentTab,
+    designerOpeners,
+    diffAgentFields,
+    draftHasContent,
+    formatVersionDate,
+    probeMetaLine,
+    type AgentFieldDiff,
+    type AgentTab,
+    type ProbeReport,
+  } from '$lib/agentProjectPanel';
   import type { ChatMessage } from '$lib/types';
 
   let { slug }: { slug: string } = $props();
@@ -59,7 +69,9 @@
 
   function emptyAgentDef(): AgentDef {
     return {
-      name: project?.name ?? slug,
+      // Not the project's name: a draft is its own thing, and a new agent used
+      // to arrive called like the project it lives in (review lote D4).
+      name: '',
       description: '',
       system_prompt: '',
       permission_mode: 'default',
@@ -339,6 +351,7 @@
   function selectAgent(agentSlug: string) {
     selectedAgentSlug = agentSlug;
     loadAgent();
+    if (showVersions) void loadVersions();
   }
 
   // --- Multi-draft management -----------------------------------------------
@@ -435,24 +448,37 @@
   async function saveAgent() {
     const draftId = activeDraftId();
     const isDraft = selectedTab.kind === 'draft';
-    if (isDraft && agentList.length >= 1 && !agentList.some((a) => a.slug === selectedAgentSlug)) {
-      selectedAgentSlug = form.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || selectedAgentSlug;
-    }
     saving = true;
     error = null;
     try {
-      const url = selectedAgentSlug === 'default'
-        ? `/api/projects/${slug}/agent`
-        : `/api/projects/${slug}/agents/${selectedAgentSlug}`;
+      // A draft is a NEW agent, so it is created through the collection and the
+      // server names it: it owns `slugify` (the one that knows «Diseñador» is
+      // `disenador`) and it is the one that can tell whether the name is taken.
+      // An existing agent keeps its slug for life, so editing it is a PUT.
+      const url = isDraft
+        ? `/api/projects/${slug}/agents`
+        : selectedAgentSlug === 'default'
+          ? `/api/projects/${slug}/agent`
+          : `/api/projects/${slug}/agents/${selectedAgentSlug}`;
       const res = await serverFetch(url, {
-        method: 'PUT',
+        method: isDraft ? 'POST' : 'PUT',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(form),
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        error = body.error ?? `HTTP ${res.status}`;
+        if (res.status === 409) {
+          error = copy.agentNameTaken.replace('{name}', body.name ?? body.slug ?? '');
+        } else if (res.status === 400 && body.reason === 'no-name') {
+          error = copy.agentNameRequired;
+        } else {
+          error = body.error ?? `HTTP ${res.status}`;
+        }
         return;
+      }
+      const saved = await res.json().catch(() => ({}));
+      if (isDraft && typeof saved.slug === 'string' && saved.slug) {
+        selectedAgentSlug = saved.slug;
       }
       dirty = false;
       ws.agentDraft = null; // saved — nothing left to resume
@@ -464,6 +490,143 @@
         if (draftId) ws.agentDrafts = ws.agentDrafts.filter((d) => d.id !== draftId);
         selectedTab = { kind: 'agent', slug: selectedAgentSlug };
       }
+      await loadVersions();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      saving = false;
+    }
+  }
+
+  // --- Versions (DA4, task 5) -----------------------------------------------
+  // Saving used to overwrite the file: a designer that spoiled a good set of
+  // instructions left no way back and no way to see what it changed (P18). The
+  // server keeps the last twenty saves next to the agent, and this is the list.
+  interface AgentVersionEntry { id: string; saved_at: string; name: string }
+
+  let versions = $state<AgentVersionEntry[]>([]);
+  let showVersions = $state(false);
+  let versionsLoading = $state(false);
+  let versionsError = $state<string | null>(null);
+  let versionDiff = $state<AgentFieldDiff[] | null>(null);
+
+  async function loadVersions(): Promise<void> {
+    if (selectedTab.kind !== 'agent') return;
+    versionsLoading = true;
+    try {
+      const res = await serverFetch(`/api/projects/${slug}/agents/${selectedAgentSlug}/history`);
+      if (!res.ok) {
+        versions = [];
+        versionsError = copy.agentVersionsFailed.replace('{status}', String(res.status));
+        return;
+      }
+      const body = await res.json().catch(() => ({}));
+      versions = Array.isArray(body?.versions) ? body.versions : [];
+      versionsError = null;
+    } catch (e) {
+      versionsError = String(e);
+    } finally {
+      versionsLoading = false;
+    }
+  }
+
+  function toggleVersions(): void {
+    showVersions = !showVersions;
+    versionDiff = null;
+    if (showVersions) void loadVersions();
+  }
+
+  // The permission modes as this branch names them. DA4's panel branch turns
+  // this map into `permissionModeOptions` in `agentProjectPanel.ts`; the keys are
+  // the same so the two merge into one.
+  const permissionLabels = $derived<Record<string, string>>({
+    default: copy.agentModeDefault,
+    ask: copy.remoteModeAsk,
+    accept_edits: copy.remoteModeEdit,
+    bypass_permissions: copy.remoteModeAuto,
+    plan: copy.remoteModePlan,
+    yolo: copy.remoteModeYolo,
+  });
+
+  /** The copy `diffAgentFields` reads, with the labels the form already shows. */
+  function diffCopy() {
+    return {
+      name: copy.name,
+      description: copy.description,
+      instructions: copy.instructions,
+      model: copy.recommendedModel,
+      tools: copy.tools,
+      starters: copy.conversationStarters,
+      maxSteps: copy.maxSteps,
+      permissions: copy.agentPermissions,
+      temperature: copy.agentTemperature,
+      thinking: copy.agentThinking,
+      on: copy.agentThinkingOn,
+      off: copy.agentThinkingOff,
+      empty: copy.agentEmptyValue,
+      permissionLabel: (value: string) => permissionLabels[value] ?? value,
+    };
+  }
+
+  async function readVersion(versionId: string): Promise<AgentDef | null> {
+    try {
+      const res = await serverFetch(
+        `/api/projects/${slug}/agents/${selectedAgentSlug}/history/${encodeURIComponent(versionId)}`,
+      );
+      if (!res.ok) {
+        error = copy.agentVersionFailed.replace('{status}', String(res.status));
+        return null;
+      }
+      return (await res.json()) as AgentDef;
+    } catch (e) {
+      error = String(e);
+      return null;
+    }
+  }
+
+  /** What changed between the version and what the form holds right now. */
+  async function showVersionDiff(versionId: string): Promise<void> {
+    versionDiff = null;
+    const version = await readVersion(versionId);
+    if (!version) return;
+    versionDiff = diffAgentFields(form, version, diffCopy());
+  }
+
+  function restoreVersion(version: AgentVersionEntry): void {
+    confirmModal(
+      copy.agentRestoreConfirm.replace('{date}', formatVersionDate(version.saved_at, app.locale)),
+      () => { void restoreVersionNow(version.id); },
+    );
+  }
+
+  /**
+   * Going back is a save of the old definition: the server keeps what is there
+   * now as one more version, so a wrong step back is another step forward.
+   */
+  async function restoreVersionNow(versionId: string): Promise<void> {
+    const version = await readVersion(versionId);
+    if (!version) return;
+    saving = true;
+    error = null;
+    try {
+      const url = selectedAgentSlug === 'default'
+        ? `/api/projects/${slug}/agent`
+        : `/api/projects/${slug}/agents/${selectedAgentSlug}`;
+      const res = await serverFetch(url, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(version),
+      });
+      if (!res.ok) {
+        error = copy.agentRestoreFailed.replace('{status}', String(res.status));
+        return;
+      }
+      form = { ...form, ...version };
+      dirty = false;
+      versionDiff = null;
+      await loadVersions();
+      await loadAgent();
+      await loadAgentList();
     } catch (e) {
       error = String(e);
     } finally {
@@ -823,13 +986,62 @@
           <button type="button" class="left-tab-btn" class:active={builderSubTab === 'configure'} onclick={() => builderSubTab = 'configure'}>Configurar</button>
         </div>
         <div class="form-header">
-          <h3>Configurar</h3>
-          {#if dirty}
-            <button class="save-btn" onclick={saveAgent} disabled={saving}>{saving ? 'Guardando…' : 'Guardar'}</button>
-          {/if}
+          <h3>{copy.configureTab}</h3>
+          <div class="form-actions">
+            {#if selectedTab.kind === 'agent'}
+              <button type="button" class="ghost-btn" onclick={toggleVersions}>
+                {showVersions ? copy.cancel : copy.agentSeeChanges}
+              </button>
+            {/if}
+            {#if dirty}
+              <button class="save-btn" onclick={saveAgent} disabled={saving}>{saving ? copy.saving : copy.save}</button>
+            {/if}
+          </div>
         </div>
+
+        <!-- The versions of this agent: what each save left behind, what it
+             changed, and the way back (DA4, task 5). -->
+        {#if showVersions && selectedTab.kind === 'agent'}
+          <div class="versions">
+            <div class="versions-title">{copy.agentVersions}</div>
+            {#if versionsLoading}
+              <div class="tools-hint">{copy.loading}</div>
+            {:else if versionsError}
+              <div class="form-error">{versionsError}</div>
+            {:else if versions.length === 0}
+              <div class="tools-hint">{copy.agentVersionsEmpty}</div>
+            {:else}
+              <div class="versions-list">
+                {#each versions as version (version.id)}
+                  <div class="version-row">
+                    <span class="version-date">{formatVersionDate(version.saved_at, app.locale)}</span>
+                    <button type="button" class="link-btn" onclick={() => showVersionDiff(version.id)}>{copy.agentSeeChanges}</button>
+                    <button type="button" class="link-btn" onclick={() => restoreVersion(version)}>{copy.agentRestore}</button>
+                  </div>
+                {/each}
+              </div>
+              {#if versionDiff}
+                {#if versionDiff.length === 0}
+                  <div class="tools-hint">{copy.agentVersionDiffEmpty}</div>
+                {:else}
+                  <div class="version-diff">
+                    {#each versionDiff as row (row.field)}
+                      <div class="diff-row">
+                        <span class="diff-field">{row.label}</span>
+                        <span class="diff-before">{row.before}</span>
+                        <span class="diff-arrow">→</span>
+                        <span class="diff-after">{row.after}</span>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+              {/if}
+            {/if}
+          </div>
+        {/if}
+
         {#if loading}
-          <div class="loading">Cargando…</div>
+          <div class="loading">{copy.loading}</div>
         {:else}
           <div class="form-body">
             {#if error}<div class="form-error">{error}</div>{/if}
@@ -1045,6 +1257,42 @@
   }
   .save-btn:hover { filter: brightness(1.1); }
   .save-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .form-actions { display: flex; align-items: center; gap: 8px; }
+  .ghost-btn {
+    padding: 6px 10px; border-radius: var(--r-sm);
+    border: 1px solid var(--border); background: none;
+    color: var(--text-2); font-size: 12px; cursor: pointer; font-family: inherit;
+  }
+  .ghost-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* Versions (DA4): the list and the field-by-field diff of one of them. */
+  .versions {
+    padding: 10px 20px; border-bottom: 1px solid var(--border);
+    background: var(--surface-2); font-size: 12px; flex-shrink: 0;
+    max-height: 40%; overflow-y: auto;
+  }
+  .versions-title { font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
+  .versions-list { display: flex; flex-direction: column; gap: 2px; }
+  .version-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 3px 0; border-bottom: 1px dashed var(--border);
+  }
+  .version-date { flex: 1; color: var(--text-2); font-variant-numeric: tabular-nums; }
+  .link-btn {
+    background: none; border: none; padding: 0;
+    color: var(--accent); font-size: 12px; font-family: inherit;
+    cursor: pointer; text-decoration: underline;
+  }
+  .link-btn:hover { color: var(--text); }
+  .version-diff { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .diff-row {
+    display: grid; grid-template-columns: 110px 1fr auto 1fr;
+    gap: 6px; align-items: baseline;
+  }
+  .diff-field { font-weight: 600; color: var(--text-2); }
+  .diff-before { color: var(--text-3); text-decoration: line-through; overflow-wrap: anywhere; }
+  .diff-arrow { color: var(--text-3); }
+  .diff-after { color: var(--text); overflow-wrap: anywhere; }
 
   .loading { padding: 40px 20px; color: var(--text-3); text-align: center; }
 
