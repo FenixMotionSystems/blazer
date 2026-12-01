@@ -573,6 +573,11 @@ export function answerAgentQuestion(sessionId: string, answer: string): void {
 export function answerCoderQuestion(sessionId: string, answer: string): void {
   if (!answer.trim()) return;
   sendSocketMessage({ type: 'answer_coder_question', session_id: sessionId, answer }, { queue: true });
+  // Answered is not waiting. The server forgets the question too (and so does
+  // every other tab); left here, the box would keep saying "answer" and the
+  // next thing typed would go out as another answer to nothing.
+  const job = app.coderJobs.find(j => j.session_id === sessionId);
+  if (job) job.pendingQuestion = null;
 }
 
 /** Answer the research plan gate (Aceptar/Rechazar) over the ask channel. */

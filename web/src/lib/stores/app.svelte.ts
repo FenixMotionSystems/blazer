@@ -10,6 +10,7 @@ import { mergeInFlightAssistant } from '$lib/streamResume';
 import { keepLocalIds } from '$lib/chat/reloadedTurns';
 import { forgetSessionModelFor } from '$lib/stores/sessionModel.svelte';
 import { rememberTemporaryChat } from '$lib/temporaryChatResume';
+import { coderJobsFromApi } from '$lib/coderJobs';
 
 export type Locale = 'es' | 'en';
 
@@ -973,31 +974,9 @@ export function fetchCoderJobs(): void {
     .then(r => r.json())
     .then(data => {
       if (!Array.isArray(data.jobs)) return;
-      const jobs = data.jobs.map((job: any) => {
-        const rawStatus = job.status;
-        let status: CoderJob['status'] = 'running';
-        if (typeof rawStatus === 'string') {
-          status = rawStatus as CoderJob['status'];
-        } else if (rawStatus?.type === 'cloning') {
-          status = 'cloning';
-        } else if (rawStatus?.type === 'running') {
-          status = 'running';
-        } else if (rawStatus?.type === 'cancelled') {
-          status = 'cancelled';
-        } else if (rawStatus?.type === 'done') {
-          status = { type: 'done', pr_url: rawStatus.pr_url ?? rawStatus.prUrl };
-        } else if (rawStatus?.type === 'error') {
-          status = { type: 'error', message: rawStatus.message ?? 'Coder job failed' };
-        }
-
-        return {
-          ...job,
-          status,
-          task: job.task ?? '',
-          agentMessages: job.agentMessages ?? job.agent_messages ?? [],
-          pr_url: job.pr_url ?? rawStatus?.pr_url ?? rawStatus?.prUrl,
-        } satisfies CoderJob;
-      });
+      // The mapping (status, messages, and the question a job is waiting on)
+      // lives in `coderJobs.ts` so it can be tested without the store.
+      const jobs = coderJobsFromApi(data);
       app.coderJobs = jobs;
       if (app.activeJobId && !jobs.some((job: CoderJob) => job.id === app.activeJobId)) {
         app.activeJobId = null;

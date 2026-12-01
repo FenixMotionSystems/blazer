@@ -37,6 +37,17 @@ pub struct CoderJob {
     pub task: String,
     pub status: CoderJobStatus,
     pub created_at: DateTime<Utc>,
+    /// The question the agent is blocked on, while it waits for an answer.
+    ///
+    /// Kept in the job, not in the tab: the progress feed that carries the
+    /// `[ask:…]` line only reaches the connection that launched the job, and
+    /// the transcript keeps the question but not "still waiting". A reloaded
+    /// tab (or another one) offered a clarification, which the agent reads as
+    /// a nudge — so it kept waiting for an answer that never came
+    /// (2026-11-30, capture 21). Cleared when the answer is delivered and
+    /// whenever the job stops running.
+    #[serde(default)]
+    pub pending_question: Option<String>,
     #[serde(skip)]
     pub progress_tx: Option<broadcast::Sender<String>>,
     /// Cancels the running agent loop (hard stop — leaves the worktree on disk).
@@ -92,6 +103,9 @@ impl CoderManager {
                             job.status = CoderJobStatus::Error {
                                 message: "Server restarted while this coder job was running; the transcript was preserved, but the process is no longer attached.".to_string(),
                             };
+                            // Nobody is waiting on an answer any more: the
+                            // process that asked is gone with the restart.
+                            job.pending_question = None;
                             reconciled_stale_jobs = true;
                         }
                         job.progress_tx = None;
@@ -126,6 +140,21 @@ impl CoderManager {
         tokio::fs::write(&tmp, serde_json::to_vec_pretty(&list)?).await?;
         tokio::fs::rename(&tmp, &self.store_path).await?;
         Ok(())
+    }
+
+    /// The agent asked something and is blocked on the answer: keep the
+    /// question in the job, so every tab — including one that reloads the page
+    /// — can say what the turn is waiting for. `None` when the answer is
+    /// delivered or the job stops running.
+    ///
+    /// Kept in memory, not written to the store: a job that is waiting for an
+    /// answer does not outlive a server restart (see [`CoderManager::new`],
+    /// which reconciles it to `Error` and forgets the question along with the
+    /// process that asked it).
+    pub async fn set_pending_question(&self, job_id: &str, question: Option<String>) {
+        if let Some(job) = self.jobs.write().await.get_mut(job_id) {
+            job.pending_question = question;
+        }
     }
 
     /// Delete a job by id. Returns Ok(true) if deleted, Ok(false) if not found.
@@ -300,6 +329,7 @@ pub async fn launch_coder_job(
         task,
         status: CoderJobStatus::Cloning,
         created_at: Utc::now(),
+        pending_question: None,
         progress_tx: Some(progress_tx.clone()),
         cancel: Some(cancel.clone()),
         injection_tx: Some(injection_tx),
@@ -354,6 +384,7 @@ pub async fn launch_coder_job(
                 j.status = CoderJobStatus::Error {
                     message: e.to_string(),
                 };
+                j.pending_question = None;
                 // Drop the job's own sender so the broadcast channel actually
                 // closes once this scope ends — the WS forwarder only flips the
                 // UI out of "running" (CoderJobDone) on RecvError::Closed, and a
@@ -737,12 +768,14 @@ async fn run_coder_job_pipeline(
                 // the user can reply in the input box.
                 flush_think(&mut think_buf, &progress_tx);
                 flush_text(&mut text_buf, &progress_tx);
-                let mut q = question.clone();
-                if !options.is_empty() {
-                    q.push_str("\n\nOpciones: ");
-                    q.push_str(&options.join(" · "));
-                }
-                let _ = progress_tx.send(format!("[ask:{}]", q));
+                note_question(
+                    &state.coder_manager,
+                    &job_id,
+                    question,
+                    options,
+                    &progress_tx,
+                )
+                .await;
             }
             // One per turn. It used to end the loop, which was right while a
             // job was a single turn; now a woken parent runs more turns, and
@@ -805,6 +838,8 @@ async fn run_coder_job_pipeline(
             if let Some(j) = w.get_mut(&job_id) {
                 j.status = CoderJobStatus::Cancelled;
                 j.progress_tx = None;
+                // A job that is no longer running waits for nothing.
+                j.pending_question = None;
             }
         }
         if let Err(e) = state.coder_manager.persist_snapshot().await {
@@ -876,6 +911,7 @@ async fn run_coder_job_pipeline(
                 pr_url: pr_url.clone(),
             };
             j.progress_tx = None;
+            j.pending_question = None;
         }
     }
     if let Err(e) = state.coder_manager.persist_snapshot().await {
@@ -887,6 +923,32 @@ async fn run_coder_job_pipeline(
         let _ = progress_tx.send(no_pr_message(commits_ahead));
     }
     Ok(())
+}
+
+/// What the pipeline does when the agent stops to ask.
+///
+/// Two things, and they are one thing: the question goes out on the progress
+/// feed as `[ask:…]` (the tab that launched the job paints it as a question and
+/// flips its input to "answer"), and it stays in the job, because the feed only
+/// reaches that one connection. A tab that reloads asks `GET /api/coder/jobs`
+/// and finds the question there, so its answer is an answer — before this, it
+/// arrived as a clarification and the agent kept waiting forever
+/// (2026-11-30, capture 21).
+async fn note_question(
+    manager: &CoderManager,
+    job_id: &str,
+    question: &str,
+    options: &[String],
+    progress_tx: &broadcast::Sender<String>,
+) -> String {
+    let mut text = question.to_string();
+    if !options.is_empty() {
+        text.push_str("\n\nOpciones: ");
+        text.push_str(&options.join(" · "));
+    }
+    let _ = progress_tx.send(format!("[ask:{text}]"));
+    manager.set_pending_question(job_id, Some(text.clone())).await;
+    text
 }
 
 /// Message shown when the pipeline found no PR. `commits_ahead` is the number
@@ -955,6 +1017,7 @@ mod tests {
             task: "do the thing".into(),
             status: CoderJobStatus::Running,
             created_at: Utc::now(),
+            pending_question: None,
             progress_tx: Some(tx),
             cancel: None,
             injection_tx: None,
@@ -967,6 +1030,113 @@ mod tests {
     // progress broadcast channel reports RecvError::Closed, i.e. every sender
     // clone is gone. A clone kept alive in CoderJob.progress_tx forever (as it
     // was before this fix) meant the channel never closed.
+    async fn pending_question(manager: &CoderManager) -> Option<String> {
+        manager
+            .jobs
+            .read()
+            .await
+            .get("job-1")
+            .and_then(|job| job.pending_question.clone())
+    }
+
+    /// 2026-11-30, capture 21: the question went out on the progress feed, and
+    /// the feed reaches the tab that launched the job and nobody else. A tab
+    /// that reloads painted the question from the transcript but offered a
+    /// clarification, so the answer arrived as a nudge and the agent kept
+    /// waiting. The job itself has to say what it is waiting on.
+    #[tokio::test]
+    async fn a_question_the_agent_waits_on_stays_in_the_job_not_only_on_the_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CoderManager::new(dir.path().join("coder_jobs").join("index.json"));
+        let (tx, mut rx) = broadcast::channel::<String>(8);
+        manager
+            .jobs
+            .write()
+            .await
+            .insert("job-1".into(), sample_job(tx.clone()));
+
+        let text = note_question(
+            &manager,
+            "job-1",
+            "¿Keep a Changelog?",
+            &["Keep a Changelog".to_string(), "Formato libre".to_string()],
+            &tx,
+        )
+        .await;
+
+        assert_eq!(
+            rx.try_recv().expect("the feed still carries it"),
+            format!("[ask:{text}]")
+        );
+        assert!(
+            text.contains("Opciones: Keep a Changelog · Formato libre"),
+            "the options travel with the question: {text}"
+        );
+        assert_eq!(
+            pending_question(&manager).await.as_deref(),
+            Some(text.as_str()),
+            "a tab that reloads reads the question off the job"
+        );
+    }
+
+    /// Answered is not waiting. Left behind, the question would turn the input
+    /// box back into "answer" on a job that is already moving again.
+    #[tokio::test]
+    async fn answering_the_question_stops_the_job_waiting_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CoderManager::new(dir.path().join("coder_jobs").join("index.json"));
+        let (tx, _rx) = broadcast::channel::<String>(8);
+        manager
+            .jobs
+            .write()
+            .await
+            .insert("job-1".into(), sample_job(tx));
+
+        manager
+            .set_pending_question("job-1", Some("¿Keep a Changelog?".into()))
+            .await;
+        assert!(pending_question(&manager).await.is_some());
+
+        manager.set_pending_question("job-1", None).await;
+        assert_eq!(
+            pending_question(&manager).await,
+            None,
+            "an answered question must not come back"
+        );
+    }
+
+    /// The one reload the question does not survive, on purpose: a job that was
+    /// waiting when the server went down is reconciled to `Error`, and the
+    /// process that asked is gone with the restart.
+    #[tokio::test]
+    async fn a_restart_forgets_the_question_with_the_process_that_asked_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("coder_jobs").join("index.json");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        let (tx, _rx) = broadcast::channel::<String>(8);
+        let mut job = sample_job(tx);
+        job.pending_question = Some("¿Y ahora?".into());
+        std::fs::write(&store, serde_json::to_vec_pretty(&vec![job]).unwrap()).unwrap();
+
+        let manager = CoderManager::new(store.clone());
+
+        let jobs = manager.jobs.read().await;
+        let reloaded = jobs.get("job-1").expect("the job was kept");
+        assert!(
+            matches!(reloaded.status, CoderJobStatus::Error { .. }),
+            "a job whose process died is an error: {:?}",
+            reloaded.status
+        );
+        assert_eq!(reloaded.pending_question, None);
+        drop(jobs);
+
+        let on_disk = std::fs::read_to_string(&store).unwrap();
+        assert!(
+            !on_disk.contains("¿Y ahora?"),
+            "and the store says so too: {on_disk}"
+        );
+    }
+
     #[tokio::test]
     async fn clearing_job_progress_tx_closes_the_channel_once_other_clones_drop() {
         let (tx, mut rx) = broadcast::channel::<String>(8);

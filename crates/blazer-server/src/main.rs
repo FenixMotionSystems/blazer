@@ -3529,13 +3529,26 @@ async fn handle_client_message(
         }
         ClientMessage::AnswerCoderQuestion { session_id, answer } => {
             // The user answered the agent's AskUserQuestion → unblock it.
-            let jobs = state.coder_manager.jobs.read().await;
-            if let Some(j) = jobs.values().find(|j| j.session_id == session_id) {
-                if let Some(tx) = &j.host_tx {
-                    let _ = tx.send(blazer_core::protocol::HostMessage::UserInputResponse(
-                        answer,
-                    ));
-                }
+            let answered_job = {
+                let jobs = state.coder_manager.jobs.read().await;
+                jobs.values()
+                    .find(|j| j.session_id == session_id)
+                    .map(|j| {
+                        if let Some(tx) = &j.host_tx {
+                            let _ = tx.send(blazer_core::protocol::HostMessage::UserInputResponse(
+                                answer,
+                            ));
+                        }
+                        j.id.clone()
+                    })
+            };
+            // Answered is not waiting: forgetting it here is what turns the
+            // input box back into a clarification box, in every tab.
+            if let Some(job_id) = answered_job {
+                state
+                    .coder_manager
+                    .set_pending_question(&job_id, None)
+                    .await;
             }
         }
 
@@ -4972,6 +4985,11 @@ async fn delete_coder_job_handler(
 
 fn coder_job_api_value(job: coder::CoderJob, session_dir: &std::path::Path) -> serde_json::Value {
     let mut value = serde_json::to_value(&job).unwrap_or_else(|_| serde_json::json!({}));
+    // The question the job is blocked on, in the spelling the surface reads
+    // (like `agentMessages` next to it). A tab that reloads has no memory of
+    // it; without it the answer went out as a clarification and the agent kept
+    // waiting (2026-11-30, capture 21).
+    let pending_question = job.pending_question.clone();
     if let Some(object) = value.as_object_mut() {
         object.insert(
             "agentMessages".to_string(),
@@ -4979,6 +4997,10 @@ fn coder_job_api_value(job: coder::CoderJob, session_dir: &std::path::Path) -> s
                 session_dir,
                 &job.session_id
             )),
+        );
+        object.insert(
+            "pendingQuestion".to_string(),
+            serde_json::json!(pending_question),
         );
     }
     value
@@ -5087,6 +5109,60 @@ mod project_root_tests {
         assert_eq!(
             project_root_for_slug(root.path(), Some("  zorro  ")),
             Some(root.path().join("zorro"))
+        );
+    }
+
+    fn coder_job(status: crate::coder::CoderJobStatus, question: Option<&str>) -> crate::coder::CoderJob {
+        crate::coder::CoderJob {
+            id: "job-1".into(),
+            session_id: "sess-coder-1".into(),
+            project_slug: None,
+            repo: "owner/repo".into(),
+            base_branch: "main".into(),
+            agent_branch: "blazer-auto-x".into(),
+            task: "do the thing".into(),
+            status,
+            created_at: chrono::Utc::now(),
+            pending_question: question.map(ToOwned::to_owned),
+            progress_tx: None,
+            cancel: None,
+            injection_tx: None,
+            host_tx: None,
+        }
+    }
+
+    /// A tab that reloads has no memory of the question it was asked: it asks
+    /// `GET /api/coder/jobs`, and the job has to carry it there. Without this
+    /// the input box said "clarification", the answer reached the agent as a
+    /// nudge, and a job blocked on an answer stayed blocked for ever
+    /// (2026-11-30, capture 21).
+    #[test]
+    fn the_coder_jobs_api_carries_the_question_the_job_is_waiting_on() {
+        let sessions = tempfile::tempdir().unwrap();
+        let waiting = coder_job(
+            crate::coder::CoderJobStatus::Running,
+            Some("¿Keep a Changelog?\n\nOpciones: Keep a Changelog · Formato libre"),
+        );
+
+        let value = super::coder_job_api_value(waiting, sessions.path());
+
+        assert_eq!(
+            value["pendingQuestion"],
+            serde_json::json!("¿Keep a Changelog?\n\nOpciones: Keep a Changelog · Formato libre"),
+            "the web reads `pendingQuestion`, like `agentMessages`"
+        );
+    }
+
+    #[test]
+    fn a_job_that_is_not_waiting_for_an_answer_says_so_with_nothing() {
+        let sessions = tempfile::tempdir().unwrap();
+        let done = coder_job(crate::coder::CoderJobStatus::Done { pr_url: None }, None);
+
+        let value = super::coder_job_api_value(done, sessions.path());
+
+        assert!(
+            value["pendingQuestion"].is_null(),
+            "no question is null, not an empty string: {value}"
         );
     }
 
