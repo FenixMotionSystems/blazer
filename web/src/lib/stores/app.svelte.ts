@@ -31,8 +31,15 @@ export interface Project {
   agentCount: number;
   /** Every agent of the project: the chat header says whose conversation it is
    *  with this, instead of always showing the first one (DA3, task 2). The
-   *  recommended model lets opening a chat put the pill on it (DA3, task 3). */
-  agents?: { slug: string; name: string; description: string; recommendedModel?: string | null }[];
+   *  recommended model lets opening a chat put the pill on it (DA3, task 3), and
+   *  the conversation starters are the empty chat's buttons (DA3, task 5). */
+  agents?: {
+    slug: string;
+    name: string;
+    description: string;
+    recommendedModel?: string | null;
+    conversationStarters?: string[] | null;
+  }[];
   sessions: ProjectSession[];
 }
 

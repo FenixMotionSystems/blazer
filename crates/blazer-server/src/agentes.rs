@@ -402,6 +402,10 @@ pub struct AgentSummary {
     /// the conversation is opened with this agent (P11, answer 1 of the design's
     /// §5). Free text, as the file holds it: `provider/model` or a bare name.
     pub recommended_model: Option<String>,
+    /// The agent's conversation starters. They were saved and read by nobody
+    /// (design P14): the empty chat of that agent's conversation now offers
+    /// them as buttons, and it gets them from this listing.
+    pub conversation_starters: Vec<String>,
 }
 
 pub fn agents_dir(project_dir: &Path) -> PathBuf {
@@ -420,6 +424,7 @@ pub fn list_project_agents(project_dir: &Path) -> Vec<AgentSummary> {
             name: def.name,
             description: def.description,
             recommended_model: def.recommended_model,
+            conversation_starters: def.conversation_starters,
         });
     }
     if let Ok(entries) = std::fs::read_dir(agents_dir(project_dir)) {
@@ -438,6 +443,7 @@ pub fn list_project_agents(project_dir: &Path) -> Vec<AgentSummary> {
                         name: def.name,
                         description: def.description,
                         recommended_model: def.recommended_model,
+                        conversation_starters: def.conversation_starters,
                     });
                 }
             }
@@ -911,7 +917,8 @@ pub struct ProjectInfo {
     pub agent_name: Option<String>,
     pub agent_count: usize,
     /// Every agent of the project, so a chat header can say whose conversation
-    /// it is instead of always showing the first one (P15, DA3 task 2).
+    /// it is instead of always showing the first one (P15, DA3 task 2), and the
+    /// empty chat can offer that agent's conversation starters (P14, DA3 task 5).
     pub agents: Vec<AgentSummary>,
     pub sessions: Vec<ProjectSessionInfo>,
 }
@@ -2510,6 +2517,63 @@ mod tests {
             None,
         );
         assert!(empty.mcp.is_empty());
+    }
+
+    /// DA3, task 5 (P14). A starter is a sentence saying what the agent is good
+    /// at («Resume este PDF»). ChatGPT shows them as buttons in the empty chat;
+    /// Blazer saved them, listed the agent without them, and the empty chat had
+    /// nothing to show, so nobody ever saw one.
+    #[test]
+    fn the_agent_listing_carries_the_starters_the_empty_chat_offers() {
+        let project = tempdir().unwrap();
+        let def = AgentDefinition {
+            name: "Lector de facturas".into(),
+            description: "Saca los importes de un PDF".into(),
+            system_prompt: "You read invoices.".into(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: None,
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![
+                "Resume esta factura".into(),
+                "¿Cuánto he pagado este mes?".into(),
+            ],
+            knowledge: vec![],
+            mcp: vec![],
+            generation: GenerationConfig::default(),
+        };
+        save_project_agent_by_slug(project.path(), "facturas", &def).unwrap();
+
+        let agents = list_project_agents(project.path());
+        assert_eq!(agents.len(), 1);
+        assert_eq!(
+            agents[0].conversation_starters,
+            vec![
+                "Resume esta factura".to_string(),
+                "¿Cuánto he pagado este mes?".to_string()
+            ],
+            "the listing the web reads dropped the starters"
+        );
+
+        // An agent with none is not an error: the empty chat just shows its
+        // greeting, exactly as before this change.
+        let bare = AgentDefinition {
+            name: "Sin ideas".into(),
+            description: String::new(),
+            system_prompt: "You have no starters.".into(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: None,
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+            generation: GenerationConfig::default(),
+        };
+        save_project_agent_by_slug(project.path(), "mudo", &bare).unwrap();
+        let agents = list_project_agents(project.path());
+        let mudo = agents.iter().find(|a| a.slug == "mudo").unwrap();
+        assert!(mudo.conversation_starters.is_empty());
     }
 
     /// DA3, task 3 (P11). The pill goes to the agent's model when the chat is
