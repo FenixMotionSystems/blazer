@@ -14,6 +14,7 @@
   import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
   import { storedEffort } from '$lib/modelSelection';
   import { runSlash, type SlashDeps } from '$lib/chat/commands';
+  import type { ChatMode } from '$lib/chat/chatModes';
   import { applySlashPick, moveSlashIndex, slashMenuItems, type SlashMenuItem } from '$lib/chat/slashMenu';
   import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
   import type { AttachType, Attachment } from '$lib/types';
@@ -493,6 +494,13 @@
         // Leave serverUrl empty on purpose: empty means same-origin (talk to
         // the server that served this page), which is the right default.
         persistConfig();
+      },
+      // The mode the server applies to this chat's turns. In memory only: a
+      // reload goes back to `chat`, so a mode that stops asking is never
+      // inherited by the next time the tab is opened.
+      currentChatMode: () => app.chatMode,
+      setChatMode: (m) => {
+        app.chatMode = m as ChatMode;
       },
       newChat: () => startNewChat(),
       isBusy: () => app.isGenerating,

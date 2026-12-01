@@ -12,6 +12,7 @@
  */
 
 import type { Locale } from '$lib/stores/app.svelte';
+import { chatModeLines, chatModeNames, CHAT_MODES, isChatMode } from './chatModes';
 
 export type SlashResult =
   | { kind: 'answer'; text: string }
@@ -33,6 +34,11 @@ export interface SlashDeps {
   /** '' clears the level (auto). Server mode only. */
   setEffort(value: string): Promise<void>;
   setConnectionMode(mode: 'direct' | 'server'): void;
+  /** The permission mode this chat's next turn travels with (`chat` by
+   *  default). One of the `CHAT_MODES` the server reads; anything else it
+   *  folds into `chat`. */
+  currentChatMode(): string;
+  setChatMode(mode: string): void;
   newChat(): void;
   isBusy(): boolean;
 }
@@ -54,6 +60,7 @@ const T = {
       '/model <modelo> — cambiar de modelo (siguiente turno); sin nombre abre el selector',
       '/effort <none|minimal|low|medium|high|xhigh|max|auto> — esfuerzo de razonamiento; cada modelo admite los suyos',
       '/provider <id> — cambiar de proveedor (modo server); sin id abre el selector',
+      '/mode [chat|ask|edit|auto|plan] — modo de permisos del chat; sin argumento los lista',
       '/server | /direct — modo de conexión',
       '/clear, /new — chat nuevo',
       '/help — esto',
@@ -68,6 +75,9 @@ const T = {
     providerUsage: 'Uso: /provider <id>  (sin argumento abre el selector)',
     providerDirect: 'En modo directo no hay proveedor del server que cambiar.',
     modeOk: (m: string) => `Modo de conexión: ${m}`,
+    chatModeOk: (m: string) => `Modo del chat: ${m}`,
+    chatModeUnknown: (m: string) => `Modo desconocido: ${m}  —  aquí hay: ${chatModeNames()}`,
+    chatModeDirect: 'En modo directo no hay modos de permiso: los aplica el servidor.',
     newChat: 'Chat nuevo listo.',
     unknown: (c: string) => `Comando desconocido: ${c}  —  /help lista los que hay.`,
   },
@@ -77,6 +87,7 @@ const T = {
       '/model <model> — switch model (next turn); with no name it opens the picker',
       '/effort <none|minimal|low|medium|high|xhigh|max|auto> — reasoning effort; each model takes its own',
       '/provider <id> — switch provider (server mode); with no id it opens the picker',
+      '/mode [chat|ask|edit|auto|plan] — permission mode of the chat; with no argument it lists them',
       '/server | /direct — connection mode',
       '/clear, /new — new chat',
       '/help — this',
@@ -91,6 +102,9 @@ const T = {
     providerUsage: 'Usage: /provider <id>  (no argument opens the picker)',
     providerDirect: 'Direct mode has no server provider to switch.',
     modeOk: (m: string) => `Connection mode: ${m}`,
+    chatModeOk: (m: string) => `Chat mode: ${m}`,
+    chatModeUnknown: (m: string) => `Unknown mode: ${m}  —  this chat has: ${chatModeNames()}`,
+    chatModeDirect: 'Direct mode has no permission modes: the server applies them.',
     newChat: 'New chat ready.',
     unknown: (c: string) => `Unknown command: ${c}  —  /help lists what exists.`,
   },
@@ -163,6 +177,21 @@ export async function runSlash(
       const provider = parsed.arg.split(/\s+/)[0];
       await deps.setServerProvider(provider);
       return answer(whenBusy(t.providerOk(provider)));
+    }
+
+    case '/mode': {
+      // Modes are the server's: it reads one from each message and the chat
+      // runs on it. Direct mode talks to the provider with no tools of the
+      // server's, so there is nothing to choose there.
+      if (!deps.isServerMode()) return answer(t.chatModeDirect);
+      const requested = parsed.arg.split(/\s+/)[0].toLowerCase();
+      // Without an argument this only reports: it must never reset the mode.
+      if (!requested) {
+        return answer([t.chatModeOk(deps.currentChatMode() || CHAT_MODES[0]), ...chatModeLines(locale)].join('\n'));
+      }
+      if (!isChatMode(requested)) return answer(t.chatModeUnknown(parsed.arg));
+      deps.setChatMode(requested);
+      return answer(whenBusy(t.chatModeOk(requested)));
     }
 
     case '/server':

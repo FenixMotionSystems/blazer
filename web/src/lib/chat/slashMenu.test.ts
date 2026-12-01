@@ -30,7 +30,9 @@ describe('slashMenuItems', () => {
 	});
 
 	test('it narrows by prefix, and a full name still matches', () => {
-		expect(slashMenuItems('/mo', 'es').map((e) => e.name)).toEqual(['/model']);
+		// `/mo` is the prefix of two orders now: both are offered, in the order
+		// the table lists them.
+		expect(slashMenuItems('/mo', 'es').map((e) => e.name)).toEqual(['/model', '/mode']);
 		expect(slashMenuItems('/model', 'es').map((e) => e.name)).toEqual(['/model']);
 		// /provider and /p… nothing else shares the prefix.
 		expect(slashMenuItems('/p', 'es').map((e) => e.name)).toEqual(['/provider']);
@@ -115,7 +117,7 @@ describe('applySlashPick', () => {
 
 	test('every order in the list is one commands.ts runs', () => {
 		const known = new Set([
-			'/help', '/model', '/effort', '/provider', '/server', '/direct', '/clear', '/new',
+			'/help', '/model', '/effort', '/provider', '/server', '/direct', '/clear', '/new', '/mode',
 		]);
 		for (const entry of SLASH_COMMANDS) expect(known.has(entry.name)).toBe(true);
 	});

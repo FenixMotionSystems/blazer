@@ -1338,6 +1338,9 @@ export function sendChatMessage(
       agent_slug:  agentSlug,
       // Deep Research: flat per-turn flag (spec §B1); absent when off.
       deep_research: deepResearch || undefined,
+      // The permission mode `/mode` set. The server reads it per turn and
+      // folds an unknown name into `chat`, so the default is what it was.
+      mode:       app.chatMode,
     },
   });
 }
