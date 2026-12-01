@@ -57,6 +57,22 @@ export const SLASH_COMMANDS: SlashCommandEntry[] = [
 		},
 	},
 	{
+		name: '/rename',
+		args: { es: '<título>', en: '<title>' },
+		description: {
+			es: 'Ponerle nombre a esta conversación; igual que el lápiz de la barra',
+			en: 'Name this conversation; the same as the sidebar pencil',
+		},
+	},
+	{
+		name: '/recap',
+		args: { es: '', en: '' },
+		description: {
+			es: 'Resumen de lo hecho hasta aquí y del paso siguiente',
+			en: 'What has been done so far, and the next step',
+		},
+	},
+	{
 		name: '/server',
 		args: { es: '', en: '' },
 		description: {

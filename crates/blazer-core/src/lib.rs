@@ -14,6 +14,7 @@ pub mod hooks;
 pub mod host;
 pub mod lsp;
 pub mod protocol;
+pub mod recap;
 pub mod reviewer;
 pub mod session;
 pub mod session_owner;

@@ -116,6 +116,7 @@ describe('applySlashPick', () => {
 	test('every order in the list is one commands.ts runs', () => {
 		const known = new Set([
 			'/help', '/model', '/effort', '/provider', '/server', '/direct', '/clear', '/new',
+			'/rename', '/recap',
 		]);
 		for (const entry of SLASH_COMMANDS) expect(known.has(entry.name)).toBe(true);
 	});

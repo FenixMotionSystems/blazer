@@ -12,6 +12,12 @@
  */
 
 import type { Locale } from '$lib/stores/app.svelte';
+import type { ChatRecap } from './recap';
+
+/** What `/rename` got: the stored title, or why it was not stored. */
+export type RenameOutcome =
+  | { ok: true; title: string }
+  | { ok: false; reason: 'empty' | 'server' | 'remote' };
 
 export type SlashResult =
   | { kind: 'answer'; text: string }
@@ -33,6 +39,10 @@ export interface SlashDeps {
   /** '' clears the level (auto). Server mode only. */
   setEffort(value: string): Promise<void>;
   setConnectionMode(mode: 'direct' | 'server'): void;
+  /** `/rename`: the same save the sidebar's pencil makes. */
+  renameChat(title: string): Promise<RenameOutcome>;
+  /** `/recap`: the summary the server writes from this chat's transcript. */
+  recapChat(): Promise<ChatRecap | null>;
   newChat(): void;
   isBusy(): boolean;
 }
@@ -54,6 +64,8 @@ const T = {
       '/model <modelo> — cambiar de modelo (siguiente turno); sin nombre abre el selector',
       '/effort <none|minimal|low|medium|high|xhigh|max|auto> — esfuerzo de razonamiento; cada modelo admite los suyos',
       '/provider <id> — cambiar de proveedor (modo server); sin id abre el selector',
+      '/rename <título> — ponerle nombre a esta conversación (igual que el lápiz de la barra)',
+      '/recap — tarjeta con lo hecho hasta aquí y el paso siguiente',
       '/server | /direct — modo de conexión',
       '/clear, /new — chat nuevo',
       '/help — esto',
@@ -68,6 +80,15 @@ const T = {
     providerUsage: 'Uso: /provider <id>  (sin argumento abre el selector)',
     providerDirect: 'En modo directo no hay proveedor del server que cambiar.',
     modeOk: (m: string) => `Modo de conexión: ${m}`,
+    renameUsage: 'Uso: /rename <título>',
+    renameOk: (title: string) => `Título: ${title}`,
+    renameRemote: 'Ese chat corre en otro equipo: su título se cambia desde allí.',
+    renameFailed: 'No se pudo guardar el título: el servidor no lo aceptó.',
+    recapDirect: 'El resumen lo escribe el servidor: en modo directo no hay.',
+    recapTooShort: 'La conversación es corta todavía: no hay nada que resumir.',
+    recapNoModel: 'No hay ningún modelo con el que escribir el resumen.',
+    recapFailed: 'No se pudo escribir el resumen ahora mismo.',
+    recapUnreachable: 'No se pudo leer la sesión para resumirla.',
     newChat: 'Chat nuevo listo.',
     unknown: (c: string) => `Comando desconocido: ${c}  —  /help lista los que hay.`,
   },
@@ -77,6 +98,8 @@ const T = {
       '/model <model> — switch model (next turn); with no name it opens the picker',
       '/effort <none|minimal|low|medium|high|xhigh|max|auto> — reasoning effort; each model takes its own',
       '/provider <id> — switch provider (server mode); with no id it opens the picker',
+      '/rename <title> — name this conversation (the sidebar pencil does the same)',
+      '/recap — card with what has been done and the next step',
       '/server | /direct — connection mode',
       '/clear, /new — new chat',
       '/help — this',
@@ -91,6 +114,15 @@ const T = {
     providerUsage: 'Usage: /provider <id>  (no argument opens the picker)',
     providerDirect: 'Direct mode has no server provider to switch.',
     modeOk: (m: string) => `Connection mode: ${m}`,
+    renameUsage: 'Usage: /rename <title>',
+    renameOk: (title: string) => `Title: ${title}`,
+    renameRemote: 'That chat runs on another computer: its title is changed there.',
+    renameFailed: 'The title was not saved: the server did not take it.',
+    recapDirect: 'The summary is written by the server: direct mode has none.',
+    recapTooShort: 'The conversation is short yet: there is nothing to recap.',
+    recapNoModel: 'There is no model to write the summary with.',
+    recapFailed: 'The summary could not be written right now.',
+    recapUnreachable: 'The session could not be read to recap it.',
     newChat: 'New chat ready.',
     unknown: (c: string) => `Unknown command: ${c}  —  /help lists what exists.`,
   },
@@ -163,6 +195,41 @@ export async function runSlash(
       const provider = parsed.arg.split(/\s+/)[0];
       await deps.setServerProvider(provider);
       return answer(whenBusy(t.providerOk(provider)));
+    }
+
+    case '/rename': {
+      // The same call as the sidebar's pencil: a title is one line, so a paste
+      // with newlines is folded first (that is the dep's job).
+      if (!parsed.arg) return answer(t.renameUsage);
+      const outcome = await deps.renameChat(parsed.arg);
+      if (outcome.ok) return answer(t.renameOk(outcome.title));
+      switch (outcome.reason) {
+        case 'empty':
+          return answer(t.renameUsage);
+        case 'remote':
+          return answer(t.renameRemote);
+        default:
+          return answer(t.renameFailed);
+      }
+    }
+
+    case '/recap': {
+      // A side call on the server: it never enters the conversation, so it can
+      // be asked mid-generation without touching the running turn.
+      if (!deps.isServerMode()) return answer(t.recapDirect);
+      const recap = await deps.recapChat();
+      if (!recap) return answer(t.recapUnreachable);
+      if (recap.summary) {
+        return answer(recap.nextAction ? `${recap.summary}\n\n→ ${recap.nextAction}` : recap.summary);
+      }
+      switch (recap.reason) {
+        case 'too_short':
+          return answer(t.recapTooShort);
+        case 'no_model':
+          return answer(t.recapNoModel);
+        default:
+          return answer(t.recapFailed);
+      }
     }
 
     case '/server':
