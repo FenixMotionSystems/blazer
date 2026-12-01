@@ -1856,13 +1856,23 @@ async fn main() -> Result<()> {
         )
         .route(
             "/api/projects/{slug}/agents",
-            get(agentes::list_agents_handler),
+            get(agentes::list_agents_handler).post(agentes::create_agent_handler),
         )
         .route(
             "/api/projects/{slug}/agents/{agent_slug}",
             get(agentes::get_agent_by_slug_handler)
                 .put(agentes::put_agent_by_slug_handler)
                 .delete(agentes::delete_agent_by_slug_handler),
+        )
+        // Every save leaves a version: the list, and one of them so «Volver a
+        // esta» can write it back through the normal PUT (DA4).
+        .route(
+            "/api/projects/{slug}/agents/{agent_slug}/history",
+            get(agentes::list_agent_history_handler),
+        )
+        .route(
+            "/api/projects/{slug}/agents/{agent_slug}/history/{version}",
+            get(agentes::get_agent_history_version_handler),
         )
         .route(
             "/api/projects/{slug}/knowledge",

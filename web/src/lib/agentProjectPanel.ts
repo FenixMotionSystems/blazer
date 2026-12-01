@@ -100,7 +100,7 @@ export function probeMetaLine(
   ].join(' · ');
 }
 
-// --- The form's tools, by family (DA4) --------------------------------------
+// --- The form's tools, by family (DA4)--------------------------------------
 //
 // P10: the form offered fifteen names written by hand, six of which are not
 // tools at all (`file_read`, `file_write`, `image`, `computer_use`, `memory`,
@@ -229,4 +229,166 @@ export function thinkingFromChoice(choice: string): boolean | null {
 export function instructionTokenEstimate(text: string | null | undefined): number {
   const trimmed = (text ?? '').trim();
   return trimmed.length === 0 ? 0 : Math.ceil(trimmed.length / 4);
+}
+
+// --- Versions and what changed between two of them (DA4) --------------------
+//
+// P18: Guardar overwrote the file. There was no way back and no way to see what
+// the designer had changed, so a bad set of instructions was permanent. The
+// server keeps the last twenty saves (`GET …/agents/<slug>/history`) and this
+// is how the panel says what moved, field by field.
+
+/** The parts of an agent the panel compares. Looser than `AgentDefinition`. */
+export interface AgentLike {
+  name?: string;
+  description?: string;
+  system_prompt?: string;
+  recommended_model?: string | null;
+  tools_blocked?: string[];
+  conversation_starters?: string[];
+  max_iterations?: number | null;
+  permission_mode?: string;
+  generation?: { temperature?: number | null; enable_thinking?: boolean | null } | null;
+}
+
+/** One comparable field of an agent, in the order the form shows them. */
+export type AgentDiffField =
+  | 'name'
+  | 'description'
+  | 'instructions'
+  | 'recommendedModel'
+  | 'toolsBlocked'
+  | 'starters'
+  | 'maxSteps'
+  | 'permissionMode'
+  | 'temperature'
+  | 'thinking';
+
+/** The copy `diffFieldLabel` and `diffAgentFields` read. */
+export interface AgentDiffCopy {
+  name: string;
+  description: string;
+  instructions: string;
+  model: string;
+  tools: string;
+  starters: string;
+  maxSteps: string;
+  permissions: string;
+  temperature: string;
+  thinking: string;
+  on: string;
+  off: string;
+  empty: string;
+  permissionLabel: (value: string) => string;
+}
+
+/** One line of «Ver cambios»: the field, and what it was and is. */
+export interface AgentFieldDiff {
+  field: AgentDiffField;
+  label: string;
+  before: string;
+  after: string;
+}
+
+/** The field's name in the person's language. */
+export function diffFieldLabel(field: AgentDiffField, copy: AgentDiffCopy): string {
+  switch (field) {
+    case 'name': return copy.name;
+    case 'description': return copy.description;
+    case 'instructions': return copy.instructions;
+    case 'recommendedModel': return copy.model;
+    case 'toolsBlocked': return copy.tools;
+    case 'starters': return copy.starters;
+    case 'maxSteps': return copy.maxSteps;
+    case 'permissionMode': return copy.permissions;
+    case 'temperature': return copy.temperature;
+    case 'thinking': return copy.thinking;
+  }
+}
+
+/** A value as the diff paints it: text as it stands, lists as a sorted set. */
+function diffText(value: unknown, copy: AgentDiffCopy): string {
+  if (value === null || value === undefined) return copy.empty;
+  if (Array.isArray(value)) {
+    const names = [...new Set(value.map(String).map((name) => name.trim()).filter(Boolean))].sort();
+    return names.length ? names.join(', ') : copy.empty;
+  }
+  if (typeof value === 'boolean') return value ? copy.on : copy.off;
+  if (typeof value === 'number') return String(value);
+  const text = String(value).trim();
+  return text.length ? text : copy.empty;
+}
+
+/**
+ * What changed between two agents, field by field.
+ *
+ * A list is compared as a set of names: the order the designer wrote a block
+ * list in is not a change. Text is compared trimmed, because the file trims the
+ * instructions when it saves them and a trailing space is not a version.
+ * `copy` is passed in; without it the values read as raw names.
+ */
+export function diffAgentFields(
+  before: AgentLike,
+  after: AgentLike,
+  copy?: AgentDiffCopy,
+): AgentFieldDiff[] {
+  const labels: AgentDiffCopy = copy ?? {
+    name: 'name',
+    description: 'description',
+    instructions: 'instructions',
+    model: 'model',
+    tools: 'tools',
+    starters: 'starters',
+    maxSteps: 'max steps',
+    permissions: 'permissions',
+    temperature: 'temperature',
+    thinking: 'thinking',
+    on: 'on',
+    off: 'off',
+    empty: '',
+    permissionLabel: (value: string) => value,
+  };
+  const rows: { field: AgentDiffField; a: unknown; b: unknown }[] = [
+    { field: 'name', a: before.name, b: after.name },
+    { field: 'description', a: before.description, b: after.description },
+    { field: 'instructions', a: before.system_prompt, b: after.system_prompt },
+    { field: 'recommendedModel', a: before.recommended_model, b: after.recommended_model },
+    { field: 'toolsBlocked', a: before.tools_blocked, b: after.tools_blocked },
+    { field: 'starters', a: before.conversation_starters, b: after.conversation_starters },
+    { field: 'maxSteps', a: before.max_iterations, b: after.max_iterations },
+    { field: 'permissionMode', a: before.permission_mode, b: after.permission_mode },
+    { field: 'temperature', a: before.generation?.temperature, b: after.generation?.temperature },
+    { field: 'thinking', a: before.generation?.enable_thinking, b: after.generation?.enable_thinking },
+  ];
+  const out: AgentFieldDiff[] = [];
+  for (const row of rows) {
+    // The permission mode is a closed set of names, and «accept_edits» is not
+    // what the form calls it: the copy names it.
+    const asText = row.field === 'permissionMode'
+      ? (value: unknown) => (typeof value === 'string' && value.trim()
+        ? labels.permissionLabel(value.trim())
+        : labels.empty)
+      : (value: unknown) => diffText(value, labels);
+    const beforeText = asText(row.a);
+    const afterText = asText(row.b);
+    if (beforeText === afterText) continue;
+    out.push({ field: row.field, label: diffFieldLabel(row.field, labels), before: beforeText, after: afterText });
+  }
+  return out;
+}
+
+/**
+ * A version's stamp as the person reads it.
+ *
+ * The server stores UTC (`2026-12-01T23:10:00Z`); the browser paints its own
+ * timezone and its own order of day and month, which is the whole point of not
+ * pasting the file name into the list.
+ */
+export function formatVersionDate(iso: string, locale: 'es' | 'en'): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(locale === 'en' ? 'en-GB' : 'es-ES', {
+    dateStyle: 'short',
+    timeStyle: 'short',
+  });
 }

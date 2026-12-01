@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import {
   designerOpeners,
   defaultAgentTab,
+  diffAgentFields,
+  diffFieldLabel,
   draftHasContent,
   familyBlockState,
   familyLabel,
@@ -451,5 +453,135 @@ describe('what the instructions weigh (DA4, task 4)', () => {
   test('the form says it under the field, in each message', () => {
     expect(PANEL_SOURCE).toContain('instructionTokenEstimate(form.system_prompt)');
     expect(PANEL_SOURCE).toContain('copy.agentInstructionsWeight');
+  });
+});
+
+// --- DA4, tareas 5 y 6: versiones y el slug del servidor -------------------
+
+describe('versions (DA4, task 5)', () => {
+  const copy = {
+    name: 'Nombre',
+    description: 'Descripción',
+    instructions: 'Instrucciones',
+    model: 'Modelo',
+    tools: 'Herramientas',
+    starters: 'Iniciadores',
+    maxSteps: 'Máx. pasos',
+    permissions: 'Permisos',
+    temperature: 'Temperatura',
+    thinking: 'Pensamiento',
+    on: 'Sí',
+    off: 'No',
+    empty: '(vacío)',
+    permissionLabel: (value: string) => `mode:${value}`,
+  };
+
+  const agent = {
+    name: 'Traductor',
+    description: 'Traduce notas.',
+    system_prompt: 'You translate.',
+    recommended_model: 'local/inkling',
+    tools_blocked: ['mail_write'],
+    conversation_starters: ['Traduce esto'],
+    max_iterations: 12,
+    permission_mode: 'ask',
+    generation: { temperature: 0.2, enable_thinking: true },
+  };
+
+  test('the panel reads the versions from the server and can go back to one', () => {
+    // P18: saving overwrote the file and there was no way back and no way to
+    // see what changed.
+    expect(PANEL_SOURCE).toContain('/history`');
+    expect(PANEL_SOURCE).toContain('diffAgentFields(');
+    expect(PANEL_SOURCE).toContain('copy.agentSeeChanges');
+    expect(PANEL_SOURCE).toContain('copy.agentRestore');
+  });
+
+  test('nothing changed, no rows', () => {
+    expect(diffAgentFields(agent, { ...agent })).toEqual([]);
+  });
+
+  test('only the fields that moved, with their two ends', () => {
+    const diffs = diffAgentFields(agent, { ...agent, name: 'Revisor' }, copy);
+    expect(diffs).toHaveLength(1);
+    expect(diffs[0]).toMatchObject({ field: 'name', label: 'Nombre', before: 'Traductor', after: 'Revisor' });
+  });
+
+  test('a list is a set of names, not the order they were written in', () => {
+    const other = { ...agent, tools_blocked: ['mail_write'], conversation_starters: ['Traduce esto'] };
+    const diffs = diffAgentFields(agent, other, copy);
+    // Same two lists, same contents: nothing to report.
+    expect(diffs).toEqual([]);
+    const reordered = diffAgentFields(
+      agent,
+      { ...agent, tools_blocked: ['mail_write'], conversation_starters: ['Traduce esto'] },
+      copy,
+    );
+    expect(reordered).toEqual([]);
+  });
+
+  test('a different list says which names', () => {
+    const diffs = diffAgentFields(agent, { ...agent, tools_blocked: ['mail_write', 'github_write'] }, copy);
+    expect(diffs).toHaveLength(1);
+    expect(diffs[0].label).toBe('Herramientas');
+    expect(diffs[0].before).toBe('mail_write');
+    expect(diffs[0].after).toBe('github_write, mail_write');
+  });
+
+  test('generation is compared field by field, not as one blob', () => {
+    const diffs = diffAgentFields(
+      agent,
+      { ...agent, generation: { temperature: 0.7, enable_thinking: false } },
+      copy,
+    );
+    expect(diffs.map((d) => d.label)).toEqual(['Temperatura', 'Pensamiento']);
+    expect(diffs[0]).toMatchObject({ before: '0.2', after: '0.7' });
+    expect(diffs[1]).toMatchObject({ before: 'Sí', after: 'No' });
+  });
+
+  test('an unset value reads as empty, not as the word null', () => {
+    const diffs = diffAgentFields(
+      { ...agent, recommended_model: null, max_iterations: null, permission_mode: '' },
+      { ...agent, recommended_model: 'x', max_iterations: null, permission_mode: '' },
+      copy,
+    );
+    expect(diffs).toHaveLength(1);
+    expect(diffs[0]).toMatchObject({ label: 'Modelo', before: '(vacío)', after: 'x' });
+  });
+
+  test('the permission mode is shown as the form names it', () => {
+    const diffs = diffAgentFields(agent, { ...agent, permission_mode: 'yolo' }, copy);
+    expect(diffs[0]).toMatchObject({ label: 'Permisos', before: 'mode:ask', after: 'mode:yolo' });
+  });
+
+  test('every field has a name, and no field is left without one', () => {
+    const fields = [
+      'name', 'description', 'instructions', 'recommendedModel', 'toolsBlocked',
+      'starters', 'maxSteps', 'permissionMode', 'temperature', 'thinking',
+    ] as const;
+    for (const field of fields) {
+      expect(diffFieldLabel(field, copy).trim().length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe('the server names a new agent (DA4, task 6)', () => {
+  test('a draft saves through the collection and takes the slug the server sends', () => {
+    // The web invented the slug with its own rule (`[^a-z0-9]+`), so
+    // «Diseñador» became `dise-ador`, and a clash overwrote the other agent
+    // without a word (review lote D4).
+    expect(PANEL_SOURCE).toContain("method: 'POST'");
+    expect(PANEL_SOURCE).toContain('body.slug');
+    expect(PANEL_SOURCE).not.toContain("[^a-z0-9]+");
+    expect(PANEL_SOURCE).toContain('copy.agentNameTaken');
+    expect(PANEL_SOURCE).toContain('copy.agentNameRequired');
+  });
+
+  test('a new draft is not called like the project', () => {
+    // (`project?.name ?? slug` still names the project in the delete box; what
+    // must not take the project's name is the draft's own form.)
+    expect(PANEL_SOURCE).not.toMatch(/name: project\?\.name/);
+    expect(I18N.es.draftUnnamed).toBe('Agente sin nombre');
+    expect(I18N.en.draftUnnamed).toBe('Untitled agent');
   });
 });
