@@ -1037,6 +1037,53 @@ pub fn agent_builder_skill_body(base: &Path) -> Option<String> {
     std::fs::read_to_string(dir.join("SKILL.md")).ok()
 }
 
+/// Name of the skill the server used to install on startup. It is gone from
+/// the binary (the designer has its own prompt now), but copies live on in the
+/// skill trees the old seeds wrote to.
+const LEGACY_AGENT_BUILDER_SKILL_NAME: &str = "agent-builder";
+
+/// The legacy seed's directory, if any copy is still on disk.
+///
+/// The seed was written under `general`, but a hand-placed copy may sit in
+/// another category, so the name is looked up tree-wide first and the exact
+/// seed path second (that one also catches a half copy with no `SKILL.md`).
+fn legacy_agent_builder_dir(base: &Path) -> Option<PathBuf> {
+    if let Some(dir) = find_skill_dir(base, LEGACY_AGENT_BUILDER_SKILL_NAME) {
+        return Some(dir);
+    }
+    let seed_path = base
+        .join("skills")
+        .join("general")
+        .join(LEGACY_AGENT_BUILDER_SKILL_NAME);
+    seed_path.is_dir().then_some(seed_path)
+}
+
+/// Delete the old `agent-builder` skill from `base` (the global tree) and
+/// return how many copies went away: 0 or 1.
+///
+/// The server installed that seed on every start until 2026-11-30, so it ended
+/// up in the skill list of every chat, where it talks about tools those chats
+/// do not have. The designer has its own prompt now; the copy is dead weight
+/// (answer 7 of the designer design: remove it, by code, at startup).
+///
+/// Only that one directory is touched — the rest of the tree is left byte for
+/// byte. `SKILLS.md` is rebuilt through the crate's own delete path so no ghost
+/// line points at the removed skill. Idempotent: with no copy left it returns
+/// `Ok(0)` and writes nothing.
+pub fn remove_legacy_agent_builder_skill(base: &Path) -> Result<usize> {
+    let Some(dir) = legacy_agent_builder_dir(base) else {
+        return Ok(0);
+    };
+    if dir.join("SKILL.md").is_file() && base.join("SKILLS.md").is_file() {
+        delete_skill_at(base, LEGACY_AGENT_BUILDER_SKILL_NAME)?;
+    } else {
+        // A half copy (no SKILL.md) was never listed in the index, and without
+        // an index there is nothing to rewrite: drop just the directory.
+        std::fs::remove_dir_all(&dir).with_context(|| format!("rm -r {}", dir.display()))?;
+    }
+    Ok(1)
+}
+
 // =============================================================================
 // One-time migration: <legacy memory scope>/skills → <blazer_dir()>/skills
 // =============================================================================
@@ -1484,16 +1531,106 @@ mod tests {
         assert!(index.contains("- deploy-server — Push the server image to aura."));
     }
 
+    /// The copy the server installed on every deploy must not outlive the
+    /// designer's own prompt (2026-11-30, answer 7): it showed up in every
+    /// chat's skill list, talking about tools those chats do not have.
     #[test]
-    fn build_skills_prompt_sees_the_installed_agent_builder_seed() {
+    fn removing_the_legacy_agent_builder_skill_drops_it_from_the_chat_skill_list() {
         let home = blazer_home_guard();
-        // The server installs the seed at <blazer_dir()>/skills — it must be
-        // visible to the agent (this was the bug: the seed was invisible when
-        // global skills resolved under the memory scope dir).
-        ensure_seed_skill_installed(home.path()).unwrap();
+        // Exactly what the old startup wrote: <blazer_dir()>/skills/general/.
+        write_skill_at(
+            home.path(),
+            "general",
+            "agent-builder",
+            "Designs custom agents by interviewing the user and filling the draft",
+            "## Methodology",
+        )
+        .unwrap();
         let manifest = serde_json::json!({ "memory": {} }).to_string();
-        let prompt = build_skills_prompt(Some(&manifest)).unwrap();
-        assert!(prompt.contains("- agent-builder — Designs custom agents"));
+        assert!(build_skills_prompt(Some(&manifest))
+            .unwrap()
+            .contains("- agent-builder —"));
+
+        assert_eq!(remove_legacy_agent_builder_skill(home.path()).unwrap(), 1);
+
+        assert!(!home.path().join("skills/general/agent-builder").exists());
+        let prompt = build_skills_prompt(Some(&manifest)).unwrap_or_default();
+        assert!(!prompt.contains("agent-builder"), "{prompt}");
+        let index = std::fs::read_to_string(home.path().join("SKILLS.md")).unwrap();
+        assert!(!index.contains("agent-builder"), "ghost line left: {index}");
+    }
+
+    /// Guard for the blast radius: only that one directory goes.
+    #[test]
+    fn removing_the_legacy_skill_leaves_the_other_skills_intact() {
+        let home = blazer_home_guard();
+        write_skill_at(
+            home.path(),
+            "general",
+            "agent-builder",
+            "Designs custom agents.",
+            "seed body",
+        )
+        .unwrap();
+        let other = write_skill_at(
+            home.path(),
+            "ops",
+            "deploy-server",
+            "Push the server image to aura.",
+            "## Steps\n1. docker push",
+        )
+        .unwrap();
+        let body_before = std::fs::read_to_string(other.join("SKILL.md")).unwrap();
+
+        assert_eq!(remove_legacy_agent_builder_skill(home.path()).unwrap(), 1);
+
+        assert!(other.join("SKILL.md").is_file(), "the other skill survives");
+        assert_eq!(
+            std::fs::read_to_string(other.join("SKILL.md")).unwrap(),
+            body_before,
+            "the other skill is not rewritten"
+        );
+        let index = std::fs::read_to_string(home.path().join("SKILLS.md")).unwrap();
+        assert!(
+            index.contains("- deploy-server — Push the server image to aura."),
+            "{index}"
+        );
+        assert!(!index.contains("agent-builder"), "{index}");
+    }
+
+    /// Idempotent: it runs on every server start, and old installs do not have
+    /// the skill at all.
+    #[test]
+    fn removing_the_legacy_skill_twice_is_a_no_op() {
+        let home = blazer_home_guard();
+        // Nothing installed: nothing done, and no index invented for it.
+        assert_eq!(
+            remove_legacy_agent_builder_skill(home.path()).unwrap(),
+            0
+        );
+        assert!(!home.path().join("SKILLS.md").exists());
+
+        write_skill_at(
+            home.path(),
+            "general",
+            "agent-builder",
+            "Designs custom agents.",
+            "seed body",
+        )
+        .unwrap();
+        assert_eq!(remove_legacy_agent_builder_skill(home.path()).unwrap(), 1);
+        let index_after_first = std::fs::read_to_string(home.path().join("SKILLS.md")).unwrap();
+
+        assert_eq!(
+            remove_legacy_agent_builder_skill(home.path()).unwrap(),
+            0,
+            "the second pass finds nothing to delete"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("SKILLS.md")).unwrap(),
+            index_after_first,
+            "the second pass rewrites nothing"
+        );
     }
 
     #[test]
