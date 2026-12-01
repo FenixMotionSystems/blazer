@@ -11,7 +11,7 @@
 import { serverFetch } from '$lib/stores/connection.svelte';
 import { parseSkillsSettings } from '$lib/skillsSettings';
 import { parseCoauthorSetting } from '$lib/coauthorSettings';
-import type { AssetFile, ProjectAssetSummary } from '$lib/assetManager';
+import type { AssetFile, ChatAssetGroup, ProjectAssetSummary } from '$lib/assetManager';
 
 export interface MemoryIndexEntry {
   scope: string;
@@ -89,6 +89,8 @@ export const settingsData = $state({
   // project, so this is the only place that knows where they are.
   assetsShared: [] as AssetFile[],
   assetsProjects: [] as ProjectAssetSummary[],
+  /** Loose chats, each with the files it published or received. */
+  assetsChats: [] as ChatAssetGroup[],
   assetsScope: null as string | null,
   assetsScopeFiles: [] as AssetFile[],
   assetsScopeArtifacts: [] as AssetFile[],
@@ -107,10 +109,12 @@ export async function fetchAssets(): Promise<void> {
     const data = await res.json();
     settingsData.assetsShared = Array.isArray(data?.shared?.files) ? data.shared.files : [];
     settingsData.assetsProjects = Array.isArray(data?.projects) ? data.projects : [];
+    settingsData.assetsChats = Array.isArray(data?.chats) ? data.chats : [];
     settingsData.assetsScope = null;
   } catch (e) {
     settingsData.assetsShared = [];
     settingsData.assetsProjects = [];
+    settingsData.assetsChats = [];
     settingsData.assetsError = String(e);
   } finally {
     settingsData.assetsLoading = false;

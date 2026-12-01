@@ -41,6 +41,41 @@
 
   const copy = $derived(copyFor(app.locale));
 
+  /** Settings → Files can send the reader to one artifact: its chat opens and
+   *  the card itself is revealed. The session arrives over the socket after
+   *  the click, so the search waits for the transcript instead of giving up. */
+  $effect(() => {
+    const focus = app.focusArtifact;
+    void messages; // re-run when a loaded session fills the list
+    if (!focus || focus.sessionId !== app.activeChatId) return;
+    const { artifactId } = focus;
+    let cancelled = false;
+    const deadline = Date.now() + 5000;
+    const seek = () => {
+      if (cancelled) return;
+      const card = document.querySelector(`[data-artifact-id="${artifactId}"]`);
+      if (card) {
+        cancelled = true;
+        const reveal = () => card.scrollIntoView({ block: 'center' });
+        reveal();
+        // The transcript scrolls itself to the bottom when a loaded session
+        // arrives; a second pass after that lands beats racing it.
+        setTimeout(reveal, 300);
+        card.classList.add('artifact-focus');
+        setTimeout(() => card.classList.remove('artifact-focus'), 2500);
+        app.focusArtifact = null;
+        return;
+      }
+      if (Date.now() < deadline) setTimeout(seek, 80);
+    };
+    // Not on the first frame: the chat is still laying itself out.
+    const first = setTimeout(seek, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(first);
+    };
+  });
+
   /** Tool cards the reader has opened. Lives here and not on the call, so the
    *  stream replacing the message objects does not close what they are reading. */
   let openTools = $state(new Set<string>());
@@ -325,6 +360,7 @@
               <button
                 class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
                 class:att-chip-img={showThumb}
+                data-artifact-id={att.id}
                 onclick={() => clickAtt(att)}
                 title={att.name}
               >
@@ -528,6 +564,7 @@
             {#each msg.attachments as att}
               <button
                 class="artifact-card {CHIP_COLOR[att.type] ?? 'card-accent'}"
+                data-artifact-id={att.id}
                 onclick={() => clickAtt(att)}
               >
                 <div class="art-icon"><Icon name={CHIP_ICON[att.type] ?? 'package'} size={20} /></div>
@@ -1005,6 +1042,18 @@
   font-family: inherit;
   position: relative;
   overflow: hidden;
+}
+
+/* Arrived from Settings → Files: say which card is the one. An upload's chip
+   is its card, so a chip gets the same signal. */
+.artifact-card.artifact-focus,
+.att-chip.artifact-focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  animation: artifact-focus-pulse 0.8s ease-in-out 2;
+}
+@keyframes artifact-focus-pulse {
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 22%, transparent); }
 }
 
 .artifact-card::before {

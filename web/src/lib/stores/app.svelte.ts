@@ -209,6 +209,11 @@ export const app = $state({
   pendingAgentCreate: false,
 
   modal: null as ModalPayload,
+
+  /** Where Settings → Files asked the transcript to land: the chat that holds
+   *  the artifact, and the card to reveal. MessageList clears it after the
+   *  scroll, so a second click on the same row works again. */
+  focusArtifact: null as { sessionId: string; artifactId: string } | null,
 });
 
 export function ensureCanvasState(): CanvasState {

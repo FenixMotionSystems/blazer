@@ -444,7 +444,7 @@
     {#if activeSection === 'assets' && isServerMode}
       <section class="card">
         <div class="card-label">Archivos</div>
-        <p class="hint-box" style="margin:0">Todo lo guardado en el servidor: lo que subes tú y lo que publica el agente. Cada proyecto aparece plegado en una fila; al entrar sólo verás lo suyo.</p>
+        <p class="hint-box" style="margin:0">{copy.assetsIntro}</p>
         <AssetsSection />
       </section>
     {/if}
