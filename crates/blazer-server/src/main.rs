@@ -3492,13 +3492,14 @@ async fn handle_client_message(
             }
         }
 
-        ClientMessage::CancelCoderJob { session_id } => {
+        ClientMessage::CancelCoderJob { job_id } => {
             // Hard stop: actually signal the running agent loop (the old code only
             // painted the status, leaving the loop running). The pipeline confirms
             // CoderJobStatus::Cancelled when it observes the cancel and leaves the
-            // worktree on disk (no commit/push).
+            // worktree on disk (no commit/push). By job id: two jobs can share a
+            // session, and the order must land on the one that was stopped.
             let mut jobs = state.coder_manager.jobs.write().await;
-            if let Some(j) = jobs.values_mut().find(|j| j.session_id == session_id) {
+            if let Some(j) = jobs.get_mut(&job_id) {
                 if let Some(c) = &j.cancel {
                     c.cancel();
                 }
@@ -3517,34 +3518,32 @@ async fn handle_client_message(
                 warn!("failed to persist coder jobs after websocket cancel: {e}");
             }
         }
-        ClientMessage::SteerCoderJob { session_id, text } => {
+        ClientMessage::SteerCoderJob { job_id, text } => {
             // Clarification while running — injected as a user turn at the agent's
             // next iteration boundary, without interrupting the current step.
             let jobs = state.coder_manager.jobs.read().await;
-            if let Some(j) = jobs.values().find(|j| j.session_id == session_id) {
+            if let Some(j) = jobs.get(&job_id) {
                 if let Some(tx) = &j.injection_tx {
                     let _ = tx.send(text);
                 }
             }
         }
-        ClientMessage::AnswerCoderQuestion { session_id, answer } => {
-            // The user answered the agent's AskUserQuestion → unblock it.
-            let answered_job = {
+        ClientMessage::AnswerCoderQuestion { job_id, answer } => {
+            // The user answered the agent's AskUserQuestion → unblock the job
+            // that asked, and only that one.
+            let answered = {
                 let jobs = state.coder_manager.jobs.read().await;
-                jobs.values()
-                    .find(|j| j.session_id == session_id)
-                    .map(|j| {
-                        if let Some(tx) = &j.host_tx {
-                            let _ = tx.send(blazer_core::protocol::HostMessage::UserInputResponse(
-                                answer,
-                            ));
-                        }
-                        j.id.clone()
-                    })
+                jobs.get(&job_id).map(|j| {
+                    if let Some(tx) = &j.host_tx {
+                        let _ = tx.send(blazer_core::protocol::HostMessage::UserInputResponse(
+                            answer,
+                        ));
+                    }
+                })
             };
             // Answered is not waiting: forgetting it here is what turns the
             // input box back into a clarification box, in every tab.
-            if let Some(job_id) = answered_job {
+            if answered.is_some() {
                 state
                     .coder_manager
                     .set_pending_question(&job_id, None)
@@ -5961,5 +5960,166 @@ mod reopen_catchup_tests {
 
         assert_eq!(frame(&mut rx)["type"], "session_loaded");
         assert!(rx.try_recv().is_err(), "nothing to catch up on");
+    }
+}
+
+#[cfg(test)]
+mod coder_control_tests {
+    use super::{handle_client_message, mpsc, Arc, ClientMessage};
+    use crate::project_root_tests::test_state_with_worktrees_dir;
+
+    /// One job's control handles, kept on this side of the manager so a test can
+    /// see which job an order actually reached.
+    struct Handles {
+        cancel: tokio_util::sync::CancellationToken,
+        injections: mpsc::UnboundedReceiver<String>,
+        host: mpsc::UnboundedReceiver<blazer_core::protocol::HostMessage>,
+    }
+
+    async fn add_job(state: &Arc<crate::AppState>, id: &str, session_id: &str) -> Handles {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (injection_tx, injections) = mpsc::unbounded_channel::<String>();
+        let (host_tx, host) = mpsc::unbounded_channel();
+        let (progress_tx, _) = tokio::sync::broadcast::channel::<String>(8);
+        let job = crate::coder::CoderJob {
+            id: id.into(),
+            session_id: session_id.into(),
+            project_slug: None,
+            repo: "owner/repo".into(),
+            base_branch: "main".into(),
+            agent_branch: "blazer-auto-x".into(),
+            task: "do the thing".into(),
+            status: crate::coder::CoderJobStatus::Running,
+            created_at: chrono::Utc::now(),
+            pending_question: Some("¿Keep a Changelog?".into()),
+            progress_tx: Some(progress_tx),
+            cancel: Some(cancel.clone()),
+            injection_tx: Some(injection_tx),
+            host_tx: Some(host_tx),
+        };
+        state.coder_manager.jobs.write().await.insert(id.into(), job);
+        Handles {
+            cancel,
+            injections,
+            host,
+        }
+    }
+
+    async fn send(state: &Arc<crate::AppState>, message: ClientMessage) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tool_tx, _tool_rx) = mpsc::unbounded_channel();
+        let mut client_executes_tools = false;
+        handle_client_message(
+            state,
+            message,
+            &tx,
+            &mut client_executes_tools,
+            &tool_tx,
+            None,
+        )
+        .await
+        .expect("the order is handled");
+        // Nothing in these orders answers the socket; drain in case one does.
+        while rx.try_recv().is_ok() {}
+    }
+
+    async fn status(state: &Arc<crate::AppState>, id: &str) -> crate::coder::CoderJobStatus {
+        state
+            .coder_manager
+            .jobs
+            .read()
+            .await
+            .get(id)
+            .expect("the job is there")
+            .status
+            .clone()
+    }
+
+    /// 2026-11-30, §4.1 step 6: stop, clarify and answer all found the job by
+    /// `session_id`, `values().find(…)` — the first job of that session wins,
+    /// whatever the tab was looking at. Two jobs in one session is exactly what
+    /// a second launch in the same conversation is, and the order could land on
+    /// the other one. The order names the job now.
+    #[tokio::test]
+    async fn stopping_names_the_job_and_leaves_its_neighbour_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_worktrees_dir(dir.path()));
+        let first = add_job(&state, "job-a", "sess-1").await;
+        let second = add_job(&state, "job-b", "sess-1").await;
+
+        send(
+            &state,
+            ClientMessage::CancelCoderJob {
+                job_id: "job-b".into(),
+            },
+        )
+        .await;
+
+        assert!(second.cancel.is_cancelled(), "the job that was named stops");
+        assert!(!first.cancel.is_cancelled(), "and its neighbour keeps going");
+        assert_eq!(status(&state, "job-b").await, crate::coder::CoderJobStatus::Cancelled);
+        assert_eq!(status(&state, "job-a").await, crate::coder::CoderJobStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn a_clarification_reaches_the_job_it_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_worktrees_dir(dir.path()));
+        let mut first = add_job(&state, "job-a", "sess-1").await;
+        let mut second = add_job(&state, "job-b", "sess-1").await;
+
+        send(
+            &state,
+            ClientMessage::SteerCoderJob {
+                job_id: "job-b".into(),
+                text: "hazlo con tests antes".into(),
+            },
+        )
+        .await;
+
+        assert_eq!(second.injections.try_recv().unwrap(), "hazlo con tests antes");
+        assert!(
+            first.injections.try_recv().is_err(),
+            "the other job must not hear it"
+        );
+    }
+
+    /// An answer goes to the job that asked, and only that one stops waiting.
+    #[tokio::test]
+    async fn an_answer_reaches_the_job_that_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_worktrees_dir(dir.path()));
+        let mut first = add_job(&state, "job-a", "sess-1").await;
+        let mut second = add_job(&state, "job-b", "sess-1").await;
+
+        send(
+            &state,
+            ClientMessage::AnswerCoderQuestion {
+                job_id: "job-b".into(),
+                answer: "Keep a Changelog".into(),
+            },
+        )
+        .await;
+
+        match second.host.try_recv().unwrap() {
+            blazer_core::protocol::HostMessage::UserInputResponse(answer) => {
+                assert_eq!(answer, "Keep a Changelog")
+            }
+            other => panic!("the agent wanted an answer, got {other:?}"),
+        }
+        assert!(
+            first.host.try_recv().is_err(),
+            "the job that did not ask hears nothing"
+        );
+
+        let jobs = state.coder_manager.jobs.read().await;
+        assert_eq!(
+            jobs["job-b"].pending_question, None,
+            "answered is not waiting"
+        );
+        assert!(
+            jobs["job-a"].pending_question.is_some(),
+            "the job still waiting keeps its question"
+        );
     }
 }

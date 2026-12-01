@@ -29,6 +29,7 @@ import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnec
 import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
 import { artifactDisplayName } from '$lib/artifactLinks';
+import { coderAnswer, coderSteer, coderStop } from '$lib/coderControl';
 import { placeTurnArtifactsAtEnd } from '$lib/chat/reloadedTurns';
 import { ReloadGate } from '$lib/chat/reloadGate';
 import { StopGuard } from '$lib/chat/stopGuard';
@@ -535,16 +536,18 @@ export function sendRuntimeContext(content: string): void {
 
 // ── Coder job controls (stop / clarify / answer) ───────────────────────────
 
-/** Hard-stop a running coder job. Leaves the worktree on the server as-is. */
-export function cancelCoderJob(sessionId: string): void {
-  sendSocketMessage({ type: 'cancel_coder_job', session_id: sessionId });
+/** Hard-stop a running coder job, by job id. Leaves the worktree on the
+ *  server as-is. */
+export function cancelCoderJob(jobId: string): void {
+  sendSocketMessage(coderStop(jobId));
 }
 
 /** Send a clarification/pointer to a running job without stopping it. */
-export function steerCoderJob(sessionId: string, text: string): void {
-  if (!text.trim()) return;
+export function steerCoderJob(jobId: string, text: string): void {
+  const order = coderSteer(jobId, text);
+  if (!order) return;
   // The user typed this — queue it rather than lose it to a dead socket.
-  sendSocketMessage({ type: 'steer_coder_job', session_id: sessionId, text }, { queue: true });
+  sendSocketMessage(order, { queue: true });
 }
 
 /** Answer a question the agent asked (AskUserQuestion). */
@@ -570,13 +573,14 @@ export function answerAgentQuestion(sessionId: string, answer: string): void {
   );
 }
 
-export function answerCoderQuestion(sessionId: string, answer: string): void {
-  if (!answer.trim()) return;
-  sendSocketMessage({ type: 'answer_coder_question', session_id: sessionId, answer }, { queue: true });
+export function answerCoderQuestion(jobId: string, answer: string): void {
+  const order = coderAnswer(jobId, answer);
+  if (!order) return;
+  sendSocketMessage(order, { queue: true });
   // Answered is not waiting. The server forgets the question too (and so does
   // every other tab); left here, the box would keep saying "answer" and the
   // next thing typed would go out as another answer to nothing.
-  const job = app.coderJobs.find(j => j.session_id === sessionId);
+  const job = app.coderJobs.find(j => j.id === jobId);
   if (job) job.pendingQuestion = null;
 }
 

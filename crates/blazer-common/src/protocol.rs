@@ -236,20 +236,25 @@ pub enum ClientMessage {
         #[serde(default)]
         model: Option<String>,
     },
-    /// Cancel a running coder job.
+    /// Cancel a running coder job, by job id.
+    ///
+    /// It used to be the session id, and the server found the job with
+    /// `values().find(|j| j.session_id == …)`: with two jobs in one conversation
+    /// the order landed on whichever the map yielded first, not on the one the
+    /// tab was showing. A job id is unambiguous, and it is what the tab has.
     CancelCoderJob {
-        session_id: String,
+        job_id: String,
     },
     /// Send a clarification/pointer to a RUNNING coder job without stopping it.
     /// Injected as a user turn at the agent's next iteration boundary.
     SteerCoderJob {
-        session_id: String,
+        job_id: String,
         text: String,
     },
     /// Answer a question the coder agent asked (AskUserQuestion). Delivered to the
     /// agent as a UserInputResponse so it resumes from where it blocked.
     AnswerCoderQuestion {
-        session_id: String,
+        job_id: String,
         answer: String,
     },
 

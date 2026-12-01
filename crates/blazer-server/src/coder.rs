@@ -406,6 +406,25 @@ pub async fn launch_coder_job(
     Ok((job_id, progress_rx))
 }
 
+impl CoderManager {
+    /// The clone and the jail are ready: the job runs now.
+    ///
+    /// Returns whether the job is running, i.e. whether the pipeline may go on.
+    /// A job the person stopped while it was cloning stays stopped: it used to
+    /// be painted `Running` over `Cancelled` here, and the tab "resumed" a job
+    /// nobody wanted (2026-11-30, §4.1 step 6).
+    pub async fn mark_running(&self, job_id: &str) -> bool {
+        let mut jobs = self.jobs.write().await;
+        match jobs.get_mut(job_id) {
+            Some(job) if !matches!(job.status, CoderJobStatus::Cancelled) => {
+                job.status = CoderJobStatus::Running;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 async fn run_coder_job_pipeline(
     state: Arc<AppState>,
     session_id: String,
@@ -498,12 +517,11 @@ async fn run_coder_job_pipeline(
         .await
         .context("failed to set up auth/branch in the runner workspace")?;
 
-    // Mark as running
-    {
-        let mut w = state.coder_manager.jobs.write().await;
-        if let Some(j) = w.get_mut(&job_id) {
-            j.status = CoderJobStatus::Running;
-        }
+    // Mark as running — unless the person stopped it while it was cloning,
+    // in which case the job is over and no model turn is started for it.
+    if !state.coder_manager.mark_running(&job_id).await {
+        end_job_as_stopped(&state, &job_id, &progress_tx).await;
+        return Ok(());
     }
     if let Err(e) = state.coder_manager.persist_snapshot().await {
         warn!("failed to persist coder job {} running state: {e}", job_id);
@@ -833,24 +851,7 @@ async fn run_coder_job_pipeline(
     // commit, push, or open a PR. Mirrors the TUI: stop in place, work is on "its
     // disk".
     if cancel.is_cancelled() {
-        {
-            let mut w = state.coder_manager.jobs.write().await;
-            if let Some(j) = w.get_mut(&job_id) {
-                j.status = CoderJobStatus::Cancelled;
-                j.progress_tx = None;
-                // A job that is no longer running waits for nothing.
-                j.pending_question = None;
-            }
-        }
-        if let Err(e) = state.coder_manager.persist_snapshot().await {
-            warn!(
-                "failed to persist coder job {} cancelled state: {e}",
-                job_id
-            );
-        }
-        let _ = progress_tx.send(
-            "[stopped] Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir.".to_string(),
-        );
+        end_job_as_stopped(&state, &job_id, &progress_tx).await;
         info!(
             "Coder job {} stopped by user; runner workspace {} left intact",
             job_id, ws_id
@@ -923,6 +924,34 @@ async fn run_coder_job_pipeline(
         let _ = progress_tx.send(no_pr_message(commits_ahead));
     }
     Ok(())
+}
+
+/// The person pressed Stop: the job is over, and its worktree stays on disk
+/// exactly as the agent left it (no commit, no push, no PR) — ready for a later
+/// resume or redirect, like the TUI's stop in place.
+///
+/// Used both when the loop notices the cancel and when the stop arrives before
+/// the loop ever starts.
+async fn end_job_as_stopped(
+    state: &AppState,
+    job_id: &str,
+    progress_tx: &broadcast::Sender<String>,
+) {
+    {
+        let mut w = state.coder_manager.jobs.write().await;
+        if let Some(j) = w.get_mut(job_id) {
+            j.status = CoderJobStatus::Cancelled;
+            j.progress_tx = None;
+            // A job that is no longer running waits for nothing.
+            j.pending_question = None;
+        }
+    }
+    if let Err(e) = state.coder_manager.persist_snapshot().await {
+        warn!("failed to persist coder job {job_id} cancelled state: {e}");
+    }
+    let _ = progress_tx.send(
+        "[stopped] Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir.".to_string(),
+    );
 }
 
 /// What the pipeline does when the agent stops to ask.
@@ -1337,6 +1366,47 @@ mod tests {
         let result = manager.delete_job("job-run").await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Cancel"));
+    }
+
+    /// 2026-11-30, §4.1 step 6: pressing Stop while the job was cloning painted
+    /// `Cancelled`, and the pipeline painted `Running` over it a moment later.
+    /// The job flickered between the two and the tab "resumed" a job nobody
+    /// wanted. A stopped job stays stopped, and the pipeline stops with it.
+    #[tokio::test]
+    async fn a_job_stopped_while_it_cloned_does_not_go_back_to_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CoderManager::new(dir.path().join("coder_jobs").join("index.json"));
+        let (tx, _rx) = broadcast::channel::<String>(8);
+        let mut job = sample_job(tx);
+        job.status = CoderJobStatus::Cancelled;
+        manager.jobs.write().await.insert("job-1".into(), job);
+
+        let may_run = manager.mark_running("job-1").await;
+
+        assert!(!may_run, "the pipeline must not run a job that was stopped");
+        assert_eq!(
+            manager.jobs.read().await["job-1"].status,
+            CoderJobStatus::Cancelled,
+            "and the job keeps saying it is stopped"
+        );
+    }
+
+    /// The same call on a job nobody stopped is the ordinary "running" it has
+    /// always been.
+    #[tokio::test]
+    async fn a_job_nobody_stopped_goes_on_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CoderManager::new(dir.path().join("coder_jobs").join("index.json"));
+        let (tx, _rx) = broadcast::channel::<String>(8);
+        let mut job = sample_job(tx);
+        job.status = CoderJobStatus::Cloning;
+        manager.jobs.write().await.insert("job-1".into(), job);
+
+        assert!(manager.mark_running("job-1").await);
+        assert_eq!(
+            manager.jobs.read().await["job-1"].status,
+            CoderJobStatus::Running
+        );
     }
 }
 
