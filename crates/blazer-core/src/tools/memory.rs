@@ -60,8 +60,11 @@ fn ensure_memory_path_allowed(path: &str, manifest: Option<&str>) -> Result<()> 
                 return Ok(());
             }
         }
-        // Also allow the project's own .blazer memory dir.
+        // Also allow the project's own .blazer memory dir, and the old
+        // `<repo>/memory/` the index advertises as legacy: an entry that cannot
+        // be opened is worse than no entry.
         roots.push(root.join(".blazer"));
+        roots.push(root.join("memory"));
     }
 
     if roots.iter().any(|r| target.starts_with(&norm(r))) {
@@ -161,23 +164,46 @@ pub fn remote_memory_from_manifest(manifest: Option<&str>) -> Option<RemoteMemor
     Some(RemoteMemory { base_url, scopes })
 }
 
-/// Where the memory TOOL reads and writes for a given local scope.
+/// Where a project's notes live: the same folder `workspace` names.
 ///
-///   * User    → `~/.blazer/`
-///   * Project → `<project_root>/memory/`
-///   * Local   → `<project_root>/.blazer/`
+/// Decided by Javiju on 2026-11-30: **a project's memory lives in `~/.blazer`,
+/// never inside the repository.** Until then `project` wrote `<repo>/memory/`,
+/// so an agent's notes ended up in git unless somebody ignored them, and the
+/// project had two homes that never spoke (`workspace` in
+/// `~/.blazer/workspaces/<project>/memory/`, `project` in the repo).
 ///
-/// Project memory used to be the project root itself. It is a subdirectory now,
-/// for two reasons. Saved memories sat loose among the project's own files, next
-/// to `AGENTS.md` and `assets/` and `.blazer/`, with nothing marking them as a
-/// separate kind of thing; and the server's memory API reads
-/// `<project_root>/memory/`, so everything an agent saved to a project was
-/// invisible from the UI — the panel read an empty directory every time.
+/// The manifest's `workspace` wins when it is there: the alias has to be the
+/// same folder, not a second one derived beside it. Without it — a local
+/// runtime that only knows its project root — the folder is derived from the
+/// root exactly as the TUI derives it (`blazer_workspaces_dir` plus
+/// `workspace_id_from_path`), so both names still land in the same place.
+fn project_memory_dir(
+    workspace: Option<&Path>,
+    project_root: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(workspace) = workspace {
+        return Ok(workspace.to_path_buf());
+    }
+    project_root
+        .map(|root| {
+            crate::blazer_workspaces_dir()
+                .join(crate::workspace_id_from_path(root))
+                .join("memory")
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("project memory dir not available: no workspace and no project_root")
+        })
+}
+
+/// Where the memory TOOL reads and writes for a local scope that is not
+/// `project` (see [`project_memory_dir`]).
+///
+///   * User  → `~/.blazer/`
+///   * Local → `<project_root>/.blazer/`
 ///
 /// This does NOT move where instruction files are found. The loader in
 /// `blazer-common/src/agentsmd.rs` computes its own project root and scans it
-/// for `AGENTS.md`/`CLAUDE.md` directly; it never calls this function. Those
-/// stay at the root, which is their convention, and saved memory moves below.
+/// for `AGENTS.md`/`CLAUDE.md` directly; it never calls this function.
 fn local_scope_dir(scope: &str, project_root: Option<&Path>) -> Result<PathBuf> {
     match scope {
         "user" => {
@@ -187,9 +213,6 @@ fn local_scope_dir(scope: &str, project_root: Option<&Path>) -> Result<PathBuf> 
                 .ok_or_else(|| anyhow::anyhow!("user memory dir not available: HOME unset"))?;
             Ok(home.join(".blazer"))
         }
-        "project" => project_root
-            .map(|root| root.join("memory"))
-            .ok_or_else(|| anyhow::anyhow!("project memory dir not available: no project_root")),
         "local" => project_root
             .map(|root| root.join(".blazer"))
             .ok_or_else(|| anyhow::anyhow!("local memory dir not available: no project_root")),
@@ -212,7 +235,9 @@ pub(crate) fn resolve_scope_dir(scope: &str, manifest: Option<&str>) -> Result<P
         //
         // Saying which scope to use instead costs one line and turns a confident
         // wrong answer into a correction the model can act on.
-        "user" | "project" | "local" => {
+        // `project` is the older name of `workspace`: same folder, always.
+        "project" => project_memory_dir(ws.as_deref(), project_root.as_deref()),
+        "user" | "local" => {
             if project_root.is_none() && has_remote_scopes(manifest) {
                 bail!(
                     "scope '{scope}' does not exist on this surface — it is a local-runtime \
@@ -253,6 +278,20 @@ struct FileEntry {
 struct ScopeIndex {
     dir: String,
     files: Vec<FileEntry>,
+    /// Set only on the old `<repo>/memory/` entry, to say what it is and what
+    /// to do about it. Everywhere else it is absent from the JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+impl ScopeIndex {
+    fn of(dir: &Path, files: Vec<FileEntry>) -> Self {
+        Self {
+            dir: dir.display().to_string(),
+            files,
+            note: None,
+        }
+    }
 }
 
 fn index_directory(dir: &Path) -> Vec<FileEntry> {
@@ -358,6 +397,35 @@ fn index_project_config_files(project_root: &Path) -> Vec<FileEntry> {
     .collect()
 }
 
+/// The `<project_root>/memory/` folder `project` wrote into until 30-11, as an
+/// index entry of its own.
+///
+/// Notes there are **not** deleted or moved automatically — the decision was
+/// that the index shows them marked as old and inside the repo, so the agent
+/// can read one and save it again in `project` if it is worth keeping.
+fn legacy_project_memory_index(
+    project_root: Option<&Path>,
+    workspace: Option<&Path>,
+) -> Option<(String, ScopeIndex)> {
+    let legacy = project_root?.join("memory");
+    if workspace.is_some_and(|workspace| workspace == legacy.as_path()) {
+        return None;
+    }
+    let files = index_directory(&legacy);
+    if files.is_empty() {
+        return None;
+    }
+    let mut index = ScopeIndex::of(&legacy, files);
+    index.note = Some(
+        "Old project memory: notes the `project` scope used to write inside the repository. \
+         Nothing is written here any more — `project` is another name for `workspace` and \
+         lives under ~/.blazer. Read a note with memory_read and save it again with \
+         memory_save in `project` to keep it; nothing here is deleted or moved automatically."
+            .to_string(),
+    );
+    Some(("project_legacy".to_string(), index))
+}
+
 pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String> {
     let scope = args.get("scope").and_then(|s| s.as_str()).unwrap_or("all");
 
@@ -368,12 +436,12 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
 
     let build_scope = |dir: Option<PathBuf>| -> Option<ScopeIndex> {
         let dir = dir?;
-        let files = index_directory(&dir);
-        Some(ScopeIndex {
-            dir: dir.display().to_string(),
-            files,
-        })
+        Some(ScopeIndex::of(&dir, index_directory(&dir)))
     };
+
+    // Computed before the match: the arms below take `project_root` and
+    // `ws_dir` by value.
+    let legacy = legacy_project_memory_index(project_root.as_deref(), ws_dir.as_deref());
 
     // Helper to fetch remote index for a scope
     let _fetch_remote_index = |scope: &str| -> Option<serde_json::Value> {
@@ -410,12 +478,12 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
                 if !config_files.is_empty() {
                     result.insert(
                         "project_config".into(),
-                        serde_json::to_value(ScopeIndex {
-                            dir: root.display().to_string(),
-                            files: config_files,
-                        })?,
+                        serde_json::to_value(ScopeIndex::of(&root, config_files))?,
                     );
                 }
+            }
+            if let Some((key, index)) = &legacy {
+                result.insert(key.clone(), serde_json::to_value(index)?);
             }
         }
         "workspace" => {
@@ -445,18 +513,21 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
                 let config_files = index_project_config_files(&root);
                 result.insert(
                     "project_config".into(),
-                    serde_json::to_value(ScopeIndex {
-                        dir: root.display().to_string(),
-                        files: config_files,
-                    })?,
+                    serde_json::to_value(ScopeIndex::of(&root, config_files))?,
                 );
             }
         }
         "user" | "project" | "local" => {
-            if let Ok(dir) = local_scope_dir(scope, project_root.as_deref()) {
-                if let Some(idx) = build_scope(Some(dir)) {
-                    result.insert(scope.to_string(), serde_json::to_value(idx)?);
-                }
+            let dir = if scope == "project" {
+                project_memory_dir(ws_dir.as_deref(), project_root.as_deref()).ok()
+            } else {
+                local_scope_dir(scope, project_root.as_deref()).ok()
+            };
+            if let Some(idx) = build_scope(dir) {
+                result.insert(scope.to_string(), serde_json::to_value(idx)?);
+            }
+            if let Some((key, index)) = &legacy {
+                result.insert(key.clone(), serde_json::to_value(index)?);
             }
         }
         other => bail!(
@@ -997,12 +1068,19 @@ mod tests {
         assert!(index.contains("User Prefs"));
     }
 
+    /// Decided by Javiju on 30-11: a project's memory lives in `~/.blazer`,
+    /// never inside the repository. `project` is the old name of the same
+    /// thing, so it writes where the design says — and git never sees a note.
     #[tokio::test]
-    async fn memory_save_writes_to_project_scope() {
-        let dir = TempDir::new().unwrap();
-        let project_root = dir.path().join("project");
+    async fn memory_save_writes_project_notes_in_blazer_home_not_in_the_repo() {
+        let blazer_home = crate::test_support::blazer_home_guard();
+        let repo = TempDir::new().unwrap();
+        let project_root = repo.path().join("project");
         fs::create_dir_all(&project_root).unwrap();
 
+        // A local runtime that only knows its project root: no `workspace` in
+        // the manifest, so the folder is derived from the root exactly as the
+        // TUI derives it.
         let manifest = serde_json::json!({
             "memory": { "project_root": project_root.display().to_string() }
         })
@@ -1017,19 +1095,137 @@ mod tests {
             .await
             .expect("memory_save project should succeed");
 
-        // Under `memory/`, not loose in the project root. Saved memories belong
-        // beside the project's other machinery, and the server's memory API
-        // reads exactly this path — while it was the root, everything an agent
-        // saved to a project was invisible from the UI.
-        let written = project_root.join("memory").join("conventions.md");
-        assert!(written.is_file(), "expected {}", written.display());
+        let written = blazer_home
+            .path()
+            .join("workspaces")
+            .join(crate::workspace_id_from_path(&project_root))
+            .join("memory")
+            .join("conventions.md");
         assert!(
-            !project_root.join("conventions.md").exists(),
-            "project memory must not be written loose in the project root"
+            written.is_file(),
+            "expected {} — answer was: {msg}",
+            written.display()
+        );
+        assert!(
+            !project_root.join("memory").exists(),
+            "nothing new may be written inside the repository: {}",
+            project_root.join("memory").display()
         );
         let body = fs::read_to_string(&written).unwrap();
         assert!(body.contains("Use tabs."));
         assert!(msg.contains("[project]"));
+    }
+
+    /// The alias bit: when the manifest names the workspace folder, `project`
+    /// is that same folder — not a second one derived beside it.
+    #[tokio::test]
+    async fn project_is_another_name_for_workspace_when_the_manifest_has_one() {
+        let dir = TempDir::new().unwrap();
+        let project_root = dir.path().join("project");
+        let workspace_memory = dir.path().join("blazer-home/workspaces/x/memory");
+        fs::create_dir_all(&project_root).unwrap();
+
+        let manifest = serde_json::json!({
+            "memory": {
+                "workspace": workspace_memory.display().to_string(),
+                "project_root": project_root.display().to_string(),
+            }
+        })
+        .to_string();
+
+        memory_save(
+            &serde_json::json!({
+                "scope": "project",
+                "path": "alias.md",
+                "content": "# Alias\n\nMisma carpeta.\n",
+            }),
+            Some(&manifest),
+        )
+        .await
+        .expect("memory_save project should succeed");
+
+        assert!(
+            workspace_memory.join("alias.md").is_file(),
+            "project must land in the manifest's workspace folder"
+        );
+        assert!(!project_root.join("memory").exists());
+    }
+
+    /// What an old `<repo>/memory/` gets: an index entry marked as old, so the
+    /// agent can read it and save it again in `project`. Nothing deletes or
+    /// moves it on its own.
+    #[tokio::test]
+    async fn memory_index_shows_old_project_memory_marked_as_legacy() {
+        let _blazer_home = crate::test_support::blazer_home_guard();
+        let repo = TempDir::new().unwrap();
+        let project_root = repo.path().join("project");
+        fs::create_dir_all(project_root.join("memory")).unwrap();
+        fs::write(
+            project_root.join("memory").join("vieja.md"),
+            "# Nota vieja\n\nDentro del repo.\n",
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "memory": { "project_root": project_root.display().to_string() }
+        })
+        .to_string();
+
+        let out = memory_index(&serde_json::json!({ "scope": "all" }), Some(&manifest))
+            .await
+            .expect("memory_index should succeed");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        let legacy = v
+            .get("project_legacy")
+            .expect("the old folder has its own entry");
+        let note = legacy["note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("Old project memory"),
+            "the entry has to say it is old: {note}"
+        );
+        assert!(
+            note.contains("repository"),
+            "and that it is inside the repo: {note}"
+        );
+        assert!(
+            note.contains("memory_read") && note.contains("memory_save"),
+            "and how to carry a note out of it: {note}"
+        );
+        let listed = legacy["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .any(|file| {
+                file["path"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .ends_with("vieja.md")
+            });
+        assert!(listed, "the old note must appear in the index: {out}");
+    }
+
+    /// And it has to be readable: the marker is useless if `memory_read`
+    /// refuses the path it just advertised.
+    #[tokio::test]
+    async fn memory_read_can_open_an_old_note_inside_the_repo() {
+        let dir = TempDir::new().unwrap();
+        let project_root = dir.path().join("project");
+        fs::create_dir_all(project_root.join("memory")).unwrap();
+        let old = project_root.join("memory").join("vieja.md");
+        fs::write(&old, "# Nota vieja\n\nDentro del repo.\n").unwrap();
+        let manifest = serde_json::json!({
+            "memory": { "project_root": project_root.display().to_string() }
+        })
+        .to_string();
+
+        let text = memory_read(
+            &serde_json::json!({ "path": old.display().to_string() }),
+            Some(&manifest),
+        )
+        .await
+        .expect("an index entry that cannot be opened is worse than none");
+
+        assert!(text.contains("Dentro del repo."));
     }
 
     #[tokio::test]
@@ -1204,8 +1400,9 @@ mod project_scope_tests {
         // The live failure, 2026-08-16: asked what was in the project's memory,
         // the agent called scope `project` — the reasonable guess — got an empty
         // index, and told the user with total confidence that nothing was saved.
-        // The memory was in `workspace` the whole time. An empty result and a
-        // wrong scope must not look the same.
+        // The memory was in `workspace` the whole time. Since 30-11 `project`
+        // IS `workspace`, so that guess now lands in the right folder; the two
+        // names that still mean nothing on a server say so.
         let manifest = serde_json::json!({
             "memory": {
                 "dirs": {
@@ -1217,7 +1414,13 @@ mod project_scope_tests {
         })
         .to_string();
 
-        for scope in ["project", "user", "local"] {
+        assert_eq!(
+            resolve_scope_dir("project", Some(&manifest)).unwrap(),
+            Path::new("/opt/blazer/data/projects/power-amp/memory"),
+            "`project` is another name for `workspace`, on every surface"
+        );
+
+        for scope in ["user", "local"] {
             let error = resolve_scope_dir(scope, Some(&manifest))
                 .expect_err("a local scope does not exist on a server surface");
             let message = error.to_string();
@@ -1237,27 +1440,36 @@ mod project_scope_tests {
 
     #[test]
     fn a_local_surface_keeps_its_local_scopes() {
-        // The regression guard: the TUI in direct mode has no workspace/platform/
-        // global dirs, and `project` is exactly right there.
+        // The TUI in direct mode has no workspace/platform/global dirs, so the
+        // folder is derived from the project root — and it is the same folder
+        // the TUI advertises as `workspace`.
+        let root = Path::new("/home/u/code/thing");
         let manifest = serde_json::json!({
-            "memory": { "dirs": { "project_root": "/home/u/code/thing" } }
+            "memory": { "dirs": { "project_root": root.display().to_string() } }
         })
         .to_string();
         assert_eq!(
             resolve_scope_dir("project", Some(&manifest)).unwrap(),
-            std::path::Path::new("/home/u/code/thing/memory")
+            project_memory_dir(None, Some(root)).unwrap()
         );
     }
 
     #[test]
-    fn project_memory_lives_in_its_own_subdirectory() {
-        // Not the project root. Saved memories belong beside the project's other
-        // machinery — assets/, .blazer/ — rather than loose among its files, and
-        // the server's memory API reads exactly this path.
+    fn project_memory_lives_in_blazer_home_not_in_the_repo() {
+        // Decided 30-11: never inside the repository, where git would see it,
+        // and where the design already had the same notes under `workspace`.
         let root = Path::new("/tmp/p/projects/amp");
+        let dir = project_memory_dir(None, Some(root)).unwrap();
         assert_eq!(
-            local_scope_dir("project", Some(root)).unwrap(),
-            root.join("memory")
+            dir,
+            crate::blazer_workspaces_dir()
+                .join(crate::workspace_id_from_path(root))
+                .join("memory")
+        );
+        assert!(
+            !dir.starts_with(root),
+            "project memory must not live inside the project: {}",
+            dir.display()
         );
     }
 
@@ -1272,12 +1484,13 @@ mod project_scope_tests {
         );
         assert_ne!(
             local_scope_dir("local", Some(root)).unwrap(),
-            local_scope_dir("project", Some(root)).unwrap()
+            project_memory_dir(None, Some(root)).unwrap()
         );
     }
 
     #[test]
     fn a_project_scope_without_a_project_is_an_error_not_a_guess() {
-        assert!(local_scope_dir("project", None).is_err());
+        assert!(project_memory_dir(None, None).is_err());
+        assert!(local_scope_dir("project", None).is_err(), "never a repo path");
     }
 }

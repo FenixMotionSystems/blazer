@@ -2974,7 +2974,7 @@ impl ToolType {
                             "local",
                             "project_config"
                         ],
-                        "description": "Which memory scope to index. ONLY ONE FAMILY EXISTS PER RUNTIME — check host_capabilities.memory.dirs to see which, and do not guess. Server-managed surfaces (web, remote): workspace | platform | global, where 'workspace' IS this session's project memory when the session belongs to a project. Local surfaces (TUI direct, FenixPad): user (~/.blazer/), project (<root>/memory/), local (<root>/.blazer/). Note the trap: on a server surface the project's memory is 'workspace', NOT 'project' — 'project' is the local-runtime name and indexes nothing there. Use 'project_config' for AGENTS.md/CLAUDE.md only. Defaults to 'all', which covers whichever family this runtime has."
+                        "description": "Which memory scope to index. ONLY ONE FAMILY EXISTS PER RUNTIME — check host_capabilities.memory.dirs to see which, and do not guess. Server-managed surfaces (web, remote): workspace | platform | global, where 'workspace' IS this session's project memory when the session belongs to a project. Local surfaces (TUI direct, FenixPad): project (~/.blazer/workspaces/<project>/memory/, the same folder 'workspace' names), platform (~/.blazer/memory/platform/<surface>/), global (~/.blazer/memory/), user (~/.blazer/) and local (<root>/.blazer/). Notes an older 'project' scope left in <root>/memory/ come back under 'project_legacy', marked as old and inside the repo; nothing moves them for you. Use 'project_config' for AGENTS.md/CLAUDE.md only. Defaults to 'all', which covers whichever family this runtime has."
                     }
                 },
                 "required": []
@@ -3008,7 +3008,7 @@ impl ToolType {
                             "project",
                             "local"
                         ],
-                        "description": "Memory scope. Server-writable: workspace (this project on this host), platform (this Blazer install), global (cross-surface). Local (filesystem): user (~/.blazer/, per-user across projects), project (<project_root>/memory/, checked into the repo), local (<project_root>/.blazer/, machine-local overrides). The loader auto-picks up AGENTS.md/CLAUDE.md from user/project/local dirs."
+                        "description": "Memory scope. Three levels, each with one home on this machine: project (~/.blazer/workspaces/<project>/memory/) holds this project's notes, platform (~/.blazer/memory/platform/<surface>/) this instalment's preferences, global (~/.blazer/memory/) the notes that belong to every project. A project's memory is never inside the repository. `project` is another name for `workspace`, the name a server-managed session uses for the same level: on a local runtime both read and write the same folder. Notes move between levels with the tools, not by hand: memory_index lists what is where, memory_read opens a note, memory_save writes it in the scope you want. Also here: user (~/.blazer/, beside the global notes) and local (<project_root>/.blazer/, machine-local overrides). The loader reads AGENTS.md/CLAUDE.md from the project root, ~/.blazer/ and <project_root>/.blazer/ on its own; those are instructions, not notes."
                     },
                     "path": {
                         "type": "string",
@@ -4669,13 +4669,14 @@ mod tests {
     /// in scratch/. The model cannot learn that from a result it has not seen
     /// yet, so the description has to say it, and say that other tools count
     /// from the workspace root.
-    /// The text the model reads said two things `memory_save` does not do: it
-    /// put the `project` scope at the repo root (it writes `<repo>/memory/`)
-    /// and it offered subpaths as if they were as visible as a root file. The
-    /// loader reads the root of each memory folder only, so a note filed under
-    /// a subfolder never reaches the prompt's index (informe of 30-11, A5).
+    /// The text the model reads has to say the truth about the scopes
+    /// (30-11, A5): a project's notes live in `~/.blazer`, never inside the
+    /// repository; `project` and `workspace` are the same folder on a local
+    /// runtime; and notes move between levels with the memory tools. It also
+    /// has to say that the prompt's index only lists the root of each folder,
+    /// so a subpath is not silently invisible.
     #[test]
-    fn memory_save_says_where_project_notes_land_and_what_the_index_lists() {
+    fn memory_save_says_where_each_scope_lives_and_how_notes_move() {
         let schema = ToolType::MemorySave.parameters_schema();
         let scope = schema["properties"]["scope"]["description"]
             .as_str()
@@ -4684,13 +4685,23 @@ mod tests {
             .as_str()
             .expect("a path description");
 
+        for needle in [
+            // Where each of the three lives.
+            "global (~/.blazer/memory/",
+            "platform (~/.blazer/memory/platform/",
+            "project (~/.blazer/workspaces/",
+            // Never inside the repo, and never the repo root.
+            "never inside the repository",
+            // The alias, in the terms a model may use.
+            "another name for `workspace`",
+            // And what it can do about notes that are in the wrong level.
+            "memory_read",
+        ] {
+            assert!(scope.contains(needle), "scope text lacks {needle:?}: {scope}");
+        }
         assert!(
-            scope.contains("project (<project_root>/memory/,"),
-            "the project scope must name the folder it writes: {scope}"
-        );
-        assert!(
-            !scope.contains("project (<project_root>/,"),
-            "the project scope still points at the repo root: {scope}"
+            !scope.contains("<project_root>/memory/") && !scope.contains("<project_root>/,"),
+            "no scope may point inside the repository any more: {scope}"
         );
         assert!(
             path.contains("root of each memory folder") && path.contains("subfolder"),
