@@ -775,12 +775,6 @@ impl App {
             );
             return true;
         }
-        if model.is_empty() {
-            modal.error = Some(
-                i18n::t_simple(&self.lang, "provider-custom-validation-model-required").to_string(),
-            );
-            return true;
-        }
         if auth == ProviderCustomAuth::Inline && api_key.is_empty() {
             modal.error = Some(
                 i18n::t_simple(&self.lang, "provider-custom-validation-inline-key-required")
@@ -795,19 +789,24 @@ impl App {
             return true;
         }
 
+        // The model field is optional: an empty one means "save the provider,
+        // pick its model later". The plan below carries `None` for it — never
+        // `Some("")`, which used to reach `client.toml` as an empty model.
+        let save = custom_provider_save(
+            &provider_id,
+            &label,
+            &base_url,
+            &model,
+            &provider_kind,
+            (auth == ProviderCustomAuth::Env).then_some(api_key_env.as_str()),
+        );
+
         // Direct mode: no server to send it to. The provider goes to the local
         // providers.json, its key to the credential store, and it becomes the
         // active provider — the same three things picking a catalogue entry
         // and typing its key does.
         if direct {
-            let mut entry = direct_custom_provider_entry(
-                &provider_id,
-                &label,
-                &base_url,
-                &model,
-                &provider_kind,
-                (auth == ProviderCustomAuth::Env).then_some(api_key_env.as_str()),
-            );
+            let mut entry = save.entry.clone();
             // A re-save replaces the whole entry. Keep the provider's image
             // ceiling (which this form does not expose) instead of silently
             // dropping it back to the default.
@@ -843,12 +842,14 @@ impl App {
             // api_format=responses and OPENCODE_API_KEY and answered 400.
             let saved = saved.and_then(|()| {
                 let env = (auth == ProviderCustomAuth::Env).then(|| api_key_env.clone());
-                let model = model.clone();
+                // Cleared, not blanked: a provider saved without a model must
+                // not leave the previous endpoint's model in `client.toml`.
+                let model = save.model.clone();
                 self.update_client_connection(|connection| {
                     connection.api_format = None;
                     connection.api_key = None;
                     connection.api_key_env = env;
-                    connection.model = Some(model);
+                    connection.model = model;
                     connection.model_name = None;
                 })
                 .map(|_| ())
@@ -857,10 +858,19 @@ impl App {
                 Ok(()) => {
                     self.close_modal();
                     self.handle_command(&format!("/provider {provider_id}"));
+                    let key = if save.model.is_some() {
+                        "provider-custom-added-activated"
+                    } else {
+                        "provider-custom-added-no-model"
+                    };
                     self.push_system_message(i18n::t(
                         &self.lang,
-                        "provider-custom-added-activated",
-                        &[("id", &provider_id), ("url", &base_url), ("model", &model)],
+                        key,
+                        &[
+                            ("id", &provider_id),
+                            ("url", &base_url),
+                            ("model", &save.model.clone().unwrap_or_default()),
+                        ],
                     ));
                 }
                 Err(error) => {
@@ -872,22 +882,14 @@ impl App {
             return true;
         }
 
-        let step = ApiKeyStep {
-            provider_id: provider_id.clone(),
-            label: if label.is_empty() {
-                provider_id.clone()
-            } else {
-                label
-            },
-            api_key_env: (auth == ProviderCustomAuth::Env).then_some(api_key_env),
-            provider_kind: Some(provider_kind),
-            base_url: Some(base_url.clone()),
-            model_name: Some(model.clone()),
-            source: ProviderPickerSource::ServerAddable,
-            input: String::new(),
-            cursor: 0,
-            show_key: false,
-        };
+        let step = custom_provider_api_key_step(
+            &provider_id,
+            label,
+            base_url.clone(),
+            provider_kind,
+            &save,
+            (auth == ProviderCustomAuth::Env).then_some(api_key_env),
+        );
         let api_key_for_request = if auth == ProviderCustomAuth::Inline {
             api_key.as_str()
         } else {
@@ -898,7 +900,14 @@ impl App {
         let key = api_key_for_request.to_string();
         let added_id = provider_id.clone();
         let added_base = base_url.clone();
-        let added_model = model.clone();
+        let added_model = save.model.clone().unwrap_or_default();
+        // "Added and activated" is false without a model: the server keeps the
+        // model-less provider out of its active slot on purpose.
+        let added_key = if save.model.is_some() {
+            "provider-custom-added-activated"
+        } else {
+            "provider-custom-added-no-model"
+        };
         self.spawn_selector(async move {
             match Self::add_server_provider(&server_url, &step, &key).await {
                 Ok(()) => {
@@ -909,7 +918,7 @@ impl App {
                         close_modal: true,
                         message: i18n::t(
                             &lang,
-                            "provider-custom-added-activated",
+                            added_key,
                             &[
                                 ("id", &added_id),
                                 ("url", &added_base),
@@ -1313,14 +1322,87 @@ impl App {
     }
 }
 
-/// The local entry a custom provider becomes in direct mode. The key never
-/// goes in here: `providers.json` is plain config, the key goes to the
-/// credential store (or stays in the named env var).
-pub(super) fn direct_custom_provider_entry(
+/// What the custom-provider form decided, before anything is written.
+///
+/// `model` is the form's field reduced to what a save can carry: `None` when
+/// it was left blank, which is allowed — the provider is saved anyway and its
+/// model is picked later (`/provider` lists it; `/model` then asks the
+/// endpoint). Never `Some("")`: an empty model reached `client.toml` as a model
+/// literally named "".
+pub(super) struct CustomProviderSave {
+    /// The `providers.json` entry, for direct mode.
+    pub entry: blazer_common::llm::DirectProviderCatalogEntry,
+    /// The model the save carries, if the form named one.
+    pub model: Option<String>,
+}
+
+/// The one reading of the custom form both modes agree on.
+pub(super) fn custom_provider_save(
     id: &str,
     label: &str,
     base_url: &str,
     model: &str,
+    provider_kind: &str,
+    api_key_env: Option<&str>,
+) -> CustomProviderSave {
+    let model = model
+        .trim()
+        .to_string();
+    let model = (!model.is_empty()).then_some(model);
+    CustomProviderSave {
+        entry: direct_custom_provider_entry(
+            id,
+            label,
+            base_url,
+            model.as_deref(),
+            provider_kind,
+            api_key_env,
+        ),
+        model,
+    }
+}
+
+/// The step the server-mode save walks: `model_name` is `None` when the form
+/// left the model blank, so `add-provider` goes out without a `modelName` and
+/// the server asks the provider for its own list (`needs_manual_model` when it
+/// has no `/models` endpoint).
+pub(super) fn custom_provider_api_key_step(
+    provider_id: &str,
+    label: String,
+    base_url: String,
+    provider_kind: String,
+    save: &CustomProviderSave,
+    api_key_env: Option<String>,
+) -> ApiKeyStep {
+    ApiKeyStep {
+        provider_id: provider_id.to_string(),
+        label: if label.is_empty() {
+            provider_id.to_string()
+        } else {
+            label
+        },
+        api_key_env,
+        provider_kind: Some(provider_kind),
+        base_url: Some(base_url),
+        model_name: save.model.clone(),
+        source: ProviderPickerSource::ServerAddable,
+        input: String::new(),
+        cursor: 0,
+        show_key: false,
+    }
+}
+
+/// The local entry a custom provider becomes in direct mode. The key never
+/// goes in here: `providers.json` is plain config, the key goes to the
+/// credential store (or stays in the named env var).
+///
+/// `model: None` is a provider saved empty: no default model and no list, so
+/// nothing is invented for it and its `/models` list is what fills it later.
+pub(super) fn direct_custom_provider_entry(
+    id: &str,
+    label: &str,
+    base_url: &str,
+    model: Option<&str>,
     provider_kind: &str,
     api_key_env: Option<&str>,
 ) -> blazer_common::llm::DirectProviderCatalogEntry {
@@ -1328,8 +1410,8 @@ pub(super) fn direct_custom_provider_entry(
         id: id.to_string(),
         label: (!label.is_empty()).then(|| label.to_string()),
         base_url: base_url.to_string(),
-        default_model: Some(model.to_string()),
-        models: vec![model.to_string()],
+        default_model: model.map(str::to_string),
+        models: model.map(|model| vec![model.to_string()]).unwrap_or_default(),
         api_key_env: api_key_env.map(str::to_string),
         provider: Some(provider_kind.to_string()),
         source: Some(
@@ -1388,7 +1470,7 @@ mod tests {
             "primalabs",
             "PrimaLabs",
             "https://api.primalabs.ai/v1",
-            "primalabs-ai/MiMo-V2.6-Pro-RL",
+            Some("primalabs-ai/MiMo-V2.6-Pro-RL"),
             "openai_compat",
             None,
         );
@@ -1413,13 +1495,165 @@ mod tests {
             "llama",
             "",
             "http://localhost:8080/v1",
-            "q",
+            Some("q"),
             "openai_compat",
             Some("LLAMA_KEY"),
         );
         assert_eq!(local.source.as_deref(), Some("local"));
         assert_eq!(local.label, None);
         assert_eq!(local.api_key_env.as_deref(), Some("LLAMA_KEY"));
+    }
+
+    /// Javiju, 2026-12: a provider had to come with a model. The endpoint is
+    /// knowable before its `/models` list is, so the form now saves a provider
+    /// with no model and the model is picked later. The save carries `None` for
+    /// it — never `Some("")`, which reached `client.toml` as an empty model.
+    #[test]
+    fn the_custom_form_saves_a_provider_with_no_model_and_carries_none() {
+        let save = custom_provider_save(
+            "fresh",
+            "Fresh",
+            "http://192.168.1.50:8081/v1",
+            "",
+            "openai_compat",
+            None,
+        );
+
+        assert_eq!(save.model, None, "no model, not an empty model");
+        assert_eq!(save.entry.id, "fresh");
+        assert_eq!(save.entry.base_url, "http://192.168.1.50:8081/v1");
+        assert_eq!(save.entry.default_model, None, "nothing to default to");
+        assert!(
+            save.entry.models.is_empty(),
+            "an empty form must not write a list holding one empty id: {:?}",
+            save.entry.models
+        );
+
+        // The same form with a model keeps behaving as it did.
+        let named = custom_provider_save(
+            "fresh",
+            "Fresh",
+            "http://192.168.1.50:8081/v1",
+            "  qwen3.6-35b ",
+            "openai_compat",
+            None,
+        );
+        assert_eq!(named.model.as_deref(), Some("qwen3.6-35b"));
+        assert_eq!(named.entry.default_model.as_deref(), Some("qwen3.6-35b"));
+        assert_eq!(named.entry.models, vec!["qwen3.6-35b".to_string()]);
+    }
+
+    /// Server mode: `add_server_provider` drops an empty `modelName`, so the
+    /// step is what has to carry `None` — that is what makes the server ask
+    /// the provider for its list.
+    #[test]
+    fn the_server_save_sends_no_model_name_when_the_form_left_it_empty() {
+        let save = custom_provider_save(
+            "fresh",
+            "Fresh",
+            "http://192.168.1.50:8081/v1",
+            "",
+            "openai_compat",
+            None,
+        );
+        let step = custom_provider_api_key_step(
+            "fresh",
+            "Fresh".into(),
+            "http://192.168.1.50:8081/v1".into(),
+            "openai_compat".into(),
+            &save,
+            None,
+        );
+        assert_eq!(step.model_name, None);
+        assert_eq!(
+            step.base_url.as_deref(),
+            Some("http://192.168.1.50:8081/v1")
+        );
+        assert!(matches!(
+            step.source,
+            ProviderPickerSource::ServerAddable
+        ));
+    }
+
+    /// The form used to refuse this save with
+    /// `provider-custom-validation-model-required`. It is allowed now, and it
+    /// must not come back as a validation error on the field.
+    #[test]
+    fn saving_the_custom_form_with_no_model_is_not_a_validation_error() {
+        let mut app = App::default();
+        app.connection_snapshot = crate::tui::models::BlazerClientTomlConnection {
+            mode: Some("server".into()),
+            server_url: Some("http://server:8181".into()),
+            ..Default::default()
+        };
+        let mut modal = ProviderCustomModal::with_env(false);
+        modal.id = "fresh".into();
+        modal.base_url = "http://192.168.1.50:8081/v1".into();
+        app.modal = Some(AppModal::ProviderCustom(modal));
+
+        assert!(app.provider_custom_save());
+        let Some(AppModal::ProviderCustom(modal)) = app.modal.as_ref() else {
+            panic!("the form stays open until the server answers");
+        };
+        assert_eq!(
+            modal.error, None,
+            "an empty model is allowed, not a validation error"
+        );
+    }
+
+    /// A provider added with no model has to be reachable from the picker —
+    /// that is where its model is chosen later. The server keeps it configured
+    /// and chat-selectable, so the only thing this pins is that the row is
+    /// there and says it has no model yet.
+    #[test]
+    fn a_provider_with_no_models_is_listed_so_one_can_be_picked_later() {
+        let mut app = App::default();
+        app.connection_snapshot = crate::tui::models::BlazerClientTomlConnection {
+            mode: Some("server".into()),
+            server_url: Some("http://server:8181".into()),
+            ..Default::default()
+        };
+        app.update_server_backend_cache(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "aura",
+                "activeProviderLabel": "Aura",
+                "activeModel": "inkling-2-mini",
+                "providers": [
+                    {
+                        "id": "aura", "label": "Aura", "provider": "custom",
+                        "baseUrl": "http://server:8181",
+                        "activeModel": "inkling-2-mini",
+                        "models": ["inkling-2-mini"],
+                        "contextSize": 350000, "configured": true,
+                    },
+                    {
+                        "id": "fresh", "label": "Fresh", "provider": "openai_compat",
+                        "baseUrl": "http://192.168.1.50:8081/v1",
+                        "activeModel": null,
+                        "models": [],
+                        "contextSize": null, "configured": true,
+                    }
+                ],
+            }))
+            .expect("a provider with no model parses"),
+        );
+
+        app.open_provider_picker();
+        let modal = picker(&app);
+        let fresh = modal
+            .entries
+            .iter()
+            .find(|entry| entry.provider_id == "fresh")
+            .expect("a configured provider with no model is still offered");
+        assert!(!fresh.current);
+        assert_eq!(fresh.model_name, None);
+        assert!(
+            fresh.detail.starts_with(
+                &i18n::t_simple(&app.lang, "provider-no-model").to_string()
+            ),
+            "the row says it has no model yet: {}",
+            fresh.detail
+        );
     }
 
     fn chatgpt_entry() -> ProviderPickerEntry {
