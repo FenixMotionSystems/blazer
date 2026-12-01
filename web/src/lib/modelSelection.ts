@@ -59,6 +59,17 @@ export function reasoningModelFor(isServerMode: boolean, draftModel: string, act
   return draftModel.trim() || activeModel || '';
 }
 
+/**
+ * El modelo con el que arranca la caja de «pega un ID exacto».
+ *
+ * Se sembraba con el texto del chip, que cuando el proveedor no tiene modelo es
+ * la etiqueta «Elige un modelo»: pulsar Aplicar guardaba esa frase como id. Un
+ * proveedor sin modelo deja la caja vacía y espera a que se escriba uno.
+ */
+export function seedManualModel(activeModel: string | null | undefined): string {
+  return activeModel?.trim() ?? '';
+}
+
 export function storedEffort(efforts: Record<string, string> | undefined, model: string): string {
   return model ? (efforts?.[model] ?? '') : '';
 }

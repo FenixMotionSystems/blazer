@@ -21,7 +21,13 @@ export interface ProviderDraft {
   provider?: string;
   source?: 'local' | 'lan' | 'cloud';
   baseUrl: string;
-  modelName: string;
+  /**
+   * Optional: a provider can be added before its model is known. When it is
+   * empty the save goes out without a `modelName` at all (a blank one would be
+   * read as a model literally named ""), and the model is picked later from
+   * the model selector.
+   */
+  modelName?: string;
   apiKey?: string;
   visionSupported?: boolean;
   audioSupported?: boolean;
@@ -121,7 +127,7 @@ export async function addProviderAndCheck(
   delete form.warnings[draft.id];
 
   try {
-    await deps.addProvider(draft);
+    await deps.addProvider(withoutEmptyModel(draft));
   } catch (error) {
     form.tone = 'error';
     form.message = messageOf(error);
@@ -135,6 +141,14 @@ export async function addProviderAndCheck(
   form.message = labels.saved;
 
   return { saved: true, checked: checkModels(deps, form, draft.id, labels) };
+}
+
+/** The draft as the request carries it: no `modelName` key when there is none. */
+function withoutEmptyModel(draft: ProviderDraft): ProviderDraft {
+  const modelName = draft.modelName?.trim();
+  if (modelName) return { ...draft, modelName };
+  const { modelName: _dropped, ...rest } = draft;
+  return rest;
 }
 
 async function checkModels(

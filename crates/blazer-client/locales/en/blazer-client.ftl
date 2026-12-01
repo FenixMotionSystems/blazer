@@ -378,10 +378,10 @@ provider-custom-validation-id-required = Provider ID is required.
 provider-custom-validation-id-format = Provider ID only allows lowercase, digits, '-' or '_'.
 provider-custom-validation-base-url-required = Endpoint base URL is required.
 provider-custom-validation-base-url-format = Endpoint must start with http:// or https://.
-provider-custom-validation-model-required = Initial model is required.
 provider-custom-validation-inline-key-required = Inline key mode requires an API key.
 provider-custom-validation-env-required = Env mode requires an environment variable.
 provider-custom-added-activated = Custom provider '{ $id }' added and activated: { $url } ({ $model })
+provider-custom-added-no-model = Custom provider '{ $id }' added with no model: { $url }. Pick one with /provider and /model.
 provider-custom-save-error = Could not save: { $error }
 provider-no-model = no model
 provider-custom-description = Configure endpoint, model and authentication
@@ -404,7 +404,7 @@ provider-custom-format-anthropic = Anthropic SDK
 provider-custom-field-id = Provider ID (required)
 provider-custom-field-label = Display name (optional)
 provider-custom-field-base-url = Endpoint base URL (required)
-provider-custom-field-model = Initial model (required)
+provider-custom-field-model = Initial model (optional: pick later)
 provider-custom-field-format = Format - <-/-> to cycle
 provider-custom-field-auth = Auth - <-/-> to cycle
 provider-custom-field-api-key = API key inline
@@ -473,7 +473,7 @@ cmd-server-access-error = Cloudflare Access: could not save: { $error }
 # ==============================================================================
 # Model picker (app_model_picker.rs)
 # ==============================================================================
-model-picker-no-models = Current provider has no models to display.
+model-picker-no-models = No models yet: refresh
 model-picker-opened-hint = Model picker opened. Use ↑↓ and Enter to select, type to filter.
 model-picker-server-models-title = Models for { $provider }
 model-picker-server-subtitle-cached = Server { $url }  │  { $provider }  │  cached list

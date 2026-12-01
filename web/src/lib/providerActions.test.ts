@@ -233,6 +233,32 @@ describe('addProviderAndCheck', () => {
     expect(state.busy).toBe(false);
     expect(Object.keys(state.warnings)).toEqual(['mistral-1']);
   });
+
+  test('a provider saved with no model does not send an empty modelName', async () => {
+    // The model is optional: the server asks the provider for its list and the
+    // person picks later. An empty `modelName` in the body would be read as a
+    // model literally named "".
+    const sent: ProviderDraft[] = [];
+    const deps: ProviderActionsDeps = {
+      addProvider: async (draft) => void sent.push(draft),
+      removeProvider: async () => {},
+      refreshModels: async () => {},
+    };
+    const state = form();
+
+    const outcome = await addProviderAndCheck(
+      deps,
+      state,
+      { ...DRAFT, modelName: '' },
+      LABELS,
+    );
+    await outcome.checked;
+
+    expect(outcome.saved).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect('modelName' in sent[0]).toBe(false);
+    expect(sent[0].id).toBe('mistral-1');
+  });
 });
 
 describe('removeProviderById', () => {

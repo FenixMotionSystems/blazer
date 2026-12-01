@@ -20,6 +20,7 @@
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import ChatGptLinkSection from './ChatGptLinkSection.svelte';
   import { filterProviders, type ProviderSearchEntry } from '$lib/providerSearch';
+  import { newProviderProblem, type NewProviderProblem } from '$lib/providerForm';
   import { browseCatalog } from '$lib/providerCatalog';
   import type { BackendProvider } from '$lib/types';
 
@@ -197,31 +198,31 @@
     newProviderSecretMode = newProviderSource === 'cloud' ? 'inline' : 'none';
   }
 
+  /** The sentence for each blocking problem; `initialModelRequired` is gone:
+   *  the model is optional now. */
+  function problemMessage(problem: NewProviderProblem): string {
+    switch (problem) {
+      case 'providerIdRequired': return copy.providerIdRequired;
+      case 'providerIdExists': return copy.providerIdExists;
+      case 'baseUrlRequired': return copy.baseUrlRequired;
+    }
+  }
+
   async function createBackendProvider() {
     const providerId = newProviderId.trim().toLowerCase();
     const baseUrl = newProviderBaseUrl.trim();
+    // Optional: empty means "save it now, pick its model later".
     const model = newProviderModel.trim();
 
     addForm.message = '';
     addForm.tone = 'idle';
 
-    if (!providerId) {
-      addForm.message = copy.providerIdRequired;
-      addForm.tone = 'error';
-      return;
-    }
-    if (backendProviders.some((provider) => provider.id === providerId && provider.configured !== false)) {
-      addForm.message = copy.providerIdExists;
-      addForm.tone = 'error';
-      return;
-    }
-    if (!baseUrl) {
-      addForm.message = copy.baseUrlRequired;
-      addForm.tone = 'error';
-      return;
-    }
-    if (!model) {
-      addForm.message = copy.initialModelRequired;
+    const problem = newProviderProblem(
+      { id: providerId, baseUrl, model },
+      backendProviders.filter((provider) => provider.configured !== false).map((provider) => provider.id),
+    );
+    if (problem) {
+      addForm.message = problemMessage(problem);
       addForm.tone = 'error';
       return;
     }
@@ -235,7 +236,9 @@
         provider: newProviderEngine.trim() || (/anthropic|claude/i.test(baseUrl) ? 'anthropic_compat' : 'openai_compat'),
         source: newProviderSource,
         baseUrl,
-        modelName: model,
+        // Absent — not empty — when the form named no model: `providerActions`
+        // drops a blank one before the request leaves.
+        modelName: model || undefined,
         apiKey: newProviderSecretMode === 'inline' ? newProviderApiKey : undefined,
         visionSupported: newProviderVision,
         audioSupported: newProviderAudio,
@@ -432,6 +435,7 @@
         bind:value={newProviderModel}
         placeholder="qwen3.6-35b"
       />
+      <p class="hint-box">{copy.initialModelOptional}</p>
     </div>
 
     <div class="field">

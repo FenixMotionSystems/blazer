@@ -9,7 +9,7 @@
   import { isFavorite } from '$lib/modelFavorites';
   import { CAPABILITY_LABELS, buildRow, chatModelRows, favoriteRows, filterRows, formatContext, formatPrice, visibleModelRows, type ProviderModelData } from '$lib/modelCatalog';
   import { createModelPicker, IDLE_PICKER_STATE, type PickerState, type RefreshTarget } from '$lib/modelPicker';
-  import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, storedEffort, modelRefFor, DIRECT_PROVIDER_REF, refsForMode } from '$lib/modelSelection';
+  import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, seedManualModel, storedEffort, modelRefFor, DIRECT_PROVIDER_REF, refsForMode } from '$lib/modelSelection';
 
   // `showPill=false`: el modal vive aquí pero lo abre el chip del cuadro (modelUi.modalOpen).
   let { tone = 'chat', showPill = true }: { tone?: 'chat' | 'coder'; showPill?: boolean } = $props();
@@ -256,7 +256,9 @@
   }
 
   function seedDrafts() {
-    manualModel = currentModel === 'Select a model' ? '' : currentModel;
+    // From the model in force, never from the pill's text: with no model that
+    // text is the «Elige un modelo» label, and it used to be saved as an id.
+    manualModel = seedManualModel(isServerMode ? conn.backend?.activeModel : conn.config.model);
     filter = '';
     effortMenuOpen = false;
     picker.reset();

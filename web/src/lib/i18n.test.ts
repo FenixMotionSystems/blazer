@@ -95,6 +95,19 @@ describe('i18n', () => {
     }
   });
 
+  test('the empty model list says there are no models yet and asks for a refresh', () => {
+    // A provider can be added without a model. Until its list arrives there is
+    // nothing to pick, so the selector has to say so and point at the refresh —
+    // in the person's language.
+    expect(ES.noModelsLoaded).toBe('sin modelos todavía: refresca');
+    expect(EN.noModelsLoaded).toBe('No models yet: refresh');
+  });
+
+  test('the add-provider form says the initial model is optional', () => {
+    expect(ES.initialModelOptional).toContain('Opcional');
+    expect(EN.initialModelOptional).toContain('Optional');
+  });
+
   test('the allowlist holds no stale entries', () => {
     const stale: string[] = [];
     for (const [key, allowed] of Object.entries(IDENTICAL_BY_DESIGN)) {
