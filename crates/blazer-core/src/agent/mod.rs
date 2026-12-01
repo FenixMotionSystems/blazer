@@ -518,15 +518,19 @@ fn allows_tool_without_host_approval_pure(
         return true;
     }
     // SwitchMode to swarm ALWAYS requires approval regardless of permission mode.
-    // SwarmSpawn / SwarmAdd also always require approval unless in bypass mode
-    // (one approval covers the whole swarm_spawn batch).
-    if matches!(
-        tool_type,
-        ToolType::SwitchMode | ToolType::SwarmSpawn | ToolType::SwarmAdd
-    ) {
+    if matches!(tool_type, ToolType::SwitchMode) {
         return matches!(
             permission_mode,
             PermissionMode::BypassPermissions | PermissionMode::Yolo
+        );
+    }
+    // SwarmSpawn / SwarmAdd also always require approval unless in bypass mode
+    // (one approval covers the whole swarm_spawn batch) — and in `plan` mode,
+    // whose children are read-only by construction (lote 24).
+    if matches!(tool_type, ToolType::SwarmSpawn | ToolType::SwarmAdd) {
+        return matches!(
+            permission_mode,
+            PermissionMode::BypassPermissions | PermissionMode::Yolo | PermissionMode::Plan
         );
     }
 
@@ -589,6 +593,17 @@ fn allows_tool_without_host_approval_pure(
                     // Same for a peer session: writing into another session's
                     // queue reads nothing and changes nothing here.
                     | ToolType::SendMessage
+                    // Lote 24 — this is how the mode works: some children look
+                    // around and one writes the plan. A child of a plan turn is
+                    // `plan` itself (`subagent_policy::ceiling_mode`), so
+                    // launching one changes nothing on disk here.
+                    | ToolType::SubAgent
+                    | ToolType::SubAgentInject
+                    | ToolType::SubAgentResume
+                    | ToolType::SwarmSpawn
+                    | ToolType::SwarmAdd
+                    | ToolType::SwarmClose
+                    | ToolType::SwarmList
                 )
         }
         PermissionMode::Default => {
@@ -1829,19 +1844,27 @@ impl Agent {
                 // Plan lets through only the shell commands that look, which is
                 // the `Safe` row of the risk table. Everything else is refused
                 // instead of prompting: read-only is this mode's guarantee.
-                let levels_pass = matches!(tool_type, ToolType::Bash)
-                    && crate::tools::decision_for(
-                        crate::tools::classify_bash_command_in(
-                            args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
-                            self.workspace_dir.as_deref(),
-                            args.get("cwd")
-                                .and_then(|v| v.as_str())
-                                .map(std::path::Path::new),
-                        ),
-                        &self.permission_mode,
-                    ) == crate::tools::Decision::Pass;
+                let bash_level = matches!(tool_type, ToolType::Bash).then(|| {
+                    crate::tools::classify_bash_command_in(
+                        args.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+                        self.workspace_dir.as_deref(),
+                        args.get("cwd")
+                            .and_then(|v| v.as_str())
+                            .map(std::path::Path::new),
+                    )
+                });
+                let levels_pass = bash_level.as_ref().is_some_and(|level| {
+                    crate::tools::decision_for(level.clone(), &self.permission_mode)
+                        == crate::tools::Decision::Pass
+                });
                 if self.allows_tool_without_host_approval(tool_type) || levels_pass {
                     return None;
+                }
+                // Lote 24 — a child of a plan turn has one place it may write,
+                // and it has to be told which: the generic "look and report"
+                // below leaves it guessing that it cannot write the plan at all.
+                if self.is_subagent && subagent_policy::writes(tool_type, bash_level.as_ref()) {
+                    return Some(subagent_policy::outside_the_plans_folder(&self.plans_dir));
                 }
                 Some(
                     // Said as what to do instead. The old "blocked in plan mode,
@@ -1861,6 +1884,16 @@ impl Agent {
 
     fn tool_requires_approval(&self, tool_type: &ToolType) -> bool {
         !self.allows_tool_without_host_approval(tool_type)
+    }
+
+    /// The folder where the children of this turn may write their plan, when
+    /// this turn is in `plan` — and `None` every other time.
+    ///
+    /// Lote 24: a plan turn hands its children `plan` too, and the one write
+    /// they keep is the plan, in the folder this session already uses for its
+    /// own. The spawn result says so; the coordinator's prompt never changes.
+    fn plan_children_folder(&self) -> Option<&std::path::Path> {
+        (self.permission_mode == PermissionMode::Plan).then_some(self.plans_dir.as_path())
     }
 
     /// P4 — the `auto`-mode reviewer judges one High action before it runs.
@@ -2690,6 +2723,7 @@ impl Agent {
                     .ok_or_else(|| anyhow::anyhow!("plan_write requires 'content'"))?;
                 let filename = format!("{}.md", plan_slug(title));
                 let path = self.plans_dir.join(&filename);
+                self.refuse_outside_the_plans_folder(&path)?;
                 std::fs::write(&path, content)?;
                 // Echo the plan back: the result doubles as the model's own copy
                 // of what was stored (and surfaces in the UI's tool detail).
@@ -2701,6 +2735,19 @@ impl Agent {
                 tool_type.name()
             )),
         }
+    }
+
+    /// Lote 24 — the plans folder is the whole permission a `plan` child has,
+    /// so a plan tool that would write anywhere else (`..`, an absolute path, a
+    /// symlink inside the folder pointing out) is refused, not followed.
+    fn refuse_outside_the_plans_folder(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        if crate::tools::stays_inside(&self.plans_dir, path) {
+            return Ok(());
+        }
+        Err(anyhow::anyhow!(
+            "{}",
+            subagent_policy::outside_the_plans_folder(&self.plans_dir)
+        ))
     }
 
     async fn set_state(&mut self, new_state: AgentState) -> anyhow::Result<()> {
@@ -5292,6 +5339,11 @@ impl Agent {
             .session_id(session_id.clone())
             .workspace_dir(workspace)
             .is_subagent(true)
+            // Lote 24 — the parent's mode and the run's plans folder travel with
+            // the child: a `plan` turn's children are `plan`, and the plan one of
+            // them writes is the run's, written where the run keeps it.
+            .parent_permission_mode(self.permission_mode.clone())
+            .inherited_plans_dir(self.plans_dir.clone())
             .coordinator_session_id(self.session.session_id().to_string())
             // P2 — a refused call is reported to the coordinator by name.
             .coordinator_notice_tx(self.background_event_tx.clone())
@@ -5442,7 +5494,9 @@ impl Agent {
                 "{{\"session_id\": \"{}\", \"name\": \"{}\", \"children_policy\": {}}}",
                 session_id,
                 name,
-                serde_json::Value::String(subagent_policy::parent_instructions())
+                serde_json::Value::String(subagent_policy::parent_instructions(
+                    self.plan_children_folder()
+                ))
             )
         } else {
             // Blocking: start child on blocking thread, collect messages concurrently
@@ -5479,7 +5533,7 @@ impl Agent {
             // where it learns it.
             format!(
                 "[{name}]\n{last_msg}\n\n{}",
-                subagent_policy::parent_instructions()
+                subagent_policy::parent_instructions(self.plan_children_folder())
             )
         }
     }
@@ -5893,6 +5947,11 @@ impl Agent {
             .session_id(session_id.clone())
             .workspace_dir(workspace)
             .is_subagent(true)
+            // Lote 24 — the parent's mode and the run's plans folder travel with
+            // the child: a `plan` turn's children are `plan`, and the plan one of
+            // them writes is the run's, written where the run keeps it.
+            .parent_permission_mode(self.permission_mode.clone())
+            .inherited_plans_dir(self.plans_dir.clone())
             .coordinator_session_id(self.session.session_id().to_string())
             // P2 — a refused call is reported to the coordinator by name.
             .coordinator_notice_tx(self.background_event_tx.clone())
@@ -7013,6 +7072,11 @@ impl Agent {
             .session_id(session_id.clone())
             .workspace_dir(workspace.clone())
             .is_subagent(true)
+            // Lote 24 — the parent's mode and the run's plans folder travel with
+            // the child: a `plan` turn's children are `plan`, and the plan one of
+            // them writes is the run's, written where the run keeps it.
+            .parent_permission_mode(self.permission_mode.clone())
+            .inherited_plans_dir(self.plans_dir.clone())
             .coordinator_session_id(self.session.session_id().to_string())
             // P2 — a refused call is reported to the coordinator by name.
             .coordinator_notice_tx(self.background_event_tx.clone())
@@ -7323,8 +7387,9 @@ impl Agent {
         }
         // P2 — what the members will refuse, said here so the coordinator does
         // it itself instead of waiting for a refusal to come back.
-        result["children_policy"] =
-            serde_json::Value::String(subagent_policy::parent_instructions());
+        result["children_policy"] = serde_json::Value::String(
+            subagent_policy::parent_instructions(self.plan_children_folder()),
+        );
         // Compat for single-member consumers (legacy shape returned a bare id).
         if let Some(only) = result["spawned"].as_array().and_then(|a| {
             if a.len() == 1 {
@@ -7424,7 +7489,7 @@ impl Agent {
             "agent_type": agent_type,
             "objective": member.objective,
             "members_notified": notified,
-            "children_policy": subagent_policy::parent_instructions(),
+            "children_policy": subagent_policy::parent_instructions(self.plan_children_folder()),
         })
         .to_string()
     }
@@ -9006,19 +9071,30 @@ pub(crate) fn execute_plan_edit(
         || std::path::Path::new(raw).is_absolute()
     {
         anyhow::bail!(
-            "plan_edit only edits plan files inside the plans directory — paths, '..', and absolute names are not allowed (got '{}'). Use plan_list to see available plans.",
+            "plan_edit only edits plan files inside the plans directory ({}) — paths, '..', and absolute names are not allowed (got '{}'). Use plan_list to see available plans.",
+            plans_dir.display(),
             raw
         );
     }
     let stem = raw.strip_suffix(".md").unwrap_or(raw);
     if stem.is_empty() || stem.contains('.') {
         anyhow::bail!(
-            "'{}' is not a markdown plan file. plan_edit only edits .md plans in the plans directory — use plan_list to see them.",
-            raw
+            "'{}' is not a markdown plan file. plan_edit only edits .md plans in the plans directory ({}) — use plan_list to see them.",
+            raw,
+            plans_dir.display()
         );
     }
     let filename = format!("{}.md", plan_slug(stem));
     let path = plans_dir.join(&filename);
+    // Lote 24 — the folder is the whole permission: a symlink planted inside it
+    // must not carry the write out to the repository.
+    if !crate::tools::stays_inside(plans_dir, &path) {
+        anyhow::bail!(
+            "plan_edit only edits plan files inside the plans directory ({}), and '{}' leads out of it through a symlink. Use plan_list to see available plans.",
+            plans_dir.display(),
+            raw
+        );
+    }
     if !path.exists() {
         anyhow::bail!(
             "Plan '{}' not found. Use plan_list to see available plans.",
@@ -9795,6 +9871,34 @@ mod plan_edit_tests {
             .to_string();
         assert!(err.contains("not found"), "unexpected error: {err}");
         assert!(err.contains("plan_list"), "must suggest plan_list: {err}");
+    }
+
+    /// Lote 24 — the plans folder is the whole permission a plan child has, so
+    /// `plan_edit` must not follow a symlink planted inside it. The two gates
+    /// `HostPathPolicy` applies to a path a model wrote (`..`, then the real
+    /// target of the links that exist) are the ones that decide.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlink_that_leads_out_of_the_plans_folder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = dir.path().join("repo.rs");
+        std::fs::write(&outside, "// the repo\nold line\n").unwrap();
+        let plans = dir.path().join("state").join("plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::os::unix::fs::symlink(&outside, plans.join("escape.md")).unwrap();
+
+        let err = execute_plan_edit(&plans, &args("escape", "old line", "new line"))
+            .expect_err("a symlink out of the plans folder must be refused")
+            .to_string();
+        assert!(
+            err.contains("state/plans"),
+            "the refusal names the folder it CAN write: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "// the repo\nold line\n",
+            "the file outside the plans folder must be untouched"
+        );
     }
 }
 

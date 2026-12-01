@@ -554,6 +554,31 @@ fn ensure_policy_path(
     }
 }
 
+/// Whether `candidate` — an absolute path a model wrote — stays inside `root`.
+///
+/// These are the same two gates [`HostPathPolicy`] puts in front of a model's
+/// path: `..` and an absolute path that leaves the root are refused lexically,
+/// and a symlink *inside* the root whose real target is outside it is refused
+/// too. It exists for callers where one folder is the whole permission (the
+/// plans folder of a read-only child, `agent/subagent_policy.rs`), so they do
+/// not grow a second, weaker idea of what "inside" means.
+pub(crate) fn stays_inside(root: &Path, candidate: &Path) -> bool {
+    let Ok(normalized_root) = normalize_path(root) else {
+        return false;
+    };
+    let Ok(normalized) = normalize_path(candidate) else {
+        // `..` above the root: the lexical gate in `ensure_policy_path`.
+        return false;
+    };
+    if normalized != normalized_root && !normalized.starts_with(&normalized_root) {
+        return false;
+    }
+    // Gate 2: the links that already exist may lead anywhere.
+    let real_root = std::fs::canonicalize(root).unwrap_or(normalized_root);
+    let real_candidate = resolve_symlinks_best_effort(candidate);
+    real_candidate == real_root || real_candidate.starts_with(&real_root)
+}
+
 fn resolve_local_workspace_path(raw: &str, root: Option<&Path>) -> Option<PathBuf> {
     let root = root?;
     let raw_path = PathBuf::from(raw);
@@ -2618,6 +2643,44 @@ mod path_policy_symlink_tests {
         assert!(
             ensure_policy_path(&escaped_new.display().to_string(), &roots, &policy).is_err(),
             "writing through a workspace symlink must be rejected even for a new file"
+        );
+    }
+
+    /// Lote 24 — one folder is the whole permission a plan child has, so the
+    /// containment answer has to be the same one `HostPathPolicy` gives a
+    /// model's path: `..`, an absolute path out, and a symlink planted inside
+    /// that points out are all "outside".
+    #[cfg(unix)]
+    #[test]
+    fn stays_inside_refuses_dotdot_absolute_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let plans = root.path().join("state").join("plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        let outside = root.path().join("repo.rs");
+        std::fs::write(&outside, "// the repo").unwrap();
+        symlink(&outside, plans.join("escape.md")).unwrap();
+        std::fs::write(plans.join("real.md"), "# plan").unwrap();
+
+        assert!(
+            stays_inside(&plans, &plans.join("real.md")),
+            "a file in the folder is inside it"
+        );
+        assert!(
+            stays_inside(&plans, &plans.join("not-written-yet.md")),
+            "a new file in the folder is inside it"
+        );
+        assert!(
+            !stays_inside(&plans, &plans.join("..").join("climbed.md")),
+            "`..` climbs out"
+        );
+        assert!(
+            !stays_inside(&plans, &outside),
+            "an absolute path outside is outside"
+        );
+        assert!(
+            !stays_inside(&plans, &plans.join("escape.md")),
+            "a symlink pointing out is outside"
         );
     }
 }

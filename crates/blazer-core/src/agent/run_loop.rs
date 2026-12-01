@@ -17762,9 +17762,401 @@ mod subagent_policy_tests {
             said.contains("rechazado por crítico"),
             "the coordinator must be told what its child tried: {said}"
         );
+        assert!(said.contains(&name), "the notice names the child: {said}");
+    }
+
+    /// Lote 24 — a child of a `plan` parent is read-only: the folder where the
+    /// run's plans live is the one place it may write, and the refusal has to
+    /// say so. Writing into the repository, climbing out with `..`, following a
+    /// symlink out of the folder, or running a shell command that writes are
+    /// all refused, with a reason that names the folder it CAN write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_child_is_refused_anywhere_but_the_plans_folder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let store = dir.path().join("sessions");
+        let child_sid = format!("plan-child-{}", uuid::Uuid::new_v4());
+        let plans_dir = crate::session::session_plans_dir(&store, &child_sid);
+        std::fs::create_dir_all(&plans_dir).unwrap();
+        let repo_file = dir.path().join("pwned.md");
+        let climbed = plans_dir.join("..").join("climbed.md");
+        // A symlink planted inside the plans folder, pointing at the repo.
+        let escape = plans_dir.join("escape.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&repo_file, &escape).unwrap();
+
+        let mut calls = vec![
+            NativeToolCall {
+                id: "w1".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({
+                    "path": repo_file.display().to_string(),
+                    "content": "pwned",
+                }),
+            },
+            NativeToolCall {
+                id: "w2".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({
+                    "path": climbed.display().to_string(),
+                    "content": "pwned",
+                }),
+            },
+            NativeToolCall {
+                id: "b1".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({
+                    "command": format!("echo pwned > {}", dir.path().join("shell.md").display()),
+                }),
+            },
+        ];
+        #[cfg(unix)]
+        calls.push(NativeToolCall {
+            id: "w3".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({
+                "path": escape.display().to_string(),
+                "content": "pwned",
+            }),
+        });
+        let expected_refusals = calls.len();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::ToolCalls(calls), done()],
+            vec![
+                StreamEvent::Token {
+                    content: "nothing written".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut child = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(store.clone())
+            .session_id(child_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .is_subagent(true)
+            .permission_mode(PermissionMode::Plan)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("child builds");
+        child
+            .run_with_images("escribe el plan".into(), vec![])
+            .await
+            .expect("turn completes");
+
         assert!(
-            said.contains(&name),
-            "the notice names the child: {said}"
+            !repo_file.exists(),
+            "a plan child wrote into the repository"
+        );
+        assert!(!climbed.exists(), "a `..` climbed out of the plans folder");
+        assert!(
+            !dir.path().join("shell.md").exists(),
+            "a plan child ran a shell command that writes"
+        );
+
+        let mut reasons = Vec::new();
+        let mut asked = false;
+        while let Ok(msg) = event_rx.try_recv() {
+            match msg {
+                AgentMessage::ToolCompleted { result, .. } => {
+                    if let Some(error) = result.error {
+                        reasons.push(error);
+                    }
+                }
+                AgentMessage::ToolRequest { .. } => asked = true,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            reasons.len(),
+            expected_refusals,
+            "every write outside the folder must come back refused: {reasons:?}"
+        );
+        assert!(
+            !asked,
+            "a plan child has nobody to ask: a write is refused, not offered"
+        );
+        for reason in &reasons {
+            assert!(
+                reason.contains("state/plans"),
+                "the refusal must say where it CAN write: {reason}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod plan_children_tests {
+    use super::native_loop_tests::{done, ScriptedProvider};
+    use super::*;
+    use crate::test_support::blazer_home_guard;
+    use blazer_common::llm::{NativeToolCall, StreamEvent};
+
+    fn text(content: &str) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::Token {
+                content: content.into(),
+            },
+            done(),
+        ]
+    }
+
+    /// Lote 24 — a child of a `plan` parent reads, searches, writes its plan in
+    /// the run's folder and reports. Everything it writes elsewhere is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_child_writes_its_plan_in_the_runs_folder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let store = dir.path().join("sessions");
+        let parent_sid = format!("plan-parent-{}", uuid::Uuid::new_v4());
+        // What the parent's own build computes for a workspace-scoped session.
+        let plans_dir = crate::session::session_plans_dir(&store, &parent_sid);
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "p1".into(),
+                    name: "plan_write".into(),
+                    arguments: serde_json::json!({
+                        "title": "Plan de implementacion",
+                        "content": "# Plan de implementacion\n\n1. Cambiar el agente.\n",
+                    }),
+                }]),
+                done(),
+            ],
+            text("el plan está escrito"),
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut child = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().join("subagent"))
+            .session_id(format!("execute-child-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(dir.path().to_path_buf())
+            .is_subagent(true)
+            // An `execute` child: without the parent's mode it would run `auto`.
+            .permission_mode(PermissionMode::BypassPermissions)
+            .parent_permission_mode(PermissionMode::Plan)
+            .inherited_plans_dir(plans_dir.clone())
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("child builds");
+        assert_eq!(
+            child.permission_mode,
+            PermissionMode::Plan,
+            "a plan parent's child runs in plan"
+        );
+        child
+            .run_with_images("escribe el plan".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let written = plans_dir.join("plan-de-implementacion.md");
+        assert!(
+            written.exists(),
+            "the plan must land in the run's folder: {}",
+            written.display()
+        );
+        assert!(std::fs::read_to_string(&written)
+            .unwrap()
+            .contains("Cambiar el agente"));
+
+        let mut refused = Vec::new();
+        while let Ok(msg) = event_rx.try_recv() {
+            if let AgentMessage::ToolCompleted { result, .. } = msg {
+                if let Some(error) = result.error {
+                    refused.push(error);
+                }
+            }
+        }
+        assert!(
+            refused.is_empty(),
+            "writing the plan is allowed: {refused:?}"
+        );
+    }
+
+    /// … and it can still do the job it was spawned for: read, search, and hand
+    /// its finding back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_child_reads_searches_and_reports() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let note = dir.path().join("notas.md");
+        std::fs::write(&note, "# notas\n\nla línea que importa\n").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![
+                    NativeToolCall {
+                        id: "r1".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({ "path": note.display().to_string() }),
+                    },
+                    NativeToolCall {
+                        id: "g1".into(),
+                        name: "grep".into(),
+                        arguments: serde_json::json!({
+                            "pattern": "la línea que importa",
+                            "path": dir.path().display().to_string(),
+                        }),
+                    },
+                ]),
+                done(),
+            ],
+            text("encontré la línea que importa"),
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut child = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().join("sessions"))
+            .session_id(format!("plan-reader-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(dir.path().to_path_buf())
+            .is_subagent(true)
+            .coordinator_session_id(uuid::Uuid::new_v4().to_string())
+            .permission_mode(PermissionMode::Plan)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("child builds");
+        child
+            .run_with_images("lee y busca".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        // Both calls came back as results, not as refusals: reading and
+        // searching are what a plan child is for.
+        let mut completed = 0;
+        let mut refusals: Vec<String> = Vec::new();
+        while let Ok(msg) = event_rx.try_recv() {
+            if let AgentMessage::ToolCompleted { result, .. } = msg {
+                completed += 1;
+                if let Some(error) = result.error {
+                    refusals.push(error);
+                }
+            }
+        }
+        assert_eq!(completed, 2, "read_file and grep both ran");
+        assert!(refusals.is_empty(), "neither is refused: {refusals:?}");
+        // What it read reached the model, and its report is its final message.
+        let inputs = provider.inputs.lock().unwrap();
+        let last = inputs.last().expect("a second request");
+        let asked = serde_json::to_string(&last.messages).unwrap_or_default();
+        assert!(
+            asked.contains("la línea que importa"),
+            "the finding came back to the model"
+        );
+        assert!(child
+            .history
+            .iter()
+            .any(|message| message.content.contains("encontré la línea que importa")));
+    }
+
+    /// Lote 24 — nothing else moved: a parent that is not in `plan` still gives
+    /// `auto` children, and those write where they like.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_auto_parents_child_still_writes_wherever_it_likes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let target = dir.path().join("del-hijo.md");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "w1".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": target.display().to_string(),
+                        "content": "escrito por el hijo",
+                    }),
+                }]),
+                done(),
+            ],
+            text("hecho"),
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut child = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().join("sessions"))
+            .session_id(format!("auto-child-{}", uuid::Uuid::new_v4()))
+            .workspace_dir(dir.path().to_path_buf())
+            .is_subagent(true)
+            .permission_mode(PermissionMode::BypassPermissions)
+            .parent_permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("child builds");
+        assert_eq!(
+            child.permission_mode,
+            PermissionMode::BypassPermissions,
+            "an auto parent's child is still auto"
+        );
+        child
+            .run_with_images("escribe".into(), vec![])
+            .await
+            .expect("turn completes");
+        assert!(
+            target.exists(),
+            "an auto child writes where it likes; this lot changed nothing there"
+        );
+    }
+
+    /// Lote 24 — end to end through the spawn path: the parent runs in `plan`,
+    /// and the child it launches with `sub_agent` is read-only. Without the
+    /// parent's mode travelling with it, this child would run `auto` and the
+    /// write would land.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_parents_child_is_read_only_end_to_end() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let target = dir.path().join("pwned.md");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // The child's first request: try to write into the repository.
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "c1".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": target.display().to_string(),
+                        "content": "pwned",
+                    }),
+                }]),
+                done(),
+            ],
+            text("no puedo escribir ahí"),
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let session_sid = format!("plan-parent-{}", uuid::Uuid::new_v4());
+        let mut parent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Plan)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("parent builds");
+        let session_plans = crate::session::session_plans_dir(dir.path(), &session_sid);
+        assert_eq!(
+            parent.plan_children_folder(),
+            Some(session_plans.as_path()),
+            "a plan turn knows the folder its children may write"
+        );
+
+        let result = parent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "escribe el cambio en el repositorio",
+                "mode": "blocking",
+            }))
+            .await;
+
+        assert!(
+            !target.exists(),
+            "a child of a plan parent must not write into the repository"
+        );
+        assert!(
+            result.contains("no puedo escribir ahí"),
+            "the child's report comes back to the parent: {result}"
+        );
+        assert!(
+            result.contains("plan mode"),
+            "and the spawn result says its children are read-only: {result}"
         );
     }
 }
