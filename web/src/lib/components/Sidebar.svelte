@@ -12,7 +12,7 @@ import { shouldPromptForAgent } from '$lib/agentPicker';
 import { formatModelLabel } from '$lib/modelLabel';
 import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
-import { restoreSessionModel } from '$lib/stores/modelSelection.svelte';
+import { restoreSessionModel, applyAgentModelForNewChat } from '$lib/stores/modelSelection.svelte';
 import MarqueeText from './ui/MarqueeText.svelte';
 
   let searchInput = $state<HTMLInputElement | null>(null);
@@ -217,12 +217,23 @@ import MarqueeText from './ui/MarqueeText.svelte';
       }
     }
     startNewChat();
+    // One agent and no picker: the conversation is with it, so it is recorded
+    // as such and its model comes with it (DA3, tasks 2 and 3).
+    const onlyAgent =
+      activeProject?.agentCount === 1 ? activeProject.agents?.[0]?.slug ?? null : null;
+    if (onlyAgent) {
+      setPendingAgentSlug(onlyAgent);
+      void applyAgentModelForNewChat(onlyAgent);
+    }
   }
 
   function pickAgentAndStartChat(agentSlug: string) {
     showAgentPicker = false;
     startNewChat();
     setPendingAgentSlug(agentSlug);
+    // The pill goes to the agent's model; changing it later rules for this
+    // conversation (answer 1 of the design's §5).
+    void applyAgentModelForNewChat(agentSlug);
   }
 
   function deleteSession(id: string, e: Event) {

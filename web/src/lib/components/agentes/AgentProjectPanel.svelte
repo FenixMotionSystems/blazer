@@ -3,7 +3,7 @@
   import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
   import { app, fetchProjects, deleteProject } from '$lib/stores/app.svelte';
-  import { serverFetch } from '$lib/stores/connection.svelte';
+  import { serverFetch, conn } from '$lib/stores/connection.svelte';
   import { ws, sendBuilderChatMessage, approveTool, rejectTool, stopGeneration } from '$lib/stores/ws.svelte';
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
@@ -79,6 +79,27 @@
   ];
 
   let newStarter = $state('');
+
+  /**
+   * The models this server serves, as the form offers them.
+   *
+   * The value is `provider/model` when the server lists the bare model under one
+   * provider — the same shape the server resolves and the same one the pill will
+   * read. "No model" is the first option: an agent that recommends nothing is
+   * the normal case, not an empty box to fill.
+   */
+  const modelOptions = $derived.by(() => {
+    const options: { value: string; label: string }[] = [
+      { value: '', label: copy.agentModelAny },
+    ];
+    for (const provider of conn.backend?.providers ?? []) {
+      for (const model of provider.models ?? []) {
+        const value = `${provider.id}/${model}`;
+        options.push({ value, label: `${model} · ${provider.label}` });
+      }
+    }
+    return options;
+  });
 
   // --- The draft lives on the server (DA2) ----------------------------------
   // The panel no longer applies the model's patch itself: the server runs
@@ -842,9 +863,19 @@
               <div class="tools-hint">Las herramientas están habilitadas por defecto. Bloquea las que no quieras.</div>
             </div>
 
-            <label class="field-label">Modelo recomendado
-              <input type="text" bind:value={form.recommended_model} oninput={markDirty} placeholder="El usuario elige (por defecto)" />
-            </label>
+            <div class="field-label">Modelo recomendado
+              <!-- The models the server actually serves, by family of provider.
+                   A free-text field was how an agent ended up recommending
+                   «gemma2» for a year (P6, P11); what is written here is what
+                   the pill goes to when the chat is opened with this agent. -->
+              <Dropdown
+                options={modelOptions}
+                value={form.recommended_model ?? ''}
+                onchange={(value) => { form.recommended_model = value || null; markDirty(); }}
+                placeholder={copy.agentModelAny}
+              />
+              <div class="tools-hint">{copy.agentModelHint}</div>
+            </div>
 
             <div class="field-label">
               Knowledge
