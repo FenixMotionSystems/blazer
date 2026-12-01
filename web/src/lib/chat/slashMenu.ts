@@ -57,6 +57,22 @@ export const SLASH_COMMANDS: SlashCommandEntry[] = [
 		},
 	},
 	{
+		name: '/status',
+		args: { es: '', en: '' },
+		description: {
+			es: 'Tarjeta con proveedor, modelo, contexto usado y modo de esta sesión',
+			en: "Card with this session's provider, model, context used and mode",
+		},
+	},
+	{
+		name: '/cost',
+		args: { es: '', en: '' },
+		description: {
+			es: 'Tarjeta con el gasto de esta sesión, del libro de gastos',
+			en: "Card with this session's spend, from the spending ledger",
+		},
+	},
+	{
 		name: '/server',
 		args: { es: '', en: '' },
 		description: {

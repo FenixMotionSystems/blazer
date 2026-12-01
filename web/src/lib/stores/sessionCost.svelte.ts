@@ -1,5 +1,5 @@
 import { serverFetch, effectiveServerUrl, conn, isServerMode } from '$lib/stores/connection.svelte';
-import type { SessionCost } from '$lib/sessionCost';
+import { fetchSessionCost, type SessionCost } from '$lib/sessionCost';
 
 /** The active session's cost, refreshed on load and after every reply. */
 export const sessionCost = $state({ id: '', cost: null as SessionCost | null });
@@ -12,12 +12,12 @@ export async function refreshSessionCost(sessionId: string | null | undefined): 
     return;
   }
   try {
-    const res = await serverFetch(
-      `${effectiveServerUrl()}/api/ledger/session/${encodeURIComponent(id)}`,
-      { signal: AbortSignal.timeout(5000) },
+    const cost = await fetchSessionCost(
+      effectiveServerUrl(),
+      id,
+      serverFetch as unknown as (input: string, init: RequestInit) => Promise<Response>,
     );
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const cost = (await res.json()) as SessionCost;
+    if (!cost) throw new Error('no figures');
     sessionCost.id = id;
     sessionCost.cost = cost;
   } catch {

@@ -14,6 +14,10 @@
   import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
   import { storedEffort } from '$lib/modelSelection';
   import { runSlash, type SlashDeps } from '$lib/chat/commands';
+  import { fetchSessionStatus, type SessionPair } from '$lib/chat/statusCard';
+  import { rememberedSessionModel } from '$lib/stores/sessionModel.svelte';
+  import { sessionCost } from '$lib/stores/sessionCost.svelte';
+  import { fetchSessionCost } from '$lib/sessionCost';
   import { applySlashPick, moveSlashIndex, slashMenuItems, type SlashMenuItem } from '$lib/chat/slashMenu';
   import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
   import type { AttachType, Attachment } from '$lib/types';
@@ -495,8 +499,55 @@
         persistConfig();
       },
       newChat: () => startNewChat(),
+      // `/status`: the pair the next turn will carry, and the session's own
+      // figures, measured by the server that holds the transcript.
+      sessionPair: () => currentPair(),
+      sessionStatus: () =>
+        fetchSessionStatus(
+          effectiveServerUrl(),
+          app.activeChatId ?? '',
+          currentPair(),
+          serverFetch as unknown as (input: string, init: RequestInit) => Promise<Response>,
+        ),
+      // `/cost`: asked again now, so the card is the book's figure and not
+      // whatever the header happened to cache.
+      sessionSpend: async () => {
+        const id = app.activeChatId ?? '';
+        const cost = await fetchSessionCost(
+          effectiveServerUrl(),
+          id,
+          serverFetch as unknown as (input: string, init: RequestInit) => Promise<Response>,
+        );
+        return cost ?? (sessionCost.id === id ? sessionCost.cost : null);
+      },
       isBusy: () => app.isGenerating,
     };
+  }
+
+  /** The provider and model this chat's next turn is sent with: what the tab
+   *  remembers for the session, else what the composer is set to. */
+  function currentPair(): SessionPair {
+    const remembered = app.activeChatId ? rememberedSessionModel(app.activeChatId) : undefined;
+    return {
+      providerId:
+        remembered?.providerId ??
+        conn.config.serverProviderId ??
+        conn.backend?.activeProviderId ??
+        null,
+      model: remembered?.model ?? conn.config.serverModel ?? conn.backend?.activeModel ?? null,
+    };
+  }
+
+  /** The card a command drew (`/status`, `/cost`): a picture, not prose. */
+  function pushSystemCard(card: import('$lib/types').CommandCard, command: string) {
+    app.messages.push({
+      id: crypto.randomUUID(),
+      role: 'system',
+      content: '',
+      command,
+      card,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    });
   }
 
   /** The answer to a slash command, kept with the command that asked for it. */
@@ -541,6 +592,7 @@
       const result = await runSlash(text.trim(), slashDeps(), app.locale);
       if (result.kind !== 'passthrough') {
         if (result.kind === 'answer') pushSystemNote(result.text, text.trim());
+        else if (result.kind === 'card') pushSystemCard(result.card, text.trim());
         else openModelModal();
         // Only the command text goes: attachments waiting in the composer stay.
         text = '';
