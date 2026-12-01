@@ -24,18 +24,41 @@ use std::sync::{Arc, Mutex};
 
 const SESSION: &str = "session-from-the-fake-server";
 
+/// One request as the fake server saw it: what it asked, the session id it
+/// carried and the protocol version it came under.
+type Seen = (String, Option<String>, Option<String>);
+
 #[derive(Clone, Default)]
 struct Fake {
-    /// The id of every request, in order, and the session header it carried.
-    calls: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    /// The id of every request, in order, and the headers it carried.
+    calls: Arc<Mutex<Vec<Seen>>>,
+    /// The version this server answers the handshake with. The protocol says
+    /// every later request comes back under THAT one, not under the one the
+    /// client announced.
+    answers: Arc<Mutex<Option<String>>>,
 }
 
 impl Fake {
-    fn record(&self, method: &str, session: Option<String>) {
+    fn answering(version: &str) -> Self {
+        Self {
+            calls: Arc::default(),
+            answers: Arc::new(Mutex::new(Some(version.to_string()))),
+        }
+    }
+
+    fn version(&self) -> String {
+        self.answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(|| crate::PROTOCOL_VERSION.to_string())
+            .clone()
+    }
+
+    fn record(&self, method: &str, session: Option<String>, version: Option<String>) {
         self.calls
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((method.to_string(), session));
+            .push((method.to_string(), session, version));
     }
 
     fn methods(&self) -> Vec<String> {
@@ -43,7 +66,7 @@ impl Fake {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .map(|(method, _)| method.clone())
+            .map(|(method, _, _)| method.clone())
             .collect()
     }
 
@@ -52,8 +75,18 @@ impl Fake {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
-            .find(|(seen, _)| seen == method)
-            .map(|(_, session)| session.clone())
+            .find(|(seen, _, _)| seen == method)
+            .map(|(_, session, _)| session.clone())
+    }
+
+    /// What `MCP-Protocol-Version` the request for `method` carried.
+    fn version_of(&self, method: &str) -> Option<Option<String>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(seen, _, _)| seen == method)
+            .map(|(_, _, version)| version.clone())
     }
 }
 
@@ -70,9 +103,27 @@ async fn handle(State(fake): State<Fake>, headers: HeaderMap, Json(body): Json<V
         .get("mcp-session-id")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let version = headers
+        .get("mcp-protocol-version")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     let method = body["method"].as_str().unwrap_or("").to_string();
     let id = body["id"].clone();
-    fake.record(&method, session.clone());
+    fake.record(&method, session.clone(), version.clone());
+
+    // The protocol says every request AFTER the handshake travels under the
+    // version the handshake settled on, and a server may refuse the ones that
+    // do not. This one does (2025-06-18, "Protocol Version Header").
+    if method != "initialize" && version.as_deref() != Some(fake.version().as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "MCP-Protocol-Version did not come back with '{}' (saw {version:?})",
+                method
+            ),
+        )
+            .into_response();
+    }
 
     match method.as_str() {
         "initialize" => {
@@ -80,7 +131,7 @@ async fn handle(State(fake): State<Fake>, headers: HeaderMap, Json(body): Json<V
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "protocolVersion": "2025-06-18",
+                    "protocolVersion": fake.version(),
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "fake", "version": "1" }
                 }
@@ -131,7 +182,12 @@ async fn handle(State(fake): State<Fake>, headers: HeaderMap, Json(body): Json<V
 
 /// Starts the fake server on a port the OS picks, and returns its address.
 async fn spawn_fake() -> (String, Fake) {
-    let fake = Fake::default();
+    spawn_fake_answering(crate::PROTOCOL_VERSION).await
+}
+
+/// The same, answering the handshake with a version of its own choosing.
+async fn spawn_fake_answering(version: &str) -> (String, Fake) {
+    let fake = Fake::answering(version);
     let app = Router::new().route("/mcp", post(handle)).with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -196,4 +252,41 @@ async fn a_remote_server_speaks_the_handshake_lists_its_tools_and_runs_one() {
         ],
         "the server was spoken to in an order it cannot follow"
     );
+}
+
+/// The protocol says every request after the handshake carries
+/// `MCP-Protocol-Version`, and the id travels in the header while the session
+/// does in another. It is the version the two sides SETTLED ON that comes back,
+/// not the one we announced: a server that answers with an older revision must
+/// see that older one from then on (2026-12-01).
+#[tokio::test]
+async fn every_request_after_the_handshake_carries_the_version_it_settled_on() {
+    let (url, fake) = spawn_fake_answering("2024-11-05").await;
+
+    let client = McpClient::connect_http(&remote_config(url))
+        .await
+        .expect("the handshake over HTTP failed");
+    client
+        .call_tool("echo", Some(json!({ "text": "hi" })))
+        .await
+        .expect("tools/call over HTTP failed");
+
+    // The handshake is where the two agree: it cannot carry the answer.
+    assert_eq!(fake.version_of("initialize"), Some(None));
+    assert_eq!(
+        fake.version_of("notifications/initialized"),
+        Some(Some("2024-11-05".to_string())),
+        "the notification after the handshake did not carry the version"
+    );
+    assert_eq!(
+        fake.version_of("tools/list"),
+        Some(Some("2024-11-05".to_string())),
+        "tools/list did not carry the version the handshake settled on"
+    );
+    assert_eq!(
+        fake.version_of("tools/call"),
+        Some(Some("2024-11-05".to_string())),
+        "tools/call did not carry it either"
+    );
+    assert!(fake.version().as_str() == "2024-11-05");
 }
