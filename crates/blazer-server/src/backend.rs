@@ -618,6 +618,13 @@ pub fn chat_selectable_providers(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendStateView {
+    /// The provider and model a request that names NEITHER gets: the server's
+    /// only stored choice, and the one `/api/backend/default` writes.
+    pub default_provider_id: String,
+    pub default_model: Option<String>,
+    /// Aliases of the pair above, kept because every client in the wild reads
+    /// these names. Not a second state: `snapshot` fills both from the same
+    /// default.
     pub active_provider_id: String,
     pub active_provider_label: String,
     pub active_provider_kind: String,
@@ -859,7 +866,12 @@ pub struct BackendManager {
     /// configured one. Kept so a per-request model does not pay for a fresh
     /// connection pool on every turn.
     model_clients: RwLock<std::collections::HashMap<(String, String), Arc<dyn LlmProvider>>>,
-    active_provider_id: RwLock<String>,
+    /// The DEFAULT pair: who serves a request that names neither provider nor
+    /// model. It is not "the active provider" — a session carries its own pair
+    /// in the request, and choosing a model here never changes another
+    /// conversation (design 2026-11-14, step 5).
+    default_provider_id: RwLock<String>,
+    default_model: RwLock<Option<String>>,
     fim_provider_id: RwLock<Option<String>>,
     vision_provider_id: RwLock<Option<String>>,
     oracle_provider_id: RwLock<Option<String>>,
@@ -945,14 +957,32 @@ impl BackendManager {
             .map(|p| blazer_common::routes_store::load_at(p))
             .unwrap_or_default();
 
+        // The default pair, resolved once at startup: the provider the store (or
+        // the config, for an install that never chose one) names, and the model
+        // the store names for it — or, when the store names no model, the one
+        // that provider is configured with. Either way a request without a pair
+        // lands on something concrete.
+        let default_provider_id = stored_routes
+            .default_provider_id
+            .clone()
+            .or_else(|| stored_routes.active_provider_id.clone())
+            .unwrap_or_else(|| config.active_provider_id());
+        let default_model = stored_routes
+            .default_model
+            .clone()
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .or_else(|| {
+                providers
+                    .get(&default_provider_id)
+                    .and_then(|runtime| runtime.config.model_name.clone())
+            });
+
         Ok(Self {
             providers: RwLock::new(providers),
             model_clients: RwLock::new(std::collections::HashMap::new()),
-            active_provider_id: RwLock::new(
-                stored_routes
-                    .active_provider_id
-                    .unwrap_or_else(|| config.active_provider_id()),
-            ),
+            default_provider_id: RwLock::new(default_provider_id),
+            default_model: RwLock::new(default_model),
             fim_provider_id: RwLock::new(
                 stored_routes
                     .fim_provider_id
@@ -1134,12 +1164,13 @@ impl BackendManager {
         *self.providers_stamp.write().await = stamp;
         self.model_clients.write().await.clear();
         blazer_common::ledger::forget_prices();
-        // A provider that left the file may still be the active one. Routes
+        // A provider that left the file may still be the DEFAULT one. Routes
         // pointing at it already fall back on their own (`live_role`), but the
-        // active id must too or every turn would fail on a missing provider.
+        // default pair must too or every request that names nothing would fail
+        // on a missing provider.
         let (active_missing, first_provider) = {
             let providers = self.providers.read().await;
-            let active_id = self.active_provider_id.read().await.clone();
+            let active_id = self.default_provider_id.read().await.clone();
             (
                 !providers.contains_key(&active_id),
                 providers.keys().next().cloned(),
@@ -1148,9 +1179,12 @@ impl BackendManager {
         if active_missing {
             if let Some(first) = first_provider {
                 tracing::warn!(
-                    "the active provider disappeared from providers.json; switching to '{first}'"
+                    "the default provider disappeared from providers.json; switching to '{first}'"
                 );
-                *self.active_provider_id.write().await = first;
+                *self.default_provider_id.write().await = first;
+                // The stored model belonged to the provider that is gone: a
+                // model id means nothing on another endpoint.
+                *self.default_model.write().await = None;
             }
         }
         tracing::info!("providers.json changed on disk; reloaded without a restart");
@@ -1295,13 +1329,24 @@ impl BackendManager {
     pub async fn route_handles(&self) -> Result<BackendRouteHandles> {
         self.reload_providers_if_changed().await;
         self.ensure_chatgpt_credential_fresh().await;
-        let active_id = self.active_provider_id.read().await.clone();
+        let active_id = self.default_provider_id.read().await.clone();
         let configured_fim_provider_id = self.fim_provider_id.read().await.clone();
         let configured_vision_provider_id = self.vision_provider_id.read().await.clone();
         let configured_oracle_provider_id = self.oracle_provider_id.read().await.clone();
         let fim_model = self.fim_model.read().await.clone();
         let vision_model = self.vision_model.read().await.clone();
         let oracle_model = self.oracle_model.read().await.clone();
+        // Read before the provider map: the default pair is decided here and
+        // applied to the AGENT handle only, on a copy. Writing it into the
+        // provider's own config would let one surface's choice follow every
+        // route that falls back to that provider, and `providers.json` must
+        // never hold it.
+        let default_model = self
+            .default_model
+            .read()
+            .await
+            .clone()
+            .filter(|model| !model.is_empty());
         let providers = self.providers.read().await;
         // A dangling role also drops its model override: the model belonged to
         // the provider that is gone.
@@ -1343,7 +1388,17 @@ impl BackendManager {
         if let Some(model) = oracle_model.filter(|m| !m.is_empty()) {
             oracle.config.model_name = Some(model);
         }
-
+        let mut agent = agent;
+        let default_model = default_model
+            .filter(|model| agent.config.model_name.as_deref() != Some(model.as_str()));
+        // The map is done with: the client for another model takes its own
+        // locks and must not be built underneath this one.
+        drop(providers);
+        if let Some(model) = default_model {
+            let config = agent.config.clone();
+            agent.client = self.client_for_model(&active_id, &model, &config).await;
+            agent.config.model_name = Some(model);
+        }
         Ok(BackendRouteHandles {
             agent,
             fim,
@@ -1426,7 +1481,7 @@ impl BackendManager {
             return Err(anyhow!("model name is empty"));
         }
         self.ensure_chatgpt_credential_fresh().await;
-        let active_id = self.active_provider_id.read().await.clone();
+        let active_id = self.default_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
         let lists_model = |runtime: &RuntimeProvider| {
@@ -1612,7 +1667,7 @@ impl BackendManager {
     /// otherwise the vision provider, otherwise the active provider. Resolved
     /// independently of `route_handles` to keep the OCR endpoint self-contained.
     pub async fn ocr_provider_handle(&self) -> Result<BackendProviderHandle> {
-        let active_id = self.active_provider_id.read().await.clone();
+        let active_id = self.default_provider_id.read().await.clone();
         let configured_ocr = self.ocr_provider_id.read().await.clone();
         let configured_vision = self.vision_provider_id.read().await.clone();
         let ocr_model = self.ocr_model.read().await.clone();
@@ -1651,7 +1706,7 @@ impl BackendManager {
     /// Resolve the provider used for session-title generation: the dedicated
     /// `title_provider` if set, otherwise the active provider.
     pub async fn title_provider_handle(&self) -> Result<BackendProviderHandle> {
-        let active_id = self.active_provider_id.read().await.clone();
+        let active_id = self.default_provider_id.read().await.clone();
         let configured_title = self.title_provider_id.read().await.clone();
         let title_model = self.title_model.read().await.clone();
         let resolved = configured_title.unwrap_or(active_id);
@@ -1672,7 +1727,7 @@ impl BackendManager {
     /// Resolve the provider used by the Zone A web_search filter pass: the
     /// dedicated `web_filter_provider` if set, otherwise the active provider.
     pub async fn web_filter_provider_handle(&self) -> Result<BackendProviderHandle> {
-        let active_id = self.active_provider_id.read().await.clone();
+        let active_id = self.default_provider_id.read().await.clone();
         let configured = self.web_filter_provider_id.read().await.clone();
         let model = self.web_filter_model.read().await.clone();
         let resolved = configured.unwrap_or(active_id);
@@ -1704,7 +1759,7 @@ impl BackendManager {
     /// 3. otherwise the active provider, which is what the designer used
     ///    before it had a route of its own.
     pub async fn designer_provider_handle(&self) -> Result<BackendProviderHandle> {
-        let active_id = self.active_provider_id.read().await.clone();
+        let active_id = self.default_provider_id.read().await.clone();
         let configured_designer = self.designer_provider_id.read().await.clone();
         let designer_model = self.designer_model.read().await.clone();
         let providers = self.providers.read().await;
@@ -1959,6 +2014,11 @@ impl BackendManager {
         let views = chat_selectable_providers(views, &routes_view);
 
         Ok(BackendStateView {
+            // The default pair, under its own name…
+            default_provider_id: active_id.clone(),
+            default_model: routes.agent.config.model_name.clone(),
+            // …and under the names older clients read. Same values: `active*`
+            // is an alias now, not a different state.
             active_provider_id: active_id.clone(),
             active_provider_label: routes.agent.config.display_name(&active_id),
             active_provider_kind: routes.agent.config.provider.clone(),
@@ -1995,11 +2055,24 @@ impl BackendManager {
         })
     }
 
+    /// Choose the DEFAULT pair: who serves a request that names neither provider
+    /// nor model. `/api/backend/default` is the name; `/api/backend/select`
+    /// stays as its deprecated alias.
+    ///
+    /// It writes `routes.json` and NOTHING in `providers.json`, so the setters
+    /// that patch one field of a provider's config cannot lose it. A request
+    /// that carries its own pair never reads this.
     pub async fn select_backend(&self, request: SelectBackendRequest) -> Result<BackendStateView> {
         let provider_id = request.provider_id.trim().to_string();
         if provider_id.is_empty() {
             return Err(anyhow!("provider_id cannot be empty"));
         }
+        // Trimmed once: it is both validated against the provider and stored.
+        let requested_model = request
+            .model_name
+            .clone()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
 
         {
             let mut providers = self.providers.write().await;
@@ -2007,12 +2080,7 @@ impl BackendManager {
                 .get_mut(&provider_id)
                 .ok_or_else(|| anyhow!("provider '{}' is not configured", provider_id))?;
 
-            if let Some(model_name) = request
-                .model_name
-                .clone()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-            {
+            if let Some(model_name) = requested_model.clone() {
                 let kind = runtime.config.model_kind(&provider_id, &model_name);
                 if kind != blazer_common::llm::ModelKind::Chat {
                     return Err(anyhow!(
@@ -2021,6 +2089,9 @@ impl BackendManager {
                         kind.as_str()
                     ));
                 }
+                // The model lives in the provider's client, and the provider
+                // must list it for a bare-name request to resolve back to it.
+                // This is in memory only: `providers.json` is not written here.
                 runtime.config.model_name = Some(model_name.clone());
                 let mut models = runtime.config.models.clone();
                 if !models.iter().any(|value| value == &model_name) {
@@ -2031,8 +2102,24 @@ impl BackendManager {
             }
         }
 
-        *self.active_provider_id.write().await = provider_id;
+        *self.default_provider_id.write().await = provider_id;
+        // No model in the request leaves the stored one alone: `/provider X`
+        // changes who serves the default, not which model.
+        if let Some(model_name) = requested_model {
+            *self.default_model.write().await = Some(model_name);
+        }
+        self.persist_routes().await;
         self.snapshot().await
+    }
+
+    /// Point the DEFAULT at `provider_id`, dropping a stored model that
+    /// belonged to whatever was the default before: a model id means nothing on
+    /// another endpoint, and keeping it would send unknown names there.
+    async fn set_default_provider(&self, provider_id: String) {
+        if *self.default_provider_id.read().await != provider_id {
+            *self.default_model.write().await = None;
+        }
+        *self.default_provider_id.write().await = provider_id;
     }
 
     /// The periodic read: each provider that has a key is asked once for its own
@@ -2244,7 +2331,7 @@ impl BackendManager {
             .await
             .insert(provider_id.clone());
 
-        *self.active_provider_id.write().await = provider_id;
+        self.set_default_provider(provider_id).await;
         self.note_providers_file_written().await;
         self.snapshot().await
     }
@@ -2439,7 +2526,9 @@ impl BackendManager {
         drop(providers);
 
         if let Some(active_provider_id) = next_active_provider_id {
-            *self.active_provider_id.write().await = active_provider_id;
+            // Naming a different default provider drops the stored model: the
+            // model id belonged to the provider that is no longer the default.
+            self.set_default_provider(active_provider_id).await;
         }
         *self.fim_provider_id.write().await = next_fim_provider_id;
         *self.vision_provider_id.write().await = next_vision_provider_id;
@@ -2498,10 +2587,17 @@ impl BackendManager {
     }
 
     /// Write the current routes to the writable store so they survive restarts.
+    ///
+    /// The default pair is written under BOTH names: `default_*` is what this
+    /// build reads, `active_provider_id` is the mirror an older server looks
+    /// for. Nothing reads `active_provider_id` to decide a conversation.
     async fn persist_routes(&self) {
         if let Some(ref routes_path) = self.routes_path {
+            let default_provider_id = self.default_provider_id.read().await.clone();
             let file = blazer_common::routes_store::RoutesStoreFile {
-                active_provider_id: Some(self.active_provider_id.read().await.clone()),
+                default_provider_id: Some(default_provider_id.clone()),
+                default_model: self.default_model.read().await.clone(),
+                active_provider_id: Some(default_provider_id),
                 fim_provider_id: self.fim_provider_id.read().await.clone(),
                 vision_provider_id: self.vision_provider_id.read().await.clone(),
                 oracle_provider_id: self.oracle_provider_id.read().await.clone(),
@@ -2864,7 +2960,7 @@ impl BackendManager {
         // would fall back to the client's "local-model" and fail in a way that
         // points nowhere. Leave the previous active provider in place.
         if config.model_name.is_some() {
-            *self.active_provider_id.write().await = id.clone();
+            self.set_default_provider(id.clone()).await;
         }
 
         let state = self.snapshot().await?;
@@ -2923,9 +3019,12 @@ impl BackendManager {
                 .cloned()
         };
         if let Some(fallback) = fallback {
-            let mut active = self.active_provider_id.write().await;
+            let mut active = self.default_provider_id.write().await;
             if *active == id {
                 *active = fallback.clone();
+                // The stored model was this provider's; it means nothing on the
+                // one that takes over.
+                *self.default_model.write().await = None;
             }
             // Every role that pointed at it, with its model: the model was that
             // provider's. Embeddings has no fallback, so it simply goes unset.
@@ -5893,6 +5992,269 @@ pub(crate) mod tests {
             manager.snapshot().await.unwrap().active_provider_id,
             "local",
             "routing a session must not move the server's active provider"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    // ---------------------------------------------------------------------
+    // The DEFAULT pair (design 2026-11-14, step 5): what a request that names
+    // neither provider nor model gets, stored in routes.json, written by
+    // `select` / `POST /api/backend/default`, applied by `route_handles`.
+    // ---------------------------------------------------------------------
+
+    fn two_providers() -> Config {
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "ornith-1.0-35b"));
+        config
+            .providers
+            .insert("cloud".into(), local_provider("Cloud", "mimo-v2-300b"));
+        config
+    }
+
+    #[tokio::test]
+    async fn select_persists_the_default_pair_across_a_restart() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-default-pair.json");
+        let auth_path = unique_temp_path("auth-default-pair.json");
+        let routes_path = unique_temp_path("routes-default-pair.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let config = two_providers();
+        let manager = BackendManager::new(&config).unwrap();
+        let state = manager
+            .select_backend(SelectBackendRequest {
+                provider_id: "cloud".into(),
+                model_name: Some("mimo-v2-300b".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.default_provider_id, "cloud");
+        assert_eq!(state.default_model.as_deref(), Some("mimo-v2-300b"));
+
+        let stored = blazer_common::routes_store::load_at(&routes_path);
+        assert_eq!(stored.default_provider_id.as_deref(), Some("cloud"));
+        assert_eq!(stored.default_model.as_deref(), Some("mimo-v2-300b"));
+        assert_eq!(
+            stored.active_provider_id.as_deref(),
+            Some("cloud"),
+            "the old name is written too, as a mirror for an older server"
+        );
+        assert!(
+            !providers_path.exists(),
+            "select writes routes.json and nothing else"
+        );
+
+        // The restart: same files, a manager built from scratch.
+        let restarted = BackendManager::new(&config).unwrap();
+        let handle = restarted.route_handles().await.unwrap().agent;
+        assert_eq!(handle.id, "cloud");
+        assert_eq!(handle.config.model_name.as_deref(), Some("mimo-v2-300b"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn select_does_not_change_a_session_that_names_its_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-named-session.json");
+        let auth_path = unique_temp_path("auth-named-session.json");
+        let routes_path = unique_temp_path("routes-named-session.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let config = two_providers();
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .select_backend(SelectBackendRequest {
+                provider_id: "cloud".into(),
+                model_name: Some("mimo-v2-300b".into()),
+            })
+            .await
+            .unwrap();
+
+        // A session that names its own pair gets its own pair, whatever the
+        // default says.
+        let named = manager
+            .provider_handle_for_request(Some("local"), Some("ornith-1.0-35b"))
+            .await
+            .unwrap();
+        assert_eq!(named.id, "local");
+        assert_eq!(named.config.model_name.as_deref(), Some("ornith-1.0-35b"));
+
+        // And one that names nothing gets the default.
+        let unnamed = manager.provider_handle_for_request(None, None).await.unwrap();
+        assert_eq!(unnamed.id, "cloud");
+        assert_eq!(unnamed.config.model_name.as_deref(), Some("mimo-v2-300b"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_model_uses_the_persisted_default() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-persisted-default.json");
+        let auth_path = unique_temp_path("auth-persisted-default.json");
+        let routes_path = unique_temp_path("routes-persisted-default.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        // Written by an older run: only the new names, no `active_provider_id`.
+        std::fs::write(
+            &routes_path,
+            r#"{"default_provider_id":"cloud","default_model":"mimo-v2-300b"}"#,
+        )
+        .unwrap();
+        let config = two_providers();
+        let manager = BackendManager::new(&config).unwrap();
+
+        let handle = manager.provider_handle_for_request(None, None).await.unwrap();
+        assert_eq!(handle.id, "cloud");
+        assert_eq!(handle.config.model_name.as_deref(), Some("mimo-v2-300b"));
+        assert_eq!(
+            manager.snapshot().await.unwrap().default_model.as_deref(),
+            Some("mimo-v2-300b"),
+            "the default the state reports is the one a request without a model gets"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn an_old_select_response_keeps_the_active_aliases() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-select-aliases.json");
+        let auth_path = unique_temp_path("auth-select-aliases.json");
+        let routes_path = unique_temp_path("routes-select-aliases.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let config = two_providers();
+        let manager = BackendManager::new(&config).unwrap();
+        let state = manager
+            .select_backend(SelectBackendRequest {
+                provider_id: "cloud".into(),
+                model_name: Some("mimo-v2-300b".into()),
+            })
+            .await
+            .unwrap();
+
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["activeProviderId"], "cloud", "{json}");
+        assert_eq!(json["activeModel"], "mimo-v2-300b", "{json}");
+        assert_eq!(json["defaultProviderId"], "cloud", "{json}");
+        assert_eq!(json["defaultModel"], "mimo-v2-300b", "{json}");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn update_routes_still_persists_the_per_workload_routes() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-workloads.json");
+        let auth_path = unique_temp_path("auth-workloads.json");
+        let routes_path = unique_temp_path("routes-workloads.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let config = two_providers();
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .select_backend(SelectBackendRequest {
+                provider_id: "cloud".into(),
+                model_name: Some("mimo-v2-300b".into()),
+            })
+            .await
+            .unwrap();
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                title_provider_id: Some("local".into()),
+                title_model: Some("ornith-1.0-35b".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let stored = blazer_common::routes_store::load_at(&routes_path);
+        assert_eq!(stored.title_provider_id.as_deref(), Some("local"));
+        assert_eq!(stored.title_model.as_deref(), Some("ornith-1.0-35b"));
+        assert_eq!(
+            stored.default_provider_id.as_deref(),
+            Some("cloud"),
+            "the per-workload write keeps the default pair"
+        );
+        assert_eq!(stored.default_model.as_deref(), Some("mimo-v2-300b"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn removing_the_default_provider_reassigns_only_the_default() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-remove-default.json");
+        let auth_path = unique_temp_path("auth-remove-default.json");
+        let routes_path = unique_temp_path("routes-remove-default.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let config = two_providers();
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .select_backend(SelectBackendRequest {
+                provider_id: "cloud".into(),
+                model_name: Some("mimo-v2-300b".into()),
+            })
+            .await
+            .unwrap();
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                title_provider_id: Some("local".into()),
+                title_model: Some("ornith-1.0-35b".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let after = manager.remove_provider("cloud").await.unwrap();
+        assert_eq!(after.default_provider_id, "local");
+        assert_eq!(
+            after.default_model.as_deref(),
+            Some("ornith-1.0-35b"),
+            "the removed provider's model must not survive; the new default's own model takes over"
+        );
+        assert_eq!(
+            after.configured_title_provider_id.as_deref(),
+            Some("local"),
+            "a per-workload route is not the default and is left alone"
+        );
+        let stored = blazer_common::routes_store::load_at(&routes_path);
+        assert_eq!(stored.default_provider_id.as_deref(), Some("local"));
+        assert_ne!(
+            stored.default_model.as_deref(),
+            Some("mimo-v2-300b"),
+            "and the model of the provider that left is not persisted either"
         );
 
         let _ = std::fs::remove_file(providers_path);
