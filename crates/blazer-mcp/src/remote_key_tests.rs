@@ -296,4 +296,33 @@ mod a_key_written_into_the_url {
             "the error says which server: {message}"
         );
     }
+
+    /// reqwest does not write back the URL it was given but the one it parsed:
+    /// a URL with no path gains a `/`, a host in capitals is lowered. Swapping
+    /// the text we were given for its masked form misses that one, and the key
+    /// it carries went out whole in the error.
+    #[tokio::test]
+    async fn a_url_reqwest_rewrites_does_not_leak_the_key_either() {
+        let config = McpServerConfig {
+            name: "private".to_string(),
+            server_type: "http".to_string(),
+            url: Some("http://LOCALHOST:1?api_key=s3cret-value-that-must-not-travel".to_string()),
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            bearer_token_env: None,
+            tool_timeout_secs: None,
+        };
+        let error = match McpClient::connect_http(&expand_server_config(&config)).await {
+            Ok(_) => panic!("nothing listens on port 1"),
+            Err(error) => error,
+        };
+
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains(KEY_VALUE),
+            "the error carries the key: {message}"
+        );
+    }
 }
