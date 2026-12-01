@@ -231,6 +231,9 @@ export async function upsertMcpServer(body: {
   args?: string[];
   env?: Record<string, string>;
   url?: string;
+  headers?: Record<string, string>;
+  /** The variable the key of a remote server comes from, never the key. */
+  bearerTokenEnv?: string;
 }): Promise<string | null> {
   try {
     const res = await serverFetch('/api/mcp/config/upsert', {

@@ -7,6 +7,7 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
   import { copyFor } from '$lib/i18n';
+  import { buildMcpServerBody, mcpFormProblem } from '$lib/mcpForm';
   import { toasts } from '$lib/stores/toasts.svelte';
   import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
   import { app }                              from '$lib/stores/app.svelte';
@@ -77,11 +78,15 @@
   let memoryMsg = $state<string | null>(null);
   let memoryConfirmDelete = $state(false);
 
-  /** Adding a server by hand. Only `stdio` connects today: it spawns a
-   *  subprocess and needs a command. */
+  /** Adding a server by hand: a command starts a process on the machine, a
+   *  url points at one that is already running. */
   let mcpName = $state('');
   let mcpCommand = $state('');
   let mcpArgs = $state('');
+  let mcpUrl = $state('');
+  /** The environment variable a remote server's key is read from. The key
+   *  itself is never typed here, so it never reaches this page or the file. */
+  let mcpTokenEnv = $state('');
   let mcpBusy = $state<string | null>(null);
   let mcpMsg = $state<string | null>(null);
   let mcpQuery = $state('');
@@ -89,26 +94,32 @@
   let mcpCatalogueOpen = $state(false);
 
   async function addMcpServer() {
-    const name = mcpName.trim();
-    if (!name) return;
+    const fields = {
+      name: mcpName,
+      command: mcpCommand,
+      args: mcpArgs,
+      url: mcpUrl,
+      tokenEnv: mcpTokenEnv,
+    };
+    const problem = mcpFormProblem(fields);
+    if (problem) {
+      mcpMsg = copy[problem];
+      return;
+    }
     mcpBusy = 'add';
     mcpMsg = null;
-    const error = await upsertMcpServer({
-      name,
-      serverType: 'stdio',
-      // Split on whitespace: it is how every MCP README writes the arguments,
-      // so it is what a person will paste.
-      command: mcpCommand.trim() || undefined,
-      args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/) : undefined,
-    });
+    const body = buildMcpServerBody(fields);
+    const error = await upsertMcpServer(body);
     mcpBusy = null;
     if (error) {
       mcpMsg = `No se pudo añadir: ${error}`;
     } else {
-      mcpMsg = `${name} añadido. Si no conecta, te avisa.`;
+      mcpMsg = `${body.name} añadido. Si no conecta, te avisa.`;
       mcpName = '';
       mcpCommand = '';
       mcpArgs = '';
+      mcpUrl = '';
+      mcpTokenEnv = '';
     }
   }
 
@@ -731,6 +742,32 @@
             />
           </div>
           <div class="input-row">
+            <!-- A remote server: the url of one that is already running. With
+                 one written, the command above is left out of what is saved. -->
+            <input
+              class="finput"
+              bind:value={mcpUrl}
+              placeholder={copy.mcpUrlPlaceholder}
+              autocomplete="off"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-protonpass-ignore="true"
+            />
+            <!-- The name of the variable, never the key: a key typed into a
+                 form ends up in the browser's history and in this page's. -->
+            <input
+              class="finput"
+              bind:value={mcpTokenEnv}
+              placeholder={copy.mcpTokenEnvPlaceholder}
+              autocomplete="off"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-protonpass-ignore="true"
+            />
+          </div>
+          <div class="input-row">
             <button class="preset-btn" onclick={addMcpServer} disabled={mcpBusy !== null || !mcpName.trim()}>
               {mcpBusy === 'add' ? '…' : 'Añadir'}
             </button>
@@ -742,6 +779,7 @@
             Un servidor MCP es un proceso del servidor, fuera de la jaula del runner: alcanza
             lo que alcance el contenedor. Revisa el comando antes de añadirlo.
           </p>
+          <p class="hint-box" style="margin:0">{copy.mcpRemoteHint}</p>
           {#if mcpMsg}<div class="conn-status">{mcpMsg}</div>{/if}
         </div>
 

@@ -543,6 +543,8 @@ pub(crate) struct McpConfigUpsertRequest {
     args: Option<Vec<String>>,
     env: Option<std::collections::HashMap<String, String>>,
     url: Option<String>,
+    headers: Option<std::collections::HashMap<String, String>>,
+    bearer_token_env: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

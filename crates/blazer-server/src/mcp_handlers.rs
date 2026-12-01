@@ -228,6 +228,79 @@ pub(crate) async fn mcp_registry_handler(
     )
 }
 
+/// What the form sent, as the config to save — or why it cannot be saved.
+///
+/// A remote server is named by its url; a local one needs the command that
+/// starts it. What the form does not know about is kept from `previous`: the
+/// time limit, the headers and the variable the key comes from.
+fn config_from_request(
+    request: &McpConfigUpsertRequest,
+    previous: Option<&blazer_mcp::McpServerConfig>,
+) -> Result<blazer_mcp::McpServerConfig, String> {
+    let name = request.name.trim();
+    if name.is_empty() {
+        return Err("the name of the server is empty".to_string());
+    }
+
+    let server_type = request.server_type.trim().to_lowercase();
+    let command = request
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .map(str::to_string);
+    let url = request
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
+
+    match server_type.as_str() {
+        "stdio" => {
+            if command.is_none() {
+                return Err("a stdio MCP server needs the command that starts it".to_string());
+            }
+        }
+        "http" | "sse" => {
+            let url = url
+                .clone()
+                .ok_or_else(|| "a remote MCP server needs its url".to_string())?;
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(format!(
+                    "'{url}' is not an http or https address, so no server can be reached there"
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "'{other}' is not a transport Blazer has; a server is either stdio or http"
+            ))
+        }
+    }
+
+    let headers = match &request.headers {
+        Some(headers) => headers.clone(),
+        None => previous.map(|server| server.headers.clone()).unwrap_or_default(),
+    };
+    let bearer_token_env = match &request.bearer_token_env {
+        Some(variable) => Some(variable.trim().to_string()).filter(|value| !value.is_empty()),
+        None => previous.and_then(|server| server.bearer_token_env.clone()),
+    };
+
+    Ok(blazer_mcp::McpServerConfig {
+        name: name.to_string(),
+        server_type,
+        url,
+        command,
+        args: request.args.clone().unwrap_or_default(),
+        env: request.env.clone().unwrap_or_default(),
+        headers,
+        bearer_token_env,
+        tool_timeout_secs: previous.and_then(|server| server.tool_timeout_secs),
+    })
+}
+
 pub(crate) async fn mcp_config_upsert_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<McpConfigUpsertRequest>,
@@ -237,28 +310,6 @@ pub(crate) async fn mcp_config_upsert_handler(
         return (
             StatusCode::BAD_REQUEST,
             axum::Json(serde_json::json!({ "error": "name cannot be empty" })),
-        );
-    }
-
-    let server_type = request.server_type.trim().to_lowercase();
-    // Saving one would only produce a server that can never connect.
-    if server_type != "stdio" {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({
-                "error": "only stdio MCP servers are supported for now"
-            })),
-        );
-    }
-
-    let command = request.command.map(|value| value.trim().to_string());
-    let url = request.url.map(|value| value.trim().to_string());
-    if command.as_deref().unwrap_or("").is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({
-                "error": "stdio MCP servers require a command"
-            })),
         );
     }
 
@@ -272,25 +323,18 @@ pub(crate) async fn mcp_config_upsert_handler(
         }
     };
 
-    // The form does not know about the time limit; editing must not lose it.
-    let tool_timeout_secs = config
-        .mcp_servers
-        .get(name)
-        .and_then(|server| server.tool_timeout_secs);
-    config.mcp_servers.insert(
-        name.to_string(),
-        blazer_mcp::McpServerConfig {
-            name: name.to_string(),
-            server_type: server_type.clone(),
-            url,
-            command,
-            args: request.args.unwrap_or_default(),
-            env: request.env.unwrap_or_default(),
-            headers: std::collections::HashMap::new(),
-            bearer_token_env: None,
-            tool_timeout_secs,
-        },
-    );
+    let previous = config.mcp_servers.get(name).cloned();
+    let saved = match config_from_request(&request, previous.as_ref()) {
+        Ok(server) => server,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({ "error": error })),
+            );
+        }
+    };
+    let server_type = saved.server_type.clone();
+    config.mcp_servers.insert(name.to_string(), saved);
 
     let config_path = match config.save_default() {
         Ok(path) => path.display().to_string(),
@@ -684,4 +728,125 @@ pub(crate) async fn mcp_prompts_handler(
             prompts,
         })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blazer_mcp::McpServerConfig;
+    use std::collections::HashMap;
+
+    fn request(server_type: &str) -> McpConfigUpsertRequest {
+        McpConfigUpsertRequest {
+            name: "remote".to_string(),
+            server_type: server_type.to_string(),
+            command: None,
+            args: None,
+            env: None,
+            url: None,
+            headers: None,
+            bearer_token_env: None,
+        }
+    }
+
+    /// The whole point of the lot: a remote server can be saved from the web
+    /// instead of being refused.
+    #[test]
+    fn a_remote_server_is_saved_with_its_url_and_the_variable_of_its_key() {
+        let request = McpConfigUpsertRequest {
+            url: Some("https://mcp.example.com/mcp".to_string()),
+            bearer_token_env: Some("MAIL_MCP_KEY".to_string()),
+            ..request("http")
+        };
+
+        let config = config_from_request(&request, None).expect("a remote server was refused");
+        assert_eq!(config.server_type, "http");
+        assert_eq!(config.url.as_deref(), Some("https://mcp.example.com/mcp"));
+        assert_eq!(config.bearer_token_env.as_deref(), Some("MAIL_MCP_KEY"));
+        assert!(config.command.is_none(), "a remote server keeps no command");
+    }
+
+    #[test]
+    fn a_remote_server_without_a_url_is_refused_and_says_so() {
+        let error = config_from_request(&request("http"), None)
+            .expect_err("a remote server without a url was saved");
+        assert!(error.contains("url"), "{error}");
+    }
+
+    #[test]
+    fn a_url_that_is_not_http_is_refused() {
+        let request = McpConfigUpsertRequest {
+            url: Some("mcp://example.com".to_string()),
+            ..request("http")
+        };
+        let error = config_from_request(&request, None).expect_err("a url that cannot be reached");
+        assert!(error.contains("http"), "{error}");
+    }
+
+    #[test]
+    fn a_local_server_still_needs_the_command_that_starts_it() {
+        let error = config_from_request(&request("stdio"), None)
+            .expect_err("a stdio server without a command was saved");
+        assert!(error.contains("command"), "{error}");
+    }
+
+    #[test]
+    fn a_transport_nobody_has_is_refused_instead_of_saved_broken() {
+        let error = config_from_request(&request("websocket"), None)
+            .expect_err("an unknown transport was saved");
+        assert!(error.contains("websocket"), "{error}");
+    }
+
+    /// The form knows the name, the url and the key variable; the rest of the
+    /// file entry is not its business, and editing a server must not throw it
+    /// away.
+    #[test]
+    fn what_the_form_does_not_know_about_survives_an_edit() {
+        let previous = McpServerConfig {
+            name: "remote".to_string(),
+            server_type: "http".to_string(),
+            url: Some("https://mcp.example.com/mcp".to_string()),
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            headers: HashMap::from([(
+                "X-Api-Key".to_string(),
+                "${BLAZER_TEST_HEADER}".to_string(),
+            )]),
+            bearer_token_env: Some("BLAZER_TEST_KEY".to_string()),
+            tool_timeout_secs: Some(1800),
+        };
+        let request = McpConfigUpsertRequest {
+            url: Some("https://mcp.example.com/mcp".to_string()),
+            ..request("http")
+        };
+
+        let config = config_from_request(&request, Some(&previous)).expect("the edit was refused");
+        assert_eq!(config.tool_timeout_secs, Some(1800));
+        assert_eq!(
+            config.headers.get("X-Api-Key").map(String::as_str),
+            Some("${BLAZER_TEST_HEADER}")
+        );
+        assert_eq!(config.bearer_token_env.as_deref(), Some("BLAZER_TEST_KEY"));
+    }
+
+    /// A config read back after saving must not print a key it carries.
+    #[test]
+    fn a_saved_remote_config_never_carries_the_key_itself() {
+        std::env::set_var("BLAZER_TEST_SAVED_KEY", "s3cret-value");
+        let request = McpConfigUpsertRequest {
+            url: Some("https://mcp.example.com/mcp".to_string()),
+            bearer_token_env: Some("BLAZER_TEST_SAVED_KEY".to_string()),
+            ..request("http")
+        };
+
+        let config = config_from_request(&request, None).expect("a remote server was refused");
+        let saved = serde_json::to_string(&config).expect("a config is not JSON");
+        assert!(saved.contains("bearerTokenEnv"), "{saved}");
+        assert!(!saved.contains("s3cret-value"), "{saved}");
+        assert!(
+            !format!("{config:?}").contains("s3cret-value"),
+            "the config prints its key"
+        );
+    }
 }
