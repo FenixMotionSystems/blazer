@@ -223,9 +223,11 @@ pub async fn clone_repo(
     }
 }
 
-/// The `/exec` answer: what the command printed, plus the one fact the caller
+/// The `/exec` answer: what the command printed, plus the two facts the caller
 /// cannot see for itself. The server (blazer-core) has no access to this disk,
-/// so a `scratch/scratch/` folder created by the run is reported from here.
+/// so a `scratch/scratch/` folder created by the run is reported from here; and
+/// the caps live in this process's cgroup, so which one stopped the command —
+/// and how much it was allowed — comes back here too.
 fn exec_payload(o: exec::ExecOutput) -> Value {
     json!({
         "stdout": o.stdout,
@@ -233,6 +235,10 @@ fn exec_payload(o: exec::ExecOutput) -> Value {
         "exit_code": o.exit_code,
         "timed_out": o.timed_out,
         "nested_scratch": o.nested_scratch,
+        // "memory" / "processes" when a cap killed it, null otherwise.
+        "limit_exceeded": o.limit_hit.map(|hit| hit.as_str()),
+        "memory_cap_bytes": o.memory_cap_bytes,
+        "process_cap": o.process_cap,
     })
 }
 
@@ -521,10 +527,33 @@ mod tests {
             exit_code: Some(0),
             timed_out: false,
             nested_scratch: true,
+            limit_hit: None,
+            memory_cap_bytes: Some(2 * 1024 * 1024 * 1024),
+            process_cap: Some(512),
         });
         assert_eq!(answer["stdout"], "ok");
         assert_eq!(answer["exit_code"], 0);
         assert_eq!(answer["nested_scratch"], true);
+        assert_eq!(answer["limit_exceeded"], serde_json::Value::Null);
+    }
+
+    /// A command killed by its cap has to say which cap, because blazer-core
+    /// turns that word into the error the model reads (F1, 30-11).
+    #[test]
+    fn the_exec_answer_says_which_cap_stopped_the_command() {
+        let answer = exec_payload(ExecOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            exit_code: None,
+            timed_out: false,
+            nested_scratch: false,
+            limit_hit: Some(crate::exec::LimitHit::Memory),
+            memory_cap_bytes: Some(64 * 1024 * 1024),
+            process_cap: Some(24),
+        });
+        assert_eq!(answer["limit_exceeded"], "memory");
+        assert_eq!(answer["memory_cap_bytes"], 64 * 1024 * 1024);
+        assert_eq!(answer["process_cap"], 24);
     }
 
     #[test]
