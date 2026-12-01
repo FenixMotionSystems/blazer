@@ -6,10 +6,11 @@
 //! (`2026-11-13-tabla-de-permisos-y-modos.md`, «Subagentes y miembros del
 //! swarm») settles it in three parts, and this module is the first two:
 //!
-//! 1. **`auto` is the ceiling.** Whatever the parent's mode says and whatever
-//!    a profile declares, a child never runs above `BypassPermissions` (the
-//!    code's name for `auto`), because nobody reviews it. Read-only profiles
-//!    (Plan) stay read-only: down is allowed, up is not.
+//! 1. **`auto` is the ceiling.** Whatever a profile declares, a child never
+//!    runs above `BypassPermissions` (the code's name for `auto`), because
+//!    nobody reviews it. Two things narrow it, and only two: a read-only
+//!    profile, and a parent in `plan` — that mode's children are how it looks
+//!    around, so they are `plan` too (lote 24).
 //! 2. **A fixed refusal list.** Critical actions, the tools that always ask a
 //!    person, asking the person, and launching more children are refused the
 //!    moment they are tried, with the reason — and the coordinator is told.
@@ -24,20 +25,28 @@
 
 use crate::tools::{RiskLevel, ToolType};
 use crate::PermissionMode;
+use std::path::Path;
 
 /// The most a child may run with. `auto` is `BypassPermissions` in the code.
 pub const CEILING: PermissionMode = PermissionMode::BypassPermissions;
 
 /// The mode a child actually runs with, given what its type or profile asked
-/// for.
+/// for and the mode its parent is running in.
 ///
-/// `Plan` stays `Plan`: a read-only profile is the one thing narrower than
-/// `auto`, and it must stay narrow. Everything else — `yolo` from a profile,
-/// a stray `swarm`, an `ask` that cannot ask anyone — lands on `auto`, the
-/// ceiling.
-pub fn ceiling_mode(requested: &PermissionMode) -> PermissionMode {
-    match requested {
-        PermissionMode::Plan => PermissionMode::Plan,
+/// Two things narrow a child, and only two:
+///
+/// - **the parent's mode.** A `plan` turn hands its children `plan`: they are
+///   how that turn looks around, so they read, search and report, and the one
+///   thing they may write is a plan — in the folder the run keeps its plans,
+///   and nowhere else ([`outside_the_plans_folder`]). Nothing else changes on
+///   disk, which is exactly what the parent's own mode promises;
+/// - **its profile.** A read-only profile (Plan) stays read-only.
+///
+/// Everything else — `yolo` from a profile, a stray `swarm`, an `ask` that
+/// cannot ask anyone — lands on `auto`, the ceiling.
+pub fn ceiling_mode(requested: &PermissionMode, parent: Option<&PermissionMode>) -> PermissionMode {
+    match (parent, requested) {
+        (Some(PermissionMode::Plan), _) | (_, PermissionMode::Plan) => PermissionMode::Plan,
         _ => CEILING,
     }
 }
@@ -155,9 +164,12 @@ pub fn refusal(tool_type: &ToolType, level: Option<&RiskLevel>) -> Option<Refusa
 /// what to do instead. `has_coordinator` is false for a blocking `sub_agent`
 /// whose report goes to the person through the parent's turn.
 ///
+/// `plans_dir` is `Some` when the child runs in `plan` because its parent
+/// does: then the list also says the one thing it may write and where.
+///
 /// It is deliberately short and concrete: a child that meets a wall mid-work
 /// needs to recognise it, not to study a manual.
-pub fn child_instructions(has_coordinator: bool) -> String {
+pub fn child_instructions(has_coordinator: bool, plans_dir: Option<&Path>) -> String {
     let instead = if has_coordinator {
         "do not look for a way around it: tell the coordinator the exact command (or tool \
          and arguments) and why the work needs it, then carry on with the rest. The \
@@ -166,7 +178,7 @@ pub fn child_instructions(has_coordinator: bool) -> String {
         "do not look for a way around it: name it in your final message — the exact \
          command or tool, and why the work needs it — and carry on with the rest."
     };
-    format!(
+    let list = format!(
         "## What you cannot do\n\
          \n\
          Nobody approves your calls, so these are refused the moment you try them:\n\
@@ -188,14 +200,48 @@ pub fn child_instructions(has_coordinator: bool) -> String {
          in every mode.\n\
          \n\
          When one of these is what the work needs, {instead}"
+    );
+    match plans_dir {
+        Some(dir) => format!("{list}\n\n{}", plan_child_section(dir, has_coordinator)),
+        None => list,
+    }
+}
+
+/// The paragraph a `plan` child reads: read-only, with the two exceptions the
+/// mode grants it — writing the plan (in the run's folder, nowhere else) and
+/// talking to the coordinator.
+fn plan_child_section(plans_dir: &Path, has_coordinator: bool) -> String {
+    let talk = if has_coordinator {
+        "talk to the coordinator: send it what you found and ask it for what you need. \
+         Your final message is your report."
+    } else {
+        "report: your final message is the deliverable, and it is where you say what you \
+         would have needed."
+    };
+    format!(
+        "## Plan mode: read-only, plans only\n\
+         \n\
+         You look, you search, you report — you do not change the project. Two things you \
+         can do, and nothing else:\n\
+         \n\
+         - write the plan, and only inside this folder: {} — with `plan_write` and \
+         `plan_edit`. Every other path (the repository, /tmp, another session) is refused, \
+         and so is a path that climbs out with `..`, a symlink that leads out, and any \
+         shell command that writes;\n\
+         - {talk}",
+        plans_dir.display()
     )
 }
 
 /// The same list as it reaches the coordinator, in the result of the tool that
 /// spawned the child. It is a tool result and not part of the system prompt on
 /// purpose: the coordinator's prompt is the provider's cache prefix.
-pub fn parent_instructions() -> String {
-    "Children cannot do these — they run at `auto` at most, nobody approves their calls, \
+///
+/// `plan_children` is `Some` when this turn is in `plan` and its children
+/// therefore run read-only, with the folder where they may write the plan.
+pub fn parent_instructions(plan_children: Option<&Path>) -> String {
+    let list =
+        "Children cannot do these — they run at `auto` at most, nobody approves their calls, \
      and the critical ones are refused outright:\n\
      \n\
      - administrator rights (`sudo`, `su`, `doas`, elevation);\n\
@@ -209,17 +255,61 @@ pub fn parent_instructions() -> String {
      \n\
      A child that needs one of these tells you instead of doing it. Do it yourself when the \
      work needs it: you are the one who can ask the person."
-        .to_string()
+            .to_string();
+    match plan_children {
+        Some(dir) => format!(
+            "{list}\n\n\
+             ## Children of a plan-mode turn\n\
+             \n\
+             You are running in plan mode, so the children you launch are read-only too: they \
+             read, search and report, and the only thing they may write is a plan — inside \
+             this folder: {}\n\
+             \n\
+             They write it with `plan_write` and `plan_edit`; anything else, in any other \
+             path, is refused. Give the one that writes every finding the others send you, \
+             and let it write the plan.",
+            dir.display()
+        ),
+        None => list,
+    }
+}
+
+/// The reason a `plan` child reads when it tries to write anywhere but the
+/// folder where the run keeps its plans. Spanish, like the other refusals this
+/// agent loop hands a model, and it names the way out.
+pub fn outside_the_plans_folder(plans_dir: &Path) -> String {
+    format!(
+        "Rechazado: en modo plan solo se escribe el plan, y solo en su carpeta: {}. \
+         Cualquier otra ruta —el repositorio, /tmp, otra sesión—, una ruta que salga de la \
+         carpeta con `..` o un enlace simbólico que apunte fuera, y cualquier comando de \
+         shell que escriba, se rechazan. Escribe el plan con `plan_write` o `plan_edit`; \
+         para lo demás, dile al coordinador qué necesitas y por qué.",
+        plans_dir.display()
+    )
+}
+
+/// Whether a call puts bytes on disk. The plan tools are not here: they are
+/// the one write a `plan` child may make, and their own containment check lives
+/// where they write (`execute_plan_tool`).
+pub fn writes(tool_type: &ToolType, bash_level: Option<&RiskLevel>) -> bool {
+    match tool_type {
+        ToolType::WriteFile | ToolType::EditFile | ToolType::MoveFile | ToolType::CopyFile => true,
+        // Only the `Safe` row of the classifier looks without writing.
+        ToolType::Bash => !matches!(bash_level, Some(RiskLevel::Safe)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::tools::{decision_for, Decision};
 
     /// The design's matrix, one row per level, for every parent mode and every
-    /// profile a child can be given. The parent's mode does not appear in the
-    /// outcome: that is the point of `auto` being a ceiling.
+    /// profile a child can be given. The parent's mode appears in exactly one
+    /// place — `plan` narrows its children to `plan` (lote 24) — and everything
+    /// else lands on the ceiling.
     #[test]
     fn the_child_matrix_is_the_same_whatever_the_parent_and_profile_say() {
         let parent_modes = [
@@ -265,16 +355,16 @@ mod tests {
                 // What the resolver hands the child: its type's mode (`execute`
                 // is BypassPermissions), then a profile may override it.
                 let requested = profile.clone().unwrap_or(PermissionMode::BypassPermissions);
-                let child = ceiling_mode(&requested);
+                let child = ceiling_mode(&requested, Some(parent));
                 for level in &levels {
                     let expected = match (&child, level) {
                         // Read-only stays read-only: only looking passes.
                         (PermissionMode::Plan, RiskLevel::Safe) => Decision::Pass,
                         (PermissionMode::Plan, _) => Decision::Reject,
                         // The design's table, for every child at `auto`.
-                        (_, RiskLevel::Safe)
-                        | (_, RiskLevel::Low)
-                        | (_, RiskLevel::Medium) => Decision::Pass,
+                        (_, RiskLevel::Safe) | (_, RiskLevel::Low) | (_, RiskLevel::Medium) => {
+                            Decision::Pass
+                        }
                         (_, RiskLevel::High) => Decision::Review,
                         (_, RiskLevel::Critical) => Decision::Reject,
                         (_, RiskLevel::Forbidden) => Decision::Reject,
@@ -289,16 +379,80 @@ mod tests {
         }
     }
 
+    /// Lote 24 — the parent's mode counts: a `plan` turn hands every child
+    /// `plan`, whatever its type or profile asked for. That is the whole point
+    /// of the mode: the children are how it looks around.
+    #[test]
+    fn a_plan_parent_gives_every_child_plan() {
+        for profile in [
+            None,
+            Some(PermissionMode::Ask),
+            Some(PermissionMode::AcceptEdits),
+            Some(PermissionMode::BypassPermissions),
+            Some(PermissionMode::Yolo),
+            Some(PermissionMode::Swarm),
+            Some(PermissionMode::Plan),
+        ] {
+            let requested = profile.clone().unwrap_or(PermissionMode::BypassPermissions);
+            assert_eq!(
+                ceiling_mode(&requested, Some(&PermissionMode::Plan)),
+                PermissionMode::Plan,
+                "profile {profile:?} must not lift a plan parent's child"
+            );
+        }
+    }
+
+    /// … and nothing else moved: a parent that is not in `plan` still gives
+    /// `auto` children, and the child's own read-only profile still wins.
+    #[test]
+    fn a_parent_that_is_not_in_plan_still_gives_auto_children() {
+        for parent in [
+            PermissionMode::Default,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::BypassPermissions,
+            PermissionMode::Yolo,
+            PermissionMode::Swarm,
+        ] {
+            assert_eq!(
+                ceiling_mode(&PermissionMode::BypassPermissions, Some(&parent)),
+                CEILING,
+                "parent {parent:?} must keep giving `auto` children"
+            );
+            assert_eq!(
+                ceiling_mode(&PermissionMode::Plan, Some(&parent)),
+                PermissionMode::Plan,
+                "a read-only profile stays read-only under parent {parent:?}"
+            );
+        }
+        // A child built with no parent mode in hand keeps the lot-20 answer.
+        assert_eq!(ceiling_mode(&PermissionMode::Yolo, None), CEILING);
+        assert_eq!(
+            ceiling_mode(&PermissionMode::Plan, None),
+            PermissionMode::Plan
+        );
+    }
+
     /// `yolo` never reaches a child: not from the parent, not from a profile.
     #[test]
     fn yolo_and_swarm_land_on_auto() {
-        assert_eq!(ceiling_mode(&PermissionMode::Yolo), CEILING);
-        assert_eq!(ceiling_mode(&PermissionMode::Swarm), CEILING);
-        assert_eq!(ceiling_mode(&PermissionMode::BypassPermissions), CEILING);
-        assert_eq!(ceiling_mode(&PermissionMode::Ask), CEILING);
-        assert_eq!(ceiling_mode(&PermissionMode::AcceptEdits), CEILING);
-        assert_eq!(ceiling_mode(&PermissionMode::Default), CEILING);
-        assert_eq!(ceiling_mode(&PermissionMode::Plan), PermissionMode::Plan);
+        assert_eq!(ceiling_mode(&PermissionMode::Yolo, None), CEILING);
+        assert_eq!(ceiling_mode(&PermissionMode::Swarm, None), CEILING);
+        assert_eq!(
+            ceiling_mode(&PermissionMode::BypassPermissions, None),
+            CEILING
+        );
+        assert_eq!(ceiling_mode(&PermissionMode::Ask, None), CEILING);
+        assert_eq!(ceiling_mode(&PermissionMode::AcceptEdits, None), CEILING);
+        assert_eq!(ceiling_mode(&PermissionMode::Default, None), CEILING);
+        assert_eq!(
+            ceiling_mode(&PermissionMode::Plan, None),
+            PermissionMode::Plan
+        );
+        assert_eq!(
+            ceiling_mode(&PermissionMode::Yolo, Some(&PermissionMode::Yolo)),
+            CEILING
+        );
     }
 
     #[test]
@@ -325,7 +479,10 @@ mod tests {
                 "{tool:?} always asks a person"
             );
         }
-        assert_eq!(refusal(&ToolType::AskUser, None), Some(Refusal::AsksThePerson));
+        assert_eq!(
+            refusal(&ToolType::AskUser, None),
+            Some(Refusal::AsksThePerson)
+        );
         for tool in [
             ToolType::SubAgent,
             ToolType::SubAgentResume,
@@ -346,8 +503,8 @@ mod tests {
     /// audience.
     #[test]
     fn both_lists_carry_the_same_prohibitions() {
-        let child = child_instructions(true);
-        let parent = parent_instructions();
+        let child = child_instructions(true, None);
+        let parent = parent_instructions(None);
         for needle in ["sudo", "git push --force", "skills", "mail"] {
             assert!(child.contains(needle), "child list lacks {needle}");
             assert!(parent.contains(needle), "parent list lacks {needle}");
@@ -355,7 +512,88 @@ mod tests {
         assert!(child.contains("tell the coordinator"));
         assert!(parent.contains("Do it yourself"));
         // A child with no coordinator is told to report in its final message.
-        assert!(child_instructions(false).contains("final message"));
-        assert!(!child_instructions(false).contains("tell the coordinator"));
+        assert!(child_instructions(false, None).contains("final message"));
+        assert!(!child_instructions(false, None).contains("tell the coordinator"));
+    }
+
+    /// Lote 24 — a child of a `plan` parent reads, in its own instructions,
+    /// that it is read-only and the two things it may still do: write the plan
+    /// in the run's folder, and talk to the coordinator.
+    #[test]
+    fn a_plan_child_is_told_it_is_read_only_and_where_it_can_write() {
+        let dir = Path::new("/state/plans");
+        let child = child_instructions(true, Some(dir));
+        assert!(child.contains("read-only"), "{child}");
+        assert!(
+            child.contains("/state/plans"),
+            "the list names the folder it CAN write: {child}"
+        );
+        assert!(child.contains("plan_write") && child.contains("plan_edit"));
+        assert!(
+            child.contains("talk to the coordinator"),
+            "talking back is the other exception: {child}"
+        );
+        // The prohibitions of the base list survive: it is the same list plus
+        // one paragraph, not a different one.
+        for needle in ["sudo", "git push --force", "mail"] {
+            assert!(child.contains(needle), "the plan child lost {needle}");
+        }
+        // Without a coordinator it reports in its final message instead.
+        let alone = child_instructions(false, Some(dir));
+        assert!(alone.contains("final message"));
+        assert!(!alone.contains("talk to the coordinator"));
+    }
+
+    /// … and the parent reads the same case in the spawn result, which is a
+    /// tool result and never part of its already-cached prompt.
+    #[test]
+    fn a_plan_parent_is_told_its_children_are_read_only() {
+        let dir = Path::new("/state/plans");
+        let parent = parent_instructions(Some(dir));
+        assert!(parent.contains("plan mode"), "{parent}");
+        assert!(parent.contains("/state/plans"), "{parent}");
+        assert!(parent.contains("read-only"));
+        // The lot-20 list is still there: the plan paragraph is added to it.
+        for needle in ["sudo", "git push --force", "mail"] {
+            assert!(parent.contains(needle), "the plan parent lost {needle}");
+        }
+    }
+
+    /// The Spanish reason a plan child gets when it writes anywhere else names
+    /// the one folder it may write, and says how.
+    #[test]
+    fn the_plan_childs_write_refusal_names_the_folder_and_the_way_out() {
+        let reason = outside_the_plans_folder(Path::new("/state/plans"));
+        assert!(reason.contains("/state/plans"), "{reason}");
+        assert!(reason.contains("plan_write") && reason.contains("plan_edit"));
+        assert!(reason.contains("/tmp"), "it names what is refused too");
+    }
+
+    /// Only the file tools and a shell command that is not `Safe` count as
+    /// writes; reading, searching and messaging never do.
+    #[test]
+    fn writes_sees_the_file_tools_and_the_shell() {
+        for tool in [
+            ToolType::WriteFile,
+            ToolType::EditFile,
+            ToolType::MoveFile,
+            ToolType::CopyFile,
+        ] {
+            assert!(writes(&tool, None), "{tool:?} writes");
+        }
+        assert!(writes(&ToolType::Bash, None));
+        assert!(writes(&ToolType::Bash, Some(&RiskLevel::Low)));
+        assert!(!writes(&ToolType::Bash, Some(&RiskLevel::Safe)));
+        for tool in [
+            ToolType::ReadFile,
+            ToolType::Grep,
+            ToolType::WebSearch,
+            ToolType::SendMessage,
+            ToolType::SwarmMessage,
+            ToolType::PlanWrite,
+            ToolType::PlanEdit,
+        ] {
+            assert!(!writes(&tool, None), "{tool:?} is not a write");
+        }
     }
 }

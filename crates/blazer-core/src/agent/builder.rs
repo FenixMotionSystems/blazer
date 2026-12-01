@@ -70,6 +70,12 @@ pub struct AgentBuilder {
     mcp_tools: Vec<McpToolEntry>,
     mcp_summary_hint: Option<String>,
     is_subagent: bool,
+    /// The mode the parent runs in, when this build is a child. A `plan`
+    /// parent hands its children `plan` (lote 24).
+    parent_permission_mode: Option<PermissionMode>,
+    /// The parent's plans folder, when this build is a child: the plan a child
+    /// writes belongs to the run, so it is written where the run keeps its own.
+    inherited_plans_dir: Option<PathBuf>,
     /// The `auto`-mode reviewer (P4), injected by the surface.
     action_reviewer: Option<Arc<dyn crate::reviewer::ActionReviewer>>,
     coordinator_session_id: Option<String>,
@@ -141,6 +147,8 @@ impl AgentBuilder {
             mcp_tools: Vec::new(),
             mcp_summary_hint: None,
             is_subagent: false,
+            parent_permission_mode: None,
+            inherited_plans_dir: None,
             action_reviewer: None,
             coordinator_session_id: None,
             peer_registry: None,
@@ -524,6 +532,24 @@ impl AgentBuilder {
         self
     }
 
+    /// The mode the parent is running in. A child never runs looser than a
+    /// `plan` parent: that turn looks around through its children, so they run
+    /// `plan` too and keep reading as their way of working (lote 24). Unset —
+    /// an agent built for itself — leaves the lot-20 answer alone.
+    pub fn parent_permission_mode(mut self, mode: PermissionMode) -> Self {
+        self.parent_permission_mode = Some(mode);
+        self
+    }
+
+    /// The plans folder of the run that spawned this child. A plan written in
+    /// the child's own corner is a plan nobody reads, so the child writes where
+    /// the run already writes. Unset, the child keeps the folder its own scope
+    /// asks for.
+    pub fn inherited_plans_dir(mut self, dir: PathBuf) -> Self {
+        self.inherited_plans_dir = Some(dir);
+        self
+    }
+
     /// The `auto`-mode reviewer (P4), injected by the surface. Unset keeps the
     /// pre-P4 behaviour: a High action in `auto` passes without a review.
     pub fn action_reviewer(mut self, reviewer: Arc<dyn crate::reviewer::ActionReviewer>) -> Self {
@@ -659,6 +685,8 @@ impl AgentBuilder {
             mcp_tools,
             mcp_summary_hint,
             is_subagent,
+            parent_permission_mode,
+            inherited_plans_dir,
             action_reviewer,
             coordinator_session_id,
             peer_registry,
@@ -741,6 +769,9 @@ impl AgentBuilder {
                 super::session_plans_dir(&base_dir, &sid),
             ),
         };
+        // Lote 24 — a child handed its parent's folder writes the plan where the
+        // run reads it. Everything else keeps the folder its scope asked for.
+        let plans_dir = inherited_plans_dir.unwrap_or(plans_dir);
         std::fs::create_dir_all(&plans_dir)?;
         let mut session =
             SessionStore::new_in_dir_with_project(&base_dir, &sid, workspace_dir.as_deref())?;
@@ -968,9 +999,10 @@ impl AgentBuilder {
             .unwrap_or_else(|| config.permission_mode.clone());
         // P2 — `auto` is the ceiling. A user profile (or a surface) can hand a
         // child `yolo`, but nothing reviews a child and nobody answers its
-        // prompt, so `yolo` must not reach it. Read-only stays read-only.
+        // prompt, so `yolo` must not reach it. Read-only stays read-only, and a
+        // `plan` parent narrows every child to `plan` (lote 24).
         let permission_mode = if is_subagent {
-            super::subagent_policy::ceiling_mode(&permission_mode)
+            super::subagent_policy::ceiling_mode(&permission_mode, parent_permission_mode.as_ref())
         } else {
             permission_mode
         };
@@ -1010,11 +1042,17 @@ impl AgentBuilder {
         // whom to ask instead. It goes into the CHILD's instructions, never
         // into the coordinator's: the coordinator's prompt is the provider's
         // cache prefix, and it carries the same list in the spawn result.
+        //
+        // Lote 24 — a `plan` child gets the plan paragraph too: it is read-only,
+        // and the one thing it may write is the plan, in that folder.
         let system_prompt = if is_subagent {
             format!(
                 "{}\n\n{}",
                 system_prompt,
-                super::subagent_policy::child_instructions(coordinator_session_id.is_some())
+                super::subagent_policy::child_instructions(
+                    coordinator_session_id.is_some(),
+                    (permission_mode == PermissionMode::Plan).then_some(plans_dir.as_path()),
+                )
             )
         } else {
             system_prompt
