@@ -1342,10 +1342,19 @@ async fn main() -> Result<()> {
         Arc::clone(&research_config),
     );
 
-    // Idempotently install the baked agent-builder seed skill
+    // The agent designer has its own prompt now (DA1, 2026-11-30), so the
+    // `agent-builder` seed skill is gone from the binary and from the startup:
+    // it used to land in <blazer_dir()>/skills and show up in the skill list of
+    // EVERY chat, where it talks about tools those chats do not have. What the
+    // old startup installed is removed here (answer 7 of the design: by code,
+    // not by hand). Idempotent: with no copy left it does nothing.
     let base = blazer_core::blazer_dir();
-    if let Err(e) = blazer_core::tools::skills::ensure_seed_skill_installed(&base) {
-        tracing::warn!("Failed to ensure seed skill is installed: {}", e);
+    match blazer_core::tools::skills::remove_legacy_agent_builder_skill(&base) {
+        Ok(removed) if removed > 0 => {
+            tracing::info!("Removed the legacy agent-builder skill the old startup installed")
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("Failed to remove the legacy agent-builder skill: {}", e),
     }
 
     // Periodic skills audit: prune consistently-failing skills in background.
@@ -3987,7 +3996,8 @@ async fn handle_client_message(
                 // with the draft it is filling. Not the web chat's: that one
                 // advertises canvas, files and a sandbox the designer does not
                 // have, and needed a section at the end telling it to ignore
-                // all of it (P1).
+                // all of it (P1). No skill is read from disk any more: the
+                // `agent-builder` seed is gone.
                 let draft_json = agent_draft
                     .as_ref()
                     .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
