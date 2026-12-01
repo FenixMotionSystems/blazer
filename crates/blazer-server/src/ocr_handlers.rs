@@ -1556,6 +1556,20 @@ async fn research_web_fetch(
             )
         }
     };
+    // Research runs have no browser either (the server compiles blazer-core
+    // without the `browser` feature), so asking for one here is answered the way
+    // the plain server path answers it — not by quietly returning the static
+    // page the render was meant to replace.
+    if blazer_core::tools::web::wants_render(&request.args) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(blazer_core::tools::web::NO_BROWSER_RENDER.to_string()),
+            }),
+        );
+    }
     let goal = request
         .args
         .get("goal")
