@@ -3198,6 +3198,39 @@ mod session_switch_tests {
         let _ = std::fs::remove_dir_all(&other_workspace);
     }
 
+    /// The agent can change a conversation's mode itself (`switch_mode`), also
+    /// while another conversation is on screen. The change belongs to the one
+    /// that asked for it, so it is written where THAT one lives: the folder of
+    /// the focused panel is somebody else's, and there the mode was dropped.
+    #[test]
+    fn a_mode_the_agent_switches_lands_with_its_own_session_even_in_the_background() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-fondo");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.handle_command("/new");
+        let focused = app.active_session_id.clone().expect("the new panel");
+        assert_ne!(focused, entry.id, "/new reused the other project's panel");
+
+        app.handle_session_agent_message(
+            &entry.id,
+            AgentMessage::PermissionModeChanged {
+                mode: "accept_edits".into(),
+                previous: "ask".into(),
+            },
+        );
+
+        let there = blazer_core::session_file_path(&other_sessions, &entry.id);
+        let text = std::fs::read_to_string(&there).expect("the session's own file");
+        assert!(
+            text.contains("\"edit\""),
+            "the background session's mode never reached its folder: {text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
+
     /// The model the person picked follows the session too: written under the
     /// launch folder, it made a second transcript for another project's
     /// conversation and the real one kept the old model.

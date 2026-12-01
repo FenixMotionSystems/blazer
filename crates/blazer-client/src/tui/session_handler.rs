@@ -1491,8 +1491,9 @@ impl App {
                     if let Some(id) = stored_id {
                         // The session's own folder: this mode change is the
                         // conversation's, and a session opened from another
-                        // project does not live here.
-                        let sessions_dir = self.session_store_dir();
+                        // project does not live here. That session's, not the
+                        // focused one's: the event may come from the background.
+                        let sessions_dir = self.session_store_dir_of(session_id);
                         super::session_mode::persist_session_mode(&sessions_dir, &id, tui_mode);
                     }
                 }

@@ -1079,8 +1079,12 @@ impl App {
     /// `AGENTS.md` and its hooks come from there, the way they did when the
     /// session was created.
     pub(super) fn session_workspace_dir(&self) -> PathBuf {
+        Self::workspace_dir_of(self.active_session())
+    }
+
+    fn workspace_dir_of(state: Option<&session_state::TuiSessionState>) -> PathBuf {
         let local = Self::current_workspace_dir();
-        self.active_session()
+        state
             .and_then(|state| state.workspace_dir.clone())
             .filter(|dir| dir != &local && dir.is_dir())
             .unwrap_or(local)
@@ -1092,10 +1096,21 @@ impl App {
     /// in: writing a resumed session's turn under the launch folder split one
     /// conversation into two JSONLs.
     pub(super) fn session_store_dir(&self) -> PathBuf {
-        self.active_session()
+        Self::store_dir_of(self.active_session())
+    }
+
+    /// The session store that holds the panel `key`, focused or not. An event
+    /// an agent sends from a background panel belongs to that panel's folder,
+    /// not to the one on screen.
+    pub(super) fn session_store_dir_of(&self, key: &str) -> PathBuf {
+        Self::store_dir_of(self.sessions.get(key))
+    }
+
+    fn store_dir_of(state: Option<&session_state::TuiSessionState>) -> PathBuf {
+        state
             .and_then(|state| state.store_dir.clone())
             .filter(|dir| dir.is_dir())
-            .unwrap_or_else(|| Self::sessions_dir_for_workspace(&self.session_workspace_dir()))
+            .unwrap_or_else(|| Self::sessions_dir_for_workspace(&Self::workspace_dir_of(state)))
     }
 
     pub(super) fn all_known_session_dirs() -> Vec<PathBuf> {
