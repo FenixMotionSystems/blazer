@@ -2971,7 +2971,7 @@ impl ToolType {
                             "project",
                             "project_config"
                         ],
-                        "description": "Which memory scope to index. Three levels, the same three on every runtime: project (~/.blazer/workspaces/<project>/memory/, this session's project memory — a server-managed session calls that folder 'workspace', and both names answer), platform (~/.blazer/memory/platform/<surface>/, this instalment's preferences) and global (~/.blazer/memory/, notes that belong to every project). Defaults to 'all', which covers the three plus whatever else the runtime has: the older 'user' (~/.blazer/) and 'local' (<root>/.blazer/) folders on a local runtime, and notes an older 'project' scope left in <root>/memory/ under 'project_legacy', marked as old and inside the repo. Nothing moves those for you. Use 'project_config' for AGENTS.md/CLAUDE.md only."
+                        "description": "Which memory scope to index. Three levels, the same three on every runtime: project (~/.blazer/workspaces/<project>/memory/, this session's project memory), platform (~/.blazer/memory/platform/<surface>/, this instalment's preferences) and global (~/.blazer/memory/, notes that belong to every project). Defaults to 'all', which covers the three. Use 'project_config' for AGENTS.md/CLAUDE.md only."
                     }
                 },
                 "required": []
@@ -4757,6 +4757,27 @@ mod tests {
             assert!(desc.contains(needle), "description lacks {needle:?}: {desc}");
         }
         for old in ["user (", "local (", "workspace (", "committed"] {
+            assert!(
+                !desc.contains(old),
+                "description still teaches an old scope {old:?}: {desc}"
+            );
+        }
+    }
+
+    /// The text the model reads for `memory_index`'s `scope` is its schema's
+    /// description, and it must teach the same three levels as everything
+    /// else: global, platform, project. The old folders (user, local, and the
+    /// repo's project_legacy) are still read, but they are not offered.
+    #[test]
+    fn memory_index_scope_teaches_only_the_three_levels() {
+        let schema = ToolType::MemoryIndex.parameters_schema();
+        let desc = schema["properties"]["scope"]["description"]
+            .as_str()
+            .expect("memory_index's scope has a description");
+        for needle in ["global (", "platform (", "project ("] {
+            assert!(desc.contains(needle), "description lacks {needle:?}: {desc}");
+        }
+        for old in ["'user'", "'local'", "'workspace'", "'project_legacy'"] {
             assert!(
                 !desc.contains(old),
                 "description still teaches an old scope {old:?}: {desc}"
