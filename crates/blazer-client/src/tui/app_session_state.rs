@@ -3386,4 +3386,36 @@ mod session_switch_tests {
 
         let _ = std::fs::remove_dir_all(&other_workspace);
     }
+
+    /// `/fork` copies the conversation next to the original: it is the same
+    /// project's conversation. Under the launch folder the copy started empty
+    /// (the source file was not there) and lived in the wrong project; and the
+    /// new panel has to keep writing there too.
+    #[test]
+    fn a_session_from_another_folder_is_forked_there() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-fork");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.handle_command("/fork copia");
+        let fork_key = app.active_session_id.clone().expect("the fork's panel");
+        let fork_id = app.active_disk_session_id().expect("the fork's id");
+        assert_ne!(fork_id, entry.id, "/fork stayed on the original");
+
+        let there = blazer_core::session_file_path(&other_sessions, &fork_id);
+        let text = std::fs::read_to_string(&there).expect("the fork's file next to the original");
+        assert!(text.contains("qué tal"), "the fork lost the conversation: {text}");
+        assert!(
+            !App::local_sessions_dir().join(&fork_id).exists(),
+            "the fork landed in the launch folder"
+        );
+        assert_eq!(
+            app.session_store_dir_of(&fork_key),
+            other_sessions,
+            "the fork's panel writes its next turn somewhere else"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
 }

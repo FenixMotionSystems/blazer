@@ -10,7 +10,7 @@ use std::path::Path;
 
 impl App {
     pub(super) fn fork_session_command(&mut self, args: &[&str]) -> String {
-        let sessions_dir = Self::local_sessions_dir();
+        let sessions_dir = self.session_store_dir();
         self.fork_session_in(&sessions_dir, args.first().copied())
     }
 
@@ -74,6 +74,9 @@ impl App {
 
         let now = chrono::Utc::now().to_rfc3339();
         let mut state = session_state::TuiSessionState::new(new_id.clone());
+        // The copy's turns go where its transcript was written, not where this
+        // process was launched.
+        state.store_dir = Some(sessions_dir.to_path_buf());
         state.mode = mode;
         state.model = model.clone();
         state.provider_id = provider_id.clone();
