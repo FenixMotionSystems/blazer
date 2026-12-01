@@ -3359,4 +3359,31 @@ mod session_switch_tests {
 
         let _ = std::fs::remove_dir_all(&other_workspace);
     }
+
+    /// `/rename` names the conversation in its own file. Under the launch
+    /// folder the real transcript kept its old title and the auto-namer could
+    /// still overwrite it.
+    #[test]
+    fn a_session_from_another_folder_is_renamed_there() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-ajena-nombre");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.handle_command("/rename Nombre nuevo");
+
+        assert!(
+            blazer_core::session_has_locked_title(&other_sessions, &entry.id),
+            "the new title never reached the session's folder"
+        );
+        let there = blazer_core::session_file_path(&other_sessions, &entry.id);
+        let text = std::fs::read_to_string(&there).expect("the session's own file");
+        assert!(text.contains("Nombre nuevo"), "title not in the file: {text}");
+        assert!(
+            !App::local_sessions_dir().join(&entry.id).exists(),
+            "the launch folder got a copy of another project's session"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
 }

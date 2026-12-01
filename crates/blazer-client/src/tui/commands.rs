@@ -1738,7 +1738,7 @@ impl App {
                     let m = i18n::t_simple(&lang, "cmd-rename-usage").to_string();
                     self.push_system_message(m);
                 } else if self.active_session_mut().is_some() {
-                    let store_dir = Self::local_sessions_dir();
+                    let store_dir = self.session_store_dir();
                     let message = self.rename_active_session_in(&store_dir, &new_title);
                     self.push_system_message(message);
                 }
