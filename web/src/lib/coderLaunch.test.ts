@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { coderLaunchErrorGoesToForm } from './coderLaunch';
+import { coderLaunchErrorGoesToForm, CODER_LAUNCH_TIMEOUT_MS, launchIsStale } from './coderLaunch';
 
 // A launch is asked for by the Coder form, not by the chat: the session is a
 // draft id no conversation owns. The server tags its refusal with that session
@@ -48,5 +48,23 @@ describe('coderLaunchErrorGoesToForm', () => {
         errorSessionId: '',
       })
     ).toBe(false);
+  });
+});
+
+describe('a launch nobody answers does not keep the button busy', () => {
+  // 2026-12-01: launching with the connection down left the button on
+  // "Lanzando…" until the page was reloaded — the send is dropped by the
+  // socket (`sendSocketMessage` does not queue a launch) and nothing gave up.
+  test('the form gives up after the wait, not before', () => {
+    expect(launchIsStale(1_000, 1_000 + CODER_LAUNCH_TIMEOUT_MS - 1)).toBe(false);
+    expect(launchIsStale(1_000, 1_000 + CODER_LAUNCH_TIMEOUT_MS)).toBe(true);
+    expect(launchIsStale(1_000, 1_000 + 10 * CODER_LAUNCH_TIMEOUT_MS)).toBe(true);
+  });
+
+  // Long enough for a server that is thinking, short enough that the person is
+  // still looking at the form when the button comes back.
+  test('the deadline is seconds, not a blink and not a coffee', () => {
+    expect(CODER_LAUNCH_TIMEOUT_MS).toBeGreaterThanOrEqual(5_000);
+    expect(CODER_LAUNCH_TIMEOUT_MS).toBeLessThanOrEqual(30_000);
   });
 });

@@ -29,3 +29,18 @@ export function coderLaunchErrorGoesToForm({
   if (!tag) return true;
   return Boolean(sessionId) && tag === sessionId;
 }
+
+/** How long the form waits for an answer to a launch before it gives up.
+ *
+ *  A launch is sent over the socket and is not queued (`sendSocketMessage`):
+ *  with the connection down the frame is dropped — `ensureConnection` starts a
+ *  reconnect, which is the last anyone hears of it. The button then said
+ *  "Lanzando…" for ever, until the page was reloaded (2026-12-01). Long enough
+ *  for a server that is thinking, short enough to come back while the person is
+ *  still looking at the form and can try again. */
+export const CODER_LAUNCH_TIMEOUT_MS = 20_000;
+
+/** The wait is over: nothing came back for the launch asked at `startedAt`. */
+export function launchIsStale(startedAt: number, now: number): boolean {
+  return now - startedAt >= CODER_LAUNCH_TIMEOUT_MS;
+}
