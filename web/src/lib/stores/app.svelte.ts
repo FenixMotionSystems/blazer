@@ -11,6 +11,7 @@ import { keepLocalIds } from '$lib/chat/reloadedTurns';
 import { forgetSessionModelFor } from '$lib/stores/sessionModel.svelte';
 import { rememberTemporaryChat } from '$lib/temporaryChatResume';
 import { coderJobsFromApi } from '$lib/coderJobs';
+import { CODER_POLL_MS, hasLiveCoderJob, mergeCoderJobs } from '$lib/coderPoll';
 
 export type Locale = 'es' | 'en';
 
@@ -969,6 +970,31 @@ export function fetchGithubBranches(login: string, fullName: string): void {
     .catch(() => { app.githubBranches = []; });
 }
 
+let coderPollTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Keep asking about the jobs that are still working.
+ *
+ *  The server broadcasts a job's steps to the connection that launched it and
+ *  to nobody else (`main.rs`), so a tab that reloads — or a second tab — froze
+ *  on the last thing it had fetched: no more steps and no ending until the page
+ *  was reloaded again (2026-11-30, captures 20 and 43). The transcript is
+ *  written to disk as the agent works, so the list endpoint already answers
+ *  with more than it did last time; asking again every few seconds is the
+ *  smallest thing that catches up, and it needs no new frame, no per-job
+ *  subscription on the server and no second way to read a job.
+ *
+ *  Stops as soon as no job is running, and the next `fetchCoderJobs` (a socket
+ *  coming back, a job being launched) starts it again. */
+function scheduleCoderPoll(jobs: CoderJob[]): void {
+  if (coderPollTimer) clearTimeout(coderPollTimer);
+  coderPollTimer = null;
+  if (!hasLiveCoderJob(jobs)) return;
+  coderPollTimer = setTimeout(() => {
+    coderPollTimer = null;
+    fetchCoderJobs();
+  }, CODER_POLL_MS);
+}
+
 export function fetchCoderJobs(): void {
   serverFetch('/api/coder/jobs')
     .then(r => r.json())
@@ -977,14 +1003,17 @@ export function fetchCoderJobs(): void {
       // The mapping (status, messages, and the question a job is waiting on)
       // lives in `coderJobs.ts` so it can be tested without the store.
       const jobs = coderJobsFromApi(data);
-      app.coderJobs = jobs;
-      if (app.activeJobId && !jobs.some((job: CoderJob) => job.id === app.activeJobId)) {
+      // A refresh is not a reset: it must not take back a step this tab was
+      // already told about, nor forget the question a job is waiting on.
+      app.coderJobs = mergeCoderJobs(app.coderJobs, jobs);
+      if (app.activeJobId && !app.coderJobs.some((job: CoderJob) => job.id === app.activeJobId)) {
         app.activeJobId = null;
       }
-      if (app.mode === 'coder' && !app.activeJobId && jobs.length > 0) {
-        app.activeJobId = jobs[0].id;
+      if (app.mode === 'coder' && !app.activeJobId && app.coderJobs.length > 0) {
+        app.activeJobId = app.coderJobs[0].id;
         app.coderState = 'running';
       }
+      scheduleCoderPoll(app.coderJobs);
     });
 }
 
