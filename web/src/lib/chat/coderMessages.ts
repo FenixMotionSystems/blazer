@@ -4,14 +4,14 @@ import { copyFor } from '$lib/i18n';
 import type { Locale } from '$lib/stores/app.svelte';
 import { serverText } from '$lib/serverText';
 
-/** es/en text for a coder-log compaction marker, mirroring the main chat's
- *  `compact-marker-*` strings (blazer-client's Fluent files) closely enough
- *  to read as the same feature, without pulling in the full i18n machinery
- *  here — the coder log has no locale switch of its own yet. */
-const RUNG_LABEL: Record<string, string> = {
-  auto: 'resumen',
-  micro: 'poda de herramientas',
-  emergency: 'emergencia',
+/** Which of `i18n.ts`'s marker strings words a rung. The server sends the rung
+ *  and the two counts; the sentence is ours, in the reader's language — the
+ *  marker used to be composed here with Spanish words only ("Sesión compactada
+ *  · poda de herramientas"), so an English log read Spanish (2026-12-01). */
+const RUNG_KEY: Record<string, string> = {
+  auto: 'compactMarkerAuto',
+  micro: 'compactMarkerMicro',
+  emergency: 'compactMarkerEmergency',
 };
 
 function formatTokenCount(value: number): string {
@@ -20,12 +20,50 @@ function formatTokenCount(value: number): string {
   return `${(value / 1000).toFixed(1)}k`;
 }
 
-/** Build the marker text for a finished compaction rung — "Sesión
- *  compactada · resumen · 182.0k → 41.0k tokens", same shape as the main
- *  chat's collapsed marker (see `compact-marker-*` in blazer-client). */
-export function compactedMarkerText(rung: string, tokensBefore: number, tokensAfter: number): string {
-  const label = RUNG_LABEL[rung] ?? rung;
-  return `Sesión compactada · ${label} · ${formatTokenCount(tokensBefore)} → ${formatTokenCount(tokensAfter)} tokens`;
+/** Build the marker text for a finished compaction rung — "Sesión compactada ·
+ *  resumen · 182.0k → 41.0k tokens", same shape as the main chat's collapsed
+ *  marker (see `compact-marker-*` in blazer-client). A rung this build has
+ *  never heard of still gets a sentence, with the server's own name for it. */
+export function compactedMarkerText(
+  rung: string,
+  tokensBefore: number,
+  tokensAfter: number,
+  copy: Record<string, string>,
+): string {
+  const template = copy[RUNG_KEY[rung] ?? 'compactMarkerOther'];
+  return template
+    .replace('{rung}', rung)
+    .replace('{before}', formatTokenCount(tokensBefore))
+    .replace('{after}', formatTokenCount(tokensAfter));
+}
+
+/** The sentence a `[stopped]` line carries, in the reader's language.
+ *
+ *  A line written since 2026-12-01 carries `{"code", "message"}` inside the
+ *  brackets: the code is the key to our words (the job's stop was Spanish only
+ *  and reached an English UI as Spanish) and `message` the server's fallback. A
+ *  line written before that is a plain sentence after the tag — shown as it is,
+ *  because that is what the transcript says. `null` when the line is not one. */
+export function stoppedFromProgressLine(
+  line: string,
+  locale: Locale = 'es',
+  copy: Record<string, unknown> | undefined = undefined,
+): string | null {
+  const tagged = line.match(/^\[stopped:([\s\S]*)\]$/);
+  if (tagged) {
+    const payload = tagged[1];
+    try {
+      const parsed = JSON.parse(payload) as { code?: unknown; message?: unknown };
+      const message = typeof parsed.message === 'string' ? parsed.message.trim() : '';
+      const code = typeof parsed.code === 'string' ? parsed.code : null;
+      if (message || code) return serverText(code, message, locale, copy).trim();
+    } catch {
+      // Not data: a sentence that happens to have a colon in it.
+    }
+    return payload.trim();
+  }
+  const plain = line.match(/^\[stopped\]\s*([\s\S]*)$/);
+  return plain ? plain[1].trim() : null;
 }
 
 /** True while the job's LAST compaction event is a start with no matching
@@ -131,8 +169,8 @@ export function coderMessagesToChat(
           toolCalls: [{ id, name: tool[1], args: tool[2] ?? '', status: 'done' } as any] };
         const ask = askFromProgressLine(text);
         if (ask) return { id, role: 'assistant', content: askText(ask, copy), kind: 'ask' };
-        const stopped = text.match(/^\[stopped\]\s*([\s\S]*)$/);
-        if (stopped) return { id, role: 'system', content: stopped[1].trim(), kind: 'stopped' };
+        const stopped = stoppedFromProgressLine(text, locale, copy);
+        if (stopped !== null) return { id, role: 'system', content: stopped, kind: 'stopped' };
         const pr = text.match(/^\[pr\]\s*(\S+)$/);
         if (pr) return { id, role: 'system', content: pr[1].trim(), kind: 'pr' };
         if (text === '[compacting]') return null;
@@ -142,7 +180,7 @@ export function coderMessagesToChat(
           return {
             id,
             role: 'system',
-            content: compactedMarkerText(rung, Number(before), Number(after)),
+            content: compactedMarkerText(rung, Number(before), Number(after), copy as Record<string, string>),
             kind: 'compaction',
           };
         }

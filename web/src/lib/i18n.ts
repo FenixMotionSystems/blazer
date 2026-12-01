@@ -654,6 +654,7 @@ export const I18N = {
     serverCoderNoGithubAccount: 'No hay ninguna cuenta de GitHub conectada. Conecta GitHub primero.',
     serverCoderServerRestarted: 'El servidor se reinició mientras este trabajo estaba en marcha: la conversación se conservó, pero el proceso ya no está conectado.',
     serverCoderUnknownProvider: 'El proveedor elegido no existe en este servidor. Elige otro en el formulario o deja el del servidor por defecto.',
+    serverCoderStopped: 'Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir.',
     askOptions: 'Opciones:',
     collapsePanel: 'Contraer panel',
     collapseJobPanel: 'Contraer el panel del trabajo',
@@ -727,6 +728,9 @@ export const I18N = {
     compactMarkerEmergency: 'Sesión compactada · emergencia · {before} → {after} tokens',
     compactMarkerReport: 'Mensajes: {messagesBefore} → {messagesAfter} · Tokens: {tokensBefore} → {tokensAfter}\n{dropped}',
     compactMarkerError: 'Fallo: {error}',
+    // A finished compaction's line in the coder log: the server sends the rung
+    // and the two token counts, the words are ours.
+    compactMarkerOther: 'Sesión compactada · {rung} · {before} → {after} tokens',
     metadataSystemPrompt: 'Generas metadatos de conversación. Devuelve EXACTAMENTE este XML y nada más: <META><TITLE>título corto del chat, 2 a 6 palabras, sin comillas</TITLE><SUMMARY>resumen de una sola línea, máximo 90 caracteres</SUMMARY></META>',
     metadataUserPrompt: 'El usuario preguntó:\n{userContent}\n\nEl asistente respondió:\n{assistantContent}',
     spendTitle: 'Gasto',
@@ -1416,6 +1420,7 @@ export const I18N = {
     serverCoderNoGithubAccount: 'No GitHub account connected. Connect GitHub first.',
     serverCoderServerRestarted: 'The server restarted while this coder job was running: the transcript was preserved, but the process is no longer attached.',
     serverCoderUnknownProvider: 'The chosen provider does not exist on this server. Pick another one in the form, or leave it on the server default.',
+    serverCoderStopped: 'Stopped. Your changes stay in the runner workspace, ready to resume or redirect.',
     askOptions: 'Options:',
     collapsePanel: 'Collapse panel',
     collapseJobPanel: 'Collapse job panel',
@@ -1488,6 +1493,7 @@ export const I18N = {
     compactMarkerEmergency: 'Session compacted · emergency · {before} → {after} tokens',
     compactMarkerReport: 'Messages: {messagesBefore} → {messagesAfter} · Tokens: {tokensBefore} → {tokensAfter}\n{dropped}',
     compactMarkerError: 'Failed: {error}',
+    compactMarkerOther: 'Session compacted · {rung} · {before} → {after} tokens',
     metadataSystemPrompt: 'You generate chat metadata. Return EXACTLY this XML and nothing else: <META><TITLE>short chat title, 2 to 6 words, no quotes</TITLE><SUMMARY>one-line summary, max 90 characters</SUMMARY></META>',
     metadataUserPrompt: 'User asked:\n{userContent}\n\nAssistant replied:\n{assistantContent}',
     spendTitle: 'Spending',
