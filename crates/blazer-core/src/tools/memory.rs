@@ -241,15 +241,17 @@ pub(crate) fn resolve_scope_dir(scope: &str, manifest: Option<&str>) -> Result<P
             if project_root.is_none() && has_remote_scopes(manifest) {
                 bail!(
                     "scope '{scope}' does not exist on this surface — it is a local-runtime \
-                     scope and this session is server-managed. Use 'workspace' for this \
-                     session's project memory, 'platform' for surface preferences, or \
-                     'global' for cross-surface notes."
+                     scope and this session is server-managed. Use 'project' (a server-managed \
+                     session also answers 'workspace') for this session's project memory, \
+                     'platform' for surface preferences, or 'global' for cross-surface notes."
                 );
             }
             local_scope_dir(scope, project_root.as_deref())
         }
         other => bail!(
-            "unknown scope '{}', use: workspace | platform | global | user | project | local",
+            // Three levels are what a model is taught; the older local names
+            // above still answer when a session asks for them.
+            "unknown scope '{}', use: global | platform | project",
             other
         ),
     }
@@ -1116,6 +1118,45 @@ mod tests {
         assert!(msg.contains("[project]"));
     }
 
+    /// The other side of the alias: the schema teaches `project`, and a session
+    /// whose model still says `workspace` writes in that same folder. Both
+    /// notes land side by side, or one of the two names is a second home.
+    #[tokio::test]
+    async fn workspace_and_project_are_one_folder() {
+        let dir = TempDir::new().unwrap();
+        let workspace_memory = dir.path().join("blazer-home/workspaces/x/memory");
+        let project_root = dir.path().join("project");
+        fs::create_dir_all(&project_root).unwrap();
+        let manifest = serde_json::json!({
+            "memory": {
+                "workspace": workspace_memory.display().to_string(),
+                "project_root": project_root.display().to_string(),
+            }
+        })
+        .to_string();
+
+        for (scope, name) in [("workspace", "viejo.md"), ("project", "nuevo.md")] {
+            memory_save(
+                &serde_json::json!({
+                    "scope": scope,
+                    "path": name,
+                    "content": format!("# {scope}\n"),
+                }),
+                Some(&manifest),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("memory_save {scope} failed: {error}"));
+        }
+
+        for name in ["viejo.md", "nuevo.md"] {
+            assert!(
+                workspace_memory.join(name).is_file(),
+                "{name} did not land in the project's memory folder"
+            );
+        }
+        assert!(!project_root.join("memory").exists());
+    }
+
     /// The alias bit: when the manifest names the workspace folder, `project`
     /// is that same folder — not a second one derived beside it.
     #[tokio::test]
@@ -1265,8 +1306,15 @@ mod tests {
             .expect_err("bogus scope must fail");
         let msg = err.to_string();
         assert!(msg.contains("bogus"), "got: {msg}");
-        assert!(msg.contains("workspace"), "got: {msg}");
-        assert!(msg.contains("user"), "got: {msg}");
+        // The three levels are the vocabulary a model is given (decided
+        // 2026-01-12); the older local names still work but are not offered.
+        for scope in ["global", "platform", "project"] {
+            assert!(msg.contains(scope), "the error does not offer {scope}: {msg}");
+        }
+        assert!(
+            !msg.contains("user") && !msg.contains("local"),
+            "a level that is no longer taught is still offered: {msg}"
+        );
     }
 
     #[tokio::test]

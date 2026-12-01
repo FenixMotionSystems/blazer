@@ -3862,7 +3862,7 @@ mod memory_manifest_tests {
     /// The block's shape, in order: this session's notes, then the platform's,
     /// then the global ones. The `~/.claude/CLAUDE.md` switch still reaches it.
     #[test]
-    fn the_memory_prompt_indexes_workspace_then_platform_then_global() {
+    fn the_memory_prompt_indexes_project_then_platform_then_global() {
         let home = crate::tui::test_env::HomeGuard::new();
         let project = home.path().join("project");
         std::fs::create_dir_all(&project).expect("create the project");
@@ -3884,7 +3884,7 @@ mod memory_manifest_tests {
         .expect("write the Claude memory");
 
         let prompt = dirs.prompt(&project, true);
-        let workspace = prompt.find("[workspace]").expect("workspace notes");
+        let workspace = prompt.find("[project]").expect("project notes");
         let platform = prompt.find("[platform]").expect("platform notes");
         let global = prompt.find("[global]").expect("global notes");
         assert!(

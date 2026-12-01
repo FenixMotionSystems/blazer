@@ -2966,15 +2966,12 @@ impl ToolType {
                         "type": "string",
                         "enum": [
                             "all",
-                            "workspace",
-                            "platform",
                             "global",
-                            "user",
+                            "platform",
                             "project",
-                            "local",
                             "project_config"
                         ],
-                        "description": "Which memory scope to index. ONLY ONE FAMILY EXISTS PER RUNTIME — check host_capabilities.memory.dirs to see which, and do not guess. Server-managed surfaces (web, remote): workspace | platform | global, where 'workspace' IS this session's project memory when the session belongs to a project. Local surfaces (TUI direct, FenixPad): project (~/.blazer/workspaces/<project>/memory/, the same folder 'workspace' names), platform (~/.blazer/memory/platform/<surface>/), global (~/.blazer/memory/), user (~/.blazer/) and local (<root>/.blazer/). Notes an older 'project' scope left in <root>/memory/ come back under 'project_legacy', marked as old and inside the repo; nothing moves them for you. Use 'project_config' for AGENTS.md/CLAUDE.md only. Defaults to 'all', which covers whichever family this runtime has."
+                        "description": "Which memory scope to index. Three levels, the same three on every runtime: project (~/.blazer/workspaces/<project>/memory/, this session's project memory — a server-managed session calls that folder 'workspace', and both names answer), platform (~/.blazer/memory/platform/<surface>/, this instalment's preferences) and global (~/.blazer/memory/, notes that belong to every project). Defaults to 'all', which covers the three plus whatever else the runtime has: the older 'user' (~/.blazer/) and 'local' (<root>/.blazer/) folders on a local runtime, and notes an older 'project' scope left in <root>/memory/ under 'project_legacy', marked as old and inside the repo. Nothing moves those for you. Use 'project_config' for AGENTS.md/CLAUDE.md only."
                     }
                 },
                 "required": []
@@ -3001,14 +2998,11 @@ impl ToolType {
                     "scope": {
                         "type": "string",
                         "enum": [
-                            "workspace",
-                            "platform",
                             "global",
-                            "user",
-                            "project",
-                            "local"
+                            "platform",
+                            "project"
                         ],
-                        "description": "Memory scope. Three levels, each with one home on this machine: project (~/.blazer/workspaces/<project>/memory/) holds this project's notes, platform (~/.blazer/memory/platform/<surface>/) this instalment's preferences, global (~/.blazer/memory/) the notes that belong to every project. A project's memory is never inside the repository. `project` is another name for `workspace`, the name a server-managed session uses for the same level: on a local runtime both read and write the same folder. Notes move between levels with the tools, not by hand: memory_index lists what is where, memory_read opens a note, memory_save writes it in the scope you want. Also here: user (~/.blazer/, beside the global notes) and local (<project_root>/.blazer/, machine-local overrides). The loader reads AGENTS.md/CLAUDE.md from the project root, ~/.blazer/ and <project_root>/.blazer/ on its own; those are instructions, not notes."
+                        "description": "Memory scope. Three levels, each with one home on this machine: project (~/.blazer/workspaces/<project>/memory/) holds this project's notes and is never inside the repository, platform (~/.blazer/memory/platform/<surface>/) this instalment's preferences, global (~/.blazer/memory/) the notes that belong to every project. `project` is this project's memory: a server-managed session calls the same folder `workspace`, and both names keep working. Notes move between levels with the tools, not by hand: memory_index lists what is where, memory_read opens a note, memory_save writes it in the scope you want. The loader reads AGENTS.md/CLAUDE.md from the project root, ~/.blazer/ and <project_root>/.blazer/ on its own; those are instructions, not notes."
                     },
                     "path": {
                         "type": "string",
@@ -4676,7 +4670,7 @@ mod tests {
     /// has to say that the prompt's index only lists the root of each folder,
     /// so a subpath is not silently invisible.
     #[test]
-    fn memory_save_says_where_each_scope_lives_and_how_notes_move() {
+    fn memory_save_teaches_three_levels_and_says_where_each_lives() {
         let schema = ToolType::MemorySave.parameters_schema();
         let scope = schema["properties"]["scope"]["description"]
             .as_str()
@@ -4685,6 +4679,20 @@ mod tests {
             .as_str()
             .expect("a path description");
 
+        // Decided 2026-01-12: the model sees three levels. The older local
+        // names are still accepted inside, and are not offered here.
+        let values: Vec<&str> = schema["properties"]["scope"]["enum"]
+            .as_array()
+            .expect("the scope has an enum")
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        assert_eq!(
+            values,
+            vec!["global", "platform", "project"],
+            "the schema offers exactly the three levels"
+        );
+
         for needle in [
             // Where each of the three lives.
             "global (~/.blazer/memory/",
@@ -4692,12 +4700,18 @@ mod tests {
             "project (~/.blazer/workspaces/",
             // Never inside the repo, and never the repo root.
             "never inside the repository",
-            // The alias, in the terms a model may use.
-            "another name for `workspace`",
+            // The same folder, under the name a server-managed session uses.
+            "both names keep working",
             // And what it can do about notes that are in the wrong level.
             "memory_read",
         ] {
             assert!(scope.contains(needle), "scope text lacks {needle:?}: {scope}");
+        }
+        for gone in ["user (~/.blazer/", "local (<project_root>"] {
+            assert!(
+                !scope.contains(gone),
+                "a level that is no longer taught is still offered: {gone:?} in {scope}"
+            );
         }
         assert!(
             !scope.contains("<project_root>/memory/") && !scope.contains("<project_root>/,"),

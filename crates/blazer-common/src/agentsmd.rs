@@ -269,7 +269,10 @@ fn memory_scope_label(scope: MemoryScope) -> &'static str {
         MemoryScope::User => "user",
         MemoryScope::Project => "project",
         MemoryScope::Local => "local",
-        MemoryScope::Workspace => "workspace",
+        // The level is `project` in the tools and here (decided 2026-01-12):
+        // one vocabulary for the model, whichever runtime it runs on. A
+        // server-managed runtime reached the same folder as `workspace`.
+        MemoryScope::Workspace => "project",
         MemoryScope::Platform => "platform",
         MemoryScope::Global => "global",
     }
