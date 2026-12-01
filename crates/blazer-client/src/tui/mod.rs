@@ -78,6 +78,7 @@ mod app_history;
 mod app_input;
 mod app_key_entry;
 mod app_llm_config;
+mod app_local_take;
 mod app_reviewer;
 mod app_selector_inbox;
 #[cfg(test)]
@@ -807,6 +808,9 @@ pub struct App {
     /// A `/remote take` of a session whose owner is away, waiting for the yes
     /// that moves it. Nothing happens without it.
     pub(crate) pending_take: Option<app_remote::PendingTake>,
+    /// `/take` between two windows of this machine (D2): the request this
+    /// window left, and the request it has to answer. See [`app_local_take`].
+    pub(crate) local_take: app_local_take::LocalTake,
 }
 
 /// Resolve the project root for the current working directory and render it as
@@ -887,6 +891,7 @@ impl Default for App {
             remote_copies: Vec::new(),
             pending_remote_copy: None,
             pending_take: None,
+            local_take: Default::default(),
             spent_tokens: Default::default(),
             spend_cache: Default::default(),
             ledger_sync: Default::default(),

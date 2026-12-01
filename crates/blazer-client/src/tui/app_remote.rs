@@ -454,6 +454,16 @@ impl App {
         let Some(key) = self.active_session_id.clone() else {
             return crate::tr!(self, "remote-take-nothing").to_string();
         };
+        // Between two windows of this machine there is no server to ask: the
+        // other window owns the folder and the hand-over is a request file plus
+        // the owner lock (D2).
+        if self
+            .sessions
+            .get(&key)
+            .is_some_and(|session| session.read_only && session.remote_machine.is_none())
+        {
+            return self.local_take_command();
+        }
         let Some(machine) = self
             .sessions
             .get(&key)
