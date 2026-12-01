@@ -5975,6 +5975,76 @@ mod reopen_catchup_tests {
 }
 
 #[cfg(test)]
+mod coder_launch_path_tests {
+    use super::{handle_client_message, ServerMessage};
+    use crate::project_root_tests::test_state_with_worktrees_dir;
+    use axum::extract::ws::Message as WsMessage;
+    use blazer_common::ClientMessage;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    fn frame(rx: &mut mpsc::UnboundedReceiver<WsMessage>) -> serde_json::Value {
+        match rx.try_recv().expect("an answer to the launch") {
+            WsMessage::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            other => panic!("expected a text frame, got {other:?}"),
+        }
+    }
+
+    /// The launch path itself, not the frame builder.
+    ///
+    /// `coder_launch_refusal` has its own test; what the form depends on is that
+    /// the arm actually uses it — a refusal built somewhere else, or with an
+    /// empty tag, leaves the reason unowned and the form waiting. This walks the
+    /// order the form sends with no GitHub account connected, which is the
+    /// refusal people meet first, and checks the frame that comes back.
+    #[tokio::test]
+    async fn a_launch_with_no_github_account_answers_the_form_that_asked() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut client_executes_tools = false;
+        let (forward_tool_tx, _forward_tool_rx) = mpsc::unbounded_channel();
+
+        handle_client_message(
+            &state,
+            ClientMessage::LaunchCoderJob {
+                session_id: "draft-1".into(),
+                repo: "owner/repo".into(),
+                base_branch: "main".into(),
+                prompt: "arregla la suma".into(),
+                attachment_ids: vec![],
+                provider_id: None,
+                model: None,
+            },
+            &tx,
+            &mut client_executes_tools,
+            &forward_tool_tx,
+            None,
+        )
+        .await
+        .expect("a refused launch is an answer, not a failure");
+
+        let answer = frame(&mut rx);
+        assert_eq!(answer["type"], "error");
+        assert_eq!(
+            answer["session_id"], "draft-1",
+            "the form can only claim a refusal that names its draft session"
+        );
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("GitHub"),
+            "and it says what is missing: {answer}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "one answer: a second frame would overwrite the first in the form"
+        );
+    }
+}
+
+#[cfg(test)]
 mod coder_launch_refusal_tests {
     use super::{coder_launch_refusal, ServerMessage};
 
