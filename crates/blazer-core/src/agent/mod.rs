@@ -3830,6 +3830,24 @@ impl Agent {
             crate::context_metrics::CompactionLadder::new(crate::compaction::compaction_budget(
                 Some(self.compaction_config.max_output_tokens as u32),
             ) as usize);
+        // A refusal is about the CONVERSATION, and the summariser never reads
+        // the conversation as it was sent: `force_compaction` hands it the part
+        // it is replacing as one text prompt, without the system prompt, the
+        // tools or the kept tail. That is the number that says whether a
+        // summary is still worth trying before anything is pruned away.
+        if trigger == crate::session::CompactionTrigger::Overflow {
+            let tail_start = compaction_tail_start(
+                &self.history,
+                crate::compaction::compaction_tail_budget(window),
+                &Self::history_message_tokens,
+            )
+            .min(self.history.len());
+            let summary_request_tokens = self.history[..tail_start]
+                .iter()
+                .map(Self::history_message_tokens)
+                .sum();
+            ladder = ladder.after_refusal(summary_request_tokens);
+        }
         // One id ties every rung of a single climb together so two climbs in a
         // busy swarm can be told apart. Reported 2026-09-16: an emergency
         // compaction cut ~427 messages and nothing on disk said whether the
@@ -3865,9 +3883,13 @@ impl Agent {
             max_output_tokens = self.compaction_config.max_output_tokens,
             "checking whether to compact"
         );
+        // The forced measurement authorises the FIRST rung only: it exists
+        // because the provider refused, and once that rung has run the honest
+        // question is what the history measures now — pruning a summary the
+        // same climb just wrote would be the worst of both.
+        let mut forced = forced_measurement;
         loop {
-            let measured =
-                forced_measurement.unwrap_or_else(|| self.real_or_estimated_context_tokens());
+            let measured = forced.take().unwrap_or_else(|| self.real_or_estimated_context_tokens());
             let Some(level) = ladder.next_step(measured, window) else {
                 break;
             };
@@ -3951,7 +3973,21 @@ impl Agent {
                     false
                 }
             };
-            any_ran = true;
+            if level == crate::context_metrics::CompactionLevel::Auto {
+                // The summariser has spoken. If it answered, what is left is a
+                // measurement question; if it produced nothing, the refusal
+                // still stands and the next rung is the prune it always got.
+                ladder.note_summary_outcome(produced_summary);
+            }
+            match level {
+                // A summariser that answered replaced the material it read.
+                // One that produced nothing left the context exactly as it
+                // was, and retrying a request the provider already refused
+                // would only fail again.
+                crate::context_metrics::CompactionLevel::Auto => any_ran |= produced_summary,
+                // Both prune rungs rewrite the history in place.
+                _ => any_ran = true,
+            }
             // A draft is a call quoted into the conversation this rung just
             // replaced or pruned. Keeping it would let a later confirmation
             // launch a call whose reasons are no longer in view; dropping it
@@ -4390,6 +4426,21 @@ impl Agent {
             }
             s.trim().to_string()
         };
+        if summary_xml.is_empty() {
+            // A model that answered nothing has not summarised anything, and
+            // `parse_compaction_output` is tolerant enough to turn "" into an
+            // empty summary — which then REPLACES the conversation with the
+            // news that nothing happened. Count it as a rung that failed, so
+            // the ladder climbs to the prune instead of losing the material.
+            tracing::warn!(
+                target: "blazer::compaction",
+                ?reason,
+                ?trigger,
+                messages = compacted.len(),
+                "the compaction call answered with nothing; keeping the history"
+            );
+            return Ok(false);
+        }
 
         let summary = match parse_compaction_output(
             &summary_xml,

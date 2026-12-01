@@ -10482,6 +10482,10 @@ pub(crate) mod native_loop_tests {
             }]
         };
         let provider = Arc::new(ScriptedProvider::new(vec![
+            // Each refused turn now costs one summariser attempt before the
+            // prune: two calls on the first send, two on the second.
+            overflow(),
+            overflow(),
             overflow(),
             overflow(),
             overflow(),
@@ -10545,6 +10549,180 @@ pub(crate) mod native_loop_tests {
         assert_eq!(
             emergencies, 1,
             "the useless emergency must not run a second time"
+        );
+    }
+
+    /// A model that answers nothing has not summarised anything. Replacing the
+    /// conversation with that empty answer loses exactly what the rung exists
+    /// to keep, and it counted as "the summary ran".
+    ///
+    /// The threshold band is the case that shows it: at 91% nothing may be
+    /// pruned, so an empty answer must leave the history exactly as it was.
+    #[tokio::test]
+    async fn an_empty_summary_is_not_a_summary_and_leaves_the_history_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        // Two empty answers: the first attempt and the no-budget fallback.
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![done()], vec![done()]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("empty-summary".into())
+            .permission_mode(PermissionMode::Yolo)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.history = (0..12)
+            .map(|index| ChatMessage::text("user", format!("mensaje {index}")))
+            .collect();
+        // 91% of the window, with room for the summary request: the Auto band,
+        // where pruning is not authorised.
+        let measured: usize = agent
+            .history
+            .iter()
+            .map(Agent::history_message_tokens)
+            .sum();
+        let window = ((measured as f32) / 0.91) as usize;
+        agent.compaction_config.max_context_tokens = window;
+        agent.compaction_config.max_output_tokens = 512;
+        let before = agent.history.clone();
+
+        agent
+            .check_and_trigger_compaction()
+            .await
+            .expect("the ladder runs");
+
+        assert_eq!(
+            agent.history.len(),
+            before.len(),
+            "an empty answer replaced nothing: {:?}",
+            agent.history.first().map(|m| m.content.clone())
+        );
+        assert!(
+            agent
+                .history
+                .iter()
+                .any(|message| message.content == "mensaje 0"),
+            "the material is still there"
+        );
+    }
+
+    /// E2, 2026-12-01: a refusal is a SIZE problem, and a summary is the rung
+    /// that keeps the conversation. The ladder used to be told the window was
+    /// full and jump straight to the prune, throwing away material a summariser
+    /// could have read.
+    ///
+    /// What has to fit is the SUMMARY REQUEST, not the conversation: it carries
+    /// the part being replaced as one text prompt, without the system prompt,
+    /// the tools or the kept tail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overflow_summarises_the_history_before_pruning_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "<BRIEF>lo hablado hasta aquí</BRIEF>".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("overflow-summarises".into())
+            .permission_mode(PermissionMode::Yolo)
+            .context_window_tokens(200_000)
+            .output_reserve_tokens(512)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.history = (0..12)
+            .map(|index| ChatMessage::text("user", format!("mensaje {index}")))
+            .collect();
+
+        agent
+            .check_and_trigger_compaction_on_overflow()
+            .await
+            .expect("the ladder runs");
+
+        let rungs: Vec<_> = agent
+            .session
+            .load()
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::Compaction { rung, .. } => Some(rung),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rungs,
+            vec![Some(crate::context_metrics::CompactionLevel::Auto)],
+            "the refusal summarised, and nothing was pruned afterwards"
+        );
+        assert!(
+            agent
+                .history
+                .iter()
+                .any(|message| message.content.contains("lo hablado hasta aquí")),
+            "the summary replaced the part it read"
+        );
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "one summariser call: no pruned-then-retried second request"
+        );
+    }
+
+    /// The other half of the same decision: when even the summary request does
+    /// not fit, the refusal still prunes — and must not spend a doomed call
+    /// finding that out from the provider.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_overflow_whose_summary_cannot_fit_prunes_without_calling() {
+        let dir = tempfile::tempdir().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("overflow-prunes".into())
+            .permission_mode(PermissionMode::Yolo)
+            .context_window_tokens(16_000)
+            .output_reserve_tokens(4_096)
+            .build(event_tx)
+            .expect("agent builds");
+        // ~47k tokens of material against a 16k window: the summariser would
+        // have to read more than the window it is trying to get under.
+        agent.history = (0..60)
+            .map(|index| ChatMessage::text("user", format!("{index} {}", "x".repeat(2_000))))
+            .collect();
+
+        agent
+            .check_and_trigger_compaction_on_overflow()
+            .await
+            .expect("the ladder runs");
+
+        let rungs: Vec<_> = agent
+            .session
+            .load()
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::Compaction { rung, .. } => Some(rung),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rungs,
+            vec![Some(crate::context_metrics::CompactionLevel::Emergency)],
+            "one prune, and no summary that could not fit"
+        );
+        assert!(
+            provider.inputs.lock().unwrap().is_empty(),
+            "no call was spent on a summary the window cannot hold"
         );
     }
 

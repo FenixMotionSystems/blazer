@@ -470,6 +470,11 @@ pub fn effective_auto_trigger_tokens(window_tokens: usize, summary_reserve_token
 pub struct CompactionLadder {
     summary_reserve_tokens: usize,
     last: Option<CompactionLevel>,
+    /// Set when this climb follows a provider REFUSAL (`ContextOverflow`), and
+    /// holds what the summariser request itself would carry — the part of the
+    /// history being replaced, rendered as text, without the system prompt, the
+    /// tools or the kept tail. `None` for every other climb.
+    refused_summary_tokens: Option<usize>,
 }
 
 impl CompactionLadder {
@@ -482,6 +487,31 @@ impl CompactionLadder {
         Self {
             summary_reserve_tokens,
             last: None,
+            refused_summary_tokens: None,
+        }
+    }
+
+    /// The provider has just REFUSED this conversation for size, so its own
+    /// measurement is a number somebody else already contradicted. What may
+    /// still fit is not the conversation but the SUMMARY REQUEST: it carries
+    /// the material being replaced as one text prompt — no system prompt, no
+    /// tool list, no kept tail — and is usually a fraction of what was sent.
+    ///
+    /// `summary_request_tokens` is that request's cost. Until the summary has
+    /// answered, the climb stops trusting the measurement (see `next_step`).
+    pub fn after_refusal(mut self, summary_request_tokens: usize) -> Self {
+        self.refused_summary_tokens = Some(summary_request_tokens);
+        self
+    }
+
+    /// Report what the summariser rung produced. A summary answers the refusal
+    /// — what is still too big is an ordinary measurement question again, and
+    /// pruning it now would throw away the summary that just replaced it. No
+    /// summary leaves the refusal standing, so the next rung is the prune a
+    /// refusal has always got.
+    pub fn note_summary_outcome(&mut self, produced: bool) {
+        if produced {
+            self.refused_summary_tokens = None;
         }
     }
 
@@ -491,8 +521,29 @@ impl CompactionLadder {
         self.last
     }
 
+    /// One rung of a climb that follows a refusal: summarise once if the
+    /// summary request can still fit, prune otherwise (or once the summary has
+    /// come back with nothing). Two rungs at most, and the prune is never
+    /// skipped because our own count disagrees with the provider's.
+    fn next_step_after_refusal(&mut self, window_tokens: usize) -> Option<CompactionLevel> {
+        let summary_tokens = self.refused_summary_tokens?;
+        if self.last.is_none()
+            && auto_compaction_fits(summary_tokens, window_tokens, self.summary_reserve_tokens)
+        {
+            self.last = Some(CompactionLevel::Auto);
+            return Some(CompactionLevel::Auto);
+        }
+        if self.last == Some(CompactionLevel::Emergency) {
+            return None;
+        }
+        self.last = Some(CompactionLevel::Emergency);
+        Some(CompactionLevel::Emergency)
+    }
+
     /// The next rung to run for a fresh measurement, or `None` when this
-    /// attempt is done.
+    /// attempt is done. On a climb started with `after_refusal` the measurement
+    /// is not consulted until the summary has answered: `current_tokens` is a
+    /// number the provider has already contradicted.
     pub fn next_step(
         &mut self,
         current_tokens: usize,
@@ -500,6 +551,12 @@ impl CompactionLadder {
     ) -> Option<CompactionLevel> {
         if window_tokens == 0 {
             return None;
+        }
+        // A refused conversation is decided by what the summariser request can
+        // carry, not by our own count: the provider has already said the count
+        // is wrong. See `after_refusal`.
+        if self.refused_summary_tokens.is_some() {
+            return self.next_step_after_refusal(window_tokens);
         }
         let deepest = compaction_level_for(current_tokens, window_tokens);
         // Below the nominal Auto threshold but already past the point where a
@@ -812,6 +869,67 @@ mod compaction_ladder_tests {
         assert_eq!(
             ladder.next_step(28_000, 32_768),
             Some(CompactionLevel::Micro)
+        );
+    }
+
+    // E2, 2026-12-01: a provider refusal used to skip the summariser and prune,
+    // because "the window is full" was passed in as a measurement. What has to
+    // fit is the SUMMARY REQUEST, and it is a fraction of what was refused.
+
+    #[test]
+    fn a_refusal_summarises_when_the_summary_request_still_fits() {
+        // 150k of material the summariser would read, on a 200k window with an
+        // 8k reserve: the request fits, so it is worth making.
+        let mut ladder = CompactionLadder::new(8_192).after_refusal(150_000);
+        assert_eq!(
+            ladder.next_step(WINDOW, WINDOW),
+            Some(CompactionLevel::Auto),
+            "the refusal is answered by a summary, not by a prune"
+        );
+    }
+
+    #[test]
+    fn a_refusal_whose_summary_request_cannot_fit_prunes_at_once() {
+        // 196k of material: the summariser would have to read more than the
+        // window it is trying to get under, so there is nothing to try.
+        let mut ladder = CompactionLadder::new(8_192).after_refusal(196_000);
+        assert_eq!(
+            ladder.next_step(WINDOW, WINDOW),
+            Some(CompactionLevel::Emergency),
+            "pruning is what a refusal gets when no summary can fit"
+        );
+    }
+
+    #[test]
+    fn a_summary_that_answered_the_refusal_leaves_the_measurement_in_charge() {
+        let mut ladder = CompactionLadder::new(8_192).after_refusal(150_000);
+        assert_eq!(
+            ladder.next_step(WINDOW, WINDOW),
+            Some(CompactionLevel::Auto)
+        );
+        ladder.note_summary_outcome(true);
+        // The summary replaced the material and the history is small again:
+        // pruning the summary that was just written would be the worst of both.
+        assert_eq!(ladder.next_step(120_000, WINDOW), None);
+    }
+
+    #[test]
+    fn a_summary_that_produced_nothing_still_prunes_and_then_stops() {
+        let mut ladder = CompactionLadder::new(8_192).after_refusal(150_000);
+        assert_eq!(
+            ladder.next_step(WINDOW, WINDOW),
+            Some(CompactionLevel::Auto)
+        );
+        ladder.note_summary_outcome(false);
+        assert_eq!(
+            ladder.next_step(WINDOW, WINDOW),
+            Some(CompactionLevel::Emergency),
+            "a failed summary must not leave a refused conversation unpruned"
+        );
+        assert_eq!(
+            ladder.next_step(WINDOW, WINDOW),
+            None,
+            "the refusal climb is over: no loop of compactions"
         );
     }
 
