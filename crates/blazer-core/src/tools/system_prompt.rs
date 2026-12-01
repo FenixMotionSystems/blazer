@@ -812,7 +812,7 @@ Tools available here:
         format!(
             r#"
 ## Using tools
-- Give every call a `description` argument: one short sentence saying what this call does and why ({{\"command\": \"cargo build\", \"description\": \"Build to check the change compiles\"}}). It is the only part of the call the person sees in the interface, so write it for them.
+- Give every call a `description` argument: one short sentence saying what this call does and why ({{"command": "cargo build", "description": "Build to check the change compiles"}}). It is the only part of the call the person sees in the interface, so write it for them.
 - Prefer a dedicated tool to the shell when one fits (read_file, grep, glob, edit_file, git); keep the shell for what only a shell can do. Commits go through `git`, never `git commit` in the shell: only the tool signs them.
 - Look narrowly before reading broadly: `list_dir`, `glob` and `grep` to find the spot, then `read_file` with `offset`/`limit` for the part you need. `read_file` returns a window by default; ask for the next window rather than the whole of a large file.
 - Calls that do not depend on each other can go in the same reply and run together. Calls that need an earlier result go one after another.
@@ -1025,6 +1025,13 @@ mod tests {
         let prompt = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::Bash]);
         assert!(prompt.contains("## Using tools"), "{prompt}");
         assert!(prompt.contains("## Modes & escalation"), "{prompt}");
+        // Moving "Using tools" into its own raw string must not change a byte
+        // of it: the example call is plain JSON, not JSON with escaped quotes.
+        assert!(
+            prompt.contains(r#"({"command": "cargo build", "description": "Build to check the change compiles"})"#),
+            "{prompt}"
+        );
+        assert!(!prompt.contains(r#"\""#), "{prompt}");
     }
 
     // A browser or a screen means acting in the person's name: planted
