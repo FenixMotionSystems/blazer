@@ -555,13 +555,13 @@ import MarqueeText from './ui/MarqueeText.svelte';
         {#if activeProject}
           {#if showAgentPicker}
             <div class="agent-picker">
-              <div class="agent-picker-title">¿Con qué agente quieres hablar?</div>
+              <div class="agent-picker-title">{copy.agentPickerTitle}</div>
               {#each agentPickerOptions as agent}
                 <button class="agent-picker-option" onclick={() => pickAgentAndStartChat(agent.slug)}>
                   {agent.name}
                 </button>
               {/each}
-              <button class="agent-picker-cancel" onclick={() => showAgentPicker = false}>Cancelar</button>
+              <button class="agent-picker-cancel" onclick={() => showAgentPicker = false}>{copy.cancel}</button>
             </div>
           {/if}
           <!-- Inside a project: show its sessions -->

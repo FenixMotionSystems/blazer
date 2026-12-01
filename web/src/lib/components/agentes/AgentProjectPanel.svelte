@@ -2,13 +2,29 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
-  import { app, fetchProjects, deleteProject } from '$lib/stores/app.svelte';
+  import { app, fetchProjects, deleteProject, confirmModal } from '$lib/stores/app.svelte';
   import { serverFetch, conn } from '$lib/stores/connection.svelte';
   import { ws, sendBuilderChatMessage, approveTool, rejectTool, stopGeneration } from '$lib/stores/ws.svelte';
   import ChatPane from '$lib/components/chat/ChatPane.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import { createBuilderDesignerController, createBuilderPreviewController } from '$lib/chat/builderController.svelte';
-  import { defaultAgentTab, designerOpeners, draftHasContent, probeMetaLine, type AgentTab, type ProbeReport } from '$lib/agentProjectPanel';
+  import {
+    defaultAgentTab,
+    designerOpeners,
+    draftHasContent,
+    familyBlockState,
+    familyLabel,
+    instructionTokenEstimate,
+    permissionModeOptions,
+    probeMetaLine,
+    thinkingChoice,
+    thinkingFromChoice,
+    unknownBlockedTools,
+    withFamilyEnabled,
+    type AgentTab,
+    type AgentToolFamily,
+    type ProbeReport,
+  } from '$lib/agentProjectPanel';
   import type { ChatMessage } from '$lib/types';
 
   let { slug }: { slug: string } = $props();
@@ -74,11 +90,70 @@
 
   let form = $state<AgentDef>(emptyAgentDef());
 
-  const ALL_TOOLS = [
-    'bash', 'file_read', 'file_write', 'grep', 'glob',
-    'web_fetch', 'web_search', 'youtube_search', 'youtube_inspect', 'youtube_frames',
-    'canvas', 'image', 'computer_use', 'memory', 'skills',
-  ];
+  // --- The tools, as the server names them (DA4) ----------------------------
+  // The form used to hold its own list of fifteen names, six of which are not
+  // tools at all, so blocking them blocked nothing (P10). The families come
+  // from `GET /api/agent-tools`, the same table the designer reads with
+  // `list_tools`: one name, one meaning, in both places.
+  let toolFamilies = $state<AgentToolFamily[]>([]);
+  let toolFamiliesError = $state(false);
+
+  async function loadToolFamilies(): Promise<void> {
+    try {
+      const res = await serverFetch('/api/agent-tools');
+      if (!res.ok) {
+        toolFamiliesError = true;
+        return;
+      }
+      const body = await res.json();
+      const families = Array.isArray(body?.families) ? body.families : [];
+      toolFamilies = families
+        .filter((family: any) => family && typeof family.key === 'string')
+        .map((family: any) => ({
+          key: family.key,
+          label: String(family.label ?? family.key),
+          label_es: String(family.label_es ?? family.label ?? family.key),
+          paid: Boolean(family.paid),
+          reaches_outside: Boolean(family.reaches_outside),
+          tools: Array.isArray(family.tools) ? family.tools.filter((t: any) => typeof t === 'string') : [],
+        }));
+      toolFamiliesError = false;
+    } catch {
+      toolFamiliesError = true;
+    }
+  }
+
+  /** The blocks that belong to no family: the old fake names can only leave. */
+  const strayBlocks = $derived(unknownBlockedTools(form.tools_blocked, toolFamilies));
+
+  function toggleFamily(family: AgentToolFamily): void {
+    // A family that is half blocked turns fully off on the first click: turning
+    // it off never grants anything, turning it on does.
+    const state = familyBlockState(family, form.tools_blocked);
+    form.tools_blocked = withFamilyEnabled(family, form.tools_blocked, state === 'off');
+    markDirty();
+  }
+
+  function dropStrayBlocks(): void {
+    form.tools_blocked = form.tools_blocked.filter((tool) => !strayBlocks.includes(tool));
+    markDirty();
+  }
+
+  const permissionOptions = $derived(permissionModeOptions({
+    // Plain labels the app already ships, so the two lists cannot drift.
+    modeDefault: copy.agentModeDefault,
+    modeAsk: copy.remoteModeAsk,
+    modeEdit: copy.remoteModeEdit,
+    modeAuto: copy.remoteModeAuto,
+    modePlan: copy.remoteModePlan,
+    modeYolo: copy.remoteModeYolo,
+  }));
+
+  const thinkingOptions = $derived([
+    { value: '', label: copy.agentThinkingAny },
+    { value: 'on', label: copy.agentThinkingOn },
+    { value: 'off', label: copy.agentThinkingOff },
+  ]);
 
   let newStarter = $state('');
 
@@ -154,7 +229,7 @@
 
   let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** What the person types in «Configurar» is the newest word on a field. */
+  /** What the person types in the form is the newest word on a field. */
   function scheduleDraftSave(): void {
     if (draftSaveTimer) clearTimeout(draftSaveTimer);
     draftSaveTimer = setTimeout(() => {
@@ -251,6 +326,7 @@
   onMount(() => {
     if (app.projects.length === 0) fetchProjects();
     loadAgentList();
+    void loadToolFamilies();
 
     ws.onAgentDraft = (draft, _warnings, source) => {
       // The person's own edit already drew the form; repainting it from the
@@ -415,7 +491,16 @@
     const hasContent = isActive
       ? draftHasContent(form, ws.builderMessages.length)
       : draftHasContent(draft.form, draft.messages.length);
-    if (hasContent && !confirm(copy.discardDraftConfirm)) return;
+    if (hasContent) {
+      confirmModal(copy.discardDraftConfirm, () => discardDraftNow(id));
+      return;
+    }
+    discardDraftNow(id);
+  }
+
+  /** The discard itself, once the person has answered the modal. */
+  function discardDraftNow(id: string): void {
+    const isActive = id === activeDraftId();
     if (isActive && ws.builderGenerating) stopGeneration();
     ws.agentDrafts = ws.agentDrafts.filter((d) => d.id !== id);
     if (isActive) {
@@ -480,8 +565,13 @@
     scheduleDraftSave();
   }
 
-  async function deleteAgent(agentSlug: string, name: string) {
-    if (!confirm(`¿Borrar el agente especialista "${name}"? No se puede deshacer.`)) return;
+  function deleteAgent(agentSlug: string, name: string) {
+    confirmModal(copy.deleteAgentConfirm.replace('{name}', name), () => {
+      void deleteAgentNow(agentSlug);
+    });
+  }
+
+  async function deleteAgentNow(agentSlug: string): Promise<void> {
     try {
       const res = await serverFetch(`/api/projects/${slug}/agents/${agentSlug}`, {
         method: 'DELETE'
@@ -492,15 +582,20 @@
           selectTab({ kind: 'project' });
         }
       } else {
-        error = `No se pudo borrar el agente (${res.status})`;
+        error = copy.deleteAgentFailed.replace('{status}', String(res.status));
       }
     } catch (e) {
       error = String(e);
     }
   }
 
-  async function removeKnowledge(file: string) {
-    if (!confirm(`¿Quitar "${file}" del knowledge del proyecto? Borra el archivo y su índice.`)) return;
+  function removeKnowledge(file: string) {
+    confirmModal(copy.removeKnowledgeConfirm.replace('{file}', file), () => {
+      void removeKnowledgeNow(file);
+    });
+  }
+
+  async function removeKnowledgeNow(file: string): Promise<void> {
     try {
       const res = await serverFetch(
         `/api/projects/${slug}/knowledge/${encodeURIComponent(file)}`,
@@ -510,7 +605,7 @@
         form.knowledge = form.knowledge.filter((f) => f !== file);
         markDirty();
       } else {
-        error = `No se pudo borrar el knowledge (${res.status})`;
+        error = copy.removeKnowledgeFailed.replace('{status}', String(res.status));
       }
     } catch (e) {
       error = String(e);
@@ -528,18 +623,6 @@
   function removeConversationStarter(idx: number) {
     form.conversation_starters = form.conversation_starters.filter((_, i) => i !== idx);
     markDirty();
-  }
-
-  function toggleTool(tool: string) {
-    const idx = form.tools_blocked.indexOf(tool);
-    form.tools_blocked = idx >= 0
-      ? form.tools_blocked.filter((t) => t !== tool)
-      : [...form.tools_blocked, tool];
-    markDirty();
-  }
-
-  function isToolEnabled(tool: string): boolean {
-    return !form.tools_blocked.includes(tool);
   }
 
   let testMessages = $state<Array<{ role: 'user' | 'assistant'; content: string; thinkingContent?: string }>>([]);
@@ -708,7 +791,7 @@
         <button type="button" class="agent-label" onclick={() => selectTab({ kind: 'agent', slug: agent.slug })}>
           {agent.name}
         </button>
-        <button type="button" class="agent-x" title="Borrar agente" aria-label="Borrar agente" onclick={() => deleteAgent(agent.slug, agent.name)}>×</button>
+        <button type="button" class="agent-x" title={copy.deleteAgentTitle} aria-label={copy.deleteAgentTitle} onclick={() => deleteAgent(agent.slug, agent.name)}>×</button>
       </span>
     {/each}
     {#each ws.agentDrafts as draft (draft.id)}
@@ -730,26 +813,26 @@
   {#if selectedTab.kind === 'project'}
     <div class="project-settings-tab">
       <div class="project-memory-row">
-        <span class="memory-label">Memoria</span>
+        <span class="memory-label">{copy.memory}</span>
         <button class="memory-btn" onclick={toggleMemoryPicker}>
-          {showMemoryPicker ? 'Cancelar' : 'Configurar'}
+          {showMemoryPicker ? copy.cancel : copy.configure}
         </button>
       </div>
       {#if showMemoryPicker}
         <div class="memory-picker">
           {#if memoryLoading}
-            <span>Cargando…</span>
+            <span>{copy.loading}</span>
           {:else}
             {#if memoryBindMsg}<div class="form-error">{memoryBindMsg}</div>{/if}
             <Dropdown
               options={[
-                { value: 'new', label: 'Propia' },
+                { value: 'new', label: copy.own },
                 ...memoryTargets.map((t) => ({ value: t, label: t })),
               ]}
               value={memoryChoice}
               onchange={(v) => (memoryChoice = v)}
             />
-            <button class="memory-confirm" onclick={confirmMemoryBind}>Aceptar</button>
+            <button class="memory-confirm" onclick={confirmMemoryBind}>{copy.accept}</button>
           {/if}
         </div>
       {/if}
@@ -781,20 +864,20 @@
   {:else}
     <div class="agent-builder">
       <div class="builder-tabs">
-        <button type="button" class="tab-btn" class:active={builderSubTab === 'create'} onclick={() => builderSubTab = 'create'}>Crear</button>
-        <button type="button" class="tab-btn" class:active={builderSubTab === 'configure'} onclick={() => builderSubTab = 'configure'}>Configurar</button>
-        <button type="button" class="tab-btn" class:active={builderSubTab === 'preview'} onclick={() => builderSubTab = 'preview'}>Probar agente</button>
+        <button type="button" class="tab-btn" class:active={builderSubTab === 'create'} onclick={() => builderSubTab = 'create'}>{copy.create}</button>
+        <button type="button" class="tab-btn" class:active={builderSubTab === 'configure'} onclick={() => builderSubTab = 'configure'}>{copy.configureTab}</button>
+        <button type="button" class="tab-btn" class:active={builderSubTab === 'preview'} onclick={() => builderSubTab = 'preview'}>{copy.testAgent}</button>
       </div>
 
       <div class="builder-create" class:hidden-mobile={builderSubTab !== 'create'} class:hidden-desktop={builderSubTab !== 'create' && builderSubTab !== 'preview'}>
         <div class="left-pane-header">
-          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'create'} onclick={() => builderSubTab = 'create'}>Crear</button>
-          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'configure'} onclick={() => builderSubTab = 'configure'}>Configurar</button>
+          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'create'} onclick={() => builderSubTab = 'create'}>{copy.create}</button>
+          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'configure'} onclick={() => builderSubTab = 'configure'}>{copy.configureTab}</button>
         </div>
         <div class="creator-chat">
           <div class="chat-header">
-            <h3>Crear Agente</h3>
-            <span class="chat-subtitle">Conversa con el diseñador para autoconfigurar tu agente</span>
+            <h3>{copy.createAgent}</h3>
+            <span class="chat-subtitle">{copy.agentBuilderSubtitle}</span>
           </div>
           <ChatPane controller={designerController} showAttachments={false} onapprove={approveTool} onreject={rejectTool}>
             <!-- The fixed greeting ("el saludo sin turno"): text, not a turn.
@@ -819,58 +902,87 @@
 
       <div class="builder-form" class:hidden-mobile={builderSubTab !== 'configure'} class:hidden-desktop={builderSubTab !== 'configure'}>
         <div class="left-pane-header">
-          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'create'} onclick={() => builderSubTab = 'create'}>Crear</button>
-          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'configure'} onclick={() => builderSubTab = 'configure'}>Configurar</button>
+          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'create'} onclick={() => builderSubTab = 'create'}>{copy.create}</button>
+          <button type="button" class="left-tab-btn" class:active={builderSubTab === 'configure'} onclick={() => builderSubTab = 'configure'}>{copy.configureTab}</button>
         </div>
         <div class="form-header">
-          <h3>Configurar</h3>
+          <h3>{copy.configureTab}</h3>
           {#if dirty}
-            <button class="save-btn" onclick={saveAgent} disabled={saving}>{saving ? 'Guardando…' : 'Guardar'}</button>
+            <button class="save-btn" onclick={saveAgent} disabled={saving}>{saving ? copy.saving : copy.save}</button>
           {/if}
         </div>
         {#if loading}
-          <div class="loading">Cargando…</div>
+          <div class="loading">{copy.loading}</div>
         {:else}
           <div class="form-body">
             {#if error}<div class="form-error">{error}</div>{/if}
 
-            <label class="field-label">Nombre
-              <input type="text" bind:value={form.name} oninput={markDirty} placeholder="Mi agente" />
+            <label class="field-label">{copy.name}
+              <input type="text" bind:value={form.name} oninput={markDirty} placeholder={copy.agentNamePlaceholder} />
             </label>
-            <label class="field-label">Descripción
-              <input type="text" bind:value={form.description} oninput={markDirty} placeholder="Qué hace este agente" />
+            <label class="field-label">{copy.description}
+              <input type="text" bind:value={form.description} oninput={markDirty} placeholder={copy.agentDescriptionPlaceholder} />
             </label>
-            <label class="field-label">Instrucciones
-              <textarea rows="6" bind:value={form.system_prompt} oninput={markDirty} placeholder="Eres un asistente que…"></textarea>
+            <label class="field-label">{copy.instructions}
+              <textarea rows="6" bind:value={form.system_prompt} oninput={markDirty} placeholder={copy.agentInstructionsPlaceholder}></textarea>
+              <!-- What the instructions cost, in every message of this agent
+                   (DA4, task 4). Characters ÷ 4, the server's own estimate; the
+                   point is the order of magnitude, not the digit. -->
+              <span class="field-hint">
+                {copy.agentInstructionsWeight.replace('{tokens}', String(instructionTokenEstimate(form.system_prompt)))}
+              </span>
             </label>
 
             <div class="field-label">
-              Iniciadores de conversación
+              {copy.conversationStarters}
               <div class="starters-list">
                 {#each form.conversation_starters as starter, i}
                   <div class="starter-chip">
                     <span>{starter}</span>
-                    <button onclick={() => removeConversationStarter(i)} title="Quitar">×</button>
+                    <button onclick={() => removeConversationStarter(i)} title={copy.remove}>×</button>
                   </div>
                 {/each}
               </div>
               <div class="starter-add">
-                <input type="text" bind:value={newStarter} placeholder="Nuevo iniciador…" onkeydown={(e) => { if (e.key === 'Enter') addConversationStarter(); }} />
+                <input type="text" bind:value={newStarter} placeholder={copy.newStarterPlaceholder} onkeydown={(e) => { if (e.key === 'Enter') addConversationStarter(); }} />
                 <button onclick={addConversationStarter}>+</button>
               </div>
             </div>
 
             <div class="field-label">
-              Herramientas
-              <div class="tools-grid">
-                {#each ALL_TOOLS as tool}
-                  <button class="tool-toggle" class:enabled={isToolEnabled(tool)} onclick={() => toggleTool(tool)}>{tool}</button>
-                {/each}
-              </div>
-              <div class="tools-hint">Las herramientas están habilitadas por defecto. Bloquea las que no quieras.</div>
+              {copy.tools}
+              {#if toolFamiliesError}
+                <div class="form-error">{copy.agentToolsLoadError}</div>
+              {:else}
+                <div class="families-list">
+                  {#each toolFamilies as family (family.key)}
+                    {@const state = familyBlockState(family, form.tools_blocked)}
+                    <button
+                      type="button"
+                      class="family-toggle"
+                      class:on={state === 'on'}
+                      class:mixed={state === 'mixed'}
+                      aria-pressed={state !== 'off'}
+                      onclick={() => toggleFamily(family)}
+                    >
+                      <span class="family-switch" aria-hidden="true"></span>
+                      <span class="family-name">{familyLabel(family, app.locale)}</span>
+                      {#if family.paid}<span class="family-tag">{copy.agentFamilyPaid}</span>{/if}
+                      {#if state === 'mixed'}<span class="family-tag">{copy.agentToolsMixed}</span>{/if}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+              <div class="tools-hint">{copy.agentToolsHint}</div>
+              {#if strayBlocks.length > 0}
+                <div class="tools-hint">
+                  {copy.agentUnknownBlocks.replace('{tools}', strayBlocks.join(', '))}
+                  <button type="button" class="link-btn" onclick={dropStrayBlocks}>{copy.agentUnknownBlocksDrop}</button>
+                </div>
+              {/if}
             </div>
 
-            <div class="field-label">Modelo recomendado
+            <div class="field-label">{copy.recommendedModel}
               <!-- The models the server actually serves, by family of provider.
                    A free-text field was how an agent ended up recommending
                    «gemma2» for a year (P6, P11); what is written here is what
@@ -884,44 +996,87 @@
               <div class="tools-hint">{copy.agentModelHint}</div>
             </div>
 
-            <label class="field-label">Máx. pasos
-              <!-- P12: the field was saved and never applied. It is applied now
-                   (`builder.max_iterations`), so it is editable — and empty
-                   means "the profile's own ceiling", which is what every agent
-                   had before. -->
-              <input
-                type="number"
-                min="1"
-                max="200"
-                value={form.max_iterations ?? ''}
-                oninput={(e) => {
-                  const raw = (e.currentTarget as HTMLInputElement).value.trim();
-                  const parsed = Number.parseInt(raw, 10);
-                  form.max_iterations = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-                  markDirty();
-                }}
-                placeholder="El del perfil"
-              />
-            </label>
+            <!-- P13: permissions, temperature and thinking DO apply and used to
+                 travel hidden inside the file. P12: the step ceiling was saved
+                 and ran nothing until DA3. All four are here, folded, because
+                 they are the settings a person touches once. -->
+            <details class="advanced-section">
+              <summary>{copy.agentAdvanced}</summary>
+              <div class="advanced-body">
+                <div class="tools-hint">{copy.agentAdvancedHint}</div>
+
+                <label class="field-label">{copy.maxSteps}
+                  <input
+                    type="number"
+                    min="1"
+                    max="200"
+                    value={form.max_iterations ?? ''}
+                    oninput={(e) => {
+                      const raw = (e.currentTarget as HTMLInputElement).value.trim();
+                      const parsed = Number.parseInt(raw, 10);
+                      form.max_iterations = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+                      markDirty();
+                    }}
+                    placeholder={copy.maxStepsPlaceholder}
+                  />
+                </label>
+
+                <div class="field-label">{copy.agentPermissions}
+                  <Dropdown
+                    options={permissionOptions}
+                    value={form.permission_mode}
+                    onchange={(value) => { form.permission_mode = value; markDirty(); }}
+                  />
+                </div>
+
+                <label class="field-label">{copy.agentTemperature}
+                  <input
+                    type="number"
+                    min="0"
+                    max="2"
+                    step="0.05"
+                    value={form.generation.temperature ?? ''}
+                    oninput={(e) => {
+                      const raw = (e.currentTarget as HTMLInputElement).value.trim();
+                      const parsed = Number.parseFloat(raw);
+                      form.generation.temperature = Number.isFinite(parsed) ? parsed : null;
+                      markDirty();
+                    }}
+                    placeholder={copy.agentTemperatureAny}
+                  />
+                </label>
+
+                <div class="field-label">{copy.agentThinking}
+                  <Dropdown
+                    options={thinkingOptions}
+                    value={thinkingChoice(form.generation.enable_thinking)}
+                    onchange={(value) => {
+                      form.generation.enable_thinking = thinkingFromChoice(value);
+                      markDirty();
+                    }}
+                  />
+                </div>
+              </div>
+            </details>
 
             <div class="field-label">
-              Knowledge
+              {copy.knowledge}
               {#if form.knowledge.length > 0}
                 <div class="knowledge-list">
                   {#each form.knowledge as file}
                     <div class="knowledge-chip">
                       <span>{file}</span>
-                      <button type="button" onclick={() => removeKnowledge(file)} title="Quitar">×</button>
+                      <button type="button" onclick={() => removeKnowledge(file)} title={copy.remove}>×</button>
                     </div>
                   {/each}
                 </div>
               {:else}
-                <div class="empty-knowledge">Sin archivos aún</div>
+                <div class="empty-knowledge">{copy.noFilesYet}</div>
               {/if}
               <div class="knowledge-upload">
                 <label class="upload-btn">
                   <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V11.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z"/></svg>
-                  Cargar archivos
+                  {copy.uploadFiles}
                   <input type="file" multiple accept=".md,.txt,.pdf" hidden onchange={handleKnowledgeUpload} />
                 </label>
               </div>
@@ -1089,21 +1244,74 @@
     border-radius: var(--r-sm); color: var(--text); cursor: pointer; font-size: 14px;
   }
 
-  /* Tools */
-  .tools-grid { display: flex; flex-wrap: wrap; gap: 6px; }
-  .tool-toggle, .designer-opener {
+  /* Tools: one switch per family, as the server names them (DA4). */
+  .families-list { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
+  .family-toggle {
+    display: flex; align-items: center; gap: 8px; width: 100%;
+    padding: 5px 8px; border-radius: var(--r-sm);
+    border: 1px solid transparent; background: none;
+    color: var(--text-3); font-size: 12px; cursor: pointer;
+    font-family: inherit; text-align: left; transition: all 0.15s;
+  }
+  .family-toggle:hover { border-color: var(--border); }
+  .family-toggle.on { color: var(--text); }
+  .family-toggle.mixed { color: var(--text-2); }
+  .family-switch {
+    position: relative; flex: 0 0 24px; width: 24px; height: 13px;
+    border-radius: 7px; background: var(--surface-3, var(--border));
+    transition: background 0.15s;
+  }
+  .family-switch::after {
+    content: ''; position: absolute; top: 2px; left: 2px;
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--text-3); transition: transform 0.15s, background 0.15s;
+  }
+  .family-toggle.on .family-switch {
+    background: color-mix(in srgb, var(--accent) 30%, transparent);
+  }
+  .family-toggle.on .family-switch::after {
+    transform: translateX(11px); background: var(--accent);
+  }
+  .family-toggle.mixed .family-switch {
+    background: color-mix(in srgb, var(--text-3) 25%, transparent);
+  }
+  .family-toggle.mixed .family-switch::after {
+    transform: translateX(5px); background: var(--text-2);
+  }
+  .family-name { flex: 1; }
+  .family-tag {
+    padding: 1px 6px; border-radius: 4px; font-size: 10px;
+    background: var(--surface-2); color: var(--text-3);
+  }
+  .link-btn {
+    background: none; border: none; padding: 0 0 0 4px;
+    color: var(--accent); font-size: inherit; font-family: inherit;
+    cursor: pointer; text-decoration: underline;
+  }
+  .designer-opener {
     padding: 5px 10px; border-radius: var(--r-sm);
     border: 1px solid var(--border); background: var(--bg);
     color: var(--text-3); font-size: 11.5px; cursor: pointer;
     font-family: inherit; transition: all 0.15s;
   }
-  .tool-toggle.enabled {
-    background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 30%, transparent);
-    color: var(--accent);
-  }
-  .tool-toggle:hover { border-color: var(--accent); }
   .designer-opener:hover { border-color: var(--accent); color: var(--accent); }
   .tools-hint { font-size: 11px; color: var(--text-3); font-weight: 400; }
+  /* The weight of the instructions, right under the field (DA4). */
+  .field-hint { font-size: 11px; color: var(--text-3); font-weight: 400; }
+
+  /* Advanced: the settings that do apply and used to be invisible (P13). */
+  .advanced-section {
+    border: 1px solid var(--border); border-radius: var(--r-sm);
+    padding: 6px 10px; background: var(--surface-2);
+  }
+  .advanced-section summary {
+    cursor: pointer; font-size: 12px; font-weight: 600;
+    color: var(--text-2); list-style: none;
+  }
+  .advanced-section summary::-webkit-details-marker { display: none; }
+  .advanced-section summary::before { content: '▸ '; }
+  .advanced-section[open] summary::before { content: '▾ '; }
+  .advanced-body { display: flex; flex-direction: column; gap: 10px; padding-top: 10px; }
 
   /* Knowledge */
   .knowledge-list { display: flex; flex-wrap: wrap; gap: 6px; }

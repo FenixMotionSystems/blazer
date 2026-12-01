@@ -1,6 +1,19 @@
 import { describe, test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { designerOpeners, defaultAgentTab, draftHasContent, probeMetaLine } from './agentProjectPanel';
+import {
+  designerOpeners,
+  defaultAgentTab,
+  draftHasContent,
+  familyBlockState,
+  familyLabel,
+  instructionTokenEstimate,
+  permissionModeOptions,
+  probeMetaLine,
+  thinkingChoice,
+  thinkingFromChoice,
+  unknownBlockedTools,
+  withFamilyEnabled,
+} from './agentProjectPanel';
 import { I18N } from './i18n';
 
 const PANEL_SOURCE = readFileSync(
@@ -244,8 +257,199 @@ describe('the fields the form does and does not edit (DA3, task 4)', () => {
     // «Máx. pasos» was saved and never applied; it is applied now, so it is
     // editable. The draft calls it `max_steps`, the agent file calls it
     // `max_iterations`: the translation lives in the frame handler.
-    expect(PANEL_SOURCE).toContain('Máx. pasos');
+    expect(PANEL_SOURCE).toContain('copy.maxSteps');
     expect(PANEL_SOURCE).toContain('draft.max_steps');
     expect(PANEL_SOURCE).toContain('max_iterations');
+  });
+});
+
+// --- DA4: el modal (lote DA4 del diseño del diseñador) ----------------------
+//
+// There is no component renderer in this repo, so the panel's own behaviour is
+// guarded on its source with the same style as the DA1-DA3 guards above: a
+// predicate that is false on the old file and true on the new one.
+
+describe('the panel speaks both languages (DA4, task 1)', () => {
+  // The literals the panel used to paint straight from the component. They are
+  // in i18n now, in both languages; any of them coming back is a regression of
+  // P19 ("textos solo en español y en duro").
+  const REMOVED_LITERALS = [
+    'Crear Agente',
+    'Conversa con el diseñador',
+    'Probar agente',
+    'Cargando…',
+    'Sin archivos aún',
+    'Cargar archivos',
+    'Nuevo iniciador…',
+    'Mi agente',
+    'Qué hace este agente',
+    'Eres un asistente que…',
+    'El del perfil',
+    'Las herramientas están habilitadas',
+    'Borrar agente',
+    'Quitar',
+    'Memoria',
+    'Propia',
+    'Aceptar',
+    'Cancelar',
+    'Configurar',
+    'Guardando…',
+    'Nombre',
+    'Descripción',
+    'Instrucciones',
+    'Iniciadores de conversación',
+    'Herramientas',
+    'Modelo recomendado',
+  ];
+
+  test('every fixed text comes from the dictionary', () => {
+    for (const literal of REMOVED_LITERALS) {
+      expect(PANEL_SOURCE).not.toContain(literal);
+    }
+    // «Knowledge» is not in the list above because it is also part of
+    // `removeKnowledge`; what must not come back is the text node itself.
+    expect(PANEL_SOURCE).not.toMatch(/>\s*Knowledge\s*</);
+    // And the dictionary has them: the guard above cannot be satisfied by
+    // deleting the text instead of translating it.
+    expect(I18N.es.create).toBeTruthy();
+    expect(I18N.en.configureTab).toBeTruthy();
+    expect(I18N.es.agentAdvanced).toBeTruthy();
+    expect(I18N.en.agentAdvanced).toBeTruthy();
+  });
+
+  test('it asks with the app modal, not the browser one', () => {
+    // P19: three `confirm()` calls, in Spanish, blocking the page.
+    expect(PANEL_SOURCE).not.toMatch(/\bconfirm\(/);
+    expect(PANEL_SOURCE).toContain('confirmModal(');
+    // Each of the three questions survived the change: discarding a draft,
+    // deleting an agent and removing a project document.
+    expect(PANEL_SOURCE).toContain('copy.discardDraftConfirm');
+    expect(PANEL_SOURCE).toContain('copy.deleteAgentConfirm');
+    expect(PANEL_SOURCE).toContain('copy.removeKnowledgeConfirm');
+  });
+});
+
+describe('tools by family (DA4, task 2)', () => {
+  const internet = {
+    key: 'internet',
+    label: 'Internet search and reading',
+    label_es: 'Buscar y leer en internet',
+    paid: false,
+    reaches_outside: true,
+    tools: ['web_search', 'web_fetch'],
+  };
+  const mail = {
+    key: 'mail',
+    label: 'Mail',
+    label_es: 'Correo',
+    paid: false,
+    reaches_outside: true,
+    tools: ['mail_read', 'mail_write'],
+  };
+
+  test('the form reads the families the server offers, not a list of its own', () => {
+    // P10: fifteen names written by hand, six of them not real tools. The table
+    // is in the server now (DA2) and the form reads it.
+    expect(PANEL_SOURCE).not.toContain('ALL_TOOLS');
+    expect(PANEL_SOURCE).toContain('/api/agent-tools');
+    expect(PANEL_SOURCE).toContain('familyBlockState(');
+  });
+
+  test('a family is on, off, or partly blocked', () => {
+    expect(familyBlockState(internet, [])).toBe('on');
+    expect(familyBlockState(internet, ['web_search', 'web_fetch'])).toBe('off');
+    // What the designer writes can leave half a family blocked; the switch has
+    // to say so instead of pretending either end.
+    expect(familyBlockState(internet, ['web_search'])).toBe('mixed');
+    expect(familyBlockState(internet, ['unrelated_tool'])).toBe('on');
+  });
+
+  test('switching a family off blocks every tool in it and touching nothing else', () => {
+    const blocked = withFamilyEnabled(mail, ['web_search'], false);
+    expect([...blocked].sort()).toEqual(['mail_read', 'mail_write', 'web_search']);
+  });
+
+  test('switching it back on unblocks only its tools', () => {
+    const blocked = withFamilyEnabled(mail, ['mail_read', 'mail_write', 'web_search'], true);
+    expect(blocked).toEqual(['web_search']);
+  });
+
+  test('blocking twice does not duplicate a name', () => {
+    expect(withFamilyEnabled(mail, ['mail_read'], false)).toEqual(['mail_read', 'mail_write']);
+  });
+
+  test('the label is the Spanish one only in Spanish', () => {
+    expect(familyLabel(internet, 'es')).toBe('Buscar y leer en internet');
+    expect(familyLabel(internet, 'en')).toBe('Internet search and reading');
+    // A family the server does not translate yet still has something to show.
+    expect(familyLabel({ ...mail, label_es: '' }, 'es')).toBe('Mail');
+  });
+
+  test('blocks that are not a family are named, so they cannot hide', () => {
+    // An agent that blocked `file_read` (one of the six fake names) carries a
+    // block that does nothing forever. It is shown, with a way to drop it.
+    expect(unknownBlockedTools(['file_read', 'web_search'], [internet, mail])).toEqual(['file_read']);
+    expect(unknownBlockedTools(['web_search'], [internet, mail])).toEqual([]);
+    expect(unknownBlockedTools(['file_read', 'image'], [internet])).toEqual(['file_read', 'image']);
+  });
+});
+
+describe('the advanced section (DA4, task 3)', () => {
+  test('permissions, temperature, thinking and the step ceiling live there', () => {
+    // P13: the three settings that DO apply travelled hidden inside the file.
+    expect(PANEL_SOURCE).toContain('copy.agentAdvanced');
+    expect(PANEL_SOURCE).toContain('permission_mode');
+    expect(PANEL_SOURCE).toContain('generation.temperature');
+    expect(PANEL_SOURCE).toContain('enable_thinking');
+    expect(PANEL_SOURCE).toContain('copy.maxSteps');
+  });
+
+  test('the permission modes offered are the ones the server accepts', () => {
+    // The agent file's `permission_mode` is deserialized into a closed enum: a
+    // value the server does not know makes the whole save fail with a 400.
+    const options = permissionModeOptions({
+      modeDefault: I18N.es.agentModeDefault,
+      modeAsk: I18N.es.remoteModeAsk,
+      modeEdit: I18N.es.remoteModeEdit,
+      modeAuto: I18N.es.remoteModeAuto,
+      modePlan: I18N.es.remoteModePlan,
+      modeYolo: I18N.es.remoteModeYolo,
+    });
+    expect(options.map((option) => option.value)).toEqual([
+      'default',
+      'ask',
+      'accept_edits',
+      'bypass_permissions',
+      'plan',
+      'yolo',
+    ]);
+    for (const option of options) expect(option.label.trim().length).toBeGreaterThan(0);
+  });
+
+  test('thinking is a three-way choice, not a checkbox that cannot say "unset"', () => {
+    expect(thinkingChoice(null)).toBe('');
+    expect(thinkingChoice(undefined)).toBe('');
+    expect(thinkingChoice(true)).toBe('on');
+    expect(thinkingChoice(false)).toBe('off');
+    expect(thinkingFromChoice('on')).toBe(true);
+    expect(thinkingFromChoice('off')).toBe(false);
+    expect(thinkingFromChoice('')).toBe(null);
+    expect(thinkingFromChoice('whatever')).toBe(null);
+  });
+});
+
+describe('what the instructions weigh (DA4, task 4)', () => {
+  test('the estimate is characters over four, as the server counts it', () => {
+    expect(instructionTokenEstimate('')).toBe(0);
+    expect(instructionTokenEstimate('   ')).toBe(0);
+    expect(instructionTokenEstimate('1234')).toBe(1);
+    expect(instructionTokenEstimate('x'.repeat(400))).toBe(100);
+    expect(instructionTokenEstimate('x'.repeat(401))).toBe(101);
+    expect(instructionTokenEstimate(null)).toBe(0);
+  });
+
+  test('the form says it under the field, in each message', () => {
+    expect(PANEL_SOURCE).toContain('instructionTokenEstimate(form.system_prompt)');
+    expect(PANEL_SOURCE).toContain('copy.agentInstructionsWeight');
   });
 });
