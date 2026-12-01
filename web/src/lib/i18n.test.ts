@@ -53,6 +53,9 @@ const IDENTICAL_BY_DESIGN: Record<string, string> = {
   engine: 'Engine', // "Engine / protocolo"
   providers: 'Providers', // "Mis providers", "No hay providers configurados"
   spendTokens: 'Tokens', // "{before} → {after} tokens"
+  // The unit in the panel's trial line ("1.234 tokens"): Spanish uses the same
+  // loanword, and translating it here would contradict `spendTokens` above.
+  probeTrialTokens: 'tokens',
   sourceCloud: 'Cloud', // "un modelo cloud potente", "local, LAN/Tailscale o cloud"
   routing: 'Routing', // "Routing de Visión y OCR"
   canvas: 'Canvas', // "Canvas — editor en vivo con preview"
