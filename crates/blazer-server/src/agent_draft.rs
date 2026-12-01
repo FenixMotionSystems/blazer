@@ -87,6 +87,10 @@ pub struct ServerDesignerDesk {
     session_id: String,
     live_sinks: LiveSinks,
     catalog: DesignerCatalog,
+    /// Where a trial run of the draft (`test_agent`) reaches the live server:
+    /// the models it serves, the project's knowledge, the tool list. `None` in a
+    /// test and in a build with no designer, and `test_agent` says so.
+    probe: Option<std::sync::Arc<crate::agent_probe::ProbeSite>>,
 }
 
 impl ServerDesignerDesk {
@@ -100,6 +104,7 @@ impl ServerDesignerDesk {
             session_id: session_id.into(),
             live_sinks,
             catalog: DesignerCatalog::default(),
+            probe: None,
         }
     }
 
@@ -107,6 +112,16 @@ impl ServerDesignerDesk {
     /// live backend and the project's own folders.
     pub fn with_catalog(mut self, catalog: DesignerCatalog) -> Self {
         self.catalog = catalog;
+        self
+    }
+
+    /// Where `test_agent` runs the agent. Built by `main.rs`, which is the only
+    /// place holding the state, and by the trial route.
+    pub fn with_probe(
+        mut self,
+        probe: std::sync::Arc<crate::agent_probe::ProbeSite>,
+    ) -> Self {
+        self.probe = Some(probe);
         self
     }
 
@@ -386,6 +401,60 @@ fn desk_for_session(state: &crate::AppState, session_id: &str) -> ServerDesigner
     ServerDesignerDesk::new(sessions_dir, session_id.to_string(), state.live_sinks.clone())
 }
 
+/// `POST /api/designer-sessions/{session_id}/test-agent` — «Probar».
+///
+/// The panel used to post the form to `/api/backend/complete` with a preview
+/// system prompt and no tools, so what it showed was not the agent being built
+/// (P16). Here the body is `{ message, project? }` and the answer is the same
+/// report the designer reads from `test_agent`.
+pub async fn test_agent_handler(
+    State(state): State<std::sync::Arc<crate::AppState>>,
+    AxumPath(session_id): AxumPath<String>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !blazer_core::is_safe_session_id(&session_id) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "bad session id" })),
+        )
+            .into_response();
+    }
+    let message = body
+        .get("message")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if message.is_empty() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "a trial needs a message" })),
+        )
+            .into_response();
+    }
+    let project = body
+        .get("project")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+        .map(str::to_string);
+    let probe = std::sync::Arc::new(crate::agent_probe::ProbeSite {
+        state: std::sync::Arc::clone(&state),
+        project_slug: project,
+    });
+    let desk = desk_for_session(&state, &session_id).with_probe(std::sync::Arc::clone(&probe));
+    let draft = desk.current();
+    match crate::agent_probe::run_probe(&probe, &session_id, &draft, &message).await {
+        Ok(report) => axum::Json(serde_json::json!(report)).into_response(),
+        Err(error) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// The fields of the form, mapped onto the draft's own names. The form calls
 /// the instructions `system_prompt` (that is what the agent file calls them), so
 /// the two names are translated here and nowhere else.
@@ -401,6 +470,13 @@ pub fn manual_patch_from_form(body: &serde_json::Value) -> serde_json::Value {
     copy("recommended_model", "recommended_model", &mut patch);
     copy("tools_blocked", "tools_blocked", &mut patch);
     copy("conversation_starters", "conversation_starters", &mut patch);
+    // The form keeps the file's name for the step ceiling (`max_iterations` in
+    // a saved agent); the draft calls it `max_steps`, which is what the person
+    // reads. Both spellings are accepted here, for the same reason
+    // `system_prompt` is: the form is the one who decides.
+    if let Some(steps) = body.get("max_steps").or_else(|| body.get("max_iterations")) {
+        patch.insert("max_steps".to_string(), steps.clone());
+    }
     if let Some(instructions) = body.get("instructions").or_else(|| body.get("system_prompt")) {
         patch.insert("instructions".to_string(), instructions.clone());
     }
@@ -427,6 +503,9 @@ fn touched_fields(before: &Draft, after: &Draft) -> Vec<&'static str> {
     }
     if before.conversation_starters != after.conversation_starters {
         touched.push("conversation_starters");
+    }
+    if before.max_steps != after.max_steps {
+        touched.push("max_steps");
     }
     touched
 }
@@ -1191,5 +1270,27 @@ impl blazer_core::tools::DesignerDesk for ServerDesignerDesk {
             "Draft now:\n{}",
             serde_json::to_string_pretty(&draft.to_json()).unwrap_or_else(|_| "{}".into())
         ))
+    }
+
+    /// DA3, task 1: run the draft agent once, for real, and read back what it
+    /// did. The trial is the agent a save would produce (its instructions, its
+    /// model, its tools, the project's documents), and a call that would leave
+    /// Blazer is answered instead of made.
+    async fn test_agent(&self, message: &str) -> anyhow::Result<String> {
+        let Some(probe) = self.probe.as_ref() else {
+            return Ok(blazer_core::tools::NOT_A_DESIGNER_TEXT.to_string());
+        };
+        if message.trim().is_empty() {
+            anyhow::bail!("test_agent needs a message to answer");
+        }
+        let draft = self.current();
+        let report = crate::agent_probe::run_probe(
+            probe,
+            &self.session_id,
+            &draft,
+            message,
+        )
+        .await?;
+        Ok(report.as_tool_text())
     }
 }

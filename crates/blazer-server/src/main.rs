@@ -50,6 +50,7 @@ use tracing::{debug, error, info, warn};
 use axum::http::HeaderValue;
 
 mod agent_draft;
+mod agent_probe;
 mod agentes;
 mod api_auth;
 mod auth_handlers;
@@ -1687,6 +1688,12 @@ async fn main() -> Result<()> {
         .route(
             "/api/designer-sessions/{session_id}/draft",
             get(agent_draft::draft_get_handler).put(agent_draft::draft_put_handler),
+        )
+        // «Probar»: the draft agent, run once for real. Nothing that leaves
+        // Blazer is made (DA3).
+        .route(
+            "/api/designer-sessions/{session_id}/test-agent",
+            post(agent_draft::test_agent_handler),
         )
         .route("/api/tools/schema", get(tool_schema_handler))
         .route("/api/mcp", get(mcp_overview_handler))
@@ -4142,27 +4149,24 @@ async fn handle_client_message(
                 prompt_workspace_root,
                 !restrict_web_chat,
             );
-            let mut system_prompt = append_runtime_context(
+            let system_prompt = append_runtime_context(
                 base_prompt,
                 canvas_runtime_context(client_context.as_ref()),
             );
-            if let Some(ref agent) = project_agent {
-                if !agent.system_prompt.trim().is_empty() {
-                    system_prompt.push_str("\n\n");
-                    system_prompt.push_str(agent.system_prompt.trim());
-                }
-            }
-            // Inject knowledge manifest so the agent knows what knowledge is available.
-            // Not for the agent designer: its turn carries no project, and it has no
-            // knowledge tool to read a document with (P23).
-            if !builder_mode {
-                if let Some(proj_root) = current_project_root.as_ref() {
-                    if let Some(manifest) = agentes::knowledge_manifest(proj_root) {
-                        system_prompt.push_str("\n\n## Knowledge available\n");
-                        system_prompt.push_str(&manifest);
-                    }
-                }
-            }
+            // The agent's own words, then what the project has to read. In one
+            // function because the trial run («Probar», `test_agent`) must send
+            // this same prompt, or the person tests an agent they do not have.
+            // Not for the agent designer: its turn carries no project, and it
+            // has no knowledge tool to read a document with (P23).
+            let mut system_prompt = if builder_mode {
+                system_prompt
+            } else {
+                agentes::compose_agent_system_prompt(
+                    system_prompt,
+                    project_agent.as_ref(),
+                    current_project_root.as_deref(),
+                )
+            };
 
             if builder_mode {
                 // The designer's own prompt (prompts/designer/agent-designer.md)
@@ -4332,7 +4336,14 @@ async fn handle_client_message(
                             session_id.clone(),
                             state.live_sinks.clone(),
                         )
-                        .with_catalog(catalog),
+                        .with_catalog(catalog)
+                        // `test_agent` runs the draft agent here, on the live
+                        // server: it is the only place with the models, the
+                        // project's knowledge and the tool list (DA3).
+                        .with_probe(std::sync::Arc::new(agent_probe::ProbeSite {
+                            state: std::sync::Arc::clone(&state),
+                            project_slug: project.clone(),
+                        })),
                     ))
                 } else {
                     None
