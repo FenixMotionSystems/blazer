@@ -147,10 +147,6 @@ pub fn classify_bash_command_with(command: &str, ctx: &RiskContext) -> RiskLevel
     level
 }
 
-pub fn is_auto_approvable(command: &str, mode: &PermissionMode) -> bool {
-    decision_for(classify_bash_command(command), mode) == Decision::Pass
-}
-
 pub fn risk_warning(level: RiskLevel) -> Option<String> {
     match level {
         RiskLevel::Forbidden => Some(
@@ -1577,6 +1573,13 @@ mod tests {
         classify_bash_command(cmd)
     }
 
+    /// What the run loop asks of a classified command: `decision_for` on the
+    /// risk it measured. The tests below pin, per mode, what goes through
+    /// without a person looking at it.
+    fn auto(cmd: &str, mode: &PermissionMode) -> bool {
+        decision_for(level(cmd), mode) == Decision::Pass
+    }
+
     #[test]
     fn shell_wrappers_are_classified_by_their_payload() {
         assert_eq!(level(r#"bash -c "rm -rf /""#), RiskLevel::Forbidden);
@@ -1593,7 +1596,7 @@ mod tests {
         // xargs and find -exec classify the command they run, not themselves.
         assert_eq!(level("xargs -I {} rm {}"), RiskLevel::Medium);
         assert_eq!(level("find / -exec rm {} ;"), RiskLevel::Forbidden);
-        assert!(!is_auto_approvable(
+        assert!(!auto(
             r#"bash -c "rm -rf /""#,
             &PermissionMode::AcceptEdits
         ));
@@ -1866,25 +1869,25 @@ mod tests {
             "sudo apt install foo",
             "git push --force",
         ] {
-            assert!(is_auto_approvable(cmd, &PermissionMode::Yolo), "{cmd}");
+            assert!(auto(cmd, &PermissionMode::Yolo), "{cmd}");
         }
     }
 
     #[test]
     fn auto_approvable_bypass() {
-        assert!(is_auto_approvable("ls", &PermissionMode::BypassPermissions));
+        assert!(auto("ls", &PermissionMode::BypassPermissions));
         // Critical asks the person even in auto: the reviewer never decides it.
-        assert!(!is_auto_approvable(
+        assert!(!auto(
             "sudo rm -rf /tmp/x",
             &PermissionMode::BypassPermissions
         ));
         // High goes to the auto-mode reviewer (P4): not unconditional anymore,
         // so it is not "auto-approvable" until the reviewer's verdict lands.
-        assert!(!is_auto_approvable(
+        assert!(!auto(
             "git push origin main",
             &PermissionMode::BypassPermissions
         ));
-        assert!(!is_auto_approvable(
+        assert!(!auto(
             "rm -rf /",
             &PermissionMode::BypassPermissions
         ));
@@ -1892,20 +1895,20 @@ mod tests {
 
     #[test]
     fn auto_approvable_accept_edits() {
-        assert!(is_auto_approvable("ls", &PermissionMode::AcceptEdits));
-        assert!(is_auto_approvable(
+        assert!(auto("ls", &PermissionMode::AcceptEdits));
+        assert!(auto(
             "git commit -m 'x'",
             &PermissionMode::AcceptEdits
         ));
-        assert!(!is_auto_approvable(
+        assert!(!auto(
             "git push origin main",
             &PermissionMode::AcceptEdits
         ));
-        assert!(!is_auto_approvable(
+        assert!(!auto(
             "rm -r ./dist",
             &PermissionMode::AcceptEdits
         ));
-        assert!(!is_auto_approvable(
+        assert!(!auto(
             "sudo anything",
             &PermissionMode::AcceptEdits
         ));
@@ -1913,12 +1916,12 @@ mod tests {
 
     #[test]
     fn auto_approvable_default_and_plan() {
-        assert!(!is_auto_approvable("ls", &PermissionMode::Default));
-        assert!(!is_auto_approvable("echo hi", &PermissionMode::Default));
+        assert!(!auto("ls", &PermissionMode::Default));
+        assert!(!auto("echo hi", &PermissionMode::Default));
         // Plan lets the commands that only look through, and nothing else.
-        assert!(is_auto_approvable("ls", &PermissionMode::Plan));
-        assert!(is_auto_approvable("git log", &PermissionMode::Plan));
-        assert!(!is_auto_approvable("mkdir x", &PermissionMode::Plan));
+        assert!(auto("ls", &PermissionMode::Plan));
+        assert!(auto("git log", &PermissionMode::Plan));
+        assert!(!auto("mkdir x", &PermissionMode::Plan));
     }
 
     #[test]
