@@ -59,3 +59,31 @@ describe('coderMessagesToChat — compaction markers', () => {
     expect(messages[0].kind).toBe('tool');
   });
 });
+
+// Live 2026-11-30: a job that failed said so only in the side panel, and only
+// while it was open. The conversation is what the person reads, so the failure
+// belongs in it, last, where the log stopped.
+describe('coderMessagesToChat — the job error', () => {
+  test('a failed job ends the conversation with its error', () => {
+    const messages = coderMessagesToChat(
+      ['[tool:bash] {"command":"ls"}', 'He encontrado el fallo.'],
+      'Arregla la suma',
+      { type: 'error', message: 'No GitHub account connected.' },
+    );
+
+    const last = messages.at(-1);
+    expect(last?.kind).toBe('error');
+    expect(last?.role).toBe('system');
+    expect(last?.content).toBe('No GitHub account connected.');
+  });
+
+  test('a job that has not failed adds no error line', () => {
+    const messages = coderMessagesToChat(['hola'], 'Arregla la suma', 'running');
+    expect(messages.some((m) => m.kind === 'error')).toBe(false);
+  });
+
+  test('a done job adds no error line', () => {
+    const messages = coderMessagesToChat(['hola'], 'Arregla la suma', { type: 'done' });
+    expect(messages.some((m) => m.kind === 'error')).toBe(false);
+  });
+});

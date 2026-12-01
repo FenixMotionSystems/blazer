@@ -251,6 +251,21 @@
         </div>
       </div>
     </div>
+  {:else if msg.role === 'system' && msg.kind === 'error'}
+    <!-- A run that died says why where it died: the coder job used to keep the
+         reason in the side panel only, so a collapsed panel left a dead job
+         with no visible cause. -->
+    <div class="system-note-wrap">
+      <div class="job-failed-card">
+        <div class="job-failed-head">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM7.25 4.5a.75.75 0 0 1 1.5 0v4a.75.75 0 0 1-1.5 0v-4zM8 11.75a.9.9 0 1 1 0-1.8.9.9 0 0 1 0 1.8z"/>
+          </svg>
+          <span>{copy.coderJobFailed}</span>
+        </div>
+        <div class="job-failed-body">{msg.content}</div>
+      </div>
+    </div>
   {:else if msg.role === 'system'}
     <!-- Host notices: a dim note, not a bubble — nobody said it and nobody
          answered it. -->
@@ -1147,6 +1162,39 @@
 .tool-args { color: var(--text-3); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-ok   { color: var(--green); font-size: 11px; margin-left: auto; white-space: nowrap; }
 .tool-ok.tool-failed { color: var(--red); }
+
+/* The job's own failure, standing where the log stopped. Same weight as the
+   conversation around it, not a bubble: nobody said it, the run did. */
+.job-failed-card {
+  max-width: min(640px, 100%);
+  border: 1px solid rgba(248, 113, 113, 0.32);
+  border-radius: 10px;
+  background: rgba(248, 113, 113, 0.07);
+  overflow: hidden;
+}
+.job-failed-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--red, #f87171);
+  background: rgba(248, 113, 113, 0.1);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.2);
+}
+.job-failed-head svg { width: 14px; height: 14px; flex-shrink: 0; }
+.job-failed-body {
+  padding: 10px 12px;
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow: auto;
+}
 
 .error-bubble {
   margin-top: 8px;
