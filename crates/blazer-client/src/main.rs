@@ -36,6 +36,7 @@ mod run;
 mod agents_cli;
 mod mcp_stdio;
 mod server_agent;
+mod server_link;
 mod attach;
 mod remote_link;
 
