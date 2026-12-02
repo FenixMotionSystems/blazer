@@ -3,6 +3,7 @@
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import { effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
+  import { CHAT_MODES, CHAT_MODE_DESCRIPTION, type ChatMode } from '$lib/chat/chatModes';
 
   type Kind = 'deny' | 'ask' | 'allow';
   type Rules = Record<Kind, string[]>;
@@ -79,6 +80,33 @@
 
 <section class="card">
   <div class="card-label">{copy.permissionsTab}</div>
+
+  <!-- The chat's own mode: what the server applies to this conversation's next
+       turns. It had no home in the interface — only `/mode` — so that order now
+       opens here, where the mode can be seen and changed (Javiju, 02-12). -->
+  <div class="cm-block">
+    <div class="cm-head">
+      <span class="cm-title">{copy.chatModeTitle}</span>
+      <span class="cm-now">{copy.chatModeCurrent}: <strong>{app.chatMode}</strong></span>
+    </div>
+    <div class="cm-options" role="radiogroup" aria-label={copy.chatModeTitle}>
+      {#each CHAT_MODES as mode (mode)}
+        <button
+          type="button"
+          class="cm-option"
+          class:is-on={app.chatMode === mode}
+          role="radio"
+          aria-checked={app.chatMode === mode}
+          onclick={() => (app.chatMode = mode as ChatMode)}
+        >
+          <span class="cm-name">{mode}</span>
+          <span class="cm-desc">{CHAT_MODE_DESCRIPTION[mode][app.locale] ?? CHAT_MODE_DESCRIPTION[mode].es}</span>
+        </button>
+      {/each}
+    </div>
+    <p class="cm-note">{copy.chatModeHint}</p>
+  </div>
+
   <p class="hint-box" style="margin:0">{copy.permissionsIntro}</p>
 
   {#if loading}
@@ -134,6 +162,20 @@
 </section>
 
 <style>
+  .cm-block { margin: 10px 0 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); }
+  .cm-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .cm-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-2); }
+  .cm-now { font-size: 12px; color: var(--text-3); }
+  .cm-options { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .cm-option {
+    display: flex; flex-direction: column; gap: 1px; align-items: flex-start;
+    padding: 6px 10px; border-radius: 8px; cursor: pointer;
+    border: 1px solid var(--border); background: none; color: var(--text-2); text-align: left;
+  }
+  .cm-option.is-on { border-color: var(--accent); color: var(--text); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .cm-name { font-size: 12.5px; font-weight: 600; }
+  .cm-desc { font-size: 11px; color: var(--text-3); }
+  .cm-note { margin: 8px 0 0; font-size: 11.5px; color: var(--text-3); }
   .pm-add { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
   .pm-add select, .pm-add input, .pm-add button {
     font: inherit; font-size: 13px; padding: 7px 10px; border-radius: 8px;

@@ -58,7 +58,9 @@ export type ModalPayload =
   | { type: 'agentProject'; slug: string }
   | { type: 'moveSessionToProject'; sessionId: string }
   | { type: 'newAgentUnbound' }
-  | { type: 'settings' }
+  /** `section` is where the modal opens: `/mode` asks for the permissions
+   *  section, and Settings is the control that order configures. */
+  | { type: 'settings'; section?: string }
   | { type: 'cost' }
   | null;
 

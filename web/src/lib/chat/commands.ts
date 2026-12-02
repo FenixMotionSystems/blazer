@@ -21,7 +21,7 @@ import type { ChatRecap } from './recap';
 export type RenameOutcome =
   | { ok: true; title: string }
   | { ok: false; reason: 'empty' | 'server' | 'remote' };
-import { chatModeLines, chatModeNames, CHAT_MODES, isChatMode } from './chatModes';
+import { chatModeNames, isChatMode } from './chatModes';
 
 export type SlashResult =
   | { kind: 'answer'; text: string }
@@ -30,8 +30,17 @@ export type SlashResult =
   /** `/compact`: an order to the server, not a turn. No message enters the
    *  transcript; the server answers with `compacting` and `compacted`. */
   | { kind: 'compact' }
-  | { kind: 'open-model' }
+  /** An order that configures opens the control it configures, instead of
+   *  answering with a paragraph (Javiju, 02-12). `focus` says which part of the
+   *  selector the person came for: the model list, the provider column or the
+   *  reasoning-effort menu. */
+  | { kind: 'open-model'; focus: ModelFocus }
+  /** `/mode`: a chat's permission mode has its home in Settings → Permissions. */
+  | { kind: 'open-settings'; section: 'permissions' }
   | { kind: 'passthrough' };
+
+/** Where the selector opens. */
+export type ModelFocus = 'model' | 'provider' | 'effort';
 
 export interface SlashDeps {
   isServerMode(): boolean;
@@ -43,8 +52,6 @@ export interface SlashDeps {
   setServerProvider(providerId: string): Promise<void>;
   /** Direct mode: the model id in the local connection config. */
   setDirectModel(model: string): void;
-  /** The reasoning effort of the active model ('' = auto). Server mode only. */
-  currentEffort(): string;
   /** '' clears the level (auto). Server mode only. */
   setEffort(value: string): Promise<void>;
   setConnectionMode(mode: 'direct' | 'server'): void;
@@ -85,14 +92,14 @@ const T = {
     help: [
       'Comandos (responden al instante, también en plena generación):',
       '/model <modelo> — cambiar de modelo (siguiente turno); sin nombre abre el selector',
-      '/effort <none|minimal|low|medium|high|xhigh|max|auto> — esfuerzo de razonamiento; cada modelo admite los suyos',
+      '/effort <none|minimal|low|medium|high|xhigh|max|auto> — esfuerzo de razonamiento; cada modelo admite los suyos, y sin nivel abre el selector',
       '/provider <id> — cambiar de proveedor (modo server); sin id abre el selector',
       '/status — tarjeta con proveedor, modelo, contexto usado y modo de esta sesión',
       '/cost — tarjeta con el gasto de esta sesión',
       '/compact — compactar esta conversación con el modelo de la sesión',
       '/rename <título> — ponerle nombre a esta conversación (igual que el lápiz de la barra)',
       '/recap — tarjeta con lo hecho hasta aquí y el paso siguiente',
-      '/mode [chat|ask|edit|auto|plan] — modo de permisos del chat; sin argumento los lista',
+      '/mode [chat|ask|edit|auto|plan] — modo de permisos del chat; sin argumento abre Ajustes → Permisos',
       '/server | /direct — modo de conexión',
       '/clear, /new — chat nuevo',
       '/help — esto',
@@ -128,14 +135,14 @@ const T = {
     help: [
       'Commands (instant answers, mid-generation included):',
       '/model <model> — switch model (next turn); with no name it opens the picker',
-      '/effort <none|minimal|low|medium|high|xhigh|max|auto> — reasoning effort; each model takes its own',
+      '/effort <none|minimal|low|medium|high|xhigh|max|auto> — reasoning effort; each model takes its own, and with no level it opens the selector',
       '/provider <id> — switch provider (server mode); with no id it opens the picker',
       '/status — card with this session\'s provider, model, context used and mode',
       '/cost — card with this session\'s spend',
       '/compact — compact this conversation with the session\'s model',
       '/rename <title> — name this conversation (the sidebar pencil does the same)',
       '/recap — card with what has been done and the next step',
-      '/mode [chat|ask|edit|auto|plan] — permission mode of the chat; with no argument it lists them',
+      '/mode [chat|ask|edit|auto|plan] — permission mode of the chat; with no argument it opens Settings → Permissions',
       '/server | /direct — connection mode',
       '/clear, /new — new chat',
       '/help — this',
@@ -213,7 +220,7 @@ export async function runSlash(
       return answer(t.help);
 
     case '/model': {
-      if (!parsed.arg) return { kind: 'open-model' };
+      if (!parsed.arg) return { kind: 'open-model', focus: 'model' };
       const model = parsed.arg.split(/\s+/)[0];
       if (deps.isServerMode()) await deps.setServerModel(model);
       else deps.setDirectModel(model);
@@ -221,18 +228,20 @@ export async function runSlash(
     }
 
     case '/effort': {
-      const value = parsed.arg.toLowerCase();
-      if (value && !EFFORTS.has(value)) return answer(t.effortUsage);
+      // Direct mode has no reasoning effort to show: the selector's effort row
+      // stays hidden there, so answering is the only useful thing left.
       if (!deps.isServerMode()) return answer(t.effortDirect);
-      // Without a level this only reports: it must never reset the effort.
-      if (!value) return answer(`${t.effortOk(deps.currentEffort() || 'auto')}\n${t.effortUsage}`);
+      const value = parsed.arg.toLowerCase();
+      // No level: open the menu it configures. It must never be read as «auto».
+      if (!value) return { kind: 'open-model', focus: 'effort' };
+      if (!EFFORTS.has(value)) return answer(t.effortUsage);
       await deps.setEffort(value === 'auto' ? '' : value);
-      return answer(whenBusy(t.effortOk(value || 'auto')));
+      return answer(whenBusy(t.effortOk(value)));
     }
 
     case '/provider': {
       if (!deps.isServerMode()) return answer(t.providerDirect);
-      if (!parsed.arg) return { kind: 'open-model' };
+      if (!parsed.arg) return { kind: 'open-model', focus: 'provider' };
       const provider = parsed.arg.split(/\s+/)[0];
       await deps.setServerProvider(provider);
       return answer(whenBusy(t.providerOk(provider)));
@@ -296,10 +305,9 @@ export async function runSlash(
       // server's, so there is nothing to choose there.
       if (!deps.isServerMode()) return answer(t.chatModeDirect);
       const requested = parsed.arg.split(/\s+/)[0].toLowerCase();
-      // Without an argument this only reports: it must never reset the mode.
-      if (!requested) {
-        return answer([t.chatModeOk(deps.currentChatMode() || CHAT_MODES[0]), ...chatModeLines(locale)].join('\n'));
-      }
+      // Without an argument the mode's home is opened, not described: the chat
+      // is not where a permission mode is chosen from a paragraph.
+      if (!requested) return { kind: 'open-settings', section: 'permissions' };
       if (!isChatMode(requested)) return answer(t.chatModeUnknown(parsed.arg));
       deps.setChatMode(requested);
       return answer(whenBusy(t.chatModeOk(requested)));

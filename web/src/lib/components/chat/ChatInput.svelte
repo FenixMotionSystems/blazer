@@ -12,7 +12,6 @@
   import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat, setChatSessionMetadata } from '$lib/stores/app.svelte';
   import { conn, serverAssetUrl, serverFetch, effectiveServerUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, selectBackend } from '$lib/stores/connection.svelte';
   import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
-  import { storedEffort } from '$lib/modelSelection';
   import { runSlash, type SlashDeps } from '$lib/chat/commands';
   import { fetchSessionStatus, type SessionPair } from '$lib/chat/statusCard';
   import { rememberedSessionModel } from '$lib/stores/sessionModel.svelte';
@@ -484,12 +483,6 @@
         persistConfig();
         void probeServer();
       },
-      // Same source as the effort chip in ModelChip: the active model's level.
-      currentEffort: () => {
-        const provider = conn.backend?.providers.find((p) => p.id === conn.backend?.activeProviderId);
-        const model = provider?.activeModel || conn.backend?.activeModel || '';
-        return storedEffort(provider?.modelReasoningEfforts, model);
-      },
       setEffort: (v) =>
         applyEffortSelection(
           conn.backend?.activeProviderId ?? '',
@@ -639,7 +632,15 @@
         else if (result.kind === 'compact') {
           // Nothing to paint: the server answers with `compacting` and then
           // `compacted`, which the transcript already knows how to show.
-        } else openModelModal();
+        } else if (result.kind === 'open-model') {
+          // The order configures: it opens the control it configures, on the
+          // part it names (Javiju, 02-12).
+          openModelModal(result.focus);
+        } else {
+          // `/mode`: the chat's permission mode lives in Settings, so that is
+          // what opens — never a paragraph in the conversation.
+          app.modal = { type: 'settings', section: result.section };
+        }
         // Only the command text goes: attachments waiting in the composer stay.
         text = '';
         if (taEl) taEl.style.height = 'auto';

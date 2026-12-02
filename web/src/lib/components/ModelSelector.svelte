@@ -39,6 +39,9 @@
   let showAllModels = $state(false);
   let effortMenuOpen = $state(false);
   let effortBusy = $state(false);
+  /** `/provider` opened the modal: the provider column is where the person is
+   *  being asked to look, so it says so until they pick one. */
+  let providerHighlight = $state(false);
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
   const copy = $derived(copyFor(app.locale));
@@ -242,6 +245,7 @@
     modelUi.modalOpen = false;
     showFavs = false;
     effortMenuOpen = false;
+    providerHighlight = false;
     filter = '';
     picker.reset();
   }
@@ -275,6 +279,7 @@
   function selectProviderTab(providerId: string) {
     showFavs = false;
     effortMenuOpen = false;
+    providerHighlight = false;
     if (!isServerMode || providerId === currentTabId) return;
     localProviderId = providerId;
     // El borrador vuelve al modelo propio de ese proveedor: uno elegido en otro
@@ -284,15 +289,25 @@
     void picker.refresh(refreshTarget());
   }
 
-  // El chip del cuadro abre este modal desde fuera.
+  // Abre desde fuera: el chip del cuadro y las órdenes que configuran por el
+  // selector (`/model`, `/provider`, `/effort`). Solo la copia del chat
+  // escucha: la del coder vive en otra pestaña y no la abre una orden dada en
+  // la conversación. Antes escuchaba únicamente la instancia sin píldora, así
+  // que con el diseño por defecto (píldora en la barra) `/model` no abría nada
+  // (02-12).
   $effect(() => {
-    if (!showPill && modelUi.modalOpen && !open) void openPanel();
+    if (tone === 'chat' && modelUi.modalOpen && !open) void openPanel();
   });
 
   function openPanel() {
     open = true;
     localProviderId = conn.backend?.activeProviderId ?? null;
     seedDrafts();
+    // The order that opened it says where to land: `/provider` on the provider
+    // column, `/effort` on the reasoning-effort menu (Javiju, 02-12). The chip
+    // opens on the model list, as before.
+    providerHighlight = modelUi.focus === 'provider';
+    effortMenuOpen = modelUi.focus === 'effort' && Boolean(reasoningEffortModel);
     // Refrescar no bloquea la apertura: la lista que ya hay se puede usar, y si
     // el proveedor está ocupado el aviso sale cuando toca, sin dejar el modal
     // esperando con todo deshabilitado.
@@ -377,7 +392,7 @@
         </div>
 
         <div class="selector-body">
-          <nav class="prov-col" aria-label="Proveedores">
+          <nav class="prov-col" class:is-focus={providerHighlight} aria-label="Proveedores">
             <button
               class="prov-tab"
               class:is-active={showFavs}
@@ -959,6 +974,13 @@
   gap: 2px;
   min-width: 0;
   overflow-y: auto;
+}
+
+/* `/provider` opened the modal: the column says where the question is. */
+.prov-col.is-focus {
+  outline: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: 3px;
+  border-radius: var(--r-sm);
 }
 
 .prov-tab {

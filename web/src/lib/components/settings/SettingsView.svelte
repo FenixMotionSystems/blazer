@@ -267,7 +267,10 @@
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
   type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'generation' | 'general' | 'design' | 'signature' | 'notifications' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets' | 'costs';
-  let activeSection = $state<SettingsSection>(lastSection as SettingsSection);
+  // An order that configures opens the section it configures (`/mode` →
+  // Permisos, Javiju, 02-12). Without one it reopens where the person was.
+  const askedSection = app.modal?.type === 'settings' ? app.modal.section : undefined;
+  let activeSection = $state<SettingsSection>((askedSection ?? lastSection) as SettingsSection);
   $effect(() => {
     lastSection = activeSection;
   });
