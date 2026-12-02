@@ -106,6 +106,39 @@ impl App {
         blazer_common::session_sync::push(base_url, &token, slug, bundle).await
     }
 
+    /// The projects that exist on the server, by name and slug — what
+    /// `/server link` offers and what a typed slug has to be one of.
+    ///
+    /// The list used to come from `session-sync/`, which only holds the slugs
+    /// somebody pushed sessions to: a project created in the web was not
+    /// there. `GET /api/projects` is the server's own list.
+    pub(super) async fn server_projects(
+        base_url: &str,
+    ) -> std::result::Result<Vec<crate::folder_link::ServerProject>, String> {
+        let lang = i18n::resolve_lang();
+        if Self::server_api_token().is_none() {
+            return Err(i18n::t_simple(&lang, "server-no-api-token").to_string());
+        }
+        let url = format!("{}/api/projects", base_url.trim_end_matches('/'));
+        let resp = Self::server_http_client()
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(i18n::t(
+                &lang,
+                "server-http-status",
+                &[("status", &status.as_u16().to_string())],
+            )
+            .to_string());
+        }
+        crate::folder_link::projects_from_api(&body)
+    }
+
     pub(super) async fn refresh_sync_folders(&mut self) {
         let url = Self::resolved_server_url();
         let token = match Self::server_api_token() {

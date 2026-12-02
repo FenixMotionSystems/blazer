@@ -1,0 +1,325 @@
+//! The link between a folder on this machine and a project on the server.
+//!
+//! `/link` used to write `sync_slug` into `blazer-client.toml`, and that file
+//! is one per instalment: two folders on the same machine shared one link, and
+//! a folder could not keep its own. The design (§3.10) puts the link on the
+//! folder instead — `~/.blazer/workspaces/<id>/link.toml`, next to the
+//! sessions and the memory that folder already owns.
+//!
+//! The project is named by its **slug**, because that is what the server's
+//! routes take; the display name is only for the screen.
+
+use std::path::{Path, PathBuf};
+
+/// What `link.toml` holds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FolderLink {
+    /// The server project's slug.
+    pub(crate) project: String,
+}
+
+/// A project of the server, as `GET /api/projects` describes it — only the two
+/// fields the picker needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServerProject {
+    pub(crate) slug: String,
+    pub(crate) name: String,
+}
+
+/// Where a folder's link lives: `~/.blazer/workspaces/<id>/link.toml`.
+///
+/// `workspaces_root` is `~/.blazer/workspaces` (`blazer_workspaces_dir()`); it
+/// is a parameter so the tests can point it at a temp directory without
+/// touching `BLAZER_HOME`, which every test in this binary shares.
+pub(crate) fn link_file_in(workspaces_root: &Path, workspace_dir: &Path) -> PathBuf {
+    workspaces_root
+        .join(blazer_core::workspace_id_from_path(workspace_dir))
+        .join("link.toml")
+}
+
+/// A slug that can be used as one path segment on the server: letters, digits,
+/// '.', '_' and '-', no separators and no `..`. The server refuses anything else
+/// (`sync::is_safe_slug` is this same rule), so an unusable link is not saved
+/// and never has to be discovered later by a 400.
+pub(crate) fn is_linkable_slug(slug: &str) -> bool {
+    blazer_core::is_safe_session_id(slug)
+}
+
+pub(crate) fn read_in(workspaces_root: &Path, workspace_dir: &Path) -> Option<FolderLink> {
+    let text = std::fs::read_to_string(link_file_in(workspaces_root, workspace_dir)).ok()?;
+    let link: FolderLink = toml::from_str(&text).ok()?;
+    let project = link.project.trim().to_string();
+    is_linkable_slug(&project).then_some(FolderLink { project })
+}
+
+pub(crate) fn write_in(
+    workspaces_root: &Path,
+    workspace_dir: &Path,
+    slug: &str,
+) -> Result<PathBuf, String> {
+    let slug = slug.trim();
+    if !is_linkable_slug(slug) {
+        return Err(format!("'{slug}' is not a usable project slug"));
+    }
+    let path = link_file_in(workspaces_root, workspace_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create '{}': {e}", parent.display()))?;
+    }
+    let rendered = toml::to_string_pretty(&FolderLink {
+        project: slug.to_string(),
+    })
+    .map_err(|e| e.to_string())?;
+    // Atomic, like the client config: a crash mid-write must not leave a
+    // folder half-linked.
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, rendered).map_err(|e| format!("cannot write '{}': {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
+    Ok(path)
+}
+
+pub(crate) fn clear_in(workspaces_root: &Path, workspace_dir: &Path) -> Result<(), String> {
+    let path = link_file_in(workspaces_root, workspace_dir);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        // Already unlinked is the state the caller asked for.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove '{}': {e}", path.display())),
+    }
+}
+
+/// `GET /api/projects` → the projects a folder can be linked to, in the order
+/// the server sent them.
+///
+/// Entries the server could not address (an unsafe slug) are dropped rather
+/// than offered: the picker is how a person chooses, and a choice that cannot
+/// be saved is worse than one that is not there. A project without a name is
+/// shown by its slug — that is exactly what the panel does for a project that
+/// has no `project.toml` yet.
+pub(crate) fn projects_from_api(body: &str) -> Result<Vec<ServerProject>, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("unreadable project list: {e}"))?;
+    let entries = parsed
+        .as_array()
+        .ok_or_else(|| "the project list is not a list".to_string())?;
+    Ok(entries
+        .iter()
+        .filter_map(|entry| {
+            let slug = entry.get("slug")?.as_str()?.trim();
+            if !is_linkable_slug(slug) {
+                return None;
+            }
+            let name = entry
+                .get("name")
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(slug);
+            Some(ServerProject {
+                slug: slug.to_string(),
+                name: name.to_string(),
+            })
+        })
+        .collect())
+}
+
+/// `link.toml` of the folder this process is working in.
+pub(crate) fn link_file(workspace_dir: &Path) -> PathBuf {
+    link_file_in(&blazer_core::blazer_workspaces_dir(), workspace_dir)
+}
+
+pub(crate) fn read(workspace_dir: &Path) -> Option<FolderLink> {
+    read_in(&blazer_core::blazer_workspaces_dir(), workspace_dir)
+}
+
+pub(crate) fn write(workspace_dir: &Path, slug: &str) -> Result<PathBuf, String> {
+    write_in(&blazer_core::blazer_workspaces_dir(), workspace_dir, slug)
+}
+
+pub(crate) fn clear(workspace_dir: &Path) -> Result<(), String> {
+    clear_in(&blazer_core::blazer_workspaces_dir(), workspace_dir)
+}
+
+/// The project this folder is linked to, with the old machine-wide
+/// `[connection] sync_slug` as the fallback.
+///
+/// `/link` used to write that field, so a machine that upgrades keeps its
+/// link instead of silently losing it. The file is read first: once a folder
+/// has its own link, the machine-wide one is only history.
+pub(crate) fn project_for(
+    workspaces_root: &Path,
+    workspace_dir: &Path,
+    legacy: Option<&str>,
+) -> Option<String> {
+    if let Some(link) = read_in(workspaces_root, workspace_dir) {
+        return Some(link.project);
+    }
+    legacy
+        .map(str::trim)
+        .filter(|slug| is_linkable_slug(slug))
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workspace(root: &Path, name: &str) -> PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_link_is_one_file_per_folder() {
+        // The bug this closes: `sync_slug` lives in `[connection]` of
+        // blazer-client.toml, one per instalment, so two folders of the same
+        // machine could not point at two projects. Two folders, two links.
+        let tmp = tempfile::tempdir().unwrap();
+        let workspaces = tmp.path().join("workspaces");
+        let laptop = workspace(tmp.path(), "laptop");
+        let notes = workspace(tmp.path(), "notes");
+
+        write_in(&workspaces, &laptop, "simracing").unwrap();
+        write_in(&workspaces, &notes, "blog").unwrap();
+
+        assert_eq!(
+            read_in(&workspaces, &laptop).map(|l| l.project),
+            Some("simracing".to_string())
+        );
+        assert_eq!(
+            read_in(&workspaces, &notes).map(|l| l.project),
+            Some("blog".to_string())
+        );
+    }
+
+    #[test]
+    fn the_file_sits_beside_the_sessions_of_that_folder() {
+        // Not in `~/.blazer/link.toml`: a machine-wide file is what the old
+        // `sync_slug` already was.
+        let tmp = tempfile::tempdir().unwrap();
+        let workspaces = tmp.path().join("workspaces");
+        let project = workspace(tmp.path(), "proyectos").join("blazer");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let path = write_in(&workspaces, &project, "blazer").unwrap();
+
+        assert_eq!(
+            path,
+            workspaces
+                .join(blazer_core::workspace_id_from_path(&project))
+                .join("link.toml")
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("project = \"blazer\""), "{text}");
+    }
+
+    #[test]
+    fn a_folder_never_linked_names_no_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspaces = tmp.path().join("workspaces");
+        let folder = workspace(tmp.path(), "sin-enlace");
+
+        assert!(read_in(&workspaces, &folder).is_none());
+    }
+
+    #[test]
+    fn the_old_machine_wide_link_still_answers_until_the_folder_has_its_own() {
+        // `/link` used to write `[connection] sync_slug`, one per instalment.
+        // An upgrade must not lose the link, and the folder's own file must
+        // win the moment it exists.
+        let tmp = tempfile::tempdir().unwrap();
+        let workspaces = tmp.path().join("workspaces");
+        let folder = workspace(tmp.path(), "portatil");
+
+        assert_eq!(
+            project_for(&workspaces, &folder, Some("viejo")),
+            Some("viejo".to_string())
+        );
+
+        write_in(&workspaces, &folder, "nuevo").unwrap();
+        assert_eq!(
+            project_for(&workspaces, &folder, Some("viejo")),
+            Some("nuevo".to_string())
+        );
+        // The legacy value is not a way in when it is not a usable slug.
+        let other = workspace(tmp.path(), "otra");
+        assert_eq!(project_for(&workspaces, &other, Some("../malo")), None);
+    }
+
+    #[test]
+    fn a_broken_link_file_is_not_a_link() {
+        // A hand-edited or half-written file must read as "not linked", not
+        // crash the TUI on the way to the prompt.
+        let tmp = tempfile::tempdir().unwrap();
+        let workspaces = tmp.path().join("workspaces");
+        let folder = workspace(tmp.path(), "roto");
+        let path = link_file_in(&workspaces, &folder);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "project = [not toml").unwrap();
+
+        assert!(read_in(&workspaces, &folder).is_none());
+    }
+
+    #[test]
+    fn clearing_removes_the_file_and_clearing_again_is_not_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspaces = tmp.path().join("workspaces");
+        let folder = workspace(tmp.path(), "efimero");
+        write_in(&workspaces, &folder, "blog").unwrap();
+
+        clear_in(&workspaces, &folder).unwrap();
+        assert!(read_in(&workspaces, &folder).is_none());
+        clear_in(&workspaces, &folder).unwrap();
+    }
+
+    #[test]
+    fn the_picker_reads_the_servers_projects_by_name_and_slug() {
+        // The list used to come from `session-sync/`, which a project created
+        // in the web does not appear in. This is the server's own list.
+        let body = serde_json::json!([
+            { "slug": "simracing", "name": "Simracing", "hasAgent": true },
+            { "slug": "blog", "name": "Blog", "hasAgent": false }
+        ])
+        .to_string();
+
+        assert_eq!(
+            projects_from_api(&body).unwrap(),
+            vec![
+                ServerProject {
+                    slug: "simracing".into(),
+                    name: "Simracing".into()
+                },
+                ServerProject {
+                    slug: "blog".into(),
+                    name: "Blog".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_project_the_server_could_not_address_is_left_out_of_the_picker() {
+        let body = serde_json::json!([
+            { "slug": "../../etc", "name": "No" },
+            { "slug": "blog", "name": "Blog" }
+        ])
+        .to_string();
+
+        let projects = projects_from_api(&body).unwrap();
+        assert_eq!(projects.len(), 1, "{projects:?}");
+        assert_eq!(projects[0].slug, "blog");
+    }
+
+    #[test]
+    fn a_project_without_a_name_shows_its_slug() {
+        let body = serde_json::json!([{ "slug": "blog" }]).to_string();
+        assert_eq!(
+            projects_from_api(&body).unwrap(),
+            vec![ServerProject {
+                slug: "blog".into(),
+                name: "blog".into()
+            }]
+        );
+    }
+}

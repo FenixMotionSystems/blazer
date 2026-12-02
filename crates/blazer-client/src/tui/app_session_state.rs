@@ -316,85 +316,150 @@ impl App {
         }
     }
 
-    /// `/link [<slug> | clear]` — bind this project to a remote session slug.
-    /// With no argument it shows the current binding and lists the slugs available
-    /// on the server (discovery).
+    /// `/server link [<slug> | clear]` — link **this folder** to a project on
+    /// the server (DA6).
+    ///
+    /// With no argument it shows which project this folder is linked to and
+    /// lists the server's projects, by name and slug, so the choice is made
+    /// from what exists rather than from what one remembers. The file is
+    /// `~/.blazer/workspaces/<id>/link.toml`, one per folder: the old
+    /// `[connection] sync_slug` was one per machine and two folders could not
+    /// point at two projects.
     pub(super) async fn handle_link_command(&mut self, cmd: &str) {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
         let lang = self.lang.clone();
+        let workspace_dir = Self::current_workspace_dir();
+        let legacy = Self::current_client_connection()
+            .ok()
+            .and_then(|c| c.sync_slug);
+        let current = crate::folder_link::project_for(
+            &blazer_core::blazer_workspaces_dir(),
+            &workspace_dir,
+            legacy.as_deref(),
+        );
         match parts.get(1).copied() {
             None => {
-                let current = Self::current_client_connection()
-                    .ok()
-                    .and_then(|c| c.sync_slug);
+                let path = crate::folder_link::link_file(&workspace_dir);
                 let mut lines = match &current {
-                    Some(slug) => {
-                        vec![
-                            crate::tui::i18n::t(&lang, "link-bound-to", &[("slug", slug)])
-                                .to_string(),
-                        ]
-                    }
-                    None => vec![crate::tui::i18n::t_simple(&lang, "link-unbound").to_string()],
+                    Some(slug) => vec![i18n::t(
+                        &lang,
+                        "link-bound-to",
+                        &[("slug", slug), ("path", &path.display().to_string())],
+                    )
+                    .to_string()],
+                    None => vec![i18n::t_simple(&lang, "link-unbound").to_string()],
                 };
-                match &self.sync_folders {
-                    folders if folders.is_empty() => {
-                        lines.push(crate::tui::i18n::t_simple(&lang, "link-no-slugs").to_string());
+                match Self::server_projects(&Self::resolved_server_url()).await {
+                    Ok(projects) if projects.is_empty() => {
+                        lines.push(i18n::t_simple(&lang, "link-no-projects").to_string())
                     }
-                    folders => {
-                        lines.push(
-                            crate::tui::i18n::t_simple(&lang, "link-slugs-available").to_string(),
-                        );
-                        for f in folders.iter().take(50) {
-                            let mark = if Some(f.slug.as_str()) == current.as_deref() {
-                                crate::tui::i18n::t_simple(&lang, "link-slug-current-mark")
-                                    .to_string()
+                    Ok(projects) => {
+                        lines.push(i18n::t_simple(&lang, "link-projects-available").to_string());
+                        for project in projects.iter().take(50) {
+                            let mark = if Some(project.slug.as_str()) == current.as_deref() {
+                                i18n::t_simple(&lang, "link-slug-current-mark").to_string()
                             } else {
                                 String::new()
                             };
                             lines.push(
-                                crate::tui::i18n::t(
+                                i18n::t(
                                     &lang,
                                     "link-slug-line",
-                                    &[("slug", &f.slug), ("count", &f.sessions), ("mark", &mark)],
+                                    &[
+                                        ("name", &project.name),
+                                        ("slug", &project.slug),
+                                        ("mark", &mark),
+                                    ],
                                 )
                                 .to_string(),
                             );
                         }
                     }
+                    Err(error) => lines.push(
+                        i18n::t(&lang, "link-list-failed", &[("error", &error)]).to_string(),
+                    ),
                 }
-                lines.push(crate::tui::i18n::t_simple(&lang, "link-usage").to_string());
+                lines.push(i18n::t_simple(&lang, "link-usage").to_string());
                 self.push_system_message(lines.join("\n"));
             }
             Some("clear") | Some("off") => {
-                let msg =
-                    match self.update_client_connection(|connection| connection.sync_slug = None) {
-                        Ok(path) => crate::tui::i18n::t(&lang, "link-cleared", &[("path", &path)])
-                            .to_string(),
-                        Err(error) => {
-                            crate::tui::i18n::t(&lang, "link-clear-failed", &[("error", &error)])
-                                .to_string()
-                        }
-                    };
+                let path = crate::folder_link::link_file(&workspace_dir);
+                let removed = crate::folder_link::clear(&workspace_dir);
+                // The machine-wide field is history the moment the folder
+                // says it is not linked: leaving it set would keep `/sync`
+                // pushing to the project the person just let go of.
+                let cleared_legacy = self
+                    .update_client_connection(|connection| connection.sync_slug = None)
+                    .is_ok();
+                let msg = match removed {
+                    Ok(()) => i18n::t(
+                        &lang,
+                        if cleared_legacy {
+                            "link-cleared"
+                        } else {
+                            "link-cleared-no-config"
+                        },
+                        &[("path", &path.display().to_string())],
+                    )
+                    .to_string(),
+                    Err(error) => {
+                        i18n::t(&lang, "link-clear-failed", &[("error", &error)]).to_string()
+                    }
+                };
                 self.push_system_message(msg);
             }
             Some(raw) => {
                 let slug = raw.trim().to_string();
-                let msg = if !blazer_core::is_safe_session_id(&slug) {
-                    crate::tui::i18n::t_simple(&lang, "link-slug-invalid").to_string()
-                } else {
-                    match self.update_client_connection(|connection| {
-                        connection.sync_slug = Some(slug.clone());
-                    }) {
-                        Ok(path) => crate::tui::i18n::t(
+                if !crate::folder_link::is_linkable_slug(&slug) {
+                    self.push_system_message(
+                        i18n::t_simple(&lang, "link-slug-invalid").to_string(),
+                    );
+                    return;
+                }
+                // A link to a project that does not exist is a broken link
+                // discovered three commands later. When the server answers, the
+                // slug has to be one of its own; when it does not, the link is
+                // saved and the message says it could not be checked.
+                let mut unchecked: Option<String> = None;
+                match Self::server_projects(&Self::resolved_server_url()).await {
+                    Ok(projects) if !projects.iter().any(|p| p.slug == slug) => {
+                        let names = projects
+                            .iter()
+                            .map(|p| p.slug.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.push_system_message(
+                            i18n::t(
+                                &lang,
+                                "link-unknown-project",
+                                &[("slug", &slug), ("projects", &names)],
+                            )
+                            .to_string(),
+                        );
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(error) => unchecked = Some(error),
+                }
+                let msg = match crate::folder_link::write(&workspace_dir, &slug) {
+                    Ok(path) => {
+                        let mut text = i18n::t(
                             &lang,
                             "link-bound-saved",
-                            &[("slug", &slug), ("path", &path)],
+                            &[("slug", &slug), ("path", &path.display().to_string())],
                         )
-                        .to_string(),
-                        Err(error) => {
-                            crate::tui::i18n::t(&lang, "link-bind-failed", &[("error", &error)])
-                                .to_string()
+                        .to_string();
+                        if let Some(error) = unchecked {
+                            text.push_str(&i18n::t(
+                                &lang,
+                                "link-saved-unchecked",
+                                &[("error", &error)],
+                            ));
                         }
+                        text
+                    }
+                    Err(error) => {
+                        i18n::t(&lang, "link-bind-failed", &[("error", &error)]).to_string()
                     }
                 };
                 self.push_system_message(msg);
@@ -430,10 +495,16 @@ impl App {
             return;
         }
 
-        let Some(slug) = Self::current_client_connection()
-            .ok()
-            .and_then(|connection| connection.sync_slug)
-        else {
+        // The folder's own link, with the machine-wide field as the fallback
+        // for a machine that was linked before DA6 wrote one file per folder.
+        let Some(slug) = crate::folder_link::project_for(
+            &blazer_core::blazer_workspaces_dir(),
+            &Self::current_workspace_dir(),
+            Self::current_client_connection()
+                .ok()
+                .and_then(|connection| connection.sync_slug)
+                .as_deref(),
+        ) else {
             self.push_system_message(tr!(self, "sync-no-slug").to_string());
             return;
         };
