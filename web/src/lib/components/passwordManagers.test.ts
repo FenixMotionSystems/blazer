@@ -166,3 +166,65 @@ describe('the auth gate', () => {
     expect(offenders).toEqual([]);
   });
 });
+
+/**
+ * The rest of the account: the API keys, the connectors and the linked
+ * ChatGPT account. Same complaint, one round later (PENDIENTES, «Estado
+ * 02-12»): providers and the server token already opt out, these panels did
+ * not, and all of them share the one page a password manager looks at.
+ *
+ * `ChatGptLinkSection.svelte` has no field today — a device code is text to
+ * copy, not something to fill in — so there the guard is for the next field
+ * that lands, not a change to make now.
+ */
+const ACCOUNT_SECTIONS = [
+  'ApiKeysSection.svelte', // Claves de API y la tarjeta de la cuenta
+  'ConnectorsSection.svelte', // Integraciones
+  'ChatGptLinkSection.svelte', // Cuenta de ChatGPT, dentro de Proveedores
+];
+
+describe('the keys, connectors and account panels', () => {
+  const sections = join(COMPONENTS, 'settings', 'sections');
+  const files = ACCOUNT_SECTIONS.map((name) => {
+    const path = join(sections, name);
+    return { path, source: readFileSync(path, 'utf8') };
+  });
+
+  test('opt out of every password manager', () => {
+    const offenders = files.flatMap(({ path, source }) =>
+      inputTags(source).flatMap((tag) => {
+        const problems: string[] = [];
+        const missing = IGNORE_ATTRIBUTES.filter((name) => !tag.includes(name));
+        if (missing.length) problems.push(`missing ${missing.join(', ')}`);
+        const autocomplete = attribute(tag, 'autocomplete');
+        if (autocomplete !== 'off' && autocomplete !== 'new-password') {
+          problems.push(`autocomplete should be "off" or "new-password", got ${autocomplete === null ? 'none' : `"${autocomplete}"`}`);
+        }
+        if (!problems.length) return [];
+        return [`${relative(COMPONENTS, path)}: ${problems.join('; ')} — ${squeeze(tag)}`];
+      }),
+    );
+
+    expect(offenders).toEqual([]);
+  });
+
+  test('are not a <form>, where any field looks like a login', () => {
+    const offenders = files
+      .filter(({ source }) => /<form\b/.test(source))
+      .map(({ path }) => `${relative(COMPONENTS, path)}: submit with a plain button, not a <form>`);
+
+    expect(offenders).toEqual([]);
+  });
+
+  test('name their fields after what they are', () => {
+    // The key label sits right under the account's username. A field the
+    // browser has to guess a name for is where a manager reads "user".
+    const offenders = files.flatMap(({ path, source }) =>
+      inputTags(source)
+        .filter((tag) => attribute(tag, 'name') === null)
+        .map((tag) => `${relative(COMPONENTS, path)}: no name — ${squeeze(tag)}`),
+    );
+
+    expect(offenders).toEqual([]);
+  });
+});

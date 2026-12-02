@@ -100,10 +100,20 @@
             {/if}
           </div>
           <label class="cx-switch" class:busy={busyId === connector.id}>
+            <!-- A switch per connector, never a form: the label above reads
+                 like a username to a password manager, so the box is named
+                 after its connector and every manager is told to stay out
+                 (see passwordManagers.test.ts). -->
             <input
               type="checkbox"
+              name={`connector-${connector.id}`}
               role="switch"
               aria-label={connector.name}
+              autocomplete="off"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-protonpass-ignore="true"
               checked={connector.enabled}
               disabled={busyId !== null || connector.available === false}
               onchange={(e) => toggle(connector, e.currentTarget)}
