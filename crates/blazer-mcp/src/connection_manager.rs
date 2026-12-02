@@ -106,6 +106,11 @@ struct ServerState {
     config: McpServerConfig,
     status: McpServerStatus,
     client: Option<Arc<McpClient>>,
+    /// The last call this connector failed, as `tool: reason`. Kept next to the
+    /// status because it is the same question a person asks the screen —
+    /// "why does this one not work?" — and because a call can fail while the
+    /// connection is perfectly well (decided 03-12).
+    last_error: Option<String>,
     /// The connector's card, as the last handshake carried it. Kept here, and
     /// not only inside the client, because that is where the rest of the
     /// server's state is read from: a screen asking "what does this connector
@@ -143,6 +148,14 @@ impl Inner {
     fn set_status(&self, name: &str, status: McpServerStatus) {
         if let Some(server) = lock(&self.servers).get_mut(name) {
             server.status = status;
+        }
+    }
+
+    /// The last call this connector failed, kept for the screens that show it
+    /// next to the connector's state.
+    fn remember_error(&self, name: &str, tool: &str, reason: &str) {
+        if let Some(server) = lock(&self.servers).get_mut(name) {
+            server.last_error = Some(format!("{tool}: {reason}"));
         }
     }
 
@@ -475,6 +488,7 @@ impl McpConnectionManager {
             config,
             status: McpServerStatus::Disconnected { last_error: None },
             client: None,
+            last_error: None,
             card: None,
         }
     }
@@ -778,6 +792,26 @@ impl McpConnectionManager {
             .and_then(|server| server.client.clone())
     }
 
+    /// A failed call, as the model reads it and as the screens keep it.
+    ///
+    /// Two things happen here and nowhere else: the reason is wrapped in the
+    /// error block — the twin of `<untrusted_mcp_content>`, so the model can
+    /// tell "the connector failed" from "Blazer refused" and tell the person
+    /// why — and the connector's last error is remembered, which is what
+    /// `/extras` and the web's Connectors screen show beside its state.
+    fn failed(&self, server: &str, tool: &str, reason: String) -> anyhow::Error {
+        self.inner.remember_error(server, tool, &reason);
+        anyhow::anyhow!(crate::wrap_untrusted_mcp_error(server, tool, &reason))
+    }
+
+    /// The last call this connector failed, as `tool: reason`, or `None` when
+    /// it has not failed since this process started.
+    pub fn last_error(&self, name: &str) -> Option<String> {
+        lock(&self.inner.servers)
+            .get(name)
+            .and_then(|server| server.last_error.clone())
+    }
+
     fn not_available(&self, name: &str) -> anyhow::Error {
         match self.server_status(name) {
             None => {
@@ -810,7 +844,7 @@ impl McpToolExecutor for McpConnectionManager {
         arguments: serde_json::Value,
     ) -> anyhow::Result<String> {
         let Some(client) = self.client(server_name) else {
-            return Err(self.not_available(server_name));
+            return Err(self.failed(server_name, tool_name, self.not_available(server_name).to_string()));
         };
         // A version that asks for more than the person accepted is off until
         // they say yes again: its tools are not offered and its calls stop
@@ -818,9 +852,13 @@ impl McpToolExecutor for McpConnectionManager {
         let increases = self.increases_of(server_name);
         if !increases.is_empty() {
             let asking: Vec<String> = increases.iter().map(Demand::describe_en).collect();
-            return Err(anyhow::anyhow!(
-                "MCP server '{server_name}' now asks for more than you accepted: {}. Say yes again with `/extras {server_name} on`, or in the web's Connectors screen, and this call works.",
-                asking.join("; ")
+            return Err(self.failed(
+                server_name,
+                tool_name,
+                format!(
+                    "MCP server '{server_name}' now asks for more than you accepted: {}. Say yes again with `/extras {server_name} on`, or in the web's Connectors screen, and this call works.",
+                    asking.join("; ")
+                ),
             ));
         }
         let limit = lock(&self.inner.servers)
@@ -834,24 +872,29 @@ impl McpToolExecutor for McpConnectionManager {
             Err(_) => {
                 let why = format!("'{tool_name}' got no answer in {} s", limit.as_secs());
                 self.inner.check_health(server_name, client, why.clone());
-                Err(anyhow::anyhow!(
-                    "MCP server '{server_name}': {why}. A longer limit goes in toolTimeoutSecs in mcp.json."
+                Err(self.failed(
+                    server_name,
+                    tool_name,
+                    format!(
+                        "MCP server '{server_name}': {why}. A longer limit goes in toolTimeoutSecs in mcp.json."
+                    ),
                 ))
             }
             Ok(Err(e)) => {
                 // The server may have refused this call and be perfectly fine.
                 self.inner.check_health(server_name, client, e.to_string());
-                Err(e)
+                Err(self.failed(server_name, tool_name, e.to_string()))
             }
             Ok(Ok(res)) if res.is_error => {
                 // Keep what the tool said: a CAD validate → repair loop
                 // needs the error text, not just that it failed.
                 let detail = mcp_result_to_string(&res);
-                if detail.trim().is_empty() {
-                    Err(anyhow::anyhow!("Tool returned an error."))
+                let why = if detail.trim().is_empty() {
+                    "Tool returned an error.".to_string()
                 } else {
-                    Err(anyhow::anyhow!("Tool returned an error: {detail}"))
-                }
+                    format!("Tool returned an error: {detail}")
+                };
+                Err(self.failed(server_name, tool_name, why))
             }
             Ok(Ok(res)) => {
                 let text = mcp_result_to_string(&res);
@@ -947,6 +990,7 @@ impl McpToolExecutor for McpConnectionManager {
             .iter()
             .map(|(name, server)| McpServerSnapshot {
                 name: name.clone(),
+                last_error: server.last_error.clone(),
                 state: match &server.status {
                     McpServerStatus::Connected { tool_count } => McpServerState::Up {
                         tools: *tool_count,

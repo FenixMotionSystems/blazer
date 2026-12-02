@@ -1160,6 +1160,7 @@ extras-mcp-state-waiting = asks for more than you accepted; off until you say ye
 extras-mcp-asks-always =   Asks every time: { $tools }
 extras-mcp-reads-only =   Says these only read (once you accept it, they stop asking): { $tools }
 extras-mcp-untrusted =   Their answers arrive wrapped as content from outside: { $tools }
+extras-mcp-last-error =   Last error: { $reason }
 extras-mcp-now-also =   Now it also asks: { $what }
 extras-mcp-demand-always_ask = { $tool } asks every time
 extras-mcp-demand-read_only_lost = { $tool } no longer says it only reads

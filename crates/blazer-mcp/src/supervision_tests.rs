@@ -837,6 +837,55 @@ done
     )
 }
 
+/// The same stand-in, but its one tool answers with `isError: true`: the call
+/// reached the connector and the connector said no.
+fn stand_in_server_failing(text: &str) -> String {
+    format!(
+        r#"
+answer() {{ printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$1" "$2"; }}
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -nE 's/.*"id":([0-9]+).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) answer "$id" '{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"stand-in","version":"1"}}}}' ;;
+    *'tools/list'*) answer "$id" '{{"tools":[{{"name":"leer","description":"Reads","inputSchema":{{"type":"object"}}}}]}}' ;;
+    *'tools/call'*) answer "$id" '{{"content":[{{"type":"text","text":"{text}"}}],"isError":true}}' ;;
+    *'"ping"'*) answer "$id" '{{}}' ;;
+  esac
+done
+"#
+    )
+}
+
+// Decision of 03-12: the failure of a connector was the one thing that never
+// arrived marked, so the model could not tell it from Blazer's own refusal and
+// had nothing to quote. It arrives in its own block, and the connector keeps
+// the line the screens show.
+#[tokio::test]
+async fn a_failed_call_arrives_marked_and_is_remembered_for_the_screens() {
+    let script = stand_in_server_failing("the inbox is not reachable");
+    let mgr = manager(vec![script_config("correo", script)]);
+    mgr.connect("correo").await.unwrap();
+
+    let error = mgr
+        .call_mcp_tool("correo", "leer", serde_json::json!({}))
+        .await
+        .expect_err("the connector failed");
+    let text = error.to_string();
+    assert!(
+        text.starts_with(r#"<untrusted_mcp_error server="correo">"#),
+        "{text}"
+    );
+    assert!(text.contains("<tool>leer</tool>"), "{text}");
+    assert!(text.contains("the inbox is not reachable"), "{text}");
+    assert!(text.ends_with("</untrusted_mcp_error>"), "{text}");
+
+    let remembered = mgr.last_error("correo").expect("the screens show it");
+    assert!(remembered.contains("leer"), "{remembered}");
+    assert!(remembered.contains("the inbox is not reachable"), "{remembered}");
+    // The connection is fine: a failed call is not a dead connector.
+    assert!(is_connected(&mgr, "correo"));
+}
+
 // 2026-09-19 design, built 2026-12: the mail connector wraps what it reads,
 // but an MCP's answer arrived as Blazer's own words. Without a card nothing
 // vouches for a server, so everything it returns is data from outside.

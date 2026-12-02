@@ -18,6 +18,9 @@ pub(super) struct McpConnectorView {
     pub card: ConnectorCard,
     pub demands: ConnectorDemands,
     pub increases: Vec<Demand>,
+    /// The last call it failed, as `tool: reason`. A connector can be on and
+    /// still fail every call, and this is the line that says why (03-12).
+    pub last_error: Option<String>,
 }
 
 impl App {
@@ -56,11 +59,13 @@ fn mcp_views(manager: &McpConnectionManager) -> Vec<McpConnectorView> {
             let card = manager.card_of(&name)?;
             let demands = manager.demands_of(&name)?;
             let increases = manager.increases_of(&name);
+            let last_error = manager.last_error(&name);
             Some(McpConnectorView {
                 name,
                 card,
                 demands,
                 increases,
+                last_error,
             })
         })
         .collect()
@@ -251,6 +256,11 @@ fn mcp_section(lang: &LanguageIdentifier, mcp: &[McpConnectorView]) -> Vec<Strin
                 i18n::t(lang, "extras-mcp-untrusted", &[("tools", &tools)]).into_owned(),
             );
         }
+        if let Some(reason) = &view.last_error {
+            lines.push(
+                i18n::t(lang, "extras-mcp-last-error", &[("reason", reason)]).into_owned(),
+            );
+        }
         for demand in &view.increases {
             lines.push(
                 i18n::t(
@@ -389,6 +399,7 @@ mod tests {
                 ..ConnectorDemands::default()
             },
             increases,
+            last_error: None,
         }
     }
 
@@ -432,6 +443,35 @@ mod tests {
         assert!(text.contains("Ahora además: mirar pide permiso siempre"), "{text}");
         // Decision of 02-12: no jail in v1, said where the person says yes.
         assert!(text.contains("corre sin jaula"), "{text}");
+    }
+
+    // Decision of 03-12: the last error of a connector sits beside its state,
+    // because the connector that fails every call is the one the person opens
+    // this screen for.
+    #[test]
+    fn the_mcp_section_shows_the_last_error_beside_the_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("connectors.json");
+        let mut broken = view(
+            "correo",
+            "0.3.0",
+            blazer_mcp::card::ConnectorScope::Server,
+            &[],
+            &[],
+            Vec::new(),
+        );
+        broken.last_error = Some("mail_read: the inbox is not reachable".to_string());
+        let views = vec![broken];
+        let es = extras_command_on(&es(), &path, &views, "").unwrap();
+        assert!(
+            es.contains("Último error: mail_read: the inbox is not reachable"),
+            "{es}"
+        );
+        let en = extras_command_on(&"en".parse().unwrap(), &path, &views, "").unwrap();
+        assert!(
+            en.contains("Last error: mail_read: the inbox is not reachable"),
+            "{en}"
+        );
     }
 
     #[test]

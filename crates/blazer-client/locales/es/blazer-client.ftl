@@ -1160,6 +1160,7 @@ extras-mcp-state-waiting = pide más de lo que aceptaste; está apagado hasta qu
 extras-mcp-asks-always =   Pide permiso siempre: { $tools }
 extras-mcp-reads-only =   Dice que solo leen (si lo aceptas, dejan de preguntar): { $tools }
 extras-mcp-untrusted =   Sus respuestas llegan envueltas como contenido de fuera: { $tools }
+extras-mcp-last-error =   Último error: { $reason }
 extras-mcp-now-also =   Ahora además: { $what }
 extras-mcp-demand-always_ask = { $tool } pide permiso siempre
 extras-mcp-demand-read_only_lost = { $tool } ya no dice que solo lee
