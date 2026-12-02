@@ -42,7 +42,7 @@ pub fn project_memory_dir(state: &crate::AppState, slug: &str) -> PathBuf {
 /// checked first. Binding is not transitive: the target's own `.bound-to` (if
 /// any) is NOT followed further, to avoid binding chains/cycles.
 pub fn resolve_project_memory_dir(state: &crate::AppState, slug: &str) -> std::io::Result<PathBuf> {
-    Ok(resolve_project_memory_dir_in(&projects_root(state), slug))
+    resolve_project_memory_dir_in(&projects_root(state), slug)
 }
 
 /// Remove everything under a project directory EXCEPT `memory/` — this is
@@ -177,13 +177,13 @@ pub fn project_memory_binding(state: &crate::AppState, slug: &str) -> ProjectMem
 ///
 /// Binding is not transitive: the target's own marker is NOT followed, which
 /// keeps chains (and cycles) impossible.
-pub fn resolve_project_memory_dir_in(projects_root: &Path, slug: &str) -> PathBuf {
+pub fn resolve_project_memory_dir_in(projects_root: &Path, slug: &str) -> std::io::Result<PathBuf> {
     let own = projects_root.join(slug).join("memory");
     match std::fs::read_to_string(own.join(".bound-to")) {
         Ok(target) => {
             let target = target.trim();
             if is_safe_slug(target) && target != slug {
-                projects_root.join(target).join("memory")
+                Ok(projects_root.join(target).join("memory"))
             } else {
                 // Corrupted marker (e.g. a traversal payload): do not fail every
                 // memory access over it; behave as an unbound project.
@@ -191,11 +191,29 @@ pub fn resolve_project_memory_dir_in(projects_root: &Path, slug: &str) -> PathBu
                     "Ignoring invalid .bound-to marker for '{}': {:?} is not a safe slug",
                     slug, target
                 );
-                own
+                Ok(own)
             }
         }
-        Err(_) => own,
+        // No marker is a project with memory of its own. Anything else — an
+        // unreadable file, a directory where the marker should be, permissions
+        // — is a real error and must not be read as "unbound": that used to
+        // send the panel and the memory tool to the wrong folder in silence.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(own),
+        Err(error) => Err(error),
     }
+}
+
+/// The 500 a memory route answers when it cannot work out where a project's
+/// notes live, with the reason in the body: a project whose marker cannot be
+/// read is not a project with no marker.
+fn memory_binding_unavailable(slug: &str, error: std::io::Error) -> Response {
+    let reason = format!("could not read the memory binding of '{slug}': {error}");
+    warn!("{reason}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": reason })),
+    )
+        .into_response()
 }
 
 #[derive(Serialize, serde::Deserialize, PartialEq, Debug)]
@@ -239,12 +257,12 @@ fn safe_memory_file_name(name: &str) -> Result<&str, StatusCode> {
 pub async fn list_project_memory_handler(
     State(state): State<Arc<crate::AppState>>,
     AxumPath(slug): AxumPath<String>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<impl IntoResponse, Response> {
     if !is_safe_slug(&slug) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into_response());
     }
-    let dir =
-        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let dir = resolve_project_memory_dir(&state, &slug)
+        .map_err(|error| memory_binding_unavailable(&slug, error))?;
     let mut entries = Vec::new();
     if let Ok(read_dir) = std::fs::read_dir(&dir) {
         for entry in read_dir.flatten() {
@@ -279,18 +297,20 @@ pub async fn list_project_memory_handler(
 pub async fn get_project_memory_file_handler(
     State(state): State<Arc<crate::AppState>>,
     AxumPath((slug, name)): AxumPath<(String, String)>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<impl IntoResponse, Response> {
     if !is_safe_slug(&slug) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into_response());
     }
-    let name = safe_memory_file_name(&name)?;
-    let dir =
-        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let name = safe_memory_file_name(&name).map_err(|code| code.into_response())?;
+    let dir = resolve_project_memory_dir(&state, &slug)
+        .map_err(|error| memory_binding_unavailable(&slug, error))?;
     let path = dir.join(name);
     match std::fs::read_to_string(&path) {
         Ok(content) => Ok(Json(json!({ "content": content }))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StatusCode::NOT_FOUND),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(StatusCode::NOT_FOUND.into_response())
+        }
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }
 
@@ -300,18 +320,21 @@ pub async fn put_project_memory_file_handler(
     State(state): State<Arc<crate::AppState>>,
     AxumPath((slug, name)): AxumPath<(String, String)>,
     Json(payload): Json<MemoryContent>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<impl IntoResponse, Response> {
     if !is_safe_slug(&slug) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into_response());
     }
-    let name = safe_memory_file_name(&name)?;
-    let dir =
-        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    std::fs::create_dir_all(&dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let name = safe_memory_file_name(&name).map_err(|code| code.into_response())?;
+    let dir = resolve_project_memory_dir(&state, &slug)
+        .map_err(|error| memory_binding_unavailable(&slug, error))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     let path = dir.join(name);
     let temp_path = dir.join(format!("{name}.tmp"));
-    std::fs::write(&temp_path, &payload.content).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    std::fs::rename(&temp_path, &path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    std::fs::write(&temp_path, &payload.content)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    std::fs::rename(&temp_path, &path)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     Ok(StatusCode::OK)
 }
 
@@ -319,18 +342,20 @@ pub async fn put_project_memory_file_handler(
 pub async fn delete_project_memory_file_handler(
     State(state): State<Arc<crate::AppState>>,
     AxumPath((slug, name)): AxumPath<(String, String)>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<impl IntoResponse, Response> {
     if !is_safe_slug(&slug) {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into_response());
     }
-    let name = safe_memory_file_name(&name)?;
-    let dir =
-        resolve_project_memory_dir(&state, &slug).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let name = safe_memory_file_name(&name).map_err(|code| code.into_response())?;
+    let dir = resolve_project_memory_dir(&state, &slug)
+        .map_err(|error| memory_binding_unavailable(&slug, error))?;
     let path = dir.join(name);
     match std::fs::remove_file(&path) {
         Ok(_) => Ok(StatusCode::OK),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StatusCode::NOT_FOUND),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(StatusCode::NOT_FOUND.into_response())
+        }
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     }
 }
 
@@ -1661,8 +1686,12 @@ pub async fn backfill_memory_ingestion(state: &crate::AppState) {
         let Some(slug) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let Ok(mdir) = resolve_project_memory_dir(state, &slug) else {
-            continue;
+        let mdir = match resolve_project_memory_dir(state, &slug) {
+            Ok(dir) => dir,
+            Err(error) => {
+                warn!("memory backfill: could not read the memory binding of '{slug}': {error}");
+                continue;
+            }
         };
         if !mdir.exists() {
             continue;
@@ -2775,6 +2804,74 @@ mod tests {
         // workspace's own memory dir instead of erroring or escaping.
         assert_eq!(resolved, victim_memory);
         assert!(!resolved.to_string_lossy().contains(".."));
+    }
+
+    /// Review lote 35, point 2.2. A project with no marker is unbound; that is
+    /// not the same as a marker that cannot be read, which used to be answered
+    /// with "unbound" too and silently pointed memory at another folder.
+    #[test]
+    fn a_project_with_no_marker_is_unbound_and_a_marker_that_cannot_be_read_is_an_error() {
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        let own_memory = projects_root.join("sin-vinculo").join("memory");
+        std::fs::create_dir_all(&own_memory).unwrap();
+
+        let state = test_state_with_worktrees_dir(worktrees.path());
+        assert_eq!(
+            resolve_project_memory_dir(&state, "sin-vinculo")
+                .expect("a project with no marker is simply unbound"),
+            own_memory,
+        );
+
+        // A directory where the marker should be is a real I/O error —
+        // `read_to_string` answers EISDIR — and that is not "no marker".
+        let broken = projects_root.join("roto").join("memory");
+        std::fs::create_dir_all(broken.join(".bound-to")).unwrap();
+        let error = resolve_project_memory_dir(&state, "roto")
+            .expect_err("a marker that cannot be read must not read as unbound");
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// The route the panel calls: a real I/O error reaches it as a 500 that
+    /// says which project and why, instead of an empty list.
+    #[tokio::test]
+    async fn the_memory_route_answers_a_marker_it_cannot_read_with_a_500_that_says_why() {
+        let worktrees = tempdir().unwrap();
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(projects_root.join("sano").join("memory")).unwrap();
+        let broken = projects_root.join("roto").join("memory");
+        std::fs::create_dir_all(broken.join(".bound-to")).unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+
+        // No marker at all: an empty list, exactly as before.
+        let healthy = list_project_memory_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("sano".to_string()),
+        )
+        .await
+        .expect("an unbound project lists its own memory")
+        .into_response();
+        assert_eq!(healthy.status(), StatusCode::OK);
+
+        // The route answers the 500 itself; either half of the result is the
+        // response the browser gets.
+        let response = match list_project_memory_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("roto".to_string()),
+        )
+        .await
+        {
+            Ok(answer) => answer.into_response(),
+            Err(answer) => answer,
+        };
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("roto"), "the body names the project: {body}");
+        assert!(
+            body.contains("memory binding"),
+            "the body says what failed: {body}"
+        );
     }
 
     #[tokio::test]
