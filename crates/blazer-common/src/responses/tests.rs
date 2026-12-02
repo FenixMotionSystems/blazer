@@ -941,7 +941,7 @@ async fn a_summary_arriving_after_the_answer_is_dropped_not_printed() {
     // A turn with tool calls reasons AGAIN once the answer has begun. A
     // `<think>` opened at that point reaches a renderer whose thinking block is
     // already closed, so the tags land in the reply as literal text — which is
-    // exactly what Javiju saw. Losing a late summary beats printing markup into
+    // exactly what was seen on a real turn. Losing a late summary beats printing markup into
     // the answer.
     const ITEM_SSE: &str = concat!(
         "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Voy a revisar el plan.\"}\n\n",

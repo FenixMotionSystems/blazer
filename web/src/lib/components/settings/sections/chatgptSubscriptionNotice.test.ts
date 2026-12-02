@@ -8,7 +8,7 @@ const EN = I18N.en as Record<string, string>;
  * The ChatGPT subscription works, but OpenAI has not approved reaching it from
  * a client that is not theirs (`docs/specs/2026-09-12-chatgpt-subscription-permission.md`),
  * and the owner decided on 2026-11-29 to keep the code and say so
- * (`intern/DECISIONES.md`, «Resueltas por Javiju el 29-11», point 4). The
+ * (`intern/DECISIONES.md`, «Resueltas el 29-11», point 4). The
  * settings screen is where that shows, so the notice under the option has to
  * carry both halves of the truth in both languages: experimental, and still
  * waiting for OpenAI. This guards the wording, not the markup.

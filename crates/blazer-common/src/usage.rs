@@ -216,7 +216,7 @@ mod tests {
         map
     }
 
-    /// Verbatim from Javiju's live `plus` account, 2026-09-11.
+    /// Verbatim from a live `plus` account, 2026-09-11.
     fn live_headers() -> HeaderMap {
         headers(&[
             ("x-codex-primary-used-percent", "1"),

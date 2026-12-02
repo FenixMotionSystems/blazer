@@ -1517,7 +1517,7 @@ mod tests {
         assert!(index.contains("User Prefs"));
     }
 
-    /// Decided by Javiju on 30-11: a project's memory lives in `~/.blazer`,
+    /// Decided on 30-11: a project's memory lives in `~/.blazer`,
     /// never inside the repository. `project` is the old name of the same
     /// thing, so it writes where the design says — and git never sees a note.
     #[tokio::test]

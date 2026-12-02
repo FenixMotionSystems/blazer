@@ -8329,7 +8329,7 @@ mod tests {
         );
     }
 
-    /// Javiju, 30-11: «Agentes del MCP: no en la web. Locales, efímeros, con el
+    /// Decided on 30-11: «Agentes del MCP: no en la web. Locales, efímeros, con el
     /// control remoto apagado». The remote control is a TUI channel — one
     /// owner socket that announces a session to the server, which then lists
     /// it as remote — and the MCP host never had it: no `/remote` order, no
@@ -8533,7 +8533,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_child_on_another_server_provider_reaches_it_through_the_relay() {
-        // Javiju's case: a parent on a model only the server has (Qwen4 Max
+        // The reported case: a parent on a model only the server has (Qwen4 Max
         // Preview) handing work to DeepSeek children. The host gave its agent
         // an empty provider catalog, so the child died with "provider
         // 'deepseek' is not available to the parent runtime".

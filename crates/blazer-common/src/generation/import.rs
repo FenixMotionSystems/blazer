@@ -385,7 +385,7 @@ mod tests {
         path
     }
 
-    // What Javiju asked for on 23-11 with `microsoft/mai-image-2.7`: paste the
+    // Asked for on 23-11 with `microsoft/mai-image-2.7`: paste the
     // id, and the model appears with the operations and the qualities fal
     // publishes for it.
     #[tokio::test]

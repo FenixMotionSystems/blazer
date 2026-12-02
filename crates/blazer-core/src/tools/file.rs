@@ -1093,7 +1093,7 @@ mod tests {
         );
     }
 
-    // 2026-10-27, studio-deck: asked to look at a reference photo, MiMo called
+    // 2026-10-27, on a laptop: asked to look at a reference photo, MiMo called
     // read_file on the .jpg and got "stream did not contain valid UTF-8", so
     // it concluded it could not see files on disk. An image is handed back as
     // the `path:` line that lifts it to the model, like generate_image does.

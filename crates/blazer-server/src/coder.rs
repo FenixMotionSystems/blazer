@@ -1796,21 +1796,21 @@ mod setup_command_tests {
     /// OFF, the commits are the person's own, with no Blazer anywhere.
     #[test]
     fn the_switch_decides_whether_blazer_signs_the_commits() {
-        let person = Coauthor::new("FenixMotionSystems", 42);
+        let person = Coauthor::new("octocat", 42);
 
         let signed = signature_for(true, Some(person.clone()));
         let cmd = in_jail_setup_command("/w/repo/app", "b", "hdr", "tok", &signed);
         assert!(cmd.contains("user.name 'Blazer'"), "{cmd}");
         assert!(
-            cmd.contains("Co-Authored-By: FenixMotionSystems <42+FenixMotionSystems@users.noreply.github.com>"),
+            cmd.contains("Co-Authored-By: octocat <42+octocat@users.noreply.github.com>"),
             "{cmd}"
         );
 
         let unsigned = signature_for(false, Some(person));
         let cmd = in_jail_setup_command("/w/repo/app", "b", "hdr", "tok", &unsigned);
-        assert!(cmd.contains("user.name 'FenixMotionSystems'"), "the person authors: {cmd}");
+        assert!(cmd.contains("user.name 'octocat'"), "the person authors: {cmd}");
         assert!(
-            cmd.contains("user.email '42+FenixMotionSystems@users.noreply.github.com'"),
+            cmd.contains("user.email '42+octocat@users.noreply.github.com'"),
             "{cmd}"
         );
         assert!(!cmd.contains("user.name 'Blazer'"), "{cmd}");
@@ -1843,7 +1843,7 @@ mod setup_command_tests {
     // one place that names it.
     #[test]
     fn the_coder_setup_signs_as_blazer_with_the_person_as_coauthor() {
-        let person = Coauthor::new("FenixMotionSystems", 42);
+        let person = Coauthor::new("octocat", 42);
         let cmd = in_jail_setup_command(
             "/workspaces/ws1/repo/app",
             "blazer-auto-abc12345",
@@ -1858,7 +1858,7 @@ mod setup_command_tests {
         );
         assert!(cmd.contains("prepare-commit-msg"), "{cmd}");
         assert!(
-            cmd.contains("Co-Authored-By: FenixMotionSystems <42+FenixMotionSystems@users.noreply.github.com>"),
+            cmd.contains("Co-Authored-By: octocat <42+octocat@users.noreply.github.com>"),
             "{cmd}"
         );
         assert!(!cmd.contains("coder@blazer.local"), "{cmd}");

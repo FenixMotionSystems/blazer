@@ -4849,7 +4849,7 @@ pub(crate) mod native_loop_tests {
         );
     }
 
-    // 2026-10-31, Javiju: skills and memory saved mid-session were only ever
+    // 2026-10-31: skills and memory saved mid-session were only ever
     // a note added to every turn, forever. A compaction rewrites the prefix
     // anyway, so it is the moment to freeze them again: the next turn starts
     // with them in its system prompt and the note stops.
@@ -7102,7 +7102,7 @@ pub(crate) mod native_loop_tests {
 
     #[tokio::test]
     async fn native_mode_does_not_run_a_call_the_model_wrote_as_text() {
-        // Native always, prose parsing dead (03-10, 21-10; Javiju 02-11). A
+        // Native always, prose parsing dead (03-10, 21-10, 02-11). A
         // call written as text is the model's reply, shown as it came: it is
         // neither run nor hidden.
         let dir = tempfile::TempDir::new().unwrap();
@@ -10293,7 +10293,7 @@ pub(crate) mod native_loop_tests {
         );
     }
 
-    /// E4, 2026-12-01 (Javiju, 30-11): the summary may go to a model chosen for
+    /// E4, 2026-12-01 (30-11): the summary may go to a model chosen for
     /// that task. When one is set, the conversation's model must not be asked
     /// to write it — and when none is, it still is, exactly as before.
     #[tokio::test]
@@ -14459,7 +14459,7 @@ mod swarm_skill_gate_tests {
         ]
     }
 
-    // 2026-11-29, Javiju: «término medio» for skills after a compaction. A short
+    // 2026-11-29: «término medio» for skills after a compaction. A short
     // one costs almost nothing and its procedure is worth having at hand, so it
     // still rides whole — and its mark stays, because nothing was lost.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

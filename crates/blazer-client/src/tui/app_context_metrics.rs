@@ -1110,7 +1110,7 @@ mod context_resolution_tests {
 mod compaction_trigger_header_tests {
     use super::App;
 
-    // 2026-10-02 (Javiju): the header has no room for every figure that must
+    // 2026-10-02: the header has no room for every figure that must
     // live in the top bar (model, windows, meter, context) — «compacta a X»
     // moved to the /status modal. The header must NOT carry it anymore.
     #[test]
@@ -1184,7 +1184,7 @@ mod header_fit_tests {
 
     #[test]
     fn then_the_model_name_shrinks_and_the_figures_stay_whole() {
-        // Javiju, 2026-10-03: the long model name hid the exact token count.
+        // 2026-10-03: the long model name hid the exact token count.
         let text = fit_header_context("a-very-long-model-name-from-somewhere", CTX, 34);
         assert!(text.contains("98.3k/1.0M · 9%"), "{text}");
         assert!(text.contains('…'), "{text}");
@@ -1245,7 +1245,7 @@ mod server_mode_truth_tests {
     const DIRECT_MODEL: &str = "deepseek-v4.1-flash";
 
     /// A TUI whose `[connection]` still holds the direct provider it used
-    /// before it was pointed at aura — the state Javiju's install was in.
+    /// before it was pointed at aura — the state a real install was in.
     fn app() -> App {
         let mut app = App::default();
         app.connection_snapshot = crate::tui::models::BlazerClientTomlConnection {

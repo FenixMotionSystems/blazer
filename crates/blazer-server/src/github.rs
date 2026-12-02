@@ -271,14 +271,14 @@ mod tests {
     // real address. The id came with the account, so this asks nobody anything.
     #[tokio::test]
     async fn the_person_who_cloned_is_the_coauthor_with_the_noreply_address() {
-        let mut state = state_with(&["FenixMotionSystems"]);
-        state.accounts.get_mut("FenixMotionSystems").unwrap().id = Some(98765);
+        let mut state = state_with(&["octocat"]);
+        state.accounts.get_mut("octocat").unwrap().id = Some(98765);
         let coauthor = state
-            .coauthor_for_repo("https://github.com/javiju555/repo.git")
+            .coauthor_for_repo("https://github.com/octocat/repo.git")
             .await
             .expect("a connected account is the co-author");
-        assert_eq!(coauthor.login, "FenixMotionSystems");
-        assert_eq!(coauthor.email(), "98765+FenixMotionSystems@users.noreply.github.com");
+        assert_eq!(coauthor.login, "octocat");
+        assert_eq!(coauthor.email(), "98765+octocat@users.noreply.github.com");
     }
 
     // No connected account: Blazer signs the commit alone. An invented
@@ -291,7 +291,7 @@ mod tests {
             .await
             .is_none());
         // Not even for a repo of another host, where no GitHub token is used.
-        let mut state = state_with(&["FenixMotionSystems"]);
+        let mut state = state_with(&["octocat"]);
         assert!(state
             .coauthor_for_repo("https://gitlab.com/a/b.git")
             .await
@@ -304,21 +304,21 @@ mod tests {
     #[test]
     fn an_account_stored_before_ids_existed_still_loads() {
         let creds: GithubCredentials = serde_json::from_str(
-            r#"{"login":"FenixMotionSystems","avatar_url":null,"access_token":"t","scopes":"repo",
+            r#"{"login":"octocat","avatar_url":null,"access_token":"t","scopes":"repo",
                 "stored_at":"2026-11-01T00:00:00Z"}"#,
         )
         .expect("an old account file");
-        assert_eq!(creds.login, "FenixMotionSystems");
+        assert_eq!(creds.login, "octocat");
         assert_eq!(creds.id, None);
     }
 
     #[test]
     fn the_owner_of_the_repo_is_the_account_used() {
-        let state = state_with(&["alpha", "FenixMotionSystems"]);
+        let state = state_with(&["alpha", "octocat"]);
         let account = state
-            .account_for_repo("https://github.com/javiju555/fenix-display-sdk.git")
+            .account_for_repo("https://github.com/octocat/fenix-display-sdk.git")
             .unwrap();
-        assert_eq!(account.login, "FenixMotionSystems");
+        assert_eq!(account.login, "octocat");
     }
 
     #[test]
@@ -332,15 +332,15 @@ mod tests {
 
     #[test]
     fn a_github_token_is_never_handed_to_another_host() {
-        let state = state_with(&["FenixMotionSystems"]);
+        let state = state_with(&["octocat"]);
         assert!(state
-            .account_for_repo("https://gitlab.com/FenixMotionSystems/repo")
+            .account_for_repo("https://gitlab.com/octocat/repo")
             .is_none());
         assert!(state
-            .account_for_repo("https://github.com.evil.example/FenixMotionSystems/repo")
+            .account_for_repo("https://github.com.evil.example/octocat/repo")
             .is_none());
         assert!(state_with(&[])
-            .account_for_repo("https://github.com/FenixMotionSystems/repo")
+            .account_for_repo("https://github.com/octocat/repo")
             .is_none());
     }
 }

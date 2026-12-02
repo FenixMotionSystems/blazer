@@ -1089,7 +1089,7 @@ mod tests {
             "and it brings the models the catalogue lists for it"
         );
 
-        // The symptom Javiju saw: the field announced there was no list. With
+        // The symptom seen: the field announced there was no list. With
         // the provider known, it is a selector again.
         let mut app = super::App::default();
         app.lang = crate::tui::i18n::lang_es();
@@ -1122,7 +1122,7 @@ mod tests {
     /// one read the real home without it, and it reads twice: a redirect landing
     /// between the two took the model it had just picked (from the cache) away
     /// from the second, baked-only read, and the ladder came back empty —
-    /// `302ai/MiniMax-M3.1-Flash` on Javiju's machine, 29-11. `HomeGuard` takes
+    /// `302ai/MiniMax-M3.1-Flash` on a real machine, 29-11. `HomeGuard` takes
     /// that same lock and pins one home, so both reads see one catalogue.
     #[test]
     fn the_form_reads_the_real_effort_ladders_of_the_catalogue() {

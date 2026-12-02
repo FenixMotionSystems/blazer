@@ -916,10 +916,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = PushStore::new(dir.path().to_path_buf());
         store
-            .subscribe("javiju", subscription("https://push.example/a", "es"))
+            .subscribe("user", subscription("https://push.example/a", "es"))
             .expect("first subscription");
         store
-            .subscribe("javiju", subscription("https://push.example/a", "en"))
+            .subscribe("user", subscription("https://push.example/a", "en"))
             .expect("same endpoint again");
 
         let stored = store.subscriptions().expect("subscriptions");
@@ -932,7 +932,7 @@ mod tests {
         assert_eq!(store.subscriptions().expect("subscriptions").len(), 2);
 
         assert!(store
-            .unsubscribe("javiju", "https://push.example/a")
+            .unsubscribe("user", "https://push.example/a")
             .expect("unsubscribe"));
         let left = store.subscriptions().expect("subscriptions");
         assert_eq!(left.len(), 1);
@@ -944,10 +944,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
         store
-            .subscribe("javiju", subscription("https://push.example/es", "es"))
+            .subscribe("user", subscription("https://push.example/es", "es"))
             .expect("spanish browser");
         store
-            .subscribe("javiju", subscription("https://push.example/en", "en"))
+            .subscribe("user", subscription("https://push.example/en", "en"))
             .expect("english browser");
         let sender = Recording::new(Ok(PushOutcome::Delivered));
         let report = notifier(store, sender.clone())
@@ -982,7 +982,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
         store
-            .subscribe("javiju", subscription("https://push.example/a", "es"))
+            .subscribe("user", subscription("https://push.example/a", "es"))
             .expect("subscription");
         let sender = Recording::new(Ok(PushOutcome::Delivered));
         let presence = Arc::new(Presence::new(PRESENCE_TTL));
@@ -1009,10 +1009,10 @@ mod tests {
     /// cannot go to "the person": it has to pick one.
     fn two_browsers(store: &PushStore) {
         store
-            .subscribe("javiju", subscription("https://push.example/phone", "es"))
+            .subscribe("user", subscription("https://push.example/phone", "es"))
             .expect("phone");
         store
-            .subscribe("javiju", subscription("https://push.example/laptop", "es"))
+            .subscribe("user", subscription("https://push.example/laptop", "es"))
             .expect("laptop");
     }
 
@@ -1128,7 +1128,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
         store
-            .subscribe("javiju", subscription("https://push.example/a", "es"))
+            .subscribe("user", subscription("https://push.example/a", "es"))
             .expect("subscription");
         let sender = Recording::new(Err("push service down".to_string()));
         let report = notifier(store, sender)
@@ -1143,7 +1143,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
         store
-            .subscribe("javiju", subscription("https://push.example/a", "es"))
+            .subscribe("user", subscription("https://push.example/a", "es"))
             .expect("subscription");
         let sender = Recording::new(Ok(PushOutcome::Gone));
         let report = notifier(store.clone(), sender)
@@ -1164,13 +1164,13 @@ mod tests {
             .accounts
             .write()
             .await
-            .create_admin("javiju", "contrasena-larga")
+            .create_admin("user", "contrasena-larga")
             .expect("admin");
         let token = state
             .accounts
             .read()
             .await
-            .login("javiju", "contrasena-larga")
+            .login("user", "contrasena-larga")
             .expect("login")
             .0;
         let mut headers = HeaderMap::new();
@@ -1227,13 +1227,13 @@ mod tests {
             .accounts
             .write()
             .await
-            .create_admin("javiju", "contrasena-larga")
+            .create_admin("user", "contrasena-larga")
             .expect("admin");
         let token = test_state
             .accounts
             .read()
             .await
-            .login("javiju", "contrasena-larga")
+            .login("user", "contrasena-larga")
             .expect("login")
             .0;
         let mut headers = HeaderMap::new();

@@ -1385,7 +1385,7 @@ mod tests {
 
     #[test]
     fn skills_in_the_standard_agent_folders_are_listed_and_read() {
-        // 2026-10-31, Javiju: «estandarizar y compatibilizar con lo que es
+        // 2026-10-31: «estandarizar y compatibilizar con lo que es
         // estándar en agentes». opencode and Codex read `.agents/skills` and
         // `.claude/skills` in the project; Blazer only read ~/.claude/skills.
         let _home = blazer_home_guard();

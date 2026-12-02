@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import { shouldTypeOn, typedPrefix, TYPEWRITER_TOTAL_MS } from './typewriter';
 
-// 30-11, Javiju: the title should appear typed, like ChatGPT's. Only when a
+// 30-11: the title should appear typed, like ChatGPT's. Only when a
 // title arrives for a conversation already on screen — never on the first
 // paint, never because another conversation was opened.
 

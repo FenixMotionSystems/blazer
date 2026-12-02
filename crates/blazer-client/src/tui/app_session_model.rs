@@ -744,7 +744,7 @@ mod tests {
     #[test]
     fn changing_a_sessions_model_or_provider_leaves_the_users_client_config_untouched() {
         // Protect the REAL file: the old `/model` path wrote
-        // `~/.blazer/client.toml` and a test changed Javiju's own model. The
+        // `~/.blazer/client.toml` and a test changed the real model. The
         // path is overridden per-thread so a parallel test cannot create the
         // file in this tempdir either.
         let dir = tempfile::tempdir().unwrap();

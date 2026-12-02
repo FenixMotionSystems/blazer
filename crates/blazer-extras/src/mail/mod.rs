@@ -1095,7 +1095,7 @@ mod tests {
                 id: "msg-1".to_string(),
                 folder: "INBOX".to_string(),
                 from: "ana@example.com".to_string(),
-                to: vec!["javiju@blazer.local".to_string()],
+                to: vec!["user@blazer.local".to_string()],
                 cc: vec![],
                 subject: "Revisión PCB ESP32-P4".to_string(),
                 date: "2026-11-02 00:30:00".to_string(),
@@ -1124,7 +1124,7 @@ mod tests {
                 "body": "Recibido Ana, reviso los condensadores de desacoplo."
             }),
             &store_path,
-            "javiju@blazer.local",
+            "user@blazer.local",
         )
         .unwrap();
         assert!(reply.output.contains("Re: Revisión PCB ESP32-P4"));
@@ -1137,7 +1137,7 @@ mod tests {
         let sent = mail_write_local(
             &json!({"action": "send", "to": "ana@example.com", "subject": "Hola", "body": "x"}),
             &store_path,
-            "javiju@blazer.local",
+            "user@blazer.local",
         )
         .unwrap();
         assert!(sent.output.contains("NOT sent"), "{}", sent.output);

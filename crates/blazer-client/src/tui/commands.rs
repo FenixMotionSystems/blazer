@@ -2454,7 +2454,7 @@ mod localized_command_texts {
         assert!(message.contains("There is no provider «no-existe»"), "{message}");
     }
 
-    /// 17-11: Javiju typed `/provider opencode-go` in direct mode and «no va»,
+    /// 17-11: `/provider opencode-go` typed in direct mode said «no va»,
     /// while picking it in the modal worked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provider_by_name_in_direct_mode_switches_the_session() {

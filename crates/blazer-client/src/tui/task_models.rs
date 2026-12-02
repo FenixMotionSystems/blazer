@@ -652,11 +652,11 @@ mod tests {
         assert_eq!(
             TaskSlot::from_str("compaction").map(|slot| slot.as_str()),
             Some("compaction"),
-            "compaction is a task row now: Javiju, 30-11"
+            "compaction is a task row now: 30-11"
         );
     }
 
-    /// Javiju, 30-11: `/compact` uses the model chosen for that task when there
+    /// 30-11: `/compact` uses the model chosen for that task when there
     /// is one, and the session's when there is not. Never per message.
     #[test]
     fn a_compaction_slot_with_a_window_of_its_own_is_the_model_used() {

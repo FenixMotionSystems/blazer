@@ -934,8 +934,8 @@ mod tests {
 
     /// 17-11: the coordinator answered «unknown profile 'barato'». `/agents`
     /// saves profiles in `~/.blazer/config.toml`, but a direct-mode TUI built
-    /// its agent from `~/.blazer/client.toml` alone, so the profile Javiju
-    /// had just saved was invisible to the TUI that saved it.
+    /// its agent from `~/.blazer/client.toml` alone, so the profile just saved
+    /// was invisible to the TUI that saved it.
     #[test]
     fn the_profiles_saved_by_the_agents_form_reach_the_agent() {
         let home = crate::tui::test_env::HomeGuard::new();

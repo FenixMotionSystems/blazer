@@ -164,7 +164,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn person() -> Coauthor {
-        Coauthor::new("FenixMotionSystems", 1234567)
+        Coauthor::new("octocat", 1234567)
     }
 
     /// Run a shell command with the real git, in a throwaway HOME so the
@@ -227,7 +227,7 @@ mod tests {
             .collect()
     }
 
-    // The case Javiju asked for: a commit written by a plain `git commit` — no
+    // The case the person asked for: a commit written by a plain `git commit` — no
     // Blazer tool in the way — comes out as Blazer's, with this person as the
     // only co-author.
     #[test]
@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(
             trailer_lines(&message),
             vec![
-                "Co-Authored-By: FenixMotionSystems <1234567+FenixMotionSystems@users.noreply.github.com>"
+                "Co-Authored-By: octocat <1234567+octocat@users.noreply.github.com>"
                     .to_string()
             ],
             "and exactly one co-author line, the person's"
@@ -305,7 +305,7 @@ mod tests {
         assert_eq!(
             trailer_lines(&message),
             vec![
-                "Co-Authored-By: FenixMotionSystems <1234567+FenixMotionSystems@users.noreply.github.com>"
+                "Co-Authored-By: octocat <1234567+octocat@users.noreply.github.com>"
                     .to_string()
             ],
             "{message}"
