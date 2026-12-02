@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Response},
     Json,
 };
 use tracing::warn;
@@ -14,9 +14,9 @@ use crate::AppState;
 
 use super::{
     McpActionResponse, McpConfigPathResponse, McpConfigRemoveRequest, McpConfigUpsertRequest,
-    McpFilterQuery, McpOverviewResponse, McpPromptArgumentView, McpPromptView, McpPromptsResponse,
-    McpRegistryEntryView, McpRegistryQuery, McpRegistryResponse, McpResourceView,
-    McpResourcesResponse, McpServerView,
+    McpFilterQuery, McpOAuthCallbackQuery, McpOverviewResponse, McpPromptArgumentView,
+    McpPromptView, McpPromptsResponse, McpRegistryEntryView, McpRegistryQuery,
+    McpRegistryResponse, McpResourceView, McpResourcesResponse, McpServerView,
 };
 
 pub(crate) fn build_mcp_server_view(
@@ -91,7 +91,19 @@ pub(crate) fn build_mcp_server_view(
         prompts,
         last_error,
         retry_in_secs,
+        oauth: oauth_label(manager.oauth_state(name)),
     }
+}
+
+/// What the web has to say about a server's login: nothing to do, a token that
+/// works, or a login to start.
+fn oauth_label(state: blazer_mcp::oauth::McpAuthState) -> String {
+    match state {
+        blazer_mcp::oauth::McpAuthState::NotRequired => "not_required",
+        blazer_mcp::oauth::McpAuthState::Authenticated { .. } => "authenticated",
+        blazer_mcp::oauth::McpAuthState::Required => "required",
+    }
+    .to_string()
 }
 
 pub(crate) fn build_pending_mcp_server_view(name: &str, server_type: &str) -> McpServerView {
@@ -107,6 +119,11 @@ pub(crate) fn build_pending_mcp_server_view(name: &str, server_type: &str) -> Mc
         prompts: vec![],
         last_error: None,
         retry_in_secs: None,
+        oauth: if matches!(server_type, "http" | "sse") {
+            "required".to_string()
+        } else {
+            "not_required".to_string()
+        },
     }
 }
 
@@ -735,6 +752,177 @@ pub(crate) async fn mcp_prompts_handler(
     )
 }
 
+/// The address a person's browser uses to reach this server, which is where the
+/// callback of a login has to land.
+///
+/// The request is asked first because a proxy in front knows what the browser
+/// dialled: the host it asked for and the scheme it used. `BLAZER_SERVER_URL`
+/// is the fallback — it is the address this process was started with, correct
+/// when no proxy renames anything.
+pub(crate) fn public_base(headers: &HeaderMap) -> Option<String> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|host| !host.is_empty());
+    if let Some(host) = host {
+        let scheme = headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(',').next().unwrap_or(value).trim())
+            .filter(|scheme| *scheme == "http" || *scheme == "https")
+            .unwrap_or("http");
+        return Some(format!("{scheme}://{host}"));
+    }
+    std::env::var("BLAZER_SERVER_URL")
+        .ok()
+        .map(|url| url.trim().trim_end_matches('/').to_string())
+        .filter(|url| !url.is_empty())
+}
+
+/// The page a person sees in the browser when a login ends here. Both
+/// languages: whoever is looking did not choose one in this tab.
+fn login_page(title: &str, detail_es: &str, detail_en: &str) -> Html<String> {
+    Html(format!(
+        "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">\
+<title>Blazer · MCP</title><style>\
+body{{font-family:system-ui,sans-serif;margin:3rem;line-height:1.6;color:#1b1b1b;max-width:40rem}}\
+h1{{font-size:1.4rem}}p{{margin:0.4rem 0}}[lang=en]{{color:#555}}\
+</style></head><body><h1>{}</h1><p>{}</p><p lang=\"en\">{}</p></body></html>",
+        escape_html(title),
+        escape_html(detail_es),
+        escape_html(detail_en)
+    ))
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Starts a login for a server whose keys live here: it answers with the url
+/// the person has to open, and the callback route finishes it.
+pub(crate) async fn mcp_oauth_start_handler(
+    Path(name): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(manager) = active_mcp_manager(&state).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": "MCP no configurado en este server" })),
+        )
+            .into_response();
+    };
+    let name = name.trim();
+    let Some(base) = public_base(&headers) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "this server does not know the address a browser reaches it at; set BLAZER_SERVER_URL"
+            })),
+        )
+            .into_response();
+    };
+    let redirect_uri = format!("{base}/api/mcp/oauth/callback");
+    match manager.start_login(name, &redirect_uri).await {
+        Ok(start) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "server": name,
+                "authorizeUrl": start.auth_url,
+                "state": start.state,
+                "redirectUri": redirect_uri,
+            })),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Where the browser comes back with the code. The state names the login, so a
+/// wrong one is refused instead of exchanging somebody else's code.
+pub(crate) async fn mcp_oauth_callback_handler(
+    Query(query): Query<McpOAuthCallbackQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    let manager = active_mcp_manager(&state).await;
+    answer_oauth_callback(manager.as_deref(), &query).await
+}
+
+/// Everything the callback route decides, once the manager is in hand — the
+/// state it was given, the error a server may send instead of a code, and the
+/// page the person reads. Kept apart from the route so a test can answer a
+/// callback without building a whole server around it.
+pub(crate) async fn answer_oauth_callback(
+    manager: Option<&blazer_mcp::McpConnectionManager>,
+    query: &McpOAuthCallbackQuery,
+) -> Response {
+    if let Some(error) = query.error.as_deref() {
+        warn!(error = %error, "the authorization server refused an MCP login");
+        return (
+            StatusCode::BAD_REQUEST,
+            login_page(
+                "No se pudo conectar",
+                "El servidor no ha autorizado el acceso. Puedes cerrar esta pestaña y volver a Blazer.",
+                "The server did not authorize access. You can close this tab and go back to Blazer.",
+            ),
+        )
+            .into_response();
+    }
+    let (Some(code), Some(minted)) = (query.code.as_deref(), query.state.as_deref()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            login_page(
+                "Falta algo",
+                "La respuesta no traía el código y el estado de la petición. Empieza el inicio de sesión otra vez desde Blazer.",
+                "The answer carried no code and state. Start the login again from Blazer.",
+            ),
+        )
+            .into_response();
+    };
+    let Some(manager) = manager else {
+        return (
+            StatusCode::BAD_REQUEST,
+            login_page(
+                "MCP no configurado",
+                "Este servidor no tiene MCP configurados.",
+                "This server has no MCP servers configured.",
+            ),
+        )
+            .into_response();
+    };
+    match manager.finish_login(code, minted).await {
+        Ok(server) => (
+            StatusCode::OK,
+            login_page(
+                &format!("Conectado: {server}"),
+                "Ya está: puedes cerrar esta pestaña y volver a Blazer.",
+                "Connected: you can close this tab and go back to Blazer.",
+            ),
+        )
+            .into_response(),
+        Err(error) => {
+            warn!(error = %error, "an MCP login could not be finished");
+            (
+                StatusCode::BAD_REQUEST,
+                login_page(
+                    "No se pudo conectar",
+                    "El inicio de sesión no se pudo completar. Vuelve a Blazer y empiézalo otra vez.",
+                    "The login could not be completed. Go back to Blazer and start it again.",
+                ),
+            )
+                .into_response()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,5 +1067,180 @@ mod tests {
             !format!("{config:?}").contains("s3cret-value"),
             "the config prints its key"
         );
+    }
+}
+
+#[cfg(test)]
+mod oauth_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::HeaderValue,
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    /// An authorization server that describes itself and takes a code back:
+    /// the two things the callback route needs to finish a login.
+    async fn spawn_auth_server() -> String {
+        async fn metadata(State(base): State<String>) -> Json<serde_json::Value> {
+            Json(json!({
+                "issuer": base,
+                "authorization_endpoint": format!("{base}/authorize"),
+                "token_endpoint": format!("{base}/token"),
+                "registration_endpoint": format!("{base}/register"),
+                "response_types_supported": ["code"],
+                "code_challenge_methods_supported": ["S256"],
+            }))
+        }
+        async fn register() -> Json<serde_json::Value> {
+            Json(json!({ "client_id": "client-of-the-fake-server" }))
+        }
+        async fn token() -> Json<serde_json::Value> {
+            Json(json!({
+                "access_token": "access-from-the-callback-test",
+                "refresh_token": "refresh-from-the-callback-test",
+                "expires_in": 3600,
+            }))
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("no local port");
+        let base = format!("http://{}", listener.local_addr().expect("no address"));
+        let app = Router::new()
+            .route("/.well-known/oauth-authorization-server", get(metadata))
+            .route("/register", post(register))
+            .route("/token", post(token))
+            .with_state(base.clone());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base
+    }
+
+    /// A manager with one remote server, which is all a login needs.
+    fn manager_with(name: &str, url: &str) -> blazer_mcp::McpConnectionManager {
+        let config = blazer_mcp::McpServerConfig {
+            name: name.to_string(),
+            server_type: "http".to_string(),
+            url: Some(url.to_string()),
+            command: None,
+            args: vec![],
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            bearer_token_env: None,
+            tool_timeout_secs: None,
+            oauth: None,
+        };
+        blazer_mcp::McpConnectionManager::new(HashMap::from([(name.to_string(), config)]))
+    }
+
+    async fn body_of(response: Response) -> (StatusCode, String) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    /// The address the callback has to come back to is the one the browser
+    /// dialled, and a proxy in front is what knows it.
+    #[test]
+    fn the_callback_address_comes_from_the_request_a_browser_made() {
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::HOST, HeaderValue::from_static("blazer.example.com"));
+        assert_eq!(
+            public_base(&headers).as_deref(),
+            Some("http://blazer.example.com")
+        );
+
+        headers.insert(
+            "x-forwarded-proto",
+            HeaderValue::from_static("https, http"),
+        );
+        assert_eq!(
+            public_base(&headers).as_deref(),
+            Some("https://blazer.example.com"),
+            "a proxy that terminates tls says so in the first value"
+        );
+
+        // The page a person reads is in both languages and carries no code.
+        let page = login_page("Conectado: figma", "Ya está.", "Connected.").0;
+        assert!(page.contains("Conectado: figma") && page.contains("Connected."));
+    }
+
+    /// A callback that names a login this server started finishes it: the code
+    /// is exchanged and the token is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_callback_with_a_real_state_keeps_the_token() {
+        let auth_base = spawn_auth_server().await;
+        let name = format!("callback-{}", std::process::id());
+        let manager = manager_with(&name, &format!("{auth_base}/mcp"));
+        let start = manager
+            .start_login(&name, "http://127.0.0.1:9/api/mcp/oauth/callback")
+            .await
+            .expect("the login did not start");
+
+        let query = McpOAuthCallbackQuery {
+            code: Some("the-code".to_string()),
+            state: Some(start.state.clone()),
+            error: None,
+            error_description: None,
+        };
+        let response = answer_oauth_callback(Some(&manager), &query).await;
+        let (status, body) = body_of(response).await;
+
+        assert_eq!(status, StatusCode::OK, "the callback was refused: {body}");
+        assert!(
+            body.contains("Conectado") && body.contains("Connected"),
+            "the page is not in both languages: {body}"
+        );
+        let token = blazer_mcp::oauth::get_mcp_token(&name)
+            .expect("the token did not reach the credential store");
+        assert_eq!(token.access_token, "access-from-the-callback-test");
+        assert_eq!(
+            token.refresh_token.as_deref(),
+            Some("refresh-from-the-callback-test"),
+            "the refresh token was thrown away"
+        );
+    }
+
+    /// A state nobody started, and a callback that carries no code, are refused
+    /// and leave nothing behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_callback_with_a_state_nobody_started_is_refused() {
+        let auth_base = spawn_auth_server().await;
+        let name = format!("nobody-{}", std::process::id());
+        let manager = manager_with(&name, &format!("{auth_base}/mcp"));
+
+        let query = McpOAuthCallbackQuery {
+            code: Some("a-code".to_string()),
+            state: Some("a-state-nobody-minted".to_string()),
+            error: None,
+            error_description: None,
+        };
+        let (status, body) = body_of(answer_oauth_callback(Some(&manager), &query).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            !blazer_mcp::oauth::get_mcp_token(&name).is_some(),
+            "a refused callback kept a token"
+        );
+
+        let missing = McpOAuthCallbackQuery {
+            code: None,
+            state: None,
+            error: Some("access_denied".to_string()),
+            error_description: Some("the person said no".to_string()),
+        };
+        let (status, body) = body_of(answer_oauth_callback(Some(&manager), &missing).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("No se pudo conectar"), "{body}");
+
+        // And a server with no MCP configured at all says so instead of
+        // panicking on a callback nobody can answer.
+        let (status, _) = body_of(answer_oauth_callback(None, &query).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

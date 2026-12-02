@@ -1091,3 +1091,72 @@ async fn a_good_token_is_handed_out_without_asking_anybody() {
         "a token that was still good was renewed anyway"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The way back: a loopback address for the TUI
+// ---------------------------------------------------------------------------
+
+/// In the TUI the browser comes back to a port of this machine, as it always
+/// did for the ChatGPT login. What the authorization server sends back is a
+/// code and the state it was asked under, and only that pair is worth an
+/// exchange.
+#[tokio::test]
+async fn the_loopback_callback_answers_with_the_code_and_the_state() {
+    let loopback = oauth::loopback().await.expect("no loopback listener");
+    let redirect = loopback.redirect_uri.clone();
+    assert!(
+        redirect.starts_with("http://127.0.0.1:"),
+        "the redirect is not a loopback address: {redirect}"
+    );
+
+    let answering = tokio::spawn(async move {
+        oauth::wait_for_callback(loopback.listener, std::time::Duration::from_secs(5)).await
+    });
+    let page = reqwest::get(format!("{redirect}?code=the-code&state=the-state"))
+        .await
+        .expect("the loopback listener did not answer");
+    let body = page.text().await.unwrap_or_default();
+    let (code, state) = answering
+        .await
+        .expect("the listener task died")
+        .expect("the callback was not read");
+
+    assert_eq!(code, "the-code");
+    assert_eq!(state, "the-state");
+    assert!(
+        body.contains("Conectado") && body.contains("Connected"),
+        "the page a person sees is not in both languages: {body}"
+    );
+}
+
+/// A server that refuses the login says so in the callback, and that is not a
+/// code: it is an error to show, not to exchange.
+#[tokio::test]
+async fn a_callback_that_carries_an_error_is_refused_and_says_why() {
+    let loopback = oauth::loopback().await.expect("no loopback listener");
+    let redirect = loopback.redirect_uri.clone();
+    let answering = tokio::spawn(async move {
+        oauth::wait_for_callback(loopback.listener, std::time::Duration::from_secs(5)).await
+    });
+    let page = reqwest::get(format!(
+        "{redirect}?error=access_denied&error_description=the+person+said+no&state=x"
+    ))
+    .await
+    .expect("the loopback listener did not answer");
+    let body = page.text().await.unwrap_or_default();
+
+    let error = answering
+        .await
+        .expect("the listener task died")
+        .err()
+        .expect("an error callback was taken as a code");
+    let message = error.to_string();
+    assert!(
+        message.contains("access_denied"),
+        "the error does not name what the server said: {message}"
+    );
+    assert!(
+        body.contains("Conectado") || body.contains("Could not") || body.contains("No se pudo"),
+        "the page does not tell the person what happened: {body}"
+    );
+}

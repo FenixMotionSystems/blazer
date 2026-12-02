@@ -8,6 +8,7 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import { copyFor } from '$lib/i18n';
   import { buildMcpServerBody, mcpFormProblem } from '$lib/mcpForm';
+  import { mcpNeedsLogin } from '$lib/mcpOAuth';
   import { toasts } from '$lib/stores/toasts.svelte';
   import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
   import { app }                              from '$lib/stores/app.svelte';
@@ -46,6 +47,7 @@
     upsertMcpServer,
     removeMcpServer,
     mcpServerAction,
+    startMcpLogin,
     fetchMcpRegistry,
     type McpRegistryEntry,
     type MemoryIndexEntry,
@@ -138,8 +140,21 @@
     if (error) mcpMsg = `${name}: ${error}`;
   }
 
-  async function dropMcpServer(name: string) {
-    mcpBusy = `remove:${name}`;
+  /// A login a browser has to finish: the server answers with the page to
+  /// open, and the callback lands back on this same server.
+  async function logInMcpServer(name: string) {
+    mcpBusy = `login:${name}`;
+    mcpMsg = null;
+    const outcome = await startMcpLogin(name);
+    mcpBusy = null;
+    if ('error' in outcome) {
+      mcpMsg = `${name}: ${outcome.error}`;
+      return;
+    }
+    window.location.href = outcome.url;
+  }
+
+  async function dropMcpServer(name: string) {    mcpBusy = `remove:${name}`;
     mcpMsg = null;
     const error = await removeMcpServer(name);
     mcpBusy = null;
@@ -704,6 +719,13 @@
                       disabled={mcpBusy !== null}
                     >Desconectar</button>
                   {:else}
+                    {#if mcpNeedsLogin(server.oauth)}
+                      <button
+                        class="preset-btn"
+                        onclick={() => logInMcpServer(server.name)}
+                        disabled={mcpBusy !== null}
+                      >{copy.mcpConnectLogin}</button>
+                    {/if}
                     <button
                       class="preset-btn"
                       onclick={() => runMcpAction('connect', server.name)}

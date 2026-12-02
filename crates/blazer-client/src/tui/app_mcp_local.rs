@@ -144,6 +144,72 @@ impl App {
         }
     }
 
+    /// `/mcp login <name>` for one of this TUI's own servers.
+    ///
+    /// The browser comes back to a port of this machine, which is the address
+    /// only a program running here can offer. Waiting for the person is not
+    /// this turn: the listener is left running behind it and the code is
+    /// exchanged when it arrives, so a login nobody finishes costs nothing.
+    pub(super) async fn local_mcp_login(&mut self, name: &str) -> String {
+        let lang = self.lang.clone();
+        let Some(manager) = self.local_mcp.clone() else {
+            return self.format_local_mcp_status();
+        };
+        let loopback = match blazer_mcp::oauth::loopback().await {
+            Ok(loopback) => loopback,
+            Err(error) => {
+                return i18n::t(
+                    &lang,
+                    "mcp-login-error",
+                    &[("name", &name), ("error", &error.to_string())],
+                )
+                .into_owned()
+            }
+        };
+        let start = match manager.start_login(name, &loopback.redirect_uri).await {
+            Ok(start) => start,
+            Err(error) => {
+                return i18n::t(
+                    &lang,
+                    "mcp-login-error",
+                    &[("name", &name), ("error", &error.to_string())],
+                )
+                .into_owned()
+            }
+        };
+        // Opening it is the fast path; the address is in the answer too, for a
+        // machine where that does not work.
+        let _ = super::platform::open_external(&start.auth_url);
+
+        let finishing = manager.clone();
+        let minted = start.state.clone();
+        let waiting = loopback.listener;
+        tokio::spawn(async move {
+            match blazer_mcp::oauth::wait_for_callback(waiting, blazer_mcp::oauth::CALLBACK_TIMEOUT)
+                .await
+            {
+                Ok((code, state)) if state == minted => {
+                    if let Err(error) = finishing.finish_login(&code, &state).await {
+                        tracing::warn!(%error, "the MCP login did not finish");
+                    }
+                }
+                // A callback for another login (two at once, or a stale tab):
+                // its own listener is still waiting for the real one.
+                Ok((_, other)) => {
+                    tracing::warn!(state = %other, "a callback named another login")
+                }
+                Err(error) => tracing::warn!(%error, "no answer came back for the MCP login"),
+            }
+        });
+
+        i18n::t(
+            &lang,
+            "mcp-login-local-started",
+            &[("name", &name), ("url", &start.auth_url)],
+        )
+        .into_owned()
+    }
+
     /// Re-reads `mcp.json`. Servers that did not change keep running.
     pub(super) async fn reload_local_mcp(&mut self) -> String {
         let configs = match McpConfig::load_default() {
@@ -182,6 +248,10 @@ impl App {
             Some(action @ ("connect" | "disconnect" | "restart")) => match parts.get(2).copied() {
                 Some(name) => self.local_mcp_action(action, name).await,
                 None => i18n::t_simple(&self.lang, "mcp-local-footer").into_owned(),
+            },
+            Some("login") => match parts.get(2).copied() {
+                Some(name) => self.local_mcp_login(name).await,
+                None => i18n::t_simple(&self.lang, "mcp-usage-login").into_owned(),
             },
             _ => i18n::t(&self.lang, "mcp-local-edit-file", &[("path", &path)]).into_owned(),
         }

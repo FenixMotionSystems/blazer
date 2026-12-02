@@ -791,6 +791,159 @@ pub async fn begin_login(
 }
 
 // ---------------------------------------------------------------------------
+// The way back: a loopback listener for the TUI
+// ---------------------------------------------------------------------------
+
+/// How long a login is waited for before the listener gives up. A person has to
+/// open the browser and log in; five minutes is enough, and a port left open
+/// forever is not.
+pub const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// A port of this machine for the browser to come back to, and the address to
+/// send the authorization server.
+pub struct Loopback {
+    pub redirect_uri: String,
+    /// Where the answer will arrive. Also handed out whole so a surface can
+    /// wait on it without borrowing anything.
+    pub listener: tokio::net::TcpListener,
+}
+
+/// Binds a loopback port for a login.
+///
+/// The TUI is a program on the person's own machine, so `127.0.0.1` is an
+/// address the browser can reach — which is what the server cannot say, its
+/// callback having to come through the web instead.
+pub async fn loopback() -> anyhow::Result<Loopback> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| anyhow::anyhow!("no loopback port for the login: {error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| anyhow::anyhow!("the loopback port has no address: {error}"))?
+        .port();
+    Ok(Loopback {
+        redirect_uri: format!("http://127.0.0.1:{port}/callback"),
+        listener,
+    })
+}
+
+/// The page the person sees in the browser once the login is over. Both
+/// languages, because whoever is looking did not choose one here.
+fn callback_page(title: &str, detail_es: &str, detail_en: &str) -> String {
+    format!(
+        "<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\">\
+<title>Blazer · MCP</title><style>\
+body{{font-family:system-ui,sans-serif;margin:3rem;line-height:1.6;color:#1b1b1b;max-width:40rem}}\
+h1{{font-size:1.4rem}}p{{margin:0.4rem 0}}[lang=en]{{color:#555}}\
+</style></head><body><h1>{title}</h1><p>{detail_es}</p>\
+<p lang=\"en\">{detail_en}</p></body></html>"
+    )
+}
+
+/// Waits for the browser to come back with the code, and answers it with a page
+/// a person can read.
+///
+/// Everything that arrives that is not a code — the `error` a server sends when
+/// the login was refused, a request with no state — is answered and returned as
+/// an error, so the surface can say what happened instead of exchanging
+/// nothing.
+pub async fn wait_for_callback(
+    listener: tokio::net::TcpListener,
+    timeout: std::time::Duration,
+) -> anyhow::Result<(String, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut socket, _) = tokio::time::timeout(timeout, listener.accept())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "nobody came back from the browser in {} minutes; start the login again",
+                timeout.as_secs() / 60
+            )
+        })?
+        .map_err(|error| anyhow::anyhow!("the loopback port could not be read: {error}"))?;
+
+    let mut request = vec![0u8; 8192];
+    let read = tokio::time::timeout(timeout, socket.read(&mut request))
+        .await
+        .map_err(|_| anyhow::anyhow!("the browser opened the callback and said nothing"))?
+        .map_err(|error| anyhow::anyhow!("the callback could not be read: {error}"))?;
+    let request = String::from_utf8_lossy(&request[..read]);
+    let target = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or_default();
+
+    // A relative target, parsed against a base that only exists to be a base.
+    let query = url::Url::parse("http://127.0.0.1/")
+        .and_then(|base| base.join(target))
+        .map(|url| {
+            url.query_pairs()
+                .into_owned()
+                .collect::<std::collections::HashMap<String, String>>()
+        })
+        .unwrap_or_default();
+
+    let answered = |page: String, ok: bool| async move {
+        let _ = socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 {} OK\r\ncontent-type: text/html; charset=utf-8\r\n\
+content-length: {}\r\nconnection: close\r\n\r\n{}",
+                    if ok { 200 } else { 400 },
+                    page.len(),
+                    page
+                )
+                .as_bytes(),
+            )
+            .await;
+        let _ = socket.shutdown().await;
+    };
+
+    if let Some(error) = query.get("error") {
+        let description = query
+            .get("error_description")
+            .map(String::as_str)
+            .unwrap_or("no explanation was given");
+        answered(
+            callback_page(
+                "No se pudo conectar",
+                "El servidor no ha autorizado el acceso. Puedes cerrar esta pestaña y volver a Blazer.",
+                "The server did not authorize access. You can close this tab and go back to Blazer.",
+            ),
+            false,
+        )
+        .await;
+        anyhow::bail!("the authorization server refused the login: {error} ({description})");
+    }
+
+    let (Some(code), Some(state)) = (query.get("code"), query.get("state")) else {
+        answered(
+            callback_page(
+                "Falta algo",
+                "La respuesta no traía el código y el estado de la petición. Empieza el inicio de sesión otra vez desde Blazer.",
+                "The answer carried no code and state. Start the login again from Blazer.",
+            ),
+            false,
+        )
+        .await;
+        anyhow::bail!("the callback came without a code and a state");
+    };
+
+    answered(
+        callback_page(
+            "Conectado",
+            "Ya está: puedes cerrar esta pestaña y volver a Blazer.",
+            "Connected: you can close this tab and go back to Blazer.",
+        ),
+        true,
+    )
+    .await;
+    Ok((code.clone(), state.clone()))
+}
+
+// ---------------------------------------------------------------------------
 // Finishing a login
 // ---------------------------------------------------------------------------
 
