@@ -1121,6 +1121,8 @@ mod tool_search_tests {
             tool_name: "mail_send".to_string(),
             description: "Envía un correo.".to_string(),
             input_schema: json!({ "type": "object", "properties": properties }),
+            // No hints: this fixture is about the arguments, not the danger.
+            annotations: Default::default(),
         }
     }
 

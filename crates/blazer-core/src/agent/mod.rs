@@ -10873,6 +10873,8 @@ mod approval_gating_tests {
             server_name: server.to_string(),
             tool_name: tool.to_string(),
             description: format!("{tool} of {server}"),
+            // No arguments to declare: this fixture is about the annotations.
+            input_schema: serde_json::json!({ "type": "object" }),
             annotations,
         }
     }
