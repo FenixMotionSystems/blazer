@@ -1012,18 +1012,23 @@ login-failed = Login falló: { $error }
 # ==============================================================================
 # /link command
 # ==============================================================================
-link-bound-to = Vinculado al slug remoto '{ $slug }'.
-link-unbound = Sin vincular.
-link-no-slugs = No hay slugs en el server todavía. Crea uno con /link <slug> y luego /sync push all.
-link-slugs-available = Slugs disponibles en el server:
+link-bound-to = Esta carpeta está vinculada al proyecto '{ $slug }' ({ $path }).
+link-unbound = Esta carpeta no está vinculada a ningún proyecto.
+link-no-projects = No hay proyectos en el servidor todavía. Crea uno en la web y luego /server link <slug>.
+link-projects-available = Proyectos en el servidor:
 link-slug-current-mark =   ← actual
-link-slug-line =   • { $slug }  ({ $count } sesiones){ $mark }
-link-usage = Uso: /link <slug> para vincular · /link clear para desvincular.
-link-cleared = Vínculo de sync borrado — guardado en { $path }
+link-slug-line =   • { $name }  ({ $slug }){ $mark }
+link-usage = Uso: /server link <slug> para vincular esta carpeta · /server link clear para desvincular.
+link-cleared = Carpeta desvinculada — borrado { $path }
+link-cleared-no-config = Carpeta desvinculada — borrado { $path }. No se pudo limpiar el vínculo antiguo de client.toml: revisa [connection] sync_slug.
 link-clear-failed = No se pudo borrar el vínculo: { $error }
 link-slug-invalid = Slug inválido: usa solo letras, números, '-', '_' o '.' (sin '/' ni '..').
-link-bound-saved = Proyecto vinculado al slug remoto '{ $slug }' — guardado en { $path }.  Usa /sync para ver/traer sesiones.
+link-bound-saved = Carpeta vinculada al proyecto '{ $slug }' — guardado en { $path }.  Usa /sync para ver/traer sesiones.
+link-saved-unchecked = No se pudo comprobar contra el servidor que el proyecto exista: { $error }
 link-bind-failed = No se pudo vincular: { $error }
+link-list-failed = No se pudo leer la lista de proyectos del servidor: { $error }
+link-unknown-project = '{ $slug }' no es un proyecto del servidor. Proyectos: { $projects }.
+link-announce-failed = No se pudo avisar al servidor de que esta carpeta trabaja en el proyecto (el vínculo sí está guardado): { $error }
 
 # ==============================================================================
 # MCP action picker
@@ -1165,7 +1170,7 @@ cmddesc-search = Fijar buscador web y nivel en el server (solo modo servidor)
 cmddesc-apiformat = Cambiar formato de API (openai / anthropic)
 cmddesc-server = Conectar con el servidor (/server on; `connect` es alias) o volver a directo (/server direct)
 cmddesc-login = Iniciar sesión en el blazer-server y guardar el token
-cmddesc-link = Vincular este proyecto a un slug remoto (sin arg: lista slugs)
+cmddesc-link = Vincular esta carpeta a un proyecto del servidor (sin arg: lista proyectos)
 cmddesc-sync = Sincronizar sesiones: list | pull <ids|all> | push <ids|all>
 cmddesc-workspace = Listar workspaces del runner + estado, o attach: /workspace [attach <id>]
 cmddesc-thinking = Toggle bloque de pensamiento
@@ -1359,9 +1364,9 @@ help-cmd-login-title = /login
 help-cmd-login-summary = Iniciar sesión en el blazer-server (guarda el JWT).
 help-cmd-login-detail = Autentica con el blazer-server y almacena el token JWT para solicitudes subsiguientes.
 
-help-cmd-link-title = /link
-help-cmd-link-summary = Vincular el proyecto a un slug remoto.
-help-cmd-link-detail = Vincula el proyecto actual a un slug remoto para sincronización. Sin argumentos lista slugs; /link clear desvincula.
+help-cmd-link-title = /link, /server link
+help-cmd-link-summary = Vincular esta carpeta a un proyecto del servidor.
+help-cmd-link-detail = Vincula la carpeta actual a un proyecto del servidor (un fichero link.toml por carpeta, no uno por máquina). Sin argumentos enseña el vínculo y lista los proyectos del servidor; /server link clear desvincula.
 
 help-cmd-sync-title = /sync
 help-cmd-sync-summary = Sincronizar sesiones con el slug vinculado.

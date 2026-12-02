@@ -1012,18 +1012,23 @@ login-failed = Login failed: { $error }
 # ==============================================================================
 # /link command
 # ==============================================================================
-link-bound-to = Bound to remote slug '{ $slug }'.
-link-unbound = Not bound.
-link-no-slugs = No slugs on the server yet. Create one with /link <slug> then /sync push all.
-link-slugs-available = Slugs available on the server:
+link-bound-to = This folder is linked to project '{ $slug }' ({ $path }).
+link-unbound = This folder is not linked to any project.
+link-no-projects = No projects on the server yet. Create one in the web, then /server link <slug>.
+link-projects-available = Projects on the server:
 link-slug-current-mark =   ← current
-link-slug-line =   • { $slug }  ({ $count } sessions){ $mark }
-link-usage = Usage: /link <slug> to bind · /link clear to unbind.
-link-cleared = Sync binding cleared — saved to { $path }
-link-clear-failed = Could not clear the binding: { $error }
+link-slug-line =   • { $name }  ({ $slug }){ $mark }
+link-usage = Usage: /server link <slug> to link this folder · /server link clear to unlink.
+link-cleared = Folder unlinked — removed { $path }
+link-cleared-no-config = Folder unlinked — removed { $path }. The old client.toml link could not be cleared: check [connection] sync_slug.
+link-clear-failed = Could not remove the link: { $error }
 link-slug-invalid = Invalid slug: use only letters, numbers, '-', '_' or '.' (no '/' or '..').
-link-bound-saved = Project bound to remote slug '{ $slug }' — saved to { $path }.  Use /sync to view/pull sessions.
-link-bind-failed = Could not bind: { $error }
+link-bound-saved = Folder linked to project '{ $slug }' — saved to { $path }.  Use /sync to view/pull sessions.
+link-saved-unchecked = The server could not be asked whether that project exists: { $error }
+link-bind-failed = Could not link: { $error }
+link-list-failed = Could not read the server's project list: { $error }
+link-unknown-project = '{ $slug }' is not a project on the server. Projects: { $projects }.
+link-announce-failed = The server could not be told that this folder works on the project (the link is saved anyway): { $error }
 
 # ==============================================================================
 # MCP action picker
@@ -1165,7 +1170,7 @@ cmddesc-search = Set the server's web-search provider and tier (server mode only
 cmddesc-apiformat = Change API format (openai / anthropic)
 cmddesc-server = Connect to the server (/server on; `connect` is an alias) or back to direct (/server direct)
 cmddesc-login = Log into the blazer-server and store the token
-cmddesc-link = Bind this project to a remote slug (no arg: list slugs)
+cmddesc-link = Link this folder to a server project (no arg: list projects)
 cmddesc-sync = Sync sessions: list | pull <ids|all> | push <ids|all>
 cmddesc-workspace = List the runner's workspaces + status, or attach: /workspace [attach <id>]
 cmddesc-thinking = Toggle the thinking block
@@ -1360,9 +1365,9 @@ help-cmd-login-title = /login
 help-cmd-login-summary = Log in to blazer-server (saves the JWT).
 help-cmd-login-detail = Authenticates with the blazer-server and stores the JWT token for subsequent requests.
 
-help-cmd-link-title = /link
-help-cmd-link-summary = Link the project to a remote slug.
-help-cmd-link-detail = Links the current project to a remote slug for sync. Without args lists slugs; /link clear unlinks.
+help-cmd-link-title = /link, /server link
+help-cmd-link-summary = Link this folder to a project on the server.
+help-cmd-link-detail = Links the current folder to a project on the server (one link.toml per folder, not one per machine). With no arguments it shows the link and lists the server's projects; /server link clear unlinks.
 
 help-cmd-sync-title = /sync
 help-cmd-sync-summary = Sync sessions with the linked slug.

@@ -134,11 +134,31 @@ fn memory_dirs_from_manifest(
 // Remote memory support (server mode)
 // =============================================================================
 
+/// The scope name a linked TUI uses for the project's memory **on the
+/// server**, as opposed to `project`, which is the same folder's own memory on
+/// this machine.
+///
+/// They coexist (Javiju, 30-11, answer 6): `project` is this folder's notes and
+/// nothing else sees them; `shared` is the project's memory on the server, the
+/// one the web and every linked machine read. Neither replaces the other, and
+/// the index shows both so the model can tell which one it is writing to.
+pub const SHARED_SCOPE: &str = "shared";
+
+/// The path `memory_read` takes for a note of the shared scope, and what the
+/// index and the prompt list: `shared:nota.md`.
+pub fn shared_note_path(name: &str) -> String {
+    format!("{SHARED_SCOPE}:{name}")
+}
+
 /// Describes a remote memory backend (HTTP-backed shared scopes).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RemoteMemory {
     pub base_url: String,
     pub scopes: Vec<String>,
+    /// The server's own name for the project scope, `project:<slug>`: what the
+    /// HTTP routes take. `None` means the scope name travels as it is.
+    #[serde(default, alias = "projectScope")]
+    pub project_scope: Option<String>,
 }
 
 /// Parse the `/memory/remote` marker from a host manifest.
@@ -156,12 +176,23 @@ pub fn remote_memory_from_manifest(manifest: Option<&str>) -> Option<RemoteMemor
         .iter()
         .filter_map(|s| s.as_str().map(String::from))
         .collect();
+    let project_scope = remote
+        .get("projectScope")
+        .or_else(|| remote.get("project_scope"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     if base_url.is_empty() || scopes.is_empty() {
         return None;
     }
 
-    Some(RemoteMemory { base_url, scopes })
+    Some(RemoteMemory {
+        base_url,
+        scopes,
+        project_scope,
+    })
 }
 
 /// Where a project's notes live: the same folder `workspace` names.
@@ -428,7 +459,63 @@ fn legacy_project_memory_index(
     Some(("project_legacy".to_string(), index))
 }
 
-pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String> {
+/// The shared scope's index, as the server answers it.
+///
+/// A failure is not an error for the whole index: it becomes a `note` on the
+/// scope saying it could not be read, because an empty list with no note is
+/// exactly what a model reports as «there is nothing saved».
+async fn fetch_shared_index(
+    remote: &RemoteMemory,
+    token: Option<&str>,
+) -> Result<ScopeIndex, String> {
+    let scope = remote
+        .project_scope
+        .clone()
+        .unwrap_or_else(|| SHARED_SCOPE.to_string());
+    let url = format!("{}/api/memory/{}", remote.base_url, scope);
+    let client = HttpMemoryRemote::for_linked_project(remote, token);
+    let resp = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(&client.token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let entries: Vec<serde_json::Value> = resp.json().await.map_err(|e| e.to_string())?;
+    let files = entries
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.get("name")?.as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(FileEntry {
+                path: shared_note_path(name),
+                size_bytes: 0,
+                sections: Vec::new(),
+            })
+        })
+        .collect();
+    Ok(ScopeIndex {
+        dir: format!("server:{scope}"),
+        files,
+        note: Some(
+            "The project's memory on the server: the web and every machine linked to this \
+             project see these notes. Save here with memory_save(scope=\"shared\"); this \
+             machine's own notes live in the `project` scope."
+                .to_string(),
+        ),
+    })
+}
+
+pub async fn memory_index(
+    args: &Value,
+    manifest: Option<&str>,
+    remote_token: Option<&str>,
+) -> Result<String> {
     let scope = args.get("scope").and_then(|s| s.as_str()).unwrap_or("all");
 
     let remote = remote_memory_from_manifest(manifest);
@@ -458,12 +545,30 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
 
     match scope {
         "all" => {
-            // Check each scope for remote support
-            for s in &["workspace", "platform", "global"] {
-                if is_remote_scope(s, &remote) {
-                    // Remote scope - would need async call here
-                    // For now, we'll skip remote indexing in sync context
-                    continue;
+            // The shared scope is the one remote call the index makes: it is
+            // the project's notes on the server, and without it the model
+            // reads an index of this machine only and answers «there is
+            // nothing saved for this project» with total confidence.
+            if is_remote_scope(SHARED_SCOPE, &remote) {
+                if let Some(remote) = remote.as_ref() {
+                    match fetch_shared_index(remote, remote_token).await {
+                        Ok(index) => {
+                            result.insert(SHARED_SCOPE.into(), serde_json::to_value(index)?);
+                        }
+                        Err(error) => {
+                            result.insert(
+                                SHARED_SCOPE.into(),
+                                serde_json::to_value(ScopeIndex {
+                                    dir: "server".to_string(),
+                                    files: Vec::new(),
+                                    note: Some(format!(
+                                        "The project's shared memory could not be read: {error}. \
+                                         This is not evidence that nothing is saved there."
+                                    )),
+                                })?,
+                            );
+                        }
+                    }
                 }
             }
             if let Some(idx) = build_scope(ws_dir) {
@@ -513,6 +618,24 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
                 result.insert("global".into(), serde_json::to_value(idx)?);
             }
         }
+        "shared" => {
+            let Some(remote) = remote
+                .as_ref()
+                .filter(|r| r.scopes.iter().any(|s| s == SHARED_SCOPE))
+            else {
+                bail!(
+                    "scope 'shared' does not exist on this surface — it is the project's memory \
+                     on the server, and this session is not linked to a server project. Use \
+                     'project' for this folder's own memory."
+                );
+            };
+            match fetch_shared_index(remote, remote_token).await {
+                Ok(index) => {
+                    result.insert(SHARED_SCOPE.into(), serde_json::to_value(index)?);
+                }
+                Err(error) => bail!("the project's shared memory could not be read: {error}"),
+            }
+        }
         "project_config" => {
             if let Some(root) = project_root {
                 let config_files = index_project_config_files(&root);
@@ -558,7 +681,11 @@ pub async fn memory_index(args: &Value, manifest: Option<&str>) -> Result<String
 // memory_read — read a memory file, optionally just one section
 // =============================================================================
 
-pub async fn memory_read(args: &Value, manifest: Option<&str>) -> Result<String> {
+pub async fn memory_read(
+    args: &Value,
+    manifest: Option<&str>,
+    remote_token: Option<&str>,
+) -> Result<String> {
     let path = args
         .get("path")
         .and_then(|p| p.as_str())
@@ -569,6 +696,26 @@ pub async fn memory_read(args: &Value, manifest: Option<&str>) -> Result<String>
         .and_then(|s| s.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    // `shared:nota.md` is a note of the project's memory on the server, which
+    // no filesystem on this machine has. Its name is what the index and the
+    // prompt list, so the model never has to guess a URL.
+    if let Some(name) = path.strip_prefix(&format!("{SHARED_SCOPE}:")) {
+        let remote = remote_memory_from_manifest(manifest)
+            .filter(|r| r.scopes.iter().any(|s| s == SHARED_SCOPE))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "'{path}' is the project's memory on the server, and this session is not \
+                     linked to one. Use memory_index to see this folder's own notes."
+                )
+            })?;
+        let client = HttpMemoryRemote::for_linked_project(&remote, remote_token);
+        let content = client.get(SHARED_SCOPE, name).await?;
+        return Ok(match section {
+            Some(_) => slice_section(&content, section.unwrap(), path)?,
+            None => content,
+        });
+    }
 
     // When a host manifest is present (web/coder/server surfaces), confine reads to
     // the known memory directories + project config files. Without this, the model
@@ -582,35 +729,41 @@ pub async fn memory_read(args: &Value, manifest: Option<&str>) -> Result<String>
     let content = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("cannot read '{}': {}", path, e))?;
 
-    if let Some(header_query) = section {
-        let lines: Vec<&str> = content.lines().collect();
-        let sections = parse_sections(&content);
+    match section {
+        Some(header_query) => slice_section(&content, header_query, path),
+        None => Ok(content),
+    }
+}
 
-        let hit = sections.iter().find(|s| {
-            s.header
-                .to_lowercase()
-                .contains(&header_query.to_lowercase())
-        });
+/// One section of a note by (part of) its header, or the error that lists the
+/// ones it does have. Shared by the local and the server read paths: the
+/// answer must read the same whichever memory the note came from.
+fn slice_section(content: &str, header_query: &str, path: &str) -> Result<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let sections = parse_sections(content);
 
-        match hit {
-            Some(s) => {
-                let start = s.line_start.saturating_sub(1);
-                let end = s.line_end.min(lines.len());
-                Ok(lines[start..end].join("\n"))
-            }
-            None => bail!(
-                "section '{}' not found in '{}'. Available sections: {}",
-                header_query,
-                path,
-                sections
-                    .iter()
-                    .map(|s| format!("'{}' (L{}–{})", s.header, s.line_start, s.line_end))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+    let hit = sections.iter().find(|s| {
+        s.header
+            .to_lowercase()
+            .contains(&header_query.to_lowercase())
+    });
+
+    match hit {
+        Some(s) => {
+            let start = s.line_start.saturating_sub(1);
+            let end = s.line_end.min(lines.len());
+            Ok(lines[start..end].join("\n"))
         }
-    } else {
-        Ok(content)
+        None => bail!(
+            "section '{}' not found in '{}'. Available sections: {}",
+            header_query,
+            path,
+            sections
+                .iter()
+                .map(|s| format!("'{}' (L{}–{})", s.header, s.line_start, s.line_end))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -746,11 +899,40 @@ pub trait MemoryRemote: Send + Sync {
 pub struct HttpMemoryRemote {
     base_url: String,
     token: String,
+    /// `project:<slug>` — the server's name for the project scope. `shared` is
+    /// how this side calls it; the server has never heard of that word.
+    project_scope: Option<String>,
 }
 
 impl HttpMemoryRemote {
     pub fn new(base_url: String, token: String) -> Self {
-        Self { base_url, token }
+        Self {
+            base_url,
+            token,
+            project_scope: None,
+        }
+    }
+
+    /// The client a linked TUI builds: `shared` travels as the project scope
+    /// the server knows, and the credential is the one `/login` minted (the
+    /// `BLAZER_SERVER_TOKEN` environment variable is not set on a person's
+    /// machine, which is why the first attempt at this read nothing).
+    pub fn for_linked_project(remote: &RemoteMemory, token: Option<&str>) -> Self {
+        Self {
+            base_url: remote.base_url.clone(),
+            token: token.unwrap_or_default().to_string(),
+            project_scope: remote.project_scope.clone(),
+        }
+    }
+
+    fn path_scope(&self, scope: &str) -> String {
+        if scope == SHARED_SCOPE {
+            self.project_scope
+                .clone()
+                .unwrap_or_else(|| SHARED_SCOPE.to_string())
+        } else {
+            scope.to_string()
+        }
     }
 }
 
@@ -775,7 +957,12 @@ impl MemoryRemote for HttpMemoryRemote {
     }
 
     async fn get(&self, scope: &str, name: &str) -> Result<String> {
-        let url = format!("{}/api/memory/{}/{}", self.base_url, scope, name);
+        let url = format!(
+            "{}/api/memory/{}/{}",
+            self.base_url,
+            self.path_scope(scope),
+            name
+        );
         let resp = reqwest::Client::new()
             .get(&url)
             .bearer_auth(&self.token)
@@ -803,7 +990,12 @@ impl MemoryRemote for HttpMemoryRemote {
     }
 
     async fn put(&self, scope: &str, name: &str, content: &str) -> Result<()> {
-        let url = format!("{}/api/memory/{}/{}", self.base_url, scope, name);
+        let url = format!(
+            "{}/api/memory/{}/{}",
+            self.base_url,
+            self.path_scope(scope),
+            name
+        );
         let body = serde_json::json!({ "content": content });
 
         let resp = reqwest::Client::new()
@@ -822,7 +1014,12 @@ impl MemoryRemote for HttpMemoryRemote {
     }
 
     async fn delete(&self, scope: &str, name: &str) -> Result<()> {
-        let url = format!("{}/api/memory/{}/{}", self.base_url, scope, name);
+        let url = format!(
+            "{}/api/memory/{}/{}",
+            self.base_url,
+            self.path_scope(scope),
+            name
+        );
         let resp = reqwest::Client::new()
             .delete(&url)
             .bearer_auth(&self.token)
@@ -854,7 +1051,11 @@ fn is_remote_scope(scope: &str, remote: &Option<RemoteMemory>) -> bool {
 // memory_save — write a markdown file to the correct scope directory
 // =============================================================================
 
-pub async fn memory_save(args: &Value, manifest: Option<&str>) -> Result<String> {
+pub async fn memory_save(
+    args: &Value,
+    manifest: Option<&str>,
+    remote_token: Option<&str>,
+) -> Result<String> {
     let scope = args.get("scope").and_then(|s| s.as_str()).ok_or_else(|| {
         anyhow::anyhow!("missing 'scope' argument (global | platform | project)")
     })?;
@@ -873,11 +1074,13 @@ pub async fn memory_save(args: &Value, manifest: Option<&str>) -> Result<String>
     let remote = remote_memory_from_manifest(manifest);
     if is_remote_scope(scope, &remote) {
         let remote = remote.unwrap();
-        let base_url = remote.base_url.clone();
-        let token = std::env::var("BLAZER_SERVER_TOKEN").unwrap_or_default();
-        let client = HttpMemoryRemote::new(base_url, token);
+        let client = HttpMemoryRemote::for_linked_project(&remote, remote_token);
         client.put(scope, rel_path, content).await?;
-        return Ok(format!("Memory saved to remote [{scope}] {}", rel_path));
+        return Ok(format!(
+            "Memory saved to the project on the server [{scope}] {}. The web and every machine \
+             linked to this project see it; this folder's own notes are in [project].",
+            rel_path
+        ));
     }
 
     let base_dir = resolve_scope_dir(scope, manifest)?;
@@ -993,6 +1196,251 @@ mod tests {
         );
     }
 
+    // --- DA6: the project's memory on the server, beside this folder's own ---
+
+    /// A tiny HTTP server that answers every connection with the same `body`:
+    /// hands back `seen` the head and the body it got, so a test can prove the
+    /// path, the credential and the payload without a second crate. It answers
+    /// more than once because two links to one project are two requests.
+    fn fake_server(
+        answer: &'static str,
+    ) -> (
+        String,
+        std::sync::mpsc::Receiver<(String, String)>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // One answer per connection, and the listener stays up: the
+            // two-machines test asks the same server twice, once per link.
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&chunk[..read]);
+                }
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                let length = head_text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let already = head
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| head.len() - (i + 4))
+                    .unwrap_or(0);
+                let mut body = head[head.len() - already..].to_vec();
+                while body.len() < length {
+                    let read = stream.read(&mut chunk).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk[..read]);
+                }
+                let _ = tx.send((
+                    head_text,
+                    String::from_utf8_lossy(&body).to_string(),
+                ));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                );
+            }
+        });
+        (url, rx)
+    }
+
+    fn linked_manifest(workspace: &Path, server: &str) -> String {
+        serde_json::json!({
+            "memory": {
+                "workspace": workspace.display().to_string(),
+                "platform": workspace.join("platform").display().to_string(),
+                "global": workspace.join("global").display().to_string(),
+                "remote": {
+                    "baseUrl": server,
+                    "scopes": ["shared"],
+                    "projectScope": "project:simracing"
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn the_index_shows_this_folders_memory_and_the_projects_memory_on_the_server() {
+        // Answer 6 of the design: the two memories coexist. The index is where
+        // the model learns that, so it has to name both and say which is which.
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("aqui.md"), "# De este portatil\n").unwrap();
+
+        let (server, seen) = fake_server(r#"[{"scope":"project:simracing","name":"nota.md","title":"Nota del proyecto"}]"#);
+        let manifest = linked_manifest(&workspace, &server);
+
+        let out = memory_index(&serde_json::json!({"scope": "all"}), Some(&manifest), Some("t0k"))
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        assert!(parsed["project"]["files"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("aqui.md"));
+        assert_eq!(
+            parsed["shared"]["files"][0]["path"], "shared:nota.md",
+            "{parsed}"
+        );
+        let note = parsed["shared"]["note"].as_str().unwrap();
+        assert!(note.contains("server"), "{note}");
+
+        let (head, _) = seen.recv().unwrap();
+        assert!(head.starts_with("GET /api/memory/project:simracing "), "{head}");
+        assert!(
+            head.to_ascii_lowercase().contains("authorization: bearer t0k"),
+            "{head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_to_the_shared_scope_writes_on_the_server_not_on_this_machine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (server, seen) = fake_server("{}");
+        let manifest = linked_manifest(&workspace, &server);
+
+        let out = memory_save(
+            &serde_json::json!({
+                "scope": "shared",
+                "path": "precios.md",
+                "content": "# Precios 2026\n"
+            }),
+            Some(&manifest),
+            Some("t0k"),
+        )
+        .await
+        .unwrap();
+
+        assert!(out.contains("server"), "{out}");
+        let (head, body) = seen.recv().unwrap();
+        assert!(head.starts_with("PUT /api/memory/project:simracing/precios.md "), "{head}");
+        assert!(body.contains("Precios 2026"), "{body}");
+        // Nothing landed beside the local notes: the two memories are apart.
+        assert!(!workspace.join("precios.md").exists());
+    }
+
+    #[tokio::test]
+    async fn a_shared_note_is_read_from_the_server_and_can_be_sliced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (server, seen) = fake_server(
+            r##"{"content":"# Nota\n\n## Precios\n\n45 EUR\n"}"##,
+        );
+        let manifest = linked_manifest(&workspace, &server);
+
+        let read = memory_read(
+            &serde_json::json!({"path": "shared:nota.md"}),
+            Some(&manifest),
+            Some("t0k"),
+        )
+        .await
+        .unwrap();
+        assert!(read.contains("45 EUR"), "{read}");
+
+        let (head, _) = seen.recv().unwrap();
+        assert!(head.starts_with("GET /api/memory/project:simracing/nota.md "), "{head}");
+    }
+
+    /// DA6, the promise in one test: a note saved on one machine is in the
+    /// other machine's index for the same project — different folder, different
+    /// workspaces, one project scope on the server. The two manifests are two
+    /// computers (`/home/user` and `D:` in the path are not needed for that;
+    /// what makes them two is that neither workspace is the other's).
+    #[tokio::test]
+    async fn two_machines_linked_to_one_project_read_the_same_shared_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let laptop = tmp.path().join("laptop-ws");
+        let workstation = tmp.path().join("workstation-ws");
+        std::fs::create_dir_all(&laptop).unwrap();
+        std::fs::create_dir_all(&workstation).unwrap();
+
+        let (server, seen) = fake_server(r#"[{"name":"aprendido.md","title":"Aprendido"}]"#);
+        let laptop_manifest = linked_manifest(&laptop, &server);
+        let workstation_manifest = linked_manifest(&workstation, &server);
+
+        let on_laptop: serde_json::Value = serde_json::from_str(
+            &memory_index(&serde_json::json!({"scope": "shared"}), Some(&laptop_manifest), None)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_laptop["shared"]["files"][0]["path"], "shared:aprendido.md");
+
+        let on_workstation: serde_json::Value = serde_json::from_str(
+            &memory_index(&serde_json::json!({"scope": "shared"}), Some(&workstation_manifest), None)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            on_workstation["shared"]["files"][0]["path"], "shared:aprendido.md",
+            "the note of one machine must be the other's too"
+        );
+
+        // And the two links asked for the same thing: one project scope on the
+        // server, whatever the folder is called on each machine.
+        let mut asked: Vec<String> = (0..2).map(|_| seen.recv().unwrap().0).collect();
+        asked.sort();
+        assert!(
+            asked
+                .iter()
+                .all(|head| head.starts_with("GET /api/memory/project:simracing ")),
+            "{asked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_with_no_link_does_not_invent_a_shared_scope() {
+        // Direct mode has no server project. Saying so beats an empty list that
+        // reads as "the project has no notes".
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = serde_json::json!({
+            "memory": { "workspace": tmp.path().display().to_string() }
+        })
+        .to_string();
+
+        let err = memory_index(&serde_json::json!({"scope": "shared"}), Some(&manifest), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not linked"), "{err}");
+
+        let err = memory_read(
+            &serde_json::json!({"path": "shared:nota.md"}),
+            Some(&manifest),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not linked"), "{err}");
+    }
+
     #[test]
     fn h1_skips_h2_and_higher() {
         let content = "## H2 header\n\n# Actual H1";
@@ -1059,7 +1507,7 @@ mod tests {
             "path": "prefs.md",
             "content": "# User Prefs\n\nLikes Rust.\n",
         });
-        let result = memory_save(&args, Some(&manifest)).await;
+        let result = memory_save(&args, Some(&manifest), None).await;
 
         let msg = result.expect("memory_save user should succeed");
         let written = fake_home.join(".blazer").join("prefs.md");
@@ -1096,7 +1544,7 @@ mod tests {
             "path": "conventions.md",
             "content": "# Conventions\n\nUse tabs.\n",
         });
-        let msg = memory_save(&args, Some(&manifest))
+        let msg = memory_save(&args, Some(&manifest), None)
             .await
             .expect("memory_save project should succeed");
 
@@ -1146,6 +1594,7 @@ mod tests {
                     "content": format!("# {scope}\n"),
                 }),
                 Some(&manifest),
+                None,
             )
             .await
             .unwrap_or_else(|error| panic!("memory_save {scope} failed: {error}"));
@@ -1184,6 +1633,7 @@ mod tests {
                 "content": "# Alias\n\nMisma carpeta.\n",
             }),
             Some(&manifest),
+            None,
         )
         .await
         .expect("memory_save project should succeed");
@@ -1214,7 +1664,7 @@ mod tests {
         })
         .to_string();
 
-        let out = memory_index(&serde_json::json!({ "scope": "all" }), Some(&manifest))
+        let out = memory_index(&serde_json::json!({ "scope": "all" }), Some(&manifest), None)
             .await
             .expect("memory_index should succeed");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -1265,6 +1715,7 @@ mod tests {
         let text = memory_read(
             &serde_json::json!({ "path": old.display().to_string() }),
             Some(&manifest),
+            None,
         )
         .await
         .expect("an index entry that cannot be opened is worse than none");
@@ -1288,7 +1739,7 @@ mod tests {
             "path": "notes.md",
             "content": "# Notes\n\nLocal scratchpad.\n",
         });
-        memory_save(&args, Some(&manifest))
+        memory_save(&args, Some(&manifest), None)
             .await
             .expect("memory_save local should succeed");
 
@@ -1304,7 +1755,7 @@ mod tests {
             "path": "x.md",
             "content": "hi",
         });
-        let err = memory_save(&args, Some(&manifest))
+        let err = memory_save(&args, Some(&manifest), None)
             .await
             .expect_err("bogus scope must fail");
         let msg = err.to_string();
@@ -1330,7 +1781,7 @@ mod tests {
 
         let manifest = serde_json::json!({}).to_string();
         let args = serde_json::json!({ "scope": "user" });
-        let result = memory_index(&args, Some(&manifest)).await;
+        let result = memory_index(&args, Some(&manifest), None).await;
 
         let json_str = result.expect("memory_index user should succeed");
         let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
@@ -1362,7 +1813,7 @@ mod tests {
         .to_string();
 
         let args = serde_json::json!({ "scope": "all" });
-        let result = memory_index(&args, Some(&manifest)).await.unwrap();
+        let result = memory_index(&args, Some(&manifest), None).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&result).unwrap();
 
         assert!(
@@ -1427,6 +1878,7 @@ mod tests {
         let remote = Some(RemoteMemory {
             base_url: "http://localhost:8181".to_string(),
             scopes: vec!["workspace".to_string(), "global".to_string()],
+            project_scope: None,
         });
 
         assert!(is_remote_scope("workspace", &remote));
@@ -1584,7 +2036,7 @@ mod project_scope_tests {
         a_note_in(&global, "de-todas.md");
 
         let manifest = manifest_of_three_levels(&workspace, &platform, &global);
-        let out = memory_index(&serde_json::json!({ "scope": "all" }), Some(&manifest))
+        let out = memory_index(&serde_json::json!({ "scope": "all" }), Some(&manifest), None)
             .await
             .expect("memory_index should succeed");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -1615,7 +2067,7 @@ mod project_scope_tests {
         a_note_in(&workspace, "del-proyecto.md");
 
         let manifest = manifest_of_three_levels(&workspace, &platform, &global);
-        let out = memory_index(&serde_json::json!({ "scope": "workspace" }), Some(&manifest))
+        let out = memory_index(&serde_json::json!({ "scope": "workspace" }), Some(&manifest), None)
             .await
             .expect("an old name is still a name");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -1628,7 +2080,7 @@ mod project_scope_tests {
     #[tokio::test]
     async fn memory_index_rejects_an_unknown_scope_with_the_three_levels() {
         let manifest = serde_json::json!({}).to_string();
-        let err = memory_index(&serde_json::json!({ "scope": "bogus" }), Some(&manifest))
+        let err = memory_index(&serde_json::json!({ "scope": "bogus" }), Some(&manifest), None)
             .await
             .expect_err("an unknown scope is an error");
         let msg = err.to_string();
@@ -1650,6 +2102,7 @@ mod project_scope_tests {
         let err = memory_save(
             &serde_json::json!({ "path": "x.md", "content": "hi" }),
             Some(&manifest),
+            None,
         )
         .await
         .expect_err("a save with no scope is an error");

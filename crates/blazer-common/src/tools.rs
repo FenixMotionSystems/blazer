@@ -1282,6 +1282,12 @@ impl ToolType {
                 | Self::FigmaExport
                 | Self::MailRead
                 | Self::MailWrite
+                // The project's knowledge lives on the server (DA6): a linked
+                // TUI asks for it with POST /api/tools/execute, the same way it
+                // asks for web search. They read the server's documents, never
+                // the person's files.
+                | Self::KnowledgeSearch
+                | Self::KnowledgeRead
         )
     }
 
@@ -3059,9 +3065,10 @@ impl ToolType {
                             "global",
                             "platform",
                             "project",
-                            "project_config"
+                            "project_config",
+                            "shared"
                         ],
-                        "description": "Which memory scope to index. Three levels, the same three on every runtime: project (~/.blazer/workspaces/<project>/memory/, this session's project memory), platform (~/.blazer/memory/platform/<surface>/, this instalment's preferences) and global (~/.blazer/memory/, notes that belong to every project). Defaults to 'all', which covers the three. Use 'project_config' for AGENTS.md/CLAUDE.md only."
+                        "description": "Which memory scope to index. Three levels, the same three on every runtime: project (~/.blazer/workspaces/<project>/memory/, this session's project memory), platform (~/.blazer/memory/platform/<surface>/, this instalment's preferences) and global (~/.blazer/memory/, notes that belong to every project). Defaults to 'all', which covers the three. Use 'project_config' for AGENTS.md/CLAUDE.md only. 'shared' is the project's memory on the server: it exists only when this folder is linked to a server project, and 'all' includes it then. The two project memories coexist — 'project' is this machine's, 'shared' is the one the web and every linked machine see."
                     }
                 },
                 "required": []
@@ -3072,7 +3079,7 @@ impl ToolType {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Absolute path to the memory file (as returned by memory_index)"
+                        "description": "The path or name memory_index returned: an absolute path for a note on this machine, or `shared:nota.md` for a note of the project's memory on the server."
                     },
                     "section": {
                         "type": "string",
@@ -3090,9 +3097,10 @@ impl ToolType {
                         "enum": [
                             "global",
                             "platform",
-                            "project"
+                            "project",
+                            "shared"
                         ],
-                        "description": "Memory scope. Three levels, each with one home on this machine: project (~/.blazer/workspaces/<project>/memory/) holds this project's notes and is never inside the repository, platform (~/.blazer/memory/platform/<surface>/) this instalment's preferences, global (~/.blazer/memory/) the notes that belong to every project. `project` is this project's memory: a server-managed session calls the same folder `workspace`, and both names keep working. Notes move between levels with the tools, not by hand: memory_index lists what is where, memory_read opens a note, memory_save writes it in the scope you want. The loader reads AGENTS.md/CLAUDE.md from the project root, ~/.blazer/ and <project_root>/.blazer/ on its own; those are instructions, not notes."
+                        "description": "Memory scope. Three levels, each with one home on this machine: project (~/.blazer/workspaces/<project>/memory/) holds this project's notes and is never inside the repository, platform (~/.blazer/memory/platform/<surface>/) this instalment's preferences, global (~/.blazer/memory/) the notes that belong to every project. `project` is this project's memory: a server-managed session calls the same folder `workspace`, and both names keep working. Notes move between levels with the tools, not by hand: memory_index lists what is where, memory_read opens a note, memory_save writes it in the scope you want. The loader reads AGENTS.md/CLAUDE.md from the project root, ~/.blazer/ and <project_root>/.blazer/ on its own; those are instructions, not notes. A fourth scope, 'shared', is the project's memory on the server and exists only when this folder is linked to a server project: it does not replace 'project', it extends it to the web and to every other linked machine, so a note that must be seen there goes to 'shared' and one that belongs to this machine stays in 'project'."
                     },
                     "path": {
                         "type": "string",
@@ -5089,8 +5097,11 @@ mod tests {
             .as_str()
             .expect("a path description");
 
-        // Decided 2026-01-12: the model sees three levels. The older local
-        // names are still accepted inside, and are not offered here.
+        // Decided 2026-01-12: the model sees three local levels. The older
+        // local names are still accepted inside, and are not offered here.
+        // DA6 (30-11) adds one more, last and apart: `shared` is the project's
+        // memory on the server, and the design asks the linked TUI to write
+        // there as well as read, so the schema has to let the model pick it.
         let values: Vec<&str> = schema["properties"]["scope"]["enum"]
             .as_array()
             .expect("the scope has an enum")
@@ -5099,8 +5110,9 @@ mod tests {
             .collect();
         assert_eq!(
             values,
-            vec!["global", "platform", "project"],
-            "the schema offers exactly the three levels"
+            vec!["global", "platform", "project", "shared"],
+            "the schema offers the three local levels and, after them, the \
+             project's memory on the server"
         );
 
         for needle in [
@@ -5114,6 +5126,8 @@ mod tests {
             "both names keep working",
             // And what it can do about notes that are in the wrong level.
             "memory_read",
+            // `shared` is not a fourth local folder: it only exists linked.
+            "linked to a server project",
         ] {
             assert!(scope.contains(needle), "scope text lacks {needle:?}: {scope}");
         }
@@ -5287,6 +5301,19 @@ mod tests {
             ToolType::from_name("youtube_transcript"),
             Some(ToolType::YoutubeInspect)
         );
+    }
+
+    #[test]
+    fn the_projects_knowledge_is_read_on_the_server_a_linked_client_asks_for_it() {
+        // DA6: a TUI linked to a project has the documents on the server, not
+        // on its disk, so these two travel the same way web_search does. The
+        // rule in AGENTS.md holds: they read server data, never the person's
+        // files.
+        assert!(ToolType::KnowledgeSearch.is_server_side());
+        assert!(ToolType::KnowledgeRead.is_server_side());
+        // And the tools that do touch this machine stay here.
+        assert!(!ToolType::ReadFile.is_server_side());
+        assert!(!ToolType::MemoryRead.is_server_side());
     }
 
     #[test]

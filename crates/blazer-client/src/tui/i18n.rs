@@ -359,6 +359,77 @@ mod tests {
         }
     }
 
+    // `/server link` names a project by its name AND its slug, and says where
+    // the folder's link file went. A key missing from one language is a raw
+    // `{missing: …}` in the message the person reads right after linking.
+    #[test]
+    fn link_command_keys_resolve_in_both_languages() {
+        for lang in [lang_es(), lang_en()] {
+            let bound = t(
+                &lang,
+                "link-bound-to",
+                &[("slug", &"simracing"), ("path", &"/home/x/.blazer/workspaces/x/link.toml")],
+            );
+            assert!(
+                !bound.starts_with("{missing") && bound.contains("simracing"),
+                "link-bound-to for {lang:?}: {bound}"
+            );
+            let line = t(
+                &lang,
+                "link-slug-line",
+                &[("name", &"Simracing"), ("slug", &"simracing"), ("mark", &"")],
+            );
+            assert!(
+                !line.starts_with("{missing") && line.contains("Simracing") && line.contains("simracing"),
+                "link-slug-line for {lang:?}: {line}"
+            );
+            let unknown = t(
+                &lang,
+                "link-unknown-project",
+                &[("slug", &"nada"), ("projects", &"blog, simracing")],
+            );
+            assert!(
+                !unknown.starts_with("{missing") && unknown.contains("blog, simracing"),
+                "link-unknown-project for {lang:?}: {unknown}"
+            );
+            for key in [
+                "link-unbound",
+                "link-no-projects",
+                "link-projects-available",
+                "link-slug-current-mark",
+                "link-usage",
+                "link-cleared",
+                "link-cleared-no-config",
+                "link-clear-failed",
+                "link-slug-invalid",
+                "link-bound-saved",
+                "link-saved-unchecked",
+                "link-bind-failed",
+                "link-list-failed",
+                "link-announce-failed",
+            ] {
+                // A superset of what any one message uses: Fluent ignores
+                // the arguments it is not asked for.
+                let msg = t(
+                    &lang,
+                    key,
+                    &[
+                        ("path", &"/tmp/link.toml"),
+                        ("error", &"boom"),
+                        ("slug", &"blog"),
+                        ("name", &"Blog"),
+                        ("projects", &"blog"),
+                        ("mark", &""),
+                    ],
+                );
+                assert!(
+                    !msg.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {msg}"
+                );
+            }
+        }
+    }
+
     // `/status` opens the session-detail modal: a missing description would
     // leave the command menu showing a raw key instead of what it does.
     #[test]

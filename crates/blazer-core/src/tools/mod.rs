@@ -1561,6 +1561,7 @@ impl ToolExecutor {
             });
         }
 
+        let remote_token = self.server_auth_token.lock().unwrap().clone();
         let result = match tool {
             // File operations
             ToolType::ReadFile => file::read_file(&args).await,
@@ -2145,14 +2146,18 @@ impl ToolExecutor {
             }
 
             // Memory tools
+            // The credential `/login` minted, handed to the one memory call
+            // that leaves this machine: the project's memory on the server.
+            // The `BLAZER_SERVER_TOKEN` environment variable is not set on a
+            // person's machine, and the first attempt at this read nothing.
             ToolType::MemoryIndex => {
-                memory::memory_index(&args, effective.as_deref()).await
+                memory::memory_index(&args, effective.as_deref(), remote_token.as_deref()).await
             }
             ToolType::MemoryRead => {
-                memory::memory_read(&args, effective.as_deref()).await
+                memory::memory_read(&args, effective.as_deref(), remote_token.as_deref()).await
             }
             ToolType::MemorySave => {
-                memory::memory_save(&args, effective.as_deref()).await
+                memory::memory_save(&args, effective.as_deref(), remote_token.as_deref()).await
             }
 
             // Skills tools

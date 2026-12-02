@@ -106,6 +106,154 @@ impl App {
         blazer_common::session_sync::push(base_url, &token, slug, bundle).await
     }
 
+    /// The projects that exist on the server, by name and slug — what
+    /// `/server link` offers and what a typed slug has to be one of.
+    ///
+    /// The list used to come from `session-sync/`, which only holds the slugs
+    /// somebody pushed sessions to: a project created in the web was not
+    /// there. `GET /api/projects` is the server's own list.
+    pub(super) async fn server_projects(
+        base_url: &str,
+    ) -> std::result::Result<Vec<crate::folder_link::ServerProject>, String> {
+        let lang = i18n::resolve_lang();
+        if Self::server_api_token().is_none() {
+            return Err(i18n::t_simple(&lang, "server-no-api-token").to_string());
+        }
+        let url = format!("{}/api/projects", base_url.trim_end_matches('/'));
+        let resp = Self::server_http_client()
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(i18n::t(
+                &lang,
+                "server-http-status",
+                &[("status", &status.as_u16().to_string())],
+            )
+            .to_string());
+        }
+        crate::folder_link::projects_from_api(&body)
+    }
+
+    /// Tell the server which folder this is, when it is linked to a project.
+    ///
+    /// The link itself lives on the folder (`link.toml`); the server keeps only
+    /// this list so the Proyecto tab can say «portatil · ~/proyectos/x». A
+    /// folder that is not linked announces nothing — there is no project to
+    /// announce it to.
+    pub(super) async fn announce_folder_link(&mut self) -> std::result::Result<(), String> {
+        let workspace_dir = Self::current_workspace_dir();
+        let legacy = self
+            .connection_snapshot
+            .sync_slug
+            .as_deref()
+            .map(str::to_string);
+        let Some(slug) = crate::folder_link::project_for(
+            &blazer_core::blazer_workspaces_dir(),
+            &workspace_dir,
+            legacy.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        if Self::server_api_token().is_none() {
+            return Err(i18n::t_simple(&i18n::resolve_lang(), "server-no-api-token").to_string());
+        }
+        let machine = blazer_common::client_identity::machine_name();
+        let machine = if machine.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            machine
+        };
+        let url = crate::folder_link::announce_url(&Self::resolved_server_url(), &slug);
+        let body = crate::folder_link::announce_body(&workspace_dir, &machine);
+        let resp = Self::server_http_client()
+            .post(&url)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16().to_string();
+            return Err(i18n::t(
+                &i18n::resolve_lang(),
+                "server-http-status",
+                &[("status", &status)],
+            )
+            .to_string());
+        }
+        Ok(())
+    }
+
+    /// The titles of the project's memory on the server, for the prompt block.
+    ///
+    /// Titles only: the block is an index, and the note itself is read with
+    /// `memory_read shared:<name>` when the model needs it. A folder that is
+    /// not linked, or a server that does not answer, leaves the list empty and
+    /// the prompt says nothing about a memory that is not there.
+    pub(super) async fn refresh_shared_memory_index(&mut self) {
+        self.shared_memory_entries.clear();
+        let workspace_dir = Self::current_workspace_dir();
+        let legacy = self
+            .connection_snapshot
+            .sync_slug
+            .as_deref()
+            .map(str::to_string);
+        let Some(slug) = crate::folder_link::project_for(
+            &blazer_core::blazer_workspaces_dir(),
+            &workspace_dir,
+            legacy.as_deref(),
+        ) else {
+            return;
+        };
+        let Some(token) = Self::server_api_token() else {
+            return;
+        };
+        let url = format!(
+            "{}/api/memory/project:{}",
+            Self::resolved_server_url().trim_end_matches('/'),
+            slug
+        );
+        let Ok(resp) = Self::server_http_client()
+            .get(&url)
+            .bearer_auth(&token)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        else {
+            return;
+        };
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            return;
+        };
+        self.shared_memory_entries = body
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let name = entry.get("name")?.as_str()?.trim();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        Some(blazer_common::agentsmd::RemoteMemoryEntry {
+                            scope: blazer_core::tools::memory::SHARED_SCOPE.to_string(),
+                            name: name.to_string(),
+                            title: entry
+                                .get("title")
+                                .and_then(|t| t.as_str())
+                                .map(str::to_string),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
     pub(super) async fn refresh_sync_folders(&mut self) {
         let url = Self::resolved_server_url();
         let token = match Self::server_api_token() {

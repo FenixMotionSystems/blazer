@@ -1676,12 +1676,15 @@ fn host_blocks(spec: &LaunchSpec) -> HostBlocks {
     );
     HostBlocks {
         system_prompt,
-        memory_prompt: memory.prompt(&spec.cwd, claude_memory_enabled(&spec.cwd)),
+        // No `shared` here: the server's project memory belongs to a TUI
+        // linked to a project (`/server link`), and a host agent has no such
+        // link yet (DA6 leaves it here on purpose).
+        memory_prompt: memory.prompt(&spec.cwd, claude_memory_enabled(&spec.cwd), &[]),
         // Only the memory section: a manifest is also what confines a
         // session's file tools, and a host agent keeps the whole machine, as
         // it always has.
         host_manifest: serde_json::json!({
-            "memory": memory.manifest_section(&spec.cwd),
+            "memory": memory.manifest_section(&spec.cwd, None),
         })
         .to_string(),
     }
@@ -6250,6 +6253,7 @@ mod tests {
                 "content": "# Desde el anfitrion\n\nGuardado sin pantalla.\n",
             }),
             Some(&blocks.host_manifest),
+            None,
         )
         .await
         .expect("memory_save global must work for a host agent");
