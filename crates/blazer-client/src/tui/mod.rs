@@ -4121,9 +4121,10 @@ mod memory_prompt_tests {
         std::fs::write(path, body).expect("write the note");
     }
 
-    /// `memory_read` opens files on this machine and nothing else, so a server
-    /// note named in the prompt is a file the model will try to open and fail
-    /// to. The block still has to index what it can open: hence both halves.
+    /// The block names a server note the way `memory_read` takes it
+    /// (`shared:nota.md`), never as an `/api/memory/...` URL no tool could
+    /// open (DA6). With no link there is no server note to name, and the
+    /// notes of this machine still have to reach the model: hence both halves.
     #[test]
     fn the_memory_block_never_names_a_server_note_the_tool_cannot_open() {
         let home = crate::tui::test_env::HomeGuard::new();
