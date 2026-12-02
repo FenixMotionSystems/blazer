@@ -914,6 +914,18 @@ pub struct BackendManager {
 
 impl BackendManager {
     pub fn new(config: &Config) -> Result<Self> {
+        Self::new_with_routes_path(config, blazer_common::llm::writable_routes_path())
+    }
+
+    /// [`BackendManager::new`] over an explicit `routes.json`.
+    ///
+    /// A manager reads the routes store once, at construction. Passing the file
+    /// instead of letting it be resolved from the environment is what lets a
+    /// test state own its store: `BLAZER_ROUTES_FILE` is one variable for the
+    /// whole process, so two tests that set it take turns by luck, and a test
+    /// that sets none reads whatever the person's `~/.blazer` happens to hold
+    /// (02-12).
+    pub fn new_with_routes_path(config: &Config, routes_path: Option<PathBuf>) -> Result<Self> {
         let mut providers = BTreeMap::new();
         let mut configured_provider_ids = config.providers.keys().cloned().collect::<HashSet<_>>();
         if let Some(path) = blazer_common::llm::writable_providers_path() {
@@ -951,9 +963,6 @@ impl BackendManager {
         if providers.is_empty() {
             return Err(anyhow!("no backend providers configured"));
         }
-
-        // Derive the routes.json path (beside providers.json).
-        let routes_path = blazer_common::llm::writable_routes_path();
 
         // Load persisted routes; the store overrides read-only config defaults.
         let stored_routes = routes_path

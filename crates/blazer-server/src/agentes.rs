@@ -2728,7 +2728,14 @@ mod tests {
             .insert("default".into(), crate::config::LlmConfig::default());
         let config = std::sync::Arc::new(config);
 
-        let backend = std::sync::Arc::new(crate::backend::BackendManager::new(&config).unwrap());
+        // The state's own routes store: the manager must not read the
+        // environment's `BLAZER_ROUTES_FILE` (a variable for the whole process,
+        // so siblings race over it) nor the person's `~/.blazer/routes.json`.
+        let routes_path = worktrees_dir.join("routes.json");
+        let backend = std::sync::Arc::new(
+            crate::backend::BackendManager::new_with_routes_path(&config, Some(routes_path))
+                .unwrap(),
+        );
 
         crate::AppState {
             config: config.clone(),
@@ -3317,6 +3324,41 @@ mod tests {
             .map(|d| d.flatten().collect())
             .unwrap_or_default();
         assert!(leftovers.is_empty(), "found: {leftovers:?}");
+    }
+
+    /// The state's manager reads the `routes.json` the state was given.
+    ///
+    /// The vision test above was the first to notice: its manager resolved the
+    /// person's own `~/.blazer/routes.json` — a file an old test left behind
+    /// naming a provider that no longer existed — and the upload came back
+    /// `convert-failed` instead of `no-vision` (02-12). Whether it did depended
+    /// on which sibling test had `BLAZER_ROUTES_FILE` up at that moment: one
+    /// variable for the whole process, so they take turns by luck.
+    ///
+    /// The state's own file names a catalogue provider, which no other test
+    /// writes and which no `~/.blazer` holds: seeing it as the default is proof
+    /// this manager read the file it was handed.
+    #[tokio::test]
+    async fn a_test_state_reads_the_routes_file_it_was_given() {
+        let worktrees = tempdir().unwrap();
+        std::fs::write(
+            worktrees.path().join("routes.json"),
+            r#"{"default_provider_id":"deepseek"}"#,
+        )
+        .unwrap();
+
+        let state = test_state_with_worktrees_dir(worktrees.path());
+
+        let default_provider_id = state
+            .backend
+            .snapshot()
+            .await
+            .expect("a state that reads its own routes file resolves its routes")
+            .default_provider_id;
+        assert_eq!(
+            default_provider_id, "deepseek",
+            "the state's own routes file is the one the manager reads"
+        );
     }
 
     #[test]
