@@ -30,7 +30,13 @@ web search and fetch, YouTube, storage, contacts, GitHub, Figma and mail.
 
 The list is `ToolType::is_server_side()` in `crates/blazer-common/src/tools.rs`, and the server refuses anything outside it. This is deliberate: the credentials stay on the server, every client gets the same integrations, and the server offers something a lone TUI does not.
 
-These tools never touch the user's files or run commands on the user's machine. If a change makes the server read, write or execute something on behalf of a TUI session outside that list, the change is wrong.
+**Plus the connectors the server declares its own.** An MCP server configured on the server — a Docker of its own, the mail, the bot — keeps its keys and its address there, and has nothing on the person's machine to reach it. A TUI in server mode therefore reaches it the same way, with `mcp_call` through `POST /api/tools/execute`, and only when the named server is one the server has in its `mcp.json`; a name the server does not know is refused exactly as before. The exception is about *where a connector lives*, not about what it may do:
+
+- **Two connectors, one name: the local one wins.** The TUI's own manager answers first, and the notice says which one it used.
+- **The permissions of the 42 lot are unchanged.** The card's `always_ask`, the tool's annotations and the person's rules decide whether there is a question, and the TUI is what asks it: nothing leaves the machine without the person's yes, the same as for any other `mcp_call`.
+- **A connector that needs your files or your shell is local**, by definition. What a server connector may do is what its own service does.
+
+These tools never touch the user's files or run commands on the user's machine. If a change makes the server read, write or execute something on behalf of a TUI session outside that list and the connectors it declares its own, the change is wrong.
 
 ### What follows from the rule
 
