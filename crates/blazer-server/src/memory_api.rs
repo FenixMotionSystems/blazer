@@ -47,13 +47,18 @@ fn scope_dir_in(
         "workspace" => Ok(workspace_memory_dir(base_dir)),
         "platform" => Ok(platform_memory_dir(base_dir, platform)),
         "global" => Ok(global_memory_dir(base_dir)),
-        // `project:<slug>` — one project's own memory, beside its assets and
+        // `project:<slug>` — one project's memory, beside its assets and
         // `.blazer/` rather than loose in the project root. This endpoint always
         // read `<project>/memory/`; what changed is that the agent's memory tool
         // now writes there too, so the two finally name the same directory.
+        //
+        // And it follows the project's `.bound-to` marker (DA5): a project whose
+        // memory is shared with another reads and writes the owner's files, as
+        // its agents already did. The panel used to show an empty folder.
         other => match other.strip_prefix("project:") {
             Some(slug) if crate::sync::is_safe_slug(slug) => {
-                Ok(base_dir.join("projects").join(slug).join("memory"))
+                let projects = base_dir.join("projects");
+                Ok(crate::agentes::resolve_project_memory_dir_in(&projects, slug))
             }
             _ => Err(StatusCode::NOT_FOUND),
         },
@@ -342,6 +347,49 @@ mod tests {
         assert!(scope_dir_in(base, "web", "project:../../etc").is_err());
         assert!(scope_dir_in(base, "web", "project:").is_err());
         assert!(scope_dir_in(base, "web", "project").is_err());
+    }
+
+    #[test]
+    fn a_bound_project_scope_reads_and_writes_the_owners_files() {
+        // The panel's project scope named `<project>/memory` even when the
+        // project had a `.bound-to` marker, so Ajustes › Memoria showed an
+        // empty folder for a project whose notes live in another one.
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join("projects");
+        std::fs::create_dir_all(projects.join("owner").join("memory")).unwrap();
+        std::fs::create_dir_all(projects.join("bound").join("memory")).unwrap();
+        std::fs::write(
+            projects.join("bound").join("memory").join(".bound-to"),
+            "owner",
+        )
+        .unwrap();
+
+        assert_eq!(
+            scope_dir_in(tmp.path(), "web", "project:bound").unwrap(),
+            projects.join("owner").join("memory")
+        );
+        // The owner is unchanged.
+        assert_eq!(
+            scope_dir_in(tmp.path(), "web", "project:owner").unwrap(),
+            projects.join("owner").join("memory")
+        );
+    }
+
+    #[test]
+    fn a_bad_binding_marker_falls_back_to_the_projects_own_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join("projects");
+        std::fs::create_dir_all(projects.join("victim").join("memory")).unwrap();
+        std::fs::write(
+            projects.join("victim").join("memory").join(".bound-to"),
+            "../../escape",
+        )
+        .unwrap();
+
+        assert_eq!(
+            scope_dir_in(tmp.path(), "web", "project:victim").unwrap(),
+            projects.join("victim").join("memory")
+        );
     }
 
     #[test]
