@@ -4,9 +4,10 @@
 # `~/.blazer/client.toml` for a global default. The nearest
 # `blazer-client.toml` walking up from the working directory wins.
 #
-# Every key below is one the TUI actually reads. Unknown keys are preserved on
-# write but do nothing — so if a setting you expect is not here, it does not
-# exist yet rather than being undocumented.
+# Every key below is one Blazer actually reads (the TUI, or the agent host that
+# `blazer agents serve` starts). Unknown keys are preserved on write but do
+# nothing — so if a setting you expect is not here, it does not exist yet rather
+# than being undocumented.
 
 [connection]
 # `direct`  = the TUI embeds the core and talks to the provider itself
@@ -80,6 +81,17 @@ theme = "default"
 # [workloads.server.vision]
 # provider = "p100-local"
 # model = "qwen3-vl-8b"
+
+# ─── agents on this machine ─────────────────────────────────────────────────
+# How many agents of ONE provider may run at the same time; the rest wait in
+# the queue, never a refusal. Absent means no ceiling, which is what the host
+# did before. Precedence, highest first: the environment
+# (BLAZER_AGENT_PROVIDER_LIMITS=local=1,mistral=2), this table, and — for a
+# local provider nobody capped — what the server itself announces in `/props`
+# (`total_slots`, llama.cpp's `--parallel`).
+# [agent_limits]
+# local = 1
+# mistral = 2
 
 # ─── things that are NOT configured here ────────────────────────────────────
 # Tool permissions (deny / ask / allow rules) live in
