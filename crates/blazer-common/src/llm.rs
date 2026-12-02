@@ -3907,18 +3907,28 @@ impl LlmProvider for OpenAiCompatClient {
                     let mut body = serde_json::to_value(&request)
                         .map_err(|e| format!("request serialization error: {e}"))?;
                     splice_media_parts(&mut body, &media_parts);
-                    crate::reasoning::apply_reasoning(
-                        &mut body,
-                        reasoning_style,
-                        reasoning_effort.as_deref(),
-                        &reasoning_caps,
-                        max_tokens,
-                    );
-                    crate::reasoning::say_none_if_catalogue_vouches(
-                        &mut body,
-                        reasoning_style,
-                        catalog_lists_none,
-                    );
+                    if blazer_relay {
+                        // The relay translates the level against the real
+                        // endpoint's own capabilities; this client has none to
+                        // translate with, so it must not swallow the word.
+                        crate::reasoning::forward_effort_to_relay(
+                            &mut body,
+                            reasoning_effort.as_deref(),
+                        );
+                    } else {
+                        crate::reasoning::apply_reasoning(
+                            &mut body,
+                            reasoning_style,
+                            reasoning_effort.as_deref(),
+                            &reasoning_caps,
+                            max_tokens,
+                        );
+                        crate::reasoning::say_none_if_catalogue_vouches(
+                            &mut body,
+                            reasoning_style,
+                            catalog_lists_none,
+                        );
+                    }
                     crate::reasoning::drop_fields_the_endpoint_rejects(&mut body, &endpoint_base);
                     body["stream_options"] = serde_json::json!({"include_usage": true});
                     if let Some(top_p) = top_p {
@@ -7363,6 +7373,59 @@ mod native_tool_tests {
             unreachable!("just matched it");
         };
         assert_eq!(tokens_evaluated, 27391);
+    }
+
+    /// 21-11: the person set «Desactivado» on a profile and the model thought
+    /// for 28 657 characters until it ran out of output. The TUI was in server
+    /// mode: it translated the level itself, with no `/props` to translate
+    /// against, so the OpenAI style turned `none` into «send nothing» and the
+    /// relay never heard the word. The level has to travel untranslated; the
+    /// relay is the side that knows the endpoint.
+    #[tokio::test]
+    async fn a_relay_request_carries_the_effort_level_untranslated() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let mut config = test_config(base_url);
+        config.blazer_relay = true;
+        let client = OpenAiCompatClient::new(config);
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hola")],
+            reasoning_effort: Some("none".into()),
+            ..Default::default()
+        };
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        let body = server.await.expect("the server captured the request");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+
+        assert_eq!(
+            parsed["reasoning_effort"],
+            serde_json::json!("none"),
+            "the relay has to hear «off» to turn thinking off: {body}"
+        );
+    }
+
+    /// The other half of the same rule: with no level set, the relay's own
+    /// default applies, so the key must not travel at all.
+    #[tokio::test]
+    async fn a_relay_request_with_no_effort_asks_for_nothing() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let mut config = test_config(base_url);
+        config.blazer_relay = true;
+        let client = OpenAiCompatClient::new(config);
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hola")],
+            reasoning_effort: Some("auto".into()),
+            ..Default::default()
+        };
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        let body = server.await.expect("the server captured the request");
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("a JSON body");
+
+        assert!(
+            parsed.get("reasoning_effort").is_none(),
+            "«auto» is not an instruction: {body}"
+        );
     }
 
     /// The other side of the same coin: a provider that says nothing about the

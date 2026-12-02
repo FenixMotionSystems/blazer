@@ -368,6 +368,31 @@ pub fn say_none_if_catalogue_vouches(body: &mut Value, style: ReasoningStyle, vo
     }
 }
 
+/// Forward the abstract effort to a `blazer-server` relay, untranslated.
+///
+/// The relay — not this client — is the one that can ask the real endpoint what
+/// it understands, because it is the one holding its config: it reads
+/// `reasoning_effort` off the request and hands it to the provider client,
+/// which translates it against `/props` (llama.cpp's
+/// `enable_thinking=false`, DeepSeek's `thinking`, GPT-5's own `none`…).
+///
+/// Translating here instead was the 21-11 bug: the TUI in server mode had no
+/// `/props` to read, so its style was the OpenAI one, which turns `none` into
+/// «send nothing» — and the server never heard the word at all. The person
+/// asked for «Desactivado», the model thought for 28 657 characters, and the
+/// answer stopped on `finish_reason: length`.
+///
+/// `none` travels like any other level; leaving it out is what does not.
+pub fn forward_effort_to_relay(body: &mut Value, effort: Option<&str>) {
+    let level = match effort.map(str::trim) {
+        // "Unset" and "let it decide" are not instructions: the relay's own
+        // default (the provider config) applies.
+        None | Some("") | Some("auto") | Some("default") => return,
+        Some(level) => level,
+    };
+    body["reasoning_effort"] = json!(level);
+}
+
 /// Whether this endpoint answers a field it does not know with a 422.
 ///
 /// Mistral does (`extra_forbidden`), and its own trace travels back inside

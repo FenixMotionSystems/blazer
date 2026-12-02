@@ -1404,6 +1404,23 @@ mod tests {
     use blazer_common::llm::NativeToolCall;
     use std::sync::atomic::AtomicUsize;
 
+    /// The other end of the 21-11 chain: the TUI now sends the level it was
+    /// asked for, and the relay hands it to the provider client, which
+    /// translates it against the real endpoint's `/props`
+    /// (`apply_reasoning`, tested where it lives).
+    #[test]
+    fn the_relay_reads_the_effort_level_the_client_sent() {
+        let mut extra = blazer_common::provider_options::JsonMap::new();
+        extra.insert("reasoning_effort".into(), serde_json::json!("none"));
+        assert_eq!(effort_from_request_extra(&extra), Some("none".to_string()));
+
+        // Nothing said, or a blank, is not an instruction.
+        let mut empty = blazer_common::provider_options::JsonMap::new();
+        assert_eq!(effort_from_request_extra(&empty), None);
+        empty.insert("reasoning_effort".into(), serde_json::json!("  "));
+        assert_eq!(effort_from_request_extra(&empty), None);
+    }
+
     /// A provider that never stops talking: it keeps emitting tokens until its
     /// cancel token fires. The shape of a local model filling its slot.
     #[derive(Default)]
