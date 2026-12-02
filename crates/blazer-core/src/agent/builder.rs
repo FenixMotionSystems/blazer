@@ -768,6 +768,20 @@ impl AgentBuilder {
             resolved_generation,
             tool_mode,
         } = self;
+        // A profile that names its MCP connectors sees those and no others
+        // (lote 4 of the 01-12 design, task 5). Wrapped here, once, so every
+        // way of asking — the prompt's guides, `tool_search`, the turn's
+        // notice and a call — answers the same list. A profile that names
+        // none keeps the executor it was given, exactly as before.
+        let mcp_executor = match (agent_definition.as_ref(), mcp_executor) {
+            (Some(definition), Some(inner)) if !definition.mcp.is_empty() => {
+                Some(Arc::new(super::ScopedMcpExecutor::new(
+                    inner,
+                    definition.mcp.clone(),
+                )) as Arc<dyn super::McpToolExecutor>)
+            }
+            (_, only) => only,
+        };
         let main_provider =
             main_provider.ok_or_else(|| anyhow::anyhow!("main_provider is required"))?;
 
@@ -1799,6 +1813,47 @@ mod tests {
         }
     }
 
+    /// An MCP estate with two connectors, enough to see which ones an agent
+    /// was given.
+    struct FakeMcpEstate;
+
+    #[async_trait::async_trait]
+    impl crate::agent::McpToolExecutor for FakeMcpEstate {
+        async fn call_mcp_tool(
+            &self,
+            server: &str,
+            tool: &str,
+            _arguments: serde_json::Value,
+        ) -> anyhow::Result<String> {
+            Ok(format!("{server}/{tool}"))
+        }
+
+        fn live_mcp_tools(&self) -> Option<Vec<crate::tools::search::McpToolEntry>> {
+            [("kicad", "open_board"), ("correo", "mail_read")]
+                .into_iter()
+                .map(|(server, tool)| crate::tools::search::McpToolEntry {
+                    server_name: server.to_string(),
+                    tool_name: tool.to_string(),
+                    description: format!("{tool} of {server}"),
+                    input_schema: serde_json::json!({"type": "object"}),
+                    annotations: Default::default(),
+                })
+                .collect::<Vec<_>>()
+                .into()
+        }
+
+        fn live_mcp_instructions(&self) -> Option<Vec<(String, String)>> {
+            Some(vec![
+                ("kicad".to_string(), "Mira primero la versión.".to_string()),
+                ("correo".to_string(), "Busca la cuenta primero.".to_string()),
+            ])
+        }
+
+        fn knows_mcp_server(&self, name: &str) -> bool {
+            matches!(name, "kicad" | "correo")
+        }
+    }
+
     // A conversation that starts with a server connected carries that server's
     // `instructions` from the first turn, the way a native connector's guide
     // does.
@@ -1824,6 +1879,48 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("los ids son `acc-1`"), "{prompt}");
+    }
+
+    // Design of 01-12, lote 4 task 5: the `mcp` field of a profile decides
+    // which connectors that agent sees, whichever way it asks. A profile that
+    // names none is the agent of before, with everything the machine has.
+    #[tokio::test]
+    async fn a_profile_that_names_its_connectors_sees_only_those() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut definition = crate::agent::builtin_agent_definition("explore").expect("builtin");
+        definition.mcp = vec!["kicad".to_string()];
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("mcp-profile-scope".into())
+            .agent_definition(definition)
+            .mcp_executor(Arc::new(FakeMcpEstate))
+            .build(event_tx)
+            .expect("agent builds");
+        let executor = agent
+            .mcp_executor
+            .as_ref()
+            .expect("the profile keeps its MCP executor");
+        let servers: Vec<String> = executor
+            .live_mcp_tools()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.server_name)
+            .collect();
+        assert_eq!(servers, vec!["kicad"], "only the named connector is seen");
+        let refused = executor
+            .call_mcp_tool("correo", "mail_read", serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("profile"), "{refused}");
+        // The prompt only carries the guide of the connector the profile names.
+        let prompt = agent.combined_system_prompt();
+        assert!(prompt.contains("<mcp_instructions server=\"kicad\">"), "{prompt}");
+        assert!(!prompt.contains("Busca la cuenta primero."), "{prompt}");
     }
 
     /// Build an agent whose session already has one plan on disk, and return
