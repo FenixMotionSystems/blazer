@@ -123,6 +123,9 @@ impl Store {
         }
     }
 
+    /// Test-only shortcut of [`Store::create_with_scope`]: the HTTP API always
+    /// passes a scope, so nothing else calls it.
+    #[cfg(test)]
     pub fn create(
         &self,
         name: Option<String>,
@@ -322,6 +325,10 @@ impl Store {
     /// Promote an ephemeral workspace to persistent: it stops being garbage-
     /// collected and (optionally) gets a friendly name. This is the mechanic
     /// behind "this throwaway workspace turned out useful — keep it".
+    ///
+    /// Test-only shortcut of [`Store::promote_with_scope`]: the HTTP API always
+    /// passes a scope, so nothing else calls it.
+    #[cfg(test)]
     pub fn promote(&self, id: &str, name: Option<String>) -> Result<WorkspaceMeta> {
         self.promote_with_scope(id, name, None)
     }

@@ -80,8 +80,12 @@ fn enrich_provider_metadata(config: &mut LlmConfig, entry: Option<DirectProvider
 }
 
 /// Both gap-fill passes over models.dev: the provider's own entry first, then
-/// each model's origin elsewhere. Runs at load and again after «Refrescar»,
-/// because a refresh can bring models the first pass never saw.
+/// each model's origin elsewhere.
+///
+/// Test-only: the two production paths (load and «Refrescar») build the origin
+/// index once and call [`fill_metadata_gaps_indexed`], so they never rebuild it
+/// per provider.
+#[cfg(test)]
 fn fill_metadata_gaps(
     provider_id: &str,
     config: &mut LlmConfig,

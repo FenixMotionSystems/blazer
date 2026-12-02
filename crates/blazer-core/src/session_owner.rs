@@ -42,6 +42,9 @@ pub struct SessionOwnerLock {
 
 #[derive(Debug)]
 struct SessionOwnerEntry {
+    /// Never read: this handle is here for the OS lock it holds. Dropping it
+    /// would release a session this process still owns, so the field stays.
+    #[allow(dead_code)]
     file: File,
     path: PathBuf,
 }

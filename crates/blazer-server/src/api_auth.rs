@@ -207,7 +207,7 @@ mod tests {
 
     #[tokio::test]
     async fn ws_token_accepts_valid_jwt_rejects_garbage() {
-        let mut s = store_with_admin();
+        let s = store_with_admin();
         let (jwt, _) = s.login("admin", "longenoughpw").unwrap();
         let accounts: Accounts = Arc::new(RwLock::new(s));
         assert!(ws_token_is_valid(&accounts, Some(&jwt)).await);

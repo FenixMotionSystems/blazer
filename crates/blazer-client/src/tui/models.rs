@@ -66,6 +66,10 @@ pub struct BlazerServerTomlAgent {
 }
 
 #[derive(Deserialize)]
+// Mirror of the server's payload. Not every field is read by the TUI yet;
+// they stay so the shape of the payload is documented here and nothing has
+// to be guessed at when a view starts asking for one.
+#[allow(dead_code)]
 pub struct BlazerServerTomlLlm {
     pub provider: Option<String>,
     pub base_url: Option<String>,
@@ -389,6 +393,10 @@ impl ServerBackendProviderView {
 /// server's `BackendRouteView`, minus fields the TUI has no use for yet).
 #[derive(Clone, Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
+// Mirror of the server's payload. Not every field is read by the TUI yet;
+// they stay so the shape of the payload is documented here and nothing has
+// to be guessed at when a view starts asking for one.
+#[allow(dead_code)]
 pub struct ServerBackendRouteView {
     #[serde(default)]
     pub route: String,
@@ -406,6 +414,10 @@ pub struct ServerBackendRouteView {
 /// is optional so payloads from older servers keep deserializing.
 #[derive(Clone, Deserialize, Debug, Default)]
 #[serde(rename_all = "camelCase")]
+// Mirror of the server's payload. Not every field is read by the TUI yet;
+// they stay so the shape of the payload is documented here and nothing has
+// to be guessed at when a view starts asking for one.
+#[allow(dead_code)]
 pub struct ServerBackendRoutesView {
     #[serde(default)]
     pub agent: Option<ServerBackendRouteView>,
@@ -430,6 +442,10 @@ pub struct ServerBackendRoutesView {
 
 #[derive(Clone, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+// Mirror of the server's payload. Not every field is read by the TUI yet;
+// they stay so the shape of the payload is documented here and nothing has
+// to be guessed at when a view starts asking for one.
+#[allow(dead_code)]
 pub struct ServerBackendStateView {
     pub active_provider_id: String,
     pub active_provider_label: String,
@@ -484,6 +500,10 @@ pub struct ServerBackendStateView {
 /// One provider's llama-server slots: who is where, and who waits.
 #[derive(Clone, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+// Mirror of the server's payload. Not every field is read by the TUI yet;
+// they stay so the shape of the payload is documented here and nothing has
+// to be guessed at when a view starts asking for one.
+#[allow(dead_code)]
 pub struct ServerLocalSlotsView {
     pub provider_id: String,
     #[serde(default)]
@@ -506,6 +526,10 @@ pub struct ServerLocalSlotsView {
 
 #[derive(Clone, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
+// Mirror of the server's payload. Not every field is read by the TUI yet;
+// they stay so the shape of the payload is documented here and nothing has
+// to be guessed at when a view starts asking for one.
+#[allow(dead_code)]
 pub struct ServerLocalSlotView {
     pub slot: u32,
     #[serde(default)]

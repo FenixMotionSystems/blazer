@@ -576,6 +576,8 @@ pub fn version_number() -> &'static str {
 /// The version leads because that is what rises publicly, tag by tag; the
 /// commit is the debug detail that takes you straight to the code, and nothing
 /// more goes in. Pure so the shape is tested; `build.rs` supplies the hash.
+/// Test-only: `version_text` builds the same line itself, one field per line.
+#[cfg(test)]
 fn format_build_id(version: &str, hash: Option<&str>) -> String {
     match commit_hash(hash) {
         Some(hash) => format!("{version} ({hash})"),
@@ -586,11 +588,6 @@ fn format_build_id(version: &str, hash: Option<&str>) -> String {
 /// The commit this build came from, or `None` when there was no git to ask.
 fn commit_hash(hash: Option<&str>) -> Option<&str> {
     hash.map(str::trim).filter(|value| !value.is_empty())
-}
-
-/// This build, as `build.rs` recorded it.
-pub fn build_id() -> String {
-    format_build_id(version_number(), option_env!("BLAZER_GIT_SHA"))
 }
 
 /// `blazer help`.

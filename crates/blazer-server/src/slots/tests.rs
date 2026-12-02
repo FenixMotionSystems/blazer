@@ -388,7 +388,8 @@ async fn a_third_conversation_waits_while_both_slots_work() {
         .acquire(Some("conv-a"), CallKind::Session, &CancellationToken::new())
         .await
         .unwrap();
-    let b = scheduler
+    // Held, never read: slot 1 must stay taken until the end of the test.
+    let _b = scheduler
         .acquire(Some("conv-b"), CallKind::Session, &CancellationToken::new())
         .await
         .unwrap();

@@ -1236,7 +1236,7 @@ mod tests {
             model: Some("deepseek-viejo".into()),
             ..Default::default()
         };
-        let mut m = AgentNewModal::new_for_edit(
+        let m = AgentNewModal::new_for_edit(
             vec!["plan".into()],
             vec!["opencode-go".into()],
             vec![(

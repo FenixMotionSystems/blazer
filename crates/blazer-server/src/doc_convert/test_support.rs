@@ -7,7 +7,6 @@
 //! `BLAZER_OCR_FULL_URL`), so what the fake sees is exactly what glmocr would
 //! see: one staged chunk at a time, never the whole document.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;

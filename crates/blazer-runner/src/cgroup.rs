@@ -220,6 +220,7 @@ impl RunCgroup {
     }
 
     /// The run's own folder in cgroupfs. Tests read the caps back from it.
+    #[cfg(test)]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -263,6 +264,7 @@ fn counter(path: &Path, name: &str) -> u64 {
 /// Tests use it to skip with a loud line instead of asserting on a cap that
 /// never existed. It creates and removes a real probe cgroup, because
 /// "the folder exists" is not the same as "the controller is here".
+#[cfg(test)]
 pub fn available() -> bool {
     candidate_roots().iter().any(|base| prepare_base(base))
 }

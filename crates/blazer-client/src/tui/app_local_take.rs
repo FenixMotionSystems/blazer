@@ -28,7 +28,7 @@ const LOCAL_TAKE_POLL: std::time::Duration = std::time::Duration::from_millis(25
 
 /// A `/take` this window asked for and has not won yet.
 #[derive(Debug, Clone)]
-pub(super) struct PendingLocalTake {
+pub(crate) struct PendingLocalTake {
     pub key: String,
     pub asked_at: std::time::Instant,
 }
@@ -36,7 +36,7 @@ pub(super) struct PendingLocalTake {
 /// The state of the local hand-over. One window can only be in one of the two
 /// roles at a time: it asked (waiting to win) or it owns (waiting to answer).
 #[derive(Debug, Default)]
-pub(super) struct LocalTake {
+pub(crate) struct LocalTake {
     pub pending: Option<PendingLocalTake>,
     last_poll: Option<std::time::Instant>,
 }

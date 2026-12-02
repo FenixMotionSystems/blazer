@@ -26,6 +26,12 @@ pub enum ToastKind {
     Warning,
     Error,
     /// Stays until dismissed. For things that must not scroll past unseen.
+    ///
+    /// Nothing in the product raises one yet — only the tests build a
+    /// `Critical` toast — but the icon, the colour, the "never expires" rule and
+    /// `is_persistent` all branch on it, so the kind has to exist before the
+    /// notice that needs it.
+    #[allow(dead_code)]
     Critical,
 }
 
@@ -170,6 +176,9 @@ impl Toasts {
         true
     }
 
+    /// Test-only: Esc reaches `dismiss_newest`; a toast that wants a specific
+    /// one gone does not exist yet.
+    #[cfg(test)]
     pub fn dismiss(&mut self, id: u64) {
         self.items.retain(|toast| toast.id != id);
     }

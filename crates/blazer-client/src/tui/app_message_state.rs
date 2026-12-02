@@ -43,6 +43,8 @@ impl App {
     }
 
     /// Empty the queue, taking its reminders out of the boxes they wait in.
+    /// Test-only: nothing empties the queue wholesale in the product.
+    #[cfg(test)]
     pub(super) fn clear_command_queue(&mut self) {
         for id in self.command_queue.reminder_ids() {
             self.withdraw_reminder(&id);

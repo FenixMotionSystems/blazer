@@ -1159,7 +1159,7 @@ mod tests {
         use axum::http::header::AUTHORIZATION;
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let mut state = crate::project_root_tests::test_state_with_worktrees_dir(dir.path());
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(dir.path());
         state
             .accounts
             .write()
@@ -1222,7 +1222,7 @@ mod tests {
         use axum::http::header::AUTHORIZATION;
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let mut test_state = crate::project_root_tests::test_state_with_worktrees_dir(dir.path());
+        let test_state = crate::project_root_tests::test_state_with_worktrees_dir(dir.path());
         test_state
             .accounts
             .write()

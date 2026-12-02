@@ -862,7 +862,6 @@ pub(crate) fn effective_image_limits(
 /// What the last emergency compaction of a session achieved.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EmergencyOutcome {
-    pub messages_before: usize,
     pub messages_after: usize,
 }
 
@@ -896,7 +895,6 @@ pub(crate) fn record_emergency_outcome(session_id: &str, before: usize, after: u
             outcomes.insert(
                 session_id.to_string(),
                 EmergencyOutcome {
-                    messages_before: before,
                     messages_after: after,
                 },
             );
@@ -9455,7 +9453,7 @@ mod host_reminder_tests {
             |note| note.contains("deploy-server")
                 && note.contains("saved ONLY when the person presses Yes")
         ));
-        let mut later = build();
+        let later = build();
         assert!(
             !later
                 .pending_system_reminders

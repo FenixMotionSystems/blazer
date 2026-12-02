@@ -76,10 +76,6 @@ impl App {
         }
     }
 
-    fn help_resolve(&self, key: &str) -> String {
-        crate::tui::i18n::t_simple(&self.lang, key).to_string()
-    }
-
     pub(super) fn open_help_modal(&mut self) {
         let all = crate::tui::modals::help_entries();
         let mut modal = crate::tui::modals::HelpModal {
@@ -99,6 +95,9 @@ impl App {
         self.modal_scroll = 0;
     }
 
+    /// Test-only: the detail panel is opened and closed through
+    /// `open_help_detail`/`close_help_detail`, and the tests ask what it did.
+    #[cfg(test)]
     pub(super) fn help_detail_open(&self) -> bool {
         matches!(&self.modal, Some(crate::tui::modals::AppModal::Help(m)) if m.detail_open)
     }

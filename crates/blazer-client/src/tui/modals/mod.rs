@@ -64,7 +64,6 @@ pub struct ThemePickerModal {
     pub filter: String,
     pub regex_error: Option<String>,
     pub selected: usize,
-    pub scroll: usize,
     pub original_theme_name: String,
 }
 
@@ -973,6 +972,9 @@ impl TaskModelsModal {
     }
 
     /// The selected provider id for the highlighted row.
+    /// Test-only: the modal's own code asks `provider_for`, and nothing else
+    /// wants the highlighted row's provider by name.
+    #[cfg(test)]
     pub fn selected_provider(&self) -> Option<String> {
         self.provider_for(self.selected)
     }
@@ -1061,6 +1063,8 @@ impl TaskModelsModal {
     }
 
     /// The chosen model for the highlighted row.
+    /// Test-only: the picker fills the row from `selected_model_for`.
+    #[cfg(test)]
     pub fn selected_model(&self) -> Option<String> {
         self.selected_model_for(self.selected)
     }
@@ -2417,6 +2421,9 @@ pub struct ProviderCustomModal {
 }
 
 impl ProviderCustomModal {
+    /// Test-only: the product always says whether the env variable is allowed,
+    /// through `with_env`.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::with_env(true)
     }
@@ -4464,7 +4471,6 @@ mod rewind_modal_tests {
             index: 3,
             role: blazer_common::MessageRole::User,
             text: "vuelve aquí\ncon más texto".to_string(),
-            timestamp: 200,
         };
         let modal = RewindPickerModal {
             entries: vec![entry.clone()],

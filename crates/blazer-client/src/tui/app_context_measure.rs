@@ -11,7 +11,7 @@ use super::*;
 /// one. `refused` is set when the provider has no tokenizer endpoint, so this
 /// session stops asking and the breakdown keeps saying "estimated".
 #[derive(Default)]
-pub(super) struct PromptMeasure {
+pub(crate) struct PromptMeasure {
     tokens: Option<u64>,
     corpus_len: Option<usize>,
     refused: bool,

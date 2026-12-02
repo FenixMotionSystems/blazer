@@ -611,11 +611,6 @@ impl RepeatGuard {
         Some(std::mem::take(&mut self.worst_output_label))
     }
 
-    /// The most times any one result has come back.
-    pub(super) fn worst_output_repeat(&self) -> u32 {
-        self.worst_output_repeat
-    }
-
     /// A person said something, so the streak no longer means what it meant.
     pub(super) fn user_spoke(&mut self) {
         self.signature = None;

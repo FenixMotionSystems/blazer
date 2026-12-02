@@ -395,9 +395,6 @@ mod theme_toml_tests {
         // A user theme with the same name as a shipped one must WIN.
         let dir = std::env::temp_dir().join(format!("blazer-theme-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let custom = Theme::default();
-        let mut custom_bg = custom;
-        custom_bg.bg = Color::Rgb(1, 2, 3);
         let toml_src = "[base]\nbg = \"#010203\"\n";
         std::fs::write(dir.join("default.toml"), toml_src).unwrap();
         std::fs::write(dir.join("mi-tema.toml"), toml_src).unwrap();

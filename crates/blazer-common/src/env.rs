@@ -187,11 +187,6 @@ pub(crate) mod test_env {
             Self::new(Some(home), None)
         }
 
-        /// The Windows layout: no `HOME`, the person's folder in `USERPROFILE`.
-        pub(crate) fn with_userprofile(profile: &Path) -> Self {
-            Self::new(None, Some(profile))
-        }
-
         fn new(home: Option<&Path>, userprofile: Option<&Path>) -> Self {
             let previous_home = std::env::var_os("HOME");
             let previous_userprofile = std::env::var_os("USERPROFILE");

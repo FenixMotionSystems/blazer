@@ -17,7 +17,7 @@ use super::text_utils::compact_token_count;
 use super::theme::Theme;
 use super::*;
 use blazer_common::balance::{self, Balance};
-use blazer_common::ledger::{self, CostSource, GroupBy, LedgerEntry, Period, Row};
+use blazer_common::ledger::{self, GroupBy, LedgerEntry, Period, Row};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     style::{Modifier, Style},
@@ -1181,6 +1181,7 @@ pub fn render_cost_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blazer_common::ledger::CostSource;
     use ratatui::{backend::TestBackend, Terminal};
 
     #[allow(clippy::too_many_arguments)]

@@ -266,6 +266,9 @@ where
 }
 
 /// One JSON-RPC message in, zero or one response out (tests).
+/// Test-only: the serving path is `serve`, which goes straight to
+/// `handle_message_with`.
+#[cfg(test)]
 pub async fn handle_message(paths: &RuntimePaths, message: Value) -> Option<Value> {
     let (outbox, _) = tokio::sync::mpsc::unbounded_channel();
     handle_message_with(
