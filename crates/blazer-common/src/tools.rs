@@ -5097,8 +5097,11 @@ mod tests {
             .as_str()
             .expect("a path description");
 
-        // Decided 2026-01-12: the model sees three levels. The older local
-        // names are still accepted inside, and are not offered here.
+        // Decided 2026-01-12: the model sees three local levels. The older
+        // local names are still accepted inside, and are not offered here.
+        // DA6 (30-11) adds one more, last and apart: `shared` is the project's
+        // memory on the server, and the design asks the linked TUI to write
+        // there as well as read, so the schema has to let the model pick it.
         let values: Vec<&str> = schema["properties"]["scope"]["enum"]
             .as_array()
             .expect("the scope has an enum")
@@ -5107,8 +5110,9 @@ mod tests {
             .collect();
         assert_eq!(
             values,
-            vec!["global", "platform", "project"],
-            "the schema offers exactly the three levels"
+            vec!["global", "platform", "project", "shared"],
+            "the schema offers the three local levels and, after them, the \
+             project's memory on the server"
         );
 
         for needle in [
@@ -5122,6 +5126,8 @@ mod tests {
             "both names keep working",
             // And what it can do about notes that are in the wrong level.
             "memory_read",
+            // `shared` is not a fourth local folder: it only exists linked.
+            "linked to a server project",
         ] {
             assert!(scope.contains(needle), "scope text lacks {needle:?}: {scope}");
         }

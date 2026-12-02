@@ -1198,9 +1198,10 @@ mod tests {
 
     // --- DA6: the project's memory on the server, beside this folder's own ---
 
-    /// A one-request HTTP server: hands back `seen` the head and the body it
-    /// got, and answers `body`. Enough to prove the path, the credential and
-    /// the payload without a second crate.
+    /// A tiny HTTP server that answers every connection with the same `body`:
+    /// hands back `seen` the head and the body it got, so a test can prove the
+    /// path, the credential and the payload without a second crate. It answers
+    /// more than once because two links to one project are two requests.
     fn fake_server(
         answer: &'static str,
     ) -> (
@@ -1212,48 +1213,52 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut head = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                let read = stream.read(&mut chunk).unwrap();
-                if read == 0 {
-                    break;
+            // One answer per connection, and the listener stays up: the
+            // two-machines test asks the same server twice, once per link.
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&chunk[..read]);
                 }
-                head.extend_from_slice(&chunk[..read]);
-            }
-            let head_text = String::from_utf8_lossy(&head).to_string();
-            let length = head_text
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|n| n.trim().parse::<usize>().unwrap_or(0))
-                })
-                .unwrap_or(0);
-            let already = head
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|i| head.len() - (i + 4))
-                .unwrap_or(0);
-            let mut body = head[head.len() - already..].to_vec();
-            while body.len() < length {
-                let read = stream.read(&mut chunk).unwrap();
-                if read == 0 {
-                    break;
+                let head_text = String::from_utf8_lossy(&head).to_string();
+                let length = head_text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let already = head
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| head.len() - (i + 4))
+                    .unwrap_or(0);
+                let mut body = head[head.len() - already..].to_vec();
+                while body.len() < length {
+                    let read = stream.read(&mut chunk).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk[..read]);
                 }
-                body.extend_from_slice(&chunk[..read]);
+                let _ = tx.send((
+                    head_text,
+                    String::from_utf8_lossy(&body).to_string(),
+                ));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                );
             }
-            let _ = tx.send((
-                head_text,
-                String::from_utf8_lossy(&body).to_string(),
-            ));
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
-                answer.len(),
-                answer
-            );
         });
         (url, rx)
     }
@@ -1374,7 +1379,7 @@ mod tests {
         std::fs::create_dir_all(&laptop).unwrap();
         std::fs::create_dir_all(&workstation).unwrap();
 
-        let (server, _seen) = fake_server(r#"[{"name":"aprendido.md","title":"Aprendido"}]"#);
+        let (server, seen) = fake_server(r#"[{"name":"aprendido.md","title":"Aprendido"}]"#);
         let laptop_manifest = linked_manifest(&laptop, &server);
         let workstation_manifest = linked_manifest(&workstation, &server);
 
@@ -1395,6 +1400,17 @@ mod tests {
         assert_eq!(
             on_workstation["shared"]["files"][0]["path"], "shared:aprendido.md",
             "the note of one machine must be the other's too"
+        );
+
+        // And the two links asked for the same thing: one project scope on the
+        // server, whatever the folder is called on each machine.
+        let mut asked: Vec<String> = (0..2).map(|_| seen.recv().unwrap().0).collect();
+        asked.sort();
+        assert!(
+            asked
+                .iter()
+                .all(|head| head.starts_with("GET /api/memory/project:simracing ")),
+            "{asked:?}"
         );
     }
 
