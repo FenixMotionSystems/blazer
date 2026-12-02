@@ -1350,7 +1350,7 @@ help-cmd-login-title = /login
 help-cmd-login-summary = Log in to blazer-server (saves the JWT).
 help-cmd-login-detail = Authenticates with the blazer-server and stores the JWT token for subsequent requests.
 
-help-cmd-link-title = /server link
+help-cmd-link-title = /link, /server link
 help-cmd-link-summary = Link this folder to a project on the server.
 help-cmd-link-detail = Links the current folder to a project on the server (one link.toml per folder, not one per machine). With no arguments it shows the link and lists the server's projects; /server link clear unlinks.
 

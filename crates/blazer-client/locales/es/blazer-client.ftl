@@ -1349,7 +1349,7 @@ help-cmd-login-title = /login
 help-cmd-login-summary = Iniciar sesión en el blazer-server (guarda el JWT).
 help-cmd-login-detail = Autentica con el blazer-server y almacena el token JWT para solicitudes subsiguientes.
 
-help-cmd-link-title = /server link
+help-cmd-link-title = /link, /server link
 help-cmd-link-summary = Vincular esta carpeta a un proyecto del servidor.
 help-cmd-link-detail = Vincula la carpeta actual a un proyecto del servidor (un fichero link.toml por carpeta, no uno por máquina). Sin argumentos enseña el vínculo y lista los proyectos del servidor; /server link clear desvincula.
 
