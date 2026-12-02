@@ -1293,6 +1293,25 @@ impl AgentBuilder {
 
         let (prompt_date, new_day_note) =
             session_prompt_date(&persisted_entries, chrono::Local::now().date_naive());
+        // A server's handshake `instructions` are its guide for the model, the
+        // way a native connector's `guide.md` is. They go in here, once, when
+        // the conversation starts: a server that appears later announces
+        // itself through `McpDetectionHook`, because changing this prompt
+        // mid-session would throw away the provider's cached prefix.
+        let system_prompt = match mcp_executor
+            .as_ref()
+            .and_then(|executor| executor.live_mcp_instructions())
+        {
+            Some(servers) => {
+                let block = crate::tools::system_prompt::build_mcp_instructions_block(&servers);
+                if block.is_empty() {
+                    system_prompt
+                } else {
+                    format!("{system_prompt}\n\n{block}")
+                }
+            }
+            None => system_prompt,
+        };
         let full_system_prompt = format!(
             "{}\n\n{}",
             system_prompt,
@@ -1744,6 +1763,52 @@ mod tests {
         );
     }
     use crate::agent::goal_judge_test_support::FakeLlmProvider;
+
+    /// An MCP manager stand-in: enough to answer what the prompt asks it.
+    struct FakeMcpInstructions(Vec<(String, String)>);
+
+    #[async_trait::async_trait]
+    impl crate::agent::McpToolExecutor for FakeMcpInstructions {
+        async fn call_mcp_tool(
+            &self,
+            _server: &str,
+            _tool: &str,
+            _arguments: serde_json::Value,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+
+        fn live_mcp_instructions(&self) -> Option<Vec<(String, String)>> {
+            Some(self.0.clone())
+        }
+    }
+
+    // A conversation that starts with a server connected carries that server's
+    // `instructions` from the first turn, the way a native connector's guide
+    // does.
+    #[test]
+    fn a_new_conversation_prompt_carries_the_servers_instructions() {
+        let store = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store.path().to_path_buf())
+            .session_id("mcp-instructions".into())
+            .mcp_executor(Arc::new(FakeMcpInstructions(vec![(
+                "correo".to_string(),
+                "Busca primero la cuenta; los ids son `acc-1`.".to_string(),
+            )])))
+            .build(event_tx)
+            .expect("agent builds");
+        let prompt = agent.combined_system_prompt();
+        assert!(
+            prompt.contains("<mcp_instructions server=\"correo\">"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("los ids son `acc-1`"), "{prompt}");
+    }
 
     /// Build an agent whose session already has one plan on disk, and return
     /// the system prompt it was given.
