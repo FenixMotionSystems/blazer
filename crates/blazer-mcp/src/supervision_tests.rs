@@ -652,7 +652,7 @@ async fn a_servers_instructions_reach_the_prompt_and_the_notice() {
         ),
         script_config("mudo", stand_in_server(ANSWERS_THE_CALL)),
     ]));
-    let hook = crate::hook::McpDetectionHook::new(Arc::clone(&mgr));
+    let hook = crate::hook::McpDetectionHook::new(mgr.clone());
     mgr.connect("mudo").await.unwrap();
 
     // The conversation starts: its prompt reads them (that is what the agent
@@ -691,7 +691,7 @@ async fn a_server_without_instructions_adds_nothing_to_the_notice() {
         script_config("mudo", stand_in_server(ANSWERS_THE_CALL)),
         script_config("otro", stand_in_server(ANSWERS_THE_CALL)),
     ]));
-    let hook = crate::hook::McpDetectionHook::new(Arc::clone(&mgr));
+    let hook = crate::hook::McpDetectionHook::new(mgr.clone());
     mgr.connect("mudo").await.unwrap();
     hook.pre_turn(None).unwrap().expect("the first notice");
     assert!(mgr.live_mcp_instructions().is_none());

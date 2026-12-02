@@ -62,6 +62,33 @@ pub trait McpToolExecutor: Send + Sync {
     fn knows_mcp_server(&self, _name: &str) -> bool {
         false
     }
+
+    /// Every MCP server this executor can reach right now, with its state and
+    /// its guide. `None` means "I am not the one who knows", so a side that is
+    /// absent is not mistaken for a side with nothing to say.
+    fn mcp_servers(&self) -> Option<Vec<McpServerSnapshot>> {
+        None
+    }
+}
+
+/// One MCP server, as the agent can see it right now: whoever runs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerSnapshot {
+    pub name: String,
+    pub state: McpServerState,
+    /// Its handshake's `instructions`, when it is up and wrote any.
+    pub instructions: Option<String>,
+}
+
+/// Whether an MCP server can answer, and how much it offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpServerState {
+    /// Connected and ready: this many tools.
+    Up { tools: usize },
+    /// Connecting, or coming back on its own. Its tools fail until then.
+    Waiting,
+    /// It gave up. Someone has to restart it.
+    Down,
 }
 
 // =============================================================================

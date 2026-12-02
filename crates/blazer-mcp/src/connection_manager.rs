@@ -10,7 +10,7 @@ use crate::transport::PermanentConnectError;
 use crate::types::McpServerConfig;
 use crate::{mcp_result_to_string, wrap_untrusted_mcp_output};
 use async_trait::async_trait;
-use blazer_core::agent::McpToolExecutor;
+use blazer_core::agent::{McpServerSnapshot, McpServerState, McpToolExecutor};
 use blazer_core::tools::search::{McpToolAnnotations, McpToolEntry};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -939,6 +939,33 @@ impl McpToolExecutor for McpConnectionManager {
         // while it is down, so the answer is "it is down", not "never heard of
         // it" — which is what the other side of a composite would say.
         lock(&self.inner.servers).contains_key(name)
+    }
+
+    fn mcp_servers(&self) -> Option<Vec<McpServerSnapshot>> {
+        let servers = lock(&self.inner.servers);
+        let mut found: Vec<McpServerSnapshot> = servers
+            .iter()
+            .map(|(name, server)| McpServerSnapshot {
+                name: name.clone(),
+                state: match &server.status {
+                    McpServerStatus::Connected { tool_count } => McpServerState::Up {
+                        tools: *tool_count,
+                    },
+                    McpServerStatus::Connecting | McpServerStatus::Failed { .. } => {
+                        McpServerState::Waiting
+                    }
+                    McpServerStatus::Disconnected { .. } | McpServerStatus::Dead { .. } => {
+                        McpServerState::Down
+                    }
+                },
+                instructions: server
+                    .client
+                    .as_ref()
+                    .and_then(|client| client.instructions.clone()),
+            })
+            .collect();
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        Some(found)
     }
 }
 
