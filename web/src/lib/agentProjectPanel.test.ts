@@ -324,10 +324,12 @@ describe('the panel speaks both languages (DA4, task 1)', () => {
     expect(PANEL_SOURCE).not.toMatch(/\bconfirm\(/);
     expect(PANEL_SOURCE).toContain('confirmModal(');
     // Each of the three questions survived the change: discarding a draft,
-    // deleting an agent and removing a project document.
+    // deleting an agent and removing a project document. (DA5 moved the third
+    // one from the agent's knowledge section to the project tab; the question
+    // is the same and still goes through the app modal.)
     expect(PANEL_SOURCE).toContain('copy.discardDraftConfirm');
     expect(PANEL_SOURCE).toContain('copy.deleteAgentConfirm');
-    expect(PANEL_SOURCE).toContain('copy.removeKnowledgeConfirm');
+    expect(PANEL_SOURCE).toContain('copy.projectKnowledgeRemoveWarn');
   });
 });
 
@@ -583,5 +585,97 @@ describe('the server names a new agent (DA4, task 6)', () => {
     expect(PANEL_SOURCE).not.toMatch(/name: project\?\.name/);
     expect(I18N.es.draftUnnamed).toBe('Agente sin nombre');
     expect(I18N.en.draftUnnamed).toBe('Untitled agent');
+  });
+});
+
+// --- DA5: el proyecto, su memoria y su conocimiento ------------------------
+
+/** The section of the panel that draws the project tab. */
+function projectTabSource(): string {
+  const start = PANEL_SOURCE.indexOf("{#if selectedTab.kind === 'project'}");
+  const end = PANEL_SOURCE.indexOf('class="builder-form"');
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  return PANEL_SOURCE.slice(start, end);
+}
+
+describe("the knowledge belongs to the project (DA5, task 3)", () => {
+  test('the project tab holds the documents, and the agent form no longer does', () => {
+    // P20: the screen put knowledge under an agent while the server kept it per
+    // project, so uploading on agent A showed it on B — and the × on A deleted
+    // it for everyone.
+    const projectTab = projectTabSource();
+    expect(projectTab).toContain('copy.projectKnowledge');
+    expect(projectTab).toContain('handleKnowledgeUpload');
+    // The list and the upload both talk to the project's knowledge, and to the
+    // endpoint that has always been the project's (P20).
+    expect(PANEL_SOURCE).toContain('`/api/projects/${slug}/knowledge`');
+    expect(PANEL_SOURCE).toContain('loadKnowledge()');
+
+    // The agent form lost the field (P21: nobody read it).
+    const form = PANEL_SOURCE.slice(
+      PANEL_SOURCE.indexOf('class="builder-form"'),
+      PANEL_SOURCE.indexOf('class="builder-chat"'),
+    );
+    expect(form).not.toContain('copy.knowledge');
+    expect(form).not.toContain('form.knowledge');
+  });
+
+  test('the upload button offers every format the server can read', () => {
+    expect(PANEL_SOURCE).toContain(
+      'accept=".md,.txt,.pdf,.docx,.xlsx,.xls,.ods,.csv,.png,.jpg,.jpeg,.webp,.gif"',
+    );
+  });
+
+  test('removing a document says it takes it from every agent', () => {
+    expect(PANEL_SOURCE).toContain('copy.projectKnowledgeRemoveWarn');
+    expect(I18N.es.projectKnowledgeRemoveWarn).toContain('todos sus agentes');
+    expect(I18N.en.projectKnowledgeRemoveWarn.toLowerCase()).toContain('every agent');
+  });
+
+  test('a refused upload says why instead of closing the dialog', () => {
+    // The old handler only reacted to `res.ok`; a 400 (a format the server
+    // cannot read) did nothing at all.
+    expect(PANEL_SOURCE).toContain('copy.projectKnowledgeUploadFailed');
+    expect(PANEL_SOURCE).toContain('copy.projectKnowledgeNoVision');
+    expect(PANEL_SOURCE).toContain('copy.projectKnowledgeUnsupported');
+  });
+});
+
+describe("the project's own name (DA5, task 1)", () => {
+  test('the project tab edits the name and the description', () => {
+    const projectTab = projectTabSource();
+    expect(projectTab).toContain('copy.projectName');
+    expect(projectTab).toContain('copy.projectDescription');
+    // The save itself is the PUT that only touches the name and description.
+    expect(PANEL_SOURCE).toContain("method: 'PUT'");
+    expect(PANEL_SOURCE).toContain('`/api/projects/${slug}`');
+    // Renaming is not moving: the panel keeps addressing the project by slug.
+    expect(projectTab).toContain('bind:value={projectNameDraft}');
+  });
+
+  test('both languages name the fields', () => {
+    expect(I18N.es.projectName).toBe('Nombre del proyecto');
+    expect(I18N.en.projectName).toBe('Project name');
+    expect(I18N.es.projectRenameFailed).toContain('{status}');
+    expect(I18N.en.projectRenameFailed).toContain('{status}');
+  });
+});
+
+describe('the memory says whose it is (DA5, task 2)', () => {
+  test('own or shared with the project that owns it', () => {
+    const projectTab = projectTabSource();
+    expect(PANEL_SOURCE).toContain('/memory/binding');
+    expect(projectTab).toContain('copy.memoryOwn');
+    expect(projectTab).toContain('copy.memorySharedWith');
+    expect(I18N.es.memoryOwn).toBe('Memoria: propia');
+    expect(I18N.en.memoryOwn).toBe('Memory: its own');
+    expect(I18N.es.memorySharedWith).toContain('{project}');
+    expect(I18N.en.memorySharedWith).toContain('{project}');
+  });
+
+  test('choosing its own memory again unbinds it', () => {
+    expect(PANEL_SOURCE).toContain("method: 'DELETE'");
+    expect(PANEL_SOURCE).toContain('/memory/bind');
   });
 });

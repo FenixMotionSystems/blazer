@@ -26,6 +26,9 @@ export interface ProjectSession {
 export interface Project {
   slug: string;
   name: string;
+  /** The project's own words (`.blazer/project.toml`, DA5); empty when it has
+   *  none yet, and `name` falls back to the folder the same way. */
+  description?: string;
   hasAgent: boolean;
   agentName: string | null;
   agentCount: number;

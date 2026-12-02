@@ -332,6 +332,7 @@
     if (app.projects.length === 0) fetchProjects();
     loadAgentList();
     void loadToolFamilies();
+    void loadProjectExtras();
 
     ws.onAgentDraft = (draft, _warnings, source) => {
       // The person's own edit already drew the form; repainting it from the
@@ -414,6 +415,11 @@
     selectedTab = tab;
     if (tab.kind === 'agent') {
       selectAgent(tab.slug);
+    } else if (tab.kind === 'project') {
+      // Coming back to the project tab re-reads what lives in the project
+      // (name, memory binding, documents): another tab may have changed it.
+      projectFieldsLoaded = false;
+      void loadProjectExtras();
     }
   }
 
@@ -745,29 +751,6 @@
     }
   }
 
-  function removeKnowledge(file: string) {
-    confirmModal(copy.removeKnowledgeConfirm.replace('{file}', file), () => {
-      void removeKnowledgeNow(file);
-    });
-  }
-
-  async function removeKnowledgeNow(file: string): Promise<void> {
-    try {
-      const res = await serverFetch(
-        `/api/projects/${slug}/knowledge/${encodeURIComponent(file)}`,
-        { method: 'DELETE' }
-      );
-      if (res.ok || res.status === 404) {
-        form.knowledge = form.knowledge.filter((f) => f !== file);
-        markDirty();
-      } else {
-        error = copy.removeKnowledgeFailed.replace('{status}', String(res.status));
-      }
-    } catch (e) {
-      error = String(e);
-    }
-  }
-
   function addConversationStarter() {
     const text = newStarter.trim();
     if (!text) return;
@@ -863,9 +846,102 @@
     send: (text) => { testInput = text; sendTestMessage(); },
   });
 
+  // --- The project itself (DA5) ---------------------------------------------
+  // The project's name is its own now (`.blazer/project.toml`), not the folder
+  // slug: «Diseño Web» no longer comes back as «diseno web». Renaming moves the
+  // name, never the folder, so `slug` keeps addressing everything.
+  let projectNameDraft = $state('');
+  let projectDescriptionDraft = $state('');
+  let projectSaving = $state(false);
+  let projectSaved = $state(false);
+  let projectError = $state<string | null>(null);
+  let projectFieldsLoaded = $state(false);
+
+  interface MemoryBinding {
+    own: boolean;
+    bound_to: string | null;
+    bound_to_name: string | null;
+  }
+  let memoryBinding = $state<MemoryBinding>({ own: true, bound_to: null, bound_to_name: null });
+
+  // The knowledge is the project's: one list, shared by every agent (P20/P21).
+  // The agent file may still carry a `knowledge` list from before; nothing
+  // reads it and this panel no longer offers it.
+  let knowledgeFiles = $state<string[]>([]);
+  let knowledgeError = $state<string | null>(null);
+  let knowledgeBusy = $state(false);
+
+  $effect(() => {
+    // Fill the fields once the project list has arrived, and never while the
+    // person is typing over them.
+    if (!project || projectFieldsLoaded) return;
+    projectNameDraft = project.name;
+    projectDescriptionDraft = project.description ?? '';
+    projectFieldsLoaded = true;
+  });
+
+  async function loadProjectExtras(): Promise<void> {
+    await Promise.all([loadMemoryBinding(), loadKnowledge()]);
+  }
+
+  async function loadMemoryBinding(): Promise<void> {
+    try {
+      const res = await serverFetch(`/api/projects/${slug}/memory/binding`);
+      if (!res.ok) return;
+      const body = await res.json();
+      memoryBinding = {
+        own: Boolean(body.own),
+        bound_to: body.boundTo ?? body.bound_to ?? null,
+        bound_to_name: body.boundToName ?? body.bound_to_name ?? null,
+      };
+    } catch {
+      // A panel that cannot read the binding says nothing rather than lying.
+    }
+  }
+
+  async function loadKnowledge(): Promise<void> {
+    try {
+      const res = await serverFetch(`/api/projects/${slug}/knowledge`);
+      if (!res.ok) return;
+      const body = await res.json();
+      knowledgeFiles = Array.isArray(body?.files) ? body.files : [];
+    } catch {
+      knowledgeFiles = [];
+    }
+  }
+
+  async function saveProjectMeta(): Promise<void> {
+    const name = projectNameDraft.trim();
+    if (!name) {
+      projectError = copy.projectNameRequired;
+      return;
+    }
+    projectSaving = true;
+    projectError = null;
+    projectSaved = false;
+    try {
+      const res = await serverFetch(`/api/projects/${slug}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name, description: projectDescriptionDraft.trim() }),
+      });
+      if (!res.ok) {
+        projectError = copy.projectRenameFailed.replace('{status}', String(res.status));
+        return;
+      }
+      await fetchProjects();
+      projectFieldsLoaded = false; // let the refreshed project fill them again
+      projectSaved = true;
+    } catch (e) {
+      projectError = String(e);
+    } finally {
+      projectSaving = false;
+    }
+  }
+
   let showMemoryPicker = $state(false);
   let memoryTargets = $state<string[]>([]);
-  let memoryChoice = $state<string>('new');
+  let memoryChoice = $state<string>('own');
   let memoryLoading = $state(false);
   let memoryBindMsg = $state('');
 
@@ -873,7 +949,7 @@
     if (showMemoryPicker) { showMemoryPicker = false; return; }
     memoryLoading = true;
     showMemoryPicker = true;
-    memoryChoice = 'new';
+    memoryChoice = memoryBinding.bound_to ?? 'own';
     memoryBindMsg = '';
     try {
       const res = await serverFetch('/api/projects/memory-targets');
@@ -886,26 +962,47 @@
   }
 
   async function confirmMemoryBind() {
-    if (memoryChoice === 'new') {
-      showMemoryPicker = false;
-      return;
-    }
     try {
-      const res = await serverFetch(`/api/projects/${slug}/memory/bind`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ target: memoryChoice }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        memoryBindMsg = body.error ?? `HTTP ${res.status}`;
-        return;
+      // Choosing its own memory again is how a shared one is let go: removing
+      // the marker, not writing a note in the owner's folder.
+      if (memoryChoice === 'own') {
+        if (memoryBinding.own) {
+          showMemoryPicker = false;
+          return;
+        }
+        const res = await serverFetch(`/api/projects/${slug}/memory/bind`, { method: 'DELETE' });
+        if (!res.ok && res.status !== 404) {
+          const body = await res.json().catch(() => ({}));
+          memoryBindMsg = body.error ?? `HTTP ${res.status}`;
+          return;
+        }
+      } else {
+        const res = await serverFetch(`/api/projects/${slug}/memory/bind`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ target: memoryChoice }),
+        });
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          memoryBindMsg = body.error ?? `HTTP ${res.status}`;
+          return;
+        }
       }
       showMemoryPicker = false;
+      await loadMemoryBinding();
       await fetchProjects();
     } catch (e) {
       memoryBindMsg = String(e);
     }
+  }
+
+  /** The error a refused upload carries, in the person's language. */
+  function knowledgeUploadError(status: number, body: any, file: string): string {
+    const reason = body?.reason;
+    if (reason === 'unsupported-format') return copy.projectKnowledgeUnsupported.replace('{file}', file);
+    if (reason === 'no-vision') return copy.projectKnowledgeNoVision.replace('{file}', file);
+    const detail = body?.error ?? `HTTP ${status}`;
+    return copy.projectKnowledgeUploadFailed.replace('{file}', file).replace('{error}', detail);
   }
 
   async function handleKnowledgeUpload(e: Event) {
@@ -916,19 +1013,48 @@
     const formData = new FormData();
     for (const file of files) formData.append('file', file);
 
+    knowledgeBusy = true;
+    knowledgeError = null;
     try {
       const res = await serverFetch(`/api/projects/${slug}/knowledge`, { method: 'POST', body: formData });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.files) {
-          form.knowledge = [...form.knowledge, ...data.files];
-          markDirty();
-        }
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        const file = body?.file ?? input.value.split(/[\\/]/).pop() ?? '';
+        knowledgeError = knowledgeUploadError(res.status, body, file);
+        return;
       }
+      await loadKnowledge();
     } catch (e) {
-      error = String(e);
+      knowledgeError = String(e);
     } finally {
+      knowledgeBusy = false;
       input.value = '';
+    }
+  }
+
+  function removeProjectKnowledge(file: string) {
+    confirmModal(copy.projectKnowledgeRemoveWarn.replace('{file}', file), () => {
+      void removeProjectKnowledgeNow(file);
+    });
+  }
+
+  async function removeProjectKnowledgeNow(file: string): Promise<void> {
+    knowledgeBusy = true;
+    knowledgeError = null;
+    try {
+      const res = await serverFetch(
+        `/api/projects/${slug}/knowledge/${encodeURIComponent(file)}`,
+        { method: 'DELETE' },
+      );
+      if (!res.ok && res.status !== 404) {
+        knowledgeError = copy.removeKnowledgeFailed.replace('{status}', String(res.status));
+        return;
+      }
+      await loadKnowledge();
+    } catch (e) {
+      knowledgeError = String(e);
+    } finally {
+      knowledgeBusy = false;
     }
   }
 </script>
@@ -968,8 +1094,41 @@
 
   {#if selectedTab.kind === 'project'}
     <div class="project-settings-tab">
+      <div class="project-identity">
+        <label class="field-label">
+          {copy.projectName}
+          <input
+            type="text"
+            bind:value={projectNameDraft}
+            placeholder={slug}
+            oninput={() => { projectSaved = false; projectError = null; }}
+          />
+        </label>
+        <label class="field-label">
+          {copy.projectDescription}
+          <textarea
+            rows="2"
+            bind:value={projectDescriptionDraft}
+            placeholder={copy.projectDescriptionPlaceholder}
+            oninput={() => { projectSaved = false; projectError = null; }}
+          ></textarea>
+        </label>
+        {#if projectError}<div class="form-error">{projectError}</div>{/if}
+        {#if projectSaved}<div class="form-ok">{copy.projectSaved}</div>{/if}
+        <button class="project-save-btn" disabled={projectSaving} onclick={saveProjectMeta}>
+          {projectSaving ? copy.saving : copy.projectSave}
+        </button>
+        <p class="project-hint">{copy.projectRenameHint}</p>
+      </div>
+
       <div class="project-memory-row">
-        <span class="memory-label">{copy.memory}</span>
+        <span class="memory-label">
+          {#if memoryBinding.own}
+            {copy.memoryOwn}
+          {:else}
+            {copy.memorySharedWith.replace('{project}', memoryBinding.bound_to_name ?? memoryBinding.bound_to ?? '')}
+          {/if}
+        </span>
         <button class="memory-btn" onclick={toggleMemoryPicker}>
           {showMemoryPicker ? copy.cancel : copy.configure}
         </button>
@@ -982,8 +1141,11 @@
             {#if memoryBindMsg}<div class="form-error">{memoryBindMsg}</div>{/if}
             <Dropdown
               options={[
-                { value: 'new', label: copy.own },
-                ...memoryTargets.map((t) => ({ value: t, label: t })),
+                { value: 'own', label: copy.memoryOwnShort },
+                ...memoryTargets.map((t) => ({
+                  value: t,
+                  label: app.projects.find((p) => p.slug === t)?.name ?? t,
+                })),
               ]}
               value={memoryChoice}
               onchange={(v) => (memoryChoice = v)}
@@ -992,6 +1154,32 @@
           {/if}
         </div>
       {/if}
+
+      <div class="project-knowledge">
+        <span class="field-label">{copy.projectKnowledge}</span>
+        <p class="project-hint">{copy.projectKnowledgeHint}</p>
+        {#if knowledgeFiles.length > 0}
+          <div class="knowledge-list">
+            {#each knowledgeFiles as file}
+              <div class="knowledge-chip">
+                <span>{file}</span>
+                <button type="button" onclick={() => removeProjectKnowledge(file)} title={copy.remove}>×</button>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <div class="empty-knowledge">{copy.noFilesYet}</div>
+        {/if}
+        <div class="knowledge-upload">
+          <label class="upload-btn" class:disabled={knowledgeBusy}>
+            <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V11.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z"/></svg>
+            {copy.uploadFiles}
+            <input type="file" multiple accept=".md,.txt,.pdf,.docx,.xlsx,.xls,.ods,.csv,.png,.jpg,.jpeg,.webp,.gif" hidden onchange={handleKnowledgeUpload} />
+          </label>
+        </div>
+        {#if knowledgeError}<div class="form-error">{knowledgeError}</div>{/if}
+      </div>
+
       <div class="project-delete-zone">
         <p class="delete-warning">{copy.deleteProjectWarning}</p>
         <input
@@ -1263,29 +1451,6 @@
                 </div>
               </div>
             </details>
-
-            <div class="field-label">
-              {copy.knowledge}
-              {#if form.knowledge.length > 0}
-                <div class="knowledge-list">
-                  {#each form.knowledge as file}
-                    <div class="knowledge-chip">
-                      <span>{file}</span>
-                      <button type="button" onclick={() => removeKnowledge(file)} title={copy.remove}>×</button>
-                    </div>
-                  {/each}
-                </div>
-              {:else}
-                <div class="empty-knowledge">{copy.noFilesYet}</div>
-              {/if}
-              <div class="knowledge-upload">
-                <label class="upload-btn">
-                  <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 1.146a.5.5 0 0 1 .708 0l3 3a.5.5 0 0 1-.708.708L8.5 2.707V11.5a.5.5 0 0 1-1 0V2.707L5.354 4.854a.5.5 0 1 1-.708-.708l3-3z"/></svg>
-                  {copy.uploadFiles}
-                  <input type="file" multiple accept=".md,.txt,.pdf" hidden onchange={handleKnowledgeUpload} />
-                </label>
-              </div>
-            </div>
           </div>
         {/if}
       </div>
@@ -2050,6 +2215,52 @@
     height: 100%;
     overflow-y: auto;
   }
+
+  /* The project's own name and description (DA5) */
+  .project-identity {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .project-identity input,
+  .project-identity textarea {
+    padding: 8px 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+    resize: vertical;
+  }
+  .project-save-btn {
+    align-self: flex-start;
+    padding: 8px 16px;
+    background: var(--accent);
+    color: #14121f;
+    border: none;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .project-save-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .project-hint {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-3);
+    font-weight: 400;
+  }
+  .form-ok {
+    padding: 8px 12px; background: rgba(74,222,128,0.08); border: 1px solid rgba(74,222,128,0.25);
+    border-radius: var(--r-sm); color: var(--green); font-size: 12px;
+  }
+  .project-knowledge {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .upload-btn.disabled { opacity: 0.5; pointer-events: none; }
 
   /* Project deletion zone */
   .project-delete-zone {
