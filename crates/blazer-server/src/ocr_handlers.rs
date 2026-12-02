@@ -1358,6 +1358,120 @@ pub(crate) async fn handle_workspace_manage_tool(
     }
 }
 
+/// What an `mcp_call` names: the server, its tool, and the arguments for it.
+/// The aliases are the ones the agent's own resolver accepts, because a model
+/// writes the call and the client forwards what it read.
+fn mcp_call_target(
+    args: &serde_json::Value,
+) -> Result<(String, String, serde_json::Value), String> {
+    let field = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| args.get(*key))
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let mut server_name = field(&["server_name", "serverName", "server"]);
+    let mut tool_name = field(&["tool_name", "toolName", "tool"]);
+    if let Some(tool) = tool_name.as_deref() {
+        // `correo/mail_read` names both, which is how a permission rule writes
+        // it and how a model tends to copy it.
+        if let Some((server, rest)) = tool.split_once('/') {
+            let (server, rest) = (server.trim(), rest.trim());
+            if !server.is_empty() && !rest.is_empty() {
+                server_name.get_or_insert_with(|| server.to_string());
+                tool_name = Some(rest.to_string());
+            }
+        }
+    }
+    let tool_name =
+        tool_name.ok_or_else(|| "mcp_call needs a tool_name to call.".to_string())?;
+    let server_name = server_name.ok_or_else(|| {
+        format!("mcp_call to '{tool_name}' needs a server_name: this server's connectors are named.")
+    })?;
+    let arguments = args
+        .get("arguments")
+        .or_else(|| args.get("args"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    Ok((server_name, tool_name, arguments))
+}
+
+/// `mcp_call` for a connector the server owns: the name has to be one of the
+/// server's own, and any other name is refused exactly as it was before
+/// (`mcp_call` is not in `ToolType::is_server_side()`).
+async fn mcp_call_to_a_connector_of_ours(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    use blazer_core::agent::McpToolExecutor;
+
+    let (server_name, tool_name, arguments) = match mcp_call_target(&request.args) {
+        Ok(target) => target,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(RemoteToolExecuteResponse {
+                    success: false,
+                    output: String::new(),
+                    error: Some(error),
+                }),
+            )
+        }
+    };
+    let refused = |error: String| {
+        (
+            StatusCode::FORBIDDEN,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(error),
+            }),
+        )
+    };
+    let Some(manager) = state.mcp_manager.read().await.clone() else {
+        return refused(format!(
+            "'{server_name}' is not one of this server's connectors: this server has no MCP servers configured."
+        ));
+    };
+    // A server that is configured but down is still the server's: its manager
+    // says why it cannot answer, which is more use than "unknown".
+    if manager.server_status(&server_name).is_none() {
+        let mut known = manager.server_names();
+        known.sort();
+        let configured = if known.is_empty() {
+            "none".to_string()
+        } else {
+            known.join(", ")
+        };
+        return refused(format!(
+            "'{server_name}' is not one of this server's connectors (it has: {configured})."
+        ));
+    }
+    match manager
+        .call_mcp_tool(&server_name, &tool_name, arguments)
+        .await
+    {
+        Ok(output) => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output,
+                error: None,
+            }),
+        ),
+        Err(error) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(error.to_string()),
+            }),
+        ),
+    }
+}
+
 pub(crate) async fn remote_tool_execute_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<RemoteToolExecuteRequest>,
@@ -1372,6 +1486,15 @@ pub(crate) async fn remote_tool_execute_handler(
             }),
         );
     };
+
+    // The one exception to the fixed list (AGENTS.md): a connector the server
+    // owns is the server's tool, because its keys and its address live here and
+    // there is nothing on the person's machine to reach it. Which names those
+    // are is decided here, per call — not by widening `is_server_side()`, which
+    // would send every local connector to the server too.
+    if tool_type == ToolType::McpCall {
+        return mcp_call_to_a_connector_of_ours(&state, &request).await;
+    }
 
     // One gate for every runner-bound tool, before any of them branches.
     //
@@ -2162,5 +2285,129 @@ mod tests {
         // A name that sanitises away entirely still yields something usable.
         assert_eq!(safe_pdf_name("...", "id1"), "render-src-id1.pdf");
         assert_eq!(safe_pdf_name("", ""), "render-src-attachment.pdf");
+    }
+}
+
+/// `/api/tools/execute` and the one exception to AGENTS.md's fixed list: a TUI
+/// in server mode calls a connector the server owns, and nothing else.
+#[cfg(test)]
+mod mcp_call_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use blazer_mcp::{McpConnectionManager, McpServerConfig};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    /// A connector that speaks just enough MCP: the handshake, one tool, and an
+    /// answer for it. A real child process, the way the crate's own tests do it.
+    fn stand_in_connector() -> McpServerConfig {
+        let script = r#"
+answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -nE 's/.*"id":([0-9]+).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) answer "$id" '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"stand-in","version":"1"}}' ;;
+    *'tools/list'*) answer "$id" '{"tools":[{"name":"mail_read","description":"Reads the inbox","inputSchema":{"type":"object"}}]}' ;;
+    *'tools/call'*) answer "$id" '{"content":[{"type":"text","text":"hi"}],"isError":false}' ;;
+    *'"ping"'*) answer "$id" '{}' ;;
+  esac
+done
+"#;
+        McpServerConfig {
+            name: "correo".to_string(),
+            server_type: "stdio".to_string(),
+            url: None,
+            command: Some("sh".to_string()),
+            args: vec!["-c".to_string(), script.to_string()],
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            bearer_token_env: None,
+            tool_timeout_secs: None,
+            trust_read_only_hints: false,
+        }
+    }
+
+    /// The server's state, with one connector of its own connected.
+    async fn state_with_the_servers_connector(dir: &std::path::Path) -> Arc<AppState> {
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(dir);
+        let manager = Arc::new(McpConnectionManager::new(HashMap::from([(
+            "correo".to_string(),
+            stand_in_connector(),
+        )])));
+        manager.connect_all().await.unwrap();
+        *state.mcp_manager.write().await = Some(manager);
+        Arc::new(state)
+    }
+
+    async fn call(
+        state: Arc<AppState>,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = remote_tool_execute_handler(
+            State(state),
+            Json(RemoteToolExecuteRequest {
+                tool_name: tool_name.to_string(),
+                args,
+                project: None,
+                session_id: None,
+                research_run: None,
+            }),
+        )
+        .await
+        .into_response();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn a_linked_tui_calls_a_connector_the_server_owns() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_the_servers_connector(dir.path()).await;
+
+        let (status, body) = call(
+            state,
+            "mcp_call",
+            json!({"server_name": "correo", "tool_name": "mail_read", "arguments": {}}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["success"], true, "{body}");
+        // The answer came from the connector, wrapped as data: no card, so
+        // nothing vouches for it (the 42 lot's rule, unchanged here).
+        let output = body["output"].as_str().unwrap_or_default();
+        assert!(output.contains("hi"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn a_name_the_server_does_not_have_is_refused_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_the_servers_connector(dir.path()).await;
+
+        let (status, body) = call(
+            state,
+            "mcp_call",
+            json!({"server_name": "nope", "tool_name": "mail_read", "arguments": {}}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(error.contains("nope"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn opening_the_door_to_connectors_opens_it_to_nothing_else() {
+        // The fixed list stays fixed: a tool that touches the person's machine
+        // (or the server's files) is not made reachable by this change.
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_the_servers_connector(dir.path()).await;
+
+        let (status, body) = call(state, "read_file", json!({"path": "/etc/passwd"})).await;
+
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     }
 }
