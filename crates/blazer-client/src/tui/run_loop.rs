@@ -2,6 +2,7 @@ use super::input_trace::InputTrace;
 use super::*;
 use crate::tr;
 use crossterm::event::KeyEvent;
+use std::collections::VecDeque;
 
 /// Bound redraws caused by terminals that encode a paste as hundreds of
 /// ordinary key presses. At 60 Hz typing still feels immediate, while the
@@ -315,6 +316,10 @@ mod altgr_tests {
 /// characters under 8 ms apart; once that happens, an Enter inside the burst
 /// (or shortly after it) is a line break, not "send". Same idea as Codex's
 /// paste-burst detection, written for Blazer.
+///
+/// `now` is when the key was *read* (see [`EventPump`]), never when this loop
+/// got round to it: under load those are tens of milliseconds apart, and the
+/// intervals below are about the person and the paste, not about the machine.
 #[derive(Default)]
 struct PasteBurst {
     last_char_at: Option<Instant>,
@@ -420,6 +425,164 @@ mod paste_burst_tests {
         burst.classify(ch('o'), t0);
         burst.classify(ch('k'), t0 + Duration::from_millis(3));
         let key = burst.classify(enter(), t0 + Duration::from_millis(6));
+        assert_eq!(key.modifiers, KeyModifiers::NONE);
+    }
+}
+
+/// A terminal event together with the instant it was read.
+///
+/// [`PasteBurst`] must judge a paste by when its keys *arrived*, and that is not
+/// when this loop looks at them: a frame, a submit, another branch of the
+/// `select!` — anything can push the next iteration tens of milliseconds away.
+/// With every core busy (reported on Windows while compiling) a paste then
+/// looks like slow typing and gets sent one phrase at a time.
+struct StampedEvent {
+    event: Event,
+    arrived_at: Instant,
+}
+
+/// Reads terminal events and stamps them where the clock is still about arrival.
+///
+/// The instant is per *look*, not per event: whatever the terminal already had
+/// waiting when this pump looked arrived together, so it is one batch sharing
+/// one instant. Reading the clock when a key is classified instead would say
+/// "these two keys are 30 ms apart" about two halves of the same paste, because
+/// between them the loop drew a frame or finished a submit.
+struct EventPump<S> {
+    stream: S,
+    queued: VecDeque<StampedEvent>,
+}
+
+impl<S> EventPump<S>
+where
+    S: futures::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            queued: VecDeque::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Option<StampedEvent> {
+        if let Some(stamped) = self.queued.pop_front() {
+            return Some(stamped);
+        }
+        let event = self.stream.next().await?.ok()?;
+        let arrived_at = Instant::now();
+        self.queued.push_back(StampedEvent { event, arrived_at });
+        // Drain what else is already waiting, giving it the same instant: it
+        // was in the terminal queue before this look. The drain never awaits,
+        // which is what keeps the burst decision independent of how long the
+        // loop takes to walk the batch; it also lets the `select!` drop this
+        // future at any wake-up without a key being taken and lost.
+        loop {
+            let event = tokio::select! {
+                biased;
+                maybe = self.stream.next() => match maybe {
+                    Some(Ok(event)) => event,
+                    _ => break,
+                },
+                // Ready immediately: reaching it means the stream was not.
+                _ = std::future::ready(()) => break,
+            };
+            self.queued.push_back(StampedEvent { event, arrived_at });
+        }
+        self.queued.pop_front()
+    }
+}
+
+#[cfg(test)]
+mod event_pump_tests {
+    use super::{EventPump, PasteBurst};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use futures::stream;
+    use std::time::Duration;
+
+    fn ch(c: char) -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+    }
+
+    fn enter() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+    }
+
+    /// A terminal that has all of `events` waiting and then closes.
+    fn waiting(events: Vec<Event>) -> impl futures::Stream<Item = std::io::Result<Event>> + Unpin {
+        stream::iter(events.into_iter().map(std::io::Result::Ok))
+    }
+
+    fn as_key(event: Event) -> KeyEvent {
+        match event {
+            Event::Key(key) => key,
+            other => panic!("expected a key event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paste_read_in_one_look_is_one_block_however_slow_the_loop_is() {
+        // A Windows paste arrives as key presses. Here the whole paste is
+        // already waiting when the loop looks, but every core is busy (the
+        // report came from a machine compiling), so walking those keys still
+        // takes 20 ms each — far past the 8 ms burst interval.
+        //
+        // The 20 ms gaps are *processing* gaps. The keys arrived together, so
+        // the paste has to stay one block and neither line break may send.
+        let events: Vec<Event> = "hola\nadios\n"
+            .chars()
+            .map(|c| if c == '\n' { enter() } else { ch(c) })
+            .collect();
+        let mut pump = EventPump::new(waiting(events));
+        let mut burst = PasteBurst::default();
+        let mut classified = Vec::new();
+        while let Some(stamped) = pump.next().await {
+            std::thread::sleep(Duration::from_millis(20));
+            classified.push(burst.classify(as_key(stamped.event), stamped.arrived_at));
+        }
+        let enters: Vec<KeyEvent> = classified
+            .into_iter()
+            .filter(|key| key.code == KeyCode::Enter)
+            .collect();
+        assert_eq!(enters.len(), 2, "the pasted text has two line breaks");
+        for key in enters {
+            assert_eq!(
+                key.modifiers,
+                KeyModifiers::SHIFT,
+                "a line break inside a paste must not send the message"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn one_look_is_one_instant_and_the_next_look_is_another() {
+        let mut pump = EventPump::new(waiting(vec![ch('a'), ch('b')]));
+        let first = pump.next().await.expect("the first key");
+        let second = pump.next().await.expect("the second key");
+        assert_eq!(first.arrived_at, second.arrived_at);
+        assert!(pump.next().await.is_none(), "the look is drained");
+
+        // A later look is a later arrival, so typing can still be told apart
+        // from a paste.
+        std::thread::sleep(Duration::from_millis(20));
+        let mut later = EventPump::new(waiting(vec![ch('c')]));
+        let third = later.next().await.expect("a key from another look");
+        assert!(third.arrived_at > second.arrived_at);
+    }
+
+    #[tokio::test]
+    async fn without_load_enter_still_sends() {
+        // Nothing changes on an idle machine: keys read one look apart keep
+        // their own instant, the burst window closes as it always did, and
+        // Enter sends.
+        let mut burst = PasteBurst::default();
+        let mut typing = EventPump::new(waiting(vec![ch('h'), ch('o'), ch('l'), ch('a')]));
+        while let Some(stamped) = typing.next().await {
+            burst.classify(as_key(stamped.event), stamped.arrived_at);
+        }
+        std::thread::sleep(PasteBurst::ENTER_WINDOW + Duration::from_millis(20));
+        let mut pressed = EventPump::new(waiting(vec![enter()]));
+        let stamped = pressed.next().await.expect("the enter key");
+        let key = burst.classify(as_key(stamped.event), stamped.arrived_at);
         assert_eq!(key.modifiers, KeyModifiers::NONE);
     }
 }
@@ -660,7 +823,7 @@ where
     >();
     app.backend_refresh_tx = Some(backend_refresh_tx);
 
-    let mut reader = crossterm::event::EventStream::new();
+    let mut reader = EventPump::new(crossterm::event::EventStream::new());
 
     let mut session_events_rx: tokio::sync::mpsc::UnboundedReceiver<(
         String,
@@ -1256,7 +1419,9 @@ where
                         }
                     }
                     maybe_evt = reader.next() => {
-                        if let Some(Ok(evt)) = maybe_evt {
+                        if let Some(stamped) = maybe_evt {
+                            let arrived_at = stamped.arrived_at;
+                            let evt = stamped.event;
                             // Before normalize_altgr/paste_burst: the point of
                             // the dump is what the terminal sent, not what we
                             // made of it.
@@ -1309,7 +1474,9 @@ where
                             let key = normalize_altgr(key);
                             // A paste that arrived as keystrokes (no bracketed paste,
                             // e.g. Windows): its line breaks must not send the message.
-                            let key = paste_burst.classify(key, Instant::now());
+                            // Judged by when the key was read, never by the clock of
+                            // this iteration: under load the loop lags the terminal.
+                            let key = paste_burst.classify(key, arrived_at);
                             {
                                 let now = Instant::now();
                                 // The prompt may have appeared since the last
