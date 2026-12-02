@@ -2,6 +2,7 @@ import { describe, test, expect } from 'bun:test';
 import {
   assetSessionLabel,
   buildAssetRows,
+  buildScopeAssetRows,
   chatRowName,
   describeDeleteImpact,
   describeProject,
@@ -197,5 +198,59 @@ describe('chats without a project', () => {
     const row = rows[0];
     if (row.type !== 'chat') throw new Error('not a chat row');
     expect(row.chat.items.map((item) => item.origin)).toEqual(['user', 'model']);
+  });
+});
+
+describe('a project opened in the manager', () => {
+  const chat = (over: Partial<ChatAssetGroup> = {}): ChatAssetGroup => ({
+    sessionId: 'chat-a',
+    title: 'Diseño del logo',
+    sizeBytes: 3000,
+    newestAt: '2026-08-04T12:00:00Z',
+    items: [
+      { id: 'upl-1', sessionId: 'chat-a', name: 'foto.png', storedName: 'upl-1-foto.png',
+        mimeType: 'image/png', kind: 'image', sizeBytes: 2000,
+        createdAt: '2026-08-04T12:00:00Z', origin: 'user' },
+    ],
+    ...over,
+  });
+
+  test('its files come grouped by chat, like the loose ones', () => {
+    // The drill-in listed every upload and artifact flat, with no conversation
+    // in sight: the files of a chat inside a project read like the files of a
+    // loose chat (lote 17) or they cannot be told apart.
+    const rows = buildScopeAssetRows([file({ id: 'upl-1', sessionId: 'chat-a' })], [chat()], untitledEs);
+    expect(rows.length).toBe(1);
+    expect(rows[0].type).toBe('chat');
+    if (rows[0].type !== 'chat') throw new Error('not a chat row');
+    expect(rows[0].name).toBe('Diseño del logo');
+    expect(rows[0].chat.items.map((item) => item.name)).toEqual(['foto.png']);
+  });
+
+  test('an upload no chat claims is still a row of its own', () => {
+    // A session that was deleted kept its uploads in the project's pile: losing
+    // them from the screen would make the bytes impossible to delete.
+    const rows = buildScopeAssetRows(
+      [
+        file({ id: 'upl-1', sessionId: 'chat-a' }),
+        file({ id: 'huerfano', sessionId: 'sesion-borrada', sizeBytes: 999 }),
+      ],
+      [chat()],
+      untitledEs,
+    );
+    expect(rows.length).toBe(2);
+    const flat = rows.filter((row) => row.type === 'file');
+    expect(flat.map((row) => row.type === 'file' && row.file.id)).toEqual(['huerfano']);
+  });
+
+  test('the chat and the loose rows share one order', () => {
+    const rows = buildScopeAssetRows(
+      [file({ id: 'huerfano', sessionId: 'x', createdAt: '2026-08-01T00:00:00Z' })],
+      [chat()],
+      untitledEs,
+      'recent',
+    );
+    expect(rows[0].type).toBe('chat');
+    expect(rows[1].type).toBe('file');
   });
 });

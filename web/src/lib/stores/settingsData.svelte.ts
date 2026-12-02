@@ -116,6 +116,9 @@ export const settingsData = $state({
   assetsScope: null as string | null,
   assetsScopeFiles: [] as AssetFile[],
   assetsScopeArtifacts: [] as AssetFile[],
+  /** The same project, grouped by conversation: the drill-in reads like the
+   *  loose chats, one group per chat (02-12). */
+  assetsScopeChats: [] as ChatAssetGroup[],
   assetsLoading: false,
   assetsFetched: false,
   assetsError: null as string | null,
@@ -154,10 +157,12 @@ export async function fetchProjectAssets(slug: string): Promise<void> {
     const data = await res.json();
     settingsData.assetsScopeFiles = Array.isArray(data?.files) ? data.files : [];
     settingsData.assetsScopeArtifacts = Array.isArray(data?.artifacts) ? data.artifacts : [];
+    settingsData.assetsScopeChats = Array.isArray(data?.chats) ? data.chats : [];
     settingsData.assetsScope = slug;
   } catch (e) {
     settingsData.assetsScopeFiles = [];
     settingsData.assetsScopeArtifacts = [];
+    settingsData.assetsScopeChats = [];
     settingsData.assetsError = String(e);
   } finally {
     settingsData.assetsLoading = false;
