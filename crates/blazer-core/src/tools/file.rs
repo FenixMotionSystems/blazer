@@ -14,6 +14,22 @@ pub const DEFAULT_READ_FILE_LINE_LIMIT: usize = 250;
 /// generated source. `limit: 1` used to mean "put 100 MB in the history".
 const MAX_LINE_CHARS: usize = 2_000;
 
+/// Files bigger than this are read by streaming instead of whole. A log or a
+/// dump of a few gigabytes used to be `fs::read`-ed into memory — and one
+/// `lines()` pass over it — to answer with 250 of its lines, which either
+/// took the process's memory with it or never came back.
+const LARGE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Most bytes one window of a large file may carry, whatever `limit` asks for.
+/// A window of 250 lines of [`MAX_LINE_CHARS`] is already ~500 KB.
+const MAX_LARGE_WINDOW_BYTES: usize = 512 * 1024;
+
+/// Bytes of one line kept while scanning a large file: enough for
+/// [`MAX_LINE_CHARS`] characters of any UTF-8, and no more. The rest of the
+/// line is counted but not kept, so a file whose line is the whole file cannot
+/// fill the memory either.
+const MAX_SCANNED_LINE_BYTES: usize = MAX_LINE_CHARS * 4;
+
 /// Process-wide registry of per-path locks for `edit_file` and `write_file`.
 /// Every session's (and every swarm member's) `ToolExecutor` is its own
 /// independent instance with no shared state — without this, two concurrent
@@ -174,12 +190,16 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
         ));
     }
 
+    // A file too big to hold: stream it, say how big it is, and never count
+    // every line of it. See `read_large_file`.
+    let size = fs::metadata(path).await?.len();
+    if size > LARGE_FILE_BYTES {
+        return read_large_file(path, offset, limit.unwrap_or(DEFAULT_READ_FILE_LINE_LIMIT), size)
+            .await;
+    }
+
     let bytes = fs::read(path).await?;
-    let content = String::from_utf8(bytes).map_err(|_| {
-        anyhow::anyhow!(
-            "'{path}' is a binary file, not text: read_file shows text files, images (png, jpg, webp, gif), audio and video only."
-        )
-    })?;
+    let content = String::from_utf8(bytes).map_err(|_| binary_file(path))?;
     let total_lines: Vec<&str> = content.lines().collect();
     let total = total_lines.len();
 
@@ -248,11 +268,258 @@ fn cut_line(line: &str) -> std::borrow::Cow<'_, str> {
     let Some((cut_at, _)) = chars.nth(MAX_LINE_CHARS) else {
         return std::borrow::Cow::Borrowed(line);
     };
-    std::borrow::Cow::Owned(format!(
-        "{}…[{total} characters on this line; only the first {MAX_LINE_CHARS} are shown — filter it with Bash (cut -c, grep -o) to see the rest]",
-        &line[..cut_at],
-        total = line.chars().count(),
-    ))
+    std::borrow::Cow::Owned(cut_note(&line[..cut_at], line.chars().count()))
+}
+
+/// The note a cut line carries: what was shown, how long the line really is
+/// and what to do about it. Shared by the whole-file path and the streaming
+/// one so a line reads the same whichever door it came through.
+fn cut_note(visible: &str, total_chars: usize) -> String {
+    format!(
+        "{visible}…[{total_chars} characters on this line; only the first {MAX_LINE_CHARS} are shown — filter it with Bash (cut -c, grep -o) to see the rest]"
+    )
+}
+
+fn binary_file(path: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "'{path}' is a binary file, not text: read_file shows text files, images (png, jpg, webp, gif), audio and video only."
+    )
+}
+
+/// A size as a person reads it. `human_bytes` stops at megabytes, which turns a
+/// four-gigabyte dump into "4096.0 MB" — the number the model needs to see
+/// plainly is the one with the unit that says "do not read me whole".
+fn readable_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let value = bytes as f64;
+    if bytes >= GB as u64 {
+        format!("{:.1} GB", value / GB)
+    } else if bytes >= MB as u64 {
+        format!("{:.0} MB", value / MB)
+    } else if bytes >= KB as u64 {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// One window of a large file, read by streaming.
+struct LargeWindow {
+    /// The lines kept, already cut to [`MAX_LINE_CHARS`].
+    lines: Vec<String>,
+    /// 1-indexed number of the first line kept.
+    first_line: usize,
+    /// The window stopped because it already carried
+    /// [`MAX_LARGE_WINDOW_BYTES`], not because the lines ran out.
+    stopped_for_bytes: bool,
+    /// Every line the file has, when the scan reached its end. `None` while the
+    /// window filled up first: counting the rest would mean reading gigabytes
+    /// the model did not ask for.
+    total_lines: Option<usize>,
+}
+
+/// `read_file` for a file too big to hold in memory: stream it, keep one
+/// window, and say the size and how to ask for another range.
+///
+/// Nothing here reads more than a buffer and one line at a time, so a 4 GB
+/// dump costs the same memory as a 4 KB one. The only full pass is counting
+/// the lines before `offset` (cheap, no memory) and, when the window reaches
+/// the end of the file, the total.
+async fn read_large_file(
+    path: &str,
+    offset: usize,
+    wanted: usize,
+    size: u64,
+) -> anyhow::Result<String> {
+    let wanted = wanted.max(1);
+    let window = scan_large_file(path, offset, wanted).await?;
+
+    // An offset past the last line is the same answer as for a small file, and
+    // the scan already knows the total because it reached the end.
+    if window.lines.is_empty() {
+        if let Some(total) = window.total_lines {
+            return Ok(format!(
+                "[End of file: '{path}' has {total} lines total; offset {offset} is past the last line. There is nothing more to read.]"
+            ));
+        }
+        // Nothing at all was kept although the file is not empty: the first
+        // line alone is bigger than the whole window.
+        return Ok(format!(
+            "[Lines {offset}-{offset} of a file of {} — that line alone is {} characters long, more than this window carries. Nothing was returned.]",
+            readable_size(size),
+            MAX_LINE_CHARS,
+        ));
+    }
+
+    let first = window.first_line;
+    let last = first + window.lines.len() - 1;
+    let mut header = match window.total_lines {
+        Some(total) => format!(
+            "[Lines {first}-{last} of {total} total, in a file of {} — reached end of file: it ends at line {total}, so fewer lines were returned than requested; there is nothing after line {total}.]\n",
+            readable_size(size)
+        ),
+        None => format!(
+            "[Lines {first}-{last} of a file of {} — too big to count every line, so it has at least {last} lines. Use offset/limit to read another range (offset is a line number).]\n",
+            readable_size(size)
+        ),
+    };
+    if window.stopped_for_bytes {
+        header.push_str(&format!(
+            "[Stopped after {} of the {wanted} lines asked for: this window already carries {}. Ask for fewer lines, or start later with a bigger offset.]\n",
+            window.lines.len(),
+            readable_size(MAX_LARGE_WINDOW_BYTES as u64),
+        ));
+    }
+
+    Ok(format!("{header}{}", window.lines.join("\n")))
+}
+
+/// Read one window of lines out of a large file, byte by byte, keeping at most
+/// one buffer and one line of it.
+async fn scan_large_file(path: &str, offset: usize, wanted: usize) -> anyhow::Result<LargeWindow> {
+    use tokio::io::AsyncBufReadExt;
+
+    let file = fs::File::open(path).await?;
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, file);
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut first_line = 0usize;
+    // Lines completed so far.
+    let mut finished = 0usize;
+    let mut body_bytes = 0usize;
+    // The bytes of the line being read, capped at `MAX_SCANNED_LINE_BYTES`.
+    let mut current: Vec<u8> = Vec::new();
+    let mut current_chars = 0usize;
+    let mut current_bytes_seen = 0usize;
+    // Whether anything was seen since the last newline, so the last line of a
+    // file with no trailing newline is counted and an empty tail is not.
+    let mut pending = false;
+
+    loop {
+        let chunk = match reader.fill_buf().await {
+            Ok(chunk) => chunk,
+            Err(error) => return Err(error.into()),
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        let length = chunk.len();
+        let mut at = 0usize;
+        while at < length {
+            let rest = &chunk[at..];
+            let newline = rest.iter().position(|byte| *byte == b'\n');
+            let take = newline.unwrap_or(rest.len());
+            if take > 0 {
+                take_into_line(
+                    &rest[..take],
+                    &mut current,
+                    &mut current_chars,
+                    &mut current_bytes_seen,
+                );
+                pending = true;
+            }
+            if newline.is_none() {
+                at = length;
+                break;
+            }
+            finished += 1;
+            if finished >= offset {
+                let text = finish_line(path, &current, current_chars, current_bytes_seen)?;
+                if first_line == 0 {
+                    first_line = finished;
+                }
+                body_bytes += text.len();
+                lines.push(text);
+                // Enough lines, or a window that already weighs as much as it
+                // may: either way the rest of the file is not read.
+                if lines.len() >= wanted {
+                    return Ok(LargeWindow {
+                        lines,
+                        first_line,
+                        stopped_for_bytes: false,
+                        total_lines: None,
+                    });
+                }
+                if body_bytes >= MAX_LARGE_WINDOW_BYTES {
+                    return Ok(LargeWindow {
+                        lines,
+                        first_line,
+                        stopped_for_bytes: true,
+                        total_lines: None,
+                    });
+                }
+            }
+            current.clear();
+            current_chars = 0;
+            current_bytes_seen = 0;
+            pending = false;
+            at += take + 1;
+        }
+        reader.consume(length);
+    }
+
+    // A last line with no trailing newline is a line all the same.
+    if pending {
+        finished += 1;
+        if finished >= offset {
+            let text = finish_line(path, &current, current_chars, current_bytes_seen)?;
+            if first_line == 0 {
+                first_line = finished;
+            }
+            lines.push(text);
+        }
+    }
+
+    Ok(LargeWindow {
+        lines,
+        first_line,
+        stopped_for_bytes: false,
+        total_lines: Some(finished),
+    })
+}
+
+/// Add one slice of the byte stream to the line being read: count every
+/// character, keep the head only.
+fn take_into_line(bytes: &[u8], current: &mut Vec<u8>, chars: &mut usize, seen: &mut usize) {
+    // A UTF-8 character starts at a byte that is not a continuation byte.
+    *chars += bytes.iter().filter(|byte| (**byte & 0xC0) != 0x80).count();
+    *seen += bytes.len();
+    let room = MAX_SCANNED_LINE_BYTES.saturating_sub(current.len());
+    let take = room.min(bytes.len());
+    current.extend_from_slice(&bytes[..take]);
+}
+
+/// Turn the bytes of one finished line into the text the model gets, cut to
+/// [`MAX_LINE_CHARS`] with the same note `cut_line` writes.
+fn finish_line(
+    path: &str,
+    bytes: &[u8],
+    chars: usize,
+    bytes_seen: usize,
+) -> anyhow::Result<String> {
+    let visible = match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(error) => {
+            let valid = error.valid_up_to();
+            // A broken character in the middle is a binary file, exactly as the
+            // whole-file path says. An incomplete tail is only expected when
+            // this reader cut the line, and then the tail is simply dropped.
+            if error.error_len().is_some() || bytes_seen == bytes.len() {
+                return Err(binary_file(path));
+            }
+            std::str::from_utf8(&bytes[..valid])
+                .map_err(|_| binary_file(path))?
+                .to_string()
+        }
+    };
+    Ok(if chars > MAX_LINE_CHARS || visible.chars().count() > MAX_LINE_CHARS {
+        let cut: String = visible.chars().take(MAX_LINE_CHARS).collect();
+        cut_note(&cut, chars)
+    } else {
+        visible
+    })
 }
 
 /// Write content to a file
@@ -620,6 +887,173 @@ fn format_size(bytes: u64) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A file that is big on paper and tiny on disk: text at the head, then a
+    /// hole. Its size is what makes `read_file` take the streaming path; the
+    /// disk never sees the gigabytes.
+    fn sparse_file(dir: &std::path::Path, name: &str, head: &str, size: u64) -> std::path::PathBuf {
+        use std::io::Write;
+        let path = dir.join(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(head.as_bytes()).unwrap();
+        file.set_len(size).unwrap();
+        path
+    }
+
+    /// `read_file` on a dump of a few gigabytes used to `fs::read` it whole and
+    /// then walk every line of it, so the answer to "show me the first lines"
+    /// was minutes of work and gigabytes of memory. Now it streams a window,
+    /// says how big the file is, and says how to ask for another range.
+    #[tokio::test]
+    async fn a_multi_gigabyte_file_is_streamed_and_says_its_size_and_how_to_ask_for_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sparse_file(
+            dir.path(),
+            "volcado.log",
+            "primera linea\nsegunda linea\ntercera linea\n",
+            2 * 1024 * 1024 * 1024,
+        );
+
+        let out = read_file(&json!({
+            "path": path.to_string_lossy(),
+            "offset": 1,
+            "limit": 2,
+        }))
+        .await
+        .unwrap();
+
+        assert!(
+            out.starts_with("[Lines 1-2 of a file of 2.0 GB"),
+            "the header names the size and the window: {out}"
+        );
+        assert!(
+            out.contains("at least 2 lines") && out.contains("offset/limit"),
+            "it says what it knows and how to read on: {out}"
+        );
+        assert!(
+            out.contains("primera linea\nsegunda linea"),
+            "the two lines asked for are there: {out}"
+        );
+        assert!(
+            !out.contains("tercera linea"),
+            "and nothing outside the window: {out}"
+        );
+    }
+
+    /// The same window as the whole-file path would give: line numbers and
+    /// empty lines have to mean the same thing on both sides of the threshold.
+    #[tokio::test]
+    async fn a_streamed_window_numbers_its_lines_like_the_whole_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        // Just over LARGE_FILE_BYTES, so the streaming path reads it.
+        let mut head = String::from("a\n\nb\n");
+        while head.len() < (LARGE_FILE_BYTES as usize) + 1024 {
+            head.push_str("relleno\n");
+        }
+        let path = dir.path().join("lineas.log");
+        std::fs::write(&path, &head).unwrap();
+
+        let out = read_file(&json!({
+            "path": path.to_string_lossy(),
+            "offset": 1,
+            "limit": 3,
+        }))
+        .await
+        .unwrap();
+
+        let body = out.split(']').next_back().unwrap_or("").trim_start_matches('\n');
+        assert_eq!(body, "a\n\nb", "the empty line is a line: {out}");
+    }
+
+    /// Whatever `limit` asks for, one window of a huge file cannot carry the
+    /// whole file: the byte budget stops it and says so.
+    #[tokio::test]
+    async fn a_window_of_a_huge_file_stops_at_its_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("{}\n", "x".repeat(9 * 1024));
+        let mut head = String::new();
+        while head.len() < (LARGE_FILE_BYTES as usize) + (1024 * 1024) {
+            head.push_str(&line);
+        }
+        let path = dir.path().join("ancho.log");
+        std::fs::write(&path, &head).unwrap();
+
+        let out = read_file(&json!({
+            "path": path.to_string_lossy(),
+            "offset": 1,
+            "limit": 500,
+        }))
+        .await
+        .unwrap();
+
+        assert!(
+            out.contains("Stopped after"),
+            "the window says it was cut short: {out}"
+        );
+        assert!(
+            out.len() < MAX_LARGE_WINDOW_BYTES + 32 * 1024,
+            "the window stays inside its budget: {} bytes",
+            out.len()
+        );
+    }
+
+    /// A line longer than the line cap is cut, not carried: a file whose single
+    /// line is the whole file must not travel whole.
+    #[tokio::test]
+    async fn a_huge_line_is_cut_with_the_same_note_as_the_whole_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unalinea.log");
+        std::fs::write(&path, "z".repeat(LARGE_FILE_BYTES as usize + 4096)).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+
+        let out = read_file(&json!({
+            "path": path.to_string_lossy(),
+            "offset": 1,
+            "limit": 1,
+        }))
+        .await
+        .unwrap();
+
+        assert!(out.contains("characters on this line"), "{out}");
+        assert!(
+            out.contains(&format!("{}", size)),
+            "the note says how long the line really is: {out}"
+        );
+        assert!(
+            out.len() < MAX_LINE_CHARS + 512,
+            "only the head of the line travels: {} bytes",
+            out.len()
+        );
+    }
+
+    /// An offset past the last line of a huge file gets the same "end of file"
+    /// answer a small file gets, with the total it counted on the way.
+    #[tokio::test]
+    async fn an_offset_past_the_end_of_a_huge_file_still_says_the_total() {
+        let dir = tempfile::tempdir().unwrap();
+        // Few lines, big file: the offset below is really past the end.
+        let mut body = String::from("uno\ndos\ntres\n");
+        let filler = format!("{}\n", "r".repeat(100 * 1024));
+        while body.len() < (LARGE_FILE_BYTES as usize) + 1024 {
+            body.push_str(&filler);
+        }
+        let path = dir.path().join("corto-en-lineas.log");
+        std::fs::write(&path, &body).unwrap();
+
+        let out = read_file(&json!({
+            "path": path.to_string_lossy(),
+            "offset": 999_999,
+            "limit": 10,
+        }))
+        .await
+        .unwrap();
+
+        assert!(out.contains("End of file"), "{out}");
+        assert!(
+            out.contains(&format!("has {} lines total", body.lines().count())),
+            "{out}"
+        );
+    }
 
     // Bug: two sessions (background + foreground, or two swarm members) with
     // no shared state each read the pristine file, compute their own edit
