@@ -689,7 +689,7 @@ impl App {
     }
 
     /// `/session take [yes]`: the hand-over, spelled by the session it belongs
-    /// to (Javiju, 02-12).
+    /// to (decided 02-12).
     ///
     /// A word it does not know is answered with how the order is used, rather
     /// than with a guess: `yes` is the only argument it takes.

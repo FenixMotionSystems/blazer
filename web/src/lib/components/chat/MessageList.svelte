@@ -863,7 +863,7 @@
 }
 /* A passing host notice (a provider retry, a mode switch). With answers in
    cards it sits straight on the background; with answers on the background it
-   takes a pill so it still reads as "not the assistant" (Javiju, 02-11). */
+   takes a pill so it still reads as "not the assistant" (decided 02-11). */
 .system-note.host-notice {
   display: block; padding: 2px 0;
   background: transparent; border-left: none; border-radius: 0;

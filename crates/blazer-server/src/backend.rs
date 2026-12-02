@@ -2264,7 +2264,7 @@ impl BackendManager {
     /// A provider used to show only the models `providers.json` declared until
     /// someone opened the web picker (Mistral: `codestral-2508`, without the
     /// DeepSeek it also serves), and agents started through the MCP could not
-    /// pick the rest (Javiju, 27-11). This runs once at startup, off the
+    /// pick the rest (decided 27-11). This runs once at startup, off the
     /// startup path, and `refresh_models` now saves what it fetches, so the
     /// list also survives the restart after this one. A provider that is down
     /// or slow costs at most `per_provider` and does not hold up the others.

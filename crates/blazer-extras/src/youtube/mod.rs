@@ -1042,7 +1042,7 @@ pub fn select_best_subtitle_track(
         })
         .unwrap_or_default();
 
-    // The video's own language first (Javiju, 2026-11-02): a translation of
+    // The video's own language first (decided 2026-11-02): a translation of
     // captions that may already be weak garbles names ("Base Performance" →
     // «rendimiento básico»). The model translates better from the original.
     // `en-US` is declared, the track is `en-orig`: compare base languages.

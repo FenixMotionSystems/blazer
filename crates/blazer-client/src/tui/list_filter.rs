@@ -5,7 +5,7 @@
 //!
 //! * the provider picker kept its old scroll offset after a re-filter, so
 //!   typing "xiaomi" showed only the LAST match with the others scrolled out of
-//!   sight above (Javiju, 2026-10-03);
+//!   sight above (2026-10-03);
 //! * Ctrl+Backspace deleted a word in the session picker, one letter at a time
 //!   in the model picker, and nothing at all in the provider picker.
 //!

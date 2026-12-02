@@ -405,7 +405,7 @@ export interface LinkedFolder {
  * spells it.
  *
  * The two computers of one project do not share a path — `D:\x` on the PC and
- * `/home/user/proyectos/x` on the laptop are the same project — so the line
+ * `~/proyectos/x` on the laptop are the same project — so the line
  * shows both halves and normalises neither: the path is how the person
  * recognises which folder of which machine is talking to this project.
  */

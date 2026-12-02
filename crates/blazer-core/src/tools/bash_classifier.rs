@@ -1145,8 +1145,8 @@ fn workspace_text(ctx: &RiskContext) -> Option<String> {
 /// Two spellings of one place, ready to compare as text.
 ///
 /// A path with a drive letter is a Windows path, and that filesystem compares
-/// without case: the folder holds `C:\Users\me`, and the command names
-/// `c:\users\javiju`, yet both are the same place. Lowercasing only the drive
+/// without case: the folder holds `C:\Users\User`, and the command names
+/// `c:\users\user`, yet both are the same place. Lowercasing only the drive
 /// (as the path texts do) left the rest of the capitalised folder unmatched,
 /// so a delete inside it read as outside and came out CRITICAL (17-11).
 /// A Unix path keeps its case.

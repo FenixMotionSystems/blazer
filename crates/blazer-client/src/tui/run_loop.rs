@@ -741,7 +741,7 @@ impl App {
 /// `command_modal_guards` drive this exact chain per modal. Returns true when
 /// the key was consumed; false when nothing claimed it — the loop then drops
 /// the key, and the text typed before the modal opened stays in its composer
-/// (Javiju's «/new» sighting, 24-11).
+/// (the «/new» sighting, 24-11).
 pub(super) async fn handle_modal_enter(&mut self, key: crossterm::event::KeyEvent) -> bool {
         if self.handle_chatgpt_key(key) {
             return true;
@@ -2061,7 +2061,7 @@ where
                                         }
                                         // Nothing in the modal consumed Enter: the key is
                                         // dropped and the text typed before the modal
-                                        // opened stays in its composer — Javiju's «/new»
+                                        // opened stays in its composer — the «/new»
                                         // sighting (24-11). The guards in
                                         // `command_modal_guards` pin the invariant that
                                         // it never leaves as a message to the model,
@@ -2962,7 +2962,7 @@ where
                                 //
                                 // Three things wanted the arrow keys and only
                                 // two of them are about where you are typing.
-                                // The order Javiju set: the cursor inside the
+                                // The order, set then: the cursor inside the
                                 // input box first, the message history second,
                                 // and the transcript last — and the transcript
                                 // is the one that gets a modifier, because it

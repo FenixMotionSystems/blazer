@@ -138,7 +138,7 @@ fn memory_dirs_from_manifest(
 /// server**, as opposed to `project`, which is the same folder's own memory on
 /// this machine.
 ///
-/// They coexist (Javiju, 30-11, answer 6): `project` is this folder's notes and
+/// They coexist (decided 30-11, answer 6): `project` is this folder's notes and
 /// nothing else sees them; `shared` is the project's memory on the server, the
 /// one the web and every linked machine read. Neither replaces the other, and
 /// the index shows both so the model can tell which one it is writing to.
@@ -197,7 +197,7 @@ pub fn remote_memory_from_manifest(manifest: Option<&str>) -> Option<RemoteMemor
 
 /// Where a project's notes live: the same folder `workspace` names.
 ///
-/// Decided by Javiju on 2026-11-30: **a project's memory lives in `~/.blazer`,
+/// Decided on 2026-11-30: **a project's memory lives in `~/.blazer`,
 /// never inside the repository.** Until then `project` wrote `<repo>/memory/`,
 /// so an agent's notes ended up in git unless somebody ignored them, and the
 /// project had two homes that never spoke (`workspace` in

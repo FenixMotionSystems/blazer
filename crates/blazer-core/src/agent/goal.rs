@@ -5,7 +5,7 @@
 //! hard conditions, real commands whose exit code proves the work. Taken from
 //! them: a judge that can answer "impossible", a continuation note that asks
 //! for evidence instead of a bare "keep working" (Codex), and a goal that
-//! survives a restart. No token budget (Javiju: nobody knows in advance how
+//! survives a restart. No token budget (nobody knows in advance how
 //! many a model needs); instead a review runs beside the work every few
 //! rounds and can say "stop and rethink".
 

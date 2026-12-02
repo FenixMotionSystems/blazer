@@ -634,7 +634,7 @@
           // `compacted`, which the transcript already knows how to show.
         } else if (result.kind === 'open-model') {
           // The order configures: it opens the control it configures, on the
-          // part it names (Javiju, 02-12).
+          // part it names (decided 02-12).
           openModelModal(result.focus);
         } else {
           // `/mode`: the chat's permission mode lives in Settings, so that is

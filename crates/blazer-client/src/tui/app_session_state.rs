@@ -1425,7 +1425,7 @@ impl App {
         // The global `app.status` conflates every session. A background swarm
         // keeps it `Generating` even when the FOCUSED session is idle, which
         // stranded a member-completion wake on an idle coordinator until the
-        // user typed (Javiju's "results dump on my next message"). Carve out
+        // user typed (the "results dump on my next message" sighting). Carve out
         // exactly that case — `Generating` while the active session is genuinely
         // idle — and leave every other status (WaitingApproval, WaitingUserInput,
         // Error, Starting, Connecting) gating exactly as before.

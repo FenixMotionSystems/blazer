@@ -199,8 +199,8 @@ impl App {
         //
         // The ladder is read the same way the picker reads it
         // (`effort_values_for`): what the server announced for this model
-        // first, then the catalogue. Judging by the heuristic table told Javiju
-        // that `xhigh` "may not be supported" on a model whose models.dev entry
+        // first, then the catalogue. The heuristic table alone said `xhigh`
+        // "may not be supported" on a model whose models.dev entry
         // lists it explicitly — a warning that is wrong is worse than none,
         // because the next real one gets ignored too. And reading only the
         // catalogue made the note contradict the picker: on 2026-11-30 the

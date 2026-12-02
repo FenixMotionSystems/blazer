@@ -31,7 +31,7 @@ export type SlashResult =
    *  transcript; the server answers with `compacting` and `compacted`. */
   | { kind: 'compact' }
   /** An order that configures opens the control it configures, instead of
-   *  answering with a paragraph (Javiju, 02-12). `focus` says which part of the
+   *  answering with a paragraph (decided 02-12). `focus` says which part of the
    *  selector the person came for: the model list, the provider column or the
    *  reasoning-effort menu. */
   | { kind: 'open-model'; focus: ModelFocus }

@@ -268,7 +268,7 @@
 
   type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'generation' | 'general' | 'design' | 'signature' | 'notifications' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets' | 'costs';
   // An order that configures opens the section it configures (`/mode` →
-  // Permisos, Javiju, 02-12). Without one it reopens where the person was.
+  // Permisos, decided 02-12). Without one it reopens where the person was.
   const askedSection = app.modal?.type === 'settings' ? app.modal.section : undefined;
   let activeSection = $state<SettingsSection>((askedSection ?? lastSection) as SettingsSection);
   $effect(() => {
@@ -903,7 +903,7 @@
    define locally). .s-panel is unique to settings, so there is no leakage. */
 /* A section is a title and its rows, not a box: the panel is already the
    surface, and a bordered card inside it, holding bordered hint boxes, made
-   three nested frames (Javiju 02-11: «cajas dentro de cajas, feotes»).
+   three nested frames (decided 02-11: «cajas dentro de cajas, feotes»).
    Sections are separated by one hairline instead. */
 .s-panel :global(.card) {
   background: transparent; border: none; border-radius: 0;

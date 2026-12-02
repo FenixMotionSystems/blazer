@@ -1,4 +1,4 @@
-/** A conversation's title, typed in when it arrives (Javiju, 30-11: like
+/** A conversation's title, typed in when it arrives (decided 30-11: like
  *  ChatGPT's). The model writes the title in one go, so the typing is only on
  *  screen: a pace of its own, never longer than `TYPEWRITER_TOTAL_MS`. */
 

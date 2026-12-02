@@ -204,7 +204,7 @@ impl App {
         match key.code {
             // Enter borrows the provider and model pickers, with the search
             // and the mouse they already have, instead of cycling one model
-            // at a time (Javiju, 11-11). The row is written only at the end of
+            // at a time (decided 11-11). The row is written only at the end of
             // the trip, so Escaping out of it changes nothing.
             crossterm::event::KeyCode::Enter => return self.open_task_row_provider_picker(row),
             crossterm::event::KeyCode::Esc => return self.close_and_save_task_models(),
@@ -809,7 +809,7 @@ mod tests {
 }
 
 /// `/models` borrows the provider and model pickers, with their search and
-/// their mouse, instead of growing a third list of its own (Javiju, 11-11).
+/// their mouse, instead of growing a third list of its own (decided 11-11).
 /// Enter on a row opens the provider list; the model list of the chosen
 /// provider follows, and the choice lands in the row — never in the active
 /// model, which is what those pickers change on their own.

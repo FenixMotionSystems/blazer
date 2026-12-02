@@ -1,7 +1,7 @@
 //! Desktop notices: the TUI tells the person when it needs them or is done,
 //! but only when the session the news is about is not in front of them.
 //!
-//! Javiju's rule (15-11): an agent that finishes or needs something tells
+//! The rule (15-11): an agent that finishes or needs something tells
 //! whoever drives it, through that one's channel. Someone looking at the TUI
 //! sees it live; someone who is not gets a system notice. (A Claude session
 //! driving Blazer through MCP gets the stop as `agent_wait`'s result.)

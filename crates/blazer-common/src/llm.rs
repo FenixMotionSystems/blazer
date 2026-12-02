@@ -3682,7 +3682,7 @@ fn media_part(
     let data_uri = format!("data:{};base64,{}", att.mime_type, data);
     let part = match kind {
         // Bare base64 plus `format` for every provider: measured to work on
-        // PrimaLabs and on Xiaomi's own API (Javiju's MULTIMODAL.md,
+        // PrimaLabs and on Xiaomi's own API (both providers' docs,
         // 2026-10-20). The data URI Xiaomi documents is refused by PrimaLabs
         // and was never shown to work anywhere.
         MediaKind::Audio => serde_json::json!({
@@ -4392,8 +4392,8 @@ impl LlmProvider for OpenAiCompatClient {
                                                 // opened at that point meets a renderer whose
                                                 // thinking block is already closed — so the
                                                 // tags land in the answer as literal
-                                                // `<think>…</think>`, which is what Javiju
-                                                // saw on 2026-09-12. responses.rs already
+                                                // `<think>…</think>`, which is what came back
+                                                // on 2026-09-12. responses.rs already
                                                 // refuses this; the chat-completions path
                                                 // never learned. It is still accumulated
                                                 // above, so the trace keeps it; only the

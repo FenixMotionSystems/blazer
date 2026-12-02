@@ -2248,7 +2248,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       if (!sid) break;
       // A host notice ("el proveedor pidió esperar 2 s; reintento 1 de 5…"),
       // not something the assistant said: it renders as a system note and is
-      // never persisted, so it is gone once the turn reloads (Javiju, 02-11:
+      // never persisted, so it is gone once the turn reloads (decided 02-11:
       // it only explains why this moment is slow).
       const notice = {
         id: crypto.randomUUID(),

@@ -83,7 +83,7 @@
 
   <!-- The chat's own mode: what the server applies to this conversation's next
        turns. It had no home in the interface — only `/mode` — so that order now
-       opens here, where the mode can be seen and changed (Javiju, 02-12). -->
+       opens here, where the mode can be seen and changed (decided 02-12). -->
   <div class="cm-block">
     <div class="cm-head">
       <span class="cm-title">{copy.chatModeTitle}</span>

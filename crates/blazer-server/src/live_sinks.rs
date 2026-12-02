@@ -56,8 +56,8 @@ struct LiveSession {
 /// Capturing the sender once, when the run starts, is what made a mid-run
 /// refresh go black — every chunk after the reload was written into a channel
 /// whose reader had already gone away, and the only way to see progress was to
-/// reload again and read the transcript back off disk. On 2026-08-22 Javiju
-/// watched a research run for three minutes that way: the GPU audibly working,
+/// reload again and read the transcript back off disk. On 2026-08-22 a
+/// research run went three minutes that way: the GPU audibly working,
 /// the screen showing nothing.
 #[derive(Clone, Default)]
 pub struct LiveSinks(Arc<RwLock<HashMap<String, LiveSession>>>);

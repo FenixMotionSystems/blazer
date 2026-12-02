@@ -187,7 +187,7 @@ const UNHEARD_WAIT_MS: u64 = 25 * 60 * 1000;
 /// The longest any `agent_wait` lasts. The caller's prompt cache lives one
 /// hour: a session that waits longer wakes up to pay its whole context again.
 /// Answering at 55 minutes wakes it in time, and it simply waits again
-/// (Javiju, 17-11).
+/// (decided 17-11).
 const CACHE_SAFE_WAIT_MS: u64 = 55 * 60 * 1000;
 
 /// The timeout `agent_wait` passes to the host: what the caller asked for,
