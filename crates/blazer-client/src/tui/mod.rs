@@ -31,6 +31,8 @@ pub(crate) mod desktop_notice;
 mod input_trace;
 mod run_loop;
 mod session_handler;
+#[cfg(test)]
+mod command_modal_guards;
 mod swarm_message_card;
 mod swarm_supervisor;
 

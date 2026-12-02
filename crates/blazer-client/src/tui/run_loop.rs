@@ -572,6 +572,107 @@ mod alt_digit_tests {
     }
 }
 
+impl App {
+
+/// The run loop's Enter arm for an open modal, as a method: the guards in
+/// `command_modal_guards` drive this exact chain per modal. Returns true when
+/// the key was consumed; false when nothing claimed it — the loop then drops
+/// the key, and the text typed before the modal opened stays in its composer
+/// (Javiju's «/new» sighting, 24-11).
+pub(super) async fn handle_modal_enter(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        if self.handle_chatgpt_key(key) {
+            return true;
+        }
+        if self.handle_task_models_key(key) {
+            return true;
+        }
+        if let Some(AppModal::ImagePreview(ref path)) = self.modal.clone() {
+            open_image_externally(path);
+            return true;
+        }
+        if self.confirm_model_picker().await {
+            return true;
+        }
+        if matches!(self.modal.as_ref(), Some(AppModal::Help(_))) {
+            // The help as a launcher: Enter
+            // runs the highlighted command or
+            // mode; anything that only
+            // explains falls back to its
+            // detail (as before).
+            if !self.launch_selected_help_entry() {
+                self.open_help_detail();
+            }
+            return true;
+        }
+        if self.confirm_effort_picker() {
+            return true;
+        }
+        if matches!(
+            self.modal.as_ref(),
+            Some(AppModal::ProviderCustom(_))
+        ) {
+            self.provider_custom_save();
+            return true;
+        }
+        if self.confirm_provider_picker().await {
+            return true;
+        }
+        // A title being typed ends here: Enter
+        // saves it instead of opening the row.
+        if let Some((kind, message)) =
+            self.session_picker_confirm_rename()
+        {
+            self.raise_session_picker_toast(kind, message);
+            return true;
+        }
+        if self.confirm_session_picker().await {
+            return true;
+        }
+        if self.confirm_mcp_action_picker().await {
+            return true;
+        }
+        if self.confirm_mcp_registry_picker().await {
+            return true;
+        }
+        if self.confirm_theme_picker() {
+            return true;
+        }
+        if self.confirm_rewind_picker() {
+            return true;
+        }
+        if matches!(self.modal.as_ref(), Some(AppModal::Tools(_))) {
+            let message = self.toggle_tools_switch();
+            if !message.trim().is_empty() {
+                self.push_system_message(message);
+            }
+            return true;
+        }
+        if matches!(self.modal.as_ref(), Some(AppModal::AgentDeleteConfirm { .. })) {
+            self.agent_delete_confirm();
+            return true;
+        }
+        if matches!(self.modal.as_ref(), Some(AppModal::AgentNew(_))) {
+            self.agent_new_save();
+            return true;
+        }
+        if matches!(self.modal.as_ref(), Some(AppModal::Sync(_))) {
+            self.sync_modal_advance_or_confirm().await;
+            return true;
+        }
+        if matches!(self.modal.as_ref(), Some(AppModal::AgentsList(_))) {
+            // Enter on a selected profile opens the in-TUI editor
+            // (V4) — same as pressing [e].
+            self.open_agent_edit_from_list_selected();
+            return true;
+        }
+        if let Some(AppModal::SwarmSpawnApproval(_)) = self.modal {
+            self.approve_swarm_spawn_modal();
+            return true;
+        }
+        false
+    }
+}
+
 pub async fn run_app<B: Backend + std::io::Write>(
     terminal: &mut Terminal<B>,
     resume_session_id: Option<String>,
@@ -1774,95 +1875,16 @@ where
                                 }
                                 (KeyCode::Enter, KeyModifiers::NONE) => {
                                     if app.modal.is_some() && app.startup_complete {
-                                        if app.handle_chatgpt_key(key) {
+                                        if app.handle_modal_enter(key).await {
                                             continue;
                                         }
-                                        if app.handle_task_models_key(key) {
-                                            continue;
-                                        }
-                                        if let Some(AppModal::ImagePreview(ref path)) = app.modal.clone() {
-                                            open_image_externally(path);
-                                            continue;
-                                        }
-                                        if app.confirm_model_picker().await {
-                                            continue;
-                                        }
-                                        if matches!(app.modal.as_ref(), Some(AppModal::Help(_))) {
-                                            // The help as a launcher: Enter
-                                            // runs the highlighted command or
-                                            // mode; anything that only
-                                            // explains falls back to its
-                                            // detail (as before).
-                                            if !app.launch_selected_help_entry() {
-                                                app.open_help_detail();
-                                            }
-                                            continue;
-                                        }
-                                        if app.confirm_effort_picker() {
-                                            continue;
-                                        }
-                                        if matches!(
-                                            app.modal.as_ref(),
-                                            Some(AppModal::ProviderCustom(_))
-                                        ) {
-                                            app.provider_custom_save();
-                                            continue;
-                                        }
-                                        if app.confirm_provider_picker().await {
-                                            continue;
-                                        }
-                                        // A title being typed ends here: Enter
-                                        // saves it instead of opening the row.
-                                        if let Some((kind, message)) =
-                                            app.session_picker_confirm_rename()
-                                        {
-                                            app.raise_session_picker_toast(kind, message);
-                                            continue;
-                                        }
-                                        if app.confirm_session_picker().await {
-                                            continue;
-                                        }
-                                        if app.confirm_mcp_action_picker().await {
-                                            continue;
-                                        }
-                                        if app.confirm_mcp_registry_picker().await {
-                                            continue;
-                                        }
-                                        if app.confirm_theme_picker() {
-                                            continue;
-                                        }
-                                        if app.confirm_rewind_picker() {
-                                            continue;
-                                        }
-                                        if matches!(app.modal.as_ref(), Some(AppModal::Tools(_))) {
-                                            let message = app.toggle_tools_switch();
-                                            if !message.trim().is_empty() {
-                                                app.push_system_message(message);
-                                            }
-                                            continue;
-                                        }
-                                        if matches!(app.modal.as_ref(), Some(AppModal::AgentDeleteConfirm { .. })) {
-                                            app.agent_delete_confirm();
-                                            continue;
-                                        }
-                                        if matches!(app.modal.as_ref(), Some(AppModal::AgentNew(_))) {
-                                            app.agent_new_save();
-                                            continue;
-                                        }
-                                        if matches!(app.modal.as_ref(), Some(AppModal::Sync(_))) {
-                                            app.sync_modal_advance_or_confirm().await;
-                                            continue;
-                                        }
-                                        if matches!(app.modal.as_ref(), Some(AppModal::AgentsList(_))) {
-                                            // Enter on a selected profile opens the in-TUI editor
-                                            // (V4) — same as pressing [e].
-                                            app.open_agent_edit_from_list_selected();
-                                            continue;
-                                        }
-                                        if let Some(AppModal::SwarmSpawnApproval(_)) = app.modal {
-                                            app.approve_swarm_spawn_modal();
-                                            continue;
-                                        }
+                                        // Nothing in the modal consumed Enter: the key is
+                                        // dropped and the text typed before the modal
+                                        // opened stays in its composer — Javiju's «/new»
+                                        // sighting (24-11). The guards in
+                                        // `command_modal_guards` pin the invariant that
+                                        // it never leaves as a message to the model,
+                                        // per modal.
                                     } else if app.startup_complete {
                                         if app.mention_popup_selected.is_some() {
                                             app.accept_mention();
