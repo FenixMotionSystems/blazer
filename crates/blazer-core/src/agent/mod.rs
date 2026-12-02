@@ -3272,9 +3272,26 @@ impl Agent {
         if now == self.connectors_seen {
             return;
         }
-        if let Some(note) =
-            blazer_common::connectors::describe_connector_changes(&self.connectors_seen, &now)
-        {
+        // An MCP connector switched on has no `ToolType` to describe: its
+        // tools are the server's own, and the note has to name them or the
+        // model would have to guess after the prompt was built.
+        let mcp_tools: Vec<blazer_common::connectors::McpToolSummary> = self
+            .mcp_executor
+            .as_ref()
+            .and_then(|executor| executor.live_mcp_tools())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| blazer_common::connectors::McpToolSummary {
+                server: entry.server_name,
+                tool: entry.tool_name,
+                description: entry.description,
+            })
+            .collect();
+        if let Some(note) = blazer_common::connectors::describe_connector_changes(
+            &self.connectors_seen,
+            &now,
+            &mcp_tools,
+        ) {
             self.pending_system_reminders.push(note);
         }
         // A subagent keeps the toolset its definition gave it.
@@ -9430,6 +9447,93 @@ mod host_reminder_tests {
             .connector_refusal(&ToolType::YoutubeFrames)
             .expect("an off connector refuses its calls");
         assert!(refusal.contains("YouTube connector"));
+
+        assert_eq!(
+            agent.combined_system_prompt(),
+            prompt_before,
+            "the prompt is never rebuilt"
+        );
+    }
+
+    /// An MCP executor that only knows how to list its tools: enough to check
+    /// what the mid-conversation note names.
+    struct FakeMcpTools(Vec<crate::tools::search::McpToolEntry>);
+
+    #[async_trait::async_trait]
+    impl McpToolExecutor for FakeMcpTools {
+        async fn call_mcp_tool(
+            &self,
+            _server: &str,
+            _tool: &str,
+            _arguments: serde_json::Value,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+
+        fn live_mcp_tools(&self) -> Option<Vec<crate::tools::search::McpToolEntry>> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn mcp_tool(server: &str, tool: &str, description: &str) -> crate::tools::search::McpToolEntry {
+        crate::tools::search::McpToolEntry {
+            server_name: server.to_string(),
+            tool_name: tool.to_string(),
+            description: description.to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+            annotations: Default::default(),
+        }
+    }
+
+    // Design of 01-12, lote 4 task 3: the connector note covers the MCP
+    // connectors too. Switching one on mid-conversation says what its tools
+    // are, because they were not in the prompt; switching it off says the
+    // calls will be refused. The prompt itself is never rebuilt.
+    #[tokio::test]
+    async fn an_mcp_connector_switched_mid_session_is_a_note_with_its_tools() {
+        use blazer_common::connectors::ConnectorsConfig;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("mcp-connector-change-test".into())
+            .mcp_executor(Arc::new(FakeMcpTools(vec![
+                mcp_tool("correo", "mail_read", "Read a thread"),
+                mcp_tool("correo", "mail_send", "Send an answer"),
+                mcp_tool("kicad", "open_board", "Open a board"),
+            ])))
+            .build(event_tx)
+            .expect("agent builds");
+        agent.connectors_seen = ConnectorsConfig::default();
+        agent.pending_system_reminders.clear();
+        let prompt_before = agent.combined_system_prompt();
+
+        let mut correo_on = ConnectorsConfig::default();
+        correo_on.set_mcp_enabled("correo", true);
+        agent.note_connector_changes_against(correo_on.clone());
+        assert_eq!(agent.pending_system_reminders.len(), 1);
+        let note = &agent.pending_system_reminders[0];
+        assert!(note.contains("MCP connector `correo` switched ON"), "{note}");
+        assert!(note.contains("`mail_read`"), "{note}");
+        assert!(note.contains("Read a thread"), "{note}");
+        assert!(note.contains("`mail_send`"), "{note}");
+        assert!(
+            !note.contains("open_board"),
+            "only the connector that changed is named: {note}"
+        );
+
+        // The same switches again are not news.
+        agent.note_connector_changes_against(correo_on);
+        assert_eq!(agent.pending_system_reminders.len(), 1);
+
+        agent.note_connector_changes_against(ConnectorsConfig::default());
+        assert_eq!(agent.pending_system_reminders.len(), 2);
+        let off = &agent.pending_system_reminders[1];
+        assert!(off.contains("MCP connector `correo` switched OFF"), "{off}");
+        assert!(off.contains("refused"), "{off}");
 
         assert_eq!(
             agent.combined_system_prompt(),
