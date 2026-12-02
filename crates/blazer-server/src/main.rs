@@ -2565,6 +2565,78 @@ fn permission_mode_for_client_mode(mode: &str) -> PermissionMode {
     }
 }
 
+/// What a chat message asks the server for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatOrder {
+    /// A turn: the model answers, tools run, the transcript grows.
+    Turn,
+    /// `/compact`: the session's own transcript is summarised and a compaction
+    /// marker is appended. No prompt of the person's reaches the model, and no
+    /// user message is written.
+    Compact,
+}
+
+/// Why an order was refused, with the key the chat words for itself. The
+/// server speaks no language of its own (see `ServerMessage::Error`), so the
+/// English sentence is only the fallback for a client that does not know it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderRefusal {
+    /// A compaction names the session it compacts.
+    CompactNeedsSession,
+    /// That session is answering right now: a compaction would cut the reply
+    /// the person is reading.
+    CompactBusy,
+}
+
+impl OrderRefusal {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::CompactNeedsSession => "compact_needs_session",
+            Self::CompactBusy => "compact_busy",
+        }
+    }
+
+    pub(crate) fn fallback(self) -> &'static str {
+        match self {
+            Self::CompactNeedsSession => {
+                "a compaction needs the session it compacts: the order carried no session_id"
+            }
+            Self::CompactBusy => {
+                "this conversation is answering right now: compact once it has finished"
+            }
+        }
+    }
+}
+
+/// The key a core sentence carries to the chat, when the chat has words of its
+/// own for it. The core writes English; `/compact` has a translation.
+pub(crate) fn chat_error_code(message: &str) -> Option<&'static str> {
+    if message.starts_with("Nothing to compact") {
+        Some("compact_nothing")
+    } else {
+        None
+    }
+}
+
+/// A message is a turn unless it says it is a compaction, and a compaction is
+/// only accepted for a session that exists and is not answering.
+pub(crate) fn chat_order(
+    compact: bool,
+    session: Option<&str>,
+    session_is_busy: bool,
+) -> Result<ChatOrder, OrderRefusal> {
+    if !compact {
+        return Ok(ChatOrder::Turn);
+    }
+    let Some(_session) = session.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Err(OrderRefusal::CompactNeedsSession);
+    };
+    if session_is_busy {
+        return Err(OrderRefusal::CompactBusy);
+    }
+    Ok(ChatOrder::Compact)
+}
+
 /// The frame that tells the Coder form its launch was refused.
 ///
 /// The tag is the draft session the form launched with: it is the only thing
@@ -3763,7 +3835,30 @@ async fn handle_client_message(
             agent_slug,
             reasoning_effort,
             deep_research,
+            compact,
         } => {
+            // A compaction borrows a turn's setup and nothing else: it needs
+            // the session it compacts, and it must not walk over a reply that
+            // is being written (`/compact` waits its turn in the TUI too).
+            let compact_session = session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let session_is_busy = match compact_session {
+                Some(id) => state.session_manager.get(id).await.is_some(),
+                None => false,
+            };
+            if let Err(refusal) = chat_order(compact, compact_session, session_is_busy) {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
+                        message: refusal.fallback().to_string(),
+                        session_id: compact_session.unwrap_or_default().to_string(),
+                        code: Some(refusal.code().to_string()),
+                    })?
+                    .into(),
+                ));
+                return Ok(());
+            }
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
             // A turn that carries no project still belongs to the one its
@@ -4335,6 +4430,9 @@ async fn handle_client_message(
             let injection_box = Arc::new(blazer_core::injection_box::InjectionBox::default());
             let (host_tx, host_rx) =
                 mpsc::unbounded_channel::<blazer_core::protocol::HostMessage>();
+            // The compaction waits for its own trigger on this channel, as the
+            // TUI's `SubmitKind::Compact` does; the handle keeps the original.
+            let host_tx_for_compaction = host_tx.clone();
             let workspace_dir = if restrict_web_chat {
                 Some(session_workspace_root.clone())
             } else {
@@ -4694,7 +4792,25 @@ async fn handle_client_message(
                 }
             }
 
-            {
+            if compact {
+                // The agent is built exactly as a turn's, so the summary is
+                // asked of the session's own model (or of the compaction slot,
+                // when the builder resolved one) on the conversation's own
+                // prefix — the same call the automatic rung makes. Then the
+                // manual compaction runs instead of a turn, and nothing of it
+                // is written as a message from the person.
+                let session_mgr = Arc::clone(&state.session_manager);
+                let sid = session_id.clone();
+                tokio::spawn(async move {
+                    let mut agent = agent;
+                    let _ = host_tx_for_compaction
+                        .send(blazer_core::protocol::HostMessage::Compact);
+                    if let Err(error) = agent.run_manual_compaction().await {
+                        warn!(%error, "manual compaction failed");
+                    }
+                    session_mgr.remove(&sid).await;
+                });
+            } else {
                 let session_mgr = Arc::clone(&state.session_manager);
                 let sid = session_id.clone();
                 tokio::spawn(async move {
@@ -4941,6 +5057,17 @@ async fn handle_client_message(
                         },
                         agent_msg,
                     );
+                    // A sentence the chat has words of its own for (`/compact`
+                    // with nothing to shrink) travels with its key, so the tab
+                    // says it in the reader's language instead of showing the
+                    // core's English.
+                    for step in &mut steps {
+                        if let ServerMessage::Error { message, code, .. } = step {
+                            if let Some(key) = chat_error_code(message) {
+                                *code = Some(key.to_string());
+                            }
+                        }
+                    }
                     // A step that needs the person, or that ends the turn, is
                     // also worth a notice on the devices that are not this tab.
                     // The presence check keeps it quiet where the session is
@@ -6701,6 +6828,225 @@ mod coder_control_tests {
         assert!(
             jobs["job-a"].pending_question.is_some(),
             "the job still waiting keeps its question"
+        );
+    }
+}
+
+/// `/compact` from the web chat: the order it travels as, what is refused, and
+/// the compaction the server runs on the session's own transcript.
+#[cfg(test)]
+mod compact_order_tests {
+    use super::*;
+
+    #[test]
+    fn a_message_without_the_flag_is_a_turn() {
+        assert_eq!(chat_order(false, None, false), Ok(ChatOrder::Turn));
+        assert_eq!(
+            chat_order(false, Some("s1"), true),
+            Ok(ChatOrder::Turn),
+            "a turn while another answers is the cancel-and-replace path, not a refusal"
+        );
+    }
+
+    #[test]
+    fn a_compaction_names_the_session_it_compacts() {
+        assert_eq!(
+            chat_order(true, None, false),
+            Err(OrderRefusal::CompactNeedsSession)
+        );
+        assert_eq!(
+            chat_order(true, Some("   "), false),
+            Err(OrderRefusal::CompactNeedsSession),
+            "a blank id is no session either"
+        );
+        assert_eq!(
+            chat_order(true, Some("s1"), false),
+            Ok(ChatOrder::Compact)
+        );
+    }
+
+    #[test]
+    fn a_compaction_refuses_a_session_that_is_answering() {
+        assert_eq!(
+            chat_order(true, Some("s1"), true),
+            Err(OrderRefusal::CompactBusy)
+        );
+        assert_eq!(OrderRefusal::CompactBusy.code(), "compact_busy");
+        assert_eq!(
+            OrderRefusal::CompactNeedsSession.code(),
+            "compact_needs_session"
+        );
+    }
+
+    #[test]
+    fn nothing_to_compact_travels_with_the_key_the_chat_translates() {
+        assert_eq!(
+            chat_error_code("Nothing to compact yet — not enough conversation history."),
+            Some("compact_nothing")
+        );
+        assert_eq!(chat_error_code("the provider said no"), None);
+    }
+}
+
+/// The compaction itself, end to end: a real agent, a real transcript and a
+/// provider that answers the summary. What the card then shows is `/status`'s
+/// business, and both read `compute_context_window_metrics`.
+#[cfg(test)]
+mod compact_compaction_tests {
+    use super::*;
+    use blazer_core::context_metrics::{compute_context_window_metrics, AUTO_PCT};
+    use blazer_core::session::now_ts;
+    use blazer_core::SessionEntry;
+    use blazer_common::llm::{ChatInput, LlmHealth, LlmProvider, StreamEvent};
+    use std::future::Future;
+    use std::pin::Pin;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    /// Answers the summary request with the XML the compaction asks for. The
+    /// only model call a manual compaction makes.
+    struct SummaryProvider;
+
+    impl LlmProvider for SummaryProvider {
+        fn health(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            _input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(StreamEvent::Token {
+                        content: "<COMPACTION><BRIEF>Se habló de pantallas y de una placa.</BRIEF></COMPACTION>"
+                            .to_string(),
+                    })
+                    .await;
+                let _ = tx
+                    .send(StreamEvent::Done {
+                        tokens_predicted: 12,
+                        tokens_evaluated: 10,
+                        duration_ms: 1,
+                        finish_reason: None,
+                    })
+                    .await;
+            });
+            rx
+        }
+    }
+
+    const SESSION: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    fn long_session(dir: &std::path::Path) {
+        let mut store =
+            blazer_core::SessionStore::new_in_dir(dir, SESSION).expect("a session store");
+        store
+            .append(&SessionEntry::SessionStart {
+                session_id: SESSION.to_string(),
+                project_dir: None,
+                ts: now_ts(),
+            })
+            .expect("a start");
+        store
+            .append(&SessionEntry::SessionMeta {
+                title: None,
+                preview: None,
+                mode: Some("chat".into()),
+                ephemeral: None,
+                title_locked: None,
+                model: None,
+                provider_id: None,
+                ts: now_ts(),
+            })
+            .expect("metadata");
+        for turn in 0..8 {
+            let text = "x".repeat(6_000);
+            store
+                .append(&SessionEntry::User {
+                    content: format!("{turn} {text}"),
+                    ts: now_ts(),
+                    kind: None,
+                })
+                .expect("a message");
+            store
+                .append(&SessionEntry::Assistant {
+                    content: format!("{turn} {text}"),
+                    thinking: None,
+                    ts: now_ts(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .expect("an answer");
+        }
+    }
+
+    fn conversation(entries: &[SessionEntry]) -> usize {
+        entries
+            .iter()
+            .filter(|entry| matches!(entry, SessionEntry::User { .. } | SessionEntry::Assistant { .. }))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_compaction_shortens_the_conversation_and_the_session_carries_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        long_session(dir.path());
+        let path = blazer_core::session::session_file_path(dir.path(), SESSION);
+        let before = blazer_core::session::load_entries_from_path(&path).expect("a transcript");
+        let before_tokens = compute_context_window_metrics(&before, 32_768, None, None, AUTO_PCT, None)
+            .estimated_context_tokens;
+        let before_messages = conversation(&before);
+
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let mut agent = blazer_core::AgentBuilder::new()
+            .main_provider(std::sync::Arc::new(SummaryProvider))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(SESSION.to_string())
+            .context_window_tokens(32_768)
+            .output_reserve_tokens(1_024)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("an agent");
+        // The trigger a `/compact` sends: the same one the TUI's
+        // `SubmitKind::Compact` uses.
+        let _ = host_tx.send(blazer_core::protocol::HostMessage::Compact);
+        agent
+            .run_manual_compaction()
+            .await
+            .expect("the compaction runs");
+
+        let after = blazer_core::session::load_entries_from_path(&path).expect("a transcript");
+        assert!(
+            after
+                .iter()
+                .any(|entry| matches!(entry, SessionEntry::Compaction { .. })),
+            "the marker that says the summary stands in for the old turns"
+        );
+        assert_eq!(
+            conversation(&after),
+            before_messages,
+            "the file is append-only: nothing the person said is lost, it is only no longer sent"
+        );
+        let after_tokens = compute_context_window_metrics(&after, 32_768, None, None, AUTO_PCT, None)
+            .estimated_context_tokens;
+        assert!(
+            after_tokens < before_tokens,
+            "the context must come down: {before_tokens} → {after_tokens}"
         );
     }
 }

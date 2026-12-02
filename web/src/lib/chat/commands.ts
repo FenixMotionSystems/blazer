@@ -20,6 +20,9 @@ export type SlashResult =
   | { kind: 'answer'; text: string }
   /** A picture the chat draws in the conversation: `/status` and `/cost`. */
   | { kind: 'card'; card: CommandCard }
+  /** `/compact`: an order to the server, not a turn. No message enters the
+   *  transcript; the server answers with `compacting` and `compacted`. */
+  | { kind: 'compact' }
   | { kind: 'open-model' }
   | { kind: 'passthrough' };
 
@@ -45,6 +48,8 @@ export interface SlashDeps {
   sessionPair(): SessionPair;
   /** `/cost`: this conversation's row of the spending ledger, asked again. */
   sessionSpend(): Promise<SessionCost | null>;
+  /** Ask the server to compact this chat with the session's own model. */
+  compactSession(): void;
   newChat(): void;
   isBusy(): boolean;
 }
@@ -68,6 +73,7 @@ const T = {
       '/provider <id> — cambiar de proveedor (modo server); sin id abre el selector',
       '/status — tarjeta con proveedor, modelo, contexto usado y modo de esta sesión',
       '/cost — tarjeta con el gasto de esta sesión',
+      '/compact — compactar esta conversación con el modelo de la sesión',
       '/server | /direct — modo de conexión',
       '/clear, /new — chat nuevo',
       '/help — esto',
@@ -83,6 +89,7 @@ const T = {
     providerDirect: 'En modo directo no hay proveedor del server que cambiar.',
     figuresDirect: 'Las cifras de la sesión las lleva el servidor: en modo directo no hay.',
     modeOk: (m: string) => `Modo de conexión: ${m}`,
+    compactDirect: 'Compactar es cosa del servidor: en modo directo no hay sesión que compactar.',
     newChat: 'Chat nuevo listo.',
     unknown: (c: string) => `Comando desconocido: ${c}  —  /help lista los que hay.`,
   },
@@ -94,6 +101,7 @@ const T = {
       '/provider <id> — switch provider (server mode); with no id it opens the picker',
       '/status — card with this session\'s provider, model, context used and mode',
       '/cost — card with this session\'s spend',
+      '/compact — compact this conversation with the session\'s model',
       '/server | /direct — connection mode',
       '/clear, /new — new chat',
       '/help — this',
@@ -109,6 +117,7 @@ const T = {
     providerDirect: 'Direct mode has no server provider to switch.',
     figuresDirect: 'The session\'s figures live on the server: direct mode has none.',
     modeOk: (m: string) => `Connection mode: ${m}`,
+    compactDirect: 'Compacting is the server\'s job: direct mode has no session to compact.',
     newChat: 'New chat ready.',
     unknown: (c: string) => `Unknown command: ${c}  —  /help lists what exists.`,
   },
@@ -192,6 +201,13 @@ export async function runSlash(
     case '/cost':
       if (!deps.isServerMode()) return answer(t.figuresDirect);
       return { kind: 'card', card: costCard(await deps.sessionSpend(), locale) };
+
+    // `/compact` does not answer here: it asks the server, which owns the
+    // transcript, and the `compacting`/`compacted` frames are the answer.
+    case '/compact':
+      if (!deps.isServerMode()) return answer(t.compactDirect);
+      deps.compactSession();
+      return { kind: 'compact' };
 
     case '/server':
       deps.setConnectionMode('server');

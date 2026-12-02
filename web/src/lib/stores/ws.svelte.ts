@@ -1196,6 +1196,36 @@ export function disconnectWs(): void {
   failOutbox('dropped');
 }
 
+/**
+ * `/compact`: ask the server to summarise this chat's own transcript with the
+ * session's model. It is not a turn — no bubble is painted and nothing of it is
+ * sent as a message from the person — so the only proof it happened is the
+ * server's own frames: `compacting` while it works and `compacted` with the
+ * marker and the before/after figures. The affordance is raised here as well so
+ * a slow round trip does not look like nothing happened.
+ */
+export function requestCompact(): void {
+  const id = app.activeChatId?.trim() ?? '';
+  if (!id) return;
+  app.compactingSessions.add(id);
+  sendUserFrame({
+    messageId: crypto.randomUUID(),
+    scope: 'chat',
+    sessionId: id,
+    ownsGenerating: false,
+    payload: {
+      type: 'message',
+      // The server ignores the text: `compact` is what the order is.
+      content: '/compact',
+      session_id: id,
+      surface: 'web',
+      workload: 'chat',
+      ephemeral: app.incognito,
+      compact: true,
+    },
+  });
+}
+
 export function stopGeneration(): void {
   // A turn still sitting in the outbox never reached the server, so "stop" here
   // means dropping it. Without this the button would clear isGenerating while

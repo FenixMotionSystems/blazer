@@ -676,6 +676,9 @@ export const I18N = {
     // `serverText.ts`). The Spanish is what the person reads; the server's own
     // English sentence is only the fallback.
     serverCoderNoGithubAccount: 'No hay ninguna cuenta de GitHub conectada. Conecta GitHub primero.',
+    serverCompactNeedsSession: 'Para compactar hace falta la conversación: no llegó ninguna.',
+    serverCompactBusy: 'Esta conversación está respondiendo: compacta cuando termine.',
+    serverCompactNothing: 'No hay nada que compactar todavía: la conversación es corta.',
     serverCoderServerRestarted: 'El servidor se reinició mientras este trabajo estaba en marcha: la conversación se conservó, pero el proceso ya no está conectado.',
     serverCoderUnknownProvider: 'El proveedor elegido no existe en este servidor. Elige otro en el formulario o deja el del servidor por defecto.',
     serverCoderStopped: 'Parado. Tus cambios quedan en el workspace del runner, listos para retomar o redirigir.',
@@ -1505,6 +1508,9 @@ export const I18N = {
     viewPrOnGithubJob: 'View PR on GitHub',
     coderJobFailed: 'The job failed',
     serverCoderNoGithubAccount: 'No GitHub account connected. Connect GitHub first.',
+    serverCompactNeedsSession: 'A compaction needs the conversation, and none arrived.',
+    serverCompactBusy: 'This conversation is answering: compact once it has finished.',
+    serverCompactNothing: 'Nothing to compact yet: the conversation is short.',
     serverCoderServerRestarted: 'The server restarted while this coder job was running: the transcript was preserved, but the process is no longer attached.',
     serverCoderUnknownProvider: 'The chosen provider does not exist on this server. Pick another one in the form, or leave it on the server default.',
     serverCoderStopped: 'Stopped. Your changes stay in the runner workspace, ready to resume or redirect.',

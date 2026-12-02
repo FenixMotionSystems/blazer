@@ -73,6 +73,14 @@ export const SLASH_COMMANDS: SlashCommandEntry[] = [
 		},
 	},
 	{
+		name: '/compact',
+		args: { es: '', en: '' },
+		description: {
+			es: 'Compactar la conversación con el modelo de la sesión (sigue donde estaba)',
+			en: "Compact the conversation with the session's model (it carries on where it was)",
+		},
+	},
+	{
 		name: '/server',
 		args: { es: '', en: '' },
 		description: {

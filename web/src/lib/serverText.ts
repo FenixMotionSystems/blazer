@@ -22,6 +22,10 @@ const SERVER_TEXT_KEYS = {
   coder_server_restarted: 'serverCoderServerRestarted',
   coder_unknown_provider: 'serverCoderUnknownProvider',
   coder_stopped: 'serverCoderStopped',
+  // `/compact`: the two refusals the server words, and the "nothing to shrink".
+  compact_needs_session: 'serverCompactNeedsSession',
+  compact_busy: 'serverCompactBusy',
+  compact_nothing: 'serverCompactNothing',
 } as const;
 
 export type ServerTextCode = keyof typeof SERVER_TEXT_KEYS;
