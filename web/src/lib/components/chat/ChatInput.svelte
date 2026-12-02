@@ -976,7 +976,6 @@
   box-shadow: 0 0 20px color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
-
 .toolbar {
   display: flex; align-items: center; gap: 4px;
   min-width: 0;
@@ -1067,7 +1066,7 @@
   color: var(--text-3); font-size: 12px; cursor: pointer;
   font-family: inherit; transition: all 0.15s;
 }
-.tool-btn svg { width: 12px; height: 12px; }
+
 .tool-btn:hover { background: var(--surface-2); color: var(--text-2); }
 .tool-btn.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
 

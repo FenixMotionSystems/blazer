@@ -289,14 +289,7 @@
 }
 .pdf-open:hover { text-decoration: underline; }
 .pdf-body { padding: 20px; }
-.pdf-pages { font-size: 11.5px; color: var(--text-3); margin-bottom: 12px; }
-.pdf-body h4 { font-size: 14px; font-weight: 600; margin-bottom: 10px; }
 .pdf-body p { font-size: 13px; line-height: 1.7; color: var(--text-2); margin-bottom: 10px; }
-.pdf-body code { font-family: var(--font-mono); font-size: 12px; background: rgba(255,255,255,0.06); padding: 1px 5px; border-radius: 3px; }
-.pdf-nav { display: flex; align-items: center; gap: 10px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
-.nav-btn { background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2); padding: 5px 12px; border-radius: var(--r-xs); cursor: pointer; font-size: 12px; font-family: inherit; }
-.nav-btn:hover { border-color: var(--border-2); }
-.page-info { font-size: 12px; color: var(--text-3); }
 
 /* Audio */
 .audio-body { padding: 22px 20px; }
