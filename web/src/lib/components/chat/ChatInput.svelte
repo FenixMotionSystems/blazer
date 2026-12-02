@@ -9,7 +9,7 @@
   import { design } from '$lib/stores/design.svelte';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { requestCompact, sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
-  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat } from '$lib/stores/app.svelte';
+  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat, setChatSessionMetadata } from '$lib/stores/app.svelte';
   import { conn, serverAssetUrl, serverFetch, effectiveServerUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, selectBackend } from '$lib/stores/connection.svelte';
   import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
   import { storedEffort } from '$lib/modelSelection';
@@ -18,6 +18,9 @@
   import { rememberedSessionModel } from '$lib/stores/sessionModel.svelte';
   import { sessionCost } from '$lib/stores/sessionCost.svelte';
   import { fetchSessionCost } from '$lib/sessionCost';
+  import { fetchRecap } from '$lib/chat/recap';
+  import { cleanSessionTitle, renameSessionOnServer } from '$lib/sessionRename';
+  import { APP_HOST } from '$lib/runtime';
   import { applySlashPick, moveSlashIndex, slashMenuItems, type SlashMenuItem } from '$lib/chat/slashMenu';
   import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
   import type { AttachType, Attachment } from '$lib/types';
@@ -499,6 +502,37 @@
         persistConfig();
       },
       compactSession: () => requestCompact(),
+      // `/rename`: the same save the sidebar's pencil makes, in the same order:
+      // the server first, and the row follows only when it took the title.
+      renameChat: async (title) => {
+        if (app.activeRemoteId) return { ok: false, reason: 'remote' as const };
+        const clean = cleanSessionTitle(title);
+        if (!clean) return { ok: false, reason: 'empty' as const };
+        const id = app.activeChatId ?? '';
+        if (!id) return { ok: false, reason: 'server' as const };
+        if (APP_HOST === 'web' && isServerConnectionMode(conn.config)) {
+          const outcome = await renameSessionOnServer(
+            effectiveServerUrl(),
+            id,
+            clean,
+            serverFetch as unknown as (input: string, init: RequestInit) => Promise<Response>,
+          );
+          if (outcome.ok) setChatSessionMetadata(id, { title: outcome.title });
+          return outcome;
+        }
+        setChatSessionMetadata(id, { title: clean });
+        return { ok: true as const, title: clean };
+      },
+      // `/recap`: a side call on the server; it never enters the conversation.
+      recapChat: () => {
+        const id = app.activeChatId ?? '';
+        if (!id.trim()) return Promise.resolve(null);
+        return fetchRecap(
+          effectiveServerUrl(),
+          id,
+          serverFetch as unknown as (input: string, init: RequestInit) => Promise<Response>,
+        );
+      },
       newChat: () => startNewChat(),
       // `/status`: the pair the next turn will carry, and the session's own
       // figures, measured by the server that holds the transcript.

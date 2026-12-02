@@ -911,6 +911,145 @@ pub(crate) struct GeneratedTitle {
     pub(crate) model: Option<String>,
 }
 
+// =============================================================================
+// POST /api/sessions/:id/recap — the `/recap` card of the web chat
+// =============================================================================
+
+/// Why a recap came out empty. It is a thing the chat says in the person's
+/// language, not an error of the server's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecapSkip {
+    /// One message is not a story: a recap of it is the message again.
+    TooShort,
+}
+
+impl RecapSkip {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::TooShort => "too_short",
+        }
+    }
+}
+
+/// What `POST /api/sessions/{id}/recap` answers: the card's two lines, or the
+/// key that says why there is no card.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecapReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl RecapReply {
+    fn skipped(reason: &str) -> Self {
+        Self {
+            summary: None,
+            next_action: None,
+            reason: Some(reason.to_string()),
+        }
+    }
+}
+
+/// The prompt a recap asks for, or why there is nothing to ask. The pieces are
+/// the core's (`blazer_core::recap`), shared with the TUI's card, so both
+/// surfaces recap the same text and cut it at the same budget.
+pub(crate) fn recap_prompt_for(
+    messages: &[blazer_common::ChatMessage],
+    budget: usize,
+) -> Result<String, RecapSkip> {
+    let visible = blazer_core::recap::recap_visible_messages(messages);
+    if visible.len() < blazer_core::recap::RECAP_MIN_VISIBLE {
+        return Err(RecapSkip::TooShort);
+    }
+    Ok(blazer_core::recap::recap_prompt(&visible, None, budget))
+}
+
+/// `POST /api/sessions/:id/recap` — one side call to the "loose work" route
+/// (the title's, which is where recaps belong: `[workloads]` names titles,
+/// recaps and the web filter), and the two lines of the card. Nothing is
+/// written to the session: the card is a note, not a turn.
+pub(crate) async fn session_recap_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    if !blazer_core::is_safe_session_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid session id" })),
+        )
+            .into_response();
+    }
+    let dir = sessions_dir(&state.config);
+    let Some((_session, messages)) = load_protocol_session_with_index_workspace(&dir, &id)
+        .ok()
+        .flatten()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        )
+            .into_response();
+    };
+    // A dedicated loose-work route can afford the whole transcript; without one
+    // the recap rides the person's own model, so it gets a few cents' worth.
+    let dedicated = state.backend.has_title_provider().await;
+    let budget = if dedicated {
+        blazer_core::recap::RECAP_TRANSCRIPT_BUDGET
+    } else {
+        blazer_core::recap::RECAP_BUDGET_ON_ACTIVE
+    };
+    let prompt = match recap_prompt_for(&messages, budget) {
+        Ok(prompt) => prompt,
+        Err(skip) => {
+            return (StatusCode::OK, Json(RecapReply::skipped(skip.reason()))).into_response()
+        }
+    };
+    let handle = match state.backend.title_provider_handle().await {
+        Ok(handle) => handle,
+        Err(error) => {
+            warn!(%error, session = %id, "no route to write a recap");
+            return (StatusCode::OK, Json(RecapReply::skipped("no_model"))).into_response();
+        }
+    };
+    let scheduler = state
+        .backend
+        .slot_scheduler(&handle.id, &handle.config)
+        .await;
+    let raw = match complete_with_handle_in_slot(
+        handle,
+        scheduler,
+        blazer_core::recap::RECAP_SYSTEM.to_string(),
+        prompt,
+        blazer_core::recap::RECAP_MAX_TOKENS,
+        0.3,
+    )
+    .await
+    {
+        Ok(raw) => raw,
+        Err(error) => {
+            warn!(%error, session = %id, "the recap call failed");
+            return (StatusCode::OK, Json(RecapReply::skipped("model_failed"))).into_response();
+        }
+    };
+    let (summary, next_action) = blazer_core::recap::parse_recap_response(&raw);
+    if summary.trim().is_empty() {
+        return (StatusCode::OK, Json(RecapReply::skipped("model_failed"))).into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(RecapReply {
+            summary: Some(summary),
+            next_action,
+            reason: None,
+        }),
+    )
+        .into_response()
+}
+
 /// Generate a session title for `user_message` using the dedicated title
 /// provider (OpenCode prompt + guard) — or, when the caller names a model,
 /// whatever provider serves it. Returns `None` when no title provider is
@@ -1746,6 +1885,12 @@ async fn main() -> Result<()> {
             post(crate::doc_convert::export::docx_export_handler),
         )
         .route("/api/sessions/{id}/rename", post(rename_session_handler))
+        // `/recap`: one side call on the loose-work route, and the card's two
+        // lines. Nothing is written to the session.
+        .route(
+            "/api/sessions/{id}/recap",
+            post(session_recap_handler),
+        )
         .route(
             "/api/sessions/import",
             // Session archives carry attachments and routinely exceed Axum's 2 MB
@@ -7047,6 +7192,63 @@ mod compact_compaction_tests {
         assert!(
             after_tokens < before_tokens,
             "the context must come down: {before_tokens} → {after_tokens}"
+        );
+    }
+}
+
+/// `/recap` in the web chat: what the prompt is built from, and what the chat
+/// gets when there is nothing to recap.
+#[cfg(test)]
+mod recap_http_tests {
+    use super::*;
+    use blazer_common::{ChatMessage, MessageRole};
+
+    fn message(role: MessageRole, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: "m".into(),
+            role,
+            content: content.into(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn the_prompt_is_the_visible_conversation_oldest_first() {
+        let messages = vec![
+            message(MessageRole::User, "arréglame el login"),
+            message(MessageRole::System, "aviso del anfitrión"),
+            message(MessageRole::Assistant, "voy a mirar el token"),
+        ];
+        let prompt = recap_prompt_for(&messages, blazer_core::recap::RECAP_TRANSCRIPT_BUDGET)
+            .expect("two messages are a story");
+        assert_eq!(
+            prompt,
+            "user: arréglame el login\n\nassistant: voy a mirar el token"
+        );
+    }
+
+    #[test]
+    fn one_message_is_not_a_story_and_the_chat_is_told_why() {
+        let messages = vec![message(MessageRole::User, "hola")];
+        assert_eq!(
+            recap_prompt_for(&messages, 7_500),
+            Err(RecapSkip::TooShort)
+        );
+        assert_eq!(RecapSkip::TooShort.reason(), "too_short");
+    }
+
+    #[test]
+    fn a_skip_carries_only_its_key_so_the_chat_words_it_itself() {
+        let reply = RecapReply::skipped("too_short");
+        assert_eq!(reply.summary, None);
+        assert_eq!(reply.reason.as_deref(), Some("too_short"));
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            serde_json::json!({ "reason": "too_short" })
         );
     }
 }

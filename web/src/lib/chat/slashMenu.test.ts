@@ -119,6 +119,7 @@ describe('applySlashPick', () => {
 		const known = new Set([
 			'/help', '/model', '/effort', '/provider', '/server', '/direct', '/clear', '/new',
 			'/status', '/cost', '/compact',
+			'/rename', '/recap',
 		]);
 		for (const entry of SLASH_COMMANDS) expect(known.has(entry.name)).toBe(true);
 	});

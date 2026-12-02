@@ -18,6 +18,8 @@ function deps(overrides: Partial<SlashDeps> = {}): SlashDeps & { calls: string[]
     sessionPair: () => ({ providerId: null, model: null }),
     sessionSpend: async () => null,
     compactSession: () => void calls.push('compactSession'),
+    renameChat: async (title) => ({ ok: true as const, title }),
+    recapChat: async () => null,
     newChat: () => void calls.push('newChat'),
     isBusy: () => false,
     ...overrides,
@@ -211,11 +213,49 @@ describe('runSlash /status and /cost', () => {
     }
     expect(d.calls).toEqual([]);
   });
+});
 
-  test('help names both', async () => {
-    const text = ((await runSlash('/help', deps())) as { text: string }).text;
-    expect(text).toContain('/status');
-    expect(text).toContain('/cost');
+describe('runSlash /rename', () => {
+  test('rename asks for the title the sidebar pencil would save', async () => {
+    const d = deps({ renameChat: async (title) => ({ ok: true, title: title.trim() }) });
+    const r = await runSlash('/rename Presupuesto del NAS', d);
+    expect((r as { text: string }).text).toContain('Presupuesto del NAS');
+  });
+
+  test('rename with no title explains how it is used', async () => {
+    const d = deps();
+    const r = await runSlash('/rename', d);
+    expect((r as { text: string }).text).toContain('/rename');
+    expect(d.calls).toEqual([]);
+  });
+
+  test('a chat that runs on the other computer keeps its title there', async () => {
+    const d = deps({ renameChat: async () => ({ ok: false, reason: 'remote' as const }) });
+    const r = await runSlash('/rename Otro título', d);
+    expect((r as { text: string }).text).toContain('otro equipo');
+  });
+});
+
+describe('runSlash /recap', () => {
+  test('recap shows the summary and the next step the server wrote', async () => {
+    const d = deps({ recapChat: async () => ({ summary: 'Vas por el login.', nextAction: 'Probar el token' }) });
+    const r = await runSlash('/recap', d);
+    const text = (r as { text: string }).text;
+    expect(text).toContain('Vas por el login.');
+    expect(text).toContain('Probar el token');
+  });
+
+  test('a conversation too short to recap says so instead of calling a model', async () => {
+    const d = deps({ recapChat: async () => ({ summary: null, nextAction: null, reason: 'too_short' }) });
+    const r = await runSlash('/recap', d);
+    expect((r as { text: string }).text).toContain('corta');
+  });
+
+  test('recap needs the server that holds the transcript', async () => {
+    const d = deps({ isServerMode: () => false });
+    const r = await runSlash('/recap', d);
+    expect((r as { text: string }).text).toContain('servidor');
+    expect(d.calls).toEqual([]);
   });
 });
 
@@ -235,8 +275,12 @@ describe('runSlash /compact', () => {
     expect(d.calls).toEqual([]);
   });
 
-  test('help names /compact', async () => {
+  test('help names every order of this lote', async () => {
     const text = ((await runSlash('/help', deps())) as { text: string }).text;
+    expect(text).toContain('/status');
+    expect(text).toContain('/cost');
     expect(text).toContain('/compact');
+    expect(text).toContain('/rename');
+    expect(text).toContain('/recap');
   });
 });

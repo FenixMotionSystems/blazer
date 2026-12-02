@@ -15,6 +15,12 @@ import type { Locale } from '$lib/stores/app.svelte';
 import type { CommandCard } from '$lib/types';
 import type { SessionCost } from '$lib/sessionCost';
 import { costCard, statusCard, type SessionPair, type SessionStatus } from './statusCard';
+import type { ChatRecap } from './recap';
+
+/** What `/rename` got: the stored title, or why it was not stored. */
+export type RenameOutcome =
+  | { ok: true; title: string }
+  | { ok: false; reason: 'empty' | 'server' | 'remote' };
 
 export type SlashResult =
   | { kind: 'answer'; text: string }
@@ -50,6 +56,10 @@ export interface SlashDeps {
   sessionSpend(): Promise<SessionCost | null>;
   /** Ask the server to compact this chat with the session's own model. */
   compactSession(): void;
+  /** `/rename`: the same save the sidebar's pencil makes. */
+  renameChat(title: string): Promise<RenameOutcome>;
+  /** `/recap`: the summary the server writes from this chat's transcript. */
+  recapChat(): Promise<ChatRecap | null>;
   newChat(): void;
   isBusy(): boolean;
 }
@@ -74,6 +84,8 @@ const T = {
       '/status — tarjeta con proveedor, modelo, contexto usado y modo de esta sesión',
       '/cost — tarjeta con el gasto de esta sesión',
       '/compact — compactar esta conversación con el modelo de la sesión',
+      '/rename <título> — ponerle nombre a esta conversación (igual que el lápiz de la barra)',
+      '/recap — tarjeta con lo hecho hasta aquí y el paso siguiente',
       '/server | /direct — modo de conexión',
       '/clear, /new — chat nuevo',
       '/help — esto',
@@ -90,6 +102,15 @@ const T = {
     figuresDirect: 'Las cifras de la sesión las lleva el servidor: en modo directo no hay.',
     modeOk: (m: string) => `Modo de conexión: ${m}`,
     compactDirect: 'Compactar es cosa del servidor: en modo directo no hay sesión que compactar.',
+    renameUsage: 'Uso: /rename <título>',
+    renameOk: (title: string) => `Título: ${title}`,
+    renameRemote: 'Ese chat corre en otro equipo: su título se cambia desde allí.',
+    renameFailed: 'No se pudo guardar el título: el servidor no lo aceptó.',
+    recapDirect: 'El resumen lo escribe el servidor: en modo directo no hay.',
+    recapTooShort: 'La conversación es corta todavía: no hay nada que resumir.',
+    recapNoModel: 'No hay ningún modelo con el que escribir el resumen.',
+    recapFailed: 'No se pudo escribir el resumen ahora mismo.',
+    recapUnreachable: 'No se pudo leer la sesión para resumirla.',
     newChat: 'Chat nuevo listo.',
     unknown: (c: string) => `Comando desconocido: ${c}  —  /help lista los que hay.`,
   },
@@ -102,6 +123,8 @@ const T = {
       '/status — card with this session\'s provider, model, context used and mode',
       '/cost — card with this session\'s spend',
       '/compact — compact this conversation with the session\'s model',
+      '/rename <title> — name this conversation (the sidebar pencil does the same)',
+      '/recap — card with what has been done and the next step',
       '/server | /direct — connection mode',
       '/clear, /new — new chat',
       '/help — this',
@@ -118,6 +141,15 @@ const T = {
     figuresDirect: 'The session\'s figures live on the server: direct mode has none.',
     modeOk: (m: string) => `Connection mode: ${m}`,
     compactDirect: 'Compacting is the server\'s job: direct mode has no session to compact.',
+    renameUsage: 'Usage: /rename <title>',
+    renameOk: (title: string) => `Title: ${title}`,
+    renameRemote: 'That chat runs on another computer: its title is changed there.',
+    renameFailed: 'The title was not saved: the server did not take it.',
+    recapDirect: 'The summary is written by the server: direct mode has none.',
+    recapTooShort: 'The conversation is short yet: there is nothing to recap.',
+    recapNoModel: 'There is no model to write the summary with.',
+    recapFailed: 'The summary could not be written right now.',
+    recapUnreachable: 'The session could not be read to recap it.',
     newChat: 'New chat ready.',
     unknown: (c: string) => `Unknown command: ${c}  —  /help lists what exists.`,
   },
@@ -208,6 +240,41 @@ export async function runSlash(
       if (!deps.isServerMode()) return answer(t.compactDirect);
       deps.compactSession();
       return { kind: 'compact' };
+
+    case '/rename': {
+      // The same call as the sidebar's pencil: a title is one line, so a paste
+      // with newlines is folded first (that is the dep's job).
+      if (!parsed.arg) return answer(t.renameUsage);
+      const outcome = await deps.renameChat(parsed.arg);
+      if (outcome.ok) return answer(t.renameOk(outcome.title));
+      switch (outcome.reason) {
+        case 'empty':
+          return answer(t.renameUsage);
+        case 'remote':
+          return answer(t.renameRemote);
+        default:
+          return answer(t.renameFailed);
+      }
+    }
+
+    case '/recap': {
+      // A side call on the server: it never enters the conversation, so it can
+      // be asked mid-generation without touching the running turn.
+      if (!deps.isServerMode()) return answer(t.recapDirect);
+      const recap = await deps.recapChat();
+      if (!recap) return answer(t.recapUnreachable);
+      if (recap.summary) {
+        return answer(recap.nextAction ? `${recap.summary}\n\n→ ${recap.nextAction}` : recap.summary);
+      }
+      switch (recap.reason) {
+        case 'too_short':
+          return answer(t.recapTooShort);
+        case 'no_model':
+          return answer(t.recapNoModel);
+        default:
+          return answer(t.recapFailed);
+      }
+    }
 
     case '/server':
       deps.setConnectionMode('server');
