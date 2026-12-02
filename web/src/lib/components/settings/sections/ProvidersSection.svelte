@@ -19,6 +19,7 @@
   import ProviderLogo from '../ProviderLogo.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import ChatGptLinkSection from './ChatGptLinkSection.svelte';
+  import ConfigDesignerPanel from '$lib/components/settings/ConfigDesignerPanel.svelte';
   import { filterProviders, type ProviderSearchEntry } from '$lib/providerSearch';
   import { newProviderProblem, type NewProviderProblem } from '$lib/providerForm';
   import { browseCatalog } from '$lib/providerCatalog';
@@ -42,6 +43,9 @@
   });
 
   const removal = $state<RemoveProviderState>({ busyId: null, tone: 'idle', message: '' });
+
+  /// «Añadir con ayuda»: the designer panel, in its provider mode.
+  let designerOpen = $state(false);
 
   // Closing the modal drops the model-list checks still in flight. The save is
   // never cancelled, so a provider added just before the ✕ is still there.
@@ -323,6 +327,15 @@
       {copy.addProviderHint}
     </div>
 
+    <!-- The same job by talking: the designer reads the vendor docs, probes the
+         endpoint and proposes the entry, and the panel shows the diff. -->
+    <div class="designer-open-row">
+      <button class="preset-btn" type="button" onclick={() => (designerOpen = true)}>
+        {copy.configDesignerAdd}
+      </button>
+      <span class="designer-open-hint">{copy.configDesignerAddHint}</span>
+    </div>
+
     <div class="field">
       <label class="flabel">{copy.quickTemplates}</label>
       <div class="preset-row">
@@ -521,10 +534,28 @@
   {:else}
     <div class="conn-status">{copy.addProviderFirst}</div>
   {/if}
+
+  {#if designerOpen}
+    <ConfigDesignerPanel kind="provider" onclose={() => (designerOpen = false)} />
+  {/if}
 </section>
 
 <style>
   .prov-id-cell { display: flex; align-items: center; gap: 10px; }
+  .designer-open-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 0 0 12px;
+  }
+  .designer-open-hint {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--muted, #98a2b3);
+    flex: 1;
+    min-width: 200px;
+  }
   /* The model list is a side check, not a blocker: it reads as a footnote of
      that provider's row, and it wraps instead of pushing the row wide. */
   .prov-warning {

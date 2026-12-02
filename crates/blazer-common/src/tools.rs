@@ -1124,7 +1124,7 @@ impl ToolType {
             Self::ProbeProvider => "📡",
             Self::ProposeProvider => "🧩",
             Self::ProposeGenerationModel => "🎬",
-            Self::ImportFalModel => "🖼️",
+            Self::ImportFalModel => "📥",
             Self::ActivateGoal => "🎯",
             Self::KnowledgeSearch => "📚",
             Self::KnowledgeRead => "📖",

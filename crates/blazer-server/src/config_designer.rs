@@ -21,7 +21,7 @@ use std::sync::{Mutex, OnceLock};
 
 use axum::extract::{Path as AxumPath, State};
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
+use serde_json::{json, Value};
 
 /// What stands where a key was, in the words the person reads and the model
 /// reads. Spanish because it is what the person sees first; the prompt tells
@@ -138,13 +138,23 @@ pub async fn draft_get_handler(
     let Some(desk) = desk(&state, &session_id) else {
         return no_config_folder();
     };
+    axum::Json(draft_envelope(&desk, &session_id)).into_response()
+}
+
+/// What the panel reads back: the draft, and the entry the file has right now
+/// for the same target, which is the left column of the diff.
+fn draft_envelope(desk: &blazer_core::agent::config_designer::Desk, session_id: &str) -> Value {
     let draft = desk.current();
-    axum::Json(json!({
+    let before = draft
+        .target
+        .as_deref()
+        .and_then(|target| desk.stored_entry(draft.kind, target));
+    json!({
         "session_id": session_id,
         "draft": draft.to_json(),
-        "key_present": key_present(&session_id),
-    }))
-    .into_response()
+        "before": before,
+        "key_present": key_present(session_id),
+    })
 }
 
 /// `PUT /api/config-designer-sessions/{session_id}/key` — the secret field.
@@ -499,6 +509,83 @@ mod tests {
             r#"{"providers":[]}"#,
             "the file is untouched"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The panel's diff has two sides, and the left one comes from this route:
+    /// the entry the file has for the same target. A new entry answers `null`,
+    /// which is how the panel says «esto es nuevo».
+    #[test]
+    fn the_draft_answer_carries_the_entry_the_file_has_now() {
+        let dir = std::env::temp_dir().join(format!(
+            "blazer-config-envelope-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let providers = dir.join("providers.json");
+        std::fs::write(
+            &providers,
+            serde_json::json!({
+                "providers": [{
+                    "id": "local",
+                    "baseUrl": "http://localhost:1234/v1",
+                    "provider": "openai_compat",
+                    "source": "local",
+                    "models": ["ornith-1.5-35b"]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let desk = blazer_core::agent::config_designer::Desk::new(
+            &dir,
+            "config-envelope",
+            &providers,
+            dir.join("generation-models.json"),
+        );
+
+        // Nothing proposed yet: there is no left column to paint.
+        let empty = draft_envelope(&desk, "config-envelope");
+        assert!(empty["before"].is_null(), "{empty}");
+
+        // A change to an entry that exists: the stored one comes back whole.
+        desk.propose_provider_answer(&json!({
+            "id": "local",
+            "base_url": "http://localhost:1234/v1",
+            "format": "openai",
+            "models": ["ornith-1.5-35b", "qwen3-32b"],
+        }));
+        let changed = draft_envelope(&desk, "config-envelope");
+        assert_eq!(changed["draft"]["target"], "local", "{changed}");
+        assert_eq!(
+            changed["before"]["baseUrl"], "http://localhost:1234/v1",
+            "the stored entry is the left column: {changed}"
+        );
+        assert_eq!(changed["before"]["provider"], "openai_compat", "{changed}");
+        assert!(
+            changed["draft"]["entry"]["models"]
+                .as_array()
+                .expect("the proposed models")
+                .iter()
+                .any(|model| model == "qwen3-32b"),
+            "the right column is the draft: {changed}"
+        );
+
+        // A brand-new provider: nothing to compare against.
+        desk.propose_provider_answer(&json!({
+            "id": "mistral",
+            "label": "Mistral",
+            "base_url": "https://api.mistral.ai/v1",
+            "format": "openai",
+            "models": ["mistral-large-latest"],
+        }));
+        let fresh = draft_envelope(&desk, "config-envelope");
+        assert_eq!(fresh["draft"]["target"], "mistral", "{fresh}");
+        assert!(fresh["before"].is_null(), "a new entry has no «before»: {fresh}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

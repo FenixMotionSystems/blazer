@@ -348,7 +348,10 @@ impl Desk {
 
     /// The entry the file has right now for `target`, as JSON. `None` when it
     /// is not there (a new entry) or the file cannot be read.
-    fn stored_entry(&self, kind: Option<Kind>, target: &str) -> Option<Value> {
+    ///
+    /// Public because the panel's diff needs the left column: the server sends
+    /// it beside the draft, and the browser paints both sides.
+    pub fn stored_entry(&self, kind: Option<Kind>, target: &str) -> Option<Value> {
         match kind {
             Some(Kind::Provider) => {
                 let store =
