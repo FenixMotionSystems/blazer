@@ -15,10 +15,10 @@ import type { RemoteSessionRow } from './sessions';
 const row = (over: Partial<RemoteSessionRow> = {}): RemoteSessionRow => ({
   id: 'r-3',
   title: 'Sesión vieja',
-  machine: 'portatil-javiju',
+  machine: 'laptop',
   state: 'idle',
   connected: false,
-  workspace: '/home/user/proyectos/studio-deck',
+  workspace: '/home/user/project',
   lastAt: '2026-12-01T09:00:00+00:00',
   ...over,
 });
