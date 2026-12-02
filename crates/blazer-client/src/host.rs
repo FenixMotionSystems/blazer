@@ -966,6 +966,10 @@ fn list_profiles(cwd: &Path) -> Vec<ProfileInfo> {
 /// the first declaration of a name winning. No key lives in a profile, and
 /// nothing from the connection is copied in, so this answer is safe to print.
 pub fn profile_summaries(cwd: Option<&Path>) -> Vec<ProfileSummary> {
+    // The person's real home as the anchor, not `blazer_dir()`: it is the
+    // folder a project's own configs are looked for from when the caller names
+    // none (`~/proyectos/blazer-client.toml`), and the global file that follows
+    // `blazer_dir()` is added on top by `profile_files`.
     let root = cwd
         .map(Path::to_path_buf)
         .or_else(dirs::home_dir)
@@ -1075,6 +1079,8 @@ const MODELS_PER_PROVIDER: usize = 40;
 /// and what the Deck will read, so it carries no key and no token: only the
 /// names of things.
 pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
+    // Same anchor as `profile_summaries`: the person's home, because that is
+    // the folder whose project files answer when the caller names none.
     let root = cwd
         .map(Path::to_path_buf)
         .or_else(dirs::home_dir)

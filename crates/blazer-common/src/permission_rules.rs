@@ -386,6 +386,9 @@ fn rule_matches_any(
 /// relative to the workspace. `secrets/**` therefore catches `./secrets/a`,
 /// `secrets/a` and `/home/me/proj/secrets/a` alike.
 fn path_matches(pattern: &str, path: &str, ctx: &RuleContext) -> bool {
+    // `~` in a rule or in a command means the person's folder, and this only
+    // compares text: the real home is the right answer, and nothing is read
+    // from it or written to it.
     let home = crate::env::home_dir();
     let expand = |p: &str| match (p.strip_prefix("~/"), &home) {
         (Some(rest), Some(home)) => format!("{}/{rest}", home.display()),

@@ -832,6 +832,8 @@ pub struct App {
 fn compute_project_label() -> String {
     let root = effective_workspace_dir();
     let display = root.display().to_string();
+    // The person's real home: this is a `~` to show in the top bar, not a
+    // folder anything is written to.
     if let Some(home) = std::env::var_os("HOME") {
         let home = home.to_string_lossy();
         if !home.is_empty() {
@@ -853,7 +855,9 @@ fn effective_workspace_dir() -> PathBuf {
 
     // ~/.blazer/config.toml is a global client config, not a project marker. If
     // root detection climbed all the way to HOME from a child cwd (for example
-    // ~/proyectos), keep the launch cwd as the TUI workspace.
+    // ~/proyectos), keep the launch cwd as the TUI workspace. The person's real
+    // home is the right comparison: what is being asked is whether detection
+    // reached *their* folder, which no barrier changes.
     if let Some(home) = dirs::home_dir() {
         if detected == home && cwd != home && cwd.starts_with(&home) {
             return cwd;
