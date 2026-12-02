@@ -189,6 +189,71 @@ impl App {
         Ok(())
     }
 
+    /// The titles of the project's memory on the server, for the prompt block.
+    ///
+    /// Titles only: the block is an index, and the note itself is read with
+    /// `memory_read shared:<name>` when the model needs it. A folder that is
+    /// not linked, or a server that does not answer, leaves the list empty and
+    /// the prompt says nothing about a memory that is not there.
+    pub(super) async fn refresh_shared_memory_index(&mut self) {
+        self.shared_memory_entries.clear();
+        let workspace_dir = Self::current_workspace_dir();
+        let legacy = self
+            .connection_snapshot
+            .sync_slug
+            .as_deref()
+            .map(str::to_string);
+        let Some(slug) = crate::folder_link::project_for(
+            &blazer_core::blazer_workspaces_dir(),
+            &workspace_dir,
+            legacy.as_deref(),
+        ) else {
+            return;
+        };
+        let Some(token) = Self::server_api_token() else {
+            return;
+        };
+        let url = format!(
+            "{}/api/memory/project:{}",
+            Self::resolved_server_url().trim_end_matches('/'),
+            slug
+        );
+        let Ok(resp) = Self::server_http_client()
+            .get(&url)
+            .bearer_auth(&token)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        else {
+            return;
+        };
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            return;
+        };
+        self.shared_memory_entries = body
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let name = entry.get("name")?.as_str()?.trim();
+                        if name.is_empty() {
+                            return None;
+                        }
+                        Some(blazer_common::agentsmd::RemoteMemoryEntry {
+                            scope: blazer_core::tools::memory::SHARED_SCOPE.to_string(),
+                            name: name.to_string(),
+                            title: entry
+                                .get("title")
+                                .and_then(|t| t.as_str())
+                                .map(str::to_string),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
     pub(super) async fn refresh_sync_folders(&mut self) {
         let url = Self::resolved_server_url();
         let token = match Self::server_api_token() {

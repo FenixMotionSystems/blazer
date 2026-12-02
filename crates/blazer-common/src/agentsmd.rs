@@ -134,13 +134,27 @@ pub(crate) fn render_memory_prompt(
         ));
     }
 
-    // Remote entries (from server shared memory)
-    for entry in remote_entries {
-        let title = entry.title.as_deref().unwrap_or(&entry.name);
-        lines.push(format!(
-            "- [remote/{}] {} — /api/memory/{}/{}",
-            entry.scope, title, entry.scope, entry.name
-        ));
+    // Remote entries: the project's memory on the server. Named the way
+    // `memory_read` takes them (`shared:nota.md`), not as an /api/memory URL —
+    // the tool had no way to open one of those, so the index advertised files
+    // the model could never read (DA6).
+    if !remote_entries.is_empty() {
+        lines.push(String::new());
+        lines.push(
+            "This project has two memories and they coexist. `project` is this folder's own: \
+             the notes on this machine, which no other machine and not the web can see. \
+             `shared` is the project's memory on the server: the web and every machine linked \
+             to this project read it. Both are indexed below; save to the one you mean, and \
+             say which in the note itself when it matters."
+                .to_string(),
+        );
+        for entry in remote_entries {
+            let title = entry.title.as_deref().unwrap_or(&entry.name);
+            lines.push(format!(
+                "- [{}] {} — {}:{}",
+                entry.scope, title, entry.scope, entry.name
+            ));
+        }
     }
 
     sections.push(lines.join("\n"));
@@ -629,26 +643,45 @@ mod tests {
     }
 
     #[test]
-    fn build_memory_prompt_includes_remote_entries_tagged() {
+    fn remote_entries_are_named_the_way_memory_read_takes_them() {
+        // The old line pinned `/api/memory/global/shared.md`, a URL no tool
+        // could open: the index advertised notes the model could never read.
+        // The entries now carry the name memory_read understands.
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         std::fs::create_dir_all(project.join(".git")).unwrap();
 
         let remote_entries = vec![
             RemoteMemoryEntry {
-                scope: "global".to_string(),
-                name: "shared.md".to_string(),
-                title: Some("Shared Memory".to_string()),
+                scope: "shared".to_string(),
+                name: "precios.md".to_string(),
+                title: Some("Precios 2026".to_string()),
             },
             RemoteMemoryEntry {
-                scope: "workspace".to_string(),
+                scope: "shared".to_string(),
                 name: "project.md".to_string(),
                 title: None,
             },
         ];
 
         let prompt = build_memory_prompt_with_roots(Some(&project), &[], &remote_entries);
-        assert!(prompt.contains("[remote/global] Shared Memory — /api/memory/global/shared.md"));
-        assert!(prompt.contains("[remote/workspace] project.md — /api/memory/workspace/project.md"));
+        assert!(prompt.contains("[shared] Precios 2026 — shared:precios.md"), "{prompt}");
+        assert!(prompt.contains("[shared] project.md — shared:project.md"), "{prompt}");
+        assert!(!prompt.contains("/api/memory/"), "{prompt}");
+    }
+
+    #[test]
+    fn the_prompt_says_which_memory_is_the_folders_and_which_is_the_projects() {
+        // Answer 6: they coexist. Both are indexed and the block says who sees
+        // each one, so the model can tell where it is writing.
+        let entries = vec![RemoteMemoryEntry {
+            scope: "shared".to_string(),
+            name: "precios.md".to_string(),
+            title: Some("Precios 2026".to_string()),
+        }];
+        let prompt = render_memory_prompt(Vec::new(), &entries);
+        assert!(prompt.contains("coexist"), "{prompt}");
+        assert!(prompt.contains("`project`"), "{prompt}");
+        assert!(prompt.contains("`shared`"), "{prompt}");
     }
 }

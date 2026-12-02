@@ -2,6 +2,76 @@ use blazer_core::KnowledgeSearch;
 use blazer_rag::{IndexKey, RagEngine};
 use std::path::PathBuf;
 
+/// Read one whole knowledge document of a project, by (stem of) its name.
+///
+/// One implementation for the agent's `knowledge_read` and for the
+/// `/api/tools/execute` route a linked TUI uses (DA6): two readers would drift
+/// on the extension, the cap or the traversal guard, and the tool the person
+/// sees in the TUI would answer differently from the one the web gets.
+///
+/// Matches by scanning the directory, never by joining the raw name onto the
+/// path: that resolves the `.md` extension (the manifest lists stems) and makes
+/// `../otro-proyecto/x` simply find nothing.
+pub(crate) fn read_knowledge_document(
+    projects_root: &std::path::Path,
+    project: &str,
+    name: &str,
+) -> std::io::Result<Option<String>> {
+    let kdir = projects_root
+        .join(project)
+        .join(".blazer")
+        .join("knowledge");
+    if !kdir.exists() {
+        return Ok(None);
+    }
+    let want = name.trim().trim_end_matches(".md").to_ascii_lowercase();
+    if want.is_empty() {
+        return Ok(None);
+    }
+    let mut found: Option<PathBuf> = None;
+    for entry in std::fs::read_dir(&kdir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if stem == want || fname == want {
+            found = Some(path);
+            break;
+        }
+    }
+    let Some(path) = found else {
+        return Ok(None);
+    };
+    let content = std::fs::read_to_string(&path)?;
+    // Cap to keep a large document from blowing the context window; the agent
+    // can fall back to knowledge_search for specific sections.
+    //
+    // Cut on a real boundary, not a byte offset. A char-safe slice still ends
+    // inside a word — `"...the configuration val"` — which reads as a corrupt
+    // file and tempts the model to complete the fragment itself.
+    const CAP: usize = 120_000;
+    let head = blazer_rag::truncate_on_boundary(&content, CAP);
+    if head.len() < content.len() {
+        Ok(Some(format!(
+            "{head}\n\n[... document truncated at {} of {} bytes — use knowledge_search for specific sections beyond this point ...]",
+            head.len(),
+            content.len()
+        )))
+    } else {
+        Ok(Some(content))
+    }
+}
+
 /// Server-side KnowledgeSearch over the RAG engine. Holds the engine (for
 /// semantic search) and the projects root (to read a whole knowledge document
 /// off disk). The project slug is passed per-call (from the core's project_slug).
@@ -83,56 +153,7 @@ impl KnowledgeSearch for ServerKnowledgeSearch {
     }
 
     async fn read_document(&self, project: &str, name: &str) -> anyhow::Result<Option<String>> {
-        let kdir = self.knowledge_dir(project);
-        if !kdir.exists() {
-            return Ok(None);
-        }
-        // Match by scanning directory entries rather than joining the raw `name`
-        // onto the path — this both resolves the `.md` extension (the manifest
-        // lists file STEMS) and prevents path traversal from a crafted name.
-        let want = name.trim().trim_end_matches(".md").to_ascii_lowercase();
-        let mut found: Option<PathBuf> = None;
-        for entry in std::fs::read_dir(&kdir)?.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let fname = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if stem == want || fname == want {
-                found = Some(path);
-                break;
-            }
-        }
-        let Some(path) = found else {
-            return Ok(None);
-        };
-        let content = tokio::fs::read_to_string(&path).await?;
-        // Cap to keep a large document from blowing the context window; the
-        // agent can fall back to knowledge_search for specific sections.
-        //
-        // Cut on a real boundary, not a byte offset. A char-safe slice still
-        // ends inside a word — `"...the configuration val"` — which reads as a
-        // corrupt file and tempts the model to complete the fragment itself.
-        const CAP: usize = 120_000;
-        let head = blazer_rag::truncate_on_boundary(&content, CAP);
-        if head.len() < content.len() {
-            Ok(Some(format!(
-                "{head}\n\n[... document truncated at {} of {} bytes — use knowledge_search for specific sections beyond this point ...]",
-                head.len(),
-                content.len()
-            )))
-        } else {
-            Ok(Some(content))
-        }
+        Ok(read_knowledge_document(&self.projects_root, project, name)?)
     }
 }
 
@@ -295,6 +316,49 @@ mod tests {
         assert!(ks
             .read_document("proj-x", "../../../etc/passwd")
             .await
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[cfg(test)]
+mod linked_project_tests {
+    use super::*;
+
+    // DA6: a TUI linked to a project has the documents on the server, not on
+    // its disk. `knowledge_read` travels the tool route and must find the same
+    // file the web chat's agent finds, by the name the manifest lists (the
+    // stem), without opening anything outside that project's folder.
+    #[test]
+    fn a_project_document_is_read_by_its_stem_and_never_outside_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let projects = tmp.path().join("projects");
+        let knowledge = projects
+            .join("simracing")
+            .join(".blazer")
+            .join("knowledge");
+        std::fs::create_dir_all(&knowledge).unwrap();
+        std::fs::write(knowledge.join("precios.md"), "# Precios\n\n45 EUR\n").unwrap();
+        // A document of another project: reachable only by climbing out.
+        let other = projects.join("blog").join(".blazer").join("knowledge");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("borrador.md"), "# Ajeno\n").unwrap();
+
+        let found = read_knowledge_document(&projects, "simracing", "precios")
+            .unwrap()
+            .expect("the document is there");
+        assert!(found.contains("45 EUR"), "{found}");
+
+        // With or without the extension: the manifest lists stems, a model
+        // copies what it read.
+        assert!(read_knowledge_document(&projects, "simracing", "precios.md")
+            .unwrap()
+            .is_some());
+
+        assert!(read_knowledge_document(&projects, "simracing", "no-existe")
+            .unwrap()
+            .is_none());
+        assert!(read_knowledge_document(&projects, "simracing", "../blog/borrador")
             .unwrap()
             .is_none());
     }

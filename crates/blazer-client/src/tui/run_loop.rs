@@ -1034,6 +1034,7 @@ where
                                 if let Err(error) = app.announce_folder_link().await {
                                     tracing::debug!(%error, "could not announce the linked folder");
                                 }
+                                app.refresh_shared_memory_index().await;
                                 AppStatus::Ready
                             }
                             Err(error) => AppStatus::Error(

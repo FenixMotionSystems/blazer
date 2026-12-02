@@ -1404,6 +1404,10 @@ pub(crate) async fn remote_tool_execute_handler(
         return handle_knowledge_search_tool(&state, &request).await;
     }
 
+    if tool_type == ToolType::KnowledgeRead {
+        return handle_knowledge_read_tool(&state, &request).await;
+    }
+
     if matches!(
         tool_type,
         ToolType::ArtifactPublish | ToolType::ArtifactList | ToolType::ArtifactRead
@@ -1849,6 +1853,79 @@ fn parse_filter_answer(
         }
     }
     Ok(hits)
+}
+
+/// `knowledge_read` over the tool route: the same document the web chat and a
+/// coder job get, for a TUI linked to a project (DA6). The project comes from
+/// the calling core's manifest, never from the tool's arguments: a model that
+/// could name another project could read notes it was never given.
+async fn handle_knowledge_read_tool(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    let name = request
+        .args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some("name parameter is required".to_string()),
+            }),
+        );
+    }
+    let project_slug = request
+        .project
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    if !crate::sync::is_safe_slug(project_slug) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some("invalid project".to_string()),
+            }),
+        );
+    }
+    let projects_root = std::path::PathBuf::from(&state.config.storage.worktrees_dir).join("projects");
+    match crate::knowledge_search_impl::read_knowledge_document(&projects_root, project_slug, name)
+    {
+        Ok(Some(content)) => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output: content,
+                error: None,
+            }),
+        ),
+        Ok(None) => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output: format!(
+                    "knowledge_read: no knowledge document named '{name}' in this project. \
+                     Check the exact name in the knowledge manifest, or use knowledge_search \
+                     to search across documents."
+                ),
+                error: None,
+            }),
+        ),
+        Err(error) => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output: format!("knowledge_read error: {error}"),
+                error: None,
+            }),
+        ),
+    }
 }
 
 async fn handle_knowledge_search_tool(

@@ -383,6 +383,12 @@ pub struct App {
     /// than "every connection read", not an oversight.
     connection_snapshot: BlazerClientTomlConnection,
 
+    /// The project's memory on the server, titles only (DA6): what the prompt
+    /// block lists beside this folder's own notes. Fetched when the folder is
+    /// linked and on start, not on every turn — the block is frozen per session
+    /// anyway, and `memory_index` is the live view.
+    pub(crate) shared_memory_entries: Vec<blazer_common::agentsmd::RemoteMemoryEntry>,
+
     /// The MCP servers of this machine, one process each, shared by every
     /// session of this TUI. Started on the first session that wants them.
     pub(crate) local_mcp: Option<Arc<blazer_mcp::McpConnectionManager>>,
@@ -961,6 +967,7 @@ impl Default for App {
             server_backend_state: None,
             server_backend_fetched_at: None,
             sync_folders: Vec::new(),
+            shared_memory_entries: Vec::new(),
             approval_selected: 0,
             deny_input: None,
             deny_input_cursor: 0,
@@ -2064,7 +2071,29 @@ impl App {
         // every submitted turn, so `/skills off` takes effect on the next turn
         // without a restart.
         let skills_enabled = Self::skills_enabled();
-        let memory_prompt = memory_dirs.prompt(&workspace_dir, claude_code_skills);
+        // The project this folder is linked to, if any (DA6). One answer for
+        // the whole turn: the prompt's memory block, the manifest that decides
+        // the scopes the tools resolve, and the tools themselves.
+        let linked_project = crate::folder_link::project_for(
+            &blazer_core::blazer_workspaces_dir(),
+            &workspace_dir,
+            self.connection_snapshot.sync_slug.as_deref(),
+        );
+        // Only a server-mode session can reach the server's memory and
+        // documents: in direct mode there is nobody to ask, and offering the
+        // tools would be a promise the runtime cannot keep.
+        let shared_memory: Option<(String, String)> = if connection_mode == "server" {
+            linked_project
+                .clone()
+                .map(|slug| (self.resolved_server_url_snapshot(), slug))
+        } else {
+            None
+        };
+        let memory_prompt = memory_dirs.prompt(
+            &workspace_dir,
+            claude_code_skills,
+            &self.shared_memory_entries,
+        );
         memory_ms = step.elapsed().as_millis();
         step = Instant::now();
         // Memory goes to the agent apart: it keeps the block the session
@@ -2100,6 +2129,9 @@ impl App {
             &pending_images,
             native_vision_supported,
             vision_configured,
+            shared_memory
+                .as_ref()
+                .map(|(url, slug)| (url.as_str(), slug.as_str())),
         );
         manifest_ms = step.elapsed().as_millis();
         step = Instant::now();
@@ -2279,6 +2311,12 @@ impl App {
         }
         if let Some(provider) = compaction_provider {
             builder = builder.compaction_provider(provider);
+        }
+        // What `knowledge_search`/`knowledge_read` ask the server for, and what
+        // `memory_*` send as `shared`. Without a link the tools are not in the
+        // manifest, so this is never a half-configured call.
+        if let Some((_, slug)) = shared_memory.as_ref() {
+            builder = builder.project_slug(slug.clone());
         }
         if let Some(url) = server_tool_base_url {
             builder = builder.tool_runtime_hint(format!(
@@ -2617,6 +2655,7 @@ fn build_local_host_manifest(
     pending_images: &[blazer_common::llm::ImageAttachment],
     native_vision_supported: bool,
     vision_configured: bool,
+    shared_memory: Option<(&str, &str)>,
 ) -> String {
     let workspace_memory = &memory_dirs.workspace;
     let platform_memory = &memory_dirs.platform;
@@ -2652,6 +2691,13 @@ fn build_local_host_manifest(
             // helper that is not configured must not be offered).
             if **tool == ToolType::ImageAnalysis {
                 return advertise_image_analysis;
+            }
+            // The project's documents live on the server: without a link there
+            // is nothing for these two to read, and an advertised tool that
+            // always answers "not available" teaches the model to distrust the
+            // tool list.
+            if matches!(tool, ToolType::KnowledgeSearch | ToolType::KnowledgeRead) {
+                return shared_memory.is_some();
             }
             !matches!(tool, ToolType::Canvas | ToolType::CanvasEdit)
         })
@@ -2738,7 +2784,7 @@ fn build_local_host_manifest(
                 "Use host_capabilities('multimodal') or host_capabilities('attachments') for image-delivery details."
             ]
         },
-        "memory": memory_dirs.manifest_section(workspace_dir),
+        "memory": memory_dirs.manifest_section(workspace_dir, shared_memory),
         "multimodal": {
             "nativeVisionInput": native_vision_supported,
             "imageInput": native_vision_supported,
@@ -3771,7 +3817,7 @@ mod submit_hitch_measure {
             global: memory.clone(),
         };
         let step = Instant::now();
-        let _prompt = memory_dirs.prompt(&workspace, false);
+        let _prompt = memory_dirs.prompt(&workspace, false, &[]);
         println!("memory_ms={}", step.elapsed().as_millis());
 
         let step = Instant::now();
@@ -3783,6 +3829,7 @@ mod submit_hitch_measure {
             &[],
             true,
             true,
+            None,
         );
         println!(
             "manifest_ms={} bytes={}",
@@ -3847,7 +3894,58 @@ mod memory_manifest_tests {
             &[],
             native_vision,
             vision_configured,
+            None,
         )
+    }
+
+    fn build_local_host_manifest_linked_for_test(slug: &str) -> String {
+        super::build_local_host_manifest(
+            std::path::Path::new("/tmp/workspace"),
+            &memory_dirs_for_test(),
+            std::path::Path::new("/tmp/sessions"),
+            "session-123",
+            &[],
+            false,
+            false,
+            Some(("http://server:8080", slug)),
+        )
+    }
+
+    #[test]
+    fn both_project_memories_reach_the_agent_when_the_folder_is_linked() {
+        // Answer 6: they coexist. The manifest is what the memory tools resolve
+        // their scopes against, so both have to be in it: `project` is this
+        // folder's, `shared` is the project's on the server.
+        let linked = build_local_host_manifest_linked_for_test("simracing");
+        let parsed: serde_json::Value = serde_json::from_str(&linked).unwrap();
+        assert_eq!(
+            parsed["memory"]["remote"]["scopes"],
+            serde_json::json!(["shared"])
+        );
+        assert_eq!(
+            parsed["memory"]["remote"]["projectScope"],
+            "project:simracing"
+        );
+        assert!(parsed["memory"]["workspace"].as_str().is_some());
+
+        // A folder that is not linked has one memory, and the manifest does
+        // not invent a server one.
+        let unlinked = build_local_host_manifest_for_test(false, false);
+        let parsed: serde_json::Value = serde_json::from_str(&unlinked).unwrap();
+        assert!(parsed["memory"]["remote"].is_null(), "{parsed}");
+    }
+
+    #[test]
+    fn the_knowledge_tools_are_offered_only_when_there_is_a_project_to_read() {
+        // They answer "no server-side RAG" without a link, and a tool that
+        // always refuses teaches the model to distrust the whole list.
+        let unlinked = build_local_host_manifest_for_test(false, false);
+        assert!(!unlinked.contains("\"knowledge_read\""), "{unlinked}");
+        assert!(!unlinked.contains("\"knowledge_search\""), "{unlinked}");
+
+        let linked = build_local_host_manifest_linked_for_test("simracing");
+        assert!(linked.contains("\"knowledge_read\""), "{linked}");
+        assert!(linked.contains("\"knowledge_search\""), "{linked}");
     }
 
     #[test]
@@ -3947,7 +4045,7 @@ mod memory_manifest_tests {
         )
         .expect("write the Claude memory");
 
-        let prompt = dirs.prompt(&project, true);
+        let prompt = dirs.prompt(&project, true, &[]);
         let workspace = prompt.find("[project]").expect("project notes");
         let platform = prompt.find("[platform]").expect("platform notes");
         let global = prompt.find("[global]").expect("global notes");
@@ -3960,7 +4058,7 @@ mod memory_manifest_tests {
             "switch on: the Claude memory must be in the block"
         );
 
-        let off = dirs.prompt(&project, false);
+        let off = dirs.prompt(&project, false, &[]);
         assert!(
             !off.contains(".claude/CLAUDE.md"),
             "switch off: the Claude memory must be gone"
@@ -3979,6 +4077,7 @@ mod memory_manifest_tests {
             )],
             true,
             false,
+            None,
         );
         let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
         assert!(v.get("memory").is_some());
@@ -4033,7 +4132,7 @@ mod memory_prompt_tests {
         let global_memory = home.path().join(".blazer").join("memory");
         note(&global_memory.join("aprendido.md"), "# Lo aprendido\n\nLocal.\n");
 
-        let prompt = crate::memory_dirs::MemoryDirs::for_workspace(&workspace).prompt(&workspace, true);
+        let prompt = crate::memory_dirs::MemoryDirs::for_workspace(&workspace).prompt(&workspace, true, &[]);
 
         assert!(
             prompt.contains("aprendido.md"),

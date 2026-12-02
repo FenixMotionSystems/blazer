@@ -448,6 +448,7 @@ impl App {
                         // check. A failure here does not undo the link — the
                         // file is written and the next start announces again.
                         let announced = self.announce_folder_link().await;
+                        self.refresh_shared_memory_index().await;
                         let mut text = i18n::t(
                             &lang,
                             "link-bound-saved",

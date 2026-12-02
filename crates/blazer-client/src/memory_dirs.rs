@@ -52,11 +52,18 @@ impl MemoryDirs {
     /// `claude_memory` is the `[ui].claude_code_skills_enabled` switch: it
     /// decides whether `~/.claude/CLAUDE.md` rides along.
     ///
-    /// No index of the server's notes: `memory_read` opens files on this
-    /// machine and nothing else, so a server note named here is a file the
-    /// model would try to open and fail to. It comes back when the tool can
-    /// follow those paths (lote B of `intern/estado/2026-11-30/memoria-y-modos.md`).
-    pub(crate) fn prompt(&self, workspace_dir: &Path, claude_memory: bool) -> String {
+    /// `shared_entries` are the notes of the project's memory **on the server**
+    /// (DA6): they used to be left out because `memory_read` only opened files
+    /// on this machine, so naming one was naming a file the model would fail to
+    /// open. The tool follows `shared:` paths now, so the two memories ride
+    /// together and the block says which is which (answer 6: they coexist,
+    /// neither replaces the other).
+    pub(crate) fn prompt(
+        &self,
+        workspace_dir: &Path,
+        claude_memory: bool,
+        shared_entries: &[blazer_common::agentsmd::RemoteMemoryEntry],
+    ) -> String {
         blazer_common::build_memory_prompt_with_options(
             Some(workspace_dir),
             &[
@@ -64,7 +71,7 @@ impl MemoryDirs {
                 MemoryRoot::new(self.platform.clone(), MemoryScope::Platform),
                 MemoryRoot::new(self.global.clone(), MemoryScope::Global),
             ],
-            &[],
+            shared_entries,
             claude_memory,
         )
     }
@@ -75,12 +82,28 @@ impl MemoryDirs {
     /// `project_root` is the same folder the TUI puts there: without it the
     /// `user`/`project`/`local` scopes answer "not available" on a runtime that
     /// plainly has a project.
-    pub(crate) fn manifest_section(&self, project_root: &Path) -> serde_json::Value {
-        serde_json::json!({
+    /// `shared` is the project's memory on the server, when this folder is
+    /// linked to one: `(server base url, project slug)`. The manifest is what
+    /// `memory_index`, `memory_read` and `memory_save` resolve scopes against,
+    /// so this is where the extra scope is switched on.
+    pub(crate) fn manifest_section(
+        &self,
+        project_root: &Path,
+        shared: Option<(&str, &str)>,
+    ) -> serde_json::Value {
+        let mut section = serde_json::json!({
             "workspace": self.workspace.display().to_string(),
             "platform": self.platform.display().to_string(),
             "global": self.global.display().to_string(),
             "project_root": project_root.display().to_string(),
-        })
+        });
+        if let Some((base_url, slug)) = shared {
+            section["remote"] = serde_json::json!({
+                "baseUrl": base_url,
+                "scopes": [blazer_core::tools::memory::SHARED_SCOPE],
+                "projectScope": format!("project:{slug}"),
+            });
+        }
+        section
     }
 }
