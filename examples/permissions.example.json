@@ -2,7 +2,8 @@
   "deny": [
     "bash(rm -rf *)",
     "bash(npm publish*)",
-    "write_file(.env*)"
+    "write_file(.env*)",
+    "mcp_call(correo/mail_send)"
   ],
   "ask": [
     "bash(git push*)",

@@ -297,6 +297,9 @@ fn subject_kind(tool: &ToolType) -> SubjectKind {
         | ToolType::MoveFile
         | ToolType::CopyFile => SubjectKind::Path,
         ToolType::WebFetch | ToolType::WebSearch => SubjectKind::Text,
+        // `mcp_call(correo/mail_send)`: the server and the tool it names, as
+        // one word the pattern matches (`correo/*` covers a whole server).
+        ToolType::McpCall => SubjectKind::Text,
         _ => SubjectKind::NoSubject,
     }
 }
@@ -333,10 +336,52 @@ fn call_subjects(tool: &ToolType, args: &serde_json::Value) -> CallSubjects {
         }
         ToolType::WebFetch => s("url").into_iter().collect(),
         ToolType::WebSearch => s("query").into_iter().collect(),
+        ToolType::McpCall => mcp_subject(args).into_iter().collect(),
         _ if kind == SubjectKind::Path => s("path").into_iter().collect(),
         _ => Vec::new(),
     };
     CallSubjects { kind, parts }
+}
+
+/// The `servidor/herramienta` a `mcp_call` names, however the model wrote it:
+/// the flat form a provider gives (`server_name`/`serverName`/`server` and
+/// `tool_name`/`toolName`/`tool`), the tool written as `servidor/herramienta`,
+/// or the same pair inside `arguments`.
+fn mcp_subject(args: &serde_json::Value) -> Option<String> {
+    fn name(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(|v| v.as_str()))
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+    }
+    fn pair(value: &serde_json::Value) -> (Option<String>, Option<String>) {
+        (
+            name(value, &["server_name", "serverName", "server"]),
+            name(value, &["tool_name", "toolName", "tool"]),
+        )
+    }
+
+    let (mut server, mut tool) = pair(args);
+    if let Some(nested) = args.get("arguments").or_else(|| args.get("args")) {
+        let (nested_server, nested_tool) = pair(nested);
+        server = server.or(nested_server);
+        tool = tool.or(nested_tool);
+    }
+    // `tool_name: "correo/mail_send"` carries both, as `mcp_call` accepts.
+    if let Some(written) = tool.clone() {
+        if let Some((before, after)) = written.split_once('/') {
+            if !before.is_empty() && !after.is_empty() {
+                server.get_or_insert_with(|| before.to_string());
+                tool = Some(after.to_string());
+            }
+        }
+    }
+    match (server, tool) {
+        (Some(server), Some(tool)) => Some(format!("{server}/{tool}")),
+        // Half a name still matches a rule written for that half.
+        (None, tool) => tool,
+        (server, None) => server.map(|server| format!("{server}/")),
+    }
 }
 
 /// Split `a && b; c | d` into its commands. Quotes are not parsed: a rule is a
@@ -565,6 +610,89 @@ mod tests {
         assert!(wildcard("src/**.rs", "src/a/main.rs", true));
         // Commands are not paths: `*` takes slashes too.
         assert!(wildcard("cat *", "cat /etc/hosts", false));
+    }
+
+    // Design of 01-12, lote 3, task 4: a person can name one server's tool,
+    // or every tool of one server, and the rest of that server stays as it was.
+    #[test]
+    fn a_mcp_rule_names_the_server_and_the_tool() {
+        let r = rules(&["mcp_call(correo/mail_send)"], &[], &[]);
+        let call = |tool: &str| json!({ "server_name": "correo", "tool_name": tool });
+        assert!(matches!(
+            r.evaluate(&ToolType::McpCall, &call("mail_send"), &ctx()),
+            RuleVerdict::Deny(_)
+        ));
+        assert_eq!(
+            r.evaluate(&ToolType::McpCall, &call("mail_read"), &ctx()),
+            RuleVerdict::None
+        );
+        // Another server's tool of the same name is another tool.
+        assert_eq!(
+            r.evaluate(
+                &ToolType::McpCall,
+                &json!({ "server_name": "tareas", "tool_name": "mail_send" }),
+                &ctx()
+            ),
+            RuleVerdict::None
+        );
+    }
+
+    #[test]
+    fn a_server_wide_mcp_rule_covers_all_its_tools() {
+        let r = rules(&[], &["mcp_call(correo/*)"], &[]);
+        for tool in ["mail_read", "mail_send"] {
+            assert!(
+                matches!(
+                    r.evaluate(
+                        &ToolType::McpCall,
+                        &json!({ "server_name": "correo", "tool_name": tool }),
+                        &ctx()
+                    ),
+                    RuleVerdict::Ask(_)
+                ),
+                "{tool} did not ask"
+            );
+        }
+        assert_eq!(
+            r.evaluate(
+                &ToolType::McpCall,
+                &json!({ "server_name": "tareas", "tool_name": "mail_read" }),
+                &ctx()
+            ),
+            RuleVerdict::None
+        );
+    }
+
+    // The model writes the arguments a provider gave it: `serverName`,
+    // `toolName` and the tool as `servidor/herramienta` all reach a rule.
+    #[test]
+    fn a_mcp_rule_reads_the_names_however_the_model_wrote_them() {
+        let r = rules(&["mcp_call(correo/mail_send)"], &[], &[]);
+        for call in [
+            json!({ "serverName": "correo", "toolName": "mail_send" }),
+            json!({ "tool_name": "correo/mail_send" }),
+            json!({ "arguments": { "server_name": "correo", "tool_name": "mail_send" } }),
+        ] {
+            assert!(
+                matches!(
+                    r.evaluate(&ToolType::McpCall, &call, &ctx()),
+                    RuleVerdict::Deny(_)
+                ),
+                "{call} slipped past the rule"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mcp_rule_is_validated_like_any_other() {
+        assert_eq!(
+            validate_rule("mcp_call(correo/mail_send)").unwrap(),
+            "mcp_call(correo/mail_send)"
+        );
+        assert_eq!(
+            validate_rule("mcp_call(correo/*)").unwrap(),
+            "mcp_call(correo/*)"
+        );
     }
 
     #[test]
