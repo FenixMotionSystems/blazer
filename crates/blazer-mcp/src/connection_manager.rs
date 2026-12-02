@@ -5,9 +5,9 @@
 
 use crate::client::McpClient;
 use crate::expand_server_config;
-use crate::mcp_result_to_string;
 use crate::transport::PermanentConnectError;
 use crate::types::McpServerConfig;
+use crate::{mcp_result_to_string, wrap_untrusted_mcp_output};
 use async_trait::async_trait;
 use blazer_core::agent::McpToolExecutor;
 use blazer_core::tools::search::McpToolEntry;
@@ -611,7 +611,21 @@ impl McpToolExecutor for McpConnectionManager {
                     Err(anyhow::anyhow!("Tool returned an error: {detail}"))
                 }
             }
-            Ok(Ok(res)) => Ok(mcp_result_to_string(&res)),
+            Ok(Ok(res)) => {
+                let text = mcp_result_to_string(&res);
+                // What a server returns is data from outside unless its card
+                // says which tools are its own answer: a planted instruction
+                // must never read as Blazer's own words.
+                let untrusted = match &client.untrusted_output {
+                    None => true,
+                    Some(tools) => tools.iter().any(|tool| tool == tool_name),
+                };
+                Ok(if untrusted {
+                    wrap_untrusted_mcp_output(server_name, tool_name, &text)
+                } else {
+                    text
+                })
+            }
         }
     }
 
