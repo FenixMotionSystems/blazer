@@ -7,7 +7,7 @@ use crate::asks::{Acceptance, ConnectorDemands, Demand, ToolClaims};
 use crate::client::McpClient;
 use crate::expand_server_config;
 use crate::transport::PermanentConnectError;
-use crate::types::McpServerConfig;
+use crate::types::{McpOrigin, McpServerConfig};
 use crate::{mcp_result_to_string, wrap_untrusted_mcp_output};
 use async_trait::async_trait;
 use blazer_core::agent::{McpServerSnapshot, McpServerState, McpToolExecutor};
@@ -131,6 +131,9 @@ struct Inner {
     /// `connectors.json`, a test points it at a file of its own. Read on every
     /// look, so a yes given in the web lands on the next turn.
     connectors_path: Mutex<Option<std::path::PathBuf>>,
+    /// Where each server's configuration came from: this machine's file, a
+    /// project's, or the server's. The single Connectors list says it.
+    origins: Mutex<HashMap<String, McpOrigin>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -453,6 +456,16 @@ impl McpConnectionManager {
     }
 
     pub fn with_limits(configs: HashMap<String, McpServerConfig>, limits: McpLimits) -> Self {
+        Self::with_limits_and_origins(configs, HashMap::new(), limits)
+    }
+
+    /// The same, saying where each server's configuration was read from. A
+    /// name with no origin is this machine's: the plain `mcp.json` case.
+    pub fn with_limits_and_origins(
+        configs: HashMap<String, McpServerConfig>,
+        origins: HashMap<String, McpOrigin>,
+        limits: McpLimits,
+    ) -> Self {
         let servers = configs
             .into_iter()
             .map(|(name, config)| (name, Self::fresh_state(config)))
@@ -471,6 +484,7 @@ impl McpConnectionManager {
                 ),
                 acceptance_path: Mutex::new(None),
                 connectors_path: Mutex::new(None),
+                origins: Mutex::new(origins),
             }),
         }
     }
@@ -730,6 +744,26 @@ impl McpConnectionManager {
     /// not carry is off.
     pub fn is_switched_on(&self, name: &str) -> bool {
         self.switches().is_mcp_enabled(name)
+    }
+
+    /// Where this server's configuration came from; this machine's when
+    /// nobody said otherwise.
+    pub fn origin_of(&self, name: &str) -> McpOrigin {
+        lock(&self.inner.origins)
+            .get(name)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The tool names a connected server offers, sorted. Empty while it is
+    /// not connected: a screen that lists a down connector says so.
+    pub fn tool_names_of(&self, name: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .client(name)
+            .map(|client| client.tools.iter().map(|tool| tool.name.clone()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
     }
 
     /// What this connector asks of the person right now, from its card and

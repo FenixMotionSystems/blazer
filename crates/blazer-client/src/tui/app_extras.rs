@@ -1,23 +1,49 @@
-//! `/extras` (also `/conectores`, `/connectors`) lists Blazer's connectors and
-//! switches one on or off in `~/.blazer/connectors.json`. The agents re-read
-//! that file every turn, so the TUI only has to read and write it.
+//! `/extras` (also `/conectores`, `/connectors`) is the TUI's Connectors
+//! screen: **one list** of the connectors Blazer ships with and the MCP ones,
+//! each saying where it lives, whether it is on, what it asks (when it carries
+//! a card) and its switch. Switching one writes `~/.blazer/connectors.json`;
+//! the agents re-read that file every turn, so the TUI only has to read and
+//! write it.
+//!
+//! Lote 4 of the 01-12 design, task 2: the MCP section the lote 47 added as a
+//! block of its own is this same list now. What the lote 47 did is not lost: a
+//! connector switched on is the person's yes to what its card asks, and a
+//! version that asks for more is marked, named line by line and off until the
+//! person says yes again.
 
 use super::App;
+use crate::server_mcp::{ConnectorState, ServerConnector};
 use crate::tui::i18n;
 use blazer_common::connectors::{connector_by_id, ConnectorsConfig, CONNECTORS};
 use blazer_mcp::asks::{ConnectorDemands, Demand};
 use blazer_mcp::card::ConnectorCard;
-use blazer_mcp::McpConnectionManager;
+use blazer_mcp::{McpConnectionManager, McpOrigin, McpServerStatus};
 use std::path::Path;
 use unic_langid::LanguageIdentifier;
 
-/// One MCP connector as the screen shows it: what its card says, what it asks
-/// now, what its person already said yes to, and what it asks for beyond that.
+/// One MCP connector as the screen shows it: what its card says when it has
+/// one, what it asks now, what it already has a yes for, and where it lives.
 pub(super) struct McpConnectorView {
     pub name: String,
-    pub card: ConnectorCard,
-    pub demands: ConnectorDemands,
+    pub card: Option<ConnectorCard>,
+    pub demands: Option<ConnectorDemands>,
     pub increases: Vec<Demand>,
+    pub origin: McpOrigin,
+    /// Connected, connecting or down. A switched-off one is not asked: the
+    /// switch decides first.
+    pub state: ConnectorState,
+    pub switch_on: bool,
+    pub tools: Vec<String>,
+    /// The server's own connectors are switched in the web: their switch is on
+    /// the other machine, and this screen says so instead of pretending.
+    pub switchable: bool,
+}
+
+impl McpConnectorView {
+    /// Waiting for a yes to something new: off, whatever the switch says.
+    pub(super) fn parked(&self) -> bool {
+        self.switch_on && !self.increases.is_empty()
+    }
 }
 
 impl App {
@@ -26,74 +52,135 @@ impl App {
             return i18n::t_simple(&self.lang, "extras-no-home").into_owned();
         };
         let manager = self.ensure_local_mcp();
-        let mcp = manager.as_deref().map(mcp_views).unwrap_or_default();
+        let config = ConnectorsConfig::load_from(&path);
+        let mut mcp = manager
+            .as_deref()
+            .map(|manager| mcp_views(manager, &config))
+            .unwrap_or_default();
+        mcp.extend(server_views(self.server_mcp.as_deref()));
 
-        // A name of one of the MCP connectors is a switch of its own: on is
-        // the person saying yes to what it asks, off is taking that back.
+        // A name of one of the MCP connectors is a switch of its own; a native
+        // id wins when both are called the same, because that is Blazer's own
+        // name and the list shows the MCP one beside it.
         let words: Vec<&str> = args.split_whitespace().collect();
         if let [name, action] = words.as_slice() {
-            if let Some(view) = mcp.iter().find(|view| view.name == *name) {
-                let Some(on) = parse_action(action) else {
-                    return i18n::t_simple(&self.lang, "extras-usage").into_owned();
-                };
-                let Some(manager) = manager.as_ref() else {
-                    return i18n::t_simple(&self.lang, "extras-no-home").into_owned();
-                };
-                return switch_mcp(&self.lang, manager, &view.name, on);
+            let native = connector_by_id(name).is_some();
+            if !native {
+                if let Some(view) = mcp.iter().find(|view| view.name == *name) {
+                    let Some(on) = parse_action(action) else {
+                        return i18n::t_simple(&self.lang, "extras-usage").into_owned();
+                    };
+                    if !view.switchable {
+                        return i18n::t(&self.lang, "extras-mcp-on-the-server", &[("name", name)])
+                            .into_owned();
+                    }
+                    let answer = switch_mcp(&self.lang, &path, view, on);
+                    // Saying yes to what the card asks is part of switching it
+                    // on (lote 6, task 2): the acceptance travels with the switch.
+                    if on {
+                        if let Some(manager) = manager.as_ref() {
+                            let _ = manager.accept(name);
+                        }
+                    }
+                    return answer;
+                }
             }
         }
         extras_command_on(&self.lang, &path, &mcp, args).unwrap_or_else(|message| message)
     }
 }
 
-/// Every MCP connector this process has read a card from, by name.
-fn mcp_views(manager: &McpConnectionManager) -> Vec<McpConnectorView> {
-    let mut names: Vec<String> = manager.cards().into_keys().collect();
+/// Every MCP connector this process knows, by name: this machine's, with the
+/// project's among them, and how they are doing.
+fn mcp_views(manager: &McpConnectionManager, config: &ConnectorsConfig) -> Vec<McpConnectorView> {
+    let mut names = manager.server_names();
     names.sort();
     names
         .into_iter()
-        .filter_map(|name| {
-            let card = manager.card_of(&name)?;
-            let demands = manager.demands_of(&name)?;
-            let increases = manager.increases_of(&name);
-            Some(McpConnectorView {
+        .map(|name| {
+            let state = match manager.server_status(&name) {
+                Some(McpServerStatus::Connected { .. }) => ConnectorState::Up,
+                Some(McpServerStatus::Connecting) | Some(McpServerStatus::Failed { .. }) => {
+                    ConnectorState::Waiting
+                }
+                _ => ConnectorState::Down,
+            };
+            McpConnectorView {
+                card: manager.card_of(&name),
+                demands: manager.demands_of(&name),
+                increases: manager.increases_of(&name),
+                origin: manager.origin_of(&name),
+                state,
+                switch_on: config.is_mcp_enabled(&name),
+                tools: manager.tool_names_of(&name),
+                switchable: true,
                 name,
-                card,
-                demands,
-                increases,
-            })
+            }
         })
         .collect()
 }
 
-/// `on` records the person's yes to what the connector asks now; `off` takes it
-/// back. Both are the file the manager reads, so the next turn sees it.
+/// The connectors the server owns, as it published them to this TUI. Their
+/// switch lives in the server's `connectors.json`, so this screen names them
+/// and says where to switch them.
+fn server_views(catalog: Option<&crate::server_mcp::ServerMcpCatalog>) -> Vec<McpConnectorView> {
+    catalog
+        .map(|catalog| {
+            catalog
+                .connectors()
+                .into_iter()
+                .map(|connector: ServerConnector| McpConnectorView {
+                    card: None,
+                    demands: None,
+                    increases: Vec::new(),
+                    origin: McpOrigin::Server,
+                    state: connector.state,
+                    switch_on: true,
+                    tools: connector
+                        .tools
+                        .iter()
+                        .map(|tool| tool.tool_name.clone())
+                        .collect(),
+                    switchable: false,
+                    name: connector.name,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `on` writes the switch and, in the file, the yes to what the connector asks
+/// now; `off` takes the switch away. The caller records the acceptance, because
+/// that is the manager's file and the manager is the one that knows the card.
 fn switch_mcp(
     lang: &LanguageIdentifier,
-    manager: &McpConnectionManager,
-    name: &str,
+    path: &Path,
+    view: &McpConnectorView,
     on: bool,
 ) -> String {
-    if on {
-        match manager.accept(name) {
-            Ok(_) => {
-                i18n::t(lang, "extras-mcp-accepted", &[("name", &name)]).into_owned()
-            }
-            Err(error) => error,
+    let mut config = ConnectorsConfig::load_from(path);
+    config.set_mcp_enabled(&view.name, on);
+    match config.save_to(path) {
+        Ok(()) => {
+            let key = if on {
+                "extras-mcp-accepted"
+            } else {
+                "extras-mcp-withdrawn"
+            };
+            i18n::t(lang, key, &[("name", &view.name)]).into_owned()
         }
-    } else {
-        match manager.withdraw(name) {
-            Ok(()) => {
-                i18n::t(lang, "extras-mcp-withdrawn", &[("name", &name)]).into_owned()
-            }
-            Err(error) => error,
-        }
+        Err(error) => i18n::t(
+            lang,
+            "extras-save-failed",
+            &[("path", &path.display()), ("error", &error)],
+        )
+        .into_owned(),
     }
 }
 
 /// `args` is what follows the command word. Empty lists the connectors;
-/// `<id> on|off` switches one. Both the text to show and the error to show
-/// come back as `Ok` / `Err`, and the caller shows either one.
+/// `<id|nombre> on|off` switches one. Both the text to show and the error to
+/// show come back as `Ok` / `Err`, and the caller shows either one.
 pub(super) fn extras_command_on(
     lang: &LanguageIdentifier,
     path: &Path,
@@ -104,28 +191,37 @@ pub(super) fn extras_command_on(
     match words.as_slice() {
         [] => Ok(list_text(lang, &ConnectorsConfig::load_from(path), mcp)),
         [id, action] => {
-            let Some(connector) = connector_by_id(id) else {
-                return Err(unknown_id_text(lang, id));
+            if let Some(connector) = connector_by_id(id) {
+                let Some(on) = parse_action(action) else {
+                    return Err(i18n::t_simple(lang, "extras-usage").into_owned());
+                };
+                let mut config = ConnectorsConfig::load_from(path);
+                config.set_enabled(connector.id, on);
+                config.save_to(path).map_err(|error| {
+                    i18n::t(
+                        lang,
+                        "extras-save-failed",
+                        &[("path", &path.display()), ("error", &error)],
+                    )
+                    .into_owned()
+                })?;
+                let key = if on {
+                    "extras-enabled"
+                } else {
+                    "extras-disabled"
+                };
+                return Ok(i18n::t(lang, key, &[("name", &connector.name)]).into_owned());
+            }
+            let Some(view) = mcp.iter().find(|view| view.name == *id) else {
+                return Err(unknown_id_text(lang, id, mcp));
             };
             let Some(on) = parse_action(action) else {
                 return Err(i18n::t_simple(lang, "extras-usage").into_owned());
             };
-            let mut config = ConnectorsConfig::load_from(path);
-            config.set_enabled(connector.id, on);
-            config.save_to(path).map_err(|error| {
-                i18n::t(
-                    lang,
-                    "extras-save-failed",
-                    &[("path", &path.display()), ("error", &error)],
-                )
-                .into_owned()
-            })?;
-            let key = if on {
-                "extras-enabled"
-            } else {
-                "extras-disabled"
-            };
-            Ok(i18n::t(lang, key, &[("name", &connector.name)]).into_owned())
+            if !view.switchable {
+                return Ok(i18n::t(lang, "extras-mcp-on-the-server", &[("name", id)]).into_owned());
+            }
+            Ok(switch_mcp(lang, path, view, on))
         }
         _ => Err(i18n::t_simple(lang, "extras-usage").into_owned()),
     }
@@ -137,6 +233,31 @@ fn parse_action(word: &str) -> Option<bool> {
         "on" | "encender" | "enable" | "true" => Some(true),
         "off" | "apagar" | "disable" | "false" => Some(false),
         _ => None,
+    }
+}
+
+/// The origin, in the person's language.
+fn origin_text(lang: &LanguageIdentifier, origin: McpOrigin) -> String {
+    let key = match origin {
+        McpOrigin::Local => "extras-origin-local",
+        McpOrigin::Project => "extras-origin-project",
+        McpOrigin::Server => "extras-origin-server",
+    };
+    i18n::t_simple(lang, key).into_owned()
+}
+
+/// One row's state: the switch first, then what the connector is doing.
+fn state_text(view: &McpConnectorView) -> (String, &'static str) {
+    if !view.switch_on {
+        return ("○".to_string(), "extras-state-off");
+    }
+    if view.parked() {
+        return ("!".to_string(), "extras-mcp-state-waiting");
+    }
+    match view.state {
+        ConnectorState::Up => ("●".to_string(), "extras-mcp-state-on"),
+        ConnectorState::Waiting => ("…".to_string(), "extras-state-waiting"),
+        ConnectorState::Down => ("×".to_string(), "extras-state-down"),
     }
 }
 
@@ -153,6 +274,7 @@ fn list_text(
             ("○", "extras-state-off")
         };
         let state = i18n::t_simple(lang, state_key).into_owned();
+        let origin = i18n::t_simple(lang, "extras-origin-native").into_owned();
         lines.push(
             i18n::t(
                 lang,
@@ -161,6 +283,7 @@ fn list_text(
                     ("mark", &mark),
                     ("name", &connector.name),
                     ("id", &connector.id),
+                    ("origin", &origin),
                     ("state", &state),
                 ],
             )
@@ -181,75 +304,73 @@ fn list_text(
         lines.push(i18n::t_simple(lang, "extras-unavailable").into_owned());
     }
     lines.push(i18n::t_simple(lang, "extras-hint").into_owned());
-    lines.extend(mcp_section(lang, mcp));
+    lines.extend(mcp_rows(lang, mcp));
     lines.join("\n")
 }
 
-/// What the MCP connectors ask of the person, in plain words, under the
-/// connectors Blazer ships with. This is the screen the design calls "the
-/// enable screen": the yes is given here, and an update that asks for more is
-/// named line by line.
-fn mcp_section(lang: &LanguageIdentifier, mcp: &[McpConnectorView]) -> Vec<String> {
+/// The MCP connectors, in the same list and with the same words, under
+/// Blazer's own.
+fn mcp_rows(lang: &LanguageIdentifier, mcp: &[McpConnectorView]) -> Vec<String> {
     if mcp.is_empty() {
         return Vec::new();
     }
-    let mut lines = vec![
-        String::new(),
-        i18n::t_simple(lang, "extras-mcp-title").into_owned(),
-        i18n::t_simple(lang, "extras-mcp-hint").into_owned(),
-    ];
+    let mut lines = Vec::new();
     let mut local = false;
     for view in mcp {
-        let (mark, state_key) = if view.increases.is_empty() {
-            ("●", "extras-mcp-state-on")
-        } else {
-            ("!", "extras-mcp-state-waiting")
-        };
+        let (mark, state_key) = state_text(view);
         let state = i18n::t_simple(lang, state_key).into_owned();
+        let origin = origin_text(lang, view.origin);
         let version = view
             .card
-            .version
-            .clone()
+            .as_ref()
+            .and_then(|card| card.version.clone())
             .unwrap_or_else(|| "?".to_string());
         let id = view
             .card
-            .id
-            .clone()
+            .as_ref()
+            .and_then(|card| card.id.clone())
             .unwrap_or_else(|| view.name.clone());
+        let name = match view.card.as_ref() {
+            Some(card) => card.display_name(&lang.to_string(), &view.name),
+            None => view.name.as_str(),
+        };
         lines.push(
             i18n::t(
                 lang,
                 "extras-mcp-line",
                 &[
                     ("mark", &mark),
-                    (
-                        "name",
-                        &view.card.display_name(&lang.to_string(), &view.name),
-                    ),
+                    ("name", &name),
                     ("id", &id),
                     ("version", &version),
+                    ("origin", &origin),
                     ("state", &state),
                 ],
             )
             .into_owned(),
         );
-        if !view.demands.always_ask.is_empty() {
-            let tools = view.demands.always_ask.join(", ");
+        if !view.switchable {
             lines.push(
-                i18n::t(lang, "extras-mcp-asks-always", &[("tools", &tools)]).into_owned(),
+                i18n::t(lang, "extras-mcp-on-the-server", &[("name", &view.name)]).into_owned(),
             );
         }
-        if !view.demands.read_only.is_empty() {
-            let tools = view.demands.read_only.join(", ");
-            lines.push(
-                i18n::t(lang, "extras-mcp-reads-only", &[("tools", &tools)]).into_owned(),
-            );
-        }
-        if !view.demands.untrusted_output.is_empty() {
-            let tools = view.demands.untrusted_output.join(", ");
-            lines.push(
-                i18n::t(lang, "extras-mcp-untrusted", &[("tools", &tools)]).into_owned(),
-            );
+        if let Some(demands) = view.demands.as_ref() {
+            if !demands.always_ask.is_empty() {
+                let tools = demands.always_ask.join(", ");
+                lines.push(
+                    i18n::t(lang, "extras-mcp-asks-always", &[("tools", &tools)]).into_owned(),
+                );
+            }
+            if !demands.read_only.is_empty() {
+                let tools = demands.read_only.join(", ");
+                lines.push(
+                    i18n::t(lang, "extras-mcp-reads-only", &[("tools", &tools)]).into_owned(),
+                );
+            }
+            if !demands.untrusted_output.is_empty() {
+                let tools = demands.untrusted_output.join(", ");
+                lines.push(i18n::t(lang, "extras-mcp-untrusted", &[("tools", &tools)]).into_owned());
+            }
         }
         for demand in &view.increases {
             lines.push(
@@ -261,9 +382,13 @@ fn mcp_section(lang: &LanguageIdentifier, mcp: &[McpConnectorView]) -> Vec<Strin
                 .into_owned(),
             );
         }
+        if !view.tools.is_empty() {
+            let tools = view.tools.join(", ");
+            lines.push(i18n::t(lang, "extras-mcp-tools", &[("tools", &tools)]).into_owned());
+        }
         if matches!(
-            view.card.scope,
-            blazer_mcp::card::ConnectorScope::Local | blazer_mcp::card::ConnectorScope::Any
+            view.card.as_ref().map(|card| card.scope),
+            Some(blazer_mcp::card::ConnectorScope::Local | blazer_mcp::card::ConnectorScope::Any)
         ) {
             local = true;
         }
@@ -283,8 +408,9 @@ fn demand_of(lang: &LanguageIdentifier, demand: &Demand) -> String {
     i18n::t(lang, &key, &[("tool", &tool)]).into_owned()
 }
 
-fn unknown_id_text(lang: &LanguageIdentifier, id: &str) -> String {
-    let ids: Vec<&str> = CONNECTORS.iter().map(|c| c.id).collect();
+fn unknown_id_text(lang: &LanguageIdentifier, id: &str, mcp: &[McpConnectorView]) -> String {
+    let mut ids: Vec<&str> = CONNECTORS.iter().map(|c| c.id).collect();
+    ids.extend(mcp.iter().map(|view| view.name.as_str()));
     i18n::t(
         lang,
         "extras-unknown-id",
@@ -308,8 +434,11 @@ mod tests {
         let path = dir.path().join("connectors.json");
 
         let before = extras_command_on(&es(), &path, &[], "").unwrap();
-        assert!(before.contains("○ YouTube (youtube) — off"), "{before}");
-        assert!(before.contains("/extras <id> on|off"), "{before}");
+        assert!(
+            before.contains("○ YouTube (youtube) · de Blazer · off"),
+            "{before}"
+        );
+        assert!(before.contains("/extras <id|nombre> on|off"), "{before}");
         assert!(
             before.contains("Busca vídeos"),
             "description in Spanish: {before}"
@@ -321,7 +450,10 @@ mod tests {
         assert!(ConnectorsConfig::load_from(&path).is_enabled("youtube"));
 
         let after = extras_command_on(&es(), &path, &[], "").unwrap();
-        assert!(after.contains("● YouTube (youtube) — on"), "{after}");
+        assert!(
+            after.contains("● YouTube (youtube) · de Blazer · on"),
+            "{after}"
+        );
 
         let message = extras_command_on(&es(), &path, &[], "YouTube apagar").unwrap();
         assert!(message.contains("YouTube apagado"), "{message}");
@@ -370,7 +502,7 @@ mod tests {
     ) -> McpConnectorView {
         McpConnectorView {
             name: name.to_string(),
-            card: ConnectorCard {
+            card: Some(ConnectorCard {
                 api: 1,
                 id: Some(format!("dev.example.{name}")),
                 version: Some(version.to_string()),
@@ -380,23 +512,33 @@ mod tests {
                 },
                 scope,
                 ..ConnectorCard::default()
-            },
-            demands: ConnectorDemands {
+            }),
+            demands: Some(ConnectorDemands {
                 id: Some(format!("dev.example.{name}")),
                 version: Some(version.to_string()),
                 always_ask: always_ask.iter().map(|t| t.to_string()).collect(),
                 read_only: read_only.iter().map(|t| t.to_string()).collect(),
                 ..ConnectorDemands::default()
-            },
+            }),
             increases,
+            origin: McpOrigin::Local,
+            state: ConnectorState::Up,
+            switch_on: false,
+            tools: vec!["leer".to_string(), "escribir".to_string()],
+            switchable: true,
         }
     }
 
-    // Design of 01-12, §3.4, lote 6 task 2: the screen where a connector is
-    // switched on says in plain words what it asks, and an update that asks
-    // for more is named tool by tool, and it is off until the person says yes.
+    fn switched_on(mut view: McpConnectorView) -> McpConnectorView {
+        view.switch_on = true;
+        view
+    }
+
+    // Design of 01-12, lote 4 task 2: one list. Blazer's own connectors and the
+    // MCP ones are rows of the same list, each saying where it lives and
+    // whether it is on; the card of an MCP one rides with its row.
     #[test]
-    fn the_mcp_section_says_what_each_connector_asks_and_what_it_now_asks_beyond_that() {
+    fn the_list_carries_both_kinds_with_where_each_one_lives() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("connectors.json");
         let views = vec![
@@ -408,34 +550,101 @@ mod tests {
                 &["leer"],
                 Vec::new(),
             ),
-            view(
-                "vivo",
-                "0.4.0",
-                blazer_mcp::card::ConnectorScope::Local,
-                &[],
-                &[],
-                vec![Demand::AlwaysAsk("mirar".to_string())],
-            ),
+            McpConnectorView {
+                origin: McpOrigin::Project,
+                state: ConnectorState::Down,
+                ..switched_on(view(
+                    "kicad",
+                    "0.1.0",
+                    blazer_mcp::card::ConnectorScope::Local,
+                    &[],
+                    &[],
+                    Vec::new(),
+                ))
+            },
         ];
         let text = extras_command_on(&es(), &path, &views, "").unwrap();
-        assert!(text.contains("Conectores MCP con ficha"), "{text}");
+        // The same list: Blazer's own first, then the MCP ones, no second title.
         assert!(
-            text.contains("● Correo (dev.example.correo 0.3.0) — encendido"),
+            text.contains("○ YouTube (youtube) · de Blazer · off"),
             "{text}"
         );
+        assert!(
+            text.contains("○ Correo (dev.example.correo 0.3.0) · MCP local · off"),
+            "{text}"
+        );
+        assert!(
+            text.contains("× Correo (dev.example.kicad 0.1.0) · MCP del proyecto · caído"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Conectores MCP con ficha"),
+            "one list: {text}"
+        );
+        // Its card still says what it asks, and what it can do.
         assert!(text.contains("Pide permiso siempre: escribir"), "{text}");
         assert!(text.contains("solo leen"), "{text}");
-        // The second one asks for more: it is marked, the new demand is named,
-        // and it says it is off until the person says yes.
-        assert!(text.contains("! Correo (dev.example.vivo 0.4.0)"), "{text}");
-        assert!(text.contains("pide más de lo que aceptaste"), "{text}");
-        assert!(text.contains("Ahora además: mirar pide permiso siempre"), "{text}");
+        assert!(text.contains("Herramientas: leer, escribir"), "{text}");
+        assert!(!path.exists(), "listing must not write the file");
+    }
+
+    #[test]
+    fn a_parked_connector_says_it_waits_for_a_yes_and_is_not_on() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("connectors.json");
+        let parked = switched_on(view(
+            "vivo",
+            "0.4.0",
+            blazer_mcp::card::ConnectorScope::Local,
+            &[],
+            &[],
+            vec![Demand::AlwaysAsk("mirar".to_string())],
+        ));
+        let text = extras_command_on(&es(), &path, &[parked], "").unwrap();
+        assert!(
+            text.contains(
+                "! Correo (dev.example.vivo 0.4.0) · MCP local · pide más de lo que aceptaste"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Ahora además: mirar pide permiso siempre"),
+            "{text}"
+        );
         // Decision of 02-12: no jail in v1, said where the person says yes.
         assert!(text.contains("corre sin jaula"), "{text}");
     }
 
     #[test]
-    fn the_mcp_section_speaks_both_languages() {
+    fn switching_an_mcp_connector_writes_its_switch_beside_the_others() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("connectors.json");
+        let views = vec![view(
+            "correo",
+            "0.3.0",
+            blazer_mcp::card::ConnectorScope::Server,
+            &[],
+            &[],
+            Vec::new(),
+        )];
+
+        let message = extras_command_on(&es(), &path, &views, "correo on").unwrap();
+        assert!(message.contains("le has dicho que sí"), "{message}");
+        assert!(ConnectorsConfig::load_from(&path).is_mcp_enabled("correo"));
+
+        // The native switch and the MCP one live in the same file.
+        extras_command_on(&es(), &path, &views, "youtube on").unwrap();
+        let config = ConnectorsConfig::load_from(&path);
+        assert!(config.is_enabled("youtube"));
+        assert!(config.is_mcp_enabled("correo"));
+
+        let message = extras_command_on(&es(), &path, &views, "correo off").unwrap();
+        assert!(message.contains("le has retirado el sí"), "{message}");
+        assert!(!ConnectorsConfig::load_from(&path).is_mcp_enabled("correo"));
+    }
+
+    #[test]
+    fn the_list_speaks_both_languages() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("connectors.json");
         let views = vec![view(
@@ -447,34 +656,67 @@ mod tests {
             Vec::new(),
         )];
         let en = extras_command_on(&"en".parse().unwrap(), &path, &views, "").unwrap();
-        assert!(en.contains("MCP connectors with a card"), "{en}");
-        assert!(en.contains("Mail (dev.example.correo 0.3.0) — on"), "{en}");
+        assert!(
+            en.contains("○ Mail (dev.example.correo 0.3.0) · MCP on this machine · off"),
+            "{en}"
+        );
         assert!(en.contains("Asks every time: escribir"), "{en}");
         assert!(en.contains("runs with no jail"), "{en}");
         let es = extras_command_on(&es(), &path, &views, "").unwrap();
-        assert!(es.contains("Correo (dev.example.correo 0.3.0) — encendido"), "{es}");
+        assert!(
+            es.contains("○ Correo (dev.example.correo 0.3.0) · MCP local · off"),
+            "{es}"
+        );
         assert!(
             !es.contains("Mail (dev.example.correo"),
             "the Spanish name comes first: {es}"
         );
     }
 
-    // A name that is not a connector of any list is still an error that says
-    // which ones exist: the MCP ones do not change that.
+    // A name that is Blazer's own is switched as such even when an MCP server
+    // is called the same: the list shows both, and the order is the list's.
     #[test]
-    fn an_mcp_name_is_not_switched_by_the_native_command_path() {
+    fn a_native_id_wins_over_an_mcp_of_the_same_name() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("connectors.json");
         let views = vec![view(
+            "youtube",
+            "0.1.0",
+            blazer_mcp::card::ConnectorScope::Server,
+            &[],
+            &[],
+            Vec::new(),
+        )];
+        extras_command_on(&es(), &path, &views, "youtube on").unwrap();
+        let config = ConnectorsConfig::load_from(&path);
+        assert!(config.is_enabled("youtube"), "the native switch was written");
+        assert!(!config.is_mcp_enabled("youtube"), "and the MCP one was not");
+    }
+
+    // The switch of a server connector lives on the server: this screen names
+    // it and says where to move it instead of writing a file that is not its.
+    #[test]
+    fn a_connector_of_the_server_says_where_to_switch_it() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("connectors.json");
+        let mut server_view = view(
             "correo",
             "0.3.0",
             blazer_mcp::card::ConnectorScope::Server,
             &[],
             &[],
             Vec::new(),
-        )];
-        let error = extras_command_on(&es(), &path, &views, "correo on").unwrap_err();
-        assert!(error.contains("Conector desconocido"), "{error}");
-        assert!(!path.exists());
+        );
+        server_view.switchable = false;
+        server_view.origin = McpOrigin::Server;
+        server_view.switch_on = true;
+
+        let text = extras_command_on(&es(), &path, &[server_view], "").unwrap();
+        assert!(text.contains("MCP del servidor"), "{text}");
+        assert!(text.contains("Se enciende en la web"), "{text}");
+        // Without its row there is no name to switch, and nothing is written.
+        let error = extras_command_on(&es(), &path, &[], "correo off").unwrap_err();
+        assert!(error.contains("correo"), "the name is listed: {error}");
+        assert!(!path.exists(), "nothing was written");
     }
 }
