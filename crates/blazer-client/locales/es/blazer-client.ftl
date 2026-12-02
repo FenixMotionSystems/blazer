@@ -575,6 +575,7 @@ chat-desc = 💬 Chat    - Pregunta lo que escribe; tus reglas de /permisos mand
 # Chat render (continued)
 # ==============================================================================
 system-label = · System  { $timestamp }
+system-notice-label = · Aviso del sistema  { $timestamp }
 thinking-collapsed = ▶ Thinking...
 thinking-expanded = ▼ Thinking...
 diff-label = [diff]
