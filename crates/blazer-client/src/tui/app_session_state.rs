@@ -2493,6 +2493,16 @@ mod supershell_notice_tests {
             "{:?}",
             app.sessions[&coordinator].pending_runtime_notes
         );
+        // What the child does need is the note itself: the shell waits for it,
+        // and nobody else can write to it.
+        let child_notes = app.sessions["sub-a"].pending_runtime_notes.clone();
+        assert_eq!(child_notes.len(), 1, "{child_notes:?}");
+        assert!(child_notes[0].contains("shell-7"), "{:?}", child_notes[0]);
+        assert!(
+            child_notes[0].contains("Stage this hunk?"),
+            "{:?}",
+            child_notes[0]
+        );
     }
 
     /// A watch-pattern match carries a matched line from the same log, so it

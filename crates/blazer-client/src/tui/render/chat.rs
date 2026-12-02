@@ -401,6 +401,17 @@ fn build_message_lines(
         let is_user = matches!(msg.role, MessageRole::User);
         let is_assistant = matches!(msg.role, MessageRole::Assistant);
         let is_reminder = is_user && msg.kind.as_deref() == Some("reminder");
+        // A note the runtime wrote into the turn (a SuperShell waiting for
+        // input, a reviewer's remark). It travels in the user slot so the
+        // model reads it as an instruction, and the store has always said so
+        // with its kind; without this it read as the person's own words
+        // ("You") the moment the session was reloaded (14-11, 15-11).
+        // The prefix is the fallback for a session written before the kind
+        // existed: those transcripts only ever said `[Injected]`, exactly the
+        // way the server's titler still reads them.
+        let is_runtime_note = is_user
+            && (msg.kind.as_deref() == Some(blazer_core::INJECTED_KIND)
+                || msg.content.trim_start().starts_with("[Injected]"));
         // `/recap` card: a System message (so the model never reads it) with
         // its own header so it does not look like a system notice.
         let is_recap = matches!(msg.role, MessageRole::System)
@@ -446,6 +457,12 @@ fn build_message_lines(
                     Style::default().fg(theme.fg_dim),
                 ),
             ]),
+            MessageRole::User if is_runtime_note => Line::from(vec![Span::styled(
+                i18n::t(&app.lang, "system-notice-label", &[("timestamp", &timestamp)]),
+                Style::default()
+                    .fg(theme.fg_dim)
+                    .add_modifier(Modifier::ITALIC),
+            )]),
             MessageRole::User => {
                 let mut spans = vec![
                     Span::styled("▶ ", Style::default().fg(theme.primary)),
@@ -1038,6 +1055,21 @@ fn build_message_lines(
         } else if is_reminder {
             render_markdown_prefixed(
                 &msg.content,
+                inner.width as usize,
+                "  ",
+                Style::default(),
+                Style::default().fg(theme.fg_dim),
+                theme,
+            )
+        } else if is_runtime_note {
+            // The label is the readable half of the marker; the note itself
+            // is what the agent had to answer.
+            let body = msg
+                .content
+                .strip_prefix("[Injected] ")
+                .unwrap_or(&msg.content);
+            render_markdown_prefixed(
+                body,
                 inner.width as usize,
                 "  ",
                 Style::default(),
@@ -3267,6 +3299,62 @@ mod scroll_bottom_tests {
         assert!(
             screen.contains("emergency compaction"),
             "the compaction note text must still be visible"
+        );
+    }
+
+    /// Reported 14-11 and again 15-11: a SuperShell waiting for input in a
+    /// full-screen program announced itself in the owner's transcript, and
+    /// after a reload it read as the person's own words ("You"). The store has
+    /// always carried the kind; the renderer threw it away. A runtime note is
+    /// the system's, whatever role the model needs to read it under.
+    #[test]
+    fn a_runtime_note_reloaded_from_a_session_is_not_the_persons_message() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            s.messages.push(ChatMessage {
+                id: "supershell-note".into(),
+                role: MessageRole::User,
+                content: "[Injected] [SuperShell 'shell-7' is waiting for input. Prompt: 'Stage this hunk?'. Use SuperShellWrite to respond or ask the user.]".into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+                kind: Some(blazer_core::INJECTED_KIND.to_string()),
+            });
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(120, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let you_label = crate::tui::i18n::t_simple(&app.lang, "you-label").into_owned();
+        assert!(
+            !screen.contains(&you_label),
+            "a runtime note is not the person's: {screen}"
+        );
+        // The label carries the timestamp, so the fixed half is what a screen
+        // check can look for.
+        let notice_label = crate::tui::i18n::t_simple(&app.lang, "system-notice-label").into_owned();
+        let fixed = notice_label
+            .split("{$timestamp}")
+            .next()
+            .unwrap_or_default()
+            .trim();
+        assert!(
+            !fixed.is_empty() && screen.contains(fixed),
+            "the note says whose it is ({notice_label}): {screen}"
+        );
+        assert!(
+            screen.contains("Stage this hunk?"),
+            "and what the shell asks is still readable: {screen}"
         );
     }
 
