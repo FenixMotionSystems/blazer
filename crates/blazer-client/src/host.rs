@@ -6168,7 +6168,7 @@ mod tests {
         let _book = blazer_common::ledger::activation_lock().lock().await;
         blazer_common::ledger::activate(ledger_dir.path());
         let (name, _, _) = host
-            .start_with_test_provider(spec, provider, "fake", "fake-model")
+            .start_with_test_provider(spec, provider, "fake", "fake-model-ledger-surface")
             .unwrap();
         let stop = host
             .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
@@ -6177,7 +6177,15 @@ mod tests {
         drop(host);
         assert!(stop.is_some(), "the agent finished");
 
-        let entries = blazer_common::ledger::Ledger::new(ledger_dir.path()).read_all();
+        // The book is process-wide: an agent of a test running alongside that
+        // does not take the activation lock can land a line here too (seen on
+        // 02-12, one failure in the full suite, 3/3 alone). Count only this
+        // agent's call, by its own model name.
+        let entries: Vec<_> = blazer_common::ledger::Ledger::new(ledger_dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|entry| entry.model == "fake-model-ledger-surface")
+            .collect();
         assert_eq!(entries.len(), 1, "one call, one line: {entries:?}");
         assert_eq!(
             entries[0].surface, "mcp",
