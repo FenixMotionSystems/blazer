@@ -18,9 +18,9 @@ use crate::tui::app_rewind_picker::RewindPickerModal;
 use crate::tui::app_tools::ToolsModal;
 use crate::tui::modals::{
     AgentNewModal, AgentsListModal, AppModal, EffortPickerKind, EffortPickerModal,
-    HelpModal, McpActionPickerModal, McpRegistryPickerModal, ModelPickerModal,
-    PickerTarget, ProviderCustomField, ProviderCustomModal, ProviderPickerModal,
-    SessionPickerModal, SwarmSpawnApprovalModal, SwarmSpawnMemberSpec, ThemePickerModal,
+    McpActionPickerModal, McpRegistryPickerModal, ModelPickerModal, PickerTarget,
+    ProviderCustomField, ProviderCustomModal, ProviderPickerModal, SessionPickerModal,
+    SwarmSpawnApprovalModal, SwarmSpawnMemberSpec,
 };
 use crate::tui::tools_ui::ToolModal;
 use crate::tui::App;

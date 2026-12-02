@@ -16,9 +16,8 @@ use super::*;
 use blazer_common::cost::cost_in_entry;
 use blazer_common::llm::DirectProviderCatalogEntry;
 use blazer_core::recap::{
-    away_duration_label, parse_recap_response, recap_card, recap_prompt,
-    recap_visible_messages, RECAP_BUDGET_ON_ACTIVE, RECAP_KIND, RECAP_MAX_TOKENS,
-    RECAP_MIN_VISIBLE, RECAP_SYSTEM, RECAP_TRANSCRIPT_BUDGET,
+    recap_card, recap_prompt, recap_visible_messages, RECAP_BUDGET_ON_ACTIVE, RECAP_KIND,
+    RECAP_MAX_TOKENS, RECAP_MIN_VISIBLE, RECAP_SYSTEM, RECAP_TRANSCRIPT_BUDGET,
 };
 use chrono::{Duration, Utc};
 

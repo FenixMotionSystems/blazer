@@ -9,8 +9,6 @@
 //! A family with no subcommand never becomes a message for the model: it runs
 //! its own row, which lists its subcommands (or opens its panel).
 
-use super::utils::COMMANDS;
-
 /// One spelling inside a family.
 #[derive(Debug, PartialEq, Eq)]
 pub struct FamilySubcommand {

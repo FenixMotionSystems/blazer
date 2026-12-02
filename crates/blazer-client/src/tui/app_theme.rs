@@ -88,7 +88,6 @@ impl App {
             filter: String::new(),
             regex_error: None,
             selected,
-            scroll: 0,
             original_theme_name: self.active_theme_name.clone(),
         }));
         self.modal_scroll = 0;

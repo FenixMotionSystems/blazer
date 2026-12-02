@@ -61,9 +61,6 @@ impl CommandHandler {
         }
     }
 
-    fn needs_async(self) -> bool {
-        self.dispatcher() == CommandDispatcher::Async
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

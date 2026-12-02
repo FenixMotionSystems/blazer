@@ -17,9 +17,6 @@ pub struct RewindEntry {
     pub index: usize,
     pub role: MessageRole,
     pub text: String,
-    /// Seconds since the epoch, from the message itself: the cutoff for the
-    /// file half.
-    pub timestamp: u64,
 }
 
 /// What the person asked to undo.
@@ -58,6 +55,8 @@ pub struct RewindPickerModal {
 }
 
 impl RewindPickerModal {
+    /// Test-only: the product reads the entry through `confirming_entry`.
+    #[cfg(test)]
     pub fn chosen(&self) -> Option<&RewindEntry> {
         self.entries.get(self.selected)
     }
@@ -90,7 +89,6 @@ pub fn rewind_entries(messages: &[ChatMessage]) -> Vec<RewindEntry> {
             index,
             role: message.role.clone(),
             text: message.content.clone(),
-            timestamp: message.timestamp.timestamp().max(0) as u64,
         })
         .collect::<Vec<_>>()
         .into_iter()

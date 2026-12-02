@@ -323,8 +323,10 @@ impl App {
         FrameNeed::Idle
     }
 
-    /// Whether any animation source is alive. Kept for the call sites that
-    /// only ask yes/no; `animation_need` is where the decision lives.
+    /// Whether any animation source is alive. Only the tests ask this yes/no
+    /// question now; every real call site reads `animation_need`, which is
+    /// where the decision lives.
+    #[cfg(test)]
     pub(crate) fn wants_animation_frame(&self) -> bool {
         self.animation_need() != FrameNeed::Idle
     }

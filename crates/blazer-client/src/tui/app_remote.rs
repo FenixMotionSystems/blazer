@@ -39,7 +39,7 @@ pub(super) struct Offered {
 
 /// What `/remote` has turned on in this process.
 #[derive(Default)]
-pub(super) struct RemoteControl {
+pub(crate) struct RemoteControl {
     /// Session key → what the server was told about it.
     offered: HashMap<String, Offered>,
     /// The number the server says this owner writes its copy under. Sent with
@@ -119,7 +119,7 @@ pub(super) enum RemoteRequest {
 /// brought here, with the name of the computer that has it and when it last
 /// saved it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RemoteCopyRow {
+pub(crate) struct RemoteCopyRow {
     pub id: String,
     pub title: Option<String>,
     pub machine: String,
@@ -131,7 +131,7 @@ pub(super) struct RemoteCopyRow {
 
 /// A copy waiting for the person to say where to continue it here.
 #[derive(Clone, Debug)]
-pub(super) struct PendingRemoteCopy {
+pub(crate) struct PendingRemoteCopy {
     pub row: RemoteCopyRow,
     /// A project of this computer with the same name as the one the session
     /// worked in, when there is one.
@@ -141,10 +141,8 @@ pub(super) struct PendingRemoteCopy {
 /// A `/remote take` waiting for the yes that moves a session whose owner is
 /// away.
 #[derive(Clone, Debug)]
-pub(super) struct PendingTake {
-    pub key: String,
+pub(crate) struct PendingTake {
     pub machine: String,
-    pub uploaded_at: Option<String>,
 }
 
 /// Where a session that came from another computer continues here.
@@ -191,7 +189,7 @@ pub(super) struct RemoteTakeOutcome {
 /// answers, like the theme, model and session pickers. The orders stay: this is
 /// the same answer without typing it.
 #[derive(Clone, Debug)]
-pub(super) struct RemotePromptModal {
+pub struct RemotePromptModal {
     pub title: String,
     pub question: String,
     pub choices: Vec<RemotePromptChoice>,
@@ -199,7 +197,7 @@ pub(super) struct RemotePromptModal {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum RemotePromptChoice {
+pub enum RemotePromptChoice {
     /// `/remote take yes`: the other computer is away and this one takes it.
     TakeYes,
     /// Nothing moves; the copy stays where it was.
@@ -808,10 +806,10 @@ impl App {
                 } else {
                     owner_machine
                 };
+                // The key and the upload time are not kept: the yes below only
+                // needs to say which computer is holding the session.
                 self.pending_take = Some(PendingTake {
-                    key,
                     machine: owner_machine.clone(),
-                    uploaded_at: uploaded_at.clone(),
                 });
                 // The yes, asked with a picker: arrows and Enter, the same
                 // answer `/remote take yes` gives.

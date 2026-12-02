@@ -423,37 +423,6 @@ impl App {
         blazer_common::llm::catalog_effort_ladder(provider_id, model)
     }
 
-    /// Drop a stored reasoning effort the active model does not accept.
-    ///
-    /// Returns the value that was dropped, so the caller can tell the user.
-    /// Only acts when the catalogue actually lists a ladder for the model:
-    /// silence there means "unknown", and clearing a working setting on a
-    /// guess would be worse than leaving it.
-    pub(super) fn clamp_effort_to_model(&mut self) -> Option<String> {
-        let connection = self.connection_snapshot.clone();
-        let effort = connection
-            .reasoning_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())?
-            .to_string();
-        let provider_id = self.current_client_direct_provider_id_snapshot()?;
-        let model = connection
-            .model_name
-            .or(connection.model)
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())?;
-        let values = Self::catalog_effort_values(&provider_id, &model)?;
-        if values.iter().any(|allowed| allowed == &effort) {
-            return None;
-        }
-        self.update_client_connection(|connection| {
-            connection.reasoning_effort = None;
-        })
-        .ok()?;
-        Some(effort)
-    }
-
     fn filter_effort_options_for_provider(
         options: Vec<EffortPickerOption>,
         provider_id: &str,

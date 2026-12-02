@@ -1036,6 +1036,9 @@ impl App {
     /// Only produces User, Assistant, ToolCall and Compaction entries as chat
     /// messages; structural entries (SessionStart, SessionMeta, CompactionLink,
     /// Attachment, Artifact) are skipped or aggregated.
+    /// Test-only: the renderer keeps its own conversion; the tests open the
+    /// same entries the session file holds.
+    #[cfg(test)]
     pub(super) fn session_entries_to_chat_messages(
         entries: &[SessionEntry],
         lang: &unic_langid::LanguageIdentifier,

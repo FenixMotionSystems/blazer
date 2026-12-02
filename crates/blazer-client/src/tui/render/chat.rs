@@ -2614,7 +2614,7 @@ mod scroll_bottom_tests {
         let backend = TestBackend::new(64, 12);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        let mut frame = |app: &mut App, terminal: &mut Terminal<TestBackend>| -> String {
+        let frame = |app: &mut App, terminal: &mut Terminal<TestBackend>| -> String {
             terminal
                 .draw(|f| {
                     // Long panel first, exactly like the grid's draw order.
@@ -3996,7 +3996,6 @@ fn tool_summary_spans(
 
 #[cfg(test)]
 mod icon_width_tests {
-    use super::*;
     use unicode_width::UnicodeWidthStr;
 
     /// Measured on 04-11: with U+FE0F kitty advances two columns, and VTE and

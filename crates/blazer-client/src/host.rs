@@ -242,6 +242,7 @@ impl RuntimePaths {
     }
 
     /// An explicit directory, socket and all (tests, embedded hosts).
+    #[cfg(test)]
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
@@ -1264,22 +1265,12 @@ struct PendingRequest {
 }
 
 #[derive(Clone, Debug)]
-enum HostEvent {
+pub(crate) enum HostEvent {
     Stop(StopEvent),
     Trace(TraceRecord),
     /// An agent's status, step or pending request changed (`watch` with
     /// `states`).
     State(AgentSummary),
-}
-
-impl HostEvent {
-    fn seq(&self) -> u64 {
-        match self {
-            Self::Stop(event) => event.seq,
-            Self::Trace(event) => event.seq,
-            Self::State(_) => 0,
-        }
-    }
 }
 
 struct AgentSlot {
@@ -1318,7 +1309,6 @@ struct AgentSlot {
     last_finish_reason: Option<String>,
     /// Shared with this agent's `PolicyHook`: once set, no tool runs.
     capped: Arc<std::sync::atomic::AtomicBool>,
-    tool_stop_requested: bool,
     finished_turn: bool,
     /// A crash stop has not reached a `watch`/`wait` yet. Persisted so the
     /// stop survives the host process too.
@@ -1738,6 +1728,7 @@ impl Host {
     }
 
     /// Tests only: watch the notices instead of showing them.
+    #[cfg(test)]
     pub fn with_notifier(
         mut self,
         notifier: impl Fn(&DesktopNotice) + Send + Sync + 'static,
@@ -1748,6 +1739,7 @@ impl Host {
 
     /// The registry this host's agents answer in. Tests use it to write to a
     /// hosted agent the way another session would.
+    #[cfg(test)]
     pub fn peers(&self) -> Arc<blazer_core::peer_sessions::PeerSessions> {
         Arc::clone(&self.peers)
     }
@@ -1782,6 +1774,7 @@ impl Host {
 
     /// Tests only: point durable child results at a tempdir instead of the
     /// user's `~/.blazer/swarm-runtime`.
+    #[cfg(test)]
     pub fn with_mailbox_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.mailbox_root = Some(root.into());
         self
@@ -1798,6 +1791,7 @@ impl Host {
     /// Tests only: force the session store root instead of deriving it from
     /// the workspace. The product always uses the workspace's own sessions
     /// directory so the TUI can list these agents like any other.
+    #[cfg(test)]
     pub fn with_sessions_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.sessions_root = Some(root.into());
         self
@@ -1814,7 +1808,7 @@ impl Host {
     /// in the queue (the same queue the global limit uses), never a refusal:
     /// a local llama.cpp has as many slots as it has, and Mistral serves some
     /// models at half a request per second, so waiting is the point.
-    pub fn with_provider_limits(mut self, limits: BTreeMap<String, usize>) -> Self {
+    pub fn with_provider_limits(self, limits: BTreeMap<String, usize>) -> Self {
         let limits: BTreeMap<String, usize> = limits
             .into_iter()
             .filter(|(provider, limit)| !provider.trim().is_empty() && *limit > 0)
@@ -1914,14 +1908,17 @@ impl Host {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Whether the map holds any agent at all, finished ones included.
+    /// Test-only: the product asks `is_idle` instead.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.lock().agents.is_empty()
     }
 
     /// No agent is working, queued or waiting for an answer. Finished and
-    /// recent agents stay in the map for `list`, so `is_empty` is not the
-    /// right question for "may the host close?": it would keep the process
-    /// alive forever after the first run.
+    /// recent agents stay in the map for `list`, so "the map has something in
+    /// it" is not the right question for "may the host close?": it would keep
+    /// the process alive forever after the first run.
     ///
     /// Written as "no slot is in a non-terminal state" rather than a positive
     /// list of live statuses: a slot is inserted as `running` before any
@@ -1959,7 +1956,7 @@ impl Host {
                     record.status.clone()
                 };
                 let crash_pending = live || record.crash_pending;
-                let mut stops: VecDeque<StopEvent> = record.pending_stops.clone().into();
+                let stops: VecDeque<StopEvent> = record.pending_stops.clone().into();
                 let has_crash_stop = stops
                     .iter()
                     .any(|event| matches!(&event.body, StopKind::Crashed { .. }));
@@ -2035,7 +2032,6 @@ impl Host {
                         calls_after_cap: 0,
                         last_finish_reason: None,
                         capped: Arc::default(),
-                        tool_stop_requested: false,
                         finished_turn: true,
                         crash_pending,
                     },
@@ -2261,7 +2257,6 @@ impl Host {
                 calls_after_cap: 0,
                 last_finish_reason: None,
                 capped: Arc::default(),
-                tool_stop_requested: false,
                 finished_turn: false,
                 crash_pending: false,
             },
@@ -2291,6 +2286,7 @@ impl Host {
 
     /// Tests: start with a provider double. The agent still goes through the
     /// real event loop and session store.
+    #[cfg(test)]
     pub fn start_with_test_provider(
         self: &Arc<Self>,
         spec: LaunchSpec,
@@ -2316,6 +2312,7 @@ impl Host {
 
     /// Tests: like `start_with_test_provider`, with the context window a real
     /// catalogue entry would have given the agent.
+    #[cfg(test)]
     pub fn start_with_test_provider_in_window(
         self: &Arc<Self>,
         spec: LaunchSpec,
@@ -2342,6 +2339,7 @@ impl Host {
 
     /// Tests: like `start_with_test_provider`, with the tool-calling mode a
     /// real resolution would have produced.
+    #[cfg(test)]
     pub fn start_with_test_provider_in_tool_mode(
         self: &Arc<Self>,
         spec: LaunchSpec,
@@ -2369,6 +2367,7 @@ impl Host {
     /// Tests: like `start_with_test_provider`, with the provider also living at
     /// `base_url`, so the local slot discovery has a `/props` to ask. The tests
     /// answer it themselves; a real llama.cpp is never touched.
+    #[cfg(test)]
     pub async fn start_with_test_provider_at(
         self: &Arc<Self>,
         spec: LaunchSpec,
@@ -2405,6 +2404,7 @@ impl Host {
 
     /// Tests: give a recovered agent a provider double so `send` can resume
     /// without reading the user's provider configuration.
+    #[cfg(test)]
     pub fn attach_test_provider(
         &self,
         name: &str,
@@ -2672,6 +2672,8 @@ impl Host {
     }
 
     /// Wait for the next stop and take it: `next_stop` plus `ack_stop`.
+    /// Test-only: the TUI's own agents are waited on through `next_stop`.
+    #[cfg(test)]
     pub async fn wait_stop(&self, names: &[String], timeout: Option<Duration>) -> Option<StopEvent> {
         let event = self.next_stop(names, timeout).await?;
         self.ack_stop(&event.agent, event.seq);
@@ -5503,6 +5505,10 @@ pub async fn publish(paths: &RuntimePaths, publisher: &str) -> Result<Box<dyn As
 }
 
 /// Write one line on a publisher connection.
+///
+/// Test-only: the host writes its own lines through `write_json` inside the
+/// connection loop.
+#[cfg(test)]
 pub async fn send_publisher_line(
     stream: &mut dyn AsyncStream,
     line: &PublisherLine,
@@ -6673,7 +6679,6 @@ mod tests {
             calls_after_cap: 0,
             last_finish_reason: None,
             capped: Arc::default(),
-            tool_stop_requested: false,
             finished_turn: true,
             crash_pending: false,
         }
@@ -8213,16 +8218,6 @@ mod tests {
                 .cloned()
                 .collect()
         }
-
-        fn state_calls(&self) -> Vec<RelayCall> {
-            self.calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|call| call.path == "/api/backend")
-                .cloned()
-                .collect()
-        }
     }
 
     fn read_relay_call(stream: &mut std::net::TcpStream) -> Option<RelayCall> {
@@ -8784,7 +8779,8 @@ mod tests {
             .await
             .expect("the agent finishes");
         assert!(matches!(stop.body, StopKind::Finished { .. }));
-        tokio::time::timeout(Duration::from_secs(5), server)
+        // The join result is not what this asserts: the host task finished.
+        let _ = tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("the host closes once nothing is live and no client remains");
     }

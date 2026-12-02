@@ -16,7 +16,7 @@ use blazer_core::reviewer::{
 };
 
 use super::models::ServerBackendStateView;
-use super::task_models::{resolve_task_binding, TaskSlot};
+use super::task_models::TaskSlot;
 use super::App;
 
 /// One `ActionReviewer` over HTTP: `{base}/v1/systemone` in direct mode, the
@@ -55,7 +55,9 @@ impl SystemOneReviewer {
         &self.url
     }
 
-    /// The block threshold in force.
+    /// The block threshold in force. Test-only: the review itself reads the
+    /// field, and nothing else asks.
+    #[cfg(test)]
     pub(super) fn threshold(&self) -> f64 {
         self.threshold
     }
@@ -166,6 +168,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::task_models::resolve_task_binding;
     use blazer_common::decision::{SystemOneAnswer, SystemOneResponse};
     use blazer_core::reviewer::REVIEW_QUESTIONS;
     use std::io::{Read, Write};

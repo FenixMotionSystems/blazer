@@ -211,7 +211,6 @@ use blazer_common::llm::{
 use blazer_common::ClientSurface;
 use blazer_common::{
     auth_lookup_namespaces, remove_provider_credential, resolve_provider_api_key,
-    store_provider_api_key,
 };
 use blazer_common::{
     build_system_prompt_with_options, ChatMessage, ClientMessage, MessageRole,
@@ -1265,6 +1264,8 @@ impl App {
         self.status = AppStatus::Ready;
     }
 
+    /// Test-only: the picker and the remote orders name the session by key.
+    #[cfg(test)]
     pub(crate) fn switch_to_session(&mut self, index: usize) {
         let ids: Vec<String> = {
             let mut v: Vec<String> = self.sessions.keys().cloned().collect();
@@ -1952,11 +1953,13 @@ impl App {
             session_id,
         } = self.pending_turns.remove(0);
         let mut step = Instant::now();
-        let mut memory_ms = 0u128;
-        let mut manifest_ms = 0u128;
-        let mut mcp_ms = 0u128;
+        // Written once each, before the `PendingBuild` below reads them; the
+        // first assignment is the only one.
+        let memory_ms: u128;
+        let manifest_ms: u128;
+        let mcp_ms: u128;
         let turn_started = Instant::now();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentMessage>(256);
+        let (tx, rx) = tokio::sync::mpsc::channel::<AgentMessage>(256);
         self.server_ws_tx = None;
         let llm = match if connection_mode == "server" {
             self.llm_for_server_relay()
@@ -2332,7 +2335,8 @@ impl App {
         builder = builder.session_peers(self.session_peers.clone(), peer_rx);
         builder = builder.swarm_events_tx(self.session_events_tx.clone());
         let setup_ms = step.elapsed().as_millis();
-        step = Instant::now();
+        // The build step times itself on the blocking worker below, so `step`
+        // is not restarted here.
         // The heaviest step of the whole build (57 ms on a 400-message session,
         // against 6 ms for the manifest and 0-8 for the rest) runs on a blocking
         // worker: the frame with the person's message is already painted and the
@@ -3454,7 +3458,7 @@ mod sub_agent_rotation_tests {
 
     #[test]
     fn top_level_session_still_anchors_to_itself() {
-        let mut app = App::default();
+        let app = App::default();
         let coord = app
             .active_session_id
             .clone()
@@ -4039,8 +4043,6 @@ mod memory_manifest_tests {
 
 #[cfg(test)]
 mod memory_prompt_tests {
-    use super::*;
-
     fn note(path: &std::path::Path, body: &str) {
         std::fs::create_dir_all(path.parent().expect("a parent")).expect("create the folder");
         std::fs::write(path, body).expect("write the note");

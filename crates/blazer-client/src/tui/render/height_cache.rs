@@ -65,6 +65,8 @@ pub struct TranscriptHeightCache {
 }
 
 impl TranscriptHeightCache {
+    /// Test-only: the cache is born from `Default` where the TUI builds one.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -88,6 +90,9 @@ impl TranscriptHeightCache {
     }
 
     /// Clear the entire cache (e.g. on session switch).
+    /// Test-only: a session switch keeps the entries and prunes them with
+    /// `retain_ids`, so nothing clears the whole map.
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.inner.clear();
     }
@@ -123,7 +128,7 @@ mod tests {
     fn miss_on_width_change() {
         let mut cache = TranscriptHeightCache::new();
         let key1 = make_key("msg1", 100, 80);
-        let mut key2 = make_key("msg1", 100, 120);
+        let key2 = make_key("msg1", 100, 120);
         cache.put(key1.clone(), 12);
         assert_eq!(cache.get(&key2), None);
     }

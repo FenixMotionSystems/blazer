@@ -107,15 +107,6 @@ impl App {
             guard.last = Some(outcome);
         });
     }
-
-    /// The last answer, when there is one.
-    pub(super) fn ledger_sync_last(&self) -> Option<UploadOutcome> {
-        self.ledger_sync
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last
-            .clone()
-    }
 }
 
 #[cfg(test)]
