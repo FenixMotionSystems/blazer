@@ -77,6 +77,41 @@ well as it:
 not live in the file. An `Authorization` header written by hand wins over
 `bearerTokenEnv`.
 
+### What a server says about its tools
+
+The MCP standard lets each tool carry annotations — `readOnlyHint`,
+`destructiveHint`, `openWorldHint` — and a connector made for Blazer can add a
+card in the handshake's `_meta`, under `dev.blazer/connector`, naming the tools
+in `always_ask`.
+
+Blazer treats a server's word as a hint, not an order:
+
+- `destructiveHint`, or no annotation at all, means the call asks the person, as
+  every `mcp_call` did before.
+- `always_ask` in the card means a person says yes to that tool **every** time,
+  YOLO and the web's blanket allow included.
+- `readOnlyHint` skips the question only in the modes that let reading pass, and
+  only when the person accepted the hint when switching that server on. That
+  acceptance is a field of the entry, off unless it is written:
+
+```json
+{
+  "mcpServers": {
+    "correo": {
+      "type": "http",
+      "url": "http://127.0.0.1:8081/mcp",
+      "bearerTokenEnv": "BLAZER_MAIL_TOKEN",
+      "trustReadOnlyHints": true
+    }
+  }
+}
+```
+
+With it off — the default — a read-only hint costs nothing and changes nothing;
+the call asks like any other. The web form keeps the flag as it was when it
+saves an entry, and does not offer it yet: that switch belongs to the screen
+that shows what a connector asks for, which is not built.
+
 ### Checking it
 
 Add the entry from the web (Settings → MCP: name, URL and the variable of the

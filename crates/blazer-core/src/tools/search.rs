@@ -13,6 +13,34 @@ pub struct McpToolEntry {
     pub server_name: String,
     pub tool_name: String,
     pub description: String,
+    pub annotations: McpToolAnnotations,
+}
+
+/// What a server says about one of its tools, and whether the person accepted
+/// that. The hints are the standard's (`annotations` in `tools/list`); the
+/// card's `always_ask` is Blazer's own, inside the handshake's `_meta`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct McpToolAnnotations {
+    /// `readOnlyHint`: the server says the tool only reads. A hint, not an
+    /// order: it only skips the question when the person accepted it when
+    /// switching the server on (`hints_accepted`).
+    pub read_only: Option<bool>,
+    /// `destructiveHint`: the server says the tool changes or deletes.
+    pub destructive: Option<bool>,
+    /// The connector's card names this tool: a person says yes every time,
+    /// YOLO and the web's blanket allow included.
+    pub always_ask: bool,
+    /// The person accepted the server's `readOnlyHint` when they switched it
+    /// on (`trustReadOnlyHints` in its `mcp.json` entry).
+    pub hints_accepted: bool,
+}
+
+impl McpToolAnnotations {
+    /// Only reads, and a person accepted that shortcut. A tool that also says
+    /// it destroys is a change, whatever else it says.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only == Some(true) && self.destructive != Some(true) && self.hints_accepted
+    }
 }
 
 /// Search for text in files using ripgrep.

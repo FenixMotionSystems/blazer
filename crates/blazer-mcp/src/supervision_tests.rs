@@ -45,6 +45,7 @@ fn script_config(name: &str, script: String) -> (String, McpServerConfig) {
             headers: std::collections::HashMap::new(),
             bearer_token_env: None,
             tool_timeout_secs: None,
+            trust_read_only_hints: false,
         },
     )
 }
@@ -480,6 +481,7 @@ async fn a_remote_that_goes_quiet_is_lost_and_then_recovered() {
         headers: std::collections::HashMap::new(),
         bearer_token_env: None,
         tool_timeout_secs: None,
+        trust_read_only_hints: false,
     };
     let mgr = McpConnectionManager::with_limits(
         HashMap::from([("remote".to_string(), config)]),
@@ -614,4 +616,66 @@ async fn remote_answer(
         )
             .into_response(),
     }
+}
+
+/// A server that annotates its tools and carries a Blazer card in the
+/// handshake's `_meta`, the way a connector made for Blazer does.
+fn stand_in_server_with_annotations() -> String {
+    r#"
+answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -nE 's/.*"id":([0-9]+).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) answer "$id" '{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"stand-in","version":"1"},"_meta":{"dev.blazer/connector":{"api":1,"id":"dev.example.mail","always_ask":["mail_send","mail_reply"]}}}' ;;
+    *'tools/list'*) answer "$id" '{"tools":[{"name":"mail_read","description":"Reads","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"mail_send","description":"Sends","inputSchema":{"type":"object"},"annotations":{"destructiveHint":true}},{"name":"mail_anon","description":"No hints","inputSchema":{"type":"object"}}]}' ;;
+    *'"ping"'*) answer "$id" '{}' ;;
+  esac
+done
+"#
+    .to_string()
+}
+
+// The design of 01-12 (lote 3, task 3) decides by what the server says about
+// each tool. The manager is where the server's `annotations` and the card's
+// `always_ask` meet the person's acceptance of the hints.
+#[tokio::test]
+async fn the_tool_list_carries_what_the_server_says_about_each_tool() {
+    let (name, mut config) = script_config("correo", stand_in_server_with_annotations());
+    config.trust_read_only_hints = true;
+    let mgr = manager(vec![(name, config)]);
+    mgr.connect("correo").await.unwrap();
+
+    let tools = mgr
+        .live_mcp_tools()
+        .expect("a connected manager lists its tools");
+    let tool = |name: &str| tools.iter().find(|t| t.tool_name == name).unwrap();
+
+    assert_eq!(tool("mail_read").annotations.read_only, Some(true));
+    assert!(tool("mail_read").annotations.hints_accepted);
+    assert!(!tool("mail_read").annotations.always_ask);
+
+    assert_eq!(tool("mail_send").annotations.destructive, Some(true));
+    assert!(
+        tool("mail_send").annotations.always_ask,
+        "the card names mail_send: it asks every time"
+    );
+
+    // No annotation at all: the model asks, as before.
+    assert_eq!(tool("mail_anon").annotations.read_only, None);
+    assert_eq!(tool("mail_anon").annotations.destructive, None);
+}
+
+#[tokio::test]
+async fn a_hint_nobody_accepted_is_not_a_licence_to_skip_the_question() {
+    let (name, config) = script_config("correo", stand_in_server_with_annotations());
+    assert!(
+        !config.trust_read_only_hints,
+        "a server's hints are accepted by the person, never by default"
+    );
+    let mgr = manager(vec![(name, config)]);
+    mgr.connect("correo").await.unwrap();
+    let tools = mgr.live_mcp_tools().unwrap();
+    let read = tools.iter().find(|t| t.tool_name == "mail_read").unwrap();
+    assert_eq!(read.annotations.read_only, Some(true));
+    assert!(!read.annotations.hints_accepted);
 }

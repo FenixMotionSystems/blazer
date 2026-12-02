@@ -446,6 +446,25 @@ pub struct Agent {
     skill_reflection_cadence: skill_reflection::ReflectionCadence,
 }
 
+/// What a resolved `mcp_call` is, as far as asking a person goes. It is what
+/// turns a server's hints (and Blazer's card) into the same decision the rest
+/// of the tools get from their `ToolType`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum McpCallKind {
+    /// Not an `mcp_call`, or its arguments did not name a tool: the ordinary
+    /// path decides. A `mcp_call` that reaches the decision this way asks, as
+    /// it always did.
+    #[default]
+    None,
+    /// The server says it only reads, and the person accepted that at
+    /// switch-on: it passes where reading is allowed.
+    Read,
+    /// It writes, deletes, or says nothing at all.
+    Change,
+    /// The connector's card names it: a person says yes every time.
+    AlwaysAsk,
+}
+
 #[derive(Debug, Clone)]
 struct ResolvedMcpCall {
     server_name: String,
@@ -511,6 +530,29 @@ fn allows_tool_without_host_approval_pure(
     is_web_surface: bool,
     auto_approve_read_only: bool,
 ) -> bool {
+    allows_tool_without_host_approval_for(
+        tool_type,
+        permission_mode,
+        is_web_surface,
+        auto_approve_read_only,
+        McpCallKind::None,
+    )
+}
+
+/// The matrix, with the `mcp_call` resolved. What the server says about its own
+/// tool only ever adds care: `always_ask` asks in every mode, and a
+/// `readOnlyHint` skips the question only in the modes that let reading pass,
+/// only when the person accepted the hint when switching the server on.
+fn allows_tool_without_host_approval_for(
+    tool_type: &ToolType,
+    permission_mode: &PermissionMode,
+    is_web_surface: bool,
+    auto_approve_read_only: bool,
+    mcp: McpCallKind,
+) -> bool {
+    if mcp == McpCallKind::AlwaysAsk {
+        return false;
+    }
     if always_requires_approval(tool_type) {
         return false;
     }
@@ -532,6 +574,20 @@ fn allows_tool_without_host_approval_pure(
             permission_mode,
             PermissionMode::BypassPermissions | PermissionMode::Yolo | PermissionMode::Plan
         );
+    }
+
+    // A tool the server declares read-only, with the person's yes at
+    // switch-on: it reads, so it goes wherever reading goes.
+    if mcp == McpCallKind::Read {
+        return match permission_mode {
+            PermissionMode::Plan | PermissionMode::AcceptEdits => true,
+            // Reading is what the person auto-approved, if they did.
+            PermissionMode::Default => is_web_surface || auto_approve_read_only,
+            PermissionMode::BypassPermissions | PermissionMode::Yolo | PermissionMode::Swarm => {
+                true
+            }
+            PermissionMode::Ask => false,
+        };
     }
 
     match permission_mode {
@@ -1823,12 +1879,63 @@ impl Agent {
     }
 
     fn allows_tool_without_host_approval(&self, tool_type: &ToolType) -> bool {
-        allows_tool_without_host_approval_pure(
+        self.allows_tool_without_host_approval_with(tool_type, McpCallKind::None)
+    }
+
+    fn allows_tool_without_host_approval_with(
+        &self,
+        tool_type: &ToolType,
+        mcp: McpCallKind,
+    ) -> bool {
+        allows_tool_without_host_approval_for(
             tool_type,
             &self.permission_mode,
             self.tool_executor.is_web_surface(),
             self.config.auto_approve_read_only,
+            mcp,
         )
+    }
+
+    /// What the server says about the tool a `mcp_call` names, if this agent
+    /// knows that tool at all. Resolving it here, next to the approval, keeps
+    /// one answer: an unknown tool or a call that does not resolve is a
+    /// change, so it asks.
+    fn mcp_call_kind(&self, tool_type: &ToolType, arguments: &serde_json::Value) -> McpCallKind {
+        if *tool_type != ToolType::McpCall {
+            return McpCallKind::None;
+        }
+        let Ok(resolved) = self.resolve_mcp_call(arguments) else {
+            return McpCallKind::None;
+        };
+        let known = self
+            .mcp_executor
+            .as_ref()
+            .and_then(|executor| executor.live_mcp_tools())
+            .unwrap_or_else(|| self.mcp_tools.clone());
+        let Some(entry) = known.iter().find(|entry| {
+            entry.server_name == resolved.server_name && entry.tool_name == resolved.tool_name
+        }) else {
+            return McpCallKind::Change;
+        };
+        if entry.annotations.always_ask {
+            return McpCallKind::AlwaysAsk;
+        }
+        if entry.annotations.is_read_only() {
+            return McpCallKind::Read;
+        }
+        McpCallKind::Change
+    }
+
+    /// `tool_requires_approval` with the `mcp_call` resolved from its
+    /// arguments: the person's rules and the mode are applied to what the call
+    /// really is.
+    fn tool_requires_approval_with_mcp(
+        &self,
+        tool_type: &ToolType,
+        arguments: &serde_json::Value,
+    ) -> bool {
+        let mcp = self.mcp_call_kind(tool_type, arguments);
+        !self.allows_tool_without_host_approval_with(tool_type, mcp)
     }
 
     fn blocked_tool_reason(
@@ -1855,7 +1962,8 @@ impl Agent {
                     crate::tools::decision_for(level.clone(), &self.permission_mode)
                         == crate::tools::Decision::Pass
                 });
-                if self.allows_tool_without_host_approval(tool_type) || levels_pass {
+                let mcp = self.mcp_call_kind(tool_type, args);
+                if self.allows_tool_without_host_approval_with(tool_type, mcp) || levels_pass {
                     return None;
                 }
                 // Lote 24 — a child of a plan turn has one place it may write,
@@ -10630,6 +10738,200 @@ mod approval_gating_tests {
             true,
             true,
         ));
+    }
+
+    // Design of 01-12, lote 3, task 3: what a server says about a tool becomes
+    // how the call is treated. `readOnlyHint` lets a read pass where reading is
+    // allowed — and only when the person accepted the hint when they switched
+    // the server on. A write, or a tool with no annotation at all, still asks.
+    #[test]
+    fn an_mcp_read_only_tool_passes_where_reading_is_allowed() {
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Yolo,
+        ] {
+            assert!(
+                allows_tool_without_host_approval_for(
+                    &ToolType::McpCall,
+                    &mode,
+                    false,
+                    false,
+                    McpCallKind::Read
+                ),
+                "a read-only MCP tool asked in {mode:?}"
+            );
+        }
+        // Default without reading auto-approved: it asks, like any other call.
+        assert!(!allows_tool_without_host_approval_for(
+            &ToolType::McpCall,
+            &PermissionMode::Default,
+            false,
+            false,
+            McpCallKind::Read
+        ));
+        assert!(allows_tool_without_host_approval_for(
+            &ToolType::McpCall,
+            &PermissionMode::Default,
+            false,
+            true,
+            McpCallKind::Read
+        ));
+    }
+
+    #[test]
+    fn an_mcp_write_asks_where_a_read_would_pass() {
+        for mode in [PermissionMode::Plan, PermissionMode::AcceptEdits] {
+            assert!(
+                !allows_tool_without_host_approval_for(
+                    &ToolType::McpCall,
+                    &mode,
+                    false,
+                    true,
+                    McpCallKind::Change
+                ),
+                "a writing MCP tool ran unseen in {mode:?}"
+            );
+        }
+    }
+
+    // A connector's card may name tools that ask every time, YOLO included:
+    // sending mail or approving a question is the person's, not the mode's.
+    #[test]
+    fn an_mcp_tool_the_card_says_always_ask_stops_in_every_mode() {
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::BypassPermissions,
+            PermissionMode::Yolo,
+            PermissionMode::Swarm,
+        ] {
+            for web in [false, true] {
+                assert!(
+                    !allows_tool_without_host_approval_for(
+                        &ToolType::McpCall,
+                        &mode,
+                        web,
+                        true,
+                        McpCallKind::AlwaysAsk
+                    ),
+                    "an always-ask MCP tool ran unseen in {mode:?} (web: {web})"
+                );
+            }
+        }
+    }
+
+    /// An MCP manager stand-in with the tools this test resolves.
+    struct FakeAnnotatedMcp(Vec<crate::tools::search::McpToolEntry>);
+
+    #[async_trait::async_trait]
+    impl McpToolExecutor for FakeAnnotatedMcp {
+        async fn call_mcp_tool(
+            &self,
+            _server: &str,
+            _tool: &str,
+            _arguments: serde_json::Value,
+        ) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+
+        fn live_mcp_tools(&self) -> Option<Vec<crate::tools::search::McpToolEntry>> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn annotated(server: &str, tool: &str, kind: &str) -> crate::tools::search::McpToolEntry {
+        use crate::tools::search::McpToolAnnotations;
+        let annotations = match kind {
+            "read" => McpToolAnnotations {
+                read_only: Some(true),
+                hints_accepted: true,
+                ..Default::default()
+            },
+            "write" => McpToolAnnotations {
+                destructive: Some(true),
+                hints_accepted: true,
+                ..Default::default()
+            },
+            "always" => McpToolAnnotations {
+                always_ask: true,
+                hints_accepted: true,
+                ..Default::default()
+            },
+            // A hint the person never accepted is worth no more than none.
+            "read_not_accepted" => McpToolAnnotations {
+                read_only: Some(true),
+                hints_accepted: false,
+                ..Default::default()
+            },
+            other => panic!("unknown kind {other}"),
+        };
+        crate::tools::search::McpToolEntry {
+            server_name: server.to_string(),
+            tool_name: tool.to_string(),
+            description: format!("{tool} of {server}"),
+            annotations,
+        }
+    }
+
+    // The whole chain, as `run_loop` asks it: the resolved `mcp_call` decides.
+    #[tokio::test]
+    async fn a_resolved_mcp_call_is_judged_by_its_annotations() {
+        use crate::agent::goal_judge_test_support::FakeLlmProvider;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        fn executor() -> Arc<FakeAnnotatedMcp> {
+            Arc::new(FakeAnnotatedMcp(vec![
+                annotated("correo", "mail_read", "read"),
+                annotated("correo", "mail_read_unaccepted", "read_not_accepted"),
+                annotated("correo", "mail_send", "write"),
+                annotated("correo", "mail_send_now", "always"),
+            ]))
+        }
+        let plan = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("mcp-annotations-plan".into())
+            .permission_mode(PermissionMode::Plan)
+            .mcp_executor(executor())
+            .build(event_tx)
+            .expect("agent builds");
+
+        let call = |tool: &str| serde_json::json!({ "server_name": "correo", "tool_name": tool });
+        assert!(
+            !plan.tool_requires_approval_with_mcp(&ToolType::McpCall, &call("mail_read")),
+            "a read-only MCP tool asked in plan mode"
+        );
+        assert!(
+            plan.tool_requires_approval_with_mcp(&ToolType::McpCall, &call("mail_send")),
+            "a writing MCP tool did not stop in plan mode"
+        );
+        assert!(
+            plan.tool_requires_approval_with_mcp(&ToolType::McpCall, &call("mail_read_unaccepted")),
+            "a read-only hint nobody accepted skipped the question"
+        );
+        // An unknown tool cannot be checked: it asks, as it always did.
+        assert!(plan.tool_requires_approval_with_mcp(&ToolType::McpCall, &call("no_such_tool")));
+
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let yolo = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("mcp-annotations-yolo".into())
+            .permission_mode(PermissionMode::Yolo)
+            .mcp_executor(executor())
+            .build(event_tx)
+            .expect("agent builds");
+        assert!(
+            yolo.tool_requires_approval_with_mcp(&ToolType::McpCall, &call("mail_send_now")),
+            "an always-ask MCP tool ran unseen in YOLO"
+        );
+        assert!(!yolo.tool_requires_approval_with_mcp(&ToolType::McpCall, &call("mail_send")));
     }
 
     // Bug: update_agent_draft writes a proposal the model already got conversational
