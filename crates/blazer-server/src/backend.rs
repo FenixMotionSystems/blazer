@@ -2233,11 +2233,8 @@ impl BackendManager {
                 .get_mut(&provider_id)
                 .ok_or_else(|| anyhow!("provider '{}' is not configured", provider_id))?;
 
-            runtime.config.models = merge_fetched_models(
-                runtime.config.models.clone(),
-                fetched_models,
-                &runtime.config.removed_models,
-            );
+            let models = models_after_refresh(&runtime.config, fetched_models);
+            runtime.config.models = models;
             fill_metadata_gaps_indexed(&provider_id, &mut runtime.config, &models_dev_candidates());
             apply_published_metadata(&mut runtime.config, &published);
             runtime.config.clone()
@@ -3606,17 +3603,54 @@ fn merge_fetched_models(
 ) -> Vec<String> {
     let mut merged = existing;
     for model in fetched {
-        let already_present = merged
-            .iter()
-            .any(|m| m == &model || m.ends_with(&format!("/{}", model)));
-        let deleted_by_user = removed
-            .iter()
-            .any(|m| m == &model || m.ends_with(&format!("/{}", model)));
+        let already_present = merged.iter().any(|m| same_model(m, &model));
+        let deleted_by_user = removed.iter().any(|m| same_model(m, &model));
         if !already_present && !deleted_by_user {
             merged.push(model);
         }
     }
     dedupe_models(merged)
+}
+
+/// Two names for one model: the same id, or one carrying the other's prefix
+/// (`opencode-go/deepseek-v4-pro` and `deepseek-v4-pro` are the same model
+/// served under a route name).
+fn same_model(a: &str, b: &str) -> bool {
+    a == b || a.ends_with(&format!("/{b}"))
+}
+
+/// The model list after the provider answered its own `/models`.
+///
+/// A cloud provider publishes there every id it serves, so that answer IS the
+/// list. Keeping the old ids is «la lista de modelos de `qwencloud` está
+/// vieja» (PENDIENTES 23-11): the service renamed `qwen4-max-preview` to
+/// `qwen4-max`, a refresh brought the new id and the old one stayed on offer
+/// for ever, because the merge only ever added — and since the refresh now
+/// persists, no number of refreshes dropped it.
+///
+/// Two things do survive the answer: a model the person gave metadata by hand
+/// (an explicit "this one matters") and nothing at all from `removed_models`.
+/// The model the provider is on is not kept either — `advertised_models` puts
+/// it back at the head of the view, and the file is better without an id the
+/// endpoint no longer serves.
+///
+/// A local runtime is the case the additive merge was written for: llama.cpp
+/// answers with whatever is loaded right now, so a narrow answer must not
+/// delete a fallback the file declares.
+fn models_after_refresh(config: &LlmConfig, fetched: Vec<String>) -> Vec<String> {
+    if config.source != ProviderSource::Cloud {
+        return merge_fetched_models(config.models.clone(), fetched, &config.removed_models);
+    }
+    let mut models: Vec<String> = fetched
+        .into_iter()
+        .filter(|model| !config.removed_models.iter().any(|gone| same_model(model, gone)))
+        .collect();
+    for pinned in config.model_overrides.keys() {
+        if !models.iter().any(|model| same_model(model, pinned)) {
+            models.push(pinned.clone());
+        }
+    }
+    dedupe_models(models)
 }
 
 fn dedupe_models(models: Vec<String>) -> Vec<String> {
@@ -4621,6 +4655,82 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(routes_path);
     }
 
+    /// «La lista de modelos de `qwencloud` está vieja» (PENDIENTES 23-11): the
+    /// service renamed `qwen4-max-preview` to `qwen4-max`, «Refrescar» fetched
+    /// the new id and the old one stayed on offer for ever, because the merge
+    /// only ever adds. A cloud provider publishes every id it serves on its own
+    /// `/models`, so that answer IS the list: what it stops serving goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refresh_drops_the_models_a_cloud_provider_stopped_serving() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = r#"{"object":"list","data":[{"id":"qwen4-max","object":"model"}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                let reply = if asked.starts_with("GET /v1/models") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-qwencloud-list.json");
+        let auth_path = unique_temp_path("auth-qwencloud-list.json");
+        let routes_path = unique_temp_path("routes-qwencloud-list.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("qwencloud".into());
+        let mut cloud = local_provider("Qwen Cloud", "qwen4-max");
+        cloud.source = ProviderSource::Cloud;
+        cloud.base_url = format!("http://{addr}/v1");
+        // What the file declared months ago: the id the service no longer has.
+        cloud.models = vec!["qwen4-max-preview".into(), "qwen4-max".into()];
+        config.providers.insert("qwencloud".into(), cloud);
+
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .refresh_models(RefreshModelsRequest {
+                provider_id: "qwencloud".into(),
+            })
+            .await
+            .unwrap();
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted
+            .iter()
+            .find(|e| e.id == "qwencloud")
+            .expect("the refreshed provider is in the file");
+        assert!(
+            !entry.models.iter().any(|m| m == "qwen4-max-preview"),
+            "the renamed model is gone from the file: {:?}",
+            entry.models
+        );
+        assert!(
+            entry.models.iter().any(|m| m == "qwen4-max"),
+            "the id the service serves now is there: {:?}",
+            entry.models
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
     #[tokio::test]
     async fn a_refresh_keeps_the_prices_the_provider_publishes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5540,6 +5650,54 @@ pub(crate) mod tests {
             &["opencode-go/deepseek-v4-pro".into()],
         );
         assert!(merged.is_empty(), "got: {merged:?}");
+    }
+
+    #[test]
+    fn a_cloud_refresh_keeps_only_what_the_provider_serves_and_the_person_pinned() {
+        // The list a cloud provider answers with is the list. What the person
+        // gave metadata by hand stays (they said it matters) and a deleted
+        // model does not come back even though the endpoint still lists it.
+        let mut cloud = local_provider("Qwen Cloud", "qwen4-max");
+        cloud.source = ProviderSource::Cloud;
+        cloud.models = vec!["qwen4-max-preview".into(), "qwen4-max".into()];
+        cloud
+            .model_overrides
+            .insert("pinned-by-hand".into(), Default::default());
+        cloud.removed_models = vec!["deleted-by-hand".into()];
+
+        let models = models_after_refresh(
+            &cloud,
+            vec![
+                "qwen4-max".into(),
+                "deleted-by-hand".into(),
+                "qwen4-flash".into(),
+            ],
+        );
+
+        assert_eq!(
+            models,
+            vec![
+                "qwen4-max".to_string(),
+                "qwen4-flash".to_string(),
+                "pinned-by-hand".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_local_refresh_never_drops_a_declared_fallback() {
+        // llama.cpp answers with what happens to be loaded right now; the
+        // additive merge is exactly what keeps a slot alias on offer.
+        let mut local = local_provider("Local", "loaded-now");
+        local.source = ProviderSource::Local;
+        local.models = vec!["loaded-now".into(), "slot-alias".into()];
+
+        let models = models_after_refresh(&local, vec!["loaded-now".into()]);
+
+        assert_eq!(
+            models,
+            vec!["loaded-now".to_string(), "slot-alias".to_string()]
+        );
     }
 
     #[tokio::test]
