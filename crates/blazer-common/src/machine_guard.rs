@@ -70,6 +70,36 @@ pub fn forget_attempts() {
     }
 }
 
+/// The `blazer` folder under the platform's config directory (`~/.config/blazer`
+/// on Linux). A test build gets one of its own under the temp directory: the
+/// TUI mirrors every session's metadata there (`current_session.json`,
+/// `sessions/<id>.json`), and a test that opens a session has no business
+/// rewriting the person's.
+pub fn blazer_config_dir() -> Option<PathBuf> {
+    if active() {
+        return Some(temp_dir("blazer-config"));
+    }
+    Some(dirs::config_dir()?.join("blazer"))
+}
+
+/// One directory of this process under the system temp directory, emptied on
+/// first use. Stable per name for the life of the process.
+pub fn temp_dir(name: &str) -> PathBuf {
+    static DIRS: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+    if let Ok(dirs) = DIRS.lock() {
+        if let Some((_, path)) = dirs.iter().find(|(kept, _)| kept == name) {
+            return path.clone();
+        }
+    }
+    let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    let _ = std::fs::create_dir_all(&path);
+    if let Ok(mut dirs) = DIRS.lock() {
+        dirs.push((name.to_string(), path.clone()));
+    }
+    path
+}
+
 /// The `~/.blazer` a test build gets instead of the real one: a directory of
 /// its own under the system's temp directory, one per process, created on the
 /// first call and emptied when a previous owner left it behind (a recycled
@@ -81,13 +111,7 @@ pub fn forget_attempts() {
 /// over this, because `blazer_dir()` checks it first.
 pub fn temp_blazer_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("blazer-tests-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-        dir
-    })
-    .clone()
+    DIR.get_or_init(|| temp_dir("blazer-tests")).clone()
 }
 
 #[cfg(test)]
@@ -118,6 +142,25 @@ mod tests {
             dir.starts_with(std::env::temp_dir()),
             "{dir:?} lives under the system temp directory"
         );
+    }
+
+    /// The project metadata (`current_session.json`, the session mirror) lives
+    /// under the platform's config directory. A test build gets its own there
+    /// too; running one module alone used to create
+    /// `~/.config/blazer/<folder>/sessions/<id>.json` in the person's home.
+    #[test]
+    fn a_test_build_keeps_the_project_metadata_out_of_the_real_config() {
+        let dir = blazer_config_dir().expect("a config directory");
+        assert!(
+            dir.starts_with(std::env::temp_dir()),
+            "{dir:?} lives under the system temp directory"
+        );
+        assert_ne!(
+            Some(dir.clone()),
+            dirs::config_dir().map(|base| base.join("blazer")),
+            "never the person's own"
+        );
+        assert_eq!(dir, blazer_config_dir().expect("still there"), "one per process");
     }
 
     #[test]

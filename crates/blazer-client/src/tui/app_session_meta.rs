@@ -214,7 +214,7 @@ impl App {
 
     /// Devuelve la carpeta del proyecto en config dir, creándola si falta.
     pub(super) fn project_config_dir() -> Option<std::path::PathBuf> {
-        let base = dirs::config_dir()?.join("blazer");
+        let base = blazer_common::machine_guard::blazer_config_dir()?;
         let folder_name = std::env::current_dir()
             .ok()?
             .file_name()?
@@ -230,7 +230,7 @@ impl App {
     /// named after the project (not its workspace id): an existing
     /// installation keeps finding what it wrote.
     pub(super) fn project_config_dir_in(workspace: &Path) -> Option<std::path::PathBuf> {
-        let base = dirs::config_dir()?.join("blazer");
+        let base = blazer_common::machine_guard::blazer_config_dir()?;
         let project_dir = base.join(workspace.file_name()?.to_string_lossy().to_string());
         std::fs::create_dir_all(&project_dir).ok()?;
         Some(project_dir)
