@@ -958,6 +958,44 @@ mod effort_rides_each_request_tests {
         assert_eq!(blank.llm_for_server_relay().unwrap().reasoning_effort, None);
     }
 
+    /// El config que el turno de verdad usa, no solo el `ResolvedLlmConfig`
+    /// que lo nombra.
+    ///
+    /// `llm_for_server_relay` lleva el esfuerzo desde el 29-11, pero el turno
+    /// no lo leía: construía su proveedor con `relay_client_for` y ahí el campo
+    /// se quedaba en `None`. El relay no recibía `reasoning_effort`, no pedía
+    /// `summary: "auto"` al proveedor de la suscripción y **no llegaba ningún
+    /// resumen de razonamiento a la pantalla** — el 3-12 nadie veía pensar a
+    /// `gpt-6.2-sol` con esfuerzo `high`.
+    #[test]
+    fn the_relay_config_the_turn_uses_carries_the_effort() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = server_mode_app(dir.path());
+        app.connection_snapshot.reasoning_effort = Some("  high  ".into());
+
+        let llm = app
+            .llm_for_server_relay()
+            .expect("the relay target resolves");
+        let config = App::relay_turn_provider_config(&llm, Some("chatgpt"), "sess-1", None)
+            .expect("the relay client resolves");
+        assert_eq!(
+            config.reasoning_effort.as_deref(),
+            Some("high"),
+            "the request to the relay must carry the effort, or the provider is never \
+             asked for a reasoning summary"
+        );
+
+        // Sin esfuerzo elegido no se manda nada: el modelo del servidor
+        // conserva su valor, como antes de la función existir.
+        let quiet = server_mode_app(dir.path());
+        let llm = quiet
+            .llm_for_server_relay()
+            .expect("the relay target resolves");
+        let config = App::relay_turn_provider_config(&llm, Some("chatgpt"), "sess-1", None)
+            .expect("the relay client resolves");
+        assert_eq!(config.reasoning_effort, None);
+    }
+
     /// El valor que la TUI dice tener es el suyo, no el del servidor: leer el
     /// del servidor enseñaba un número que esta TUI no estaba mandando.
     #[test]

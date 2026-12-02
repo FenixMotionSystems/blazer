@@ -2024,25 +2024,24 @@ impl App {
             // session is on: a bare model is ambiguous when two providers list
             // it. `server_agent::relay_client` is the one place that does both,
             // shared with the headless host.
+            //
+            // The conversation travels too, so the server keeps this turn in
+            // the llama-server slot that holds the conversation's KV cache. It
+            // is Blazer's own field: the server reads it and never forwards it
+            // to the provider. A sub-agent panel also names the conversation it
+            // was launched from, because the server books those calls and has
+            // none of this machine's session files.
             let provider_id = self.session_model_pair().1;
-            // The session travels too, so the server keeps this turn in the
-            // llama-server slot that holds the conversation's KV cache. It is
-            // Blazer's own field: the server reads it and never forwards it to
-            // the provider. A sub-agent panel also names the conversation it was
-            // launched from, because the server books those calls and has none
-            // of this machine's session files.
             let parent_session = self
                 .active_session_id
                 .as_deref()
                 .and_then(|key| self.sessions.get(key))
                 .and_then(|state| state.launched_in_conversation.clone())
                 .filter(|parent| parent != &session_id);
-            match crate::server_agent::relay_client_for(
-                &llm.endpoint,
-                llm.api_key.as_deref(),
+            match Self::relay_turn_provider_config(
+                &llm,
                 provider_id.as_deref(),
-                &llm.model,
-                Some(session_id.as_str()),
+                &session_id,
                 parent_session.as_deref(),
             ) {
                 Ok(config) => config,

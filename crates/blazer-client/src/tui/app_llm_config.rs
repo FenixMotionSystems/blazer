@@ -157,6 +157,47 @@ impl App {
         Self::resolved_direct_provider_config_for(&self.session_connection_snapshot(), llm)
     }
 
+    /// The provider config for a server-mode turn: the relay client for this
+    /// conversation, resolved from the same `ResolvedLlmConfig` the direct
+    /// constructor takes.
+    ///
+    /// The server-mode counterpart of `resolved_direct_provider_config_for`, and
+    /// the only difference that matters is whose setting each field is: the
+    /// endpoint, the token, the provider id and the session belong to the
+    /// server and to this conversation (`server_agent::relay_client_for`), while
+    /// the reasoning effort belongs to the person, saved on their `[connection]`
+    /// by `/effort`.
+    ///
+    /// Passing that effort is not cosmetic. `f34a3538` (29-11) stopped pushing
+    /// `/effort` into the server's per-model setting — shared with the web and
+    /// every sub-agent — and made it ride each request instead. It reached
+    /// `llm_for_server_relay`, which nobody builds a client from: the turn used
+    /// `relay_client_for` directly, so the field stayed `None`, the relay was
+    /// never told the level, the upstream was never asked for
+    /// `reasoning: {summary: "auto"}`, and a subscription reasoning model
+    /// (`gpt-6.2-sol`, 3-12) answered with no trace to render. Direct mode kept
+    /// working because it reads the same field off its own provider config.
+    pub(super) fn relay_turn_provider_config(
+        llm: &ResolvedLlmConfig,
+        provider_id: Option<&str>,
+        session_id: &str,
+        parent_session: Option<&str>,
+    ) -> std::result::Result<ProviderConfig, String> {
+        let mut config = crate::server_agent::relay_client_for(
+            &llm.endpoint,
+            llm.api_key.as_deref(),
+            provider_id,
+            &llm.model,
+            Some(session_id),
+            parent_session,
+        )?;
+        // The relay reads `reasoning_effort` off the body and hands it upstream;
+        // `None` leaves the server's own model-wide value in charge, which is
+        // what a person who never ran `/effort` expects.
+        config.reasoning_effort = llm.reasoning_effort.clone();
+        Ok(config)
+    }
+
     /// Point the config at the ChatGPT subscription when that is the active
     /// provider.
     ///
