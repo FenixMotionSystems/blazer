@@ -1269,9 +1269,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
 .memory-option:hover {
   background: var(--surface-2);
 }
-.memory-option input {
-  accent-color: var(--accent);
-}
+
 .memory-confirm {
   margin-top: 4px;
   font-size: 11px;
@@ -1402,7 +1400,6 @@ import MarqueeText from './ui/MarqueeText.svelte';
 .sess-move svg { width: 11px; height: 11px; }
 .sess-item:hover .sess-move { opacity: 1; }
 .sess-move:hover { background: rgba(99,102,241,0.15); color: var(--accent); }
-
 
 /* Coder job item */
 .coder-job {
