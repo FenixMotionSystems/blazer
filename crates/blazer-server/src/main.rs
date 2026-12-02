@@ -129,6 +129,7 @@ use mcp_handlers::{
     mcp_config_path_handler, mcp_config_remove_handler, mcp_config_upsert_handler,
     mcp_connect_handler, mcp_disconnect_handler, mcp_overview_handler, mcp_prompts_handler,
     mcp_registry_handler, mcp_reload_handler, mcp_resources_handler, mcp_restart_handler,
+    mcp_tools_handler,
 };
 use ocr_handlers::{
     fim_handler, glmocr_parse, ocr_handler, remote_tool_execute_handler, stage_pdf_for_glmocr,
@@ -1876,6 +1877,10 @@ async fn main() -> Result<()> {
         .route("/api/mcp/restart/{name}", post(mcp_restart_handler))
         .route("/api/mcp/resources", get(mcp_resources_handler))
         .route("/api/mcp/prompts", get(mcp_prompts_handler))
+        // The connectors the server owns, for a client whose agent has to call
+        // them (AGENTS.md, the one exception): tools, schemas, annotations and
+        // each server's guide.
+        .route("/api/mcp/tools", get(mcp_tools_handler))
         // Session management REST API
         .route("/api/sessions", get(list_sessions_handler))
         // Moving one of those sessions to the computer that asks for it

@@ -149,6 +149,76 @@ pub(crate) fn mcp_config_path_string() -> Option<String> {
         .map(|path| path.display().to_string())
 }
 
+/// What the connectors the server owns offer right now: `GET /api/mcp/tools`.
+///
+/// `GET /api/mcp` is the settings screen (state, counts, the config's path).
+/// This one is for an agent that has to *call* them, so it carries the tools,
+/// their whole schemas, their annotations and each server's guide — which is
+/// exactly what a `tool_search` on the other side needs and a permission
+/// decision needs as much.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpToolsResponse {
+    pub(crate) enabled: bool,
+    pub(crate) config_path: Option<String>,
+    pub(crate) servers: Vec<McpConnectorView>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpConnectorView {
+    pub(crate) name: String,
+    /// `up`, `waiting` or `down`: the words the client reads.
+    pub(crate) state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) instructions: Option<String>,
+    pub(crate) tools: Vec<blazer_core::tools::McpToolEntry>,
+}
+
+pub(crate) async fn mcp_tools_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    use blazer_core::agent::{McpServerState, McpToolExecutor};
+
+    let Some(manager) = active_mcp_manager(&state).await else {
+        return (
+            StatusCode::OK,
+            axum::Json(McpToolsResponse {
+                enabled: false,
+                config_path: mcp_config_path_string(),
+                servers: vec![],
+            }),
+        );
+    };
+    let entries = manager.live_mcp_tools().unwrap_or_default();
+    let servers = manager
+        .mcp_servers()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|server| McpConnectorView {
+            tools: entries
+                .iter()
+                .filter(|entry| entry.server_name == server.name)
+                .cloned()
+                .collect(),
+            state: match server.state {
+                McpServerState::Up { .. } => "up",
+                McpServerState::Waiting => "waiting",
+                McpServerState::Down => "down",
+            }
+            .to_string(),
+            instructions: server.instructions,
+            name: server.name,
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        axum::Json(McpToolsResponse {
+            enabled: true,
+            config_path: mcp_config_path_string(),
+            servers,
+        }),
+    )
+}
+
 pub(crate) async fn mcp_overview_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let Some(manager) = active_mcp_manager(&state).await else {
         return (
@@ -868,5 +938,89 @@ mod tests {
             !format!("{config:?}").contains("s3cret-value"),
             "the config prints its key"
         );
+    }
+
+    /// A stand-in connector: the handshake, one tool with its card, and a guide.
+    fn stand_in_connector() -> McpServerConfig {
+        let script = r#"
+answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -nE 's/.*"id":([0-9]+).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) answer "$id" '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"stand-in","version":"1"},"instructions":"Read the inbox; ask before sending."}' ;;
+    *'tools/list'*) answer "$id" '{"tools":[{"name":"mail_read","description":"Reads the inbox","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}' ;;
+    *'"ping"'*) answer "$id" '{}' ;;
+  esac
+done
+"#;
+        McpServerConfig {
+            name: "correo".to_string(),
+            server_type: "stdio".to_string(),
+            url: None,
+            command: Some("sh".to_string()),
+            args: vec!["-c".to_string(), script.to_string()],
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            bearer_token_env: None,
+            tool_timeout_secs: None,
+            trust_read_only_hints: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_connectors_the_server_owns_are_published_with_their_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::project_root_tests::test_state_with_worktrees_dir(dir.path());
+        let manager = Arc::new(blazer_mcp::McpConnectionManager::new(HashMap::from([(
+            "correo".to_string(),
+            stand_in_connector(),
+        )])));
+        manager.connect_all().await.unwrap();
+        *state.mcp_manager.write().await = Some(manager);
+        let state = Arc::new(state);
+
+        let response = mcp_tools_handler(State(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body["enabled"], true, "{body}");
+        let servers = body["servers"].as_array().expect("a list of servers");
+        assert_eq!(servers.len(), 1, "{body}");
+        assert_eq!(servers[0]["name"], "correo");
+        assert_eq!(servers[0]["state"], "up");
+        // Its guide travels: it is the connector's `guide.md`.
+        assert_eq!(
+            servers[0]["instructions"],
+            "Read the inbox; ask before sending."
+        );
+        let tools = servers[0]["tools"].as_array().expect("its tools");
+        assert_eq!(tools.len(), 1, "{body}");
+        assert_eq!(tools[0]["serverName"], "correo");
+        assert_eq!(tools[0]["toolName"], "mail_read");
+        assert_eq!(tools[0]["inputSchema"]["type"], "object");
+        // The hint is how a client knows whether to ask, so it travels too.
+        // The name is this wire's (`McpToolEntry` in camelCase), not the MCP
+        // handshake's `readOnlyHint`: the handshake was mapped when it arrived.
+        assert_eq!(tools[0]["annotations"]["readOnly"], true);
+    }
+
+    #[tokio::test]
+    async fn a_server_with_no_connectors_publishes_an_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::project_root_tests::test_state_with_worktrees_dir(
+            dir.path(),
+        ));
+
+        let response = mcp_tools_handler(State(state)).await.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(body["enabled"], false, "{body}");
+        assert_eq!(body["servers"].as_array().map(Vec::len), Some(0), "{body}");
     }
 }

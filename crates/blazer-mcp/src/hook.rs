@@ -1,4 +1,4 @@
-use crate::connection_manager::{McpConnectionManager, McpServerStatus};
+use blazer_core::agent::{McpServerState, McpToolExecutor};
 use blazer_core::hooks::{
     AgentHook, HookPostModelTurnResult, HookPreToolUseResult, HookToolContext,
 };
@@ -17,12 +17,12 @@ enum Availability {
     Down,
 }
 
-impl From<&McpServerStatus> for Availability {
-    fn from(status: &McpServerStatus) -> Self {
-        match status {
-            McpServerStatus::Connected { tool_count } => Self::Up { tools: *tool_count },
-            McpServerStatus::Connecting | McpServerStatus::Failed { .. } => Self::Waiting,
-            McpServerStatus::Disconnected { .. } | McpServerStatus::Dead { .. } => Self::Down,
+impl From<&McpServerState> for Availability {
+    fn from(state: &McpServerState) -> Self {
+        match state {
+            McpServerState::Up { tools } => Self::Up { tools: *tools },
+            McpServerState::Waiting => Self::Waiting,
+            McpServerState::Down => Self::Down,
         }
     }
 }
@@ -31,7 +31,11 @@ impl From<&McpServerStatus> for Availability {
 /// come and go during a session, and the system prompt must not change with them
 /// or the provider's cached prefix is lost, so this travels as an event.
 pub struct McpDetectionHook {
-    pub manager: Arc<McpConnectionManager>,
+    /// Where the servers are read from: this machine's manager, the connectors
+    /// the server publishes, or the executor that reaches both. Reading them
+    /// through the same trait is what makes a server connector show up in the
+    /// notice without a second hook that could disagree with the first.
+    pub servers: Arc<dyn McpToolExecutor>,
     /// `None` until the first notice: the prompt of a conversation that is
     /// starting carries the instructions, so the first notice must not repeat
     /// them.
@@ -41,20 +45,19 @@ pub struct McpDetectionHook {
 }
 
 impl McpDetectionHook {
-    pub fn new(manager: Arc<McpConnectionManager>) -> Self {
+    pub fn new(servers: Arc<dyn McpToolExecutor>) -> Self {
         Self {
-            manager,
+            servers,
             last_told: Mutex::new(None),
             lost: Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
     fn report_if_changed(&self) -> Option<String> {
-        let now: BTreeMap<String, Availability> = self
-            .manager
-            .all_statuses()
+        let snapshot = self.servers.mcp_servers().unwrap_or_default();
+        let now: BTreeMap<String, Availability> = snapshot
             .iter()
-            .map(|(name, status)| (name.clone(), status.into()))
+            .map(|server| (server.name.clone(), (&server.state).into()))
             .collect();
         let mut last_told = self
             .last_told
@@ -129,8 +132,10 @@ impl McpDetectionHook {
                         && !matches!(previous.get(*name), Some(Availability::Up { .. }))
                 })
                 .filter_map(|(name, _)| {
-                    let client = self.manager.client(name)?;
-                    let guide = client.instructions.clone()?;
+                    let guide = snapshot
+                        .iter()
+                        .find(|server| server.name == *name)
+                        .and_then(|server| server.instructions.clone())?;
                     Some((name.clone(), guide))
                 })
                 .collect()

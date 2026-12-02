@@ -2380,12 +2380,14 @@ impl App {
                 server_mcp
                     .map(|catalog| catalog as Arc<dyn blazer_core::agent::McpToolExecutor>),
             );
-        if let Some(mcp_manager) = local_mcp {
-            builder = builder.with_hook(Arc::new(blazer_mcp::McpDetectionHook::new(mcp_manager)));
-        }
         if let Some(mcp_executor) = mcp_executor {
+            // The notice reads the same executor the calls go through, so a
+            // connector the server just published is named in the next turn's
+            // notice — and the one this machine shadows is named once, as this
+            // machine's.
             builder = builder
-                .mcp_executor(mcp_executor)
+                .mcp_executor(mcp_executor.clone())
+                .with_hook(Arc::new(blazer_mcp::McpDetectionHook::new(mcp_executor)))
                 .mcp_summary_hint(MCP_PROMPT_HINT.to_string());
         }
         // Other sessions of this Blazer can reach this turn. The registry keeps

@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use blazer_core::agent::McpToolExecutor;
+use blazer_core::agent::{McpServerSnapshot, McpServerState, McpToolExecutor};
 use blazer_core::tools::McpToolEntry;
 
 /// How long the list may take before a turn stops waiting for it. A LAN answers
@@ -215,6 +215,25 @@ impl McpToolExecutor for ServerMcpCatalog {
     fn knows_mcp_server(&self, name: &str) -> bool {
         self.lock().iter().any(|connector| connector.name == name)
     }
+
+    fn mcp_servers(&self) -> Option<Vec<McpServerSnapshot>> {
+        Some(
+            self.connectors()
+                .into_iter()
+                .map(|connector| McpServerSnapshot {
+                    name: connector.name,
+                    state: match connector.state {
+                        ConnectorState::Up => McpServerState::Up {
+                            tools: connector.tools.len(),
+                        },
+                        ConnectorState::Waiting => McpServerState::Waiting,
+                        ConnectorState::Down => McpServerState::Down,
+                    },
+                    instructions: connector.instructions,
+                })
+                .collect(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +377,104 @@ mod tests {
         // The arguments reach the connector untouched: the server does not
         // reinterpret them, it hands them over.
         assert_eq!(sent["args"]["arguments"]["folder"], "inbox");
+    }
+
+    /// A server that has no connectors the first time it is asked and the mail
+    /// afterwards — what switching one on in the web looks like from here.
+    async fn fake_server_that_publishes_later() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(0usize));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let asked = Arc::clone(&asked);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head_end, content_len) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (pos + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + content_len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let payload = {
+                        let mut count = asked.lock().unwrap();
+                        *count += 1;
+                        if *count == 1 {
+                            r#"{"enabled": true, "servers": []}"#.to_string()
+                        } else {
+                            ONE_CONNECTOR.to_string()
+                        }
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn a_connector_switched_on_in_the_web_is_news_in_the_next_notice() {
+        use blazer_core::hooks::AgentHook;
+
+        let base = fake_server_that_publishes_later().await;
+        let catalog = Arc::new(ServerMcpCatalog::new(&base, None));
+        catalog.refresh().await.unwrap();
+        let hook = blazer_mcp::McpDetectionHook::new(catalog.clone());
+
+        // The conversation starts with nothing on the server's side.
+        let first = hook.pre_turn(None).unwrap().unwrap_or_default();
+        assert!(!first.contains("correo"), "{first}");
+
+        // `catalog.refresh()` is what a turn does before building its agent: the
+        // connector was switched on in the web meanwhile.
+        catalog.refresh().await.unwrap();
+        let next = hook.pre_turn(None).unwrap().expect("a change is news");
+        assert!(next.contains("`correo`"), "{next}");
+        assert!(
+            next.contains("Read the inbox; ask before sending."),
+            "its guide travels with the notice: {next}"
+        );
+
+        // And the model can find it: `tool_search` reads the same list.
+        let mut executor = blazer_core::ToolExecutor::new();
+        executor.set_mcp_live(Some(catalog.clone()));
+        let found = executor
+            .execute(
+                blazer_core::ToolType::ToolSearch,
+                serde_json::json!({"query": "mail"}),
+            )
+            .await
+            .unwrap()
+            .output;
+        assert!(found.contains("mail_read"), "{found}");
     }
 
     #[tokio::test]

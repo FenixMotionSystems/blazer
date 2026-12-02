@@ -116,6 +116,26 @@ impl McpToolExecutor for CompositeMcpExecutor {
     fn knows_mcp_server(&self, name: &str) -> bool {
         self.local.knows_mcp_server(name) || self.server.knows_mcp_server(name)
     }
+
+    fn mcp_servers(&self) -> Option<Vec<super::McpServerSnapshot>> {
+        let local = self.local.mcp_servers();
+        let server = self.server.mcp_servers();
+        match (local, server) {
+            (None, None) => None,
+            (Some(servers), None) => Some(servers),
+            (None, Some(servers)) => Some(servers),
+            (Some(mut servers), Some(theirs)) => {
+                // One name, one entry: the notice must not tell the model about
+                // two connectors that are called the same.
+                servers.extend(
+                    theirs
+                        .into_iter()
+                        .filter(|server| !self.local.knows_mcp_server(&server.name)),
+                );
+                Some(servers)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -200,6 +220,21 @@ mod tests {
 
         fn knows_mcp_server(&self, name: &str) -> bool {
             self.servers.iter().any(|(server, _, _)| server == name)
+        }
+
+        fn mcp_servers(&self) -> Option<Vec<super::super::McpServerSnapshot>> {
+            Some(
+                self.servers
+                    .iter()
+                    .map(|(server, tools, guide)| super::super::McpServerSnapshot {
+                        name: server.clone(),
+                        state: super::super::McpServerState::Up {
+                            tools: tools.len(),
+                        },
+                        instructions: guide.clone(),
+                    })
+                    .collect(),
+            )
         }
     }
 
@@ -315,6 +350,34 @@ mod tests {
                 ("kicad".to_string(), "Run the checks.".to_string()),
                 ("correo".to_string(), "Read the inbox.".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn the_notice_names_each_server_once_and_the_local_one_wins() {
+        let local = Arc::new(FakeMcp::new(
+            "this machine",
+            vec![("kicad", vec!["drc"], Some("Run the checks."))],
+        ));
+        let server = Arc::new(FakeMcp::new(
+            "the server",
+            vec![
+                ("correo", vec!["mail_read", "mail_send"], None),
+                ("kicad", vec!["fake_drc"], None),
+            ],
+        ));
+        let both = pair(&local, &server);
+
+        let servers = both.mcp_servers().expect("both sides have servers");
+        let named: Vec<&str> = servers.iter().map(|server| server.name.as_str()).collect();
+        assert_eq!(named, vec!["kicad", "correo"]);
+        // The one that wins is the one that answers: this machine's.
+        let kicad = &servers[0];
+        assert_eq!(kicad.state, super::super::McpServerState::Up { tools: 1 });
+        assert_eq!(kicad.instructions.as_deref(), Some("Run the checks."));
+        assert_eq!(
+            servers[1].state,
+            super::super::McpServerState::Up { tools: 2 }
         );
     }
 }
