@@ -99,6 +99,10 @@ pub struct AgentBuilder {
     /// agent files, so the book can answer who paid; `None` means the bare
     /// server, whose spend counts as the administrator's.
     account: Option<String>,
+    /// Which zone of the book this run's spend belongs to (`mcp`, `cli`,
+    /// `deck`…). The host knows the surface that launched the agent; the TUI
+    /// leaves it unset and the executor answers from its manifest, else `tui`.
+    ledger_surface: Option<String>,
     native_vision_supported: Option<bool>,
     user_generation: Option<UserAgentGenerationConfig>,
     search_keys: crate::tools::web::SearchKeys,
@@ -167,6 +171,7 @@ impl AgentBuilder {
             provider_id: None,
             billed_by_relay: false,
             account: None,
+            ledger_surface: None,
             native_vision_supported: None,
             user_generation: None,
             search_keys: crate::tools::web::SearchKeys::new(),
@@ -208,6 +213,14 @@ impl AgentBuilder {
     /// through it: each person sees their own spend, the administrator sees all.
     pub fn account(mut self, account: Option<String>) -> Self {
         self.account = account;
+        self
+    }
+
+    /// The surface that launched this agent, for the spending ledger's zones.
+    /// `blazer mcp` passes `mcp`, `blazer agents` passes `cli`: without it
+    /// every host agent's calls were filed as the TUI's.
+    pub fn ledger_surface(mut self, surface: Option<String>) -> Self {
+        self.ledger_surface = surface;
         self
     }
 
@@ -723,6 +736,7 @@ impl AgentBuilder {
             provider_id,
             billed_by_relay,
             account,
+            ledger_surface,
             native_vision_supported,
             user_generation,
             search_keys,
@@ -1371,6 +1385,7 @@ impl AgentBuilder {
                 te.set_workspace_dir(workspace_dir.clone());
                 te.set_coauthor(coauthor);
                 te.set_ledger_user(account.clone());
+                te.set_ledger_surface(ledger_surface);
                 te.set_ledger_context(
                     sid.clone(),
                     is_subagent,

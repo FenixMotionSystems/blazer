@@ -33,16 +33,21 @@ pub enum CostView {
     Days,
     Kinds,
     Providers,
+    /// Which zone spent it: the TUI, the web, and the host agents (`mcp`,
+    /// `cli`, `deck`…) that used to be filed as `tui` with the person's own
+    /// typing.
+    Surfaces,
     Conversation,
     Accounts,
 }
 
 impl CostView {
-    const ALL: [CostView; 6] = [
+    const ALL: [CostView; 7] = [
         Self::Models,
         Self::Days,
         Self::Kinds,
         Self::Providers,
+        Self::Surfaces,
         Self::Conversation,
         Self::Accounts,
     ];
@@ -53,6 +58,7 @@ impl CostView {
             Self::Days => "costm-view-days",
             Self::Kinds => "costm-view-kinds",
             Self::Providers => "costm-view-providers",
+            Self::Surfaces => "costm-view-surfaces",
             Self::Conversation => "costm-view-conversation",
             Self::Accounts => "costm-view-accounts",
         }
@@ -1083,6 +1089,13 @@ fn body_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static>>
             GroupBy::Provider,
             &tr!(app, "costm-key-provider"),
         ),
+        CostView::Surfaces => table_lines(
+            app,
+            theme,
+            modal,
+            GroupBy::Surface,
+            &tr!(app, "costm-key-surface"),
+        ),
         CostView::Conversation => conversation_lines(app, theme, modal),
         CostView::Accounts => accounts_lines(app, theme, modal),
     }
@@ -1392,6 +1405,33 @@ mod tests {
         assert!(
             open(&app).scroll < 1000,
             "clamped to the content, not to usize::MAX"
+        );
+    }
+
+    /// The book used to have one zone: every agent the MCP launched filed as
+    /// `tui`, mixed in with the person's own typing. The Surfaces view shows
+    /// them apart, which is what tells «what did my swarm cost» from «what did
+    /// I cost».
+    #[test]
+    fn the_surfaces_view_shows_each_zone_of_the_book_apart() {
+        let mut host = entry("h1", "2026-10-03", "p", "m", ledger::Modality::Llm, Some(0.30));
+        host.surface = "mcp".into();
+        host.session_id = "agente-del-mcp".into();
+        let mine = entry("t1", "2026-10-03", "p", "m", ledger::Modality::Llm, Some(0.10));
+        let mut cli = entry("c1", "2026-10-03", "p", "m", ledger::Modality::Llm, Some(0.60));
+        cli.surface = "cli".into();
+        cli.session_id = "agente-del-cli".into();
+        let mut modal = CostModal::from_entries(vec![host, mine, cli], vec![], Period::Month, true);
+        modal.view = CostView::Surfaces;
+        let mut app = app_with(modal);
+
+        let screen = draw(&mut app, 120, 40);
+        assert!(screen.contains("mcp"), "the MCP's zone is its own: {screen}");
+        assert!(screen.contains("cli"), "and so is the CLI's: {screen}");
+        assert!(screen.contains("tui"), "and the person's: {screen}");
+        assert!(
+            CostView::ALL.contains(&CostView::Surfaces),
+            "reachable with Tab"
         );
     }
 
