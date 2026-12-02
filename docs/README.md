@@ -22,6 +22,8 @@ to be promoted here later, not copies of the internal plans.
 ## Operations
 
 - `ops/AUTH.md` — accounts auth setup
+- `ops/MCP_AUTOCONFIG.md` — MCP setup: the config file, remote servers with a
+  key, the topologies and the commands
 - `ops/` — operational docs for MCP, runtime behavior, host-facing flows
 
 ## Features & Design
