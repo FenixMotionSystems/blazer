@@ -42,6 +42,9 @@ struct FakeAuth {
     challenge_methods: Vec<String>,
     /// Whether this server registers clients on its own (RFC 7591).
     registers_clients: bool,
+    /// Whether the token endpoint refuses a refresh token, the way a server
+    /// that revoked a login does.
+    refuses_refresh: bool,
     /// The body of every registration request, in order.
     registrations: Arc<Mutex<Vec<Value>>>,
 }
@@ -53,6 +56,7 @@ impl Default for FakeAuth {
             asked: Arc::default(),
             challenge_methods: vec!["S256".to_string()],
             registers_clients: true,
+            refuses_refresh: false,
             registrations: Arc::default(),
         }
     }
@@ -113,19 +117,28 @@ async fn register(State((base, fake)): State<(String, FakeAuth)>, Json(body): Js
 
 /// The authorization server's side of the code exchange: what a real one would
 /// check (the verifier, the client) and answer.
-async fn token(
-    State((base, fake)): State<(String, FakeAuth)>,
+async fn token(    State((base, fake)): State<(String, FakeAuth)>,
     body: String,
 ) -> Response {
     let form: HashMap<String, String> = body
         .split('&')
         .filter_map(|pair| pair.split_once('='))
-        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .map(|(name, value)| (decode(name), decode(value)))
         .collect();
     fake.exchanges
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(json!(form));
+        .push(json!(form.clone()));
+    if fake.refuses_refresh && form.get("grant_type").map(String::as_str) == Some("refresh_token") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_grant",
+                "error_description": "the refresh token was revoked",
+            })),
+        )
+            .into_response();
+    }
     Json(json!({
         "access_token": "access-from-the-fake-server",
         "refresh_token": "refresh-from-the-fake-server",
@@ -147,6 +160,16 @@ async fn spawn_auth_server() -> (String, FakeAuth) {
 async fn spawn_auth_server_without_s256() -> (String, FakeAuth) {
     spawn_auth_server_with(FakeAuth {
         challenge_methods: vec!["plain".to_string()],
+        ..FakeAuth::default()
+    })
+    .await
+}
+
+/// The same, with a token endpoint that refuses to renew anything: a login the
+/// server has revoked.
+async fn spawn_auth_server_refusing_refresh() -> (String, FakeAuth) {
+    spawn_auth_server_with(FakeAuth {
+        refuses_refresh: true,
         ..FakeAuth::default()
     })
     .await
@@ -260,6 +283,40 @@ fn remote_config(name: &str, url: &str) -> McpServerConfig {
         tool_timeout_secs: None,
         oauth: None,
     }
+}
+
+/// The `application/x-www-form-urlencoded` body reqwest sends, read back the way
+/// a server reads it.
+fn decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        index += 3;
+                    }
+                    Err(_) => {
+                        out.push(b'%');
+                        index += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            other => {
+                out.push(other);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 fn unique(what: &str) -> String {
@@ -851,5 +908,186 @@ fn the_oauth_block_of_mcp_json_is_read_in_every_shape_it_is_written() {
     assert!(
         !format!("{written:?}").contains("s3cret"),
         "the debug of a config prints the client secret"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The whole flow: the code comes back, the token is kept, and it renews itself
+// ---------------------------------------------------------------------------
+
+/// From `begin_login` to a token on disk: the code the person comes back with
+/// is exchanged under the verifier that was kept, for the client and the
+/// resource the login was started with.
+#[tokio::test]
+async fn the_whole_login_ends_with_a_token_in_the_credential_store() {
+    let _turns = store_lock();
+    let (auth_base, auth) = spawn_auth_server().await;
+    let (mcp_url, _) = spawn_resource(&[auth_base.clone()], Publishes::UnderThePath).await;
+    let server = unique("whole");
+
+    let start = oauth::begin_login(&server, &mcp_url, "http://127.0.0.1:9/callback", None)
+        .await
+        .expect("the login did not start");
+    let token = oauth::finish_login(&start.state, "the-code-the-server-gave")
+        .await
+        .expect("the code was not exchanged");
+
+    assert_eq!(token.access_token, "access-from-the-fake-server");
+    assert_eq!(
+        token.refresh_token.as_deref(),
+        Some("refresh-from-the-fake-server"),
+        "the refresh token the server issued was thrown away"
+    );
+    let stored = oauth::get_mcp_token(&server).expect("the token did not reach the store");
+    assert_eq!(stored.access_token, "access-from-the-fake-server");
+    assert!(stored.expires_at.is_some(), "the expiry was lost");
+
+    let exchanges = auth
+        .exchanges
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(exchanges.len(), 1, "the code was exchanged once");
+    let form = &exchanges[0];
+    assert_eq!(form["grant_type"], "authorization_code");
+    assert_eq!(form["code"], "the-code-the-server-gave");
+    assert_eq!(
+        form["code_verifier"], start.verifier,
+        "the verifier that was kept is not the one the challenge was made from"
+    );
+    assert_eq!(form["client_id"], "client-from-the-fake-server");
+    assert_eq!(form["redirect_uri"], "http://127.0.0.1:9/callback");
+    assert_eq!(
+        form["resource"], mcp_url,
+        "the token was not asked for this server's audience"
+    );
+}
+
+/// The answer to a state nobody started is refused, and says what to do. The
+/// verifier is the only thing that can redeem a code, so an answer that arrives
+/// without a login behind it is not worth guessing at.
+#[tokio::test]
+async fn an_answer_to_a_state_nobody_started_is_refused() {
+    let error = oauth::finish_login("a-state-nobody-minted", "a-code")
+        .await
+        .err()
+        .expect("an unknown state was answered");
+    assert!(
+        error.to_string().contains("start it again"),
+        "the error does not say what to do: {error}"
+    );
+}
+
+/// A token past its expiry is renewed with the refresh token, without a person
+/// in front of it and without touching `mcp.json`.
+#[tokio::test]
+async fn an_expired_token_is_renewed_with_its_refresh_token() {
+    let _turns = store_lock();
+    let (auth_base, auth) = spawn_auth_server().await;
+    let server = unique("refreshed");
+    oauth::store_mcp_token(&oauth::McpToken {
+        access_token: "the-old-access".to_string(),
+        refresh_token: Some("the-old-refresh".to_string()),
+        expires_at: Some(oauth::now() - 5),
+        server_name: server.clone(),
+    })
+    .expect("the old token was not stored");
+    oauth::store_client(
+        &server,
+        &oauth::ClientRegistration {
+            client_id: "client-from-the-fake-server".to_string(),
+            client_secret: None,
+            authorization_endpoint: format!("{auth_base}/authorize"),
+            token_endpoint: format!("{auth_base}/token"),
+        },
+    )
+    .expect("the client was not stored");
+
+    let token = oauth::access_token(&server)
+        .await
+        .expect("the token could not be read")
+        .expect("a token with a refresh token was not renewed");
+    assert_eq!(token, "access-from-the-fake-server");
+
+    let exchanges = auth
+        .exchanges
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(exchanges.len(), 1, "nothing was refreshed");
+    assert_eq!(exchanges[0]["grant_type"], "refresh_token");
+    assert_eq!(exchanges[0]["refresh_token"], "the-old-refresh");
+    assert_eq!(exchanges[0]["client_id"], "client-from-the-fake-server");
+
+    let stored = oauth::get_mcp_token(&server).expect("the new token was not stored");
+    assert_eq!(stored.access_token, "access-from-the-fake-server");
+    assert!(
+        !stored.is_expired(60),
+        "the token that was just renewed counts as expired"
+    );
+}
+
+/// A server that refuses the refresh token has revoked the login: keeping the
+/// dead token would mean one 401 per turn and no hint of why.
+#[tokio::test]
+async fn a_refused_refresh_forgets_the_dead_token() {
+    let _turns = store_lock();
+    let (auth_base, refused) = spawn_auth_server_refusing_refresh().await;
+    let server = unique("revoked");
+    oauth::store_mcp_token(&oauth::McpToken {
+        access_token: "the-old-access".to_string(),
+        refresh_token: Some("a-revoked-refresh".to_string()),
+        expires_at: Some(oauth::now() - 5),
+        server_name: server.clone(),
+    })
+    .expect("the old token was not stored");
+    oauth::store_client(
+        &server,
+        &oauth::ClientRegistration {
+            client_id: "client-from-the-fake-server".to_string(),
+            client_secret: None,
+            authorization_endpoint: format!("{auth_base}/authorize"),
+            token_endpoint: format!("{auth_base}/token"),
+        },
+    )
+    .expect("the client was not stored");
+
+    let token = oauth::access_token(&server)
+        .await
+        .expect("a refused refresh is not an error to shout about");
+    assert!(token.is_none(), "a revoked token was handed out");
+    assert!(
+        oauth::get_mcp_token(&server).is_none(),
+        "the dead token is still in the store"
+    );
+    let _ = refused;
+}
+
+/// A token that is still good is not renewed: every refresh is a round trip,
+/// and one per turn for a token that lives an hour is noise.
+#[tokio::test]
+async fn a_good_token_is_handed_out_without_asking_anybody() {
+    let _turns = store_lock();
+    let (auth_base, auth) = spawn_auth_server().await;
+    let server = unique("good");
+    oauth::store_mcp_token(&oauth::McpToken {
+        access_token: "still-good".to_string(),
+        refresh_token: Some("a-refresh".to_string()),
+        expires_at: Some(oauth::now() + 3600),
+        server_name: server.clone(),
+    })
+    .expect("the token was not stored");
+    let _ = auth_base;
+
+    assert_eq!(
+        oauth::access_token(&server).await.expect("the store"),
+        Some("still-good".to_string())
+    );
+    assert!(
+        auth.exchanges
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "a token that was still good was renewed anyway"
     );
 }

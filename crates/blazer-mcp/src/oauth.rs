@@ -578,7 +578,9 @@ pub fn get_client(server_name: &str) -> Option<ClientRegistration> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn store_client(server_name: &str, client: &ClientRegistration) -> anyhow::Result<()> {
+/// Keeps the client of a login, so the next login and every refresh use the
+/// same one instead of asking the server to register another.
+pub fn store_client(server_name: &str, client: &ClientRegistration) -> anyhow::Result<()> {
     let json = serde_json::to_string_pretty(client)?;
     let path = client_path(server_name);
     blazer_common::auth::write_secret_file(&path, json.as_bytes()).map_err(|error| {
@@ -761,6 +763,10 @@ pub async fn begin_login(
         urlencoding::encode(&discovered.resource)
     ));
 
+    // The client outlives this login: the token that comes back is renewed with
+    // it, so it is written down before the person is sent anywhere.
+    store_client(server_name, &client)?;
+
     let pending = PendingLogin {
         server_name: server_name.to_string(),
         resource: discovered.resource.clone(),
@@ -885,12 +891,99 @@ pub async fn finish_login(state: &str, code: &str) -> anyhow::Result<McpToken> {
 // ---------------------------------------------------------------------------
 
 /// The token a connection to this server should carry, if there is a good one.
-async fn usable_token(server_name: &str) -> Option<String> {
-    let token = get_mcp_token(server_name)?;
-    if token.is_expired(60) {
-        return None;
+/// Renews a token with the refresh token the server issued.
+///
+/// A refresh token is the only thing that makes a login outlive its access
+/// token: without this, an hour after connecting every call answers 401 until
+/// somebody logs in again by hand.
+pub async fn refresh_mcp_token(server_name: &str) -> anyhow::Result<McpToken> {
+    let stored = get_mcp_token(server_name)
+        .ok_or_else(|| anyhow::anyhow!("no token is stored for '{server_name}'"))?;
+    let refresh = stored
+        .refresh_token
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("the token for '{server_name}' has no refresh token"))?;
+    let client = get_client(server_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the login of '{server_name}' has no client on record to renew it with; log in again"
+        )
+    })?;
+
+    let http = http_client()?;
+    let mut form = vec![
+        ("grant_type", "refresh_token".to_string()),
+        ("refresh_token", refresh.clone()),
+        ("client_id", client.client_id.clone()),
+    ];
+    if let Some(secret) = &client.client_secret {
+        form.push(("client_secret", secret.clone()));
     }
-    Some(token.access_token)
+
+    let response = http
+        .post(&client.token_endpoint)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|error| anyhow::anyhow!("the token endpoint could not be reached: {error}"))?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let error = parsed["error"].as_str().unwrap_or_default();
+        // A refresh token the server does not take any more is a login it
+        // revoked: keeping it only means one 401 per turn, with nothing
+        // saying why. The rest of the failures are worth another try later.
+        if matches!(error, "invalid_grant" | "invalid_client" | "unauthorized_client") {
+            let _ = remove_mcp_token(server_name);
+        }
+        anyhow::bail!(
+            "renewing the token of '{server_name}' was refused ({error}): {}",
+            parsed["error_description"]
+                .as_str()
+                .unwrap_or_else(|| body.trim())
+                .chars()
+                .take(300)
+                .collect::<String>()
+        );
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| anyhow::anyhow!("the token answer is not JSON: {error}"))?;
+    let mut token = token_from_response(server_name, parsed)?;
+    // A server that does not issue a new refresh token means the old one is
+    // still the one to use.
+    if token.refresh_token.is_none() {
+        token.refresh_token = Some(refresh);
+    }
+    store_mcp_token(&token)?;
+    Ok(token)
+}
+
+/// The token a request to this server should carry.
+///
+/// `Ok(None)` means there is none, or the one there was is gone for good: log
+/// in. A token past its expiry is renewed here, so a connection never carries a
+/// token that is about to die.
+pub async fn access_token(server_name: &str) -> anyhow::Result<Option<String>> {
+    let Some(token) = get_mcp_token(server_name) else {
+        return Ok(None);
+    };
+    if !token.is_expired(60) {
+        return Ok(Some(token.access_token));
+    }
+    if token.refresh_token.is_none() {
+        return Ok(None);
+    }
+    match refresh_mcp_token(server_name).await {
+        Ok(renewed) => Ok(Some(renewed.access_token)),
+        Err(error) => {
+            tracing::warn!(
+                server = %server_name,
+                error = %error,
+                "the MCP token could not be renewed; the server will need a login"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Puts the stored token on a remote server's headers, unless the config already
@@ -906,7 +999,14 @@ pub async fn attach_token(config: &mut McpServerConfig) {
     if written {
         return;
     }
-    if let Some(token) = usable_token(&config.name).await {
+    let token = match access_token(&config.name).await {
+        Ok(token) => token,
+        Err(error) => {
+            tracing::warn!(server = %config.name, error = %error, "no MCP token to attach");
+            None
+        }
+    };
+    if let Some(token) = token {
         config
             .headers
             .insert("Authorization".to_string(), format!("Bearer {token}"));
