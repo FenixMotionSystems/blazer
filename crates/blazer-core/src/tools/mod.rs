@@ -653,6 +653,24 @@ fn resolve_git_cwd(raw: &str, root: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
+/// The arguments as an object, whatever shape the model sent them in.
+///
+/// Writing a key (`sanitized["path"] = …`) panics on anything but an object or
+/// null, and models do send other shapes: a ChatGPT subagent sent a glob's
+/// arguments as a JSON *string* (03-12), which took a TUI thread down. A string
+/// holding an object is that object; anything else that is not an object is
+/// left out (the tool then reports its missing arguments as usual).
+fn args_as_object(args: &serde_json::Value) -> serde_json::Value {
+    match args {
+        serde_json::Value::Object(_) => args.clone(),
+        serde_json::Value::String(text) => match serde_json::from_str(text) {
+            Ok(value @ serde_json::Value::Object(_)) => value,
+            _ => serde_json::Value::Object(Default::default()),
+        },
+        _ => serde_json::Value::Object(Default::default()),
+    }
+}
+
 /// Resolve the relative paths in a local runtime's arguments against `root`,
 /// the agent's folder. Absolute paths are left alone; so is every argument
 /// when the runtime knows no folder at all.
@@ -661,7 +679,7 @@ fn resolve_local_args(
     args: &serde_json::Value,
     root: Option<&Path>,
 ) -> serde_json::Value {
-    let mut sanitized = args.clone();
+    let mut sanitized = args_as_object(args);
     let resolve = |raw: &str| -> Option<serde_json::Value> {
         resolve_local_workspace_path(raw, root)
             .map(|path| serde_json::Value::String(path.display().to_string()))
@@ -746,7 +764,7 @@ fn sanitize_args_for_host_policy(
         return Ok(resolve_local_args(tool, args, local_root.as_deref()));
     };
 
-    let mut sanitized = args.clone();
+    let mut sanitized = args_as_object(args);
     let read_roots = policy.read_roots();
     let write_roots = policy.write_roots();
 
@@ -4196,5 +4214,36 @@ mod probe_mode_tests {
             !text.contains("not sent"),
             "`mail_read` only reads, so a trial runs it: {text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod args_not_an_object_tests {
+    use super::*;
+
+    // 03-12: a subagent on a ChatGPT model sent a glob's arguments as a JSON
+    // string, and filling in the folder (`sanitized["path"] = …`) panicked
+    // with "cannot access key \"path\" in JSON string", printed over the TUI.
+    #[test]
+    fn arguments_sent_as_a_json_string_are_read_as_the_object_inside() {
+        let root = std::env::temp_dir();
+        let args = serde_json::Value::String(r#"{"pattern":"*.rs"}"#.to_string());
+        let resolved = resolve_local_args(&ToolType::Glob, &args, Some(&root));
+        assert_eq!(resolved["pattern"], "*.rs");
+        assert_eq!(resolved["path"], root.display().to_string());
+    }
+
+    #[test]
+    fn arguments_that_are_not_an_object_never_panic() {
+        let root = std::env::temp_dir();
+        for args in [
+            serde_json::Value::String("*.rs".to_string()),
+            serde_json::json!(["a", "b"]),
+            serde_json::json!(42),
+        ] {
+            for tool in [ToolType::Glob, ToolType::Grep, ToolType::ListDir, ToolType::ReadFile] {
+                let _ = resolve_local_args(&tool, &args, Some(&root));
+            }
+        }
     }
 }
