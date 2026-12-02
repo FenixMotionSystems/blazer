@@ -705,16 +705,16 @@ mod tests {
     #[test]
     fn repo_slug_parses_shorthand_https_and_ssh() {
         assert_eq!(
-            parse_repo_slug("FenixMotionSystems/blazer"),
-            Some(("FenixMotionSystems".into(), "blazer".into()))
+            parse_repo_slug("octocat/blazer"),
+            Some(("octocat".into(), "blazer".into()))
         );
         assert_eq!(
             parse_repo_slug("https://github.com/espressif/esp-idf/issues/123"),
             Some(("espressif".into(), "esp-idf".into()))
         );
         assert_eq!(
-            parse_repo_slug("git@github.com:FenixMotionSystems/blazer.git"),
-            Some(("FenixMotionSystems".into(), "blazer".into()))
+            parse_repo_slug("git@github.com:octocat/blazer.git"),
+            Some(("octocat".into(), "blazer".into()))
         );
     }
 
@@ -736,20 +736,20 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
 
-                let (status, body) = if first_line.starts_with("GET /repos/FenixMotionSystems/blazer ") {
+                let (status, body) = if first_line.starts_with("GET /repos/octocat/blazer ") {
                     (
                         "200 OK",
-                        r#"{"full_name":"FenixMotionSystems/blazer","description":"Blazer AI coding agent","default_branch":"main","stargazers_count":42,"forks_count":3,"open_issues_count":2,"language":"Rust","html_url":"https://github.com/FenixMotionSystems/blazer"}"#,
+                        r#"{"full_name":"octocat/blazer","description":"Blazer AI coding agent","default_branch":"main","stargazers_count":42,"forks_count":3,"open_issues_count":2,"language":"Rust","html_url":"https://github.com/octocat/blazer"}"#,
                     )
-                } else if first_line.starts_with("GET /repos/FenixMotionSystems/blazer/contents/README.md") {
+                } else if first_line.starts_with("GET /repos/octocat/blazer/contents/README.md") {
                     (
                         "200 OK",
                         r#"{"type":"file","name":"README.md","size":16,"content":"IyBCbGF6ZXIgQWdlbnQK"}"#,
                     )
-                } else if first_line.starts_with("POST /repos/FenixMotionSystems/blazer/issues ") {
+                } else if first_line.starts_with("POST /repos/octocat/blazer/issues ") {
                     (
                         "201 Created",
-                        r#"{"number":77,"html_url":"https://github.com/FenixMotionSystems/blazer/issues/77"}"#,
+                        r#"{"number":77,"html_url":"https://github.com/octocat/blazer/issues/77"}"#,
                     )
                 } else {
                     ("404 Not Found", r#"{"message":"Not Found"}"#)
@@ -767,19 +767,19 @@ mod tests {
 
         // 1. repo info
         let repo_res = github_read_with(
-            &json!({"action": "repo", "repo": "FenixMotionSystems/blazer"}),
+            &json!({"action": "repo", "repo": "octocat/blazer"}),
             None,
             &base_url,
             Some("ghp_test"),
         )
         .await
         .unwrap();
-        assert!(repo_res.output.contains("FenixMotionSystems/blazer"));
+        assert!(repo_res.output.contains("octocat/blazer"));
         assert!(repo_res.output.contains("Blazer AI coding agent"));
 
         // 2. file content (base64 decoded)
         let file_res = github_read_with(
-            &json!({"action": "file", "repo": "FenixMotionSystems/blazer", "path": "README.md"}),
+            &json!({"action": "file", "repo": "octocat/blazer", "path": "README.md"}),
             None,
             &base_url,
             Some("ghp_test"),
@@ -790,7 +790,7 @@ mod tests {
 
         // 3. traversal in file path is rejected before hitting HTTP
         let bad_path = github_read_with(
-            &json!({"action": "file", "repo": "FenixMotionSystems/blazer", "path": "../secret"}),
+            &json!({"action": "file", "repo": "octocat/blazer", "path": "../secret"}),
             None,
             &base_url,
             Some("ghp_test"),
@@ -802,7 +802,7 @@ mod tests {
         let issue_res = github_write_with(
             &json!({
                 "action": "create_issue",
-                "repo": "FenixMotionSystems/blazer",
+                "repo": "octocat/blazer",
                 "title": "Test native connector",
                 "body": "Body"
             }),
@@ -819,13 +819,13 @@ mod tests {
 
     #[tokio::test]
     #[ignore]
-    async fn live_github_read_on_javiju_blazer_repo() {
+    async fn live_github_read_on_the_blazer_repo() {
         let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
         let repo_res = github_read(&json!({"action": "repo"}), Some(cwd))
             .await
             .expect("live github_read(action='repo') failed");
         println!("LIVE REPO:\n{}", repo_res.output);
-        assert!(repo_res.output.contains("FenixMotionSystems/blazer"));
+        assert!(repo_res.output.contains("octocat/blazer"));
 
         let file_res = github_read(
             &json!({"action": "file", "path": "Cargo.toml", "max_chars": 400}),

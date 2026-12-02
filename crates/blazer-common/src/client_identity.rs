@@ -208,8 +208,8 @@ mod tests {
     #[test]
     fn a_hostname_with_spaces_and_punctuation_becomes_readable_dashes() {
         assert_eq!(
-            compose_key_label("tui", "Javiju's MacBook Pro", ID),
-            "tui-javijus-macbook-pro-3f9a1c"
+            compose_key_label("tui", "Ada's MacBook Pro", ID),
+            "tui-adas-macbook-pro-3f9a1c"
         );
     }
 
@@ -218,8 +218,8 @@ mod tests {
     #[test]
     fn only_the_first_part_of_a_dotted_hostname_is_kept() {
         assert_eq!(
-            compose_key_label("tui", "Javijus-MacBook-Pro.local", ID),
-            "tui-javijus-macbook-pro-3f9a1c"
+            compose_key_label("tui", "Adas-MacBook-Pro.local", ID),
+            "tui-adas-macbook-pro-3f9a1c"
         );
     }
 

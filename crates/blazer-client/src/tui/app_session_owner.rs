@@ -357,7 +357,7 @@ mod owner_tests {
         assert!(!held.contains("free"));
     }
 
-    /// 13-11, Javiju: leave a running session for another one and come back
+    /// 13-11: leave a running session for another one and come back
     /// through the picker, and the TUI said "En otra ventana" about its own
     /// session. The panel's map key is not the on-disk id (routine for a
     /// session started in this window), so the picker's id found no slot, a

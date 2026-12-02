@@ -676,7 +676,7 @@ mod tests {
         use blazer_common::remote_sign::Coauthor;
         let root = tempfile::tempdir().unwrap();
         let (url, repo) = origin_and_empty_repo(root.path());
-        let person = Coauthor::new("FenixMotionSystems", 4242);
+        let person = Coauthor::new("octocat", 4242);
 
         let out = run_in(&repo, &git_command(&url, "app", None, None, Some(&person)));
         assert!(
@@ -689,7 +689,7 @@ mod tests {
         assert_eq!(author, "Blazer <blazer@fenixmotionsystems.com>");
         assert_eq!(
             trailers,
-            vec!["Co-Authored-By: FenixMotionSystems <4242+FenixMotionSystems@users.noreply.github.com>".to_string()]
+            vec!["Co-Authored-By: octocat <4242+octocat@users.noreply.github.com>".to_string()]
         );
     }
 
@@ -701,7 +701,7 @@ mod tests {
         use blazer_common::remote_sign::Coauthor;
         let root = tempfile::tempdir().unwrap();
         let (url, repo) = origin_and_empty_repo(root.path());
-        let person = Coauthor::new("FenixMotionSystems", 4242).as_sole_author();
+        let person = Coauthor::new("octocat", 4242).as_sole_author();
 
         let out = run_in(&repo, &git_command(&url, "app", None, None, Some(&person)));
         assert!(
@@ -711,7 +711,7 @@ mod tests {
         );
 
         let (author, trailers) = commit_plainly(&repo.join("app"));
-        assert_eq!(author, "FenixMotionSystems <4242+FenixMotionSystems@users.noreply.github.com>");
+        assert_eq!(author, "octocat <4242+octocat@users.noreply.github.com>");
         assert!(trailers.is_empty(), "no co-author line: {trailers:?}");
     }
 
@@ -723,7 +723,7 @@ mod tests {
         use blazer_common::remote_sign::Coauthor;
         let root = tempfile::tempdir().unwrap();
         let (url, repo) = origin_and_empty_repo(root.path());
-        let person = Coauthor::new("FenixMotionSystems", 4242);
+        let person = Coauthor::new("octocat", 4242);
         let script = git_command(&url, "app", None, None, Some(&person));
 
         let first = run_in(&repo, &script);

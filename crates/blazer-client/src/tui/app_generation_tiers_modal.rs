@@ -625,7 +625,7 @@ mod tests {
         GenerationTiersModal::new(GenerationTiersConfig::default())
     }
 
-    /// The model Javiju asked for (23-11), as an added family.
+    /// The model requested on 23-11, as an added family.
     fn added_family() -> blazer_common::generation::ModelFamily {
         blazer_common::generation::ModelFamily {
             id: "microsoft/mai-image-2.7".into(),

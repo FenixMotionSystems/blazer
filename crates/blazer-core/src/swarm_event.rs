@@ -650,7 +650,7 @@ mod tests {
             from: AgentEndpoint {
                 kind: EndpointKind::User,
                 session_id: Some(AgentSessionId::new()),
-                display_name: Some("javiju".into()),
+                display_name: Some("user".into()),
                 role: None,
             },
             to_session_id: AgentSessionId::new(),

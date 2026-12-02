@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(combined, vec!["managed", "user", "project", "local"]);
     }
 
-    // 2026-10-31, Javiju: AGENTS.md and CLAUDE.md were only listed, so an
+    // 2026-10-31: AGENTS.md and CLAUDE.md were only listed, so an
     // agent followed them only if it chose to open them. Codex, opencode and
     // Claude Code put them in the prompt: they are instructions, not notes.
     #[test]

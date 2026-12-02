@@ -1197,9 +1197,9 @@ mod tests {
     // with the clone — they are the account that cloned it.
     #[test]
     fn the_clone_request_carries_the_person_to_credit() {
-        let person = blazer_common::remote_sign::Coauthor::new("FenixMotionSystems", 42);
+        let person = blazer_common::remote_sign::Coauthor::new("octocat", 42);
         let (_, body) = super::clone_request_parts("u", "w", "r", None, None, Some(&person));
-        assert_eq!(body["coauthor"]["login"], "FenixMotionSystems");
+        assert_eq!(body["coauthor"]["login"], "octocat");
         assert_eq!(body["coauthor"]["id"], 42);
         // Nobody known → no co-author, never an invented one.
         let (_, nobody) = super::clone_request_parts("u", "w", "r", None, None, None);

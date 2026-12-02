@@ -1726,7 +1726,7 @@ mod tests {
     /// The context of an agent on Windows: the folder it works in, on the drive
     /// that folder sits on. Capitalised, as a Windows profile is.
     fn windows_level(cmd: &str) -> RiskLevel {
-        let cwd = std::path::Path::new(r"C:\Users\me\proyecto");
+        let cwd = std::path::Path::new(r"C:\Users\user\proyecto");
         // The same home of the test's own as `level`, so `$env:USERPROFILE`
         // names a profile of this machine's shape and not whatever the box
         // running the suite has.
@@ -1744,12 +1744,12 @@ mod tests {
     /// same place whatever their case.
     #[test]
     fn a_windows_folder_with_capitals_is_still_inside() {
-        let cwd = std::path::Path::new(r"C:\Users\me\proyecto");
+        let cwd = std::path::Path::new(r"C:\Users\user\proyecto");
         for piece in [
             r"Remove-Item -Recurse -Force .\tmp",
-            r"Remove-Item -Recurse -Force C:\Users\me\proyecto\tmp",
-            r"Remove-Item -Recurse -Force C:\Users\me\proyecto\tmp\dist",
-            r"Remove-Item -Recurse -Force c:\users\javiju\PROYECTO\dist",
+            r"Remove-Item -Recurse -Force C:\Users\user\proyecto\tmp",
+            r"Remove-Item -Recurse -Force C:\Users\user\proyecto\tmp\dist",
+            r"Remove-Item -Recurse -Force c:\users\user\PROYECTO\dist",
         ] {
             let level = classify_bash_command_in(piece, Some(cwd), Some(cwd));
             assert!(level < RiskLevel::Critical, "{piece} -> {level:?}");
@@ -1757,7 +1757,7 @@ mod tests {
         // Outside the folder is still outside.
         assert_eq!(
             classify_bash_command_in(
-                r"Remove-Item -Recurse -Force C:\Users\me\otro",
+                r"Remove-Item -Recurse -Force C:\Users\user\otro",
                 Some(cwd),
                 Some(cwd)
             ),
@@ -1769,11 +1769,11 @@ mod tests {
     /// that way is still the same place.
     #[test]
     fn a_verbatim_windows_folder_is_the_same_place() {
-        let cwd = std::path::Path::new(r"\\?\C:\Users\me\proyecto");
+        let cwd = std::path::Path::new(r"\\?\C:\Users\user\proyecto");
         for piece in [
             r"Remove-Item -Recurse -Force .\tmp",
-            r"Remove-Item -Recurse -Force C:\Users\me\proyecto\tmp",
-            r"Remove-Item -Recurse -Force \\?\C:\Users\me\proyecto\tmp",
+            r"Remove-Item -Recurse -Force C:\Users\user\proyecto\tmp",
+            r"Remove-Item -Recurse -Force \\?\C:\Users\user\proyecto\tmp",
         ] {
             let level = classify_bash_command_in(piece, Some(cwd), Some(cwd));
             assert!(level < RiskLevel::Critical, "{piece} -> {level:?}");

@@ -1857,12 +1857,12 @@ And here is the benchmark chart.
 
     #[test]
     fn extracts_urls_and_chapters() {
-        let desc = "Check out the repo at https://github.com/javiju/blazer and datasheet (https://example.com/spec.pdf).";
+        let desc = "Check out the repo at https://github.com/user/blazer and datasheet (https://example.com/spec.pdf).";
         let urls = extract_urls_from_text(desc);
         assert_eq!(
             urls,
             vec![
-                "https://github.com/javiju/blazer".to_string(),
+                "https://github.com/user/blazer".to_string(),
                 "https://example.com/spec.pdf".to_string()
             ]
         );
@@ -1910,7 +1910,7 @@ And here is the benchmark chart.
 
         // The video's own language wins even over a manual Spanish track: an
         // uploaded translation of weak auto captions turned "Base Performance"
-        // into «rendimiento básico» (Javiju, 2026-11-02). The model translates
+        // into «rendimiento básico» (2026-11-02). The model translates
         // better from the original than from someone else's translation.
         let info_with_manual_es = serde_json::json!({
             "language": "en",

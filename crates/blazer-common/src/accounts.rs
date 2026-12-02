@@ -342,9 +342,9 @@ mod tests {
     #[test]
     fn jwt_issue_validate_and_expire() {
         let secret = gen_jwt_secret();
-        let (token, _exp) = issue_jwt(&secret, "javiju", "admin").unwrap();
+        let (token, _exp) = issue_jwt(&secret, "user", "admin").unwrap();
         let claims = validate_jwt(&secret, &token).expect("valid");
-        assert_eq!(claims.sub, "javiju");
+        assert_eq!(claims.sub, "user");
         assert_eq!(claims.role, "admin");
         // Wrong secret → invalid.
         assert!(validate_jwt(&gen_jwt_secret(), &token).is_none());
@@ -368,13 +368,13 @@ mod tests {
     fn setup_and_login_flow() {
         let mut store = AccountStore::default();
         assert!(store.setup_required());
-        store.create_admin("Javiju", "hunter2pass").unwrap();
+        store.create_admin("User", "hunter2pass").unwrap();
         assert!(!store.setup_required());
         // Second create → closed.
         assert!(store.create_admin("other", "anotherpass").is_err());
         // Case-insensitive lookup, correct password → JWT.
-        assert!(store.login("javiju", "hunter2pass").is_some());
-        assert!(store.login("javiju", "bad").is_none());
+        assert!(store.login("user", "hunter2pass").is_some());
+        assert!(store.login("user", "bad").is_none());
         assert!(store.login("nope", "hunter2pass").is_none());
     }
 

@@ -1504,7 +1504,7 @@ mod tests {
         assert_eq!(local.api_key_env.as_deref(), Some("LLAMA_KEY"));
     }
 
-    /// Javiju, 2026-12: a provider had to come with a model. The endpoint is
+    /// 2026-12: a provider had to come with a model. The endpoint is
     /// knowable before its `/models` list is, so the form now saves a provider
     /// with no model and the model is picked later. The save carries `None` for
     /// it — never `Some("")`, which reached `client.toml` as an empty model.
@@ -1711,7 +1711,7 @@ mod tests {
         modal
     }
 
-    /// Javiju, 2026-10-03: finding his MiMo Token Plan (Amsterdam) meant going
+    /// 2026-10-03: finding a MiMo Token Plan (Amsterdam) meant going
     /// through several places, because searching "xiaomi" or "mimo" did not show
     /// it. Runs the real search over the real catalogue.
     #[test]
@@ -1818,7 +1818,7 @@ mod tests {
         }
     }
 
-    /// Javiju, 2026-10-03: typing "xiaomi" showed only Singapore; "mimo" showed
+    /// 2026-10-03: typing "xiaomi" showed only Singapore; "mimo" showed
     /// China and Singapore but not Europe. The filter found all three — the list
     /// kept the scroll offset of the long list it came from and started partway
     /// down the short one.

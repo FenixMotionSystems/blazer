@@ -9592,7 +9592,7 @@ mod host_reminder_tests {
 
     #[tokio::test]
     async fn an_agent_can_look_inside_a_list_before_taking_it() {
-        // 2026-10-31, Javiju: «mira una lista de hace unos días, debería tener
+        // 2026-10-31: «mira una lista de hace unos días, debería tener
         // una tarea que es la de…, ¿la enganchas?». The listing gave only names
         // and counts, so the agent could not find the task to know which list.
         let store_dir = tempfile::TempDir::new().unwrap();
@@ -11198,7 +11198,7 @@ mod compacted_history_tests {
 
     #[test]
     fn the_skills_loaded_before_a_compaction_are_found_in_both_tool_modes() {
-        // 2026-10-31, Javiju: a skill loaded earlier must survive a
+        // 2026-10-31: a skill loaded earlier must survive a
         // compaction whole, as opencode protects its `skill` tool output.
         let mut native = ChatMessage::text("assistant", "La cargo.");
         native.tool_calls = Some(vec![blazer_common::llm::NativeToolCall {
@@ -11251,7 +11251,7 @@ mod compacted_history_tests {
         m.content.len()
     }
 
-    // 2026-10-27, studio-deck: Blazer measured 77k tokens where the provider
+    // 2026-10-27, on a laptop: Blazer measured 77k tokens where the provider
     // billed 350k, so the "15k" tail kept 112 messages (~60k real). MiMo's
     // reasoning rides back as `reasoning_content` and native tool calls carry
     // their arguments apart from the text: neither was counted.

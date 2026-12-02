@@ -2005,7 +2005,7 @@ mod command_prompt_tests {
         assert!(super::command_carries_secret(
             "/provider remote openai sk-live-123"
         ));
-        assert!(super::command_carries_secret("/login javiju contraseña"));
+        assert!(super::command_carries_secret("/login user contraseña"));
         assert!(!super::command_carries_secret("/exa"));
         assert!(!super::command_carries_secret("/exa clear"));
         assert!(!super::command_carries_secret("/provider api-key clear"));

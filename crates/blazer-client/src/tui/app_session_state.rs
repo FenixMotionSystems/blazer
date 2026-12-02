@@ -2392,7 +2392,7 @@ mod supershell_notice_tests {
 
     /// Reported live 15-11: the same notice showed twice in the panel, once as
     /// System and once as "You" — the wake-up was typed into the composer and
-    /// submitted as if Javiju had written it.
+    /// submitted as if the person had written it.
     #[test]
     fn a_notice_is_one_system_message_and_never_a_user_turn() {
         let mut app = App::default();
@@ -2622,7 +2622,7 @@ mod session_switch_tests {
         app
     }
 
-    /// Javiju's main case (Windows, 10-11): one conversation is answering, the
+    /// The main reported case (Windows, 10-11): one conversation is answering, the
     /// person opens a new one to work on something else, and every event of the
     /// running turn — chunks, the end of the turn, its spend — is named by ITS
     /// session id. That is where it has to land. The new conversation cannot

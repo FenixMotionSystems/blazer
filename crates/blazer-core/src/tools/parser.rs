@@ -2313,10 +2313,10 @@ mod tests {
 
     #[test]
     fn windows_path_with_invalid_escapes_survives_json_repair() {
-        let raw = r#"{"name": "read_file", "arguments": {"path": "C:\Users\javi\log.txt"}}"#;
+        let raw = r#"{"name": "read_file", "arguments": {"path": "C:\Users\user\log.txt"}}"#;
         let calls = parse_tool_calls(&json_block(raw), &[ToolType::ReadFile]);
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].arguments["path"], "C:\\Users\\javi\\log.txt");
+        assert_eq!(calls[0].arguments["path"], "C:\\Users\\user\\log.txt");
     }
 
     #[test]
@@ -2325,10 +2325,10 @@ mod tests {
         // must be kept as written, not read as a broken unicode escape. The
         // other segments avoid JSON's valid letters (b f n r t): those still
         // read as control characters, which is a separate trade-off.
-        let raw = r#"{"name": "read_file", "arguments": {"path": "C:\users\javi\data\log.txt"}}"#;
+        let raw = r#"{"name": "read_file", "arguments": {"path": "C:\users\user\data\log.txt"}}"#;
         let calls = parse_tool_calls(&json_block(raw), &[ToolType::ReadFile]);
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].arguments["path"], "C:\\users\\javi\\data\\log.txt");
+        assert_eq!(calls[0].arguments["path"], "C:\\users\\user\\data\\log.txt");
     }
 
     /// The canonical rebuild of a persisted reply keeps the model's prose and

@@ -2088,11 +2088,11 @@ mod tests {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?>
         <d:multistatus xmlns:d="DAV:">
             <d:response>
-                <d:href>/remote.php/dav/files/javi/datasheets/</d:href>
+                <d:href>/remote.php/dav/files/user/datasheets/</d:href>
                 <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
             </d:response>
             <d:response>
-                <d:href>/remote.php/dav/files/javi/datasheets/ESP32-P4%20Datasheet.pdf</d:href>
+                <d:href>/remote.php/dav/files/user/datasheets/ESP32-P4%20Datasheet.pdf</d:href>
                 <d:propstat><d:prop>
                     <d:resourcetype/>
                     <d:getcontentlength>4194304</d:getcontentlength>
@@ -2100,7 +2100,7 @@ mod tests {
                 </d:prop></d:propstat>
             </d:response>
             <d:response>
-                <d:href>/remote.php/dav/files/javi/datasheets/schematics/</d:href>
+                <d:href>/remote.php/dav/files/user/datasheets/schematics/</d:href>
                 <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
             </d:response>
         </d:multistatus>"#;
@@ -2246,7 +2246,7 @@ mod tests {
                 read_only: false,
                 driver: StorageDriverConfig::Webdav {
                     url: format!("http://{addr}/dav"),
-                    username: Some("javi".to_string()),
+                    username: Some("user".to_string()),
                     password: Some("testpass".to_string()),
                     password_env: None,
                     password_file: None,

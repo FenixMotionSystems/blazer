@@ -99,7 +99,7 @@ pub async fn settings_update_handler(
 mod tests {
     use super::*;
 
-    /// The decision Javiju made on 29-11: the web's switch starts ON, exactly
+    /// The decision on 29-11: the web's switch starts ON, exactly
     /// like the TUI's. A server that shipped it OFF would stop crediting the
     /// person by default, which nobody asked for.
     #[test]

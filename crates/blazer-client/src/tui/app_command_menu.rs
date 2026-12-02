@@ -221,7 +221,7 @@ mod family_menu_tests {
         assert_eq!(names, vec!["compact"]);
     }
 
-    /// 17-11, Javiju: «/server on no hace nada», nor `/provider opencode-go`.
+    /// 17-11: «/server on no hace nada», nor `/provider opencode-go`.
     /// The family menu opened on `on`, matched no subcommand and still kept
     /// row 0 selected, so Enter ran that missing row — nothing — and cleared
     /// the box. A menu with nothing in it selects nothing, and Enter sends the
