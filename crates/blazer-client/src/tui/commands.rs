@@ -1791,16 +1791,6 @@ impl App {
             },
             SyncCommand::Remote => {
                 let args: Vec<&str> = parts[1..].to_vec();
-                // Taking a session over is `/session take` now (decided 02-12).
-                // The old spelling still does it; this one line says where it
-                // moved, so the habit can follow without reading the help.
-                if args
-                    .first()
-                    .is_some_and(|word| word.eq_ignore_ascii_case("take"))
-                {
-                    let note = crate::tr!(self, "cmd-remote-take-moved").to_string();
-                    self.push_system_message(note);
-                }
                 let message = self.remote_command(&args);
                 if !message.trim().is_empty() {
                     self.push_system_message(message);
@@ -2228,29 +2218,48 @@ mod family_dispatch_tests {
             .unwrap_or_default()
     }
 
-    /// `/remote take` keeps working, and says once where the order lives now;
-    /// `/session take` does the very same thing without the note (decided
-    /// 02-12).
+    /// `/remote take` does not exist any more (decided 03-12: «quítalo ya»).
+    /// The family answers the line it answers for any word it does not know,
+    /// it does not take anything, and it does not name a spelling that is
+    /// gone: `/session take` — or its shortcut `/take` — is the only way.
     #[test]
-    fn the_remote_spelling_points_at_the_session_order() {
-        let mut by_remote = App::default();
-        by_remote.lang = lang_es();
-        by_remote.handle_command("/remote take");
-        let with_note = system_messages(&by_remote);
-        assert_eq!(with_note.len(), 2, "the note, then the answer: {with_note:?}");
+    fn the_remote_family_does_not_take_sessions() {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.handle_command("/remote take");
+
+        let said = system_messages(&app);
+        assert_eq!(said.len(), 1, "one answer, the usage line: {said:?}");
         assert!(
-            with_note[0].contains("/session take"),
-            "the note has to name the new spelling: {}",
-            with_note[0]
+            said[0].starts_with("Uso: /remote"),
+            "the family lists its subcommands: {}",
+            said[0]
         );
+        assert!(
+            !said[0].contains("take"),
+            "`take` is not one of them: {}",
+            said[0]
+        );
+        assert!(app.pending_take.is_none(), "nothing is asked for");
+        assert!(
+            !app.sessions.values().any(|session| session.read_only),
+            "nothing was taken"
+        );
+        assert_eq!(user_messages(&app), 0, "nothing reaches the model");
+    }
 
-        let mut by_session = App::default();
-        by_session.lang = lang_es();
-        by_session.handle_command("/session take");
-        let alone = system_messages(&by_session);
+    /// `/session take` and its shortcut `/take` are the same order, and the
+    /// shortcut is the only one of the two that `/remote` does not answer.
+    #[test]
+    fn taking_a_session_is_the_session_family_and_its_shortcut() {
+        let mut by_family = App::default();
+        by_family.lang = lang_es();
+        by_family.handle_command("/session take");
+        let mut by_shortcut = App::default();
+        by_shortcut.lang = lang_es();
+        by_shortcut.handle_command("/take");
 
-        assert_eq!(alone, vec![with_note[1].clone()], "the same answer, once");
-        assert_eq!(user_messages(&by_remote), 0, "nothing reaches the model");
+        assert_eq!(system_messages(&by_family), system_messages(&by_shortcut));
     }
 
     /// `/session clear` and `/clear` are one order written two ways.

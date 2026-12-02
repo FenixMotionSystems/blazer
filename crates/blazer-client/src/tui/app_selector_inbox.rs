@@ -4,7 +4,7 @@
 //! one, all of it used to run inside `block_in_place` + `block_on` on the
 //! thread that draws the screen: pressing Enter froze the whole TUI until the
 //! server answered, which on aura was a couple of seconds (reported 30-11).
-//! Same shape as `/remote take`, fixed in lote 1 (`fix/remote-take-async`).
+//! Same shape as the hand-over (`/session take`), fixed in lote 1.
 //!
 //! The request now runs on the runtime and leaves a [`SelectorOutcome`] here.
 //! `poll_selector_inbox` drains it once a frame and only then touches `self`,
