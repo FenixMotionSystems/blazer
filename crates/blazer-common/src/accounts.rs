@@ -70,17 +70,11 @@ pub struct Authenticated {
 // Store load/save
 // ---------------------------------------------------------------------------
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
 /// Default path: `$BLAZER_ACCOUNTS_FILE` or `~/.blazer/accounts.json`.
 pub fn default_accounts_path() -> Option<PathBuf> {
     std::env::var_os("BLAZER_ACCOUNTS_FILE")
         .map(PathBuf::from)
-        .or_else(|| home_dir().map(|home| home.join(".blazer").join("accounts.json")))
+        .or_else(|| Some(crate::machine_guard::blazer_dir().join("accounts.json")))
 }
 
 impl AccountStore {

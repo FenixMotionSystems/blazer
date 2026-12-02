@@ -165,11 +165,22 @@ pub fn load_all_memory_files_with_options(
     extra_roots: &[MemoryRoot],
     claude_memory: bool,
 ) -> Vec<MemoryFileInfo> {
-    load_all_memory_files_from(anchor, home_dir().as_deref(), extra_roots, claude_memory)
+    load_all_memory_files_from(
+        anchor,
+        Some(&crate::machine_guard::blazer_dir()),
+        crate::env::home_dir().as_deref(),
+        extra_roots,
+        claude_memory,
+    )
 }
 
+/// `blazer_dir` is Blazer's own folder (`~/.blazer`, or the barrier's in a
+/// build under test); `home` is the person's, and it stays the real one: the
+/// only thing read through it is `~/.claude/CLAUDE.md`, which is Claude Code's
+/// file and not ours.
 fn load_all_memory_files_from(
     anchor: Option<&Path>,
+    blazer_dir: Option<&Path>,
     home: Option<&Path>,
     extra_roots: &[MemoryRoot],
     claude_memory: bool,
@@ -178,20 +189,20 @@ fn load_all_memory_files_from(
     let mut files = Vec::new();
     let mut seen = HashSet::new();
 
-    if let Some(home) = home {
-        let managed_rules = home.join(".blazer").join("rules");
+    if let Some(blazer_dir) = blazer_dir {
+        let managed_rules = blazer_dir.join("rules");
         push_markdown_dir(&mut files, &mut seen, &managed_rules, MemoryScope::Managed);
 
-        for candidate in [
-            home.join(".blazer").join("AGENTS.md"),
-            home.join(".blazer").join("CLAUDE.md"),
-        ] {
+        for candidate in [blazer_dir.join("AGENTS.md"), blazer_dir.join("CLAUDE.md")] {
             push_memory_file(&mut files, &mut seen, &candidate, MemoryScope::User);
         }
+    }
 
+    if let Some(home) = home {
         // Claude Code's user memory, read-only like every other candidate.
         // Same User scope: it is the same kind of user-level guidance, just
-        // authored for a different tool.
+        // authored for a different tool. This one keeps the person's real home
+        // on purpose: `~/.claude` is another tool's folder, never Blazer's.
         if claude_memory {
             push_memory_file(
                 &mut files,
@@ -428,7 +439,9 @@ fn expand_includes(
 
 fn resolve_include_path(include_target: &str, base_dir: &Path) -> PathBuf {
     if let Some(rest) = include_target.strip_prefix("~/") {
-        if let Some(home) = home_dir() {
+        // `~/` in an include names the person's own file, not Blazer's folder:
+        // the real home is the right answer even in a build under test.
+        if let Some(home) = crate::env::home_dir() {
             return home.join(rest);
         }
     }
@@ -452,12 +465,6 @@ fn find_project_root(anchor: Option<&Path>) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -492,7 +499,13 @@ mod tests {
         std::fs::write(project.join("CLAUDE.md"), "project").unwrap();
         std::fs::write(project.join(".blazer").join("AGENTS.md"), "local").unwrap();
 
-        let files = load_all_memory_files_from(Some(&project), Some(&home), &[], true);
+        let files = load_all_memory_files_from(
+            Some(&project),
+            Some(&home.join(".blazer")),
+            Some(&home),
+            &[],
+            true,
+        );
         let combined = files
             .iter()
             .map(|file| file.content.trim().to_string())
@@ -524,6 +537,7 @@ mod tests {
         let files = load_all_memory_files_from(
             Some(&project),
             None,
+            None,
             &[MemoryRoot {
                 path: notes.clone(),
                 scope: MemoryScope::Workspace,
@@ -554,7 +568,7 @@ mod tests {
             "x".repeat(INSTRUCTION_FILE_MAX_CHARS * 2),
         )
         .unwrap();
-        let files = load_all_memory_files_from(Some(&project), None, &[], true);
+        let files = load_all_memory_files_from(Some(&project), None, None, &[], true);
 
         let prompt = render_memory_prompt(files, &[]);
 
@@ -572,7 +586,7 @@ mod tests {
         std::fs::write(home.join(".claude").join("CLAUDE.md"), "claude-user-memory").unwrap();
 
         let paths = |claude_memory: bool| {
-            load_all_memory_files_from(Some(&project), Some(&home), &[], claude_memory)
+            load_all_memory_files_from(Some(&project), None, Some(&home), &[], claude_memory)
                 .iter()
                 .map(|file| (file.path.clone(), file.scope))
                 .collect::<Vec<_>>()

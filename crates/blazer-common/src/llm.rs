@@ -1219,12 +1219,6 @@ pub const DIRECT_PROVIDER_PRESETS: &[DirectProviderPreset] = &[
     },
 ];
 
-pub(crate) fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
 fn provider_catalog_paths(anchor: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
@@ -1235,9 +1229,10 @@ fn provider_catalog_paths(anchor: Option<&Path>) -> Vec<PathBuf> {
         paths.push(explicit);
     }
 
-    if let Some(home) = home_dir() {
-        paths.push(home.join(".blazer").join("providers.json"));
-    }
+    // The same folder the manager writes to: `writable_config_dir()`. It used to
+    // be `home_dir().join(".blazer")`, so a build under test read the person's
+    // `providers.json` while it wrote its own (02-12).
+    paths.push(crate::machine_guard::blazer_dir().join("providers.json"));
 
     if let Some(anchor) = anchor {
         let mut current = if anchor.is_dir() {
@@ -1266,10 +1261,7 @@ fn provider_catalog_paths(anchor: Option<&Path>) -> Vec<PathBuf> {
 /// `routes.json` — a file an old test left naming a provider that no longer
 /// exists, which made an unrelated vision test fail (02-12).
 fn writable_config_dir() -> Option<PathBuf> {
-    if crate::machine_guard::active() {
-        return Some(crate::machine_guard::temp_blazer_dir());
-    }
-    home_dir().map(|h| h.join(".blazer"))
+    Some(crate::machine_guard::blazer_dir())
 }
 
 /// The path the provider manager writes to: the explicit override if set,
@@ -9825,7 +9817,9 @@ mod config_path_barrier_tests {
             crate::machine_guard::active(),
             "this crate's own tests are a test build"
         );
-        let real = home_dir().expect("a home directory").join(".blazer");
+        let real = crate::env::home_dir()
+            .expect("a home directory")
+            .join(".blazer");
         for (name, path) in writable_config_paths() {
             assert!(
                 !path.starts_with(&real),

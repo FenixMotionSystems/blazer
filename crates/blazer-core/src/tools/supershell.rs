@@ -261,9 +261,7 @@ fn owned_shell(
 
 /// Generate log path for a new shell: ~/.blazer/supershell/{id}.log
 fn supershell_log_path(id: &str) -> anyhow::Result<PathBuf> {
-    let home =
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
-    let dir = home.join(".blazer").join("supershell");
+    let dir = blazer_common::machine_guard::scratch_dir("supershell");
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join(format!("{}.log", id)))
 }
@@ -326,6 +324,13 @@ pub async fn spawn_supershell_in_dir(
     };
     if let Some(cwd) = cwd {
         cmd.cwd(cwd);
+    }
+    // A build under test owns no place in the person's history: the shell
+    // listed `~/.bash_history` on every run of the suite (lote 37). A normal
+    // build keeps the real one, which is the point of a shell the person uses.
+    if blazer_common::machine_guard::active() {
+        let history = log_path.with_file_name(format!("{id}.history"));
+        cmd.env("HISTFILE", history);
     }
     let child = pair.slave.spawn_command(cmd)?;
     // Drop slave end — shell now owns it

@@ -1883,18 +1883,7 @@ pub fn workspace_id_from_path(path: &Path) -> String {
 /// one, which wins over the barrier. See
 /// [`blazer_common::machine_guard`].
 pub fn blazer_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("BLAZER_HOME") {
-        let dir = dir.trim();
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    if blazer_common::machine_guard::active() {
-        return blazer_common::machine_guard::temp_blazer_dir();
-    }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".blazer")
+    blazer_common::machine_guard::blazer_dir()
 }
 
 /// The session a sub-agent was launched from, read from
@@ -4295,6 +4284,52 @@ mod blazer_dir_tests {
     fn a_pinned_blazer_home_still_wins_over_the_barrier() {
         let guard = blazer_home_guard();
         assert_eq!(blazer_dir(), guard.path());
+    }
+
+    /// Every file of Blazer's own that this crate keeps under the person's home
+    /// answers inside `blazer_dir()`, which in a build under test is the
+    /// barrier's. The list is the guard: a path built with
+    /// `home_dir().join(".blazer")` instead lands in the real `~/.blazer`, and
+    /// the person's own files are what the suite then reads and writes.
+    #[test]
+    fn a_test_build_keeps_every_personal_file_out_of_the_real_blazer_dir() {
+        let paths = without_blazer_home(|| {
+            let mut paths = vec![("blazer_dir", blazer_dir())];
+            paths.push(("tool_outputs", crate::tool_output_log::output_dir("guard")));
+            if let Ok(memory) = crate::tools::memory::resolve_scope_dir("user", None) {
+                paths.push(("memory", memory));
+            }
+            paths
+        });
+        let here = blazer_dir();
+        let real = dirs::home_dir()
+            .expect("a home directory")
+            .join(".blazer");
+        // The barrier's own place is under the system temp directory, so this
+        // is not the person's folder whatever `HOME` says right now.
+        assert!(
+            here.starts_with(std::env::temp_dir()),
+            "the suite must not write the real ~/.blazer: {here:?}"
+        );
+        for (name, path) in paths {
+            assert!(
+                path.starts_with(&here),
+                "{name}: {path:?} is not under {here:?}"
+            );
+        }
+
+        // The scratch folder a running command keeps its log in is the one
+        // that does not follow `blazer_dir()` under test (see
+        // `machine_guard::scratch_dir`), and it is the barrier's all the same.
+        let scratch = blazer_common::machine_guard::scratch_dir("tmp");
+        assert!(
+            scratch.starts_with(std::env::temp_dir()),
+            "the scratch folder is the barrier's: {scratch:?}"
+        );
+        assert!(
+            !scratch.starts_with(&real),
+            "the scratch folder is never the person's: {scratch:?}"
+        );
     }
 }
 

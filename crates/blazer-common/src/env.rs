@@ -31,9 +31,9 @@ pub fn load_dotenv_for_path(anchor: Option<&Path>) {
         candidates.push(dir.join(".env"));
     }
 
-    if let Some(home) = home_dir() {
-        candidates.push(home.join(".blazer").join("blazer.env"));
-    }
+    // Blazer's own file, so it follows `blazer_dir()`: a build under test reads
+    // the barrier's (absent) copy, never the person's environment.
+    candidates.push(crate::machine_guard::blazer_dir().join("blazer.env"));
 
     for candidate in candidates {
         if candidate.is_file() {

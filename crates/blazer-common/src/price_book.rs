@@ -88,10 +88,7 @@ pub fn default_path() -> Option<PathBuf> {
             return Some(PathBuf::from(path));
         }
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()?;
-    Some(PathBuf::from(home).join(".blazer").join("prices.json"))
+    Some(crate::machine_guard::blazer_dir().join("prices.json"))
 }
 
 /// The recorded price of `(provider, model)`, reading the default file.

@@ -48,12 +48,6 @@ pub struct AuthStore {
     pub namespaces: BTreeMap<String, BTreeMap<String, StoredCredential>>,
 }
 
-pub(crate) fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
 fn normalize_scope(value: &str) -> Option<String> {
     let normalized = value.trim().to_lowercase();
     (!normalized.is_empty()).then_some(normalized)
@@ -72,7 +66,7 @@ pub fn auth_store_path() -> Option<PathBuf> {
 fn default_auth_store_path() -> Option<PathBuf> {
     std::env::var_os("BLAZER_AUTH_FILE")
         .map(PathBuf::from)
-        .or_else(|| home_dir().map(|home| home.join(".blazer").join("auth.json")))
+        .or_else(|| Some(crate::machine_guard::blazer_dir().join("auth.json")))
 }
 
 /// Write `contents` to `path` securely: create a sibling temp file with mode
@@ -544,7 +538,7 @@ pub(crate) mod tests {
             std::env::remove_var("BLAZER_AUTH_FILE");
         }
 
-        let default = home_dir().map(|home| home.join(".blazer").join("auth.json"));
+        let default = Some(crate::machine_guard::blazer_dir().join("auth.json"));
         assert_eq!(
             default_auth_store_path(),
             default,

@@ -335,10 +335,7 @@ pub fn default_dir() -> Option<PathBuf> {
             return Some(PathBuf::from(dir));
         }
     }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()?;
-    Some(PathBuf::from(home).join(".blazer").join("ledger"))
+    Some(crate::machine_guard::blazer_dir().join("ledger"))
 }
 
 /// Where a `blazer-server` keeps its book. Same rules as [`default_dir`]: the

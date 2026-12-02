@@ -110,8 +110,7 @@ impl FalSchemaReader {
         super::catalog::GenerationCatalog::home_path()
             .map(|path| super::import::schemas_dir(&path))
             .unwrap_or_else(|| {
-                let home = crate::llm::home_dir().unwrap_or_else(|| PathBuf::from("."));
-                home.join(".blazer").join("generation-schemas")
+                crate::machine_guard::blazer_dir().join("generation-schemas")
             })
     }
 

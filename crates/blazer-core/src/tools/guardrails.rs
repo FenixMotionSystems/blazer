@@ -32,6 +32,11 @@ impl GuardContext {
     /// Build from the agent's workspace directory, the process HOME, and the
     /// nearest enclosing git repository.
     pub fn for_workspace(workspace_root: Option<&Path>) -> Self {
+        // The person's real home on purpose, and not `blazer_dir()`: what these
+        // guardrails protect is their own files (`~/.ssh`, their home folder,
+        // another tool's config), which a build under test may perfectly well
+        // be asked to classify. Nothing here writes anything.
+        //
         // Windows has no HOME: the user's profile lives in USERPROFILE. Without
         // this fallback `~/.ssh` and `C:\Users\tú` were unprotected there.
         let home = std::env::var_os("HOME")
@@ -662,7 +667,21 @@ fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Optio
     // The classifier's `Forbidden` row, in one place for both systems:
     // `rm -rf /`, `Remove-Item -Recurse $env:USERPROFILE`, `rd /s /q C:\`,
     // `Format-Volume`, `bcdedit`, `reg delete HKLM`…
-    if let Some(reason) = crate::tools::bash_classifier::forbidden_command_reason(command) {
+    // The classifier gets the home this guardrails pass was built with, not the
+    // process's own: `$env:USERPROFILE` and `~` must name the same folder on
+    // both halves of the question, and a test that classifies against its own
+    // home must not depend on whose machine runs it. Workspace and cwd stay
+    // out of it on purpose — this row is about places that are protected
+    // whatever the project is (`/`, a user's home, a disk), and the workspace
+    // root has its own checks below.
+    let classifier = crate::tools::bash_classifier::RiskContext {
+        workspace_root: None,
+        cwd: None,
+        home: ctx.home.clone(),
+    };
+    if let Some(reason) =
+        crate::tools::bash_classifier::forbidden_command_reason(command, &classifier)
+    {
         return Some(reason);
     }
     // Any word of the command that points at the credential store.

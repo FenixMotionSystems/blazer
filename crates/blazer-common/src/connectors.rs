@@ -120,7 +120,7 @@ impl ConnectorsConfig {
         if let Some(path) = std::env::var_os("BLAZER_CONNECTORS_FILE").filter(|p| !p.is_empty()) {
             return Some(std::path::PathBuf::from(path));
         }
-        crate::env::home_dir().map(|home| home.join(".blazer").join("connectors.json"))
+        Some(crate::machine_guard::blazer_dir().join("connectors.json"))
     }
 
     /// The switches in `path`; all off when there is no file or it does not parse.
@@ -337,19 +337,18 @@ mod tests {
         );
     }
 
-    /// Windows has no `HOME`; the person's folder is `USERPROFILE`, and
-    /// `/extras` could not save `connectors.json` without asking it (2026-11-23).
+    /// The switches are kept where `blazer_dir()` says, and nowhere else: the
+    /// path used to be built here with `home_dir().join(".blazer")`, which in a
+    /// build under test was the person's file. The Windows answer (`HOME`
+    /// unset, the folder in `USERPROFILE`) is `env::home_dir()`'s, and that is
+    /// where it is tested (`userprofile_answers_when_there_is_no_home`):
+    /// the switches no longer resolve a home of their own.
     #[test]
-    fn the_switches_are_kept_in_the_windows_profile_when_home_is_unset() {
+    fn the_switches_are_kept_where_blazer_dir_says() {
         let _lock = crate::env::test_env::home_lock();
-        let profile = std::env::temp_dir().join(format!(
-            "blazer-connectors-userprofile-{}",
-            std::process::id()
-        ));
-        let _guard = crate::env::test_env::HomeGuard::with_userprofile(&profile);
         assert_eq!(
             ConnectorsConfig::home_path(),
-            Some(profile.join(".blazer").join("connectors.json"))
+            Some(crate::machine_guard::blazer_dir().join("connectors.json"))
         );
     }
 }

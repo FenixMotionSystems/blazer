@@ -71,7 +71,7 @@ impl PermissionRules {
         if let Some(path) = std::env::var_os("BLAZER_PERMISSIONS_FILE").filter(|p| !p.is_empty()) {
             return Some(PathBuf::from(path));
         }
-        crate::env::home_dir().map(|home| home.join(".blazer").join("permissions.json"))
+        Some(crate::machine_guard::blazer_dir().join("permissions.json"))
     }
 
     /// `<repo root>/.blazer/permissions.json` for the repo holding `workspace`

@@ -48,6 +48,10 @@ fn bundled_skills_base() -> Option<PathBuf> {
 /// when set — Claude Code itself honors that override). `None` when there is
 /// no home or the dir does not exist. Everything under this dir is treated as
 /// READ-ONLY: blazer imports Claude skills/memory but never writes here.
+///
+/// Another tool's folder, so it keeps the person's real home: `blazer_dir()`
+/// would point it at the barrier and a test would lose the import it is
+/// checking.
 fn claude_skills_base() -> Option<PathBuf> {
     let base = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|value| !value.is_empty())
@@ -73,6 +77,9 @@ fn external_skill_bases(manifest: Option<&str>, claude_code_skills: bool) -> Vec
             bases.push(root.join(".claude"));
         }
     }
+    // `~/.agents` is the cross-tool convention folder (Claude Code, Codex,
+    // opencode), not Blazer's: it stays on the person's real home even in a
+    // build under test, and it is only ever read.
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         bases.push(PathBuf::from(home).join(".agents"));
     }

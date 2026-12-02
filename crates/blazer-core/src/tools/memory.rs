@@ -206,13 +206,7 @@ fn project_memory_dir(
 /// for `AGENTS.md`/`CLAUDE.md` directly; it never calls this function.
 fn local_scope_dir(scope: &str, project_root: Option<&Path>) -> Result<PathBuf> {
     match scope {
-        "user" => {
-            let home = std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(PathBuf::from)
-                .ok_or_else(|| anyhow::anyhow!("user memory dir not available: HOME unset"))?;
-            Ok(home.join(".blazer"))
-        }
+        "user" => Ok(crate::blazer_dir()),
         "local" => project_root
             .map(|root| root.join(".blazer"))
             .ok_or_else(|| anyhow::anyhow!("local memory dir not available: no project_root")),
@@ -1049,7 +1043,9 @@ mod tests {
 
     #[tokio::test]
     async fn memory_save_writes_to_user_scope() {
-        let home = crate::test_support::home_guard();
+        // The user scope is `blazer_dir()`, so this test pins that and not
+        // `HOME` (which only other tools' folders follow).
+        let home = crate::test_support::blazer_home_guard();
         let fake_home = home.path().to_path_buf();
         fs::create_dir_all(&fake_home).unwrap();
 
@@ -1062,13 +1058,13 @@ mod tests {
         let result = memory_save(&args, Some(&manifest)).await;
 
         let msg = result.expect("memory_save user should succeed");
-        let written = fake_home.join(".blazer").join("prefs.md");
+        let written = fake_home.join("prefs.md");
         assert!(written.is_file(), "expected file at {}", written.display());
         let body = fs::read_to_string(&written).unwrap();
         assert!(body.contains("Likes Rust"));
         assert!(msg.contains("[user]"));
 
-        let index = fs::read_to_string(fake_home.join(".blazer").join("MEMORY.md")).unwrap();
+        let index = fs::read_to_string(fake_home.join("MEMORY.md")).unwrap();
         assert!(index.contains("prefs.md"));
         assert!(index.contains("User Prefs"));
     }
