@@ -8317,6 +8317,62 @@ mod tests {
         );
     }
 
+    /// Javiju, 30-11: «Agentes del MCP: no en la web. Locales, efímeros, con el
+    /// control remoto apagado». The remote control is a TUI channel — one
+    /// owner socket that announces a session to the server, which then lists
+    /// it as remote — and the MCP host never had it: no `/remote` order, no
+    /// `RemoteLink`, and its own protocol (`agent_bus.rs`) has no order to
+    /// change a session's mode or take a snapshot, which is what offering one
+    /// would need. This pins that shut: a host agent started the way the MCP
+    /// starts them may talk to the relay (a model request) and must not open
+    /// the remote control's socket behind the person's back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_agent_is_never_announced_to_the_server() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("token-de-la-tui", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+        store_server_token("token-de-la-tui");
+
+        let host = host_with(dir.path());
+        let mut spec = server_spec(dir.path(), "di algo");
+        spec.origin = "mcp".into();
+        let (name, _, _) = host.start(spec).expect("the MCP agent starts");
+        host.wait_stop(&[name.clone()], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+
+        let paths: Vec<String> = relay
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.path.clone())
+            .collect();
+        // Not an empty list: the agent really talked to the server (its model
+        // request went through the relay), so the check below is over traffic.
+        assert!(
+            paths.iter().any(|path| path.starts_with("/v1/chat/completions")),
+            "the server-mode agent reached the relay: {paths:?}"
+        );
+        assert!(
+            paths.iter().all(|path| !path.starts_with("/ws/remote")),
+            "a host agent opened the remote control's socket: {paths:?}"
+        );
+
+        // And it does not wear the marker the server paints remote sessions
+        // with: an MCP agent is nobody's remote session.
+        let (summary, _) = host
+            .show(&name, None)
+            .expect("the agent is still on record after it stopped");
+        assert_eq!(summary.origin, "mcp");
+        assert_ne!(
+            summary.origin,
+            blazer_common::remote_session::REMOTE_ORIGIN,
+            "the remote marker belongs to a TUI session offered to the server"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_server_mode_request_names_the_provider_and_model_it_is_addressed_to() {
         // `blazer run --provider X --model Y` used to lose the provider: the
