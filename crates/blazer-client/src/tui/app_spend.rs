@@ -790,6 +790,10 @@ mod tests {
     #[test]
     fn with_no_ledger_running_it_says_so() {
         let _switch = LEDGER_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        // The host's ledger test takes the shared lock, not this one: hold both,
+        // or this `deactivate` can switch the book off under that test's agent
+        // (seen 02-12: its line never landed).
+        let _book = blazer_common::ledger::activation_lock().blocking_lock();
         ledger::deactivate();
         let message = app_in_session("sess").spend_command(&[]);
         assert!(!message.is_empty());

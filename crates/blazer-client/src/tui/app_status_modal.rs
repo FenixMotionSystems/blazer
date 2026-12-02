@@ -944,6 +944,8 @@ mod tests {
         let _switch = super::super::app_spend::LEDGER_SWITCH
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // The host's ledger test takes the shared lock, not this one: hold both.
+        let _book = blazer_common::ledger::activation_lock().blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::default();
         let sid = app.active_session_id.clone().unwrap();
