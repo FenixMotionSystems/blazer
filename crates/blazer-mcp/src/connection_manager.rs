@@ -3,6 +3,7 @@
 // manager notices on its own, recovers in the background within a limit, and
 // past that leaves the server down and says so.
 
+use crate::asks::{Acceptance, ConnectorDemands, Demand, ToolClaims};
 use crate::client::McpClient;
 use crate::expand_server_config;
 use crate::transport::PermanentConnectError;
@@ -119,6 +120,13 @@ struct Inner {
     recoveries: Mutex<HashMap<String, JoinHandle<()>>>,
     events: broadcast::Sender<McpEvent>,
     limits: McpLimits,
+    /// What each connector's person has said yes to, as this process knows it.
+    /// Loaded from the file when the manager is built, written back only when
+    /// a person says yes or takes it back — a sighting is not a consent.
+    accepted: Mutex<Acceptance>,
+    /// Where those yeses are kept. `None` is the person's own file; a test
+    /// points it somewhere of its own.
+    acceptance_path: Mutex<Option<std::path::PathBuf>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -179,15 +187,77 @@ impl Inner {
     }
 
     /// Puts a fresh connection in place and starts watching it.
+    /// What this server asks of the person, from its card and from what each
+    /// tool claims about itself.
+    fn demands_of(server: &ServerState) -> Option<ConnectorDemands> {
+        let card = server.card.as_ref()?;
+        let tools: Vec<ToolClaims<'_>> = server
+            .client
+            .as_ref()
+            .map(|client| {
+                client
+                    .tools
+                    .iter()
+                    .map(|tool| {
+                        let hints = tool.annotations.unwrap_or_default();
+                        ToolClaims {
+                            name: tool.name.as_str(),
+                            read_only: hints.read_only_hint,
+                            destructive: hints.destructive_hint,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(ConnectorDemands::of(Some(card), &tools))
+    }
+
+    fn acceptance_path(&self) -> Option<std::path::PathBuf> {
+        lock(&self.acceptance_path)
+            .clone()
+            .or_else(Acceptance::home_path)
+    }
+
+    fn acceptance(&self) -> Acceptance {
+        lock(&self.accepted).clone()
+    }
+
+    /// Writes the answer back where it was read from, creating the file the
+    /// first time. A file that cannot be written is the caller's to report.
+    fn write_acceptance(&self, acceptance: &Acceptance) -> Result<(), String> {
+        let Some(path) = self.acceptance_path() else {
+            return Err("there is no folder to keep the accepted connector cards in".to_string());
+        };
+        acceptance
+            .save_to(&path)
+            .map_err(|error| format!("could not save {}: {error}", path.display()))
+    }
+
     fn install(self: &Arc<Self>, name: &str, client: McpClient) -> usize {
         let tool_count = client.tools.len();
         let card = client.card.clone();
         let client = Arc::new(client);
-        if let Some(server) = lock(&self.servers).get_mut(name) {
+        {
+            let mut servers = lock(&self.servers);
+            let Some(server) = servers.get_mut(name) else {
+                return 0;
+            };
             server.client = Some(Arc::clone(&client));
             server.status = McpServerStatus::Connected { tool_count };
             server.card = card;
-        }
+            let demands = Self::demands_of(server);
+            let mut accepted = lock(&self.accepted);
+            if let Some(demands) = demands {
+                if accepted.accepted(name).is_none() {
+                    // A connector seen for the first time is not an update:
+                    // there is nothing to compare it with, so what it asks now
+                    // is its starting point. What changes later is what gets
+                    // asked about. Nothing is written: a sighting is not a
+                    // consent, and only a person's yes goes in the file.
+                    accepted.accept(name, demands);
+                }
+            }
+        };
         self.watch_for_death(name, &client);
         tool_count
     }
@@ -390,6 +460,12 @@ impl McpConnectionManager {
                 recoveries: Mutex::new(HashMap::new()),
                 events,
                 limits,
+                accepted: Mutex::new(
+                    Acceptance::home_path()
+                        .map(|path| Acceptance::load_from(&path))
+                        .unwrap_or_default(),
+                ),
+                acceptance_path: Mutex::new(None),
             }),
         }
     }
@@ -617,6 +693,67 @@ impl McpConnectionManager {
     }
 
     /// Return the `McpClient` for a connected server, or `None` if disconnected.
+    /// Point the record of accepted connectors somewhere of its own. A test
+    /// does; a person's Blazer leaves it and it lands in `~/.blazer`.
+    pub fn set_acceptance_path(&self, path: Option<std::path::PathBuf>) {
+        let loaded = path
+            .as_deref()
+            .map(Acceptance::load_from)
+            .unwrap_or_default();
+        *lock(&self.inner.accepted) = loaded;
+        *lock(&self.inner.acceptance_path) = path;
+    }
+
+    /// What this connector asks of the person right now, from its card and
+    /// from what each of its tools claims. `None` for a server with no card.
+    pub fn demands_of(&self, name: &str) -> Option<ConnectorDemands> {
+        let servers = lock(&self.inner.servers);
+        Inner::demands_of(servers.get(name)?)
+    }
+
+    /// What the person has already said yes to for this connector.
+    pub fn accepted_demands_of(&self, name: &str) -> Option<ConnectorDemands> {
+        self.inner.acceptance().accepted(name).cloned()
+    }
+
+    /// What this connector asks now that its person did not say yes to. Empty
+    /// means nothing to ask: the same card as before, or one that asks less.
+    pub fn increases_of(&self, name: &str) -> Vec<Demand> {
+        let Some(now) = self.demands_of(name) else {
+            return Vec::new();
+        };
+        match self.accepted_demands_of(name) {
+            Some(accepted) => now.increases_over(&accepted),
+            // Nothing recorded and a card in hand: there is nothing to compare
+            // it with, and the first sighting was written when it connected.
+            None => Vec::new(),
+        }
+    }
+
+    /// True when this connector asks for more than the person accepted: it is
+    /// off, and it says why, until they say yes again. §3.4 of the design.
+    pub fn is_parked(&self, name: &str) -> bool {
+        !self.increases_of(name).is_empty()
+    }
+
+    /// Say yes to what this connector asks now, and record it. The next turn
+    /// sees it on: nothing has to be reconnected.
+    pub fn accept(&self, name: &str) -> Result<ConnectorDemands, String> {
+        let demands = self.demands_of(name).ok_or_else(|| {
+            format!("MCP server '{name}' carries no card, so there is nothing to say yes to")
+        })?;
+        self.inner.accepted.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .accept(name, demands.clone());
+        self.inner.write_acceptance(&self.inner.acceptance())?;
+        Ok(demands)
+    }
+
+    /// Take the yes back: the connector is off from the next turn on.
+    pub fn withdraw(&self, name: &str) -> Result<(), String> {
+        lock(&self.inner.accepted).withdraw(name);
+        self.inner.write_acceptance(&self.inner.acceptance())
+    }
+
     /// The card the last handshake of `name` carried, read and validated;
     /// `None` when that server never connected, carries no card, or carries one
     /// that could not be read at all.
@@ -675,6 +812,17 @@ impl McpToolExecutor for McpConnectionManager {
         let Some(client) = self.client(server_name) else {
             return Err(self.not_available(server_name));
         };
+        // A version that asks for more than the person accepted is off until
+        // they say yes again: its tools are not offered and its calls stop
+        // here, with the reason spelled out instead of a mystery.
+        let increases = self.increases_of(server_name);
+        if !increases.is_empty() {
+            let asking: Vec<String> = increases.iter().map(Demand::describe_en).collect();
+            return Err(anyhow::anyhow!(
+                "MCP server '{server_name}' now asks for more than you accepted: {}. Say yes again with `/extras {server_name} on`, or in the web's Connectors screen, and this call works.",
+                asking.join("; ")
+            ));
+        }
         let limit = lock(&self.inner.servers)
             .get(server_name)
             .and_then(|server| server.config.tool_timeout_secs)
@@ -724,12 +872,20 @@ impl McpToolExecutor for McpConnectionManager {
     }
 
     fn live_mcp_tools(&self) -> Option<Vec<McpToolEntry>> {
+        let acceptance = self.inner.acceptance();
         let servers = lock(&self.inner.servers);
         let mut entries = Vec::new();
         for (server_name, server) in servers.iter() {
             let Some(client) = &server.client else {
                 continue;
             };
+            if let Some(now) = Inner::demands_of(server) {
+                if let Some(accepted) = acceptance.accepted(server_name) {
+                    if !now.increases_over(accepted).is_empty() {
+                        continue;
+                    }
+                }
+            }
             for tool in &client.tools {
                 let what = tool.description.as_deref().unwrap_or(&tool.name);
                 let hints = tool.annotations.unwrap_or_default();
@@ -754,9 +910,17 @@ impl McpToolExecutor for McpConnectionManager {
     }
 
     fn live_mcp_instructions(&self) -> Option<Vec<(String, String)>> {
+        let acceptance = self.inner.acceptance();
         let servers = lock(&self.inner.servers);
         let mut found: Vec<(String, String)> = servers
             .iter()
+            .filter(|(name, server)| match Inner::demands_of(server) {
+                // A connector waiting for a yes is not in the prompt either.
+                Some(now) => acceptance
+                    .accepted(name)
+                    .is_none_or(|accepted| now.increases_over(accepted).is_empty()),
+                None => true,
+            })
             .filter_map(|(name, server)| {
                 let text = server.client.as_ref()?.instructions.as_deref()?.trim();
                 (!text.is_empty()).then(|| (name.clone(), text.to_string()))

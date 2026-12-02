@@ -1805,6 +1805,10 @@ async fn main() -> Result<()> {
             axum::routing::put(connectors_handlers::set_connector_handler),
         )
         .route(
+            "/api/connectors/mcp/{name}",
+            axum::routing::put(connectors_handlers::set_mcp_connector_handler),
+        )
+        .route(
             "/api/permissions",
             get(permissions_handlers::get_permissions_handler)
                 .post(permissions_handlers::add_rule_handler)

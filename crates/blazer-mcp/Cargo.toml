@@ -34,6 +34,7 @@ getrandom = "0.4.3"
 # `blazer_common::machine_guard`; a normal build leaves the feature off.
 blazer-common = { path = "../blazer-common", features = ["test-barrier"] }
 axum.workspace = true
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

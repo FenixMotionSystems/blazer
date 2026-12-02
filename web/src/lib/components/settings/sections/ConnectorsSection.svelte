@@ -1,6 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
+  import {
+    askLines,
+    connectorHeading,
+    increaseLines,
+    jailWarning,
+    stateLabel,
+    type McpConnector,
+  } from '$lib/connectorCard';
   import { app } from '$lib/stores/app.svelte';
   import { effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 
@@ -16,6 +24,10 @@
   const copy = $derived(copyFor(app.locale));
 
   let connectors = $state<Connector[]>([]);
+  /// The MCP servers that carry a card, with what they ask (§3.4 of the
+  /// design). Nothing is connected here: the server reads what each one said
+  /// in its handshake.
+  let mcpConnectors = $state<McpConnector[]>([]);
   let loading = $state(true);
   let loadError = $state<string | null>(null);
   let busyId = $state<string | null>(null);
@@ -35,8 +47,10 @@
       if (!res.ok) throw new Error(await errorFrom(res));
       const data = await res.json();
       connectors = Array.isArray(data?.connectors) ? data.connectors : [];
+      mcpConnectors = Array.isArray(data?.mcp) ? data.mcp : [];
     } catch (e) {
       connectors = [];
+      mcpConnectors = [];
       loadError = e instanceof Error ? e.message : String(e);
     } finally {
       loading = false;
@@ -68,6 +82,37 @@
       busyId = null;
       const current = connectors.find((c) => c.id === connector.id);
       el.checked = current ? current.enabled : connector.enabled;
+    }
+  }
+
+  /** The yes to what an MCP connector asks, or taking it back. The answer is
+   *  the new list, so the mark and the lines move together. */
+  async function toggleMcp(connector: McpConnector, el: HTMLInputElement) {
+    const next = el.checked;
+    busyId = connector.name;
+    rowErrors = { ...rowErrors, [connector.name]: '' };
+    try {
+      const res = await serverFetch(
+        `${effectiveServerUrl()}/api/connectors/mcp/${encodeURIComponent(connector.name)}`,
+        {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ accepted: next }),
+        },
+      );
+      if (!res.ok) throw new Error(await errorFrom(res));
+      const data = await res.json();
+      if (Array.isArray(data?.mcp)) mcpConnectors = data.mcp;
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      rowErrors = {
+        ...rowErrors,
+        [connector.name]: `${copy.connectorsMcpSaveError}: ${detail}`,
+      };
+    } finally {
+      busyId = null;
+      const current = mcpConnectors.find((c) => c.name === connector.name);
+      el.checked = current ? !current.parked : !connector.parked;
     }
   }
 
@@ -123,6 +168,55 @@
         </li>
       {/each}
     </ul>
+  {/if}
+
+  <div class="card-label" style="margin-top:14px">{copy.connectorsMcpTitle}</div>
+  <p class="hint-box" style="margin:0">{copy.connectorsMcpIntro}</p>
+  {#if mcpConnectors.length === 0}
+    <div class="hint-box" style="font-style:italic;color:var(--text-3)">{copy.connectorsMcpEmpty}</div>
+  {:else}
+    <ul class="cx-list">
+      {#each mcpConnectors as connector (connector.name)}
+        <li class="cx-row">
+          <div class="cx-main">
+            <div class="cx-name">{connectorHeading(connector, app.locale)}</div>
+            <div class="cx-desc">{connector.id ?? connector.name} · {stateLabel(connector, copy as Record<string, string>)}</div>
+            {#each askLines(connector, copy as Record<string, string>) as line}
+              <div class="cx-tools">{line}</div>
+            {/each}
+            {#each increaseLines(connector, copy as Record<string, string>) as line}
+              <div class="cx-error">{line}</div>
+            {/each}
+            {#if rowErrors[connector.name]}
+              <div class="cx-error">{rowErrors[connector.name]}</div>
+            {/if}
+          </div>
+          <label class="cx-switch" class:busy={busyId === connector.name}>
+            <!-- Same rule as the connectors above: named after what it
+                 switches, and kept out of every password manager. -->
+            <input
+              type="checkbox"
+              name={`connector-mcp-${connector.name}`}
+              role="switch"
+              aria-label={connectorHeading(connector, app.locale)}
+              autocomplete="off"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              data-protonpass-ignore="true"
+              checked={!connector.parked}
+              disabled={busyId !== null}
+              onchange={(e) => toggleMcp(connector, e.currentTarget)}
+            />
+          </label>
+        </li>
+      {/each}
+    </ul>
+    {#if jailWarning(mcpConnectors, copy as Record<string, string>)}
+      <div class="hint-box" style="color:var(--text-3)">
+        {jailWarning(mcpConnectors, copy as Record<string, string>)}
+      </div>
+    {/if}
   {/if}
 </section>
 
