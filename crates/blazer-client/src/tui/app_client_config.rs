@@ -164,6 +164,7 @@ impl App {
                 workloads: None,
                 remote: None,
                 deck: None,
+                agent_limits: None,
             }
         };
         Ok((path.to_path_buf(), config))
@@ -434,6 +435,30 @@ mod skills_switch_tests {
         assert_eq!(ui.skills_enabled, Some(false));
         assert_eq!(ui.lang.as_deref(), Some("es"));
         assert!(ui.extra.contains_key("mouse"), "unknown keys must survive");
+    }
+}
+
+/// Lote 30: `[agent_limits]` is read by the agent host, not by this process,
+/// but the writer re-serialises the whole file. A table this struct does not
+/// carry would be dropped the next time somebody changes a setting, and the
+/// daemon would start again with no ceilings at all.
+#[cfg(test)]
+mod agent_limits_tests {
+    use super::*;
+
+    #[test]
+    fn a_round_trip_keeps_the_agent_limits_table() {
+        let config: BlazerClientToml =
+            toml::from_str("[agent_limits]\nlocal = 1\nmistral = 2\n").expect("client toml");
+        let rendered = toml::to_string_pretty(&config).unwrap();
+        assert!(
+            rendered.contains("[agent_limits]"),
+            "the TUI must not drop the table when it saves: {rendered}"
+        );
+        let reparsed: BlazerClientToml = toml::from_str(&rendered).unwrap();
+        let limits = reparsed.agent_limits.expect("the table survives");
+        assert_eq!(limits.get("local"), Some(&1));
+        assert_eq!(limits.get("mistral"), Some(&2));
     }
 }
 

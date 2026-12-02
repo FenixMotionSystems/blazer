@@ -135,6 +135,73 @@ async fn probe_local_slots(base_url: &str) -> LocalSlots {
     }
 }
 
+/// The ceilings of this machine, from the two places it can write them: the
+/// environment and `[agent_limits]` in the client config.
+///
+/// The environment wins for a provider both name — it is the one that can be
+/// set for a single run — and the file supplies the rest. Neither is required:
+/// two empty sources mean no ceiling, exactly as before lote 27.
+pub fn provider_limits_from_sources(
+    env: BTreeMap<String, usize>,
+    file: BTreeMap<String, usize>,
+) -> BTreeMap<String, usize> {
+    let mut limits = file;
+    limits.extend(env);
+    limits
+}
+
+/// `[agent_limits]` from the config the launcher reads: the project's own
+/// `blazer-client.toml` first, then the person's `~/.blazer/client.toml` and
+/// the older `~/.blazer/config.toml`. The first file that names a provider
+/// keeps it, the same rule `[agents.*]` profiles follow.
+///
+/// A file nobody can parse is skipped instead of taking the daemon down: a
+/// typo in one table must not cost the host its other settings.
+pub fn agent_limits_from_config(cwd: Option<&Path>) -> BTreeMap<String, usize> {
+    let mut limits = BTreeMap::new();
+    for path in client_config_candidates(cwd) {
+        let Some(config) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| toml::from_str::<ClientToml>(&text).ok())
+        else {
+            continue;
+        };
+        for (provider, limit) in config.agent_limits.unwrap_or_default() {
+            if !provider.trim().is_empty() && limit > 0 {
+                limits.entry(provider.trim().to_string()).or_insert(limit);
+            }
+        }
+    }
+    limits
+}
+
+/// The files `[agent_limits]` may live in, in the order the rest of the host
+/// config is read. `find_client_config_path` answers the first two; the third
+/// is the name the TUI falls back to for the same settings.
+fn client_config_candidates(cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = cwd.and_then(find_client_config_path) {
+        paths.push(path);
+    }
+    if let Some(home) = dirs::home_dir() {
+        for name in ["client.toml", "config.toml"] {
+            let path = home.join(".blazer").join(name);
+            if path.exists() && !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+/// The ceilings `agents serve` starts with.
+pub fn provider_limits_for_daemon() -> BTreeMap<String, usize> {
+    provider_limits_from_sources(
+        provider_limits_from_env(),
+        agent_limits_from_config(std::env::current_dir().ok().as_deref()),
+    )
+}
+
 const TRACE_LIMIT: usize = 5_000;
 /// How many trace lines a record keeps for `show` after a restart. The file is
 /// rewritten on every state change, so it holds the tail, not the whole run:
@@ -753,6 +820,11 @@ struct ClientToml {
     ui: Option<UiToml>,
     /// `[notify] desktop = false` turns the agent-stop notices off.
     notify: Option<NotifyToml>,
+    /// `[agent_limits] local = 1, mistral = 2`: how many agents of one
+    /// provider may run at once. Absent means what the environment says, and
+    /// with neither, no ceiling.
+    #[serde(default)]
+    agent_limits: Option<BTreeMap<String, usize>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1750,8 +1822,8 @@ impl Host {
     }
 
     /// Learn a local provider's ceiling from its own `/props`, unless the
-    /// machine already set one by hand: the environment (and, later, the
-    /// file) is the boss, never the probe.
+    /// machine already set one by hand: the environment and `[agent_limits]`
+    /// in the client config are the boss, never the probe.
     ///
     /// One question per provider per daemon. A llama.cpp that is down must not
     /// cost every start its five seconds, and its answer cannot improve by
@@ -8870,6 +8942,92 @@ mod tests {
         assert!(provider_limits_from_str("local").is_empty());
         assert!(provider_limits_from_str("local=0").is_empty());
         assert!(provider_limits_from_str("=3,otro=x").is_empty());
+    }
+
+    /// Lote 30: the ceiling could only be typed in an environment variable.
+    /// It also lives in the client config, `[agent_limits]`, and the variable
+    /// wins for a provider both name — it is the one a single run can set.
+    #[test]
+    fn the_agent_limits_of_the_environment_and_the_file_keep_their_order() {
+        let file = provider_limits_from_str("local=2,mistral=4");
+        // The file alone keeps what it says.
+        let limits = provider_limits_from_sources(BTreeMap::new(), file.clone());
+        assert_eq!(limits, file);
+        // The environment wins where both speak, and supplies a provider only
+        // it names.
+        let limits =
+            provider_limits_from_sources(provider_limits_from_str("local=1,otro=5"), file);
+        assert_eq!(limits.get("local"), Some(&1), "the environment is the boss");
+        assert_eq!(
+            limits.get("mistral"),
+            Some(&4),
+            "the file still supplies the providers the environment does not name"
+        );
+        assert_eq!(limits.get("otro"), Some(&5));
+        // Neither source: no ceiling, exactly as before lote 27.
+        assert!(provider_limits_from_sources(BTreeMap::new(), BTreeMap::new()).is_empty());
+    }
+
+    /// The table is read from the same file as the rest of the host config, and
+    /// a table nobody can read costs the other settings nothing.
+    #[test]
+    fn the_agent_limits_table_is_read_from_the_client_config() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let project = home.path().join("proyecto");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("blazer-client.toml"),
+            "[connection]\nmode = \"direct\"\n\n[agent_limits]\nlocal = 1\nmistral = 2\n",
+        )
+        .unwrap();
+        let limits = agent_limits_from_config(Some(&project));
+        assert_eq!(limits.get("local"), Some(&1));
+        assert_eq!(limits.get("mistral"), Some(&2));
+
+        // A config with no such table is no ceiling at all.
+        let other = home.path().join("otro");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("blazer-client.toml"),
+            "[connection]\nmode = \"direct\"\n",
+        )
+        .unwrap();
+        assert!(
+            agent_limits_from_config(Some(&other)).is_empty(),
+            "no table, no ceiling"
+        );
+
+        // A value nobody can read is skipped, not fatal.
+        let broken = home.path().join("roto");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(
+            broken.join("blazer-client.toml"),
+            "[agent_limits]\nlocal = \"dos\"\n",
+        )
+        .unwrap();
+        assert!(agent_limits_from_config(Some(&broken)).is_empty());
+    }
+
+    /// What `agents serve` starts with: the environment on top of the file.
+    #[test]
+    fn the_daemon_reads_its_agent_limits_from_the_environment_over_the_file() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let blazer = home.path().join(".blazer");
+        std::fs::create_dir_all(&blazer).unwrap();
+        std::fs::write(
+            blazer.join("client.toml"),
+            "[agent_limits]\nlocal = 2\n",
+        )
+        .unwrap();
+        let previous = std::env::var_os(PROVIDER_LIMITS_ENV);
+        std::env::set_var(PROVIDER_LIMITS_ENV, "mistral=3,local=1");
+        let limits = provider_limits_for_daemon();
+        match previous {
+            Some(value) => std::env::set_var(PROVIDER_LIMITS_ENV, value),
+            None => std::env::remove_var(PROVIDER_LIMITS_ENV),
+        }
+        assert_eq!(limits.get("local"), Some(&1), "the environment wins");
+        assert_eq!(limits.get("mistral"), Some(&3), "the file fills the rest");
     }
 
     /// 21-11: 30 agents started against a four-slot llama.cpp and 26 ran at

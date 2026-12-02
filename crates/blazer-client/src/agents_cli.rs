@@ -13,11 +13,12 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
         AgentsCommand::Serve { daemon } => {
             let host = std::sync::Arc::new(
                 host::Host::new(host::DEFAULT_MAX_CONCURRENT)
-                    // Per-provider ceilings: what the machine declares here
-                    // (`BLAZER_AGENT_PROVIDER_LIMITS=local=1`) and, for a local
+                    // Per-provider ceilings: what the machine puts by hand,
+                    // `BLAZER_AGENT_PROVIDER_LIMITS` (the environment wins) over
+                    // `[agent_limits]` in the client config, and, for a local
                     // provider nobody capped, the slots its `/props` announces
                     // (see `Host::learn_local_ceiling`).
-                    .with_provider_limits(host::provider_limits_from_env())
+                    .with_provider_limits(host::provider_limits_for_daemon())
                     .with_state_dir(paths.dir.clone()),
             );
             if !daemon {
