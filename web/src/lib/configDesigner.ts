@@ -275,3 +275,42 @@ export const KEY_NOTICE = '[clave quitada: ponla en el campo de la clave]';
 export function messageCarriesKeyNotice(text: string): boolean {
   return text.includes(KEY_NOTICE);
 }
+
+/**
+ * What a credential looks like when Blazer has never seen it, in the server's
+ * own words.
+ *
+ * These are the patterns of `crates/blazer-core/src/tools/secrets.rs`, in the
+ * same order, written out because the browser cannot call Rust. They are a
+ * copy on purpose and a test compares the two lists, so they cannot drift: the
+ * panel paints the person's own message with these, the server takes the key
+ * out of what the model reads with those, and a hole on one side that the
+ * other does not see is exactly what must not happen.
+ *
+ * `(?i)` is not JavaScript syntax: `maskKeyShapes` turns it into the `i` flag.
+ */
+export const KEY_SHAPE_PATTERNS: string[] = [
+  '\\b(?:sk|pk|rk|fal|hf|gsk|nvapi|xox[abposr])-[A-Za-z0-9_-]{8,}',
+  '\\bgithub_pat_[A-Za-z0-9_]{20,}',
+  '\\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{20,}',
+  '\\bAKIA[0-9A-Z]{16}\\b',
+  '\\bAIza[0-9A-Za-z_-]{20,}',
+  '(?i)\\bBearer\\s+[A-Za-z0-9._~+/=-]{12,}',
+];
+
+/**
+ * The same key shapes, taken out of a message and replaced by {@link KEY_NOTICE}.
+ *
+ * Answers how many holes were made, the way the server counts them (by the
+ * notice in the result), so a message with two keys says so twice. Text with
+ * no key comes back untouched, byte for byte.
+ */
+export function maskKeyShapes(text: string): { text: string; holes: number } {
+  let out = text;
+  for (const pattern of KEY_SHAPE_PATTERNS) {
+    const insensitive = pattern.startsWith('(?i)');
+    const source = insensitive ? pattern.slice(4) : pattern;
+    out = out.replace(new RegExp(source, insensitive ? 'gi' : 'g'), KEY_NOTICE);
+  }
+  return { text: out, holes: out.split(KEY_NOTICE).length - 1 };
+}
