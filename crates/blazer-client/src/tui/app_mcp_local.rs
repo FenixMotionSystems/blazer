@@ -36,6 +36,17 @@ impl App {
     pub(super) fn ensure_local_mcp(&mut self) -> Option<Arc<McpConnectionManager>> {
         if self.local_mcp.is_none() {
             let (servers, origins) = local_mcp_servers(current_project_root().as_deref());
+            // Lote 49b: a `connectors.json` from before the MCP switch has no
+            // `mcp` map, and the servers the cascade has right now — this
+            // machine's and the project's — were working until the upgrade, so
+            // they stay on. This runs with an empty cascade too: a fresh
+            // install gets its empty map, and what it adds tomorrow is born off.
+            if let Some(path) = blazer_common::connectors::ConnectorsConfig::home_path() {
+                let names: Vec<String> = servers.keys().cloned().collect();
+                let _ = blazer_common::connectors::ConnectorsConfig::load_migrating_mcp_switches(
+                    &path, &names,
+                );
+            }
             if servers.is_empty() {
                 return None;
             }

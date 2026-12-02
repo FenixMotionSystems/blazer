@@ -729,15 +729,30 @@ impl McpConnectionManager {
         *lock(&self.inner.connectors_path) = path;
     }
 
+    /// The file the switches are in: the one a test pointed at, or the
+    /// person's.
+    fn connectors_path(&self) -> Option<std::path::PathBuf> {
+        lock(&self.inner.connectors_path)
+            .clone()
+            .or_else(blazer_common::connectors::ConnectorsConfig::home_path)
+    }
+
     /// The switches as they are on disk right now. Read per call, not kept:
     /// the person switches a connector on in another window and the next turn
     /// has to see it without a restart.
+    ///
+    /// The read migrates a `connectors.json` from before the MCP switch existed
+    /// (lote 49b): the servers configured at that moment were working until the
+    /// upgrade, so they stay on instead of going silent, and the file says so
+    /// once. A server added later is born off.
     fn switches(&self) -> blazer_common::connectors::ConnectorsConfig {
-        let path = lock(&self.inner.connectors_path)
-            .clone()
-            .or_else(blazer_common::connectors::ConnectorsConfig::home_path);
-        path.map(|path| blazer_common::connectors::ConnectorsConfig::load_from(&path))
-            .unwrap_or_default()
+        let Some(path) = self.connectors_path() else {
+            return Default::default();
+        };
+        blazer_common::connectors::ConnectorsConfig::load_migrating_mcp_switches(
+            &path,
+            &self.server_names(),
+        )
     }
 
     /// Whether the person has switched this connector on. A name the file does

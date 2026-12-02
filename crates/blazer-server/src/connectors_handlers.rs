@@ -212,10 +212,21 @@ pub(crate) async fn list_connectors_handler(
     State(state): State<Arc<crate::AppState>>,
 ) -> impl IntoResponse {
     let manager = crate::mcp_handlers::active_mcp_manager(&state).await;
-    Json(connectors_json(
-        &ConnectorsConfig::load(),
-        manager.as_deref(),
-    ))
+    let config = ConnectorsConfig::home_path()
+        .map(|path| switches_now(&path, manager.as_deref()))
+        .unwrap_or_default();
+    Json(connectors_json(&config, manager.as_deref()))
+}
+
+/// The switches in `path`. Lote 49b: a `connectors.json` from before the MCP
+/// switch has no `mcp` map, and the servers in `mcp.json` were working until the
+/// upgrade. Reading it under the new rule would show them off — and stop
+/// offering them — in silence, so the read migrates them on, once.
+fn switches_now(path: &Path, manager: Option<&McpConnectionManager>) -> ConnectorsConfig {
+    let servers = manager
+        .map(|manager| manager.server_names())
+        .unwrap_or_default();
+    ConnectorsConfig::load_migrating_mcp_switches(path, &servers)
 }
 
 /// `PUT /api/connectors/mcp/{name}`: the switch of an MCP connector. Turning it
@@ -248,6 +259,9 @@ pub(crate) async fn set_mcp_connector_handler(
             Json(serde_json::json!({ "error": "no HOME to keep connectors.json in" })),
         );
     };
+    // Lote 49b: the migration comes first, so flipping a switch before the list
+    // was ever read does not bury the connectors that were working.
+    let _ = switches_now(&path, Some(manager.as_ref()));
     if let Err(error) = switch_mcp_connector(&path, &name, request.enabled) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -398,6 +412,27 @@ mod tests {
         assert_eq!(correo["switch_on"], true);
         assert_eq!(correo["enabled"], true);
         assert_eq!(correo["state"], "down", "switched on, not connected yet");
+    }
+
+    // Lote 49b: a `connectors.json` from before the MCP switch has no `mcp`
+    // map, and the servers of then were working. The list the web reads says
+    // on, instead of offering nothing and saying nothing about why.
+    #[test]
+    fn the_list_shows_what_worked_before_the_mcp_switch_as_on() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("connectors.json");
+        std::fs::write(&path, r#"{"enabled":{"youtube":true}}"#).unwrap();
+
+        let manager = two_servers();
+        let json = connectors_json(&switches_now(&path, Some(&manager)), Some(&manager));
+        assert_eq!(row(&json, "correo")["enabled"], true, "{json}");
+        assert_eq!(row(&json, "kicad")["enabled"], true, "{json}");
+        assert_eq!(row(&json, "correo")["state"], "down", "on, not connected");
+        assert_eq!(row(&json, "YouTube")["enabled"], true, "the native one too");
+
+        let saved = ConnectorsConfig::load_from(&path);
+        assert!(saved.is_mcp_enabled("correo"), "and written: {saved:?}");
+        assert!(saved.is_enabled("youtube"), "beside the native one: {saved:?}");
     }
 
     #[test]

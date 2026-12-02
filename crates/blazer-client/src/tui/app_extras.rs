@@ -52,10 +52,9 @@ impl App {
             return i18n::t_simple(&self.lang, "extras-no-home").into_owned();
         };
         let manager = self.ensure_local_mcp();
-        let config = ConnectorsConfig::load_from(&path);
         let mut mcp = manager
             .as_deref()
-            .map(|manager| mcp_views(manager, &config))
+            .map(mcp_views)
             .unwrap_or_default();
         mcp.extend(server_views(self.server_mcp.as_deref()));
 
@@ -92,7 +91,11 @@ impl App {
 
 /// Every MCP connector this process knows, by name: this machine's, with the
 /// project's among them, and how they are doing.
-fn mcp_views(manager: &McpConnectionManager, config: &ConnectorsConfig) -> Vec<McpConnectorView> {
+///
+/// The switch is the manager's answer, not the file's: that read is the one
+/// that migrates a `connectors.json` from before the MCP switch (lote 49b), so
+/// this screen and the agent never disagree about what is on.
+fn mcp_views(manager: &McpConnectionManager) -> Vec<McpConnectorView> {
     let mut names = manager.server_names();
     names.sort();
     names
@@ -111,7 +114,7 @@ fn mcp_views(manager: &McpConnectionManager, config: &ConnectorsConfig) -> Vec<M
                 increases: manager.increases_of(&name),
                 origin: manager.origin_of(&name),
                 state,
-                switch_on: config.is_mcp_enabled(&name),
+                switch_on: manager.is_switched_on(&name),
                 tools: manager.tool_names_of(&name),
                 switchable: true,
                 name,
@@ -718,5 +721,50 @@ mod tests {
         let error = extras_command_on(&es(), &path, &[], "correo off").unwrap_err();
         assert!(error.contains("correo"), "the name is listed: {error}");
         assert!(!path.exists(), "nothing was written");
+    }
+
+    fn mcp_server(name: &str) -> blazer_mcp::McpServerConfig {
+        blazer_mcp::McpServerConfig {
+            name: name.to_string(),
+            server_type: "stdio".to_string(),
+            url: None,
+            command: Some(name.to_string()),
+            args: Vec::new(),
+            env: Default::default(),
+            headers: Default::default(),
+            bearer_token_env: None,
+            tool_timeout_secs: None,
+            trust_read_only_hints: false,
+            oauth: None,
+        }
+    }
+
+    // Lote 49b: a `connectors.json` written before the MCP switch existed has
+    // no `mcp` map, and the server was working until the upgrade. The list asks
+    // the manager, so it says on — the same answer the agent gets — instead of
+    // showing off what the manager still offers.
+    #[test]
+    fn an_mcp_that_worked_before_the_switch_is_still_on_in_the_list() {
+        let dir = TempDir::new().unwrap();
+        let switches = dir.path().join("connectors.json");
+        std::fs::write(&switches, r#"{"enabled":{"youtube":true}}"#).unwrap();
+
+        let manager = McpConnectionManager::new(std::collections::HashMap::from([(
+            "correo".to_string(),
+            mcp_server("correo"),
+        )]));
+        manager.set_connectors_path(Some(switches.clone()));
+
+        let views = mcp_views(&manager);
+        assert_eq!(views.len(), 1);
+        assert!(views[0].switch_on, "on before the lote, on in the list");
+        assert!(
+            ConnectorsConfig::load_from(&switches).is_mcp_enabled("correo"),
+            "and the file says so now"
+        );
+        assert!(
+            ConnectorsConfig::load_from(&switches).is_enabled("youtube"),
+            "the native switch is untouched"
+        );
     }
 }

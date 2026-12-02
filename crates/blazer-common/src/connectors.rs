@@ -145,6 +145,56 @@ impl ConnectorsConfig {
             .unwrap_or_default()
     }
 
+    /// The switches in `path`, migrating a file written before the MCP switch
+    /// existed.
+    ///
+    /// A `connectors.json` with no `mcp` map at all was written by a Blazer
+    /// that never asked, so every server configured right now — the ones in
+    /// `mcp.json`, and a project's when the cascade brought them — was working
+    /// until this lote and is marked on. Reading it under the new rule would
+    /// switch them all off in silence, which is the break this migration
+    /// exists to avoid.
+    ///
+    /// The map is written with them, empty or not, so the migration happens
+    /// once: from then on the file is read as it is, a server added later is
+    /// born off, and a switch the person already flipped is never touched —
+    /// a file that carries the map is not migrated at all.
+    ///
+    /// A file that is there but cannot be read as a JSON object is left alone:
+    /// nothing in it says which generation wrote it, and overwriting it would
+    /// take away the switches the person does have.
+    pub fn load_migrating_mcp_switches(path: &std::path::Path, servers: &[String]) -> Self {
+        if !Self::predates_mcp_switches(path) {
+            return Self::load_from(path);
+        }
+        let mut config = Self::load_from(path);
+        for server in servers {
+            config.set_mcp_enabled(server, true);
+        }
+        // A file that cannot be written is no reason to hand the agent a
+        // connector it can no longer see: the answer stands in memory.
+        let _ = config.save_to(path);
+        config
+    }
+
+    /// Whether the file in `path` was written before the `mcp` map existed:
+    /// `true` when it is not there, or when it is a JSON object without an
+    /// `mcp` key — an empty map counts as migrated. A file that cannot be read
+    /// as an object answers `false`, so it is never overwritten.
+    fn predates_mcp_switches(path: &std::path::Path) -> bool {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if text.trim().is_empty() {
+            return true;
+        }
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::Object(object)) => !object.contains_key("mcp"),
+            _ => false,
+        }
+    }
+
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -465,6 +515,99 @@ mod tests {
         assert!(refusal.contains("`correo`"), "{refusal}");
         assert!(refusal.contains("switched off"), "{refusal}");
         assert!(refusal.contains("Connectors"), "{refusal}");
+    }
+
+    /// A directory of this test's own, so two runs of the suite do not meet.
+    fn migration_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "blazer-mcp-migration-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    // Lote 49b: a `connectors.json` written before the MCP switch existed has
+    // no `mcp` map at all. Every server configured at that moment was working
+    // until the upgrade, so the first read keeps them on instead of switching
+    // them off in silence, and writes the map so it happens once.
+    #[test]
+    fn a_file_from_before_the_mcp_switch_keeps_what_was_working_on() {
+        let dir = migration_dir("pre-lote");
+        let path = dir.join("connectors.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"enabled":{"youtube":true}}"#).unwrap();
+
+        let config = ConnectorsConfig::load_migrating_mcp_switches(
+            &path,
+            &["correo".to_string(), "kicad".to_string()],
+        );
+        assert!(config.is_mcp_enabled("correo"), "{config:?}");
+        assert!(config.is_mcp_enabled("kicad"), "{config:?}");
+        assert!(config.is_enabled("youtube"), "the native switch survives");
+
+        let saved = ConnectorsConfig::load_from(&path);
+        assert!(saved.is_mcp_enabled("correo"), "written: {saved:?}");
+        assert!(saved.is_enabled("youtube"), "written: {saved:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The map is the mark of a file written after the switch. Empty counts:
+    // the migration does not happen again, and nothing the person decided is
+    // overwritten.
+    #[test]
+    fn a_file_that_already_has_the_map_is_read_as_it_is() {
+        let dir = migration_dir("already-migrated");
+        let path = dir.join("connectors.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"mcp":{}}"#).unwrap();
+        let config = ConnectorsConfig::load_migrating_mcp_switches(&path, &["correo".to_string()]);
+        assert!(!config.is_mcp_enabled("correo"), "an empty map turns nothing on");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"mcp":{}}"#,
+            "and the file is not rewritten"
+        );
+
+        std::fs::write(&path, r#"{"mcp":{"correo":false}}"#).unwrap();
+        let config = ConnectorsConfig::load_migrating_mcp_switches(&path, &["correo".to_string()]);
+        assert!(!config.is_mcp_enabled("correo"), "the person said no");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            r#"{"mcp":{"correo":false}}"#,
+            "and the no is not overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_install_gets_an_empty_map_and_switches_nothing_on() {
+        let dir = migration_dir("fresh");
+        let path = dir.join("connectors.json");
+
+        let config = ConnectorsConfig::load_migrating_mcp_switches(&path, &[]);
+        assert_eq!(config, ConnectorsConfig::default());
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"mcp\""), "the empty map is written: {saved}");
+
+        // Which is what makes tomorrow's server off: the map, even empty, is
+        // the mark of an installation that came after the switch.
+        let later = ConnectorsConfig::load_migrating_mcp_switches(&path, &["nuevo".to_string()]);
+        assert!(!later.is_mcp_enabled("nuevo"), "{later:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A file nobody can read says nothing about which generation wrote it, and
+    // overwriting it would take away the switches the person does have.
+    #[test]
+    fn a_file_that_does_not_parse_is_left_alone() {
+        let dir = migration_dir("broken");
+        let path = dir.join("connectors.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "not json").unwrap();
+
+        let config = ConnectorsConfig::load_migrating_mcp_switches(&path, &["correo".to_string()]);
+        assert!(!config.is_mcp_enabled("correo"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The switches are kept where `blazer_dir()` says, and nowhere else: the

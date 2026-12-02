@@ -1095,13 +1095,72 @@ async fn an_mcp_connector_that_is_off_is_neither_offered_nor_called() {
     assert!(answer.contains("hi"), "{answer}");
 }
 
+/// Lote 49b: a `connectors.json` written before the MCP switch existed has no
+/// `mcp` map at all, and the servers in `mcp.json` were the ones working until
+/// the upgrade. The first read keeps them on instead of going silent, and says
+/// so in the file, beside the native switches.
+#[tokio::test]
+async fn a_file_from_before_the_mcp_switch_keeps_what_was_working_on() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let switches = dir.path().join("connectors.json");
+    // A file from before this lote: native switches only, no `mcp` map.
+    std::fs::write(&switches, r#"{"enabled":{"youtube":true}}"#).unwrap();
+
+    let mgr = McpConnectionManager::new(HashMap::from([
+        script_config("correo", stand_in_server(ANSWERS_THE_CALL)),
+        script_config("kicad", stand_in_server(ANSWERS_THE_CALL)),
+    ]));
+    mgr.set_connectors_path(Some(switches.clone()));
+
+    assert!(
+        mgr.is_switched_on("correo"),
+        "the connector that worked yesterday is still on"
+    );
+    assert!(mgr.is_switched_on("kicad"));
+
+    let saved = blazer_common::connectors::ConnectorsConfig::load_from(&switches);
+    assert!(saved.is_mcp_enabled("correo"), "the file says it now: {saved:?}");
+    assert!(saved.is_mcp_enabled("kicad"), "{saved:?}");
+    assert!(saved.is_enabled("youtube"), "the native switch is untouched");
+}
+
+/// The migration happens once. After it, a server the file has never named is
+/// off: that is the rule this lote brings, and the file is what remembers.
+#[tokio::test]
+async fn a_connector_added_after_the_migration_is_born_off() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let switches = dir.path().join("connectors.json");
+    std::fs::write(&switches, r#"{"enabled":{}}"#).unwrap();
+
+    let yesterday = McpConnectionManager::new(HashMap::from([script_config(
+        "correo",
+        stand_in_server(ANSWERS_THE_CALL),
+    )]));
+    yesterday.set_connectors_path(Some(switches.clone()));
+    assert!(yesterday.is_switched_on("correo"), "migrated on the first read");
+
+    // Tomorrow the person adds one more to `mcp.json`.
+    let tomorrow = McpConnectionManager::new(HashMap::from([
+        script_config("correo", stand_in_server(ANSWERS_THE_CALL)),
+        script_config("nuevo", stand_in_server(ANSWERS_THE_CALL)),
+    ]));
+    tomorrow.set_connectors_path(Some(switches));
+    assert!(
+        !tomorrow.is_switched_on("nuevo"),
+        "a server added after the migration is born off"
+    );
+    assert!(tomorrow.is_switched_on("correo"));
+}
+
 /// A server that has just been added to `mcp.json` has not been accepted by
-/// anyone: no switch in the file means off.
+/// anyone: no switch in the file means off. The empty map is what says the file
+/// is not from before the MCP switch (lote 49b): with no map at all, the server
+/// was already there when the lote arrived and the migration keeps it on.
 #[tokio::test]
 async fn a_connector_nobody_switched_on_is_off() {
     let dir = tempfile::TempDir::new().unwrap();
     let switches = dir.path().join("connectors.json");
-    std::fs::write(&switches, r#"{"enabled":{"youtube":true}}"#).unwrap();
+    std::fs::write(&switches, r#"{"enabled":{"youtube":true},"mcp":{}}"#).unwrap();
 
     let mgr = McpConnectionManager::new(HashMap::from([script_config(
         "brand-new",

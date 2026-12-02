@@ -1405,6 +1405,16 @@ async fn main() -> Result<()> {
         }
     };
     info!("Loading MCP config with {} servers", mcp_servers.len());
+    // Lote 49b: a `connectors.json` from before the MCP switch has no `mcp`
+    // map, and the servers in `mcp.json` were working until this upgrade. They
+    // stay on; one added later is born off. It runs with an empty set too, so a
+    // fresh server is marked as migrated and switches nothing on.
+    if let Some(path) = blazer_common::connectors::ConnectorsConfig::home_path() {
+        let names: Vec<String> = mcp_servers.keys().cloned().collect();
+        let _ = blazer_common::connectors::ConnectorsConfig::load_migrating_mcp_switches(
+            &path, &names,
+        );
+    }
     let mgr = Arc::new(blazer_mcp::McpConnectionManager::new(mcp_servers));
     let mgr_c = Arc::clone(&mgr);
     tokio::spawn(async move {
