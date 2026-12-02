@@ -658,6 +658,10 @@ pub enum GroupBy {
     Session,
     Endpoint,
     Modality,
+    /// Which zone of the book a call belongs to: `tui`, `web`, `mcp`, `cli`…
+    /// One line per surface, so a person can tell their own typing from the
+    /// agents the MCP launched while they were away.
+    Surface,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -702,6 +706,7 @@ fn key_of(entry: &LedgerEntry, group: GroupBy) -> String {
         GroupBy::Session => entry.session_id.clone(),
         GroupBy::Endpoint => entry.endpoint.clone().unwrap_or_else(|| "—".into()),
         GroupBy::Modality => entry.modality.as_str().to_string(),
+        GroupBy::Surface => entry.surface.clone(),
     }
 }
 
@@ -867,6 +872,53 @@ mod tests {
             "a project without its own price got the other project's: {other_project:?}"
         );
         forget_prices();
+    }
+
+    /// One row per zone of the book: the host's agents (`mcp`, `cli`) used to
+    /// arrive as `tui` and add up with the person's own calls.
+    #[test]
+    fn grouping_by_surface_keeps_the_hosts_spend_apart_from_the_tuis() {
+        let mut host = entry(
+            "h1",
+            "2026-10-03T10:00:00Z",
+            "prima",
+            "m",
+            1000,
+            None,
+            100,
+            Some(0.02),
+        );
+        host.surface = "mcp".into();
+        let mut cli = entry(
+            "c1",
+            "2026-10-03T11:00:00Z",
+            "prima",
+            "m",
+            1000,
+            None,
+            100,
+            Some(0.03),
+        );
+        cli.surface = "cli".into();
+        let mine = entry(
+            "t1",
+            "2026-10-03T12:00:00Z",
+            "prima",
+            "m",
+            1000,
+            None,
+            100,
+            Some(0.05),
+        );
+
+        let rows = summarize(&[host, cli, mine], GroupBy::Surface);
+        let keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
+        assert_eq!(keys, vec!["cli", "mcp", "tui"], "one row per zone");
+        let mcp = rows.iter().find(|row| row.key == "mcp").unwrap();
+        assert_eq!(mcp.calls, 1);
+        assert!((mcp.cost_usd - 0.02).abs() < 1e-9);
+        let tui = rows.iter().find(|row| row.key == "tui").unwrap();
+        assert!((tui.cost_usd - 0.05).abs() < 1e-9, "not the host's money");
     }
 
     fn entry(

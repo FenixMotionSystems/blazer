@@ -300,6 +300,13 @@ pub struct ToolExecutor {
     /// The account paying for this session's calls. Stamped on every ledger
     /// line this executor's tools file, exactly as the agent loop does.
     ledger_user: std::sync::Mutex<Option<String>>,
+    /// Which zone of the book this run's spend belongs to, when the caller is
+    /// not the person at the TUI: the host (`blazer mcp`, `blazer agents`)
+    /// knows which surface launched it — `mcp`, `cli`, `deck`… — and without
+    /// this every one of its agents filed as `tui` (9534 entries in November,
+    /// all «tui»). `None` keeps the old answer: the manifest's surface, else
+    /// `tui`.
+    ledger_surface: std::sync::Mutex<Option<String>>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
     /// Gates the read-only Claude Code fallback inside skill_read
     /// (`~/.claude/skills/<name>`). Default true; the agent builder sets it
@@ -887,6 +894,17 @@ impl ToolExecutor {
             .unwrap_or_else(|e| e.into_inner()) = user;
     }
 
+    /// Tell the book which zone this run belongs to (`mcp`, `cli`, `deck`…).
+    /// The host calls this with the surface that launched the agent; a caller
+    /// that leaves it alone keeps today's answer.
+    pub fn set_ledger_surface(&self, surface: Option<String>) {
+        *self
+            .ledger_surface
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            surface.map(|surface| surface.trim().to_string()).filter(|surface| !surface.is_empty());
+    }
+
     /// Whose money this session spends, as the builder was told.
     pub fn ledger_user(&self) -> Option<String> {
         self.ledger_user
@@ -1054,6 +1072,7 @@ impl ToolExecutor {
             offered_tools: None,
             ledger_context: std::sync::Mutex::new(None),
             ledger_user: std::sync::Mutex::new(None),
+            ledger_surface: std::sync::Mutex::new(None),
             image_analysis_runtime: None,
             claude_code_skills: true,
             builtin_customize_skill: false,
@@ -1088,6 +1107,7 @@ impl ToolExecutor {
             offered_tools: None,
             ledger_context: std::sync::Mutex::new(None),
             ledger_user: std::sync::Mutex::new(None),
+            ledger_surface: std::sync::Mutex::new(None),
             image_analysis_runtime,
             claude_code_skills: true,
             builtin_customize_skill: false,
@@ -1169,9 +1189,19 @@ impl ToolExecutor {
             .map_or(false, |policy| policy.is_web_surface())
     }
 
-    /// Where this run lives, for the spending ledger: the manifest's surface
-    /// (`web`, `coder`, …) or `tui` for an embedded run with no manifest.
+    /// Where this run lives, for the spending ledger: what the host said (the
+    /// surface that launched the agent — `mcp`, `cli`, `deck`…), else the
+    /// manifest's surface (`web`, `coder`, …), else `tui` for an embedded run
+    /// with neither.
     pub fn surface_label(&self) -> String {
+        if let Some(surface) = self
+            .ledger_surface
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return surface;
+        }
         HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
             .and_then(|policy| policy.surface)
             .unwrap_or_else(|| "tui".to_string())

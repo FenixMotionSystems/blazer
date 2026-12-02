@@ -3111,6 +3111,11 @@ impl Host {
         if let Some(root) = self.mailbox_root.as_deref() {
             builder = builder.durable_event_root_opt(Some(root));
         }
+        // The book's zones: this agent's calls belong to the surface that
+        // launched it — `mcp`, `cli`, `deck`… — not to the TUI it will never
+        // draw on. Without this every host agent filed as `tui`, and `/cost`
+        // could not tell a swarm of MCP agents from the person's own typing.
+        builder = builder.ledger_surface(Some(spec.origin.clone()));
         if let Some(steps) = spec.max_steps {
             builder = builder.max_iterations(steps.max(1));
         }
@@ -5797,6 +5802,57 @@ mod tests {
             wait_replies: false,
             coauthor: true,
         }
+    }
+
+    /// The person's `/cost` could not tell their own typing from the agents
+    /// the MCP launched: both filed as `tui`. A host agent now books its calls
+    /// under the surface that launched it (`mcp`), so the two zones show apart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_agent_books_its_call_under_the_surface_that_launched_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(
+            Host::new(2)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_state_dir(dir.path().join("runtime")),
+        );
+        // A call that reports no usage books nothing (`record_call` needs a
+        // number), so this double says what a real provider says.
+        let provider = ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "listo".into(),
+            },
+            StreamEvent::Done {
+                tokens_predicted: 10,
+                tokens_evaluated: 100,
+                duration_ms: 1,
+                finish_reason: None,
+            },
+        ]]);
+        let mut spec = spec(dir.path(), "de-la-mcp");
+        spec.origin = "mcp".into();
+
+        // The book is one per process, so the test that turns a directory into
+        // it takes the lock the other ledger tests take.
+        let _book = blazer_common::ledger::activation_lock().lock().await;
+        blazer_common::ledger::activate(ledger_dir.path());
+        let (name, _, _) = host
+            .start_with_test_provider(spec, provider, "fake", "fake-model")
+            .unwrap();
+        let stop = host
+            .wait_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await;
+        blazer_common::ledger::deactivate();
+        drop(host);
+        assert!(stop.is_some(), "the agent finished");
+
+        let entries = blazer_common::ledger::Ledger::new(ledger_dir.path()).read_all();
+        assert_eq!(entries.len(), 1, "one call, one line: {entries:?}");
+        assert_eq!(
+            entries[0].surface, "mcp",
+            "the zone is the surface that launched the agent"
+        );
     }
 
     /// 30-11: a host agent carried the instructions but not the notes — no

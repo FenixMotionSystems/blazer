@@ -290,6 +290,55 @@ mod tests {
         );
     }
 
+    /// The host (`blazer mcp`, `blazer agents`) runs agents that never draw on
+    /// the TUI, and they all filed as `tui`: 9534 entries in November, every one
+    /// of them «tui». The surface that launched the agent is what the book has
+    /// to say, so `/cost` can show those zones apart.
+    #[tokio::test]
+    async fn a_host_agent_files_its_line_under_the_surface_that_launched_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ledger_dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "listo".into(),
+            },
+            StreamEvent::Done {
+                tokens_predicted: 10,
+                tokens_evaluated: 100,
+                duration_ms: 1,
+                finish_reason: None,
+            },
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("host-surface-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .ledger_surface(Some("mcp".into()))
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        let _switch = ledger::activation_lock().lock().await;
+        ledger::activate(ledger_dir.path());
+        agent
+            .run_with_images("go".into(), vec![])
+            .await
+            .expect("turn completes");
+        ledger::deactivate();
+        drop(agent);
+        let _ = collector.await;
+
+        let entries: Vec<_> = Ledger::new(ledger_dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|entry| entry.session_id == "host-surface-test")
+            .collect();
+        assert_eq!(entries.len(), 1, "one call, one line: {entries:?}");
+        assert_eq!(entries[0].surface, "mcp", "the zone is the host's, not the TUI's");
+    }
+
     /// What the diagnosis is FOR: the second call of a session must say how its
     /// request relates to the first, and that gap in time.
     #[tokio::test]
