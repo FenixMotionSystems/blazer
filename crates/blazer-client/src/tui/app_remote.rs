@@ -690,12 +690,31 @@ impl App {
         true
     }
 
+    /// `/session take [yes]`: the hand-over, spelled by the session it belongs
+    /// to (Javiju, 02-12).
+    ///
+    /// A word it does not know is answered with how the order is used, rather
+    /// than with a guess: `yes` is the only argument it takes.
+    pub(super) fn take_command(&mut self, args: &[&str]) -> String {
+        let words: Vec<&str> = args
+            .iter()
+            .map(|word| word.trim())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let confirm = match words.as_slice() {
+            [] => false,
+            ["yes"] | ["si"] | ["sí"] => true,
+            _ => return crate::tr!(self, "remote-take-usage").to_string(),
+        };
+        self.remote_take_command(confirm)
+    }
+
     /// `/remote take [yes]`: this read-only copy becomes this computer's
     /// session.
     ///
     /// The server asks its owner to let go. With the owner away there is nobody
-    /// to ask, so the first `/remote take` only says who has it and since when;
-    /// nothing moves until `/remote take yes`.
+    /// to ask, so the first take only says who has it and since when; nothing
+    /// moves until the `yes`.
     fn remote_take_command(&mut self, confirm: bool) -> String {
         let Some(key) = self.active_session_id.clone() else {
             return crate::tr!(self, "remote-take-nothing").to_string();
@@ -3055,7 +3074,7 @@ mod tests {
         assert_eq!(app.sessions[&key].messages.last().unwrap().kind, None);
     }
 
-    /// «El «sí» de `/remote take` y la elección de `/remote folder` se hacen
+    /// «El «sí» de `/session take` y la elección de `/remote folder` se hacen
     /// escribiendo órdenes»: the two questions the remote control asks are
     /// answered with the arrows and Enter, like every other picker, and the
     /// orders keep working for anyone who has them in their fingers.
@@ -3074,7 +3093,7 @@ mod tests {
         );
 
         // The order still explains itself, and the same answer is on screen.
-        assert!(said.contains("/remote take yes"), "{said}");
+        assert!(said.contains("/session take yes"), "{said}");
         assert!(
             app.modal.is_some(),
             "the yes is asked with a picker, not only with an order"

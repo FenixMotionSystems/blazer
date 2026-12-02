@@ -1791,7 +1791,24 @@ impl App {
             },
             SyncCommand::Remote => {
                 let args: Vec<&str> = parts[1..].to_vec();
+                // Taking a session over is `/session take` now (Javiju, 02-12).
+                // The old spelling still does it; this one line says where it
+                // moved, so the habit can follow without reading the help.
+                if args
+                    .first()
+                    .is_some_and(|word| word.eq_ignore_ascii_case("take"))
+                {
+                    let note = crate::tr!(self, "cmd-remote-take-moved").to_string();
+                    self.push_system_message(note);
+                }
                 let message = self.remote_command(&args);
+                if !message.trim().is_empty() {
+                    self.push_system_message(message);
+                }
+            }
+            SyncCommand::Take => {
+                let args: Vec<&str> = parts[1..].to_vec();
+                let message = self.take_command(&args);
                 if !message.trim().is_empty() {
                     self.push_system_message(message);
                 }
@@ -2196,6 +2213,44 @@ mod family_dispatch_tests {
                     .count()
             })
             .unwrap_or(0)
+    }
+
+    fn system_messages(app: &App) -> Vec<String> {
+        app.active_session()
+            .map(|session| {
+                session
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(message.role, MessageRole::System))
+                    .map(|message| message.content.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `/remote take` keeps working, and says once where the order lives now;
+    /// `/session take` does the very same thing without the note (Javiju,
+    /// 02-12).
+    #[test]
+    fn the_remote_spelling_points_at_the_session_order() {
+        let mut by_remote = App::default();
+        by_remote.lang = lang_es();
+        by_remote.handle_command("/remote take");
+        let with_note = system_messages(&by_remote);
+        assert_eq!(with_note.len(), 2, "the note, then the answer: {with_note:?}");
+        assert!(
+            with_note[0].contains("/session take"),
+            "the note has to name the new spelling: {}",
+            with_note[0]
+        );
+
+        let mut by_session = App::default();
+        by_session.lang = lang_es();
+        by_session.handle_command("/session take");
+        let alone = system_messages(&by_session);
+
+        assert_eq!(alone, vec![with_note[1].clone()], "the same answer, once");
+        assert_eq!(user_messages(&by_remote), 0, "nothing reaches the model");
     }
 
     /// `/session clear` and `/clear` are one order written two ways.
