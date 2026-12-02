@@ -145,6 +145,12 @@ impl Inner {
     }
 
     async fn open_connection(&self, config: &McpServerConfig) -> anyhow::Result<McpClient> {
+        // A server that asked for OAuth is reached with the token stored for it.
+        // It is put on the headers of this attempt only: `mcp.json` never holds
+        // a token, and neither does the config the manager keeps.
+        let mut config = config.clone();
+        crate::oauth::attach_token(&mut config).await;
+        let config = &config;
         let attempt = async {
             match config.server_type.as_str() {
                 "stdio" => McpClient::connect_stdio(config).await,
@@ -500,6 +506,67 @@ impl McpConnectionManager {
     }
 
     // -----------------------------------------------------------------------
+    // OAuth
+    // -----------------------------------------------------------------------
+    //
+    // The flow itself lives in `crate::oauth`; the manager is what knows which
+    // servers exist, and the only thing a surface has to hold on to. It is also
+    // the piece that puts the token on a connection (`open_connection`).
+
+    /// What OAuth makes of this server: not needed, a token still good, or a
+    /// login waiting to be started.
+    pub fn oauth_state(&self, name: &str) -> crate::oauth::McpAuthState {
+        match self.inner.config_of(name) {
+            Some(config) => crate::oauth::auth_state(&config),
+            None => crate::oauth::McpAuthState::NotRequired,
+        }
+    }
+
+    /// Starts a login for a remote server. `redirect_uri` is where the person's
+    /// browser comes back to: a loopback address for the TUI, a route of the web
+    /// for the server.
+    pub async fn start_login(
+        &self,
+        name: &str,
+        redirect_uri: &str,
+    ) -> anyhow::Result<crate::oauth::LoginStart> {
+        let config = self
+            .inner
+            .config_of(name)
+            .ok_or_else(|| anyhow::anyhow!("Unknown MCP server: {}", name))?;
+        if !matches!(config.server_type.as_str(), "http" | "sse") {
+            return Err(anyhow::anyhow!(
+                "MCP server '{}' is local: it starts on this machine and does not log in",
+                name
+            ));
+        }
+        let url = config.url.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("MCP server '{}' has no url to log in to", name)
+        })?;
+        crate::oauth::begin_login(name, url, redirect_uri, config.oauth.as_ref()).await
+    }
+
+    /// Answers a login that was started: exchanges the code, keeps the token and
+    /// reconnects the server that needed it. Returns the server's name.
+    pub async fn finish_login(&self, code: &str, state: &str) -> anyhow::Result<String> {
+        let token = crate::oauth::finish_login(state, code).await?;
+        let name = token.server_name.clone();
+        info!(server = %name, "MCP server authenticated");
+        // A server that was refused before is worth one more try now that the
+        // token is on disk. A failure lands in its status, not in this answer:
+        // the login itself did work.
+        if self.server_status(&name).is_some() {
+            let _ = self.connect(&name).await;
+        }
+        Ok(name)
+    }
+
+    /// Forgets the token of a server. The way back is a new login.
+    pub fn forget_login(&self, name: &str) -> anyhow::Result<()> {
+        crate::oauth::remove_mcp_token(name)
+    }
+
+    // -----------------------------------------------------------------------
     // Queries
     // -----------------------------------------------------------------------
 
@@ -698,6 +765,7 @@ mod tests {
                         server_type: "stdio".to_string(),
                         tool_timeout_secs: None,
                         trust_read_only_hints: false,
+                        oauth: None,
                     },
                 )
             })

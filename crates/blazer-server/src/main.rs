@@ -127,8 +127,9 @@ use host_capabilities::{
 use live_sinks::LiveSinks;
 use mcp_handlers::{
     mcp_config_path_handler, mcp_config_remove_handler, mcp_config_upsert_handler,
-    mcp_connect_handler, mcp_disconnect_handler, mcp_overview_handler, mcp_prompts_handler,
-    mcp_registry_handler, mcp_reload_handler, mcp_resources_handler, mcp_restart_handler,
+    mcp_connect_handler, mcp_disconnect_handler, mcp_oauth_callback_handler,
+    mcp_oauth_start_handler, mcp_overview_handler, mcp_prompts_handler, mcp_registry_handler,
+    mcp_reload_handler, mcp_resources_handler, mcp_restart_handler,
 };
 use ocr_handlers::{
     fim_handler, glmocr_parse, ocr_handler, remote_tool_execute_handler, stage_pdf_for_glmocr,
@@ -572,6 +573,22 @@ pub(crate) struct McpServerView {
     prompts: Vec<String>,
     last_error: Option<String>,
     retry_in_secs: Option<u64>,
+    /// `required` when the server wants a login this machine does not have yet,
+    /// `authenticated` when a token is on disk, `not_required` for a local one.
+    oauth: String,
+}
+
+/// The query a browser comes back with at the end of an MCP login.
+#[derive(serde::Deserialize)]
+pub(crate) struct McpOAuthCallbackQuery {
+    #[serde(default)]
+    pub(crate) code: Option<String>,
+    #[serde(default)]
+    pub(crate) state: Option<String>,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+    #[serde(default)]
+    pub(crate) error_description: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -1876,6 +1893,11 @@ async fn main() -> Result<()> {
         .route("/api/mcp/restart/{name}", post(mcp_restart_handler))
         .route("/api/mcp/resources", get(mcp_resources_handler))
         .route("/api/mcp/prompts", get(mcp_prompts_handler))
+        // A login a browser has to finish: the start answers with the url to
+        // open, and the callback is where the authorization server sends the
+        // person back.
+        .route("/api/mcp/oauth/start/{name}", post(mcp_oauth_start_handler))
+        .route("/api/mcp/oauth/callback", get(mcp_oauth_callback_handler))
         // Session management REST API
         .route("/api/sessions", get(list_sessions_handler))
         // Moving one of those sessions to the computer that asks for it

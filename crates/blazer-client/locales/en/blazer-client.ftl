@@ -1250,7 +1250,7 @@ mcp-prompts-empty = No MCP prompts available.
 mcp-prompts-available = MCP prompts available: { $count }
 mcp-prompt-no-arguments = no arguments
 mcp-overview-fetch-error = Could not read MCP from the server: { $error }
-mcp-help-text = MCP syntax:\n/mcp\n/mcp registry\n/mcp file\n/mcp reload\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp connect <server>\n/mcp disconnect <server>\n/mcp restart <server>\n/mcp resources [server]\n/mcp prompts [server]
+mcp-help-text = MCP syntax:\n/mcp\n/mcp registry\n/mcp file\n/mcp reload\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp connect <server>\n/mcp disconnect <server>\n/mcp restart <server>\n/mcp login <server>\n/mcp resources [server]\n/mcp prompts [server]
 mcp-config-path-info = Server MCP config: { $path }\n\nQuick syntax:\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp reload
 mcp-config-path-error = Could not resolve the MCP config path: { $error }
 mcp-reload-error = Could not reload the MCP config: { $error }
@@ -1266,6 +1266,10 @@ mcp-connect-error = Could not connect MCP '{ $name }': { $error }
 mcp-usage-disconnect = Use /mcp disconnect <server>
 mcp-disconnect-error = Could not disconnect MCP '{ $name }': { $error }
 mcp-usage-restart = Use /mcp restart <server>
+mcp-usage-login = Use /mcp login <server>
+mcp-login-local-started = The login for '{ $name }' has started. If the browser did not open, open this address:\n{ $url }
+mcp-login-server-started = The login for '{ $name }' has started on the server. If the browser did not open, open this address and finish it there:\n{ $url }
+mcp-login-error = The login for the MCP '{ $name }' could not be started: { $error }
 mcp-restart-error = Could not restart MCP '{ $name }': { $error }
 mcp-resources-fetch-error = Could not read MCP resources: { $error }
 mcp-prompts-fetch-error = Could not read MCP prompts: { $error }

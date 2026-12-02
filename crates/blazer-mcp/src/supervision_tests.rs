@@ -64,6 +64,7 @@ fn script_config(name: &str, script: String) -> (String, McpServerConfig) {
             bearer_token_env: None,
             tool_timeout_secs: None,
             trust_read_only_hints: false,
+            oauth: None,
         },
     )
 }
@@ -502,6 +503,7 @@ async fn a_remote_that_goes_quiet_is_lost_and_then_recovered() {
         bearer_token_env: None,
         tool_timeout_secs: None,
         trust_read_only_hints: false,
+        oauth: None,
     };
     let mgr = McpConnectionManager::with_limits(
         HashMap::from([("remote".to_string(), config)]),

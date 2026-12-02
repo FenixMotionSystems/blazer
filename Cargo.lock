@@ -881,7 +881,6 @@ dependencies = [
  "base64 0.22.1",
  "blazer-common",
  "blazer-core",
- "chrono",
  "dashmap",
  "dirs",
  "futures",

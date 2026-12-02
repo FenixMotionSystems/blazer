@@ -203,8 +203,45 @@ impl App {
         serde_json::from_value::<ServerMcpActionView>(value).map_err(|e| e.to_string())
     }
 
-    pub(super) async fn remove_server_mcp_config(
+    /// Asks the server to start a login for one of its own MCP servers, and
+    /// answers with the address the person has to open.
+    ///
+    /// The server cannot come back to `127.0.0.1`: the browser is on this
+    /// person's machine and the callback has to land on the server, so the
+    /// route `/api/mcp/oauth/callback` finishes it there.
+    pub(super) async fn start_server_mcp_login(
         server_url: &str,
+        name: &str,
+    ) -> std::result::Result<String, String> {
+        let base = Self::server_http_base_url(server_url);
+        let res = Self::server_http_client()
+            .post(format!(
+                "{}/api/mcp/oauth/start/{}",
+                base,
+                urlencoding::encode(name.trim())
+            ))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = res.status();
+        let value = res
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+            return Err(error.to_string());
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status));
+        }
+        value
+            .get("authorizeUrl")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| "the server answered without an address to open".to_string())
+    }
+
+    pub(super) async fn remove_server_mcp_config(        server_url: &str,
         name: &str,
     ) -> std::result::Result<ServerMcpRemoveView, String> {
         let base = Self::server_http_base_url(server_url);
@@ -556,10 +593,15 @@ impl App {
         }
         // The agent's own servers run here even in server mode; their names
         // take the action, and anything else goes to the server.
-        if let (Some(action @ ("connect" | "disconnect" | "restart")), Some(name)) =
-            (parts.get(1).copied(), parts.get(2).copied())
+        if let (
+            Some(action @ ("connect" | "disconnect" | "restart" | "login")),
+            Some(name),
+        ) = (parts.get(1).copied(), parts.get(2).copied())
         {
             if self.is_local_mcp(name) {
+                if action == "login" {
+                    return self.local_mcp_login(name).await;
+                }
                 return self.local_mcp_action(action, name).await;
             }
         }
@@ -681,6 +723,31 @@ impl App {
                 }
                 _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-restart").into_owned(),
             },
+            Some("login") => match parts.get(2).copied() {
+                Some(server_name) if !server_name.trim().is_empty() => {
+                    match Self::start_server_mcp_login(&server_url, server_name).await {
+                        Ok(url) => {
+                            // The login finishes on the server, at the route its
+                            // browser callback lands on; this side only opens
+                            // the page.
+                            let _ = super::platform::open_external(&url);
+                            crate::tui::i18n::t(
+                                &lang,
+                                "mcp-login-server-started",
+                                &[("name", &server_name), ("url", &url)],
+                            )
+                            .into_owned()
+                        }
+                        Err(error) => crate::tui::i18n::t(
+                            &lang,
+                            "mcp-login-error",
+                            &[("name", &server_name), ("error", &error)],
+                        )
+                        .into_owned(),
+                    }
+                }
+                _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-login").into_owned(),
+            },
             Some("resources") => {
                 match Self::fetch_server_mcp_resources(&server_url, parts.get(2).copied()).await {
                     Ok(resources) => Self::format_mcp_resources(&lang, resources),
@@ -788,6 +855,38 @@ mod add_tests {
             assert!(!remote.starts_with("{missing"), "{remote}");
             let wrong_url = crate::tui::i18n::t_simple(&lang, "mcp-url-not-http");
             assert!(!wrong_url.starts_with("{missing"), "{wrong_url}");
+        }
+    }
+
+    /// The login is a command of its own, and every line it prints exists in
+    /// both languages: a person reading the TUI is not told about a key.
+    #[test]
+    fn the_login_lines_resolve_in_both_languages() {
+        for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
+            let usage = crate::tui::i18n::t_simple(&lang, "mcp-usage-login");
+            assert!(usage.contains("/mcp login"), "{usage}");
+            let local = crate::tui::i18n::t(
+                &lang,
+                "mcp-login-local-started",
+                &[("name", &"figma"), ("url", &"https://example.test/authorize")],
+            );
+            assert!(local.contains("figma") && local.contains("https://example.test/authorize"), "{local}");
+            assert!(!local.starts_with("{missing"), "{local}");
+            let remote = crate::tui::i18n::t(
+                &lang,
+                "mcp-login-server-started",
+                &[("name", &"figma"), ("url", &"https://example.test/authorize")],
+            );
+            assert!(!remote.starts_with("{missing"), "{remote}");
+            let failed = crate::tui::i18n::t(
+                &lang,
+                "mcp-login-error",
+                &[("name", &"figma"), ("error", &"no dynamic registration")],
+            );
+            assert!(failed.contains("no dynamic registration"), "{failed}");
+            // `/mcp help` has to teach the order that now exists.
+            let help = crate::tui::i18n::t_simple(&lang, "mcp-help-text");
+            assert!(help.contains("/mcp login <server>"), "{help}");
         }
     }
 }

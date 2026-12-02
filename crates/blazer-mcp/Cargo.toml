@@ -16,7 +16,6 @@ serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
-chrono.workspace = true
 base64.workspace = true
 async-trait = "0.1"
 dashmap = "6.2"

@@ -1250,7 +1250,7 @@ mcp-prompts-empty = No hay prompts MCP disponibles.
 mcp-prompts-available = MCP prompts disponibles: { $count }
 mcp-prompt-no-arguments = sin argumentos
 mcp-overview-fetch-error = No se pudo leer MCP del server: { $error }
-mcp-help-text = Sintaxis MCP:\n/mcp\n/mcp registry\n/mcp file\n/mcp reload\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp connect <server>\n/mcp disconnect <server>\n/mcp restart <server>\n/mcp resources [server]\n/mcp prompts [server]
+mcp-help-text = Sintaxis MCP:\n/mcp\n/mcp registry\n/mcp file\n/mcp reload\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp connect <server>\n/mcp disconnect <server>\n/mcp restart <server>\n/mcp login <server>\n/mcp resources [server]\n/mcp prompts [server]
 mcp-config-path-info = Config MCP del server: { $path }\n\nSintaxis rápida:\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp reload
 mcp-config-path-error = No se pudo resolver la ruta de config MCP: { $error }
 mcp-reload-error = No se pudo recargar la config MCP: { $error }
@@ -1266,6 +1266,10 @@ mcp-connect-error = No se pudo conectar el MCP '{ $name }': { $error }
 mcp-usage-disconnect = Usa /mcp disconnect <server>
 mcp-disconnect-error = No se pudo desconectar el MCP '{ $name }': { $error }
 mcp-usage-restart = Usa /mcp restart <server>
+mcp-usage-login = Usa /mcp login <server>
+mcp-login-local-started = Inicio de sesión de '{ $name }' en marcha. Si el navegador no se ha abierto, abre esta dirección:\n{ $url }
+mcp-login-server-started = Inicio de sesión de '{ $name }' en marcha en el servidor. Si el navegador no se ha abierto, abre esta dirección y termínalo ahí:\n{ $url }
+mcp-login-error = No se pudo empezar el inicio de sesión del MCP '{ $name }': { $error }
 mcp-restart-error = No se pudo reiniciar el MCP '{ $name }': { $error }
 mcp-resources-fetch-error = No se pudieron leer los resources MCP: { $error }
 mcp-prompts-fetch-error = No se pudieron leer los prompts MCP: { $error }

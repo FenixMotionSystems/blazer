@@ -83,6 +83,7 @@ fn remote_reading_its_key_from(url: &str, variable: &str) -> McpServerConfig {
         bearer_token_env: Some(variable.to_string()),
         tool_timeout_secs: None,
         trust_read_only_hints: false,
+        oauth: None,
     }
 }
 
@@ -282,6 +283,7 @@ mod a_key_written_into_the_url {
             bearer_token_env: None,
             tool_timeout_secs: None,
             trust_read_only_hints: false,
+            oauth: None,
         };
         let error = match McpClient::connect_http(&expand_server_config(&config)).await {
             Ok(_) => panic!("nothing listens on port 1"),
@@ -316,6 +318,7 @@ mod a_key_written_into_the_url {
             bearer_token_env: None,
             tool_timeout_secs: None,
             trust_read_only_hints: false,
+            oauth: None,
         };
         let error = match McpClient::connect_http(&expand_server_config(&config)).await {
             Ok(_) => panic!("nothing listens on port 1"),

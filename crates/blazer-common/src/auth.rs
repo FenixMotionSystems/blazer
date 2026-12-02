@@ -86,7 +86,18 @@ pub fn write_secret_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("secret");
-    let tmp = dir.join(format!(".{}.{}.tmp", file_name, std::process::id()));
+    // One temp name per write, not per process. Two threads saving the same
+    // store used to write the same temporary file: the first to rename took it
+    // and the second's rename failed with ENOENT, so a token written while
+    // another one was being written was simply lost.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        file_name,
+        std::process::id(),
+        serial
+    ));
 
     let result = (|| -> std::io::Result<()> {
         use std::io::Write;

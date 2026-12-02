@@ -9,6 +9,7 @@
 // keep these files on the user's own machine, where an editor already exists
 // and a second one built here would be worse than the first.
 import { serverFetch } from '$lib/stores/connection.svelte';
+import { authorizeUrlFrom, oauthStartPath } from '$lib/mcpOAuth';
 import { parseSkillsSettings } from '$lib/skillsSettings';
 import { parseCoauthorSetting } from '$lib/coauthorSettings';
 import {
@@ -33,6 +34,8 @@ export interface McpServerView {
   resourceCount: number;
   promptCount: number;
   lastError: string | null;
+  /** `required` while the server waits for a login, `authenticated` once it has one. */
+  oauth?: string;
 }
 
 /** One entry of the built-in catalogue (`GET /api/mcp/registry`). */
@@ -316,8 +319,26 @@ export async function mcpServerAction(
   }
 }
 
-/** GET /api/mcp/registry — the built-in catalogue, optionally filtered. */
-export async function fetchMcpRegistry(query: string): Promise<McpRegistryEntry[]> {
+/** POST /api/mcp/oauth/start/{name} — the address a person has to open, or the
+ *  reason there is none. The callback finishes the login on the server, so this
+ *  page only sends the browser there. */
+export async function startMcpLogin(
+  name: string,
+): Promise<{ url: string } | { error: string }> {
+  try {
+    const res = await serverFetch(oauthStartPath(name), { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.error) {
+      return { error: data?.error ?? `HTTP ${res.status}` };
+    }
+    const url = authorizeUrlFrom(data);
+    return url ? { url } : { error: 'the server answered without an address to open' };
+  } catch (e) {
+    return { error: String(e) };
+  }
+}
+
+/** GET /api/mcp/registry — the built-in catalogue, optionally filtered. */export async function fetchMcpRegistry(query: string): Promise<McpRegistryEntry[]> {
   try {
     const suffix = query.trim() ? `?query=${encodeURIComponent(query.trim())}` : '';
     const res = await serverFetch(`/api/mcp/registry${suffix}`);
