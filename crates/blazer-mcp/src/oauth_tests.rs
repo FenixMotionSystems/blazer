@@ -17,7 +17,7 @@ use axum::{
     extract::State,
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
     Json, Router,
 };
 use serde_json::{json, Value};
@@ -30,20 +30,51 @@ use std::sync::{Arc, Mutex};
 
 /// A server that describes itself as an authorization server (RFC 8414) and
 /// takes the authorization code back at its token endpoint.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct FakeAuth {
     /// What the token endpoint was asked for, in order.
     exchanges: Arc<Mutex<Vec<Value>>>,
+    /// Every path this server was asked for, so a test can see which address
+    /// the client went to.
+    asked: Arc<Mutex<Vec<String>>>,
+    /// What the metadata says it can do for PKCE. The default is the only
+    /// method Blazer speaks.
+    challenge_methods: Vec<String>,
 }
 
-async fn metadata(State(fake): State<(String, FakeAuth)>) -> Response {
-    let (base, _) = fake;
+impl Default for FakeAuth {
+    fn default() -> Self {
+        Self {
+            exchanges: Arc::default(),
+            asked: Arc::default(),
+            challenge_methods: vec!["S256".to_string()],
+        }
+    }
+}
+
+impl FakeAuth {
+    fn asked(&self) -> Vec<String> {
+        self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+async fn metadata(
+    uri: axum::http::Uri,
+    State((base, fake)): State<(String, FakeAuth)>,
+) -> Response {
+    fake.asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(uri.path().to_string());
     Json(json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/authorize"),
         "token_endpoint": format!("{base}/token"),
         "response_types_supported": ["code"],
-        "code_challenge_methods_supported": ["S256"],
+        "code_challenge_methods_supported": fake.challenge_methods,
     }))
     .into_response()
 }
@@ -76,7 +107,20 @@ async fn token(
 
 /// Starts a fake authorization server on a port the OS picks.
 async fn spawn_auth_server() -> (String, FakeAuth) {
-    let fake = FakeAuth::default();
+    spawn_auth_server_with(FakeAuth::default()).await
+}
+
+/// The same, announcing only the plain code challenge: a server Blazer cannot
+/// run a login against.
+async fn spawn_auth_server_without_s256() -> (String, FakeAuth) {
+    spawn_auth_server_with(FakeAuth {
+        challenge_methods: vec!["plain".to_string()],
+        ..FakeAuth::default()
+    })
+    .await
+}
+
+async fn spawn_auth_server_with(fake: FakeAuth) -> (String, FakeAuth) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("no local port");
@@ -351,5 +395,252 @@ async fn a_private_server_is_reached_with_the_stored_token() {
         seen.first().cloned().flatten().as_deref(),
         Some(format!("Bearer {token}").as_str()),
         "the handshake did not carry the token"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Discovery: who authorizes this server
+// ---------------------------------------------------------------------------
+
+/// Where a resource publishes its document, for the three shapes a real server
+/// can have.
+#[derive(Clone, Copy, PartialEq)]
+enum Publishes {
+    /// `/.well-known/oauth-protected-resource/mcp`, which is what RFC 9728 asks
+    /// of a resource that lives under a path.
+    UnderThePath,
+    /// `/.well-known/oauth-protected-resource` at the root.
+    AtTheRoot,
+    /// Nowhere: the only way to learn is the challenge of a 401.
+    OnlyInTheChallenge,
+}
+
+/// A server that is a resource: it publishes where its authorization server is.
+#[derive(Clone)]
+struct FakeResource {
+    /// Every path this server was asked for, in order, so a test can read what
+    /// was tried and where.
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+/// Starts a resource server that publishes a document naming
+/// `authorization_servers`, in the shape `publishes` says, and returns its MCP
+/// url plus the fake.
+async fn spawn_resource(
+    authorization_servers: &[String],
+    publishes: Publishes,
+) -> (String, FakeResource) {
+    let fake = FakeResource {
+        asked: Arc::default(),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("no local port");
+    let base = format!("http://{}", listener.local_addr().expect("no address"));
+    let doc = json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": authorization_servers,
+        "scopes_supported": ["files:read", "files:write"],
+    });
+    let state = (base.clone(), fake.clone(), doc);
+
+    let mut app: Router<ResourceState> = Router::new();
+    match publishes {
+        Publishes::UnderThePath => {
+            app = app.route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(published_document),
+            );
+        }
+        Publishes::AtTheRoot => {
+            app = app.route(
+                "/.well-known/oauth-protected-resource",
+                get(published_document),
+            );
+        }
+        Publishes::OnlyInTheChallenge => {
+            // The document lives somewhere the well-known addresses cannot
+            // reach, so the only way to it is what the 401 says.
+            app = app.route("/where-the-document-is", get(published_document));
+        }
+    }
+    app = match publishes {
+        Publishes::OnlyInTheChallenge => app.route("/mcp", any(wants_a_token)),
+        _ => app.route("/mcp", any(not_here)),
+    };
+    // Anything else is asked for and not there, which is what a test reads to
+    // know which addresses were tried.
+    let app = app.fallback(missing).with_state(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("{base}/mcp"), fake)
+}
+
+/// The three things a fake resource can answer with. The state carries the
+/// document because it names the port, which is only known once bound.
+type ResourceState = (String, FakeResource, Value);
+
+async fn published_document(
+    uri: axum::http::Uri,
+    State((_, fake, doc)): State<ResourceState>,
+) -> Response {
+    fake.asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(uri.path().to_string());
+    Json(doc).into_response()
+}
+
+async fn not_here(uri: axum::http::Uri, State((_, fake, _)): State<ResourceState>) -> Response {
+    fake.asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(uri.path().to_string());
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// Everything this resource does not serve: recorded, so a test can read which
+/// addresses were tried, and answered 404 like any server would.
+async fn missing(
+    uri: axum::http::Uri,
+    State((_, fake, _)): State<ResourceState>,
+) -> Response {
+    fake.asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(uri.path().to_string());
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// A resource that answers 401 with the address of its document, which is the
+/// other place RFC 9728 says a client can read it.
+async fn wants_a_token(
+    uri: axum::http::Uri,
+    State((base, fake, _)): State<ResourceState>,
+) -> Response {
+    fake.asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(uri.path().to_string());
+    (
+        StatusCode::UNAUTHORIZED,
+        [(
+            header::WWW_AUTHENTICATE,
+            format!("Bearer resource_metadata=\"{base}/where-the-document-is\""),
+        )],
+        "",
+    )
+        .into_response()
+}
+
+/// RFC 9728 first: the resource says which authorization server to talk to, and
+/// that one is asked for its endpoints (RFC 8414). Asking the resource itself
+/// for authorization metadata is the old guess, and a server whose authorization
+/// server lives somewhere else cannot answer it.
+#[tokio::test]
+async fn the_resource_says_which_authorization_server_to_ask() {
+    let (auth_base, auth) = spawn_auth_server().await;
+    let (mcp_url, resource) = spawn_resource(&[auth_base.clone()], Publishes::UnderThePath).await;
+    let server = unique("discovered");
+
+    let start = oauth::begin_login(&server, &mcp_url, "http://127.0.0.1:9/callback")
+        .await
+        .expect("the login did not start");
+    let pending = oauth::take_pending(&start.state).expect("the login state was not kept");
+
+    assert!(
+        pending.authorization_endpoint.starts_with(&auth_base),
+        "the authorization endpoint is not the one the resource named: {}",
+        pending.authorization_endpoint
+    );
+    assert!(pending.token_endpoint.starts_with(&auth_base));
+    assert_eq!(
+        pending.resource, mcp_url,
+        "the code was not asked for the resource the document names"
+    );
+    assert_eq!(
+        resource
+            .asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .first()
+            .map(String::as_str),
+        Some("/.well-known/oauth-protected-resource/mcp"),
+        "a resource under /mcp publishes its document under its path"
+    );
+    assert!(
+        auth.asked()
+            .contains(&"/.well-known/oauth-authorization-server".to_string()),
+        "the authorization server was never asked for its metadata: {:?}",
+        auth.asked()
+    );
+    assert!(
+        start.auth_url.contains("scope=files%3Aread%20files%3Awrite"),
+        "the scopes the resource publishes do not reach the authorization url: {}",
+        start.auth_url
+    );
+}
+
+/// A server that publishes its document only at the root is still found: the
+/// path-inserted address is tried first and the root is the fallback.
+#[tokio::test]
+async fn a_document_at_the_root_is_found_after_the_path_one() {
+    let (auth_base, _) = spawn_auth_server().await;
+    let (mcp_url, resource) = spawn_resource(&[auth_base.clone()], Publishes::AtTheRoot).await;
+
+    let start = oauth::begin_login(&unique("root"), &mcp_url, "http://127.0.0.1:9/callback")
+        .await
+        .expect("the login did not start");
+    let pending = oauth::take_pending(&start.state).expect("the login state was not kept");
+    assert!(pending.authorization_endpoint.starts_with(&auth_base));
+
+    let asked = resource
+        .asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        asked,
+        vec![
+            "/.well-known/oauth-protected-resource/mcp".to_string(),
+            "/.well-known/oauth-protected-resource".to_string(),
+        ],
+        "the two addresses a resource can publish at were not tried in order"
+    );
+}
+
+/// The third place a document can be read: the `resource_metadata` of the 401 a
+/// server answers when it wants a token. Some servers only say it there.
+#[tokio::test]
+async fn the_document_is_also_read_from_the_401_challenge() {
+    let (auth_base, _) = spawn_auth_server().await;
+    let (mcp_url, _) = spawn_resource(&[auth_base.clone()], Publishes::OnlyInTheChallenge).await;
+
+    let start = oauth::begin_login(&unique("challenge"), &mcp_url, "http://127.0.0.1:9/callback")
+        .await
+        .expect("the login did not start");
+    let pending = oauth::take_pending(&start.state).expect("the login state was not kept");
+    assert!(
+        pending.authorization_endpoint.starts_with(&auth_base),
+        "the challenge did not lead to the authorization server"
+    );
+}
+
+/// PKCE with S256 is the only challenge Blazer can produce. A server that lists
+/// its methods and does not have it would take the login and refuse the code
+/// later; saying so before the browser opens is cheaper.
+#[tokio::test]
+async fn a_server_that_cannot_do_s256_is_refused_before_the_browser_opens() {
+    let (auth_base, _) = spawn_auth_server_without_s256().await;
+    let (mcp_url, _) = spawn_resource(&[auth_base], Publishes::AtTheRoot).await;
+
+    let error = oauth::begin_login(&unique("plain"), &mcp_url, "http://127.0.0.1:9/callback")
+        .await
+        .err()
+        .expect("a server without S256 was accepted");
+    assert!(
+        error.to_string().contains("S256"),
+        "the error does not say what is missing: {error}"
     );
 }

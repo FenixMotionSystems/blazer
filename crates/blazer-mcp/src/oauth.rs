@@ -294,11 +294,31 @@ pub struct AuthorizationServerMetadata {
     pub code_challenge_methods_supported: Vec<String>,
 }
 
-async fn fetch_metadata(url: &str) -> Option<AuthorizationServerMetadata> {
-    let client = reqwest::Client::builder()
+/// What a server publishes about itself as a resource (RFC 9728): the address
+/// that is an audience for the token, and who issues it.
+///
+/// A server that names its own origin as the authorization server needs neither
+/// field, and one that publishes nothing at all is where the metadata at its own
+/// origin is still worth a try: that is how the servers that predate the RFC
+/// describe themselves.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProtectedResourceMetadata {
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub authorization_servers: Vec<String>,
+    #[serde(default)]
+    pub scopes_supported: Vec<String>,
+}
+
+fn http_client() -> anyhow::Result<reqwest::Client> {
+    reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
-        .ok()?;
+        .map_err(|error| anyhow::anyhow!("no http client for oauth discovery: {error}"))
+}
+
+async fn get_json(client: &reqwest::Client, url: &str) -> Option<serde_json::Value> {
     let response = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -306,19 +326,99 @@ async fn fetch_metadata(url: &str) -> Option<AuthorizationServerMetadata> {
         .await
         .ok()?;
     if !response.status().is_success() {
-        tracing::debug!(url = %url, status = %response.status(), "no oauth metadata here");
+        tracing::debug!(url = %url, status = %response.status(), "nothing to read here");
         return None;
     }
     response.json().await.ok()
 }
 
-/// Where the MCP server says its authorization server is (RFC 9728), and what
-/// that one offers.
-pub struct Discovered {
-    /// The MCP server itself: the code is asked for this resource (RFC 8707),
-    /// so a token minted for one server cannot be replayed at another.
-    pub resource: String,
-    pub metadata: AuthorizationServerMetadata,
+/// The addresses a resource may publish its document at, in the order the RFC
+/// 9728 asks for: under its own path when it lives under one, then at the root.
+fn protected_resource_urls(mcp_url: &str) -> Vec<String> {
+    let origin = origin_of(mcp_url);
+    let path = url::Url::parse(mcp_url)
+        .map(|parsed| parsed.path().trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    let mut urls = Vec::new();
+    if !path.is_empty() && path != "/" {
+        urls.push(format!(
+            "{origin}/.well-known/oauth-protected-resource{path}"
+        ));
+    }
+    urls.push(format!("{origin}/.well-known/oauth-protected-resource"));
+    urls
+}
+
+/// The `resource_metadata` a 401 points at (RFC 9728 §3.1): the other place a
+/// server may say where its document is, and the only one some of them use.
+async fn metadata_url_from_challenge(client: &reqwest::Client, mcp_url: &str) -> Option<String> {
+    // An MCP client would send `initialize`; the server answers 401 before it
+    // reads a word of it, which is the whole point of asking this way.
+    let response = client
+        .post(mcp_url)
+        .header(reqwest::header::ACCEPT, "application/json, text/event-stream")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {},
+        }))
+        .send()
+        .await
+        .ok()?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    let challenge = response.headers().get(reqwest::header::WWW_AUTHENTICATE)?;
+    let challenge = challenge.to_str().ok()?;
+    let start = challenge.find("resource_metadata=\"")? + "resource_metadata=\"".len();
+    let rest = &challenge[start..];
+    let end = rest.find('"')?;
+    let url = &rest[..end];
+    (!url.trim().is_empty()).then(|| url.trim().to_string())
+}
+
+/// Reads where a resource says its authorization server is, trying the
+/// well-known addresses and then the challenge of its 401.
+async fn protected_resource(
+    client: &reqwest::Client,
+    mcp_url: &str,
+    asked: &mut Vec<String>,
+) -> Option<ProtectedResourceMetadata> {
+    for url in protected_resource_urls(mcp_url) {
+        asked.push(url.clone());
+        if let Some(document) = get_json(client, &url).await {
+            if let Ok(metadata) = serde_json::from_value::<ProtectedResourceMetadata>(document) {
+                return Some(metadata);
+            }
+        }
+    }
+    let url = metadata_url_from_challenge(client, mcp_url).await?;
+    asked.push(url.clone());
+    let document = get_json(client, &url).await?;
+    serde_json::from_value::<ProtectedResourceMetadata>(document).ok()
+}
+
+/// The authorization server's own description, at the two addresses it may live
+/// at: RFC 8414's, and the OpenID one many providers publish instead.
+async fn authorization_server_metadata(
+    client: &reqwest::Client,
+    base: &str,
+    asked: &mut Vec<String>,
+) -> Option<AuthorizationServerMetadata> {
+    let base = base.trim_end_matches('/');
+    for url in [
+        format!("{base}/.well-known/oauth-authorization-server"),
+        format!("{base}/.well-known/openid-configuration"),
+    ] {
+        asked.push(url.clone());
+        if let Some(document) = get_json(client, &url).await {
+            if let Ok(metadata) = serde_json::from_value::<AuthorizationServerMetadata>(document) {
+                return Some(metadata);
+            }
+        }
+    }
+    None
 }
 
 fn origin_of(url: &str) -> String {
@@ -337,28 +437,84 @@ fn origin_of(url: &str) -> String {
     origin
 }
 
-/// Finds the authorization server of an MCP URL. Today it asks the server's own
-/// origin for RFC 8414 metadata; the MCP spec puts a protected-resource document
-/// first (RFC 9728), which is the next step.
+/// Who authorizes an MCP server, and what a login has to ask for.
+pub struct Discovered {
+    /// The audience the code is asked for (RFC 8707), so a token minted for one
+    /// server cannot be replayed at another. Comes from the resource document
+    /// when it says it, and is the MCP url otherwise.
+    pub resource: String,
+    pub metadata: AuthorizationServerMetadata,
+    /// What the login should ask for: the resource's list first, then the
+    /// authorization server's own.
+    pub scopes: Vec<String>,
+}
+
+/// Finds who authorizes an MCP server, the way the MCP spec says:
+///
+/// 1. the resource's own document (RFC 9728), at its well-known address or in
+///    the challenge of its 401, names the authorization servers;
+/// 2. that one describes itself (RFC 8414) with the endpoints the login needs;
+///
+/// and, for a server that publishes nothing, the origin it lives at is asked
+/// directly — which is what the first draft did for every server.
 pub async fn discover(mcp_url: &str) -> anyhow::Result<Discovered> {
-    let origin = origin_of(mcp_url);
-    let metadata_url = format!("{origin}/.well-known/oauth-authorization-server");
-    let metadata = fetch_metadata(&metadata_url).await.ok_or_else(|| {
-        anyhow::anyhow!(
-            "the server at {} describes no authorization server (no usable {}), so there is nothing to log in to",
-            crate::types::mask_url(mcp_url),
-            metadata_url
-        )
-    })?;
-    if metadata.authorization_endpoint.is_none() || metadata.token_endpoint.is_none() {
-        anyhow::bail!(
-            "the oauth metadata at {metadata_url} is missing 'authorization_endpoint' or 'token_endpoint'"
-        );
+    let client = http_client()?;
+    let mut asked: Vec<String> = Vec::new();
+
+    let mut resource = mcp_url.to_string();
+    let mut scopes: Vec<String> = Vec::new();
+    let mut servers: Vec<String> = Vec::new();
+
+    if let Some(document) = protected_resource(&client, mcp_url, &mut asked).await {
+        resource = document.resource.unwrap_or(resource);
+        scopes = document.scopes_supported;
+        servers = document.authorization_servers;
     }
-    Ok(Discovered {
-        resource: mcp_url.to_string(),
-        metadata,
-    })
+    if servers.is_empty() {
+        servers.push(origin_of(mcp_url));
+    }
+
+    let mut refused = Vec::new();
+    for server in &servers {
+        let Some(metadata) = authorization_server_metadata(&client, server, &mut asked).await
+        else {
+            refused.push(format!("{server} describes no authorization server"));
+            continue;
+        };
+        // Blazer only speaks the hashed challenge. A server that lists its
+        // methods and does not offer S256 would take the login and refuse the
+        // code afterwards; a server that lists nothing is given the benefit of
+        // the doubt, because PKCE is mandatory for public clients anyway.
+        let methods = &metadata.code_challenge_methods_supported;
+        if !methods.is_empty() && !methods.iter().any(|method| method == "S256") {
+            refused.push(format!(
+                "{server} offers no S256 code challenge (it lists: {})",
+                methods.join(", ")
+            ));
+            continue;
+        }
+        if metadata.authorization_endpoint.is_none() || metadata.token_endpoint.is_none() {
+            refused.push(format!(
+                "{server} describes no authorization_endpoint or token_endpoint"
+            ));
+            continue;
+        }
+        if scopes.is_empty() {
+            scopes = metadata.scopes_supported.clone();
+        }
+        return Ok(Discovered {
+            resource,
+            metadata,
+            scopes,
+        });
+    }
+
+    refused.push(format!("tried: {}", asked.join(", ")));
+    anyhow::bail!(
+        "the server at {} cannot be logged in to: {}",
+        crate::types::mask_url(mcp_url),
+        refused.join("; ")
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +565,7 @@ pub async fn begin_login(
         challenge,
         urlencoding::encode(&state),
     );
-    let scope = discovered.metadata.scopes_supported.join(" ");
+    let scope = discovered.scopes.join(" ");
     if !scope.is_empty() {
         auth_url.push_str(&format!("&scope={}", urlencoding::encode(&scope)));
     }
