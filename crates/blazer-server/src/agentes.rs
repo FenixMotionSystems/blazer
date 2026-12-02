@@ -7,6 +7,8 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use base64::Engine as _;
+use blazer_common::llm::{ChatInput, ChatMessage as LlmChatMessage, ImageAttachment, StreamEvent};
 use blazer_common::ClientSurface;
 use blazer_core::{parse_agent_md, to_agent_md, AgentDefinition};
 use blazer_rag::{HttpEmbedder, IndexKey, RagEngine, VectorStore};
@@ -40,28 +42,7 @@ pub fn project_memory_dir(state: &crate::AppState, slug: &str) -> PathBuf {
 /// checked first. Binding is not transitive: the target's own `.bound-to` (if
 /// any) is NOT followed further, to avoid binding chains/cycles.
 pub fn resolve_project_memory_dir(state: &crate::AppState, slug: &str) -> std::io::Result<PathBuf> {
-    let own = project_memory_dir(state, slug);
-    let marker = own.join(".bound-to");
-    match std::fs::read_to_string(&marker) {
-        Ok(target_slug) => {
-            let target_slug = target_slug.trim();
-            if is_safe_slug(target_slug) {
-                Ok(project_memory_dir(state, target_slug))
-            } else {
-                // Corrupted/malicious marker (e.g. a traversal payload like
-                // "../../escape"). Don't hard-fail memory access over a bad
-                // marker — treat it like "not bound" and use the workspace's
-                // own memory dir.
-                warn!(
-                    "Ignoring invalid .bound-to marker for '{}': {:?} is not a safe slug",
-                    slug, target_slug
-                );
-                Ok(own)
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(own),
-        Err(e) => Err(e),
-    }
+    Ok(resolve_project_memory_dir_in(&projects_root(state), slug))
 }
 
 /// Remove everything under a project directory EXCEPT `memory/` — this is
@@ -103,6 +84,118 @@ fn dir_is_empty(dir: &Path) -> bool {
 /// empty project. Pure — unit-tested.
 pub fn is_listable_project_dir(dir: &Path) -> bool {
     dir.join(".blazer").is_dir()
+}
+
+// ---------------------------------------------------------------------------
+// The project's own name, description and instructions (`.blazer/project.toml`,
+// DA5)
+// ---------------------------------------------------------------------------
+
+/// What a project carries from now on: its name, its description and the
+/// instructions every chat in it rides with. The folder keeps the slug:
+/// renaming moves the name, never the directory, so every session, asset and
+/// agent that points at `<slug>` keeps pointing at the same place.
+#[derive(Serialize, serde::Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct ProjectMeta {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// A text of the project's own that goes to every chat in it, with or
+    /// without an agent (answer 4 of the design). Empty means none, and an
+    /// empty one adds nothing to the prompt.
+    #[serde(default)]
+    pub instructions: String,
+}
+
+pub const PROJECT_META_FILE: &str = "project.toml";
+
+pub fn project_meta_path(dir: &Path) -> PathBuf {
+    dir.join(".blazer").join(PROJECT_META_FILE)
+}
+
+/// The stored name, description and instructions, or `None` when the project
+/// has no file yet (every project created before DA5 has none).
+pub fn read_project_meta(dir: &Path) -> Option<ProjectMeta> {
+    let text = std::fs::read_to_string(project_meta_path(dir)).ok()?;
+    toml::from_str(&text).ok()
+}
+
+/// Writes the file atomically: a half-written name is worse than the old one.
+pub fn write_project_meta(dir: &Path, meta: &ProjectMeta) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir.join(".blazer"))?;
+    let text = toml::to_string(meta)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let path = project_meta_path(dir);
+    let temp = path.with_extension("toml.tmp");
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, &path)
+}
+
+/// The name to show: the project's own, or the folder's when it has none.
+pub fn project_display_name(dir: &Path, slug: &str) -> String {
+    read_project_meta(dir)
+        .map(|meta| meta.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| slug.replace('-', " "))
+}
+
+/// The project's memory as a share: its own, or the one it reads through its
+/// `.bound-to` marker (P25: the panel said «Memoria: Configurar» and never
+/// named the project it was reading from).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMemoryBinding {
+    pub own: bool,
+    pub bound_to: Option<String>,
+    pub bound_to_name: Option<String>,
+}
+
+pub fn project_memory_binding(state: &crate::AppState, slug: &str) -> ProjectMemoryBinding {
+    let marker = project_memory_dir(state, slug).join(".bound-to");
+    let target = std::fs::read_to_string(marker)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| is_safe_slug(text) && text != slug);
+    match target {
+        Some(target) => ProjectMemoryBinding {
+            own: false,
+            bound_to_name: Some(project_display_name(&project_dir(state, &target), &target)),
+            bound_to: Some(target),
+        },
+        None => ProjectMemoryBinding {
+            own: true,
+            bound_to: None,
+            bound_to_name: None,
+        },
+    }
+}
+
+/// Resolves a project's memory dir inside a given projects root, following its
+/// `.bound-to` marker. One function for the panel handlers (`agentes`) and for
+/// Ajustes › Memoria (`memory_api`), so the two cannot disagree about where a
+/// project's notes live.
+///
+/// Binding is not transitive: the target's own marker is NOT followed, which
+/// keeps chains (and cycles) impossible.
+pub fn resolve_project_memory_dir_in(projects_root: &Path, slug: &str) -> PathBuf {
+    let own = projects_root.join(slug).join("memory");
+    match std::fs::read_to_string(own.join(".bound-to")) {
+        Ok(target) => {
+            let target = target.trim();
+            if is_safe_slug(target) && target != slug {
+                projects_root.join(target).join("memory")
+            } else {
+                // Corrupted marker (e.g. a traversal payload): do not fail every
+                // memory access over it; behave as an unbound project.
+                warn!(
+                    "Ignoring invalid .bound-to marker for '{}': {:?} is not a safe slug",
+                    slug, target
+                );
+                own
+            }
+        }
+        Err(_) => own,
+    }
 }
 
 #[derive(Serialize, serde::Deserialize, PartialEq, Debug)]
@@ -282,6 +375,45 @@ pub async fn bind_project_memory_handler(
     bind_project_memory(&state, &slug, &payload.target)
         .map(|_| StatusCode::OK)
         .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response())
+}
+
+/// GET /api/projects/:slug/memory/binding — whose memory this project reads.
+pub async fn get_project_memory_binding_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+) -> Result<Json<ProjectMemoryBinding>, StatusCode> {
+    if !is_safe_slug(&slug) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !project_dir(&state, &slug).is_dir() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(project_memory_binding(&state, &slug)))
+}
+
+/// DELETE /api/projects/:slug/memory/bind — let a shared memory go, back to its
+/// own folder. The notes stay where they were: this project stops reading them.
+pub async fn unbind_project_memory_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+) -> Result<impl IntoResponse, Response> {
+    if !is_safe_slug(&slug) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
+    }
+    let marker = project_memory_dir(&state, &slug).join(".bound-to");
+    match std::fs::remove_file(&marker) {
+        Ok(()) => Ok(StatusCode::OK),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StatusCode::OK),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()),
+    }
 }
 
 /// GET /api/projects/memory-targets — projects that own their memory (not
@@ -1163,12 +1295,24 @@ pub async fn create_project_handler(
     let blazer_dir = dir.join(".blazer");
 
     if dir.is_dir() {
-        let derived_name = slug.replace('-', " ");
+        // A project that already exists keeps the name it has. Filling in the
+        // file (projects created before DA5 have none) is a migration, not a
+        // rename: the person asked for this name now, and no other name exists.
+        if read_project_meta(&dir).is_none() {
+            let _ = write_project_meta(
+                &dir,
+                &ProjectMeta {
+                    name: name.to_string(),
+                    description: String::new(),
+                    instructions: String::new(),
+                },
+            );
+        }
         return Ok((
             StatusCode::OK,
             Json(CreateProjectResponse {
-                slug,
-                name: derived_name,
+                slug: slug.clone(),
+                name: project_display_name(&dir, &slug),
             }),
         ));
     }
@@ -1181,14 +1325,111 @@ pub async fn create_project_handler(
             .into_response()
     })?;
 
-    let derived_name = slug.replace('-', " ");
+    write_project_meta(
+        &dir,
+        &ProjectMeta {
+            name: name.to_string(),
+            description: String::new(),
+            instructions: String::new(),
+        },
+    )
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to write project.toml: {e}") })),
+        )
+            .into_response()
+    })?;
+
     Ok((
         StatusCode::CREATED,
         Json(CreateProjectResponse {
             slug,
-            name: derived_name,
+            name: name.to_string(),
         }),
     ))
+}
+
+#[derive(serde::Deserialize)]
+pub struct RenameProjectRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Absent leaves the stored text alone: the form that only renames must not
+    /// wipe the instructions of a project that has them.
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectMetaResponse {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+}
+
+/// `PUT /api/projects/:slug` — give the project a name of its own, a
+/// description and the instructions its chats ride with. The folder is not
+/// touched: `slug` keeps addressing sessions, assets, agents, knowledge and
+/// memory.
+pub async fn rename_project_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(payload): Json<RenameProjectRequest>,
+) -> Result<Json<ProjectMetaResponse>, Response> {
+    if !is_safe_slug(&slug) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid slug" })),
+        )
+            .into_response());
+    }
+    let dir = project_dir(&state, &slug);
+    if !dir.is_dir() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "project not found" })),
+        )
+            .into_response());
+    }
+    let name = payload.name.trim();
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "project name cannot be empty" })),
+        )
+            .into_response());
+    }
+    let description = payload.description.unwrap_or_default().trim().to_string();
+    let previous = read_project_meta(&dir).unwrap_or_default();
+    let instructions = payload
+        .instructions
+        .map(|text| text.trim().to_string())
+        .unwrap_or(previous.instructions);
+    write_project_meta(
+        &dir,
+        &ProjectMeta {
+            name: name.to_string(),
+            description: description.clone(),
+            instructions: instructions.clone(),
+        },
+    )
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response()
+    })?;
+    info!("project {slug} renamed to {name:?}");
+    Ok(Json(ProjectMetaResponse {
+        slug,
+        name: name.to_string(),
+        description,
+        instructions,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,6 +1448,10 @@ pub struct ProjectSessionInfo {
 pub struct ProjectInfo {
     pub slug: String,
     pub name: String,
+    /// The project's own description; empty for a project that has none yet.
+    pub description: String,
+    /// What every chat of the project carries, agent or not (DA5).
+    pub instructions: String,
     pub has_agent: bool,
     pub agent_name: Option<String>,
     pub agent_count: usize,
@@ -1290,12 +1535,16 @@ pub async fn list_projects_handler(
 
             let sessions = sessions_for_slug(&session_index, slug);
 
-            // Derive a human-friendly name from the slug
-            let name = slug.replace('-', " ");
+            // The project's own name and description when it has them; the
+            // folder's otherwise, exactly as it always did (DA5).
+            let meta = read_project_meta(&path).unwrap_or_default();
+            let name = project_display_name(&path, slug);
 
             projects.push(ProjectInfo {
                 slug: slug.to_string(),
                 name,
+                description: meta.description,
+                instructions: meta.instructions,
                 has_agent,
                 agent_name,
                 agent_count,
@@ -1581,20 +1830,34 @@ pub fn knowledge_manifest(project_dir: &Path) -> Option<String> {
     Some(manifest)
 }
 
-/// The system prompt of a turn with a project agent: Blazer's own prompt for the
-/// surface, then the agent's instructions, then the documents the project has.
+/// The system prompt of a turn in a project: Blazer's own prompt for the
+/// surface, then the project's instructions, then the agent's, then the
+/// documents the project has.
 ///
 /// One function because the chat and the trial run (`agent_probe`, `test_agent`,
 /// «Probar») must send the same prompt. Two copies of these twelve lines is how
 /// the preview tab came to test an agent nobody had: another system prompt, no
 /// tools, no knowledge (P16). The order is the chat's, and it matters: the
-/// agent's words ride after Blazer's, and the knowledge list closes the block.
+/// project's words are shared by every chat in it, the agent's refine them, and
+/// the knowledge list closes the block.
 pub fn compose_agent_system_prompt(
     base_prompt: String,
     agent: Option<&AgentDefinition>,
     project_root: Option<&Path>,
 ) -> String {
     let mut system_prompt = base_prompt;
+    if let Some(project_root) = project_root {
+        // The project's instructions go to every chat in it, with or without an
+        // agent (answer 4 of the design). Empty ones add nothing: no heading
+        // and no tokens spent on saying nothing.
+        if let Some(meta) = read_project_meta(project_root) {
+            let instructions = meta.instructions.trim();
+            if !instructions.is_empty() {
+                system_prompt.push_str("\n\n## Project instructions\n");
+                system_prompt.push_str(instructions);
+            }
+        }
+    }
     if let Some(agent) = agent {
         if !agent.system_prompt.trim().is_empty() {
             system_prompt.push_str("\n\n");
@@ -1610,8 +1873,264 @@ pub fn compose_agent_system_prompt(
     system_prompt
 }
 
-/// `POST /api/projects/:slug/knowledge` — upload a file to the project's knowledge dir.
-/// Converts documents to readable `.md` files; scanned PDFs route to the OCR pipeline.
+/// What the server can do with an uploaded knowledge file.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum KnowledgeUploadPlan {
+    /// Markdown and plain text are already the shape the project stores.
+    Markdown,
+    /// pdf, docx, xlsx/xls, ods, csv: `doc_convert` knows them.
+    Document,
+    /// png, jpg, webp, gif: text plus a description from the vision model.
+    Image,
+}
+
+/// The plan for a filename, or `None` for a format the server cannot read.
+///
+/// This is the list the upload button offers, and the one the server enforces.
+/// An unknown file used to be stored with a note («could not be converted to
+/// text») and indexed as if it were a document (P22).
+pub fn knowledge_upload_plan(filename: &str) -> Option<KnowledgeUploadPlan> {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "md" | "markdown" | "txt" => Some(KnowledgeUploadPlan::Markdown),
+        "pdf" | "docx" | "xlsx" | "xls" | "ods" | "csv" => Some(KnowledgeUploadPlan::Document),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => Some(KnowledgeUploadPlan::Image),
+        _ => None,
+    }
+}
+
+/// A refused upload: the HTTP status, the machine reason the web translates,
+/// the file it is about, and a sentence for the log and for clients that do not
+/// know the reason.
+#[derive(Debug)]
+pub struct KnowledgeRefusal {
+    pub status: StatusCode,
+    pub reason: &'static str,
+    pub file: String,
+    pub message: String,
+}
+
+impl KnowledgeRefusal {
+    fn unsupported(file: &str) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            reason: "unsupported-format",
+            file: file.to_string(),
+            message: format!(
+                "'{file}': unsupported format. md, txt, pdf, docx, xlsx, ods, csv and images are read."
+            ),
+        }
+    }
+
+    fn no_vision(file: &str) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            reason: "no-vision",
+            file: file.to_string(),
+            message: format!(
+                "'{file}' is an image and this server has no vision model configured."
+            ),
+        }
+    }
+
+    fn conversion(file: &str, why: String) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            reason: "convert-failed",
+            file: file.to_string(),
+            message: format!("'{file}' could not be converted to text: {why}"),
+        }
+    }
+}
+
+fn image_mime(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "image/png",
+    }
+}
+
+/// The markdown a described image becomes: the file's name as the heading, then
+/// what the vision model read in it (its text included).
+pub fn image_knowledge_markdown(filename: &str, description: &str) -> String {
+    let stem = filename
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(filename);
+    format!("# {stem}\n\n{}\n", description.trim())
+}
+
+/// One call to the vision route: transcribe whatever text the image carries and
+/// describe the rest. This is the «OCR + visión» of the design in one turn; the
+/// gate is the vision route, so a server without one refuses the image instead
+/// of indexing a note that says it could not read it.
+async fn describe_image_with_vision(
+    state: &crate::AppState,
+    filename: &str,
+    data: &[u8],
+) -> Result<String, KnowledgeRefusal> {
+    let routes = state
+        .backend
+        .route_handles()
+        .await
+        .map_err(|e| KnowledgeRefusal::conversion(filename, format!("vision route: {e}")))?;
+    if !routes.image_analysis_available() {
+        return Err(KnowledgeRefusal::no_vision(filename));
+    }
+    let mime = image_mime(filename);
+    let data_url = format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(data)
+    );
+    let prompt = "Read this image as a document. Transcribe every piece of text it contains exactly, \
+                  then describe what else it shows (objects, people, charts, layout) in a few \
+                  sentences. Answer in markdown, without a title and without preamble.";
+    let input = ChatInput {
+        system: String::new(),
+        messages: vec![LlmChatMessage::with_images(
+            "user",
+            prompt,
+            vec![ImageAttachment {
+                path: data_url,
+                mime_type: mime.to_string(),
+            }],
+        )],
+        temperature: Some(0.1),
+        ..Default::default()
+    };
+    let mut rx = routes
+        .vision
+        .client
+        .stream_completion(input, tokio_util::sync::CancellationToken::new());
+    let mut text = String::new();
+    loop {
+        match rx.recv().await {
+            Some(StreamEvent::Token { content }) => text.push_str(&content),
+            Some(StreamEvent::Done { .. }) | None => break,
+            Some(StreamEvent::Error { message }) => {
+                return Err(KnowledgeRefusal::conversion(
+                    filename,
+                    format!("vision: {message}"),
+                ))
+            }
+            Some(StreamEvent::ToolCalls(_))
+            | Some(StreamEvent::ToolCallDelta { .. })
+            | Some(StreamEvent::Reasoning(_))
+            | Some(StreamEvent::Usage(_))
+            | Some(StreamEvent::CacheUsage { .. }) => {}
+        }
+    }
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Err(KnowledgeRefusal::conversion(
+            filename,
+            "the vision model returned nothing".to_string(),
+        ));
+    }
+    Ok(text)
+}
+
+/// Turns one upload into the project's knowledge: the markdown that gets indexed
+/// and, for a converted document or an image, the original beside it.
+///
+/// Nothing is written until the conversion worked, so a refused upload leaves
+/// no file behind (P22: the old handler saved the original first and a note
+/// saying it could not be read, and indexed that note).
+pub async fn store_knowledge_upload(
+    state: &crate::AppState,
+    slug: &str,
+    filename: &str,
+    data: &[u8],
+) -> Result<Vec<String>, KnowledgeRefusal> {
+    let safe_name = sanitize_upload_filename(filename);
+    let plan = knowledge_upload_plan(&safe_name)
+        .ok_or_else(|| KnowledgeRefusal::unsupported(&safe_name))?;
+    let kdir = knowledge_dir(&project_dir(state, slug));
+    std::fs::create_dir_all(&kdir)
+        .map_err(|e| KnowledgeRefusal::conversion(&safe_name, e.to_string()))?;
+    let md_name = knowledge_md_name(&safe_name);
+    let md_path = kdir.join(&md_name);
+
+    let md = match plan {
+        KnowledgeUploadPlan::Markdown => String::from_utf8_lossy(data).into_owned(),
+        KnowledgeUploadPlan::Document => match doc_convert::convert(data, &safe_name) {
+            doc_convert::ConvertOutcome::Text(md) => md,
+            doc_convert::ConvertOutcome::NeedsOcr => {
+                // A scanned PDF: the OCR pipeline reads it and the text it
+                // returns is the document. No OCR answer means no document,
+                // not a note claiming one.
+                let (staged, url) = crate::stage_pdf_for_glmocr(data)
+                    .await
+                    .map_err(|e| KnowledgeRefusal::conversion(&safe_name, e))?;
+                let parsed = crate::glmocr_parse(vec![url]).await;
+                let _ = tokio::fs::remove_file(&staged).await;
+                let parsed =
+                    parsed.map_err(|e| KnowledgeRefusal::conversion(&safe_name, e))?;
+                let text = parsed.markdown_result.trim().to_string();
+                if text.is_empty() {
+                    return Err(KnowledgeRefusal::conversion(
+                        &safe_name,
+                        "OCR returned nothing".to_string(),
+                    ));
+                }
+                text
+            }
+            doc_convert::ConvertOutcome::Unsupported => {
+                return Err(KnowledgeRefusal::unsupported(&safe_name))
+            }
+        },
+        KnowledgeUploadPlan::Image => {
+            let description = describe_image_with_vision(state, &safe_name, data).await?;
+            image_knowledge_markdown(&safe_name, &description)
+        }
+    };
+
+    // The conversion worked: now the disk.
+    if plan != KnowledgeUploadPlan::Markdown {
+        std::fs::write(kdir.join(&safe_name), data)
+            .map_err(|e| KnowledgeRefusal::conversion(&safe_name, e.to_string()))?;
+    }
+    std::fs::write(&md_path, &md)
+        .map_err(|e| KnowledgeRefusal::conversion(&safe_name, e.to_string()))?;
+
+    // Index the text. Best effort: a server without an embeddings route still
+    // serves the manifest and the whole-document read.
+    if let Some(engine) = rag_engine_for(state).await {
+        match tokio::fs::read_to_string(&md_path).await {
+            Ok(content) => {
+                let slug = slug.to_string();
+                let source = safe_name.clone();
+                tokio::spawn(async move {
+                    match engine
+                        .ingest(&IndexKey::knowledge(&slug), &content, &source)
+                        .await
+                    {
+                        Ok(n) => info!("Ingested {} chunks for {}", n, source),
+                        Err(e) => warn!("RAG ingest failed for {}: {}", source, e),
+                    }
+                });
+            }
+            Err(e) => warn!("Failed to read converted md for RAG ingest: {}", e),
+        }
+    }
+
+    info!("Uploaded knowledge file: {safe_name}");
+    Ok(vec![safe_name])
+}
+
+/// `POST /api/projects/:slug/knowledge` — upload files to the project's knowledge
+/// dir. Documents become readable `.md`; an image needs the vision route (its
+/// text and a description become one document); anything else is refused, naming
+/// the file, with nothing written and nothing indexed.
 pub async fn upload_knowledge_handler(
     State(state): State<Arc<crate::AppState>>,
     AxumPath(slug): AxumPath<String>,
@@ -1625,18 +2144,7 @@ pub async fn upload_knowledge_handler(
             .into_response());
     }
 
-    let dir = project_dir(&state, &slug);
-    let kdir = knowledge_dir(&dir);
-    std::fs::create_dir_all(&kdir).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
-        )
-            .into_response()
-    })?;
-
     let mut uploaded = Vec::new();
-
     let mut fields = multipart;
     while let Some(field) = fields.next_field().await.map_err(|e| {
         (
@@ -1646,8 +2154,6 @@ pub async fn upload_knowledge_handler(
             .into_response()
     })? {
         let filename = field.file_name().unwrap_or("upload.bin").to_string();
-        let safe_name = sanitize_upload_filename(&filename);
-
         let data = field.bytes().await.map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
@@ -1656,118 +2162,20 @@ pub async fn upload_knowledge_handler(
                 .into_response()
         })?;
 
-        let path = kdir.join(&safe_name);
-        let md_path = kdir.join(knowledge_md_name(&safe_name));
-
-        // If the upload is already markdown, write it once — no conversion needed.
-        let is_already_md = {
-            let lower = safe_name.to_ascii_lowercase();
-            lower.ends_with(".md") || lower.ends_with(".markdown")
-        };
-
-        if is_already_md {
-            std::fs::write(&md_path, &data).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": e.to_string()})),
+        match store_knowledge_upload(&state, &slug, &filename, &data).await {
+            Ok(mut names) => uploaded.append(&mut names),
+            Err(refusal) => {
+                return Err((
+                    refusal.status,
+                    Json(json!({
+                        "error": refusal.message,
+                        "reason": refusal.reason,
+                        "file": refusal.file,
+                    })),
                 )
-                    .into_response()
-            })?;
-        } else {
-            // Save the original non-md file
-            std::fs::write(&path, &data).map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": e.to_string()})),
-                )
-                    .into_response()
-            })?;
-
-            // Convert the uploaded file to readable markdown
-            match doc_convert::convert(&data, &safe_name) {
-                doc_convert::ConvertOutcome::Text(md) => {
-                    if let Err(e) = std::fs::write(&md_path, &md) {
-                        warn!(
-                            "Failed to write converted markdown for {}: {}",
-                            safe_name, e
-                        );
-                    } else {
-                        info!("Converted {} to {}", safe_name, md_path.display());
-                    }
-                }
-                doc_convert::ConvertOutcome::NeedsOcr => {
-                    // Route scanned PDFs to the OCR pipeline
-                    match crate::stage_pdf_for_glmocr(&data).await {
-                        Ok((staged_path, glmocr_url)) => {
-                            match crate::glmocr_parse(vec![glmocr_url]).await {
-                                Ok(ocr_result) => {
-                                    let md = ocr_result.markdown_result.trim().to_string();
-                                    if md.is_empty() {
-                                        let note =
-                                            "OCR returned empty result for this scanned PDF.";
-                                        let _ = std::fs::write(&md_path, note);
-                                    } else {
-                                        let _ = std::fs::write(&md_path, &md);
-                                        info!(
-                                            "OCR-converted {} to {}",
-                                            safe_name,
-                                            md_path.display()
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!("OCR failed for {}: {}", safe_name, e);
-                                    let _ = std::fs::write(&md_path, format!("OCR failed: {}", e));
-                                }
-                            }
-                            // The staged PDF only needs to exist during OCR; clean it up
-                            // so the OCR tmp dir doesn't leak one file per scanned upload.
-                            let _ = tokio::fs::remove_file(&staged_path).await;
-                        }
-                        Err(e) => {
-                            warn!("Failed to stage PDF for OCR {}: {}", safe_name, e);
-                            let _ = std::fs::write(&md_path, format!("PDF staging failed: {}", e));
-                        }
-                    }
-                }
-                doc_convert::ConvertOutcome::Unsupported => {
-                    let note = format!(
-                        "File '{}' uploaded but could not be converted to text.",
-                        safe_name
-                    );
-                    let _ = std::fs::write(&md_path, &note);
-                }
+                    .into_response())
             }
         }
-
-        // Ingest converted markdown into RAG engine (best-effort, never fails the upload)
-        if md_path.exists() {
-            if let Some(engine) = rag_engine_for(&state).await {
-                match tokio::fs::read_to_string(&md_path).await {
-                    Ok(md_content) => {
-                        let source_name = safe_name.clone();
-                        let slug_clone = slug.clone();
-                        tokio::spawn(async move {
-                            match engine
-                                .ingest(
-                                    &IndexKey::knowledge(&slug_clone),
-                                    &md_content,
-                                    &source_name,
-                                )
-                                .await
-                            {
-                                Ok(n) => info!("Ingested {} chunks for {}", n, source_name),
-                                Err(e) => warn!("RAG ingest failed for {}: {}", source_name, e),
-                            }
-                        });
-                    }
-                    Err(e) => warn!("Failed to read converted md for RAG ingest: {}", e),
-                }
-            }
-        }
-
-        info!("Uploaded knowledge file: {}", path.display());
-        uploaded.push(safe_name);
     }
 
     Ok(Json(json!({"ok": true, "files": uploaded})))
@@ -2461,6 +2869,358 @@ mod tests {
         // already-bound one, only to a "root" owner.
         std::fs::create_dir_all(project_memory_dir(&state, "tercero")).unwrap();
         assert!(bind_project_memory(&state, "tercero", "proyecto-ultrasecreto").is_err());
+    }
+
+    // --- DA5: a project's own name, and its memory as a share --------------
+
+    #[test]
+    fn a_project_name_is_its_own_and_falls_back_to_the_folder() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("diseno-web");
+        std::fs::create_dir_all(&project).unwrap();
+
+        // No project.toml yet: the name is the slug, as it always was.
+        assert_eq!(project_display_name(&project, "diseno-web"), "diseno web");
+
+        write_project_meta(
+            &project,
+            &ProjectMeta {
+                name: "Diseño Web".into(),
+                description: "La web nueva".into(),
+                instructions: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(project_display_name(&project, "diseno-web"), "Diseño Web");
+        let meta = read_project_meta(&project).unwrap();
+        assert_eq!(meta.description, "La web nueva");
+        assert!(project_meta_path(&project).ends_with(".blazer/project.toml"));
+    }
+
+    #[tokio::test]
+    async fn creating_a_project_keeps_the_name_it_was_given() {
+        let worktrees = tempdir().unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+
+        let res = create_project_handler(
+            axum::extract::State(state.clone()),
+            axum::Json(CreateProjectRequest {
+                name: "Diseño Web".into(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["slug"], "diseno-web");
+        assert_eq!(
+            json["name"], "Diseño Web",
+            "the name must not come back as the folder slug"
+        );
+
+        let dir = project_dir(&state, "diseno-web");
+        assert!(project_meta_path(&dir).is_file());
+        assert_eq!(read_project_meta(&dir).unwrap().name, "Diseño Web");
+    }
+
+    #[tokio::test]
+    async fn renaming_a_project_moves_the_name_not_the_folder() {
+        let worktrees = tempdir().unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+        let dir = project_dir(&state, "diseno-web");
+        std::fs::create_dir_all(dir.join(".blazer")).unwrap();
+
+        let res = rename_project_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("diseno-web".to_string()),
+            axum::Json(RenameProjectRequest {
+                name: "Diseño y marca".into(),
+                description: Some("Lo de siempre, con otro nombre".into()),
+                instructions: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["name"], "Diseño y marca");
+        assert_eq!(json["description"], "Lo de siempre, con otro nombre");
+
+        // The folder keeps the slug: renaming is not moving.
+        assert!(dir.is_dir());
+        assert!(!projects_root(&state).join("diseno-y-marca").exists());
+        assert_eq!(
+            read_project_meta(&dir).unwrap().name,
+            "Diseño y marca",
+            "the new name must be on disk for the next list"
+        );
+
+        // And the listing reads it.
+        let listed = list_projects_handler(axum::extract::State(state.clone())).await;
+        let renamed = listed
+            .0
+            .iter()
+            .find(|p| p.slug == "diseno-web")
+            .expect("the project is still listed under its slug");
+        assert_eq!(renamed.name, "Diseño y marca");
+    }
+
+    #[tokio::test]
+    async fn renaming_a_project_with_an_empty_name_is_refused() {
+        let worktrees = tempdir().unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+        std::fs::create_dir_all(project_dir(&state, "zorro").join(".blazer")).unwrap();
+
+        let res = rename_project_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("zorro".to_string()),
+            axum::Json(RenameProjectRequest {
+                name: "   ".into(),
+                description: None,
+                instructions: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            read_project_meta(&project_dir(&state, "zorro"))
+                .map(|m| m.name)
+                .unwrap_or_default(),
+            "",
+            "a refused rename must not touch the file"
+        );
+    }
+
+    // --- DA5: the project's instructions ride with every chat ---------------
+
+    #[test]
+    fn the_project_instructions_go_with_every_chat_even_without_an_agent() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("simracing");
+        std::fs::create_dir_all(project.join(".blazer")).unwrap();
+
+        // A project with no instructions adds nothing: no empty heading rides
+        // in every prompt, paying tokens for a line that says nothing.
+        assert_eq!(
+            compose_agent_system_prompt("base".into(), None, Some(&project)),
+            "base"
+        );
+
+        write_project_meta(
+            &project,
+            &ProjectMeta {
+                name: "Simracing".into(),
+                description: String::new(),
+                instructions: "Habla de coches y de tiempos de vuelta.".into(),
+            },
+        )
+        .unwrap();
+
+        // With no agent at all: the text is the project's, not an agent's.
+        let prompt = compose_agent_system_prompt("base".into(), None, Some(&project));
+        assert!(prompt.starts_with("base"), "Blazer's prompt still opens");
+        assert!(prompt.contains("## Project instructions"), "{prompt}");
+        assert!(
+            prompt.contains("Habla de coches y de tiempos de vuelta."),
+            "{prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_the_instructions_and_then_renaming_without_them_keeps_them() {
+        let worktrees = tempdir().unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+        let dir = project_dir(&state, "simracing");
+        std::fs::create_dir_all(dir.join(".blazer")).unwrap();
+
+        let res = rename_project_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("simracing".to_string()),
+            axum::Json(RenameProjectRequest {
+                name: "Simracing".into(),
+                description: None,
+                instructions: Some("Habla de coches.".into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["instructions"], "Habla de coches.");
+        assert_eq!(
+            read_project_meta(&dir).unwrap().instructions,
+            "Habla de coches."
+        );
+
+        // A client that only renames (the old form) must not wipe the text.
+        let res = rename_project_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("simracing".to_string()),
+            axum::Json(RenameProjectRequest {
+                name: "Simracing y circuito".into(),
+                description: None,
+                instructions: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let meta = read_project_meta(&dir).unwrap();
+        assert_eq!(meta.name, "Simracing y circuito");
+        assert_eq!(
+            meta.instructions, "Habla de coches.",
+            "a rename without instructions keeps them"
+        );
+
+        // And the listing carries them, which is where the panel reads them.
+        let listed = list_projects_handler(axum::extract::State(state.clone())).await;
+        let project = listed
+            .0
+            .iter()
+            .find(|p| p.slug == "simracing")
+            .expect("the project is listed");
+        assert_eq!(project.instructions, "Habla de coches.");
+    }
+
+    #[test]
+    fn the_memory_binding_says_whose_memory_a_project_reads() {
+        let worktrees = tempdir().unwrap();
+        let state = test_state_with_worktrees_dir(worktrees.path());
+
+        let owner = project_dir(&state, "simracing");
+        std::fs::create_dir_all(owner.join("memory")).unwrap();
+        write_project_meta(
+            &owner,
+            &ProjectMeta {
+                name: "Simracing".into(),
+                description: String::new(),
+                instructions: String::new(),
+            },
+        )
+        .unwrap();
+
+        let bound = project_dir(&state, "zorro");
+        std::fs::create_dir_all(bound.join("memory")).unwrap();
+        std::fs::write(bound.join("memory").join(".bound-to"), "simracing").unwrap();
+
+        let own = project_memory_binding(&state, "simracing");
+        assert!(own.own);
+        assert_eq!(own.bound_to, None);
+
+        let shared = project_memory_binding(&state, "zorro");
+        assert!(!shared.own);
+        assert_eq!(shared.bound_to.as_deref(), Some("simracing"));
+        assert_eq!(
+            shared.bound_to_name.as_deref(),
+            Some("Simracing"),
+            "the panel must name the project, not its slug"
+        );
+    }
+
+    // --- DA5: what the knowledge button accepts ------------------------------
+
+    #[test]
+    fn the_knowledge_upload_knows_which_formats_it_can_turn_into_text() {
+        use KnowledgeUploadPlan::*;
+        assert_eq!(knowledge_upload_plan("notas.md"), Some(Markdown));
+        assert_eq!(knowledge_upload_plan("notas.txt"), Some(Markdown));
+        assert_eq!(knowledge_upload_plan("informe.pdf"), Some(Document));
+        assert_eq!(knowledge_upload_plan("presupuesto.docx"), Some(Document));
+        assert_eq!(knowledge_upload_plan("ventas.xlsx"), Some(Document));
+        assert_eq!(knowledge_upload_plan("hoja.ods"), Some(Document));
+        assert_eq!(knowledge_upload_plan("datos.csv"), Some(Document));
+        assert_eq!(knowledge_upload_plan("foto.PNG"), Some(Image));
+        assert_eq!(knowledge_upload_plan("escaneo.jpg"), Some(Image));
+        assert_eq!(knowledge_upload_plan("animacion.gif"), Some(Image));
+        // Nothing else: an unknown file used to be stored with a note and
+        // indexed as if it were a document.
+        assert_eq!(knowledge_upload_plan("programa.exe"), None);
+        assert_eq!(knowledge_upload_plan("sin-extension"), None);
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_format_is_refused_and_indexes_nothing() {
+        let worktrees = tempdir().unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+
+        let err = store_knowledge_upload(&state, "zorro", "programa.exe", b"MZ...")
+            .await
+            .expect_err("an unsupported format must not be accepted");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.reason, "unsupported-format");
+        assert!(
+            err.message.to_lowercase().contains("unsupported format"),
+            "the error must name the problem, got: {}",
+            err.message
+        );
+
+        let kdir = knowledge_dir(&project_dir(&state, "zorro"));
+        let leftovers: Vec<_> = std::fs::read_dir(&kdir)
+            .map(|d| d.flatten().collect())
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "a refused upload must leave no file behind, found: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_spreadsheet_becomes_a_markdown_table_and_keeps_its_original() {
+        let worktrees = tempdir().unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+
+        let files = store_knowledge_upload(&state, "zorro", "ventas.csv", b"a,b\n1,2")
+            .await
+            .expect("csv is a format the server already knew how to convert");
+        assert_eq!(files, vec!["ventas.csv".to_string()]);
+
+        let kdir = knowledge_dir(&project_dir(&state, "zorro"));
+        let md = std::fs::read_to_string(kdir.join("ventas.csv.md")).unwrap();
+        assert!(md.contains("| a | b |"), "markdown table expected, got: {md}");
+        assert!(
+            kdir.join("ventas.csv").is_file(),
+            "the original stays next to the text"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_without_a_vision_model_is_refused_and_indexes_nothing() {
+        let worktrees = tempdir().unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+
+        let err = store_knowledge_upload(
+            &state,
+            "zorro",
+            "foto.png",
+            b"\x89PNG\r\n\x1a\n-not-really",
+        )
+        .await
+        .expect_err("with no vision route an image cannot become a document");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.reason, "no-vision");
+        assert!(
+            err.message.to_lowercase().contains("vision"),
+            "the error must say no vision model is configured, got: {}",
+            err.message
+        );
+
+        let kdir = knowledge_dir(&project_dir(&state, "zorro"));
+        let leftovers: Vec<_> = std::fs::read_dir(&kdir)
+            .map(|d| d.flatten().collect())
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "found: {leftovers:?}");
+    }
+
+    #[test]
+    fn an_image_description_becomes_a_markdown_document() {
+        let md = image_knowledge_markdown("foto.png", "Un gato sobre un teclado.\n\nHOLA");
+        assert!(md.starts_with("# foto"), "got: {md}");
+        assert!(md.contains("Un gato sobre un teclado."));
+        assert!(md.contains("HOLA"));
     }
 
     #[test]

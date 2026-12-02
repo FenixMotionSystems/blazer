@@ -19,7 +19,7 @@ use axum::{
     http::StatusCode,
     middleware,
     response::IntoResponse,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Router,
 };
 use blazer_common::llm::{
@@ -2008,7 +2008,9 @@ async fn main() -> Result<()> {
         )
         .route(
             "/api/projects/{slug}",
-            delete(agentes::delete_project_handler),
+            // DA5: the project's own name and description. Renaming touches
+            // `.blazer/project.toml`, never the folder.
+            put(agentes::rename_project_handler).delete(agentes::delete_project_handler),
         )
         .route(
             "/api/projects/{slug}/agent",
@@ -2061,7 +2063,14 @@ async fn main() -> Result<()> {
         )
         .route(
             "/api/projects/{slug}/memory/bind",
-            post(agentes::bind_project_memory_handler),
+            post(agentes::bind_project_memory_handler)
+                // Choosing its own memory again is how a share is let go.
+                .delete(agentes::unbind_project_memory_handler),
+        )
+        // Whose memory this project reads: «propia» or «compartida con X» (DA5).
+        .route(
+            "/api/projects/{slug}/memory/binding",
+            get(agentes::get_project_memory_binding_handler),
         )
         .route(
             "/api/projects/memory-targets",
