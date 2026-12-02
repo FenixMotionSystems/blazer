@@ -4259,7 +4259,8 @@ mod locked_title_tests {
 #[cfg(test)]
 mod blazer_dir_tests {
     use super::blazer_dir;
-    use crate::test_support::{blazer_home_guard, without_blazer_home};
+    use crate::test_support::{blazer_home_guard, with_blazer_home_pinned, without_blazer_home};
+    use std::path::PathBuf;
 
     /// The suite wrote the real `~/.blazer` for months (sub-agent files, a
     /// `client.toml` at 01:07). In a build under test, the root has to be a
@@ -4286,6 +4287,55 @@ mod blazer_dir_tests {
         assert_eq!(blazer_dir(), guard.path());
     }
 
+    /// One reading of what the barrier promises.
+    struct BarrierPicture {
+        /// The folder `blazer_dir()` answers: the barrier's under test.
+        here: PathBuf,
+        /// The person's own `~/.blazer`, which nothing of ours may touch.
+        real: PathBuf,
+        /// Every path of ours under `here`, with the name the guard reports.
+        paths: Vec<(&'static str, PathBuf)>,
+        /// The log folder a running command keeps, which under test does not
+        /// follow `here` (see `machine_guard::scratch_dir`).
+        scratch: PathBuf,
+    }
+
+    /// What the barrier promises, read in one go: where a build under test says
+    /// `~/.blazer` is, and every path this crate keeps under it.
+    ///
+    /// These are several reads of `BLAZER_HOME` and `HOME`, two globals a
+    /// sibling test moves while it runs: one for `here`, one inside
+    /// `tool_output_log::output_dir`, one inside `memory::resolve_scope_dir` and
+    /// one in `dirs::home_dir`. A pin landing between them is a picture that
+    /// contradicts itself, which is the flake the client's guard had on 02-12
+    /// (`informe-vibe-lote-50.md`, §1):
+    ///
+    /// ```text
+    /// tool_outputs: "/tmp/blazer-tests-3213909/sessions/…" is not under "/tmp/.tmpYCBYw2"
+    /// ```
+    ///
+    /// So the whole picture is taken inside `without_blazer_home`, which holds
+    /// the crate-wide lock every test that pins the home takes: while it is held
+    /// `BLAZER_HOME` cannot move, and the picture names one folder. `here` and
+    /// `real` used to be read after that lock was dropped.
+    fn barrier_picture() -> BarrierPicture {
+        without_blazer_home(|| BarrierPicture {
+            here: blazer_dir(),
+            real: dirs::home_dir()
+                .expect("a home directory")
+                .join(".blazer"),
+            paths: {
+                let mut paths = vec![("blazer_dir", blazer_dir())];
+                paths.push(("tool_outputs", crate::tool_output_log::output_dir("guard")));
+                if let Ok(memory) = crate::tools::memory::resolve_scope_dir("user", None) {
+                    paths.push(("memory", memory));
+                }
+                paths
+            },
+            scratch: blazer_common::machine_guard::scratch_dir("tmp"),
+        })
+    }
+
     /// Every file of Blazer's own that this crate keeps under the person's home
     /// answers inside `blazer_dir()`, which in a build under test is the
     /// barrier's. The list is the guard: a path built with
@@ -4293,25 +4343,15 @@ mod blazer_dir_tests {
     /// the person's own files are what the suite then reads and writes.
     #[test]
     fn a_test_build_keeps_every_personal_file_out_of_the_real_blazer_dir() {
-        let paths = without_blazer_home(|| {
-            let mut paths = vec![("blazer_dir", blazer_dir())];
-            paths.push(("tool_outputs", crate::tool_output_log::output_dir("guard")));
-            if let Ok(memory) = crate::tools::memory::resolve_scope_dir("user", None) {
-                paths.push(("memory", memory));
-            }
-            paths
-        });
-        let here = blazer_dir();
-        let real = dirs::home_dir()
-            .expect("a home directory")
-            .join(".blazer");
+        let picture = barrier_picture();
+        let here = picture.here;
         // The barrier's own place is under the system temp directory, so this
         // is not the person's folder whatever `HOME` says right now.
         assert!(
             here.starts_with(std::env::temp_dir()),
             "the suite must not write the real ~/.blazer: {here:?}"
         );
-        for (name, path) in paths {
+        for (name, path) in picture.paths {
             assert!(
                 path.starts_with(&here),
                 "{name}: {path:?} is not under {here:?}"
@@ -4319,17 +4359,97 @@ mod blazer_dir_tests {
         }
 
         // The scratch folder a running command keeps its log in is the one
-        // that does not follow `blazer_dir()` under test (see
-        // `machine_guard::scratch_dir`), and it is the barrier's all the same.
-        let scratch = blazer_common::machine_guard::scratch_dir("tmp");
+        // that does not follow `blazer_dir()` under test, and it is the
+        // barrier's all the same.
         assert!(
-            scratch.starts_with(std::env::temp_dir()),
-            "the scratch folder is the barrier's: {scratch:?}"
+            picture.scratch.starts_with(std::env::temp_dir()),
+            "the scratch folder is the barrier's: {:?}",
+            picture.scratch
         );
         assert!(
-            !scratch.starts_with(&real),
-            "the scratch folder is never the person's: {scratch:?}"
+            !picture.scratch.starts_with(&picture.real),
+            "the scratch folder is never the person's: {:?}",
+            picture.scratch
         );
+    }
+
+    /// The picture above has to be taken while no other test can move the home:
+    /// a pin that lands between its halves — the folder first, the paths next —
+    /// leaves it naming two folders, which is the shape the client's guard had
+    /// before lote 50 (`informe-vibe-lote-50.md`, §1):
+    ///
+    /// ```text
+    /// tool_outputs: "/tmp/blazer-tests-3213909/sessions/…" is not under "/tmp/.tmpYCBYw2"
+    /// ```
+    ///
+    /// Siblings pin `BLAZER_HOME` at a folder of their own and let go, over and
+    /// over, the way the 151 tests of this crate do while the suite runs in
+    /// parallel, and the picture is asked for in the middle of that. A pin that
+    /// *ends* cannot hurt a reader that takes the lock — it waits it out — so
+    /// what the picture has to survive is the pins that *start*: it takes the
+    /// lock once and reads everything inside it, and no picture can then name
+    /// the pinned folder.
+    ///
+    /// With the whole picture inside the lock this is 2.000 cheap readings;
+    /// with `here` read after it, the same loop saw the sibling's folder 20
+    /// times out of 20 (`informe-vibe-lote-51.md`).
+    #[test]
+    fn the_barrier_picture_is_never_taken_while_another_test_pins_the_home() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// Pins that come and go at once: three is what makes the race certain
+        /// without turning the test into a scheduling benchmark.
+        const SIBLINGS: usize = 3;
+        /// Readings asked for while they pin. Cheap: the whole test is a few
+        /// hundredths of a second when the picture takes the lock.
+        const PICTURES: usize = 2_000;
+
+        let pinned = std::env::temp_dir().join(format!(
+            "blazer-barrier-pinned-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let siblings: Vec<_> = (0..SIBLINGS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            // The pin *is* the lock and the variable: a sibling
+                            // test holds them between two of its own readings,
+                            // and that is the moment a picture without the lock
+                            // is caught in.
+                            with_blazer_home_pinned(&pinned, || {});
+                        }
+                    })
+                })
+                .collect();
+            let mut wrong = Vec::new();
+            for _ in 0..PICTURES {
+                let picture = barrier_picture();
+                if picture.here == pinned {
+                    wrong.push(format!(
+                        "the picture was taken while another test had BLAZER_HOME pinned: {pinned:?}"
+                    ));
+                }
+                for (name, path) in &picture.paths {
+                    if !path.starts_with(&picture.here) {
+                        wrong.push(format!("{name}: {path:?} is not under {:?}", picture.here));
+                    }
+                }
+                if !wrong.is_empty() {
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            for sibling in siblings {
+                sibling.join().expect("the sibling lets go");
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        });
     }
 }
 

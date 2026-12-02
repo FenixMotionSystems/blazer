@@ -113,6 +113,25 @@ pub(crate) fn home_guard() -> HomeGuard {
     HomeGuard::new()
 }
 
+/// Points `BLAZER_HOME` at `dir` for as long as `f` runs, holding the crate-wide
+/// lock: the same critical section [`blazer_home_guard`] takes, without a
+/// tempdir made for the occasion.
+///
+/// It is how a test stands in for a sibling test that pins the home. The lock
+/// is what keeps two pins apart, so a stand-in that skipped it would prove
+/// nothing about the reader that is supposed to wait for it.
+pub(crate) fn with_blazer_home_pinned<R>(dir: &std::path::Path, f: impl FnOnce() -> R) -> R {
+    let _lock = BLAZER_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var_os("BLAZER_HOME");
+    std::env::set_var("BLAZER_HOME", dir);
+    let out = f();
+    match previous {
+        Some(value) => std::env::set_var("BLAZER_HOME", value),
+        None => std::env::remove_var("BLAZER_HOME"),
+    }
+    out
+}
+
 /// Runs `f` with `BLAZER_HOME` unset, holding the crate-wide lock so no
 /// sibling test can set it underneath.
 ///
