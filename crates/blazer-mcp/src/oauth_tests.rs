@@ -1160,3 +1160,177 @@ async fn a_callback_that_carries_an_error_is_refused_and_says_why() {
         "the page does not tell the person what happened: {body}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The live one
+// ---------------------------------------------------------------------------
+
+/// The official Figma MCP, answering as it does today and not as a fake says it
+/// does: the whole road from "who authorizes you" to the url a person opens.
+///
+/// What it holds to, because Figma is the server that has actually broken the
+/// first draft of this module:
+///
+/// * the resource document (RFC 9728) names an authorization server, and that
+///   one describes itself (RFC 8414) with S256 — the only challenge Blazer
+///   speaks — so a login for Figma gets as far as a real client;
+/// * when the login does come back, the url carries Figma's endpoint, the
+///   registered client, the challenge of the verifier kept for the way back and
+///   a state;
+/// * when it does not, the reason is the one Figma gives today: its
+///   registration endpoint admits only the clients in its MCP catalogue and
+///   answers `403 Forbidden` to everyone else. That is Figma's policy, not a
+///   bug here, so it is checked for what it is instead of turning this test
+///   red every morning. Any other refusal — a 400 from a body we got wrong, a
+///   discovery that finds nothing — is a failure of this code and fails here.
+///
+/// It reaches the network, so it is not run by default. Run it on purpose:
+///
+/// ```sh
+/// cargo test -p blazer-mcp --lib the_official_figma_mcp_hands_out_a_login -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "reaches the real mcp.figma.com; run it on purpose"]
+async fn the_official_figma_mcp_hands_out_a_login() {
+    const FIGMA: &str = "https://mcp.figma.com/mcp";
+    const NAME: &str = "figma-live";
+
+    let discovered = oauth::discover(FIGMA)
+        .await
+        .expect("Figma's discovery answered nothing");
+    let authorization_endpoint = discovered
+        .metadata
+        .authorization_endpoint
+        .clone()
+        .expect("Figma names no authorization endpoint");
+    assert!(
+        authorization_endpoint.starts_with("https://") && authorization_endpoint.contains("figma"),
+        "the authorization endpoint is not Figma's and not https: {authorization_endpoint}"
+    );
+    assert_eq!(
+        discovered.resource, FIGMA,
+        "the code is asked for an audience that is not the resource it is for"
+    );
+
+    let loopback = oauth::loopback().await.expect("no loopback listener");
+    let start = match oauth::begin_login(NAME, FIGMA, &loopback.redirect_uri, None).await {
+        Ok(start) => start,
+        Err(error) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("403") && message.contains("registration"),
+                "Figma refused the login for a reason this test does not know: {message}"
+            );
+            println!(
+                "\nFigma admits only the clients in its MCP catalogue, so it will not register \
+                 Blazer (HTTP 403 at its registration endpoint).\nTo go further today, point \
+                 mcp.json at Figma's desktop server (http://127.0.0.1:3845/mcp, no login) or \
+                 write an oauth.clientId of an app Figma has admitted.\n"
+            );
+            return;
+        }
+    };
+
+    assert!(
+        start.auth_url.starts_with(&format!("{authorization_endpoint}?")),
+        "the url is not the login of the authorization server: {}",
+        start.auth_url
+    );
+    assert!(
+        start.auth_url.contains("code_challenge_method=S256"),
+        "Figma's login was not asked for a hashed challenge: {}",
+        start.auth_url
+    );
+    assert!(
+        start
+            .auth_url
+            .contains(&format!("code_challenge={}", oauth::pkce_challenge(&start.verifier))),
+        "the challenge in the url is not the one of the verifier kept for the way back"
+    );
+    assert!(
+        start.auth_url.contains(&format!("state={}", start.state)),
+        "the login carries no state to recognise its way back"
+    );
+
+    let client = oauth::get_client(NAME).expect("the registration was not kept for the way back");
+    assert!(
+        !client.client_id.trim().is_empty(),
+        "the registration carries no client_id"
+    );
+    assert!(
+        start.auth_url.contains(&client.client_id),
+        "the login does not go as the client Figma registered: {}",
+        client.client_id
+    );
+    assert!(
+        client.token_endpoint.starts_with("https://"),
+        "the token endpoint is not https: {}",
+        client.token_endpoint
+    );
+
+    let pending = oauth::take_pending(&start.state).expect("the pending login was not kept");
+    assert_eq!(pending.verifier, start.verifier);
+    assert_eq!(pending.redirect_uri, loopback.redirect_uri);
+
+    println!(
+        "\nFigma's login for {NAME} is at:\n\n  {}\n\n\
+         Open it in a browser to finish the login by hand; the callback goes to {}.\n",
+        start.auth_url, loopback.redirect_uri
+    );
+}
+
+/// The same road, against a real authorization server that registers clients
+/// on its own: discovery, a client, and the url a person opens.
+///
+/// It exists because Figma's door is shut to clients outside its catalogue (see
+/// the test above), and a live test that only ever sees a closed door never
+/// proves the road is open. Linear registers this client and answers with the
+/// url; nothing beyond that needs a person.
+///
+/// It reaches the network, so run it on purpose:
+///
+/// ```sh
+/// cargo test -p blazer-mcp --lib a_real_authorization_server_registers_this_client -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "reaches the real mcp.linear.app; run it on purpose"]
+async fn a_real_authorization_server_registers_this_client() {
+    const LINEAR: &str = "https://mcp.linear.app/mcp";
+    const NAME: &str = "linear-live";
+
+    let discovered = oauth::discover(LINEAR)
+        .await
+        .expect("Linear's discovery answered nothing");
+    assert!(
+        discovered
+            .metadata
+            .authorization_endpoint
+            .as_deref()
+            .is_some_and(|endpoint| endpoint.starts_with("https://")),
+        "Linear names no https authorization endpoint"
+    );
+
+    let loopback = oauth::loopback().await.expect("no loopback listener");
+    let start = oauth::begin_login(NAME, LINEAR, &loopback.redirect_uri, None)
+        .await
+        .expect("a real authorization server did not hand out a login");
+
+    let client = oauth::get_client(NAME).expect("the registration was not kept for the way back");
+    assert!(
+        start.auth_url.contains(&format!("client_id={}", client.client_id)),
+        "the login does not go as the client that was just registered: {}",
+        start.auth_url
+    );
+    assert!(
+        start
+            .auth_url
+            .contains(&format!("code_challenge={}", oauth::pkce_challenge(&start.verifier))),
+        "the challenge in the url is not the one of the verifier kept for the way back"
+    );
+    assert!(
+        oauth::take_pending(&start.state).is_some(),
+        "the pending login was not kept"
+    );
+
+    println!("\nLinear's login is at:\n\n  {}\n", start.auth_url);
+}
