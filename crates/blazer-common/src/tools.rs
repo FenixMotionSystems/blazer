@@ -5482,6 +5482,16 @@ mod tests {
     }
 
     #[test]
+    fn a_connector_is_the_servers_only_when_the_server_owns_that_one() {
+        // `mcp_call` is one tool that reaches two estates: this machine's
+        // servers and the server's own. Widening the fixed list to include it
+        // would send every local connector to the server, which is the one
+        // thing AGENTS.md forbids; what decides is the name inside the call,
+        // and the server only takes the ones its own `mcp.json` has.
+        assert!(!ToolType::McpCall.is_server_side());
+    }
+
+    #[test]
     fn computer_use_serde_roundtrip() {
         let t: ToolType = serde_json::from_str("\"screenshot\"").unwrap();
         assert_eq!(t, ToolType::Screenshot);
