@@ -190,8 +190,8 @@ export function rootSession(sessionId: string, parents: SubagentParents = {}): s
 /**
  * The macro view: every conversation of the period, dearest first.
  *
- * Rows are named by title, never by the session id: the design (Javiju,
- * 2026-09-27) asks for «todas las sesiones por su título». A conversation that
+ * Rows are named by title, never by the session id: the design (2026-09-27)
+ * asks for «todas las sesiones por su título». A conversation that
  * this surface has never listed — one started in the TUI, or already deleted —
  * has no title to show, and gets a sentence saying so instead of an id.
  *

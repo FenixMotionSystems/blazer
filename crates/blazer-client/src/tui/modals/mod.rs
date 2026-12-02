@@ -3098,8 +3098,8 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let mut state = ListState::default();
     // The filter has always been a regex — it just never said so. With an
     // empty filter the title read " /help — " and stopped, so the search was
-    // invisible: Javiju went looking for how to leave server mode through
-    // fifty-odd entries without knowing he could type "server" and see three.
+    // invisible: leaving server mode meant scrolling through fifty-odd
+    // entries without knowing that typing "server" would show three.
     // No outer padding: `picker_block` adds it, and adding it twice pushes the
     // title off-centre against every other modal's.
     let title = if let Some(err) = &modal.regex_error {

@@ -91,7 +91,7 @@ pub fn most_pressured(windows: &[UsageWindow]) -> Option<&UsageWindow> {
 ///
 /// Claude Code shows only the most pressured window, and only past 80 %. That
 /// saves space at the cost of the surprise on the day it matters. The rule here
-/// splits the difference, which is Javiju's: **the short window is always
+/// splits the difference: **the short window is always
 /// visible** — no surprises — and the longer ones join it once they are
 /// genuinely close.
 ///

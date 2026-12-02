@@ -2075,7 +2075,7 @@ impl Agent {
                     Vec::new()
                 };
                 // A call the model writes as text in native mode is NOT read
-                // (agreed 03-10 and 21-10, confirmed by Javiju 02-11: native
+                // (agreed 03-10 and 21-10, confirmed 02-11: native
                 // always, prose parsing dead here). It was rescued from 31-10
                 // to 02-11 and confused the agent more than it helped: the
                 // markup vanished from the chat and the run stopped anyway.
@@ -2786,8 +2786,8 @@ impl Agent {
                             // The explanation used to go only into the block
                             // that returns to the MODEL, so a call the turn
                             // refused left no trace anywhere the user could see.
-                            // On 2026-08-22 Javiju watched a research run write
-                            // a correct `web_search`, get nothing, and announce
+                            // On 2026-08-22 a research run wrote
+                            // a correct `web_search`, got nothing, and announced
                             // it was blocked — with no row, no error, and only
                             // the model's word for what had happened.
                             //

@@ -702,7 +702,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         // Taking a session over — between two windows of this machine or
         // between two computers — belongs to the session, not to remote
-        // control (Javiju, 02-12): it is `/session take`, and `/take` is its
+        // control (decided 02-12): it is `/session take`, and `/take` is its
         // shortcut the way `/fork` is `/session fork`'s. `/remote take` still
         // reaches this row and says where the order moved to.
         name: "take",

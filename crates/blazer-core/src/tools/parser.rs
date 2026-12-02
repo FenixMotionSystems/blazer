@@ -1847,7 +1847,7 @@ fn repair_json_strings(s: &str) -> String {
             // `C:\Users\…` writes a backslash JSON does not accept (`\U`).
             // Doubling it keeps the path as written instead of failing the
             // whole call. `\u` only opens an escape when four hex digits follow
-            // (2026-10-22: `C:\users\javi` failed the whole call on `\u`).
+            // (2026-10-22: `C:\users\user` failed the whole call on `\u`).
             let unicode_escape = ch == 'u' && {
                 let digits: Vec<char> = chars.clone().take(4).collect();
                 digits.len() == 4 && digits.iter().all(|d| d.is_ascii_hexdigit())

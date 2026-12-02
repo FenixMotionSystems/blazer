@@ -285,7 +285,7 @@ pub fn is_compaction_prompt(system: &str) -> bool {
 /// Output budget for the compaction summary: what `summary_budget` may not
 /// exceed, and the whole of what `compaction_budget` gives the ladder.
 ///
-/// Was 16_384. Javiju decided 12k on 2026-11-29 («12k como tope por ahora»),
+/// Was 16_384. Decided 12k on 2026-11-29 («12k como tope por ahora»),
 /// and the prompt now tells the model this number, so the two must agree: a
 /// summary cut short loses the END of the output, which is `<EVENTS>` — the
 /// state and the next steps come before it precisely so they survive.

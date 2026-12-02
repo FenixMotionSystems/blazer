@@ -459,7 +459,7 @@ fn collect_skill_files(root: &Path, dir: &Path, found: &mut Vec<String>) {
 /// Description must stay a one-liner — don't let it balloon into an essay.
 const SKILL_DESC_MAX: usize = 200;
 /// Longest description the prompt listing shows: the Agent Skills limit.
-/// Raised from 200 on 2026-10-31 at Javiju's request: opencode lists them in
+/// Raised from 200 on 2026-10-31: opencode lists them in
 /// full on purpose ("the agents seem to ingest the information about skills a
 /// bit better" verbose). Costs ~2.5k tokens per session with 43 long Claude
 /// skills, nearly all of it cached.

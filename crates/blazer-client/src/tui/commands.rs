@@ -1791,7 +1791,7 @@ impl App {
             },
             SyncCommand::Remote => {
                 let args: Vec<&str> = parts[1..].to_vec();
-                // Taking a session over is `/session take` now (Javiju, 02-12).
+                // Taking a session over is `/session take` now (decided 02-12).
                 // The old spelling still does it; this one line says where it
                 // moved, so the habit can follow without reading the help.
                 if args
@@ -2229,7 +2229,7 @@ mod family_dispatch_tests {
     }
 
     /// `/remote take` keeps working, and says once where the order lives now;
-    /// `/session take` does the very same thing without the note (Javiju,
+    /// `/session take` does the very same thing without the note (decided
     /// 02-12).
     #[test]
     fn the_remote_spelling_points_at_the_session_order() {

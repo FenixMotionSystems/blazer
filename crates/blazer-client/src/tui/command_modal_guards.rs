@@ -1,6 +1,6 @@
 //! Guard: with ANY modal open, «/new» never travels to the model as text.
 //!
-//! Javiju saw (24-11, two sessions working) `/new` stay written in the input
+//! Seen on 24-11, two sessions working: `/new` stayed written in the input
 //! box as if it were a message instead of running as an order. The trace
 //! (2026-12-01, this file's sibling commit): with a modal open the run loop's
 //! Enter arm routes the key through `handle_modal_enter`; when nothing in the
@@ -419,7 +419,7 @@ async fn enter_with_the_session_picker_open_confirms_it_and_new_stays() {
         renaming: None,
     }));
     // Enter is the picker's: consumed, composer untouched («/new» waits in
-    // its panel, exactly what Javiju saw — and no message goes out).
+    // its panel, exactly the sighting above — and no message goes out).
     assert!(app.handle_modal_enter(enter_key()).await);
     assert_new_never_became_model_text(&app, "SessionPicker row");
 }

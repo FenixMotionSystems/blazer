@@ -97,7 +97,7 @@ pub struct GenerationTiersConfig {
     pub video: Vec<GenerationTierConfig>,
 }
 
-/// Javiju's picks (2026-09-28): Muse for cost, Flare for speed, Sunburst for
+/// The picks (2026-09-28): Muse for cost, Flare for speed, Sunburst for
 /// quality. Muse has no effort setting; Flare and Sunburst take `quality`.
 fn default_image_tiers() -> Vec<GenerationTierConfig> {
     use GenerationTierId::*;
@@ -108,7 +108,7 @@ fn default_image_tiers() -> Vec<GenerationTierConfig> {
     ]
 }
 
-/// Video candidates Javiju named: Wan, Seedance and MiniMax H3. For video the
+/// Video candidates named: Wan, Seedance and MiniMax H3. For video the
 /// effort is the resolution.
 fn default_video_tiers() -> Vec<GenerationTierConfig> {
     use GenerationTierId::*;

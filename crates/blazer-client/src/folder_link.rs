@@ -127,7 +127,7 @@ pub(crate) fn projects_from_api(body: &str) -> Result<Vec<ServerProject>, String
 ///
 /// The path is the folder as **this** machine spells it. The two computers of
 /// one project write different ones on purpose: «portatil ·
-/// /home/user/proyectos/x» and «workstation · D:\\x» are how a person recognises
+/// ~/proyectos/x» and «workstation · D:\\x» are how a person recognises
 /// which is which, and a normalised path would lose exactly that.
 pub(crate) fn announce_body(workspace_dir: &Path, machine: &str) -> serde_json::Value {
     serde_json::json!({

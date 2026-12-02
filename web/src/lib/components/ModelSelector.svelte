@@ -304,7 +304,7 @@
     localProviderId = conn.backend?.activeProviderId ?? null;
     seedDrafts();
     // The order that opened it says where to land: `/provider` on the provider
-    // column, `/effort` on the reasoning-effort menu (Javiju, 02-12). The chip
+    // column, `/effort` on the reasoning-effort menu (decided 02-12). The chip
     // opens on the model list, as before.
     providerHighlight = modelUi.focus === 'provider';
     effortMenuOpen = modelUi.focus === 'effort' && Boolean(reasoningEffortModel);

@@ -666,7 +666,7 @@ fn build_message_lines(
                     Span::raw(" "),
                     // The model's sentence in the theme's bright text, the
                     // command after it dim: the sentence is what the person
-                    // reads, the command is the detail (Javiju, 02-11).
+                    // reads, the command is the detail (decided 02-11).
                     summary_lead,
                     summary_rest,
                     Span::raw("  "),
@@ -1000,7 +1000,7 @@ fn build_message_lines(
                 }
             }
 
-            // The whole card is one affordance (Javiju, 11-11: the cards are
+            // The whole card is one affordance (decided 11-11: the cards are
             // already compact, so there is no fold to offer). One zone over
             // every row it painted, pushed after the chips inside it so an
             // image chip keeps its own action. A skill note has nothing to
@@ -3974,7 +3974,7 @@ mod selection_copy_tests {
 
 /// A tool row's summary as two spans: the model's sentence in the theme's
 /// bright text, then the specifics (the command, the path) dim. The sentence
-/// is what the person reads; the command is the detail (Javiju, 02-11). Used
+/// is what the person reads; the command is the detail (decided 02-11). Used
 /// by the finished rows and by the live ones alike.
 fn tool_summary_spans(
     tool_name: &str,
@@ -4322,7 +4322,7 @@ mod prompt_option_geometry_tests {
     }
 }
 
-/// Javiju, 11-11: the cards are compact enough that folding earns nothing.
+/// Decided 11-11: the cards are compact enough that folding earns nothing.
 /// The whole card is one affordance — every row it paints opens its result.
 #[cfg(test)]
 mod whole_card_click_tests {

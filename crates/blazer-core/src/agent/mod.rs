@@ -2428,7 +2428,7 @@ impl Agent {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("skill_proposals save needs the proposal id"))?;
                 // Nothing is written here, on purpose: a skill is saved only
-                // by the person's click (Javiju, 2026-11-29). A model can be
+                // by the person's click (decided 2026-11-29). A model can be
                 // talked into "sí, guárdala" from text, and a compaction can
                 // leave it sure of an answer that never happened. Its call
                 // puts the card back in front of them and says so.
@@ -6377,7 +6377,7 @@ impl Agent {
     }
 
     /// The goal judge: the oracle when one is configured, else the session's
-    /// own model (Javiju, 2026-10-31: configurable, the session's by default).
+    /// own model (decided 2026-10-31: configurable, the session's by default).
     pub(crate) fn goal_judge(&self) -> Arc<dyn LlmProvider> {
         self.oracle_provider
             .clone()

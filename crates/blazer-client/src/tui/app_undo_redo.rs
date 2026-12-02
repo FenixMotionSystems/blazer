@@ -61,7 +61,7 @@ impl App {
     /// image travels as an attachment OF THE TURN, never as something anchored
     /// to a point in the sentence. With one image a model can guess; with
     /// three it cannot, and "this screenshot shows…" becomes unanswerable.
-    /// Neither Blazer nor the harness Javiju was talking to preserved it —
+    /// Neither Blazer nor the harness this came from preserved it —
     /// both hoisted the image to the front of the message.
     ///
     /// The marker goes in the TEXT on purpose. Text is the one thing every

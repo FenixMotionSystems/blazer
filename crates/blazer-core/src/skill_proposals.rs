@@ -2,7 +2,7 @@
 //!
 //! After a turn with real work, the skill reflection writes a complete skill
 //! and leaves it here as a proposal: nothing reaches the skill library until
-//! the person accepts it (Javiju, 2026-10-31; before, yolo mode saved them on
+//! the person accepts it (decided 2026-10-31; before, yolo mode saved them on
 //! its own). The next turn the agent is told about it once; if the person
 //! accepts — with a button or in words — it is saved as written. If not, it
 //! stays listed in this session only, to be revisited ("¿recuerdas aquella
@@ -183,7 +183,7 @@ impl SkillProposals {
     /// The agent used to have a save of its own here. It could be talked into
     /// using it by its own reading of "sí, guárdala" — text, not a click — and
     /// an emergency compaction can leave it believing the person answered a
-    /// question they never saw. A skill is saved only by their click (Javiju,
+    /// question they never saw. A skill is saved only by their click (decided
     /// 2026-11-29), so the agent's strongest move is this one: the card comes
     /// back and `save` answers that it did.
     ///

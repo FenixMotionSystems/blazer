@@ -9,7 +9,7 @@ import { rememberSessionModelFor, rememberedSessionModel } from '$lib/stores/ses
 /** Estado compartido: el chip del cuadro abre desde fuera el modal de ModelSelector.
  *
  * `focus` dice por qué se abre: el chip del modelo quiere la lista, `/provider`
- * la columna de proveedores y `/effort` el menú de esfuerzo (Javiju, 02-12: una
+ * la columna de proveedores y `/effort` el menú de esfuerzo (decidido el 02-12: una
  * orden que configura abre el control que configura, no contesta en el chat). */
 export const modelUi = $state<{ modalOpen: boolean; focus: 'model' | 'provider' | 'effort' }>({
   modalOpen: false,

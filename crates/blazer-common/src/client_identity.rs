@@ -20,7 +20,7 @@ const INSTALL_ID_FILE: &str = "install-id";
 /// in from, short enough to read aloud.
 const LABEL_ID_CHARS: usize = 6;
 
-/// Hostnames get long (`Javiers-MacBook-Pro-2.local`). Past this they stop
+/// Hostnames get long (`Adas-MacBook-Pro-2.local`). Past this they stop
 /// helping and start pushing the id out of view in a narrow list.
 const LABEL_HOST_CHARS: usize = 24;
 
@@ -62,7 +62,7 @@ pub fn compose_key_label(surface: &str, hostname: &str, install_id: &str) -> Str
 
 /// Lowercase ASCII words joined by single dashes: what is left of `raw` once
 /// anything that is not a letter or a digit is treated as a separator. An
-/// apostrophe joins instead of splitting, so "Javiju's" reads "javijus".
+/// apostrophe joins instead of splitting, so "Ada's" reads "Adas".
 fn label_part(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut pending_dash = false;

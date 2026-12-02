@@ -13,7 +13,7 @@ use blazer_common::workload::WorkloadBinding;
 /// `/model`, `fim` and `embeddings` are never requested by the TUI, and `ocr`
 /// is deferred (spec §8). Compaction was deliberately absent until 2026-11-30:
 /// its payload is the whole conversation untruncated, so anything serving it
-/// needs a context window at least as large as the main model's. Javiju's
+/// needs a context window at least as large as the main model's. The
 /// decision that day keeps the slot and that requirement, as a check
 /// (`compaction_slot_that_fits`) instead of a missing row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,7 +415,7 @@ impl super::App {
     /// `compaction` task when it can carry this session, else `None` — the
     /// session's own model, exactly as before this slot existed.
     ///
-    /// Javiju, 30-11: the model chosen for the task, never one picked per
+    /// Decided 30-11: the model chosen for the task, never one picked per
     /// message. A slot whose window is NARROWER than the session's is ignored
     /// and announced once: the summary reads a conversation sized for the
     /// session's window, so a smaller model would refuse the very request the
