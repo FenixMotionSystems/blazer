@@ -12058,6 +12058,36 @@ mod tests {
         assert_eq!(client_notice_switch(dir.path()), Some(true));
     }
 
+    /// What the barrier promises, read in one go: where a build under test says
+    /// `~/.blazer` is, and every path this crate keeps under it.
+    ///
+    /// The folder and the list are two reads of `BLAZER_HOME`, a process-global
+    /// a sibling test pins while it runs: one here, one inside
+    /// `RuntimePaths::default_runtime` and `find_client_config_path`. A pin
+    /// landing between them is a picture that contradicts itself, which is the
+    /// flake of 02-12:
+    ///
+    /// ```text
+    /// agents: "/tmp/.tmpYCBYw2/.blazer/agents" is not under "/tmp/blazer-tests-3213909"
+    /// ```
+    ///
+    /// So the lock every redirecting test takes is taken here too: while it is
+    /// held `BLAZER_HOME` cannot move, and the whole picture names one folder.
+    fn barrier_picture() -> (PathBuf, Vec<(&'static str, PathBuf)>) {
+        let _home_lock = crate::tui::test_env::home_lock();
+        let cwd = std::env::current_dir().unwrap();
+        let here = blazer_core::blazer_dir();
+        let paths = vec![
+            ("agents", RuntimePaths::default_runtime().dir.clone()),
+            // `find_client_config_path` is the client's one door to
+            // `~/.blazer/client.toml`, and it asks `blazer_dir()`.
+            ("client.toml", find_client_config_path(&cwd).expect("a config path")),
+            ("tui.toml", here.join("tui.toml")),
+            ("tui.log", here.join("tui.log")),
+        ];
+        (here, paths)
+    }
+
     /// Every file of Blazer's own this crate keeps under the person's home goes
     /// through `blazer_core::blazer_dir()`, which in a build under test is the
     /// barrier's. Same guard as `machine_guard`'s list for `blazer-common`: a
@@ -12066,29 +12096,61 @@ mod tests {
     /// (01-12).
     #[test]
     fn a_test_build_keeps_the_hosts_own_files_out_of_the_real_blazer_dir() {
-        let cwd = std::env::current_dir().unwrap();
-        let here = blazer_core::blazer_dir();
+        let (here, paths) = barrier_picture();
         // Under the system temp directory, which is the barrier's own place:
         // the person's `~/.blazer` is never there, and the comparison does not
-        // read `HOME` again (a sibling test pins it while this one runs).
+        // read `HOME` again.
         assert!(
             here.starts_with(std::env::temp_dir()),
             "the suite must not write a ~/.blazer of its own: {here:?}"
         );
-        let paths = [
-            ("agents", RuntimePaths::default_runtime().dir.clone()),
-            // `find_client_config_path` is the client's one door to
-            // `~/.blazer/client.toml`, and it asks `blazer_dir()`.
-            ("client.toml", find_client_config_path(&cwd).expect("a config path")),
-            ("tui.toml", here.join("tui.toml")),
-            ("tui.log", here.join("tui.log")),
-        ];
         for (name, path) in paths {
             assert!(
                 path.starts_with(&here),
                 "{name}: {path:?} is not under {here:?}"
             );
         }
+    }
+
+    /// The picture above is taken while no other test can move the home: a
+    /// sibling holding `BLAZER_HOME` pinned is another test's folder, and read
+    /// between the two halves of the picture it makes them disagree.
+    ///
+    /// A sibling pins the home the way `test_env::HomeGuard` does and keeps it
+    /// pinned long enough to be caught by an unlocked reader, then lets go. The
+    /// picture has to be the barrier's — waited out — and never the pinned one.
+    #[test]
+    fn the_barrier_picture_is_never_taken_while_another_test_pins_the_home() {
+        let pinned = std::env::temp_dir().join(format!(
+            "blazer-barrier-pinned-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (announce, waiting) = std::sync::mpsc::channel();
+        let sibling_pin = pinned.clone();
+        let sibling = std::thread::spawn(move || {
+            let _home_lock = crate::tui::test_env::home_lock();
+            let previous = std::env::var_os("BLAZER_HOME");
+            std::env::set_var("BLAZER_HOME", &sibling_pin);
+            announce.send(()).expect("the test still wants the picture");
+            // Long enough that a reader with no lock cannot miss it.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            match previous {
+                Some(value) => std::env::set_var("BLAZER_HOME", value),
+                None => std::env::remove_var("BLAZER_HOME"),
+            }
+        });
+        waiting.recv().expect("the sibling says it holds the home");
+        // With the lock this waits the pin out and answers the barrier's folder.
+        let (here, _) = barrier_picture();
+        sibling.join().expect("the sibling lets go");
+        assert_ne!(
+            here, pinned,
+            "the picture was taken while another test had BLAZER_HOME pinned"
+        );
     }
 
     /// A server that answers the two routes an agent with no screen uses, and
