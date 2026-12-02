@@ -4,12 +4,18 @@
 //! (`web/src/lib/notifications.ts`). With the tab closed only the server can
 //! reach them, and this module is that half: the VAPID pair, the subscriptions
 //! the browsers handed over, the presence that keeps the server quiet for the
-//! session somebody is looking at, and the decision of when to push.
+//! session somebody is looking at and remembers which browser opened it, and
+//! the decision of when to push and to whom.
+//!
+//! A subscription is one browser, not one person: Blazer has a single person
+//! and usually several browsers. A notice about a session goes to the browser
+//! that opened it; a session no browser opened (a TUI remote session, a coder
+//! job) is announced to every browser.
 //!
 //! Nothing here is allowed to break a turn: a push that cannot be built, signed
 //! or delivered is logged and counted, and the session carries on.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -356,8 +362,9 @@ impl PushStore {
         Ok(removed)
     }
 
-    /// Every subscription, for delivery. A notice is about a session, and
-    /// sessions do not carry an account yet, so there is nobody to leave out.
+    /// Every subscription, for delivery. One entry per browser: which of them
+    /// the notice is meant for is the notifier's decision, because only it
+    /// knows whose session the notice is about.
     pub fn subscriptions(&self) -> Result<Vec<PushSubscription>> {
         Ok(self
             .read_subscriptions()
@@ -379,22 +386,51 @@ impl PushStore {
 
 // ── Presence ───────────────────────────────────────────────────────────────
 
-/// Which session a visible tab has open. The page refreshes it every 30 s and
-/// the entry expires on its own, so a closed tab stops muting the notice.
+/// Which tab has which session open, and which browser opened it.
+///
+/// Two halves, with two lifetimes. `visible` is the short one: the page
+/// refreshes it every 30 s and the entry expires on its own, so a closed tab
+/// stops muting the notice. `owners` is the long one, and the reason a notice
+/// can pick a browser: the tab that shows a session says so, and the session
+/// stays that browser's after the tab closes — which is exactly when the
+/// notice is needed. A session no browser ever opened (a TUI remote session, a
+/// coder job, a chat created through the API) has no owner and is announced to
+/// every browser.
 pub struct Presence {
     visible: Mutex<HashMap<String, Instant>>,
+    owners: Mutex<HashMap<String, BTreeSet<String>>>,
     ttl: Duration,
+}
+
+/// A push endpoint is an https URL. Anything else a page sends is ignored
+/// rather than remembered: a browser whose push is off sends nothing at all.
+fn is_push_endpoint(endpoint: &str) -> bool {
+    endpoint
+        .strip_prefix("https://")
+        .is_some_and(|rest| !rest.trim().is_empty())
 }
 
 impl Presence {
     pub fn new(ttl: Duration) -> Self {
         Self {
             visible: Mutex::new(HashMap::new()),
+            owners: Mutex::new(HashMap::new()),
             ttl,
         }
     }
 
-    pub fn set(&self, session_id: &str, visible: bool) {
+    /// «This tab is showing that session» — and, when the tab has a push
+    /// subscription, «this browser opened it». Ownership does not depend on
+    /// `visible`: a tab that hides still owns the session it was showing.
+    pub fn set(&self, session_id: &str, visible: bool, endpoint: Option<&str>) {
+        if let Some(endpoint) = endpoint.map(str::trim).filter(|e| is_push_endpoint(e)) {
+            self.owners
+                .lock()
+                .expect("presence poisoned")
+                .entry(session_id.to_string())
+                .or_default()
+                .insert(endpoint.to_string());
+        }
         let mut seen = self.visible.lock().expect("presence poisoned");
         if visible {
             seen.insert(session_id.to_string(), Instant::now());
@@ -407,6 +443,27 @@ impl Presence {
         let mut seen = self.visible.lock().expect("presence poisoned");
         seen.retain(|_, at| at.elapsed() < self.ttl);
         seen.contains_key(session_id)
+    }
+
+    /// The browsers that opened this session, if any did. Empty means «nobody
+    /// claimed it», not «nobody may be told».
+    pub fn owners(&self, session_id: &str) -> BTreeSet<String> {
+        self.owners
+            .lock()
+            .expect("presence poisoned")
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A subscription the push service no longer knows: forget the sessions it
+    /// owned so the map does not keep growing with dead browsers.
+    pub fn forget_endpoint(&self, endpoint: &str) {
+        let mut owners = self.owners.lock().expect("presence poisoned");
+        owners.retain(|_, endpoints| {
+            endpoints.remove(endpoint);
+            !endpoints.is_empty()
+        });
     }
 }
 
@@ -534,7 +591,26 @@ impl PushNotifier {
                 return report;
             }
         };
-        for subscription in subscriptions {
+        // One subscription is one browser, and the session belongs to the
+        // browser that opened it. Ownership outlives the tab on purpose: the
+        // notice exists for the case where that tab is closed. A session no
+        // browser claimed, or one whose only owner is no longer subscribed,
+        // goes to every browser — a notice nobody receives is worse than one
+        // that reaches a browser that was not there.
+        let owners = self.presence.owners(&event.session_id);
+        let mut targets: Vec<PushSubscription> = if owners.is_empty() {
+            subscriptions.clone()
+        } else {
+            subscriptions
+                .iter()
+                .filter(|subscription| owners.contains(&subscription.endpoint))
+                .cloned()
+                .collect()
+        };
+        if targets.is_empty() {
+            targets = subscriptions;
+        }
+        for subscription in targets {
             let payload = payload_for(event, &subscription.locale);
             let body = match serde_json::to_vec(&payload) {
                 Ok(body) => body,
@@ -548,6 +624,7 @@ impl PushNotifier {
                 Ok(PushOutcome::Delivered) => report.sent += 1,
                 Ok(PushOutcome::Gone) => {
                     report.gone += 1;
+                    self.presence.forget_endpoint(&subscription.endpoint);
                     if let Err(error) = self.store.remove_endpoint(&subscription.endpoint) {
                         warn!("web push: could not forget a gone subscription: {error}");
                     }
@@ -697,10 +774,16 @@ pub async fn unsubscribe_handler(
 pub struct PresenceRequest {
     pub session_id: String,
     pub visible: bool,
+    /// The browser's push endpoint, when it has one: this is what makes the
+    /// session that browser's for the next notice. Absent when push is off.
+    #[serde(default)]
+    pub endpoint: Option<String>,
 }
 
-/// `POST /api/push/presence` — «this tab is showing that session». The server
-/// reads it to keep quiet, and lets it expire by itself.
+/// `POST /api/push/presence` — «this tab is showing that session, and this is
+/// the browser it is». The server reads it to keep quiet while the session is
+/// on screen and to know whose notice it is once the tab is gone; the visible
+/// half expires by itself, the ownership does not.
 pub async fn presence_handler(
     State(state): State<Arc<crate::AppState>>,
     headers: HeaderMap,
@@ -716,7 +799,10 @@ pub async fn presence_handler(
     if session_id.is_empty() {
         return (StatusCode::BAD_REQUEST, "session_id is required").into_response();
     }
-    state.push.presence.set(session_id, body.visible);
+    state
+        .push
+        .presence
+        .set(session_id, body.visible, body.endpoint.as_deref());
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -747,6 +833,16 @@ mod tests {
                 .collect();
             list.sort_by_key(|payload| payload["body"].as_str().unwrap_or_default().len());
             list
+        }
+
+        /// The browsers that were written to, in the order they were reached.
+        fn endpoints(&self) -> Vec<String> {
+            self.sent
+                .lock()
+                .expect("recording poisoned")
+                .iter()
+                .map(|(endpoint, _)| endpoint.clone())
+                .collect()
         }
     }
 
@@ -892,7 +988,7 @@ mod tests {
         let presence = Arc::new(Presence::new(PRESENCE_TTL));
         let push = PushNotifier::new(store, presence.clone(), sender.clone());
 
-        presence.set("s1", true);
+        presence.set("s1", true, None);
         let report = push
             .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
             .await;
@@ -901,11 +997,130 @@ mod tests {
         assert!(sender.payloads().is_empty());
 
         // Same session, tab no longer visible: the notice comes back.
-        presence.set("s1", false);
+        presence.set("s1", false, None);
         let report = push
             .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
             .await;
         assert_eq!(report.sent, 1);
+    }
+
+    /// One person, two browsers: a phone and a laptop, each with its own
+    /// subscription. A subscription IS one browser — that is why the notice
+    /// cannot go to "the person": it has to pick one.
+    fn two_browsers(store: &PushStore) {
+        store
+            .subscribe("javiju", subscription("https://push.example/phone", "es"))
+            .expect("phone");
+        store
+            .subscribe("javiju", subscription("https://push.example/laptop", "es"))
+            .expect("laptop");
+    }
+
+    fn owner_push(store: Arc<PushStore>, presence: Arc<Presence>, sender: Arc<Recording>) -> PushNotifier {
+        PushNotifier::new(store, presence, sender)
+    }
+
+    #[tokio::test]
+    async fn a_notice_wakes_only_the_browser_that_opened_the_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
+        two_browsers(&store);
+        let sender = Recording::new(Ok(PushOutcome::Delivered));
+        let presence = Arc::new(Presence::new(PRESENCE_TTL));
+        presence.set("s1", true, Some("https://push.example/phone"));
+        // The tab goes away (or is hidden): the session is still the phone's.
+        presence.set("s1", false, Some("https://push.example/phone"));
+
+        let report = owner_push(store, presence, sender.clone())
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .await;
+
+        assert_eq!(report.sent, 1, "the laptop did not open this session");
+        assert_eq!(sender.endpoints(), vec!["https://push.example/phone"]);
+    }
+
+    #[tokio::test]
+    async fn a_session_no_browser_opened_wakes_every_browser() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
+        two_browsers(&store);
+        let sender = Recording::new(Ok(PushOutcome::Delivered));
+
+        // A remote session, a coder job or a chat nobody has opened yet: no
+        // tab to name, so everyone is told.
+        let report = owner_push(store, Arc::new(Presence::new(PRESENCE_TTL)), sender.clone())
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .await;
+
+        assert_eq!(report.sent, 2);
+        assert_eq!(
+            sender.endpoints(),
+            vec!["https://push.example/phone", "https://push.example/laptop"]
+        );
+    }
+
+    #[tokio::test]
+    async fn two_browsers_that_opened_the_same_session_both_get_the_notice() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
+        two_browsers(&store);
+        let sender = Recording::new(Ok(PushOutcome::Delivered));
+        let presence = Arc::new(Presence::new(PRESENCE_TTL));
+        presence.set("s1", true, Some("https://push.example/phone"));
+        presence.set("s1", true, Some("https://push.example/laptop"));
+        // Both tabs close: the notice is for this case.
+        presence.set("s1", false, None);
+
+        let report = owner_push(store, presence, sender.clone())
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .await;
+
+        assert_eq!(report.sent, 2);
+    }
+
+    #[tokio::test]
+    async fn an_owner_that_is_no_longer_subscribed_falls_back_to_every_browser() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(PushStore::new(dir.path().to_path_buf()));
+        two_browsers(&store);
+        let sender = Recording::new(Ok(PushOutcome::Delivered));
+        let presence = Arc::new(Presence::new(PRESENCE_TTL));
+        // The browser that opened it rotated its endpoint or turned notices
+        // off: its old subscription is gone. A notice nobody can receive is
+        // worse than one that reaches a browser that was not there.
+        presence.set("s1", true, Some("https://push.example/old-phone"));
+        presence.set("s1", false, None);
+
+        let report = owner_push(store, presence, sender.clone())
+            .notify(&PushEvent::chat("s1", "USB", PushReason::Done))
+            .await;
+
+        assert_eq!(report.sent, 2);
+    }
+
+    #[test]
+    fn presence_remembers_who_opened_the_session_even_after_the_tab_hides() {
+        let presence = Presence::new(PRESENCE_TTL);
+        presence.set("s1", true, Some("https://push.example/phone"));
+        presence.set("s1", false, Some("https://push.example/phone"));
+        assert!(!presence.is_visible("s1"), "the tab is gone");
+        assert_eq!(
+            presence.owners("s1").into_iter().collect::<Vec<_>>(),
+            vec!["https://push.example/phone".to_string()],
+            "and the session is still the phone's"
+        );
+        assert!(presence.owners("otra").is_empty());
+    }
+
+    #[test]
+    fn a_presence_post_from_a_browser_without_push_claims_nothing() {
+        let presence = Presence::new(PRESENCE_TTL);
+        presence.set("s1", true, None);
+        assert!(presence.owners("s1").is_empty());
+        // Nor does an endpoint that is not an https push service: the page
+        // sends one, but nothing else may poison the list.
+        presence.set("s1", true, Some("http://not-a-push-service"));
+        assert!(presence.owners("s1").is_empty());
     }
 
     #[tokio::test]
@@ -999,6 +1214,51 @@ mod tests {
             .subscriptions()
             .expect("subscriptions")
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_presence_endpoint_learns_the_browser_that_opened_the_session() {
+        use axum::extract::State;
+        use axum::http::header::AUTHORIZATION;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut test_state = crate::project_root_tests::test_state_with_worktrees_dir(dir.path());
+        test_state
+            .accounts
+            .write()
+            .await
+            .create_admin("javiju", "contrasena-larga")
+            .expect("admin");
+        let token = test_state
+            .accounts
+            .read()
+            .await
+            .login("javiju", "contrasena-larga")
+            .expect("login")
+            .0;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        let state = Arc::new(test_state);
+
+        let response = presence_handler(
+            State(state.clone()),
+            headers,
+            Json(PresenceRequest {
+                session_id: "s1".to_string(),
+                visible: false,
+                endpoint: Some("https://push.example/phone".to_string()),
+            }),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            state.push.presence.owners("s1").into_iter().collect::<Vec<_>>(),
+            vec!["https://push.example/phone".to_string()]
+        );
     }
 
     #[tokio::test]
