@@ -538,6 +538,199 @@ pub fn save_project_agent_by_slug(
     Ok(())
 }
 
+// --- Versions (DA4) ------------------------------------------------------
+//
+// Saving used to overwrite the agent file: a designer that spoiled a good set
+// of instructions left no way back and no way to see what it had changed (P18).
+// Every save now leaves the version it wrote in `.blazer/agents/.history/<slug>/`
+// — a plain file, no git, so it works the same on Windows and in a container —
+// and the last twenty are kept.
+
+/// How many versions of one agent are kept.
+pub const AGENT_VERSIONS_KEPT: usize = 20;
+
+/// The stamp a version's file is named after: sortable, no colons (Windows).
+const AGENT_VERSION_STAMP: &str = "%Y-%m-%d_%H-%M-%S-%3f";
+
+/// One saved version of an agent, as the history route sends it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentVersion {
+    /// The file stem: stable, and the key «Volver a esta» sends back.
+    pub id: String,
+    /// When it was written, RFC 3339 in UTC: the browser paints its own clock.
+    pub saved_at: String,
+    /// The agent's name at that moment, for a list that reads like a history.
+    pub name: String,
+}
+
+/// Where one agent's versions live: `<project>/.blazer/agents/.history/<slug>/`.
+pub fn agent_history_dir(project_dir: &Path, agent_slug: &str) -> PathBuf {
+    agents_dir(project_dir).join(".history").join(agent_slug)
+}
+
+/// An id is a file name we made: letters, digits, dashes and underscores, and
+/// never a path. Anything else is refused before it reaches the filesystem.
+fn is_safe_version_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The version's stamp back into an instant, so the id alone is enough.
+fn version_saved_at(id: &str) -> String {
+    chrono::NaiveDateTime::parse_from_str(id, AGENT_VERSION_STAMP)
+        .map(|stamp| {
+            stamp
+                .and_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        })
+        .unwrap_or_else(|_| id.to_string())
+}
+
+/// The newest first: `list_agent_versions[0]` is what the file holds now.
+pub fn list_agent_versions(project_dir: &Path, agent_slug: &str) -> Vec<AgentVersion> {
+    if !is_safe_version_id(agent_slug) {
+        return Vec::new();
+    }
+    let dir = agent_history_dir(project_dir, agent_slug);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<AgentVersion> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") {
+                return None;
+            }
+            let id = path.file_stem().and_then(|s| s.to_str())?.to_string();
+            let name = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|content| parse_agent_md(&content).ok())
+                .map(|def| def.name)
+                .unwrap_or_default();
+            Some(AgentVersion {
+                saved_at: version_saved_at(&id),
+                id,
+                name,
+            })
+        })
+        .collect();
+    versions.sort_by(|a, b| b.id.cmp(&a.id));
+    versions
+}
+
+/// One version, read as the agent it was.
+pub fn read_agent_version(
+    project_dir: &Path,
+    agent_slug: &str,
+    version_id: &str,
+) -> Option<AgentDefinition> {
+    if !is_safe_version_id(agent_slug) || !is_safe_version_id(version_id) {
+        return None;
+    }
+    let path = agent_history_dir(project_dir, agent_slug).join(format!("{version_id}.md"));
+    let content = std::fs::read_to_string(path).ok()?;
+    parse_agent_md(&content).ok()
+}
+
+/// Writes a version and drops the oldest once the folder is full.
+fn archive_agent_version(project_dir: &Path, agent_slug: &str, md: &str) -> anyhow::Result<()> {
+    let dir = agent_history_dir(project_dir, agent_slug);
+    std::fs::create_dir_all(&dir)?;
+    let stamp = chrono::Utc::now().format(AGENT_VERSION_STAMP).to_string();
+    std::fs::write(dir.join(format!("{stamp}.md")), md)?;
+    prune_agent_versions(project_dir, agent_slug, AGENT_VERSIONS_KEPT);
+    Ok(())
+}
+
+/// Keeps the newest `keep` versions. A folder that cannot be pruned is not a
+/// failed save: the version the person asked for is written already.
+fn prune_agent_versions(project_dir: &Path, agent_slug: &str, keep: usize) {
+    let dir = agent_history_dir(project_dir, agent_slug);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            (path.extension().and_then(|e| e.to_str()) == Some("md"))
+                .then(|| path.file_stem().and_then(|s| s.to_str()).map(str::to_string))
+                .flatten()
+        })
+        .collect();
+    if ids.len() <= keep {
+        return;
+    }
+    ids.sort();
+    ids.reverse();
+    for id in ids.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.md")));
+    }
+}
+
+/// Saves an agent and keeps the version it wrote, in one place so every save
+/// path archives: the form's `PUT` and «Volver a esta» cannot diverge.
+pub fn save_agent_with_history(
+    project_dir: &Path,
+    agent_slug: &str,
+    def: &AgentDefinition,
+) -> anyhow::Result<()> {
+    if agent_slug == DEFAULT_AGENT_SLUG {
+        save_project_agent(project_dir, def)?;
+    } else {
+        save_project_agent_by_slug(project_dir, agent_slug, def)?;
+    }
+    archive_agent_version(project_dir, agent_slug, &to_agent_md(def))
+}
+
+// --- The name the server gives a new agent (DA4) -------------------------
+
+/// Why the server cannot name a new agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewAgentProblem {
+    /// No name, or a name with nothing a slug can be made of.
+    NoName,
+    /// Another agent of the project already holds that name or that slug.
+    Taken { slug: String, name: String },
+}
+
+/// The slug a new agent gets, computed by the server.
+///
+/// The web used to build it with its own rule (`[^a-z0-9]+`), so «Diseñador»
+/// became `dise-ador`, and a clash overwrote the other agent without a word
+/// (review lote D4). The server owns `slugify`, which transliterates accents,
+/// and the listing, which is what knows a name is taken.
+pub fn new_agent_slug(project_dir: &Path, name: &str) -> Result<String, NewAgentProblem> {
+    let trimmed = name.trim();
+    let slug = slugify(trimmed);
+    if trimmed.is_empty() || slug.is_empty() {
+        return Err(NewAgentProblem::NoName);
+    }
+    for agent in list_project_agents(project_dir) {
+        if agent.name.trim().eq_ignore_ascii_case(trimmed) {
+            return Err(NewAgentProblem::Taken {
+                slug: agent.slug,
+                name: agent.name,
+            });
+        }
+    }
+    // A file nobody can parse is still a file with that name: it must not be
+    // overwritten silently either.
+    let path = agents_dir(project_dir).join(format!("{slug}.md"));
+    if path.exists() {
+        let name = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|content| parse_agent_md(&content).ok())
+            .map(|def| def.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| slug.clone());
+        return Err(NewAgentProblem::Taken { slug, name });
+    }
+    Ok(slug)
+}
+
 /// Deletes a non-default specialist. Returns whether a file was actually
 /// removed (false = it didn't exist, not an error).
 pub fn delete_project_agent_by_slug(project_dir: &Path, agent_slug: &str) -> anyhow::Result<bool> {
@@ -611,7 +804,7 @@ pub async fn put_agent_handler(
         ));
     }
     let dir = project_dir(&state, &slug);
-    match save_project_agent(&dir, &def) {
+    match save_agent_with_history(&dir, DEFAULT_AGENT_SLUG, &def) {
         Ok(()) => Ok(Json(json!({"ok": true, "name": def.name}))),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -757,16 +950,117 @@ pub async fn put_agent_by_slug_handler(
             .into_response());
     }
     let dir = project_dir(&state, &params.slug);
-    let result = if params.agent_slug == DEFAULT_AGENT_SLUG {
-        save_project_agent(&dir, &def)
-    } else {
-        save_project_agent_by_slug(&dir, &params.agent_slug, &def)
-    };
+    let result = save_agent_with_history(&dir, &params.agent_slug, &def);
     match result {
         Ok(()) => Ok(Json(json!({"ok": true, "name": def.name}))),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
+        )
+            .into_response()),
+    }
+}
+
+/// `POST /api/projects/:slug/agents` — create a new agent, named by the server.
+///
+/// The slug comes from `slugify(name)`, the same rule projects use, and a name
+/// another agent of the project already holds is a 409 that says which agent
+/// holds it. The web used to invent the slug and overwrite the other file.
+pub async fn create_agent_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(def): Json<AgentDefinition>,
+) -> Result<Json<serde_json::Value>, Response> {
+    if !is_safe_slug(&slug) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
+    }
+    let dir = project_dir(&state, &slug);
+    let agent_slug = match new_agent_slug(&dir, &def.name) {
+        Ok(agent_slug) => agent_slug,
+        Err(NewAgentProblem::NoName) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "the agent needs a name",
+                    "reason": "no-name",
+                })),
+            )
+                .into_response())
+        }
+        Err(NewAgentProblem::Taken { slug, name }) => {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("an agent called '{name}' already exists under '{slug}'"),
+                    "slug": slug,
+                    "name": name,
+                })),
+            )
+                .into_response())
+        }
+    };
+    match save_agent_with_history(&dir, &agent_slug, &def) {
+        Ok(()) => Ok(Json(json!({
+            "ok": true,
+            "name": def.name,
+            "slug": agent_slug,
+        }))),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()),
+    }
+}
+
+/// `GET /api/projects/:slug/agents/:agent_slug/history` — the saved versions,
+/// newest first. Empty is not an error: an agent saved before DA4 has none.
+pub async fn list_agent_history_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(params): AxumPath<AgentSlugParams>,
+) -> Result<Json<serde_json::Value>, Response> {
+    if !is_safe_slug(&params.slug) || !is_safe_slug(&params.agent_slug) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
+    }
+    let dir = project_dir(&state, &params.slug);
+    let versions = list_agent_versions(&dir, &params.agent_slug);
+    Ok(Json(json!({ "versions": versions })))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct AgentVersionParams {
+    slug: String,
+    agent_slug: String,
+    version: String,
+}
+
+/// `GET /api/projects/:slug/agents/:agent_slug/history/:version` — one version,
+/// as the agent it was. Going back is a normal `PUT` of this definition.
+pub async fn get_agent_history_version_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(params): AxumPath<AgentVersionParams>,
+) -> Result<Json<AgentDefinition>, Response> {
+    if !is_safe_slug(&params.slug) || !is_safe_slug(&params.agent_slug) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
+    }
+    let dir = project_dir(&state, &params.slug);
+    match read_agent_version(&dir, &params.agent_slug, &params.version) {
+        Some(def) => Ok(Json(def)),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no such version"})),
         )
             .into_response()),
     }
@@ -2616,5 +2910,150 @@ mod tests {
             .expect("the revisor");
         assert_eq!(traductor.recommended_model.as_deref(), Some("local/inkling"));
         assert_eq!(revisor.recommended_model, None);
+    }
+
+    // --- DA4: versions and the server's slug (lote DA4, tareas 5 y 6) --------
+
+    fn sample_agent(name: &str, prompt: &str) -> AgentDefinition {
+        AgentDefinition {
+            name: name.into(),
+            description: "Hace una cosa.".into(),
+            system_prompt: prompt.into(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: None,
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+            generation: GenerationConfig::default(),
+        }
+    }
+
+    /// Every save leaves the version it wrote in `.history`, so two saves are two
+    /// entries and the newest one is the file (lote DA4, tarea 5). Saving used to
+    /// overwrite the file and lose what was there (P18).
+    #[test]
+    fn two_saves_keep_two_versions_and_the_newest_is_the_file() {
+        let dir = tempdir().unwrap();
+        save_agent_with_history(dir.path(), "traductor", &sample_agent("Traductor", "One.")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        save_agent_with_history(dir.path(), "traductor", &sample_agent("Traductor", "Two.")).unwrap();
+
+        let versions = list_agent_versions(dir.path(), "traductor");
+        assert_eq!(versions.len(), 2, "two saves, two versions: {versions:?}");
+        // Newest first.
+        let newest = read_agent_version(dir.path(), "traductor", &versions[0].id).unwrap();
+        assert_eq!(newest.system_prompt, "Two.");
+        let older = read_agent_version(dir.path(), "traductor", &versions[1].id).unwrap();
+        assert_eq!(older.system_prompt, "One.");
+        // And the newest entry is the file itself.
+        let on_disk = load_project_agent_by_slug(dir.path(), Some("traductor")).unwrap();
+        assert_eq!(on_disk.system_prompt, "Two.");
+    }
+
+    /// A version reads back as the agent it saved, name and instructions
+    /// included: «Volver a esta» writes that definition again.
+    #[test]
+    fn a_version_reads_back_as_the_agent_it_saved() {
+        let dir = tempdir().unwrap();
+        let def = sample_agent("Traductor", "You translate.\n\nNever invent.");
+        save_agent_with_history(dir.path(), "traductor", &def).unwrap();
+        let versions = list_agent_versions(dir.path(), "traductor");
+        let back = read_agent_version(dir.path(), "traductor", &versions[0].id).unwrap();
+        assert_eq!(back.name, "Traductor");
+        assert_eq!(back.system_prompt, def.system_prompt);
+        assert_eq!(back.description, def.description);
+        // The stamp is a real instant, not the file name the person sees.
+        assert!(chrono::DateTime::parse_from_rfc3339(&versions[0].saved_at).is_ok());
+    }
+
+    /// Twenty versions stay; the oldest go. A project saved every day for a year
+    /// cannot grow a folder without a bottom.
+    #[test]
+    fn the_history_keeps_the_last_twenty_versions() {
+        let dir = tempdir().unwrap();
+        for index in 0..23 {
+            let mut def = sample_agent("Traductor", &format!("Version {index}."));
+            def.description = format!("v{index}");
+            save_agent_with_history(dir.path(), "traductor", &def).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let versions = list_agent_versions(dir.path(), "traductor");
+        assert_eq!(versions.len(), AGENT_VERSIONS_KEPT);
+        let newest = read_agent_version(dir.path(), "traductor", &versions[0].id).unwrap();
+        assert_eq!(newest.description, "v22");
+        // The three oldest are gone: what stays is the tail, not the head.
+        let oldest = read_agent_version(dir.path(), "traductor", &versions[19].id).unwrap();
+        assert_eq!(oldest.description, "v3");
+        assert!(read_agent_version(dir.path(), "traductor", "1999-01-01_00-00-00-000").is_none());
+    }
+
+    /// The server names a new agent with its own `slugify` (the one that turns
+    /// «Diseñador» into `disenador`), which is the whole point of task 6: the web
+    /// used to invent the slug and «Diseñador» became `dise-ador`.
+    #[test]
+    fn the_server_names_a_new_agent_with_its_own_slugify() {
+        let dir = tempdir().unwrap();
+        assert_eq!(new_agent_slug(dir.path(), "Diseñador de PDFs"), Ok("disenador-de-pdfs".into()));
+    }
+
+    /// A name whose slug is taken is refused, and the refusal names the agent
+    /// that holds it: saving used to overwrite it without a word.
+    #[test]
+    fn a_name_another_agent_already_uses_is_refused_with_the_slug_it_holds() {
+        let dir = tempdir().unwrap();
+        save_agent_with_history(dir.path(), "traductor", &sample_agent("Traductor", "One.")).unwrap();
+        assert_eq!(
+            new_agent_slug(dir.path(), "Traductor"),
+            Err(NewAgentProblem::Taken {
+                slug: "traductor".into(),
+                name: "Traductor".into(),
+            })
+        );
+        // A different spelling of the same name is the same agent.
+        assert_eq!(
+            new_agent_slug(dir.path(), "traductor"),
+            Err(NewAgentProblem::Taken {
+                slug: "traductor".into(),
+                name: "Traductor".into(),
+            })
+        );
+    }
+
+    /// The legacy `agent.md` counts too: a project whose default agent is called
+    /// «Traductor» cannot hold a second one under that name.
+    #[test]
+    fn the_legacy_default_agent_also_holds_its_name() {
+        let dir = tempdir().unwrap();
+        save_project_agent(dir.path(), &sample_agent("Traductor", "One.")).unwrap();
+        match new_agent_slug(dir.path(), "Traductor") {
+            Err(NewAgentProblem::Taken { slug, name }) => {
+                assert_eq!(slug, DEFAULT_AGENT_SLUG);
+                assert_eq!(name, "Traductor");
+            }
+            other => panic!("expected a taken name, got {other:?}"),
+        }
+    }
+
+    /// No name, no agent: the form used to save an empty definition and the
+    /// server wrote a file nobody could find again.
+    #[test]
+    fn a_new_agent_without_a_name_is_refused() {
+        let dir = tempdir().unwrap();
+        assert_eq!(new_agent_slug(dir.path(), "   "), Err(NewAgentProblem::NoName));
+        assert_eq!(new_agent_slug(dir.path(), "¿?"), Err(NewAgentProblem::NoName));
+    }
+
+    /// A different name gets its own slug and its own file.
+    #[test]
+    fn a_free_name_becomes_its_own_file() {
+        let dir = tempdir().unwrap();
+        save_agent_with_history(dir.path(), "traductor", &sample_agent("Traductor", "One.")).unwrap();
+        let slug = new_agent_slug(dir.path(), "Revisor de estilo").unwrap();
+        assert_eq!(slug, "revisor-de-estilo");
+        save_agent_with_history(dir.path(), &slug, &sample_agent("Revisor de estilo", "Two.")).unwrap();
+        let listed = list_project_agents(dir.path());
+        assert_eq!(listed.len(), 2);
     }
 }
