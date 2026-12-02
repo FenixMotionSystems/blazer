@@ -53,13 +53,20 @@
   );
 
   const rows = $derived(
-    buildAssetRows(settingsData.assetsShared, settingsData.assetsProjects, sort, settingsData.assetsChats),
+    buildAssetRows(
+      settingsData.assetsShared,
+      settingsData.assetsProjects,
+      copy.assetUntitled,
+      sort,
+      settingsData.assetsChats,
+    ),
   );
 
   const scopeRows = $derived(
     buildAssetRows(
       [...settingsData.assetsScopeFiles, ...settingsData.assetsScopeArtifacts],
       [],
+      copy.assetUntitled,
       sort,
     ),
   );
