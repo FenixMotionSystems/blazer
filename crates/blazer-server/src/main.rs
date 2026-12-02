@@ -3374,7 +3374,7 @@ async fn handle_client_message(
             attachment_ids,
             provider_id,
             model,
-            ..
+            project,
         } => {
             if !blazer_core::is_safe_session_id(&session_id) {
                 let _ = tx.send(WsMessage::Text(
@@ -3512,6 +3512,7 @@ async fn handle_client_message(
                 task_prompt,
                 enriched_prompt,
                 token,
+                project,
                 provider_override,
                 account.map(|a| a.username.clone()),
             )
@@ -6361,6 +6362,7 @@ mod coder_launch_path_tests {
                 attachment_ids: vec![],
                 provider_id: None,
                 model: None,
+                project: None,
             },
             &tx,
             &mut client_executes_tools,

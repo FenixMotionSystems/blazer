@@ -306,6 +306,9 @@ pub async fn launch_coder_job(
     task: String,
     prompt: String,
     token: String,
+    // The project the form chose, if any (DA5). A blank or malformed slug is
+    // ignored: the session's own scope is what the job had before.
+    project: Option<String>,
     // The provider the form chose, with the id it chose it by: the ledger
     // groups by that id, and `ProviderConfig` alone does not carry it.
     provider_override: Option<(String, ProviderConfig)>,
@@ -314,7 +317,8 @@ pub async fn launch_coder_job(
     account: Option<String>,
 ) -> Result<(String, broadcast::Receiver<String>)> {
     let job_id = uuid::Uuid::new_v4().to_string();
-    let project_slug = crate::runner::project_scope_for_session(&state.config, &session_id);
+    let session_project = crate::runner::project_scope_for_session(&state.config, &session_id);
+    let project_slug = coder_job_project(project.as_deref(), session_project);
     let agent_branch = format!("blazer-auto-{}", job_id.chars().take(8).collect::<String>());
     let (progress_tx, progress_rx) = broadcast::channel::<String>(512);
 
@@ -488,8 +492,18 @@ impl CoderManager {
     }
 }
 
+/// The project scope of a job: the one the form chose when it is a real slug,
+/// otherwise the launch session's own (DA5). Pure so the choice is testable
+/// without a runner or a session index.
+fn coder_job_project(requested: Option<&str>, session_project: Option<String>) -> Option<String> {
+    requested
+        .map(str::trim)
+        .filter(|slug| crate::sync::is_safe_slug(slug))
+        .map(str::to_string)
+        .or(session_project)
+}
+
 /// Every provider this server is configured with, as `AgentBuilder`'s catalog.
-///
 /// The chat's builder hands its agent exactly this map (main.rs), and a
 /// sub-agent whose profile pins a provider other than the parent's resolves
 /// from it. A coder job's builder got none: the child either silently ran on
@@ -667,9 +681,10 @@ async fn run_coder_job_pipeline(
         surface,
         workload,
         Some(&session_id),
-        // Coder jobs carry no per-turn project from a client; the session
-        // lookup is the only source here.
-        None,
+        // The project the form chose (DA5), so the manifest names its knowledge
+        // and the file tools keep the job inside that scope. `None` leaves the
+        // session lookup as the only source, as before.
+        project_slug.as_deref(),
         // Runner-backed: the agent's shell runs in the sidecar's bwrap jail, and
         // the workspace paths resolve to the shared volume (set by the manifest).
         Some((base_url.as_str(), ws_id.as_str())),
@@ -741,6 +756,20 @@ async fn run_coder_job_pipeline(
             session_id.clone(),
         )));
     if let Some(slug) = project_slug {
+        // DA5: a job inside a project searches that project's documents (and
+        // its notes) with the same server-side knowledge search the web chat
+        // uses. Without a project there is nothing to search, so the tool is
+        // not advertised and costs no turn.
+        if slug != "default" {
+            if let Some(engine) = crate::agentes::rag_engine_for(&state).await {
+                builder = builder.knowledge_search(Arc::new(
+                    crate::knowledge_search_impl::ServerKnowledgeSearch::new(
+                        engine,
+                        crate::agentes::projects_root(&state),
+                    ),
+                ));
+            }
+        }
         builder = builder.project_slug(slug);
     }
     // Without a durable mailbox a sub-agent that finishes after the parent's
@@ -1759,7 +1788,7 @@ mod agent_error_text_tests {
 
 #[cfg(test)]
 mod setup_command_tests {
-    use super::{in_jail_setup_command, signature_for, Signature};
+    use super::{coder_job_project, in_jail_setup_command, signature_for, Signature};
     use blazer_common::remote_sign::Coauthor;
 
     /// The switch decided on 2026-11-29 is Blazer's mark, as in the TUI: ON —
@@ -1844,6 +1873,36 @@ mod setup_command_tests {
             "{cmd}"
         );
         assert!(cmd.contains("export GH_TOKEN=%s\\n' 'ghp_tok'"), "{cmd}");
+    }
+
+    // DA5, task 5: the form's «Proyecto (opcional)» wins over the session's
+    // scope, because the person picked it there and the job is about to read
+    // that project's knowledge and memory. A slug that is not one is ignored.
+    #[test]
+    fn the_project_the_form_chose_is_the_jobs_scope() {
+        assert_eq!(
+            coder_job_project(Some("zorro"), Some("otro".to_string())),
+            Some("zorro".to_string())
+        );
+        assert_eq!(
+            coder_job_project(None, Some("otro".to_string())),
+            Some("otro".to_string()),
+            "no choice keeps the launch session's project, as before"
+        );
+        assert_eq!(
+            coder_job_project(Some("   "), Some("otro".to_string())),
+            Some("otro".to_string())
+        );
+        assert_eq!(
+            coder_job_project(Some("../escape"), Some("otro".to_string())),
+            Some("otro".to_string()),
+            "a slug that is not one cannot become a project scope"
+        );
+        assert_eq!(
+            coder_job_project(Some("zorro"), None),
+            Some("zorro".to_string())
+        );
+        assert_eq!(coder_job_project(None, None), None);
     }
 
     // Without a connected account the job still runs: Blazer signs alone, and

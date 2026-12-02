@@ -191,6 +191,8 @@ export const app = $state({
     repo: string;
     base_branch: string;
     prompt: string;
+    /** The project the job reads knowledge and memory from (DA5); optional. */
+    project?: string;
     provider_id?: string;
     model?: string;
   } | null,

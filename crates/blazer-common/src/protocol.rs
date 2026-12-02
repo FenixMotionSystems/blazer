@@ -233,6 +233,11 @@ pub enum ClientMessage {
         /// Optional model name override for the selected provider.
         #[serde(default)]
         model: Option<String>,
+        /// The project the job belongs to (DA5): its knowledge and memory come
+        /// with the job, and its scope names the runner workspace. Absent keeps
+        /// what the session already had.
+        #[serde(default)]
+        project: Option<String>,
     },
     /// Cancel a running coder job, by job id.
     ///
@@ -965,6 +970,29 @@ impl ChatMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DA5, task 5: a coder job can run inside a project, and the form says
+    /// which one. Older clients send nothing and keep the session's own scope.
+    #[test]
+    fn a_coder_launch_can_name_its_project() {
+        let named: ClientMessage = serde_json::from_str(
+            r#"{"type":"launch_coder_job","session_id":"sess-a","repo":"o/r","base_branch":"main","prompt":"hazlo","project":"zorro"}"#,
+        )
+        .expect("a launch naming its project");
+        assert!(matches!(
+            named,
+            ClientMessage::LaunchCoderJob { project: Some(ref slug), .. } if slug == "zorro"
+        ));
+
+        let old_client: ClientMessage = serde_json::from_str(
+            r#"{"type":"launch_coder_job","session_id":"sess-a","repo":"o/r","base_branch":"main","prompt":"hazlo"}"#,
+        )
+        .expect("a launch from before the selector");
+        assert!(matches!(
+            old_client,
+            ClientMessage::LaunchCoderJob { project: None, .. }
+        ));
+    }
 
     // The web sends the stop with the chat it is in ("stop_generation",
     // session_id), and a tab that has opened no chat still sends the frame.
