@@ -2234,8 +2234,8 @@ impl App {
                 let config_path = if connection_mode == "server" {
                     find_server_config_path()
                 } else {
-                    find_client_config_path()
-                        .or_else(|| dirs::home_dir().map(|h| h.join(".blazer").join("config.toml")))
+                    let global = blazer_core::blazer_dir().join("config.toml");
+                    find_client_config_path().or_else(|| global.exists().then_some(global))
                 };
                 App::generation_config_with_profiles(
                     config_path.as_deref(),
@@ -2784,10 +2784,7 @@ fn build_local_host_manifest(
 /// `blazer_core::tools::skills::migrate_global_skills_tree`). Server/worktree
 /// trees are NOT touched here; this is only for the local user's tree.
 fn migrate_legacy_global_skills() {
-    let Some(home) = dirs::home_dir() else {
-        return;
-    };
-    let legacy_memory_dir = home.join(".blazer").join("memory");
+    let legacy_memory_dir = blazer_core::blazer_dir().join("memory");
     match blazer_core::tools::skills::migrate_global_skills_tree(
         &legacy_memory_dir,
         &blazer_core::blazer_dir(),

@@ -36,16 +36,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 fn storage_tmp_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("BLAZER_HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("tmp");
-        }
-    }
-    dirs::home_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".blazer")
-        .join("tmp")
+    blazer_common::machine_guard::scratch_dir("tmp")
 }
 
 const DEFAULT_MAX_READ_CHARS: usize = 16_000;
@@ -131,7 +122,7 @@ pub fn load_storage_config() -> Result<StorageConnectorConfig> {
         .ok()
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| dirs::home_dir().map(|h| h.join(".blazer").join("storage.json")));
+        .or_else(|| Some(blazer_common::machine_guard::blazer_dir().join("storage.json")));
 
     if let Some(path) = config_path {
         if path.is_file() {
@@ -168,6 +159,8 @@ pub fn load_storage_config() -> Result<StorageConnectorConfig> {
         let trimmed = webdav_url.trim();
         if !trimmed.is_empty() {
             let username = std::env::var("BLAZER_WEBDAV_USER").ok();
+            // `~/.davpass` is curl's own file, not ours: the person's real
+            // home on purpose, and only ever read.
             let default_davpass = dirs::home_dir()
                 .map(|h| h.join(".davpass"))
                 .filter(|p| p.is_file());
@@ -213,6 +206,7 @@ pub fn load_storage_config() -> Result<StorageConnectorConfig> {
 
     // Automatic discovery of ~/Servidor if no remotes are configured and ~/Servidor is non-empty
     if config.remotes.is_empty() {
+        // `~/Servidor` is the person's own NAS folder: their home, not Blazer's.
         if let Some(home) = dirs::home_dir() {
             let servidor = home.join("Servidor");
             if is_non_empty_dir(&servidor) {
@@ -239,6 +233,8 @@ fn is_non_empty_dir(path: &Path) -> bool {
         .is_some()
 }
 
+/// `~` in a configured remote is the person's home, so it is expanded against
+/// the real one: it names a folder of theirs, not Blazer's.
 fn expand_tilde(path: &Path) -> PathBuf {
     if let Ok(stripped) = path.strip_prefix("~") {
         if let Some(home) = dirs::home_dir() {

@@ -1711,15 +1711,11 @@ impl Config {
                 }
             }
         }
-        // Fallback: ~/.blazer/config.toml
-        if let Some(home) = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)
-        {
-            let global = home.join(".blazer").join("config.toml");
-            if global.exists() {
-                files.push(global);
-            }
+        // Fallback: ~/.blazer/config.toml, which follows `blazer_dir()` so a
+        // build under test reads the barrier's copy and not the person's.
+        let global = blazer_core::blazer_dir().join("config.toml");
+        if global.exists() {
+            files.push(global);
         }
         files
     }

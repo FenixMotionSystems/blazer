@@ -51,8 +51,7 @@ impl ContactsStore {
                 return Ok(PathBuf::from(trimmed));
             }
         }
-        let home = dirs::home_dir().ok_or_else(|| anyhow!("Could not resolve home directory"))?;
-        Ok(home.join(".blazer").join("contacts.json"))
+        Ok(blazer_common::machine_guard::blazer_dir().join("contacts.json"))
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {

@@ -64,12 +64,8 @@ impl Check {
     }
 }
 
-fn home() -> Option<PathBuf> {
-    dirs::home_dir()
-}
-
 fn blazer_dir() -> Option<PathBuf> {
-    home().map(|home| home.join(".blazer"))
+    Some(blazer_core::blazer_dir())
 }
 
 /// How many providers have a stored credential, without reading any of them.

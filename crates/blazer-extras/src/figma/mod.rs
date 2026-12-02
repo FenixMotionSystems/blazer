@@ -37,8 +37,8 @@ pub fn resolve_figma_token() -> Option<String> {
         }
     }
 
-    if let Some(home) = dirs::home_dir() {
-        let auth_path = home.join(".blazer").join("auth.json");
+    {
+        let auth_path = blazer_common::machine_guard::blazer_dir().join("auth.json");
         if let Ok(raw) = std::fs::read_to_string(auth_path) {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
                 for key in ["figma", "figma_token"] {

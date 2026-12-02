@@ -1542,9 +1542,7 @@ async fn main() -> Result<()> {
         backend,
         mcp_manager: Arc::new(RwLock::new(mcp_manager)),
         github: Arc::new(RwLock::new(github::GithubState::new(
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".blazer/github_accounts.json"),
+            blazer_core::blazer_dir().join("github_accounts.json"),
         ))),
         coder_manager: Arc::new(coder::CoderManager::new(
             PathBuf::from(&config.storage.worktrees_dir)
@@ -2624,9 +2622,7 @@ fn prompt_for(
     // Local clients store workspace memory at ~/.blazer/workspaces/{id}/memory/
     // alongside sessions. Don't include server-storage workspace memory for them.
     let effective_workspace_memory = if is_local_surface {
-        dirs::home_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join(".blazer")
+        blazer_core::blazer_dir()
             .join("workspaces")
             .join(current_workspace_id())
             .join("memory")

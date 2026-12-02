@@ -22,4 +22,8 @@ urlencoding = "2"
 dirs = "6"
 
 [dev-dependencies]
+# `cargo test` builds `blazer-common` with the machine barrier on, so this
+# crate's tests cannot read or write the real `~/.blazer`. See
+# `blazer_common::machine_guard`; a normal build leaves the feature off.
+blazer-common = { path = "../blazer-common", features = ["test-barrier"] }
 tempfile = "3"

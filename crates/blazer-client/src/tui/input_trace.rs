@@ -61,10 +61,7 @@ impl InputTrace {
         ) {
             return None;
         }
-        let path = dirs::home_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join(".blazer")
-            .join("input-trace.log");
+        let path = blazer_core::blazer_dir().join("input-trace.log");
         Self::open(&path, kitty_keyboard).ok()
     }
 

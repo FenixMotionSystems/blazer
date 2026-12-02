@@ -42,10 +42,7 @@ impl McpConfig {
 
     /// Resolve the default config path.
     pub fn default_path() -> std::path::PathBuf {
-        dirs::home_dir()
-            .unwrap_or_default()
-            .join(".blazer")
-            .join("mcp.json")
+        blazer_core::blazer_dir().join("mcp.json")
     }
 
     /// Files that contribute MCP servers, weakest first.
