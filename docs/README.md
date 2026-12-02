@@ -31,6 +31,9 @@ to be promoted here later, not copies of the internal plans.
 - `ocr-architecture.md` — local-only OCR subsystem handoff
 - `ocr-endpoint.md` — OCR endpoint docs
 - `mcp-server.md` — MCP server integration
+- `connectors.md` — the "Conector Blazer v1" contract, in English and Spanish:
+  what a connector is, the card Blazer reads, permissions, how to register
+  one, versioning, the licence of the examples and the curated list
 - `how-it-learns.md` — learning/context system
 - `specs/client-app-remote-control-tab.md` — correct purpose for the web tab that controls Fenix AI Nexus devices remotely
 
