@@ -257,6 +257,15 @@ impl App {
         if !self.startup_complete {
             return FrameNeed::Animation;
         }
+        // A countdown on screen has to keep up with the clock, and the frame
+        // that erases it has to be drawn at the moment it expires: "waiting for
+        // the provider: N s" and the two-key exit prompt are both read as a
+        // number that moves. Four frames a second is enough for a number in
+        // whole seconds, and nothing else keeps those current now that the Idle
+        // budget no longer draws to see whether anything changed.
+        if self.countdown_is_live_at(now) {
+            return FrameNeed::Waiting;
+        }
         if self.scroll_anim.is_some() {
             return FrameNeed::Animation;
         }
@@ -291,7 +300,7 @@ impl App {
         // The one thing that genuinely needs 25 fps: the text and its shimmer
         // landing on screen. It is also what makes a burst of tokens look like
         // typing instead of a stutter.
-        if self.stream_text_recent(now) {
+        if self.text_arriving_at(now) {
             return FrameNeed::Animation;
         }
         // Success flash on recently completed tools: short, and it must be
@@ -337,9 +346,44 @@ impl App {
         self.last_stream_text_at = Some(Instant::now());
     }
 
-    fn stream_text_recent(&self, now: Instant) -> bool {
+    /// Text landed in the last few hundred milliseconds: the only thing that
+    /// earns the fast budget.
+    ///
+    /// Read by the run loop, which used to ask a different question — whether a
+    /// `streaming_response` object existed — and paid ten frames a second for
+    /// the answer. The object outlives the stream it describes (a turn parked
+    /// on an approval, a stream that ended without its placeholder being
+    /// cleared), so a window like that never came back to rest: lote 39
+    /// measured 1.5 % of a core where resting costs 0.5 %, and the transcript
+    /// had nothing to do with it.
+    pub(crate) fn text_arriving(&self) -> bool {
+        self.text_arriving_at(Instant::now())
+    }
+
+    pub(crate) fn text_arriving_at(&self, now: Instant) -> bool {
         self.last_stream_text_at
             .is_some_and(|at| now.saturating_duration_since(at) < STREAM_ACTIVITY_WINDOW)
+    }
+
+    /// The nearest instant at which something the interface spells out has to
+    /// change on its own: the "waiting for the provider: N s" countdown or the
+    /// two-key exit prompt's deadline.
+    pub(crate) fn countdown_until(&self) -> Option<Instant> {
+        let wait = self.active_session().and_then(|s| s.provider_wait_until);
+        match (wait, self.exit_prompt_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn countdown_is_live_at(&self, now: Instant) -> bool {
+        self.countdown_until().is_some_and(|until| until > now)
+    }
+
+    /// Whether a countdown is on screen right now. The run loop watches this
+    /// one, so the frame that erases a finished countdown is drawn.
+    pub(crate) fn countdown_is_live(&self) -> bool {
+        self.countdown_is_live_at(Instant::now())
     }
 
     /// Smooth-scroll request for the chat transcript, in wrapped lines
@@ -543,19 +587,19 @@ mod frame_budget_tests {
     fn a_key_redraws_immediately_even_at_the_waiting_rate() {
         let need = FrameNeed::Waiting;
         assert!(
-            should_draw_now(need, true, false, false, Duration::from_millis(16)),
+            should_draw_now(need, true, false, Duration::from_millis(16)),
             "a key 16 ms after the last frame must draw"
         );
         assert!(
-            !should_draw_now(need, true, false, false, Duration::from_millis(10)),
+            !should_draw_now(need, true, false, Duration::from_millis(10)),
             "the 60 fps input cap still applies"
         );
         assert!(
-            !should_draw_now(need, false, false, false, Duration::from_millis(200)),
+            !should_draw_now(need, false, false, Duration::from_millis(200)),
             "with nothing to draw, the spinner frame waits for its budget"
         );
         assert!(
-            should_draw_now(need, false, false, false, Duration::from_millis(250)),
+            should_draw_now(need, false, false, Duration::from_millis(250)),
             "the indicator moves four times a second"
         );
     }
@@ -565,16 +609,83 @@ mod frame_budget_tests {
     #[test]
     fn hover_keeps_its_pace_at_the_waiting_rate() {
         let need = FrameNeed::Waiting;
-        assert!(should_draw_now(need, false, true, false, Duration::from_millis(40)));
-        assert!(!should_draw_now(need, false, true, false, Duration::from_millis(30)));
+        assert!(should_draw_now(need, false, true, Duration::from_millis(40)));
+        assert!(!should_draw_now(need, false, true, Duration::from_millis(30)));
+    }
+
+    /// Nothing changed and nothing is animating: no frame.
+    ///
+    /// The loop drew one a second whatever happened, to keep the top bar's
+    /// clock current — but that clock changes once a minute, so fifty-nine
+    /// frames a minute redrew a screen identical to the one before. It also
+    /// drew ten a second while a response object existed, whether or not
+    /// anything was arriving on it.
+    #[test]
+    fn nothing_changed_and_no_animation_means_no_frame() {
+        let need = FrameNeed::Idle;
+        assert!(
+            !should_draw_now(need, false, false, Duration::from_secs(1)),
+            "a second with nothing changed must not buy a frame"
+        );
+        assert!(
+            !should_draw_now(need, false, false, Duration::from_millis(120)),
+            "a quiet response is not a stream and must not be paced like one"
+        );
+        assert!(
+            should_draw_now(need, true, false, Duration::from_millis(16)),
+            "what the person typed still draws at the input cap"
+        );
+        assert!(
+            should_draw_now(need, false, true, Duration::from_millis(40)),
+            "so does the pointer, on its own budget"
+        );
+    }
+
+    /// A response object that outlived its stream is not a stream.
+    ///
+    /// This is the state that cost 1.5 % of a core in lote 39 (three times the
+    /// resting 0.5 %, three repetitions): the placeholder is there, nothing is
+    /// arriving, and the loop paced ten frames a second because the object
+    /// existed. A turn parked on an approval and a stream that ended without
+    /// its placeholder being cleared both reach it. Only text that lands earns
+    /// that pace.
+    #[test]
+    fn a_response_that_is_not_receiving_is_not_a_stream() {
+        let mut app = running_app();
+        app.active_session_mut().unwrap().is_agent_running = false;
+        app.active_session_mut().unwrap().streaming_response =
+            Some(crate::tui::models::StreamingResponse::new());
+        assert!(!app.text_arriving(), "nothing has landed on it");
+        assert_eq!(app.animation_need(), FrameNeed::Idle, "nor is it animating");
+        app.note_stream_text();
+        assert!(app.text_arriving(), "a chunk landing does earn the pace");
+    }
+
+    /// A countdown on screen keeps the waiting budget.
+    ///
+    /// "waiting for the provider: 12 s" and the two-key exit prompt both spell
+    /// out a number that has to keep up with the clock, and the prompt has to
+    /// disappear when it expires. Nothing else redraws for them now that the
+    /// idle budget no longer draws a frame a second to see whether anything
+    /// changed.
+    #[test]
+    fn a_countdown_on_screen_keeps_the_waiting_budget() {
+        let mut app = App::default();
+        app.startup_complete = true;
+        app.exit_prompt_until = Some(Instant::now() + Duration::from_secs(2));
+        assert_eq!(app.animation_need(), FrameNeed::Waiting);
+        assert!(app.countdown_is_live(), "the loop watches this to erase it");
+        app.exit_prompt_until = Some(Instant::now() - Duration::from_secs(1));
+        assert_eq!(app.animation_need(), FrameNeed::Idle, "expired: nothing moves");
+        assert!(!app.countdown_is_live());
     }
 
     /// With text arriving the budget is the old 40 ms one, unchanged.
     #[test]
     fn the_fast_rate_keeps_the_25_fps_budget() {
         let need = FrameNeed::Animation;
-        assert!(!should_draw_now(need, true, false, true, Duration::from_millis(30)));
-        assert!(should_draw_now(need, true, false, true, Duration::from_millis(40)));
+        assert!(!should_draw_now(need, true, false, Duration::from_millis(30)));
+        assert!(should_draw_now(need, true, false, Duration::from_millis(40)));
     }
 }
 

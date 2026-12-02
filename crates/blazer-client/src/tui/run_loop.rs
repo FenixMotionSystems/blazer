@@ -54,11 +54,20 @@ fn is_modifier_only(key: &KeyEvent) -> bool {
 /// never decide when something the person did shows up. A keystroke asks for a
 /// frame and gets one at the input cap (60 fps) even at the waiting rate, or a
 /// quarter of a second would pass between the letter and the letter.
+///
+/// Idle draws what was asked for and nothing else. It used to draw one frame a
+/// second "to keep the status bar's clock current" — but that clock changes
+/// once a minute, so fifty-nine frames a minute repainted an identical screen
+/// (the loop asks the clock itself now, see `run_app`). It also drew ten a
+/// second while a response object existed, whether or not anything was
+/// arriving on it: a placeholder that outlived its stream (a turn parked on an
+/// approval, a stream that ended without being cleared) held the interface at
+/// three times its resting cost for ever. Arriving text is an
+/// `Animation` need and needs no second decider here.
 pub(crate) fn should_draw_now(
     need: animation::FrameNeed,
     needs_redraw: bool,
     hover_dirty: bool,
-    is_streaming: bool,
     since_last_frame: Duration,
 ) -> bool {
     match need {
@@ -79,8 +88,6 @@ pub(crate) fn should_draw_now(
             (needs_redraw && since_last_frame >= INPUT_REDRAW_MIN)
                 || (hover_dirty
                     && since_last_frame >= Duration::from_millis(animation::ANIM_FRAME_MS))
-                || (is_streaming && since_last_frame >= Duration::from_millis(100))
-                || since_last_frame >= Duration::from_millis(1000)
         }
     }
 }
@@ -892,6 +899,12 @@ where
     let mut last_attach_refresh = Instant::now();
     let mut last_modal_was_image_preview = false;
     let mut last_terminal_title: Option<String> = None;
+    // The clock the top bar is showing, and whether a countdown was running on
+    // the previous tick: both are things that change on screen without anyone
+    // touching the keyboard, so the loop asks them instead of drawing to see.
+    let mut last_clock: Option<String> = None;
+    let mut last_clock_check = Instant::now();
+    let mut last_countdown_live = false;
     // Opt-in frame timings for reproducing transcript-length regressions.
     // Only aggregate timings are logged: no chat text, tool output or input.
     let trace_render = matches!(
@@ -910,6 +923,16 @@ where
     let mut input_trace = InputTrace::from_env(keyboard_enhancement_enabled);
     let mut trace_frame_ms: Vec<u64> = Vec::new();
     let mut trace_hover_frames = 0usize;
+    // Why the frames of the window were drawn: how many iterations the loop
+    // ran (`ticks`), how many frames each `FrameNeed` bought, and how many of
+    // them were drawn with nothing asking for one — no input, no state change,
+    // no hover, no staged turn. That last number is the whole question of this
+    // task: a resting interface should be drawing the caret blink and nothing
+    // else, and a resting interface with a long transcript should cost the same
+    // as a resting interface with a short one.
+    let mut trace_ticks = 0u64;
+    let mut trace_needs = [0u64; 3];
+    let mut trace_nothing_changed_frames = 0u64;
     // Persists across iterations: set by events/state changes, cleared after draw.
     let mut needs_redraw = true; // draw on first frame
                                  // Hover moved the highlight and nothing else did.
@@ -947,6 +970,9 @@ where
     let mut last_slot_queue_refresh = Instant::now();
 
     loop {
+        if trace_render {
+            trace_ticks += 1;
+        }
         // Windows: ENABLE_PROCESSED_INPUT is a console-global flag, not per-process.
         // Spawning children (llama.cpp/SuperShell, bash, git, clipboard helpers) can
         // re-set it, which makes Ctrl+C revert to a CTRL_C_EVENT signal instead of
@@ -1248,22 +1274,42 @@ where
         }
         let frame_need = app.animation_need();
 
-        // Streaming: throttle to 100ms to avoid flicker on fast token streams.
-        // Idle: only redraw when something changed (input, agent msg, etc.) or
-        //       once per second to keep the status-bar clock current.
-        let is_streaming = app
-            .active_session()
-            .and_then(|s| s.streaming_response.as_ref())
-            .is_some();
+        // Arriving text is an `Animation` need (`App::text_arriving`); nothing
+        // else earns a faster pace. Whether a `streaming_response` object
+        // exists is deliberately NOT asked: it outlives the stream it
+        // describes, and pacing by its presence is what held the interface at
+        // ten frames a second after a long result with nothing arriving.
+        //
+        // The top bar spells out the clock. It changes once a minute, so ask the
+        // clock instead of redrawing once a second to see whether it did. Twice
+        // a second is enough to notice the minute: formatting it on every tick
+        // would cost an allocation per event on a fast stream.
+        if last_clock_check.elapsed() >= Duration::from_millis(500) {
+            last_clock_check = Instant::now();
+            let clock_now = chrono::Local::now().format("%H:%M").to_string();
+            if last_clock.as_deref() != Some(clock_now.as_str()) {
+                last_clock = Some(clock_now);
+                needs_redraw = true;
+            }
+        }
+        // A countdown on screen ("waiting for the provider: N s", the two-key
+        // exit prompt) keeps the waiting budget while it runs — see
+        // `App::countdown_until` — and its last frame has to be drawn when it
+        // expires, or the number would stay on screen. The transition is the
+        // signal.
+        let countdown_live = app.countdown_is_live();
+        if countdown_live != last_countdown_live {
+            last_countdown_live = countdown_live;
+            needs_redraw = true;
+        }
         // Cursor blink: toggle phase on a ~530ms wall-clock cadence (independent of
-        // redraw rate). When idle, force a redraw on each phase flip so the input
-        // cursor actually blinks instead of sitting as a static block.
+        // redraw rate). Force a redraw on each phase flip so the input cursor
+        // actually blinks instead of sitting as a static block: this is the only
+        // thing a resting interface has to draw.
         let blink_on = (start_time.elapsed().as_millis() / 530) % 2 == 0;
         if blink_on != app.cursor_blink_on {
             app.cursor_blink_on = blink_on;
-            if !is_streaming {
-                needs_redraw = true;
-            }
+            needs_redraw = true;
         }
         // A staged turn forces its frame: the message is already in the
         // transcript and the build below waits for it to be on screen, so
@@ -1275,7 +1321,6 @@ where
                 frame_need,
                 needs_redraw,
                 hover_dirty,
-                is_streaming,
                 last_draw_time.elapsed(),
             );
         if should_draw {
@@ -1320,6 +1365,14 @@ where
             if let Some(started) = trace_started {
                 trace_frame_ms.push(started.elapsed().as_millis() as u64);
                 trace_hover_frames += usize::from(was_hover_frame);
+                trace_needs[match frame_need {
+                    animation::FrameNeed::Animation => 0,
+                    animation::FrameNeed::Waiting => 1,
+                    animation::FrameNeed::Idle => 2,
+                }] += 1;
+                if !needs_redraw && !hover_dirty && !staged_turn {
+                    trace_nothing_changed_frames += 1;
+                }
                 if trace_window_started.elapsed() >= Duration::from_secs(5) {
                     trace_frame_ms.sort_unstable();
                     let count = trace_frame_ms.len();
@@ -1327,14 +1380,29 @@ where
                     let p95 = trace_frame_ms[(count - 1) * 95 / 100];
                     let max = trace_frame_ms[count - 1];
                     let messages = app.active_session().map_or(0, |s| s.messages.len());
+                    let transcript_chars: usize = app.active_session().map_or(0, |s| {
+                        s.messages
+                            .iter()
+                            .map(|m| m.content.len() + m.thinking.as_deref().map_or(0, str::len))
+                            .sum()
+                    });
                     let sections = crate::tui::render::section_timings();
-                    let [chat_hits, chat_misses, chat_uncacheable, _, _] =
+                    let [chat_hits, chat_misses, chat_uncacheable, line_hits, line_builds] =
                         crate::tui::render::take_chat_cache_counts();
                     tracing::info!(
                         target: "blazer::render",
                         chat_hits,
                         chat_misses,
                         chat_uncacheable,
+                        line_hits,
+                        line_builds,
+                        ticks = trace_ticks,
+                        anim_frames = trace_needs[0],
+                        waiting_frames = trace_needs[1],
+                        idle_frames = trace_needs[2],
+                        nothing_changed_frames = trace_nothing_changed_frames,
+                        text_arriving = app.text_arriving(),
+                        transcript_chars,
                         frames = count,
                         hover_frames = trace_hover_frames,
                         messages,
@@ -1346,6 +1414,9 @@ where
                     );
                     trace_frame_ms.clear();
                     trace_hover_frames = 0;
+                    trace_ticks = 0;
+                    trace_needs = [0u64; 3];
+                    trace_nothing_changed_frames = 0;
                     trace_window_started = Instant::now();
                 }
             }
@@ -1407,11 +1478,6 @@ where
             }
         }
 
-        let is_streaming = app
-            .active_session()
-            .and_then(|s| s.streaming_response.as_ref())
-            .is_some();
-
         let mut timeout_duration = if !app.startup_complete {
             Duration::from_millis(100)
         } else {
@@ -1420,13 +1486,7 @@ where
                 animation::FrameNeed::Waiting => {
                     Duration::from_millis(animation::WAITING_FRAME_MS)
                 }
-                animation::FrameNeed::Idle => {
-                    if is_streaming {
-                        Duration::from_millis(100)
-                    } else {
-                        Duration::from_millis(250)
-                    }
-                }
+                animation::FrameNeed::Idle => Duration::from_millis(250),
             }
         };
         if needs_redraw
@@ -1434,7 +1494,6 @@ where
                 frame_need,
                 animation::FrameNeed::Idle | animation::FrameNeed::Waiting
             )
-            && !is_streaming
         {
             timeout_duration =
                 timeout_duration.min(INPUT_REDRAW_MIN.saturating_sub(last_draw_time.elapsed()));
@@ -1445,7 +1504,7 @@ where
         if app.has_pending_build() {
             timeout_duration = timeout_duration.min(Duration::from_millis(25));
         }
-        if hover_dirty && frame_need == animation::FrameNeed::Idle && !is_streaming {
+        if hover_dirty && frame_need == animation::FrameNeed::Idle {
             timeout_duration = timeout_duration.min(
                 Duration::from_millis(animation::ANIM_FRAME_MS)
                     .saturating_sub(last_draw_time.elapsed()),
