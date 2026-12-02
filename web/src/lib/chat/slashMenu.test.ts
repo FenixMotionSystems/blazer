@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { applySlashPick, moveSlashIndex, SLASH_COMMANDS, slashMenuItems, slashMenuQuery } from './slashMenu';
+import { runSlash, type SlashDeps } from './commands';
 
 // The menu is the composer's answer to "/": it lists the orders the web really
 // runs (commands.ts) and narrows as the word is typed.
@@ -117,12 +118,43 @@ describe('applySlashPick', () => {
 		expect(applySlashPick(help)).toBe('/help');
 	});
 
-	test('every order in the list is one commands.ts runs', () => {
-		const known = new Set([
-			'/help', '/model', '/effort', '/provider', '/server', '/direct', '/clear', '/new',
-			'/status', '/cost', '/compact',
-			'/rename', '/recap', '/mode',
-		]);
-		for (const entry of SLASH_COMMANDS) expect(known.has(entry.name)).toBe(true);
+	test('every order in the list is one commands.ts runs', async () => {
+		// The question is asked of the router itself: a name the menu offers but
+		// `runSlash` does not answer falls to its "unknown command" branch, which
+		// is exactly the row nobody wants to click. The old version compared the
+		// rows with a list written here, so it agreed with itself forever.
+		for (const entry of SLASH_COMMANDS) {
+			for (const spelling of [entry.name, ...(entry.aliases ?? [])]) {
+				const result = await runSlash(spelling, deps());
+				const text = result.kind === 'answer' ? result.text : '';
+				expect(`${spelling}: ${text}`.startsWith(`${spelling}: Comando desconocido`)).toBe(false);
+				expect(`${spelling}: ${text}`.startsWith(`${spelling}: Unknown command`)).toBe(false);
+			}
+		}
 	});
+
+	/** Nothing runs for real: the answer is whether the router knows the name. */
+	function deps(): SlashDeps {
+		return {
+			isServerMode: () => true,
+			activeProviderId: () => 'primalabs',
+			activeModel: () => 'mimo-v2.6-pro',
+			setServerModel: async () => {},
+			setServerProvider: async () => {},
+			setDirectModel: () => {},
+			currentEffort: () => '',
+			setEffort: async () => {},
+			setConnectionMode: () => {},
+			sessionStatus: async () => null,
+			sessionPair: () => ({ providerId: null, model: null }),
+			sessionSpend: async () => null,
+			compactSession: () => {},
+			renameChat: async (title) => ({ ok: true, title }),
+			recapChat: async () => null,
+			currentChatMode: () => 'chat',
+			setChatMode: () => {},
+			newChat: () => {},
+			isBusy: () => false,
+		};
+	}
 });
