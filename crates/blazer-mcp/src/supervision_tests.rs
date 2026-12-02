@@ -414,9 +414,9 @@ async fn the_tool_list_follows_the_servers() {
     assert_eq!(tools[0].tool_name, "echo");
     assert!(tools[0].description.contains("Says hi"));
     assert!(
-        tools[0].description.contains("\"object\""),
+        tools[0].input_schema.to_string().contains("\"object\""),
         "the agent needs the arguments: {}",
-        tools[0].description
+        tools[0].input_schema
     );
 
     mgr.disconnect("listed").await;
@@ -614,4 +614,57 @@ async fn remote_answer(
         )
             .into_response(),
     }
+}
+
+/// A tool whose schema is the size of a real connector's, handed to the script
+/// through the environment so the shell stays readable.
+fn a_rich_schema() -> serde_json::Value {
+    let mut properties = serde_json::Map::new();
+    for i in 0..40 {
+        properties.insert(
+            format!("campo_{i}"),
+            serde_json::json!({
+                "type": "string",
+                "description": format!("El campo número {i}, con su explicación de uso."),
+            }),
+        );
+    }
+    properties.insert(
+        "ultimo_campo".to_string(),
+        serde_json::json!({ "type": "string", "description": "FINAL-MARKER" }),
+    );
+    serde_json::json!({ "type": "object", "properties": properties })
+}
+
+// `live_mcp_tools` cut every schema to 600 characters before the model ever
+// saw it (design of 01-12, §5 lote 3, task 2), so a rich tool arrived broken.
+#[tokio::test]
+async fn a_rich_schema_reaches_the_tool_list_whole() {
+    let schema = a_rich_schema();
+    assert!(schema.to_string().chars().count() > 3_000);
+    let script = r#"
+answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -nE 's/.*"id":([0-9]+).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) answer "$id" '{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"stand-in","version":"1"}}' ;;
+    *'tools/list'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"rico","description":"Rico","inputSchema":%s}]}}\n' "$id" "$SCHEMA" ;;
+    *'"ping"'*) answer "$id" '{}' ;;
+  esac
+done
+"#;
+    let (name, mut config) = script_config("rico", script.to_string());
+    config.env.insert("SCHEMA".to_string(), schema.to_string());
+    let mgr = manager(vec![(name, config)]);
+    mgr.connect("rico").await.unwrap();
+
+    let tools = mgr
+        .live_mcp_tools()
+        .expect("a connected manager lists its tools");
+    let entry = tools.iter().find(|t| t.tool_name == "rico").unwrap();
+    assert!(
+        entry.input_schema.to_string().contains("FINAL-MARKER"),
+        "the schema was cut before the model could ask for it"
+    );
+    assert!(entry.input_schema.to_string().chars().count() > 3_000);
 }
