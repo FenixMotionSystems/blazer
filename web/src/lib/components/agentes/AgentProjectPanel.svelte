@@ -852,6 +852,8 @@
   // name, never the folder, so `slug` keeps addressing everything.
   let projectNameDraft = $state('');
   let projectDescriptionDraft = $state('');
+  // The text every chat in the project carries, agent or not (answer 4).
+  let projectInstructionsDraft = $state('');
   let projectSaving = $state(false);
   let projectSaved = $state(false);
   let projectError = $state<string | null>(null);
@@ -877,6 +879,7 @@
     if (!project || projectFieldsLoaded) return;
     projectNameDraft = project.name;
     projectDescriptionDraft = project.description ?? '';
+    projectInstructionsDraft = project.instructions ?? '';
     projectFieldsLoaded = true;
   });
 
@@ -923,14 +926,29 @@
       const res = await serverFetch(`/api/projects/${slug}`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name, description: projectDescriptionDraft.trim() }),
+        body: JSON.stringify({
+          name,
+          description: projectDescriptionDraft.trim(),
+          instructions: projectInstructionsDraft.trim(),
+        }),
       });
       if (!res.ok) {
         projectError = copy.projectRenameFailed.replace('{status}', String(res.status));
         return;
       }
+      // What the server stored is what the fields show. Refilling them from the
+      // list answered an older `app.projects`, so a saved name came back as the
+      // old one until a reload.
+      const saved = await res.json().catch(() => null);
+      if (saved && typeof saved.name === 'string') projectNameDraft = saved.name;
+      if (saved && typeof saved.description === 'string') {
+        projectDescriptionDraft = saved.description;
+      }
+      if (saved && typeof saved.instructions === 'string') {
+        projectInstructionsDraft = saved.instructions;
+      }
       await fetchProjects();
-      projectFieldsLoaded = false; // let the refreshed project fill them again
+      projectFieldsLoaded = true;
       projectSaved = true;
     } catch (e) {
       projectError = String(e);
@@ -1113,6 +1131,16 @@
             oninput={() => { projectSaved = false; projectError = null; }}
           ></textarea>
         </label>
+        <label class="field-label">
+          {copy.projectInstructions}
+          <textarea
+            rows="3"
+            bind:value={projectInstructionsDraft}
+            placeholder={copy.projectInstructionsPlaceholder}
+            oninput={() => { projectSaved = false; projectError = null; }}
+          ></textarea>
+        </label>
+        <p class="project-hint">{copy.projectInstructionsHint}</p>
         {#if projectError}<div class="form-error">{projectError}</div>{/if}
         {#if projectSaved}<div class="form-ok">{copy.projectSaved}</div>{/if}
         <button class="project-save-btn" disabled={projectSaving} onclick={saveProjectMeta}>

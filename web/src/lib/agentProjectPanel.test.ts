@@ -679,3 +679,42 @@ describe('the memory says whose it is (DA5, task 2)', () => {
     expect(PANEL_SOURCE).toContain('/memory/bind');
   });
 });
+
+describe('the project gives every chat its instructions (DA5, task 6)', () => {
+  test('the project tab edits the text every chat carries', () => {
+    // Answer 4 of the design: a text of the project's own, for its chats with
+    // or without an agent. It belongs to the tab that owns the project.
+    const projectTab = projectTabSource();
+    expect(projectTab).toContain('copy.projectInstructions');
+    expect(projectTab).toContain('projectInstructionsDraft');
+    expect(PANEL_SOURCE).toContain("projectInstructionsDraft = project.instructions ?? ''");
+    expect(I18N.es.projectInstructions).toBe('Instrucciones del proyecto');
+    expect(I18N.en.projectInstructions).toBe('Project instructions');
+    expect(I18N.es.projectInstructionsHint.length).toBeGreaterThan(10);
+    expect(I18N.en.projectInstructionsHint.length).toBeGreaterThan(10);
+  });
+
+  test('saving the project sends the instructions with the name', () => {
+    const start = PANEL_SOURCE.indexOf('async function saveProjectMeta');
+    expect(start).toBeGreaterThan(-1);
+    const body = PANEL_SOURCE.slice(
+      start,
+      PANEL_SOURCE.indexOf('await fetchProjects()', start),
+    );
+    expect(body).toContain('instructions: projectInstructionsDraft.trim()');
+  });
+
+  test('what was saved is what stays on screen', () => {
+    // Resetting the "fields loaded" flag and then refetching let the effect
+    // refill the form from the project it already had, so a saved rename or a
+    // saved text came back as the old one until a reload. The PUT answers with
+    // what it stored: that is what the fields show.
+    const start = PANEL_SOURCE.indexOf('async function saveProjectMeta');
+    const body = PANEL_SOURCE.slice(
+      start,
+      PANEL_SOURCE.indexOf('async function', start + 10),
+    );
+    expect(body).toContain('await res.json()');
+    expect(body).not.toContain('projectFieldsLoaded = false');
+  });
+});

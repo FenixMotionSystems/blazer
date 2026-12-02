@@ -87,17 +87,24 @@ pub fn is_listable_project_dir(dir: &Path) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// The project's own name and description (`.blazer/project.toml`, DA5)
+// The project's own name, description and instructions (`.blazer/project.toml`,
+// DA5)
 // ---------------------------------------------------------------------------
 
-/// Name and description a project carries from now on. The folder keeps the
-/// slug: renaming moves the name, never the directory, so every session, asset
-/// and agent that points at `<slug>` keeps pointing at the same place.
+/// What a project carries from now on: its name, its description and the
+/// instructions every chat in it rides with. The folder keeps the slug:
+/// renaming moves the name, never the directory, so every session, asset and
+/// agent that points at `<slug>` keeps pointing at the same place.
 #[derive(Serialize, serde::Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct ProjectMeta {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// A text of the project's own that goes to every chat in it, with or
+    /// without an agent (answer 4 of the design). Empty means none, and an
+    /// empty one adds nothing to the prompt.
+    #[serde(default)]
+    pub instructions: String,
 }
 
 pub const PROJECT_META_FILE: &str = "project.toml";
@@ -106,8 +113,8 @@ pub fn project_meta_path(dir: &Path) -> PathBuf {
     dir.join(".blazer").join(PROJECT_META_FILE)
 }
 
-/// The stored name and description, or `None` when the project has no file yet
-/// (every project created before DA5 has none).
+/// The stored name, description and instructions, or `None` when the project
+/// has no file yet (every project created before DA5 has none).
 pub fn read_project_meta(dir: &Path) -> Option<ProjectMeta> {
     let text = std::fs::read_to_string(project_meta_path(dir)).ok()?;
     toml::from_str(&text).ok()
@@ -1297,6 +1304,7 @@ pub async fn create_project_handler(
                 &ProjectMeta {
                     name: name.to_string(),
                     description: String::new(),
+                    instructions: String::new(),
                 },
             );
         }
@@ -1322,6 +1330,7 @@ pub async fn create_project_handler(
         &ProjectMeta {
             name: name.to_string(),
             description: String::new(),
+            instructions: String::new(),
         },
     )
     .map_err(|e| {
@@ -1346,6 +1355,10 @@ pub struct RenameProjectRequest {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    /// Absent leaves the stored text alone: the form that only renames must not
+    /// wipe the instructions of a project that has them.
+    #[serde(default)]
+    pub instructions: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1354,11 +1367,13 @@ pub struct ProjectMetaResponse {
     pub slug: String,
     pub name: String,
     pub description: String,
+    pub instructions: String,
 }
 
-/// `PUT /api/projects/:slug` — give the project a name of its own and a
-/// description. The folder is not touched: `slug` keeps addressing sessions,
-/// assets, agents, knowledge and memory.
+/// `PUT /api/projects/:slug` — give the project a name of its own, a
+/// description and the instructions its chats ride with. The folder is not
+/// touched: `slug` keeps addressing sessions, assets, agents, knowledge and
+/// memory.
 pub async fn rename_project_handler(
     State(state): State<Arc<crate::AppState>>,
     AxumPath(slug): AxumPath<String>,
@@ -1388,11 +1403,17 @@ pub async fn rename_project_handler(
             .into_response());
     }
     let description = payload.description.unwrap_or_default().trim().to_string();
+    let previous = read_project_meta(&dir).unwrap_or_default();
+    let instructions = payload
+        .instructions
+        .map(|text| text.trim().to_string())
+        .unwrap_or(previous.instructions);
     write_project_meta(
         &dir,
         &ProjectMeta {
             name: name.to_string(),
             description: description.clone(),
+            instructions: instructions.clone(),
         },
     )
     .map_err(|e| {
@@ -1407,6 +1428,7 @@ pub async fn rename_project_handler(
         slug,
         name: name.to_string(),
         description,
+        instructions,
     }))
 }
 
@@ -1428,6 +1450,8 @@ pub struct ProjectInfo {
     pub name: String,
     /// The project's own description; empty for a project that has none yet.
     pub description: String,
+    /// What every chat of the project carries, agent or not (DA5).
+    pub instructions: String,
     pub has_agent: bool,
     pub agent_name: Option<String>,
     pub agent_count: usize,
@@ -1520,6 +1544,7 @@ pub async fn list_projects_handler(
                 slug: slug.to_string(),
                 name,
                 description: meta.description,
+                instructions: meta.instructions,
                 has_agent,
                 agent_name,
                 agent_count,
@@ -1805,20 +1830,34 @@ pub fn knowledge_manifest(project_dir: &Path) -> Option<String> {
     Some(manifest)
 }
 
-/// The system prompt of a turn with a project agent: Blazer's own prompt for the
-/// surface, then the agent's instructions, then the documents the project has.
+/// The system prompt of a turn in a project: Blazer's own prompt for the
+/// surface, then the project's instructions, then the agent's, then the
+/// documents the project has.
 ///
 /// One function because the chat and the trial run (`agent_probe`, `test_agent`,
 /// «Probar») must send the same prompt. Two copies of these twelve lines is how
 /// the preview tab came to test an agent nobody had: another system prompt, no
 /// tools, no knowledge (P16). The order is the chat's, and it matters: the
-/// agent's words ride after Blazer's, and the knowledge list closes the block.
+/// project's words are shared by every chat in it, the agent's refine them, and
+/// the knowledge list closes the block.
 pub fn compose_agent_system_prompt(
     base_prompt: String,
     agent: Option<&AgentDefinition>,
     project_root: Option<&Path>,
 ) -> String {
     let mut system_prompt = base_prompt;
+    if let Some(project_root) = project_root {
+        // The project's instructions go to every chat in it, with or without an
+        // agent (answer 4 of the design). Empty ones add nothing: no heading
+        // and no tokens spent on saying nothing.
+        if let Some(meta) = read_project_meta(project_root) {
+            let instructions = meta.instructions.trim();
+            if !instructions.is_empty() {
+                system_prompt.push_str("\n\n## Project instructions\n");
+                system_prompt.push_str(instructions);
+            }
+        }
+    }
     if let Some(agent) = agent {
         if !agent.system_prompt.trim().is_empty() {
             system_prompt.push_str("\n\n");
@@ -2848,6 +2887,7 @@ mod tests {
             &ProjectMeta {
                 name: "Diseño Web".into(),
                 description: "La web nueva".into(),
+                instructions: String::new(),
             },
         )
         .unwrap();
@@ -2897,6 +2937,7 @@ mod tests {
             axum::Json(RenameProjectRequest {
                 name: "Diseño y marca".into(),
                 description: Some("Lo de siempre, con otro nombre".into()),
+                instructions: None,
             }),
         )
         .await
@@ -2938,6 +2979,7 @@ mod tests {
             axum::Json(RenameProjectRequest {
                 name: "   ".into(),
                 description: None,
+                instructions: None,
             }),
         )
         .await
@@ -2952,6 +2994,98 @@ mod tests {
         );
     }
 
+    // --- DA5: the project's instructions ride with every chat ---------------
+
+    #[test]
+    fn the_project_instructions_go_with_every_chat_even_without_an_agent() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("simracing");
+        std::fs::create_dir_all(project.join(".blazer")).unwrap();
+
+        // A project with no instructions adds nothing: no empty heading rides
+        // in every prompt, paying tokens for a line that says nothing.
+        assert_eq!(
+            compose_agent_system_prompt("base".into(), None, Some(&project)),
+            "base"
+        );
+
+        write_project_meta(
+            &project,
+            &ProjectMeta {
+                name: "Simracing".into(),
+                description: String::new(),
+                instructions: "Habla de coches y de tiempos de vuelta.".into(),
+            },
+        )
+        .unwrap();
+
+        // With no agent at all: the text is the project's, not an agent's.
+        let prompt = compose_agent_system_prompt("base".into(), None, Some(&project));
+        assert!(prompt.starts_with("base"), "Blazer's prompt still opens");
+        assert!(prompt.contains("## Project instructions"), "{prompt}");
+        assert!(
+            prompt.contains("Habla de coches y de tiempos de vuelta."),
+            "{prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saving_the_instructions_and_then_renaming_without_them_keeps_them() {
+        let worktrees = tempdir().unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+        let dir = project_dir(&state, "simracing");
+        std::fs::create_dir_all(dir.join(".blazer")).unwrap();
+
+        let res = rename_project_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("simracing".to_string()),
+            axum::Json(RenameProjectRequest {
+                name: "Simracing".into(),
+                description: None,
+                instructions: Some("Habla de coches.".into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["instructions"], "Habla de coches.");
+        assert_eq!(
+            read_project_meta(&dir).unwrap().instructions,
+            "Habla de coches."
+        );
+
+        // A client that only renames (the old form) must not wipe the text.
+        let res = rename_project_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("simracing".to_string()),
+            axum::Json(RenameProjectRequest {
+                name: "Simracing y circuito".into(),
+                description: None,
+                instructions: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let meta = read_project_meta(&dir).unwrap();
+        assert_eq!(meta.name, "Simracing y circuito");
+        assert_eq!(
+            meta.instructions, "Habla de coches.",
+            "a rename without instructions keeps them"
+        );
+
+        // And the listing carries them, which is where the panel reads them.
+        let listed = list_projects_handler(axum::extract::State(state.clone())).await;
+        let project = listed
+            .0
+            .iter()
+            .find(|p| p.slug == "simracing")
+            .expect("the project is listed");
+        assert_eq!(project.instructions, "Habla de coches.");
+    }
+
     #[test]
     fn the_memory_binding_says_whose_memory_a_project_reads() {
         let worktrees = tempdir().unwrap();
@@ -2964,6 +3098,7 @@ mod tests {
             &ProjectMeta {
                 name: "Simracing".into(),
                 description: String::new(),
+                instructions: String::new(),
             },
         )
         .unwrap();

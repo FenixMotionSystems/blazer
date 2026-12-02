@@ -446,6 +446,11 @@ export const I18N = {
     projectSaved: 'Guardado.',
     projectRenameFailed: 'No se pudo guardar el proyecto ({status})',
     projectRenameHint: 'Renombrar cambia el nombre, no la carpeta del proyecto.',
+    projectInstructions: 'Instrucciones del proyecto',
+    projectInstructionsPlaceholder:
+      'Lo que todo chat de este proyecto debe saber (quién es el cliente, cómo se escribe aquí)',
+    projectInstructionsHint:
+      'Van con todos los chats del proyecto, tengan agente o no. Se pagan en cada mensaje.',
     memoryOwn: 'Memoria: propia',
     memoryOwnShort: 'Propia',
     memorySharedWith: 'Memoria: compartida con {project}',
@@ -1313,6 +1318,11 @@ export const I18N = {
     projectSaved: 'Saved.',
     projectRenameFailed: 'The project could not be saved ({status})',
     projectRenameHint: 'Renaming changes the name, not the project folder.',
+    projectInstructions: 'Project instructions',
+    projectInstructionsPlaceholder:
+      'What every chat in this project should know (who the client is, how writing is done here)',
+    projectInstructionsHint:
+      'They ride with every chat in the project, with or without an agent. They are paid for on every message.',
     memoryOwn: 'Memory: its own',
     memoryOwnShort: 'Its own',
     memorySharedWith: 'Memory: shared with {project}',
