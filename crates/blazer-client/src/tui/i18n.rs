@@ -132,6 +132,33 @@ thread_local! {
     > = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+/// The words for a core error that carries facts of its own, when there are
+/// any: a session another window holds is said in the language the person
+/// reads, with the process and the hour it started. Every other error keeps
+/// the sentence the core wrote (`None`).
+pub fn session_error_text(lang: &LanguageIdentifier, error: &anyhow::Error) -> Option<String> {
+    let held = error.downcast_ref::<blazer_core::SessionHeldElsewhere>()?;
+    let detail = match (&held.pid, &held.since) {
+        (Some(pid), Some(since)) => Some(format!("pid {pid} · {since}")),
+        (Some(pid), None) => Some(format!("pid {pid}")),
+        _ => None,
+    };
+    Some(match detail {
+        Some(detail) => t(
+            lang,
+            "session-open-elsewhere",
+            &[("session", &held.session_id), ("detail", &detail)],
+        )
+        .into_owned(),
+        None => t(
+            lang,
+            "session-open-elsewhere-plain",
+            &[("session", &held.session_id)],
+        )
+        .into_owned(),
+    })
+}
+
 /// Translate a key with optional args.
 pub fn t<'a>(
     lang: &LanguageIdentifier,

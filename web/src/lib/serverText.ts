@@ -26,6 +26,9 @@ const SERVER_TEXT_KEYS = {
   compact_needs_session: 'serverCompactNeedsSession',
   compact_busy: 'serverCompactBusy',
   compact_nothing: 'serverCompactNothing',
+  // A session another window of Blazer holds: the core carries who and since
+  // when, the reader gets the sentence in their language.
+  session_open_elsewhere: 'sessionOpenElsewhere',
 } as const;
 
 export type ServerTextCode = keyof typeof SERVER_TEXT_KEYS;

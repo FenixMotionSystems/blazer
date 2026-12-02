@@ -2419,7 +2419,11 @@ function handleMessage(msg: Record<string, unknown>): void {
       if (!isActiveSession) break;
       if (isBuilderSession) {
         ws.builderGenerating = false;
-        const errText = (msg.message as string) || copyFor(app.locale).modelReturnedError;
+        const errText = serverText(
+          msg.code as string | undefined,
+          (msg.message as string) || copyFor(app.locale).modelReturnedError,
+          app.locale,
+        );
         const last = ws.builderMessages.at(-1);
         if (last?.role === 'assistant' && !(last.content ?? '').trim() && !(last.thinkingContent ?? '').trim()) {
           last.errorText = errText;
@@ -2437,9 +2441,15 @@ function handleMessage(msg: Record<string, unknown>): void {
         }
       } else {
         app.isGenerating = false;
-        // Surface the raw error to the user instead of silently stopping.
-        // Upstream provider failures (e.g. a 451 cross-border block) arrive here.
-        const errText = (msg.message as string) || copyFor(app.locale).modelReturnedError;
+        // Surface the error to the user instead of silently stopping. Upstream
+        // provider failures (e.g. a 451 cross-border block) arrive here, and so
+        // does a session another window holds: the server sends a `code` when
+        // the chat has words of its own for it (lote 35, point 2.9).
+        const errText = serverText(
+          msg.code as string | undefined,
+          (msg.message as string) || copyFor(app.locale).modelReturnedError,
+          app.locale,
+        );
         const last = app.messages.at(-1);
         if (last?.role === 'assistant' && !(last.content ?? '').trim() && !(last.thinkingContent ?? '').trim()) {
           last.errorText = errText;

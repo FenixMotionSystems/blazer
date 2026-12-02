@@ -33,6 +33,18 @@ describe('a sentence the server worded, in the reader language', () => {
     expect(serverText('coder_stopped', stopped, 'en')).toContain('Stopped');
   });
 
+  // Lote 35: a session another window holds. The core's sentence is English
+  // and says who and since when; the chat says it in the reader's language.
+  test('a session another window holds', () => {
+    const held = 'session 6f1c2b7a is open in another window (pid 4242, since 09:12)';
+    expect(serverText('session_open_elsewhere', held, 'es')).toContain('otra ventana de Blazer');
+    expect(serverText('session_open_elsewhere', held, 'es')).not.toContain('is open');
+    expect(serverText('session_open_elsewhere', held, 'en')).toContain('another window of Blazer');
+    expect(serverText('session_open_elsewhere', held, 'en')).not.toContain('otra ventana');
+    // An older server sends no key: the sentence it did send is not lost.
+    expect(serverText(undefined, held, 'es')).toBe(held);
+  });
+
   // Nothing is lost when the two ends disagree: an older server sends no key and
   // a newer one may send one this build has not learned yet.
   test('an unknown or missing key keeps the words the server sent', () => {

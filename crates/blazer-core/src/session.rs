@@ -16,6 +16,86 @@ use serde_json::Value;
 
 pub const SESSION_METADATA_REFRESH_EVERY_MESSAGES: usize = 6;
 
+/// The session belongs to another process, and this one will not write it.
+///
+/// The facts travel here — which session, which process, since when — because
+/// the surface is the only thing that knows the language the person reads:
+/// the TUI words it from `blazer-client.ftl`, the web from `i18n.ts`. This
+/// error's own sentence is English because it also reaches a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHeldElsewhere {
+    pub session_id: String,
+    /// The process holding the owner lock, when the lock file named one.
+    pub pid: Option<u32>,
+    /// `HH:MM` of the holder's start stamp, when it carried one.
+    pub since: Option<String>,
+}
+
+impl std::fmt::Display for SessionHeldElsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "session {} is open in another window",
+            self.session_id
+        )?;
+        match (&self.pid, &self.since) {
+            (Some(pid), Some(since)) => write!(f, " (pid {pid}, since {since})"),
+            (Some(pid), None) => write!(f, " (pid {pid})"),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for SessionHeldElsewhere {}
+
+#[cfg(test)]
+mod held_elsewhere_tests {
+    use super::*;
+    use std::fs::OpenOptions;
+
+    /// Review lote 35, point 2.9. When another window holds a session, the
+    /// store refuses — and the error carries the facts (which session, which
+    /// process, since when) instead of one sentence printed in both languages.
+    #[test]
+    fn ensure_open_carries_who_holds_the_session_and_since_when() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "sesion-ajena";
+        let sess_dir = session_dir(dir.path(), id);
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let lock_path = sess_dir.join(crate::session_owner::OWNER_LOCK_FILE);
+        std::fs::write(&lock_path, "pid=4242\nstarted_at=2026-12-02T09:12:00+00:00\n").unwrap();
+
+        // A second handle on the same lock file, the way another process has it.
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        holder.try_lock().expect("the test holds the lock");
+
+        let error = SessionStore::new_in_dir(dir.path(), id)
+            .unwrap()
+            .ensure_open()
+            .expect_err("a session another window holds is not one this one writes");
+
+        let held = error
+            .downcast_ref::<SessionHeldElsewhere>()
+            .expect("the error carries the facts the surface needs to word it");
+        assert_eq!(held.session_id, id);
+        assert_eq!(held.pid, Some(4242));
+        assert_eq!(held.since.as_deref(), Some("09:12"));
+
+        let said = error.to_string();
+        assert!(
+            !said.contains("está abierta"),
+            "the core speaks one language, not both: {said}"
+        );
+        assert!(said.contains("4242") && said.contains("09:12"), "{said}");
+
+        drop(holder);
+    }
+}
+
 // =============================================================================
 // Session entries — JSONL format
 // =============================================================================
@@ -369,22 +449,26 @@ impl SessionStore {
                     self.owner = Some(lock);
                 }
                 Ok(crate::session_owner::SessionOwnerClaim::HeldElsewhere(holder)) => {
-                    let who = holder
-                        .map(|info| {
-                            format!(
-                                "pid {}, desde las {}",
-                                info.pid,
-                                info.started_at.get(11..16).unwrap_or(&info.started_at)
-                            )
-                        })
-                        .unwrap_or_else(|| "otro proceso".to_string());
-                    anyhow::bail!(
-                        "La sesión {} está abierta en otra ventana ({who}): esta no escribe en \
-                         ella.\nSession {} is open in another window ({who}): this one does not \
-                         write to it.",
-                        self.session_id,
-                        self.session_id
-                    );
+                    // Who and since when, as data: the words belong to the
+                    // surface (`.ftl` / `i18n.ts`), and one bilingual sentence
+                    // in the core reached neither reader in their own language.
+                    let (pid, since) = match holder {
+                        Some(info) => (
+                            Some(info.pid),
+                            Some(
+                                info.started_at
+                                    .get(11..16)
+                                    .unwrap_or(&info.started_at)
+                                    .to_string(),
+                            ),
+                        ),
+                        None => (None, None),
+                    };
+                    return Err(anyhow::Error::new(SessionHeldElsewhere {
+                        session_id: self.session_id.clone(),
+                        pid,
+                        since,
+                    }));
                 }
                 Err(error) => return Err(error.into()),
             }

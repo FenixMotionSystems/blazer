@@ -2777,6 +2777,10 @@ impl OrderRefusal {
 pub(crate) fn chat_error_code(message: &str) -> Option<&'static str> {
     if message.starts_with("Nothing to compact") {
         Some("compact_nothing")
+    } else if message.contains("is open in another window") {
+        // The core's `SessionHeldElsewhere`, whose sentence is English and also
+        // reaches a log. The chat says it in the reader's language.
+        Some("session_open_elsewhere")
     } else {
         None
     }
@@ -7049,6 +7053,14 @@ mod compact_order_tests {
         assert_eq!(
             chat_error_code("Nothing to compact yet — not enough conversation history."),
             Some("compact_nothing")
+        );
+        // Review lote 35, point 2.9: a session another window holds is a key
+        // too, so the chat does not show the core's English.
+        assert_eq!(
+            chat_error_code(
+                "session 6f1c2b7a is open in another window (pid 4242, since 09:12)"
+            ),
+            Some("session_open_elsewhere")
         );
         assert_eq!(chat_error_code("the provider said no"), None);
     }
