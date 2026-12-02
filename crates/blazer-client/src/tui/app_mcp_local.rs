@@ -1,37 +1,59 @@
-//! The MCP servers this TUI runs itself, from `~/.blazer/mcp.json`. The agent
-//! lives in the TUI in both connection modes, so these are its servers in both;
-//! `/mcp` in server mode also administers the server's own.
+//! The MCP servers this TUI runs itself: `~/.blazer/mcp.json` and whatever the
+//! project it was started in brings (`.mcp.json`, `.blazer/mcp.json`), which is
+//! that project's and nobody else's (lote 4 of the 01-12 design, task 4). The
+//! agent lives in the TUI in both connection modes, so these are its servers in
+//! both; `/mcp` in server mode also administers the server's own.
 
 use super::*;
 use crate::tui::i18n;
 use crate::tui::toast::ToastKind;
-use blazer_mcp::{McpConfig, McpConnectionManager, McpEvent, McpServerStatus};
+use blazer_mcp::{McpConfig, McpConnectionManager, McpEvent, McpLimits, McpOrigin, McpServerStatus};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// The project this TUI is working in, if it is in one: the folder with a
+/// `.git` or a `.blazer/config.toml` at it or above.
+pub(super) fn current_project_root() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    blazer_core::find_project_root(Some(&cwd))
+}
+
+/// The MCP servers this machine offers for a project: the global file plus what
+/// that project brings, each with where it came from.
+pub(super) fn local_mcp_servers(
+    project_root: Option<&Path>,
+) -> (
+    HashMap<String, blazer_mcp::McpServerConfig>,
+    HashMap<String, McpOrigin>,
+) {
+    let (config, origins) = McpConfig::load_cascade_with_origins(project_root);
+    (config.mcp_servers, origins)
+}
 
 impl App {
     /// The shared manager, started on first use. Connecting happens behind the
     /// scenes: a session never waits for a server, however slow or broken.
     pub(super) fn ensure_local_mcp(&mut self) -> Option<Arc<McpConnectionManager>> {
         if self.local_mcp.is_none() {
-            let config = match McpConfig::load_default() {
-                Ok(config) => config,
-                Err(error) => {
-                    tracing::debug!(%error, "no local MCP config");
-                    return None;
-                }
-            };
-            if config.mcp_servers.is_empty() {
+            let (servers, origins) = local_mcp_servers(current_project_root().as_deref());
+            if servers.is_empty() {
                 return None;
             }
-            self.start_local_mcp(config.mcp_servers);
+            self.start_local_mcp(servers, origins);
         }
         self.local_mcp.clone()
     }
 
     fn start_local_mcp(
         &mut self,
-        servers: std::collections::HashMap<String, blazer_mcp::McpServerConfig>,
+        servers: HashMap<String, blazer_mcp::McpServerConfig>,
+        origins: HashMap<String, McpOrigin>,
     ) {
-        let manager = Arc::new(McpConnectionManager::new(servers));
+        let manager = Arc::new(McpConnectionManager::with_limits_and_origins(
+            servers,
+            origins,
+            McpLimits::default(),
+        ));
         // Subscribed before connecting, so a first failure is heard too.
         self.local_mcp_events = Some(manager.subscribe());
         let connecting = manager.clone();
@@ -210,11 +232,14 @@ impl App {
         .into_owned()
     }
 
-    /// Re-reads `mcp.json`. Servers that did not change keep running.
+    /// Re-reads the cascade (`mcp.json` and the project's, lote 4 task 4).
+    /// Servers that did not change keep running.
     pub(super) async fn reload_local_mcp(&mut self) -> String {
-        let configs = match McpConfig::load_default() {
-            Ok(config) => config.mcp_servers,
-            Err(error) if McpConfig::default_path().exists() => {
+        // A broken `mcp.json` is worth saying out loud: the cascade skips a
+        // file it cannot read with a log line, and a person asking for a
+        // reload deserves the reason.
+        if McpConfig::default_path().exists() {
+            if let Err(error) = McpConfig::load_default() {
                 return i18n::t(
                     &self.lang,
                     "mcp-reload-error",
@@ -222,11 +247,14 @@ impl App {
                 )
                 .into_owned();
             }
-            Err(_) => Default::default(),
-        };
+        }
+        let (configs, origins) = local_mcp_servers(current_project_root().as_deref());
         match self.local_mcp.clone() {
-            Some(manager) => manager.reconfigure(configs).await,
-            None if !configs.is_empty() => self.start_local_mcp(configs),
+            Some(manager) => {
+                manager.set_origins(origins);
+                manager.reconfigure(configs).await;
+            }
+            None if !configs.is_empty() => self.start_local_mcp(configs, origins),
             None => {}
         }
         self.format_local_mcp_status()
@@ -255,5 +283,45 @@ impl App {
             },
             _ => i18n::t(&self.lang, "mcp-local-edit-file", &[("path", &path)]).into_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod project_scope_tests {
+    use super::*;
+
+    fn project_with(server: &str) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            format!(r#"{{"mcpServers":{{"{server}":{{"command":"true"}}}}}}"#),
+        )
+        .unwrap();
+        dir
+    }
+
+    // Design of 01-12, lote 4 task 4: a repo's `.mcp.json` adds its servers to
+    // the person working in that repo, and to nobody else.
+    #[test]
+    fn a_projects_mcp_json_adds_its_server_only_in_that_project() {
+        let mine = project_with("kicad");
+        let other = project_with("correo");
+
+        let (here, origins) = local_mcp_servers(Some(mine.path()));
+        assert!(here.contains_key("kicad"), "{:?}", here.keys());
+        assert!(
+            !here.contains_key("correo"),
+            "another project's server is not here"
+        );
+        assert_eq!(origins.get("kicad"), Some(&McpOrigin::Project));
+
+        let (there, _) = local_mcp_servers(Some(other.path()));
+        assert!(there.contains_key("correo"));
+        assert!(!there.contains_key("kicad"));
+
+        // No project, no project servers: the machine's file is all there is.
+        let (nowhere, _) = local_mcp_servers(None);
+        assert!(!nowhere.contains_key("kicad"));
+        assert!(!nowhere.contains_key("correo"));
     }
 }

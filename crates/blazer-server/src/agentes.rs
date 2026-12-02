@@ -2878,6 +2878,7 @@ mod tests {
             config: config.clone(),
             backend,
             mcp_manager: std::sync::Arc::new(RwLock::new(None)),
+            project_mcp: std::sync::Arc::new(Default::default()),
             github: std::sync::Arc::new(RwLock::new(crate::github::GithubState::new(
                 worktrees_dir.join("github_accounts.json"),
             ))),
