@@ -22,6 +22,11 @@ base64.workspace = true
 futures.workspace = true
 
 [dev-dependencies]
+# `cargo test` builds `blazer-common` with the machine barrier on, so this
+# crate's tests cannot write the real `~/.blazer` or leave the process
+# (browser, desktop notices, clipboard). See
+# `blazer_common::machine_guard`; a normal build leaves the feature off.
+blazer-common = { path = "../blazer-common", features = ["test-barrier"] }
 tempfile = "3"
 # Router-level auth tests need `ServiceExt::oneshot`.
 tower = { version = "0.5", features = ["util"] }

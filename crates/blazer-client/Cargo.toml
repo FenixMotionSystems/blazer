@@ -78,6 +78,11 @@ dirs = "6.0"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 
 [dev-dependencies]
+# `cargo test` builds `blazer-common` with the machine barrier on, so this
+# crate's tests cannot write the real `~/.blazer` or leave the process
+# (browser, desktop notices, clipboard). See
+# `blazer_common::machine_guard`; a normal build leaves the feature off.
+blazer-common = { path = "../blazer-common", features = ["test-barrier"] }
 tempfile = "3"
 # A real TLS server in the remote-link test, with a certificate of its own.
 rustls = "0.23"

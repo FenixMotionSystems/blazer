@@ -185,6 +185,9 @@ mod config_paths;
 mod image_utils;
 mod list_filter;
 mod list_view;
+#[cfg(test)]
+mod machine_guard_tests;
+mod machine_guard;
 pub mod messages;
 mod platform;
 pub(crate) mod session_mode;
@@ -2818,6 +2821,19 @@ fn is_audio_or_video_path(path: &str) -> bool {
     mime.starts_with("audio/") || mime.starts_with("video/")
 }
 
+/// What `/attach` says when the clipboard holds no image: the wording of the
+/// platform whose clipboard would have been read.
+fn clipboard_image_missing_key() -> &'static str {
+    #[cfg(target_os = "linux")]
+    return "attach-clipboard-no-image-linux";
+    #[cfg(target_os = "macos")]
+    return "attach-clipboard-no-image-macos";
+    #[cfg(target_os = "windows")]
+    return "attach-clipboard-no-image-windows";
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    return "attach-not-supported";
+}
+
 fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
     let lang = i18n::resolve_lang();
     if let Some(path) = path_arg {
@@ -2851,7 +2867,14 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
         return Ok(path.to_string());
     }
 
-    // No path: read image from clipboard
+    // No path: read image from clipboard. A test build never reads the
+    // person's clipboard (see `machine_guard`): it answers what a machine with
+    // no clipboard tool answers, so nothing spawns and the caller sees the
+    // normal failure.
+    if machine_guard::barred() {
+        machine_guard::stopped(machine_guard::MachineExit::PasteFromClipboard);
+        return Err(i18n::t_simple(&lang, clipboard_image_missing_key()).to_string());
+    }
     #[cfg(target_os = "linux")]
     {
         for (program, args, ext) in &[
@@ -4063,6 +4086,29 @@ mod attach_type_tests {
         let error = attach_image(Some(pdf.to_str().unwrap()))
             .expect_err("a pdf is not an image and must not be sent as one");
         assert!(error.contains("informe.pdf"), "{error}");
+    }
+
+    /// `/attach` with no path reads the clipboard. In a test build it must not
+    /// even ask the system for it, and no clipboard program may run.
+    #[test]
+    fn a_test_build_never_reads_the_clipboard_for_an_attachment() {
+        let sentinels = machine_guard_tests::Sentinels::install();
+        blazer_common::machine_guard::forget_attempts();
+
+        let error = attach_image(None).expect_err("there is no clipboard in a test build");
+
+        assert!(!error.is_empty(), "the caller still gets its message");
+        assert!(
+            blazer_common::machine_guard::attempts()
+                .contains(&machine_guard::MachineExit::PasteFromClipboard),
+            "{:?}",
+            blazer_common::machine_guard::attempts()
+        );
+        assert!(
+            sentinels.ran().is_empty(),
+            "nothing may read the clipboard: {:?}",
+            sentinels.ran()
+        );
     }
 
     #[test]

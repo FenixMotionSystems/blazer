@@ -113,6 +113,24 @@ pub(crate) fn home_guard() -> HomeGuard {
     HomeGuard::new()
 }
 
+/// Runs `f` with `BLAZER_HOME` unset, holding the crate-wide lock so no
+/// sibling test can set it underneath.
+///
+/// This is how a test checks what `blazer_dir()` does when nobody pinned it —
+/// and the answer must never be the real `~/.blazer`. The previous value is
+/// restored on the way out.
+pub(crate) fn without_blazer_home<R>(f: impl FnOnce() -> R) -> R {
+    let _lock = BLAZER_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::env::var_os("BLAZER_HOME");
+    std::env::remove_var("BLAZER_HOME");
+    let out = f();
+    match previous {
+        Some(value) => std::env::set_var("BLAZER_HOME", value),
+        None => std::env::remove_var("BLAZER_HOME"),
+    }
+    out
+}
+
 /// One request captured by [`RecordingProvider`].  Keeping the provider
 /// instance id beside the input makes routing tests able to distinguish
 /// "the right request shape" from "the right provider object".

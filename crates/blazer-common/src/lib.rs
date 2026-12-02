@@ -17,6 +17,7 @@ pub mod image_limits;
 pub mod ledger;
 pub mod ledger_upload;
 pub mod llm;
+pub mod machine_guard;
 pub mod models_dev;
 pub mod permission_rules;
 pub mod price_book;

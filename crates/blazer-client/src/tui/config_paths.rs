@@ -48,7 +48,12 @@ pub fn find_client_config_path() -> Option<std::path::PathBuf> {
             None => break,
         }
     }
-    let global_dir = dirs::home_dir()?.join(".blazer");
+    // The one place the client decides where `~/.blazer` is: `blazer_dir()`
+    // honours `BLAZER_HOME` and, in a build under test, points at a temp
+    // directory instead of the person's. It used to be `home.join(".blazer")`
+    // here, so simply resolving the language of a test wrote the real
+    // `~/.blazer/client.toml` — 109 test modules did, on 01-12.
+    let global_dir = blazer_core::blazer_dir();
     let global = global_dir.join("client.toml");
     if !global.exists() {
         let _ = std::fs::create_dir_all(&global_dir);
@@ -87,7 +92,7 @@ pub fn find_server_config_path() -> Option<std::path::PathBuf> {
             None => break,
         }
     }
-    let global = dirs::home_dir()?.join(".blazer").join("config.toml");
+    let global = blazer_core::blazer_dir().join("config.toml");
     if global.exists() {
         Some(global)
     } else {

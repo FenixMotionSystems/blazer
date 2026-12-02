@@ -94,6 +94,16 @@ pub(crate) fn deliver(notice: &DesktopNotice) {
 /// the middle of the protocol, so a child agent's notice goes to notify-send
 /// (or osascript) and nowhere else.
 pub(crate) fn deliver_native(notice: &DesktopNotice) {
+    // A test build never rings the person's desktop notifier. The suite once
+    // put real notices on the screen (01-12); the door records the request and
+    // stops. See `crate::tui::machine_guard`.
+    if crate::tui::machine_guard::barred() {
+        crate::tui::machine_guard::stopped(crate::tui::machine_guard::MachineExit::Notice {
+            title: notice.title.clone(),
+            body: notice.body.clone(),
+        });
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
         let script = format!(
@@ -313,6 +323,36 @@ mod tests {
         assert_eq!(sequence.matches("\x1b\\").count(), 2);
         assert!(!sequence.contains('\x07'));
         assert!(sequence.contains("u=2"));
+    }
+
+    /// Before the barrier, a notice queued off-screen went to `notify-send`
+    /// (or `osascript`) in the test process itself. It must stop at the door,
+    /// and no notifier may run.
+    #[test]
+    fn a_test_build_never_rings_the_desktop_notifier() {
+        let sentinels = crate::tui::machine_guard_tests::Sentinels::install();
+        blazer_common::machine_guard::forget_attempts();
+        let notice = DesktopNotice {
+            title: "Blazer".into(),
+            body: "Listo: tests en verde.".into(),
+            urgent: true,
+        };
+
+        deliver_native(&notice);
+
+        let asked = blazer_common::machine_guard::attempts();
+        assert!(
+            asked.contains(&crate::tui::machine_guard::MachineExit::Notice {
+                title: "Blazer".into(),
+                body: "Listo: tests en verde.".into(),
+            }),
+            "{asked:?}"
+        );
+        assert!(
+            sentinels.ran().is_empty(),
+            "no notifier may run: {:?}",
+            sentinels.ran()
+        );
     }
 
     #[test]

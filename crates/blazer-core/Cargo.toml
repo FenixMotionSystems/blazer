@@ -84,6 +84,11 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# `cargo test` builds `blazer-common` with the machine barrier on, so this
+# crate's tests cannot write the real `~/.blazer` or leave the process
+# (browser, desktop notices, clipboard). See
+# `blazer_common::machine_guard`; a normal build leaves the feature off.
+blazer-common = { path = "../blazer-common", features = ["test-barrier"] }
 tokio-test = "0.4"
 tempfile = "3"
 toml.workspace = true

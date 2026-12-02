@@ -24,9 +24,11 @@ pub(crate) struct MemoryDirs {
 
 impl MemoryDirs {
     pub(crate) fn for_workspace(workspace_dir: &Path) -> Self {
-        let global = dirs::home_dir()
-            .map(|home| home.join(".blazer").join("memory"))
-            .unwrap_or_else(|| PathBuf::from(".blazer/memory"));
+        // `blazer_dir()` is the one answer to «where is ~/.blazer»: it honours
+        // `BLAZER_HOME` and keeps a test build out of the real one. Built from
+        // `home_dir()` here, every test that created its memory directories
+        // wrote the person's `~/.blazer/memory/platform/tui`.
+        let global = blazer_core::blazer_dir().join("memory");
         let workspace = blazer_core::blazer_workspaces_dir()
             .join(blazer_core::workspace_id_from_path(workspace_dir))
             .join("memory");
