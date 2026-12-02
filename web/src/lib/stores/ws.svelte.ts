@@ -83,6 +83,17 @@ export const ws = $state({
   /// In-memory only (lost on full reload), reset when a different project opens.
   agentDrafts: [] as Array<{ id: string; form: any; messages: ChatMessage[]; sessionId: string }>,
   builderGenerating: false,
+  /// The configuration designer's chat (lote 40): «Añadir con ayuda» in the
+  /// settings. Its own session and its own transcript, because an agent draft
+  /// and a half-written `providers.json` entry are two different conversations
+  /// and mixing them was how the agent panel's messages would have landed in
+  /// the wrong place.
+  configSessionId: null as string | null,
+  configMessages: [] as ChatMessage[],
+  configGenerating: false,
+  /// The draft the server holds for that session, as `GET …/draft` answers it.
+  /// The panel paints the diff from it and refreshes it after every turn.
+  configDraft: null as any | null,
   /// The server changed the designer's draft and sent `agent_draft`. The panel
   /// paints its form from it; nothing here patches a draft of its own any more
   /// (DA2): the server owns it, validates it and answers the model.
@@ -803,7 +814,7 @@ const RECONNECT_MAX_MS = 15_000;
  *  the user is not left watching the dots forever. */
 const OUTBOX_TTL_MS = 30_000;
 
-type OutboxScope = 'chat' | 'builder' | 'control';
+type OutboxScope = 'chat' | 'builder' | 'config' | 'control';
 
 type OutboxEntry = {
   /** The frame to put on the wire, already built. */
@@ -884,7 +895,12 @@ function markMessageFailed(messageId: string | null, reason: 'dropped' | 'cancel
   const notice = undeliveredNotice(reason);
   // app.messages and app.chatMessages[id] hold separate clones of the same
   // message; both have to learn about it or a chat switch would hide the mark.
-  const buckets: ChatMessage[][] = [app.messages, ws.builderMessages, ...Object.values(app.chatMessages)];
+  const buckets: ChatMessage[][] = [
+    app.messages,
+    ws.builderMessages,
+    ws.configMessages,
+    ...Object.values(app.chatMessages),
+  ];
   for (const bucket of buckets) {
     const found = bucket.find((entry) => entry.id === messageId);
     if (found) {
@@ -953,6 +969,8 @@ function failOutbox(reason: 'dropped' | 'cancelled', scope?: OutboxScope): void 
     }
     if (entry.scope === 'builder') {
       ws.builderGenerating = false;
+    } else if (entry.scope === 'config') {
+      ws.configGenerating = false;
     } else if (app.activeChatId === entry.sessionId || _generatingSessionId === entry.sessionId) {
       // Only clear the spinner if it is still this turn's. The user may have
       // switched to another chat that really is generating.
@@ -1008,6 +1026,7 @@ function sendUserFrame(entry: Omit<OutboxEntry, 'queuedAt'>): void {
     markMessageFailed(entry.messageId, 'dropped');
     if (entry.ownsGenerating) {
       if (entry.scope === 'builder') ws.builderGenerating = false;
+      else if (entry.scope === 'config') ws.configGenerating = false;
       else app.isGenerating = false;
     }
     return;
@@ -1231,27 +1250,38 @@ export function stopGeneration(): void {
   // means dropping it. Without this the button would clear isGenerating while
   // the frame stayed queued, and the turn would fire anyway on the next
   // reconnect — a message the user had already cancelled.
-  failOutbox('cancelled', ws.builderGenerating ? 'builder' : 'chat');
-  if (app.isGenerating || ws.builderGenerating) {
+  failOutbox(
+    'cancelled',
+    ws.builderGenerating ? 'builder' : ws.configGenerating ? 'config' : 'chat',
+  );
+  if (app.isGenerating || ws.builderGenerating || ws.configGenerating) {
     // Text already received but not painted yet goes into the reply being
     // stopped. Painted after `done = true` below, it opened a bubble of its own
     // with the last few letters («reloj de», 30-11).
     flushStreamNow();
     // What was queued for this turn stays pinned: stopping must not fire it.
-    if (!ws.builderGenerating && app.activeChatId) {
+    if (!ws.builderGenerating && !ws.configGenerating && app.activeChatId) {
       _stoppedSessions.add(app.activeChatId);
       // What the model still writes before the cancel reaches it must not
       // reopen the turn this button just closed.
       _stopGuard.stopped(app.activeChatId);
     }
     if (conn.config.mode === 'server') {
-      const activeId = ws.builderGenerating ? ws.builderSessionId : app.activeChatId;
+      const activeId = ws.builderGenerating
+        ? ws.builderSessionId
+        : ws.configGenerating
+          ? ws.configSessionId
+          : app.activeChatId;
       rawSend({ type: 'stop_generation', session_id: activeId ?? '' });
     }
     if (ws.builderGenerating) {
       const last = ws.builderMessages.at(-1);
       if (last && last.role === 'assistant') last.done = true;
       ws.builderGenerating = false;
+    } else if (ws.configGenerating) {
+      const last = ws.configMessages.at(-1);
+      if (last && last.role === 'assistant') last.done = true;
+      ws.configGenerating = false;
     } else {
       const last = app.messages.at(-1);
       if (last && last.role === 'assistant') last.done = true;
@@ -1504,12 +1534,32 @@ function addAssistantMessage(): ChatMessage {
     content: '',
     timestamp: now(),
   };
-  if (isGeneratingBuilder()) {
-    ws.builderMessages.push(message);
-  } else {
-    app.messages.push(message);
-  }
+  streamMessages().push(message);
   return message;
+}
+
+/// The transcript the stream in flight belongs to: the configuration
+/// designer's, the agent designer's, or the open chat's.
+function streamMessages(): ChatMessage[] {
+  if (isGeneratingConfig()) return ws.configMessages;
+  if (isGeneratingBuilder()) return ws.builderMessages;
+  return app.messages;
+}
+
+/// Whether the stream in flight is the configuration designer's. Same guard as
+/// `isGeneratingBuilder`: both ids can be null, and `null === null` once sent
+/// every chat stream into the builder's transcript.
+function isGeneratingConfig(): boolean {
+  return _generatingSessionId !== null && _generatingSessionId === ws.configSessionId;
+}
+
+/// The transcript of a designer session named by a frame, or `null` when the
+/// frame belongs to a chat.
+function designerMessages(sessionId: string | null | undefined): ChatMessage[] | null {
+  if (!sessionId) return null;
+  if (sessionId === ws.configSessionId) return ws.configMessages;
+  if (sessionId === ws.builderSessionId) return ws.builderMessages;
+  return null;
 }
 
 /// Whether the stream in flight is the builder's. Both ids can be null: a plain
@@ -1520,7 +1570,7 @@ function isGeneratingBuilder(): boolean {
 }
 
 function ensureAssistantStreamMessage(): ChatMessage {
-  const targetMessages = isGeneratingBuilder() ? ws.builderMessages : app.messages;
+  const targetMessages = streamMessages();
   let message = targetMessages.at(-1);
   if (!message || message.role !== 'assistant' || message.done || _needsAssistantRollover) {
     message = addAssistantMessage();
@@ -1662,6 +1712,10 @@ function handleMessage(msg: Record<string, unknown>): void {
   if (_stopGuard.drops(msgSessionId, String(msg.type ?? ''))) return;
   if (msg.type === 'done' && msgSessionId) _stopGuard.turnClosed(msgSessionId);
   const isBuilderSession = msgSessionId && msgSessionId === ws.builderSessionId;
+  const isConfigSession = msgSessionId && msgSessionId === ws.configSessionId;
+  // Either designer: a designer session's frames go to its own transcript and
+  // never to the chat list, whichever designer it is.
+  const isDesignerSession = Boolean(isBuilderSession || isConfigSession);
   // A message is "foreground" if it belongs to the chat the user is currently
   // viewing OR the session we're actively generating in this tab. The second
   // condition is critical for incognito/ephemeral chats: those sessions are not
@@ -1670,7 +1724,7 @@ function handleMessage(msg: Record<string, unknown>): void {
   // would silently route to an invisible background buffer (thinking shows, the
   // answer never does). _generatingSessionId is the source of truth mid-stream.
   const isForegroundSession =
-    isBuilderSession
+    isDesignerSession
     || !msgSessionId
     || msgSessionId === app.activeChatId
     || (msgSessionId === _generatingSessionId && !app.activeChatId);
@@ -1693,7 +1747,7 @@ function handleMessage(msg: Record<string, unknown>): void {
   if (
     msgSessionId
     && msgSessionId === app.activeChatId
-    && !isBuilderSession
+    && !isDesignerSession
     && !app.isGenerating
     && ['chunk', 'thinking', 'tool_request', 'stream_catchup'].includes(msg.type as string)
   ) {
@@ -1717,7 +1771,7 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'new_generation': {
       flushStreamNow();
       if (!isActiveSession) {
-        if (msgSessionId && !isBuilderSession) {
+        if (msgSessionId && !isDesignerSession) {
           const buffer = app.chatMessages[msgSessionId];
           if (buffer) closeBackgroundReply(buffer);
         }
@@ -1785,7 +1839,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       // Anything still batched belongs before the words the server replayed;
       // flushed first, it lands in the message the catch-up fills.
       flushStreamNow();
-      const targetMessages = isBuilderSession ? ws.builderMessages : app.messages;
+      const targetMessages = designerMessages(msgSessionId) ?? app.messages;
       applyStreamCatchup(targetMessages, catchup, fresh);
       if (catchup.thinking) _hadThinkingInTurn = true;
       break;
@@ -1818,7 +1872,7 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'tool_request': {
       if (!isActiveSession) {
         // Kept for when the person comes back while it still runs.
-        if (msgSessionId && !isBuilderSession) {
+        if (msgSessionId && !isDesignerSession) {
           appendBackgroundToolCall(
             (app.chatMessages[msgSessionId] ??= []),
             {
@@ -1841,8 +1895,9 @@ function handleMessage(msg: Record<string, unknown>): void {
       // and calls that arrive within one frame glue every sentence into one bubble.
       flushStreamNow();
 
-      if (isBuilderSession) {
-        let last = ws.builderMessages.at(-1);
+      const designerTarget = designerMessages(msgSessionId);
+      if (designerTarget) {
+        let last = designerTarget.at(-1);
         const shouldSplitAssistant =
           !last
           || last.role !== 'assistant'
@@ -1973,7 +2028,7 @@ function handleMessage(msg: Record<string, unknown>): void {
         }
         break;
       }
-      const targetMessages = isBuilderSession ? ws.builderMessages : app.messages;
+      const targetMessages = designerMessages(msgSessionId) ?? app.messages;
       const targetMessage = [...targetMessages]
         .reverse()
         .find((entry) => entry.role === 'assistant' && entry.toolCalls?.some(t => t.id === (msg.id as string)));
@@ -2000,7 +2055,7 @@ function handleMessage(msg: Record<string, unknown>): void {
 
     case 'tool_progress': {
       if (!isActiveSession) break;
-      const targetMessages = isBuilderSession ? ws.builderMessages : app.messages;
+      const targetMessages = designerMessages(msgSessionId) ?? app.messages;
       const tc = [...targetMessages]
         .reverse()
         .flatMap((entry) => entry.toolCalls ?? [])
@@ -2057,6 +2112,10 @@ function handleMessage(msg: Record<string, unknown>): void {
         const last = ws.builderMessages.at(-1);
         if (last?.role === 'assistant') last.done = true;
         ws.builderGenerating = false;
+      } else if (isConfigSession) {
+        const last = ws.configMessages.at(-1);
+        if (last?.role === 'assistant') last.done = true;
+        ws.configGenerating = false;
       } else {
         const last = app.messages.at(-1);
         if (last?.role === 'assistant') last.done = true;
@@ -2417,7 +2476,29 @@ function handleMessage(msg: Record<string, unknown>): void {
         app.compactingSessions.delete(msgSessionId);
       }
       if (!isActiveSession) break;
-      if (isBuilderSession) {
+      if (isConfigSession) {
+        ws.configGenerating = false;
+        const errText = serverText(
+          msg.code as string | undefined,
+          (msg.message as string) || copyFor(app.locale).modelReturnedError,
+          app.locale,
+        );
+        const last = ws.configMessages.at(-1);
+        if (last?.role === 'assistant' && !(last.content ?? '').trim() && !(last.thinkingContent ?? '').trim()) {
+          last.errorText = errText;
+          last.done = true;
+        } else {
+          settleStreamingMessage(last);
+          ws.configMessages.push({
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: '',
+            timestamp: now(),
+            done: true,
+            errorText: errText,
+          } as ChatMessage);
+        }
+      } else if (isBuilderSession) {
         ws.builderGenerating = false;
         const errText = serverText(
           msg.code as string | undefined,
@@ -2712,7 +2793,9 @@ function appendBackgroundStream(sid: string, kind: 'chunk' | 'thinking', content
 /// The builder keeps its routing: its stream does not follow the chat list.
 function settleOpenStream(): void {
   flushStreamNow();
-  if (!isGeneratingBuilder()) _generatingSessionId = null;
+  // The designers keep their own routing: their streams do not follow the chat
+  // list (lote 40 added the second one).
+  if (!isGeneratingBuilder() && !isGeneratingConfig()) _generatingSessionId = null;
 }
 setSettleOpenStream(settleOpenStream);
 
@@ -2727,9 +2810,10 @@ function routeChunk(raw: string): void {
   // chat during generation. A null activeChatId means we're still on the
   // generating session (e.g. incognito chats that aren't tracked in the sidebar),
   // so we must NOT drop — otherwise the streamed answer silently disappears.
-  if (_generatingSessionId && !isGeneratingBuilder() && app.activeChatId && _generatingSessionId !== app.activeChatId) return;
+  const inDesignerStream = isGeneratingBuilder() || isGeneratingConfig();
+  if (_generatingSessionId && !inDesignerStream && app.activeChatId && _generatingSessionId !== app.activeChatId) return;
 
-  if (!isGeneratingBuilder()) {
+  if (!inDesignerStream) {
     // Canvas parser: extract canvas blocks, return chat content
     const chatContent = _canvasParser.feed(raw);
     if (_canvasParser.inCanvas || _canvasParser.hasCanvasContent) {
@@ -2827,9 +2911,11 @@ function findToolCall(id: string) {
     const tc = msg.toolCalls?.find(t => t.id === id);
     if (tc) return tc;
   }
-  for (const msg of ws.builderMessages) {
-    const tc = msg.toolCalls?.find(t => t.id === id);
-    if (tc) return tc;
+  for (const messages of [ws.builderMessages, ws.configMessages]) {
+    for (const msg of messages) {
+      const tc = msg.toolCalls?.find(t => t.id === id);
+      if (tc) return tc;
+    }
   }
   return undefined;
 }
@@ -2858,6 +2944,69 @@ export function rejectTool(id: string): void {
   sendSocketMessage({ type: 'reject_tool_execution', id }, { queue: true });
   const tc = findToolCall(id);
   if (tc) { tc.status = 'error'; tc.requires_approval = false; }
+}
+
+/// Open the configuration designer's chat for `mode` («Añadir con ayuda»).
+///
+/// The session id comes from the server: it is the name the draft and the
+/// secret field are filed under, and inventing it here would leave a reload
+/// looking at a draft nobody wrote.
+export async function openConfigDesignerSession(): Promise<string | null> {
+  ws.configMessages = [];
+  ws.configGenerating = false;
+  ws.configDraft = null;
+  try {
+    const res = await serverFetch('/api/config-designer-sessions', { method: 'POST' });
+    if (!res.ok) return null;
+    const body = await res.json();
+    const sessionId = (body?.session_id as string | undefined)?.trim();
+    if (!sessionId) return null;
+    ws.configSessionId = sessionId;
+    ws.configDraft = body?.draft ?? null;
+    return sessionId;
+  } catch {
+    return null;
+  }
+}
+
+/// One message to the configuration designer. Same plumbing as the agent
+/// designer's turn, with `config_designer: true` so the server composes its
+/// prompt, its five tools and its key filter.
+export function sendConfigChatMessage(content: string): void {
+  const sessionId = ws.configSessionId;
+  if (!sessionId) return;
+
+  _inThinking = false;
+  _hadThinkingInTurn = false;
+  _thinkTagBuffer = '';
+  _needsAssistantRollover = false;
+
+  const messageId = crypto.randomUUID();
+  ws.configMessages.push({
+    id: messageId,
+    role: 'user',
+    content,
+    timestamp: now(),
+  });
+
+  _generatingSessionId = sessionId;
+  ws.configGenerating = true;
+
+  sendUserFrame({
+    messageId,
+    scope: 'config',
+    sessionId,
+    ownsGenerating: true,
+    payload: {
+      type: 'message',
+      content,
+      session_id: sessionId,
+      surface: 'web',
+      workload: 'chat',
+      ephemeral: true,
+      config_designer: true,
+    },
+  });
 }
 
 export function sendBuilderChatMessage(content: string, projectSlug: string): void {

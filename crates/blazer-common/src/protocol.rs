@@ -106,6 +106,13 @@ pub enum ClientMessage {
         model: Option<String>,
         #[serde(default)]
         builder_mode: bool,
+        /// This turn is the configuration designer (lote 40): its own prompt,
+        /// its five tools, its draft, and the key the person pasted in the chat
+        /// taken out before the model reads it. Separate from `builder_mode`
+        /// because the two designers change different things — an agent, or
+        /// `providers.json` and `generation-models.json`.
+        #[serde(default)]
+        config_designer: bool,
         /// Project slug this turn belongs to (project-agent chats). Resolves the
         /// knowledge manifest + scopes `knowledge_search` to this project.
         /// None = global chat (no project knowledge), unchanged behaviour.
@@ -1194,6 +1201,7 @@ mod tests {
             provider_id: None,
             model: None,
             builder_mode: false,
+            config_designer: false,
             project: None,
             agent_slug: None,
             reasoning_effort: None,

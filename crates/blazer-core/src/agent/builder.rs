@@ -114,6 +114,9 @@ pub struct AgentBuilder {
     /// The agent draft the designer writes, when this build is the server's.
     /// `None` everywhere else: the TUI and the tests have no project.
     designer_desk: Option<Arc<dyn crate::tools::DesignerDesk>>,
+    /// The configuration designer's workbench (lote 40): `probe_provider` and
+    /// the three draft tools run against these two files and this session.
+    config_desk: Option<Arc<crate::agent::config_designer::Desk>>,
     /// A trial run of a draft agent: its tools are real, but a call that would
     /// leave Blazer is answered instead of made.
     probe_mode: bool,
@@ -179,6 +182,7 @@ impl AgentBuilder {
             server_auth_token: None,
             knowledge_search: None,
             designer_desk: None,
+            config_desk: None,
             probe_mode: false,
             project_slug: None,
             swarm_events_tx: None,
@@ -485,6 +489,16 @@ impl AgentBuilder {
         self
     }
 
+    /// The configuration designer's workbench (`probe_provider` and the three
+    /// draft tools), for a `config_designer` turn in the server.
+    pub fn config_desk(
+        mut self,
+        desk: Arc<crate::agent::config_designer::Desk>,
+    ) -> Self {
+        self.config_desk = Some(desk);
+        self
+    }
+
     /// Build the trial run of a draft agent («Probar», `test_agent`): the same
     /// prompt, model and tools, with every call that would leave Blazer
     /// answered instead of made.
@@ -744,6 +758,7 @@ impl AgentBuilder {
             server_auth_token,
             knowledge_search,
             designer_desk,
+            config_desk,
             probe_mode,
             project_slug,
             swarm_events_tx,
@@ -1406,6 +1421,7 @@ impl AgentBuilder {
                 te.set_server_auth_token(server_auth_token);
                 te.set_knowledge_search(knowledge_search);
                 te.set_designer_desk(designer_desk);
+                te.set_config_desk(config_desk);
                 te.set_project_slug(project_slug);
                 te.set_probe_mode(probe_mode);
                 te.set_mcp_tools(mcp_tools);

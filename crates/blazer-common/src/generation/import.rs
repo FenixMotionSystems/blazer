@@ -141,6 +141,38 @@ pub async fn add_fal_model_at(
     models_path: &Path,
     model_id: &str,
 ) -> Result<ModelFamily, String> {
+    let described = describe_fal_model_at(base, models_path, model_id).await?;
+    let reader = FalSchemaReader::new(schemas_dir(models_path)).with_base_url(base);
+    for (endpoint, text) in &described.schemas {
+        reader.save_to_cache(endpoint, text).map_err(|error| {
+            format!("no se pudo guardar el esquema de «{endpoint}» junto al JSON: {error}")
+        })?;
+    }
+    save_family(models_path, &described.family)?;
+    Ok(described.family)
+}
+
+/// A fal model as fal publishes it: the family its schemas describe, plus the
+/// schema texts that belong beside it. **Nothing is written** — not the catalog
+/// and not the cache.
+///
+/// Split out for the configuration designer (lote 40): the chat has to show the
+/// family as a diff *before* the person saves it, so it needs the description
+/// without the side effects. `add_fal_model_at` is this plus the write, which is
+/// why the two can never describe a model differently.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DescribedFalModel {
+    pub family: ModelFamily,
+    /// `(endpoint, schema text)` for every schema this call had to download.
+    pub schemas: Vec<(String, String)>,
+}
+
+/// The description half of [`add_fal_model_at`], with no write of any kind.
+pub async fn describe_fal_model_at(
+    base: &str,
+    models_path: &Path,
+    model_id: &str,
+) -> Result<DescribedFalModel, String> {
     let model = model_id_of(model_id);
     if model.is_empty() {
         return Err("falta el id del modelo de fal".to_string());
@@ -230,13 +262,10 @@ pub async fn add_fal_model_at(
         ));
     }
 
-    for (endpoint, text) in &downloaded {
-        reader.save_to_cache(endpoint, text).map_err(|error| {
-            format!("no se pudo guardar el esquema de «{endpoint}» junto al JSON: {error}")
-        })?;
-    }
-    save_family(models_path, &family)?;
-    Ok(family)
+    Ok(DescribedFalModel {
+        family,
+        schemas: downloaded,
+    })
 }
 
 /// Write `family` into the catalog file at `path`, replacing a family with the

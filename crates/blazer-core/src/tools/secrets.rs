@@ -173,6 +173,55 @@ pub(crate) fn redact(text: &str) -> Cow<'_, str> {
     redact_with(text, &current_secrets())
 }
 
+/// What a credential looks like when Blazer has never seen it: the shapes
+/// providers print in their own documentation.
+///
+/// This is the other half of the guard. `redact` masks values Blazer already
+/// knows; it cannot mask a key somebody pastes into a chat for the first time,
+/// which is exactly what the configuration designer's panel is for (lote 40).
+/// So these patterns are shape-based on purpose: a token that is a credential
+/// by how it is built, not by having been stored.
+const SHAPES: &[&str] = &[
+    // Provider prefixes, the ones that are unmistakable: `sk-…` (OpenAI,
+    // Anthropic, Mistral, DeepSeek), `fal-…`, GitHub, Slack, AWS, Google,
+    // Hugging Face, Groq, NVIDIA.
+    r"\b(?:sk|pk|rk|fal|hf|gsk|nvapi|xox[abposr])-[A-Za-z0-9_-]{8,}",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+    r"\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{20,}",
+    r"\bAKIA[0-9A-Z]{16}\b",
+    r"\bAIza[0-9A-Za-z_-]{20,}",
+    // `Bearer …`: the word stays, the token does not.
+    r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}",
+];
+
+/// Replace every value in `text` that looks like a credential, whether or not
+/// Blazer has ever seen it, and answer how many holes were made.
+///
+/// `hole` is what stands in its place: the caller decides what the person
+/// reads, because a notice about a removed key is a sentence in their language
+/// and this module speaks none. The hole must not look like a credential —
+/// `[clave quitada]` does not, which is why nothing is counted twice.
+pub fn redact_key_shapes(text: &str, hole: &str) -> (String, usize) {
+    use std::sync::OnceLock;
+    static COMPILED: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    let patterns = COMPILED.get_or_init(|| {
+        SHAPES
+            .iter()
+            .filter_map(|pattern| regex::Regex::new(pattern).ok())
+            .collect()
+    });
+    let mut out = text.to_string();
+    for pattern in patterns {
+        out = pattern.replace_all(&out, hole).to_string();
+    }
+    let holes = if hole.is_empty() {
+        0
+    } else {
+        out.matches(hole).count()
+    };
+    (out, holes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +321,62 @@ mod tests {
                 "fal-0123456789abcdef".to_string(),
                 "ghp_0123456789abcdefghij".to_string()
             ]
+        );
+    }
+
+    /// Lote 40: a key the person pastes into the chat for the first time is not
+    /// in any store yet, so the known-secret list cannot mask it. Its shape has
+    /// to be enough — and the words around it must survive, or the model reads a
+    /// message that makes no sense.
+    #[test]
+    fn a_key_that_was_never_stored_is_found_by_its_shape() {
+        let pasted = "añádeme mistral con esta clave sk-proj-Ab3dEf9hIj2kLm4n";
+        let (clean, holes) = redact_key_shapes(pasted, "[clave quitada]");
+        assert!(!clean.contains("sk-proj-Ab3dEf9hIj2kLm4n"), "{clean}");
+        assert_eq!(holes, 1, "{clean}");
+        assert!(
+            clean.starts_with("añádeme mistral con esta clave"),
+            "the words around the key stay: {clean}"
+        );
+        assert_eq!(clean.matches("[clave quitada]").count(), 1);
+    }
+
+    /// Every shape the patterns claim, and an ordinary sentence that must not be
+    /// touched: over-redacting a chat is its own bug.
+    #[test]
+    fn the_shapes_are_the_credentials_and_nothing_else() {
+        for (dirty, token) in [
+            ("usa fal-0123456789abcdef0123", "fal-0123456789abcdef0123"),
+            ("token ghp_0123456789abcdefghijkl", "ghp_0123456789abcdefghijkl"),
+            ("AKIAIOSFODNN7EXAMPLE aquí", "AKIAIOSFODNN7EXAMPLE"),
+            ("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9", "eyJhbGciOiJIUzI1NiJ9"),
+            ("clave AIzaSyD-1234567890abcdefghij", "AIzaSyD-1234567890abcdefghij"),
+        ] {
+            let (clean, holes) = redact_key_shapes(dirty, "[clave quitada]");
+            assert!(!clean.contains(token), "{dirty} → {clean}");
+            assert_eq!(holes, 1, "{dirty} → {clean}");
+        }
+
+        let ordinary = "el modelo mistral-large-latest cuesta 2 $ y el id es lmstudio-casa";
+        let (clean, holes) = redact_key_shapes(ordinary, "[clave quitada]");
+        assert_eq!(clean, ordinary, "an ordinary sentence is not a credential");
+        assert_eq!(holes, 0);
+    }
+
+    /// The hole the caller chose is what stands in the place of the key, and a
+    /// message with two keys says so twice: the person has to see both.
+    #[test]
+    fn two_keys_make_two_holes_and_the_notice_is_the_callers() {
+        let (clean, holes) = redact_key_shapes(
+            "sk-live-1234567890abcdef y también sk-test-abcdef1234567890",
+            "[clave quitada: ponla en el campo de la clave]",
+        );
+        assert_eq!(holes, 2, "{clean}");
+        assert!(!clean.contains("sk-live"), "{clean}");
+        assert!(!clean.contains("sk-test"), "{clean}");
+        assert_eq!(
+            clean.matches("[clave quitada: ponla en el campo de la clave]").count(),
+            2
         );
     }
 

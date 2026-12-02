@@ -52,6 +52,7 @@ use axum::http::HeaderValue;
 mod agent_draft;
 mod agent_probe;
 mod agentes;
+mod config_designer;
 mod api_auth;
 mod auth_handlers;
 mod backend_handlers;
@@ -1842,6 +1843,26 @@ async fn main() -> Result<()> {
         .route(
             "/api/designer-sessions/{session_id}/test-agent",
             post(agent_draft::test_agent_handler),
+        )
+        // The configuration designer (lote 40): «Añadir con ayuda» opens a
+        // session, the panel reads the draft it is building, the secret field
+        // has a route of its own, and «Guardar» is the only thing here that
+        // writes a configuration file.
+        .route(
+            "/api/config-designer-sessions",
+            post(config_designer::open_handler),
+        )
+        .route(
+            "/api/config-designer-sessions/{session_id}/draft",
+            get(config_designer::draft_get_handler),
+        )
+        .route(
+            "/api/config-designer-sessions/{session_id}/key",
+            put(config_designer::key_put_handler).delete(config_designer::key_delete_handler),
+        )
+        .route(
+            "/api/config-designer-sessions/{session_id}/apply",
+            post(config_designer::apply_handler),
         )
         .route("/api/tools/schema", get(tool_schema_handler))
         .route("/api/mcp", get(mcp_overview_handler))
@@ -4001,6 +4022,7 @@ async fn handle_client_message(
             provider_id,
             model,
             builder_mode,
+            config_designer,
             project,
             agent_slug,
             reasoning_effort,
@@ -4043,10 +4065,16 @@ async fn handle_client_message(
             // Deep Research: per-turn methodology toggle (spec §B2). Web chat
             // only — other surfaces ignore the flag. The flag wins over
             // plan/build: a research turn always runs the `research` agent.
+            // «Añadir con ayuda» (lote 40): a session of its own, like the
+            // agent designer's, that changes configuration instead of an agent.
+            // It decides the prompt, the five tools, the desk and what happens
+            // to a key the person pastes into the chat.
+            let config_designer_mode = config_designer && resolved_surface == ClientSurface::Web;
             let research_turn = deep_research.unwrap_or(false)
                 && resolved_surface == ClientSurface::Web
                 && resolved_workload == PromptWorkload::Chat
-                && !builder_mode;
+                && !builder_mode
+                && !config_designer_mode;
             let resolved_mode = if research_turn {
                 "research".to_string()
             } else {
@@ -4095,8 +4123,8 @@ async fn handle_client_message(
                     .map_err(|error| {
                         anyhow::anyhow!("requested model/provider did not resolve: {error}")
                     })?
-            } else if builder_mode {
-                // The designer of agents is a workload of its own: its route is
+            } else if builder_mode || config_designer_mode {
+                // Both designers are a workload of their own: the route is
                 // `designer_provider`, else the configured provider that serves
                 // Inkling, else the active provider — which is what the builder
                 // chat used before the route existed, and what it still gets if
@@ -4429,7 +4457,8 @@ async fn handle_client_message(
             )
             .await;
             let restrict_web_chat = matches!(resolved_surface, ClientSurface::Web)
-                && matches!(resolved_workload, PromptWorkload::Chat);
+                && matches!(resolved_workload, PromptWorkload::Chat)
+                && !config_designer_mode;
             let prompt_workspace_root = if restrict_web_chat {
                 Some(session_workspace_root.as_path())
             } else {
@@ -4456,7 +4485,7 @@ async fn handle_client_message(
             // this same prompt, or the person tests an agent they do not have.
             // Not for the agent designer: its turn carries no project, and it
             // has no knowledge tool to read a document with (P23).
-            let mut system_prompt = if builder_mode {
+            let mut system_prompt = if builder_mode || config_designer_mode {
                 system_prompt
             } else {
                 agentes::compose_agent_system_prompt(
@@ -4466,7 +4495,14 @@ async fn handle_client_message(
                 )
             };
 
-            if builder_mode {
+            if config_designer_mode {
+                // Its own prompt (prompts/designer/config-designer.md) and
+                // nothing else, for the same reason the agent designer has one:
+                // the web chat's prompt advertises canvas, files and a sandbox
+                // this session does not have, and the draft is a file it reads
+                // with its tools, so nothing here changes between turns.
+                system_prompt = blazer_core::agent::config_designer::system_prompt();
+            } else if builder_mode {
                 // The designer's own prompt (prompts/designer/agent-designer.md)
                 // and NOTHING else. Not the web chat's: that one advertises
                 // canvas, files and a sandbox the designer does not have, and
@@ -4490,7 +4526,7 @@ async fn handle_client_message(
             let runner_workspace = if turn_owns_workspace(
                 resolved_surface,
                 resolved_workload,
-                builder_mode,
+                builder_mode || config_designer_mode,
             ) {
                 let bindings_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
                 let profile_hint = runner::profile_hint_for_message(&content);
@@ -4547,7 +4583,11 @@ async fn handle_client_message(
                     research::run_dir(&session_store_dir, &session_id, run_id),
                 )
             });
-            let host_capabilities_manifest = if builder_mode {
+            let host_capabilities_manifest = if config_designer_mode {
+                // Five tools and no more: read a page, probe the endpoint for
+                // real, and write the draft three ways. Nothing here saves.
+                blazer_core::agent::config_designer::manifest()
+            } else if builder_mode {
                 // A web session under the `designer` workload with exactly the
                 // two draft tools: its own runtime is what keeps the generic
                 // hint from reading it as a local agent (P5), and it is what
@@ -4650,11 +4690,29 @@ async fn handle_client_message(
                     None
                 };
 
+            // The configuration designer's workbench: the two real files, this
+            // session's draft folder, and the key the panel's secret field is
+            // holding. `None` outside a config-designer turn, and the tools then
+            // answer that this runtime has no configuration to change.
+            let config_desk: Option<
+                std::sync::Arc<blazer_core::agent::config_designer::Desk>,
+            > = if config_designer_mode {
+                config_designer::desk(&state, &session_id).map(std::sync::Arc::new)
+            } else {
+                None
+            };
+
             // What the person typed by hand in «Configurar» reaches the designer
             // as a line at the END of this message, once, and never in the system
             // prompt: the prompt is the one thing the model server caches from
             // turn to turn (P2, DA2 task 5).
-            let content = if builder_mode {
+            let content = if config_designer_mode {
+                // A key pasted into this chat is not the model's business: it
+                // is taken out before the message is composed, and the hole
+                // says where it belongs (lote 40, design §2). The session log
+                // keeps the same text, so the repository has no second copy.
+                config_designer::message_for_the_model(&content)
+            } else if builder_mode {
                 let note = match designer_desk.as_ref() {
                     Some(desk) => desk.take_manual_note().await.ok().flatten(),
                     None => None,
@@ -4789,6 +4847,12 @@ async fn handle_client_message(
             if let Some(desk) = designer_desk.clone() {
                 builder = builder.designer_desk(desk);
             }
+            // The configuration designer's four tools (the fifth, `web_fetch`,
+            // is the server's already) run against the two files and the key in
+            // the panel's field.
+            if let Some(desk) = config_desk.clone() {
+                builder = builder.config_desk(desk);
+            }
             // Enable ImageAnalysis only when the vision route explicitly supports vision
             // AND the main agent model does NOT have native vision (or a dedicated vision
             // provider is configured). If the agent already handles images natively there
@@ -4817,7 +4881,7 @@ async fn handle_client_message(
             // The LIVE switch, not `state.config.agent.skills_enabled`: the
             // settings modal writes it, and the agent is built per turn, so
             // reading it here is what makes the toggle land on the next turn.
-            builder = builder.skills_enabled(if builder_mode {
+            builder = builder.skills_enabled(if builder_mode || config_designer_mode {
                 false
             } else {
                 *state.skills_enabled.read().await
@@ -5692,6 +5756,24 @@ mod turn_workspace_tests {
             ClientSurface::Web,
             PromptWorkload::Chat,
             true
+        ));
+    }
+
+    /// Lote 40: the configuration designer is a designer too. It has no
+    /// workspace tool, so a session that opened one left an empty jail behind —
+    /// the same half the agent designer paid for in DA1 (P4).
+    #[test]
+    fn the_config_designer_gets_no_runner_workspace_either() {
+        assert!(!turn_owns_workspace(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true
+        ));
+        // The control: a plain web chat still owns its workspace.
+        assert!(turn_owns_workspace(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            false
         ));
     }
 

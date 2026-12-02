@@ -476,6 +476,25 @@ pub enum ToolType {
     /// §3.4 — the designer checks its own work instead of guessing (P16).
     TestAgent,
 
+    /// Ask a provider's base URL what models it serves and whether it speaks:
+    /// `GET /models` plus one tiny chat call, with the key the person typed in
+    /// the panel's secret field. The configuration designer (lote 40) uses it
+    /// so a local server is discovered instead of guessed.
+    ProbeProvider,
+
+    /// Write the provider this chat is describing into the configuration draft
+    /// (never into `providers.json`): the entry is validated with the same
+    /// strict reader Blazer loads that file with, and the answer is the diff.
+    ProposeProvider,
+
+    /// The same for one image or video family in `generation-models.json`.
+    ProposeGenerationModel,
+
+    /// Read fal's OpenAPI schemas for a model id and turn them into the
+    /// generation draft, which is what `generation/import.rs` already does —
+    /// without writing anything.
+    ImportFalModel,
+
     /// Activates a Goal Mode objective — sets the agent's active goal and
     /// starts the already-built completion-check/stagnation loop.
     ActivateGoal,
@@ -617,6 +636,10 @@ impl ToolType {
             Self::ListProjectKnowledge => "list_knowledge",
             Self::ListProjectAgents => "list_project_agents",
             Self::TestAgent => "test_agent",
+            Self::ProbeProvider => "probe_provider",
+            Self::ProposeProvider => "propose_provider",
+            Self::ProposeGenerationModel => "propose_generation_model",
+            Self::ImportFalModel => "import_fal_model",
             Self::ActivateGoal => "activate_goal",
             Self::KnowledgeSearch => "knowledge_search",
             Self::KnowledgeRead => "knowledge_read",
@@ -776,6 +799,12 @@ impl ToolType {
             }
             "list_project_agents" | "ListProjectAgents" => Some(Self::ListProjectAgents),
             "test_agent" | "TestAgent" | "try_agent" => Some(Self::TestAgent),
+            "probe_provider" | "ProbeProvider" => Some(Self::ProbeProvider),
+            "propose_provider" | "ProposeProvider" => Some(Self::ProposeProvider),
+            "propose_generation_model" | "ProposeGenerationModel" => {
+                Some(Self::ProposeGenerationModel)
+            }
+            "import_fal_model" | "ImportFalModel" => Some(Self::ImportFalModel),
             "activate_goal" | "ActivateGoal" => Some(Self::ActivateGoal),
             "knowledge_search" | "KnowledgeSearch" => Some(Self::KnowledgeSearch),
             "knowledge_read" | "KnowledgeRead" => Some(Self::KnowledgeRead),
@@ -959,6 +988,10 @@ impl ToolType {
             Self::ListProjectKnowledge => "Lists the project's knowledge documents: name, size and its first line. Every agent of the project already reads them; point at a real one in the instructions when it helps.",
             Self::ListProjectAgents => "Lists the other agents this project already has: name, slug and description. Check before creating a second agent that does the same job.",
             Self::TestAgent => "Runs the agent you are building with one message, for real: its own instructions, the model it recommends, its tools and the project's knowledge. Answers with what it said, which tools it used and what the trial cost. Calls that would leave Blazer (mail, GitHub, storage, contacts, paid image or video) are simulated: nothing is sent and nothing is paid.",
+            Self::ProbeProvider => "Asks a provider's base URL for real: GET /models and one tiny chat call, with the key the person typed in the panel's secret field. Answers with the model names it saw, whether the chat call worked, and whether a key was needed. Works with a local server that has no key (LM Studio, llama.cpp, Ollama in its OpenAI mode).",
+            Self::ProposeProvider => "Writes the provider this chat is describing into the configuration draft — never into providers.json. It validates the entry with the same strict reader Blazer loads that file with and answers with the diff against what is saved. If it does not validate, the error comes back and the draft does not change.",
+            Self::ProposeGenerationModel => "Writes one image or video family into the generation draft from explicit fields: id, display name, kind (image or video) and its fal endpoints. Validated with the catalogue Blazer reads, and answered as a diff. Nothing is saved.",
+            Self::ImportFalModel => "Reads fal's OpenAPI schemas for a model id (fal-ai/mai-image-2.7) and turns them into the generation draft, endpoints and all. It is the importer Blazer already has, without the write: the person saves.",
             Self::ActivateGoal => "Activates a Goal Mode objective once the user has confirmed the proposed hard conditions (real commands) and soft criteria (judged). Starts an unattended loop: each time you stop, the commands run and a judge reads the diff and your latest tool results, and you keep working until it is verifiably met, judged impossible, or you get stuck. Prefer hard conditions: they are proof. With none, the judge decides from the evidence you surfaced, so run the checks that show it.",
             Self::KnowledgeSearch => "Find WHERE something is documented in the project's knowledge base. Semantic search over document chunks; returns each chunk with the document it came from. Treat the result as a set of leads, not as the answer: when a chunk looks right, open the whole document with knowledge_read, because a chunk is a fragment and the section that actually answers you may be next to it. Two failure modes worth knowing — summaries and overview tables rank BELOW specific passages, so a broad question ('what kinds of X exist') often needs a higher top_k than a narrow one; and an exact identifier you already know (a filename, a format, an error string) is usually found faster with grep than with this tool. Finding nothing is not evidence the project lacks it: say so rather than concluding it does not exist.",
             Self::KnowledgeRead => "Read a full project knowledge document by name (as listed in the knowledge manifest), returning the ENTIRE document. Use this when semantic search chunks are not enough and you need the whole file — e.g. to summarise or fully understand a document.",
@@ -1088,6 +1121,10 @@ impl ToolType {
             Self::ListProjectKnowledge => "📚",
             Self::ListProjectAgents => "👥",
             Self::TestAgent => "🧪",
+            Self::ProbeProvider => "📡",
+            Self::ProposeProvider => "🧩",
+            Self::ProposeGenerationModel => "🎬",
+            Self::ImportFalModel => "📥",
             Self::ActivateGoal => "🎯",
             Self::KnowledgeSearch => "📚",
             Self::KnowledgeRead => "📖",
@@ -1140,6 +1177,10 @@ impl ToolType {
                 | Self::CanvasEdit
                 | Self::UpdateAgentDraft
                 | Self::GetAgentDraft
+                | Self::ProbeProvider
+                | Self::ProposeProvider
+                | Self::ProposeGenerationModel
+                | Self::ImportFalModel
                 | Self::ListAgentTools
                 | Self::ListModels
                 | Self::ListProjectKnowledge
@@ -1235,6 +1276,8 @@ impl ToolType {
                 | Self::ImageAnalysis
                 | Self::GenerateImage
                 | Self::GenerateVideo
+                | Self::ProbeProvider
+                | Self::ImportFalModel
         )
     }
 
@@ -1415,6 +1458,10 @@ impl ToolType {
             Self::ListProjectKnowledge,
             Self::ListProjectAgents,
             Self::TestAgent,
+            Self::ProbeProvider,
+            Self::ProposeProvider,
+            Self::ProposeGenerationModel,
+            Self::ImportFalModel,
             Self::ActivateGoal,
             Self::KnowledgeSearch,
             Self::KnowledgeRead,
@@ -3690,6 +3737,116 @@ impl ToolType {
                 },
                 "required": ["message"]
             }),
+            Self::ProbeProvider => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "base_url": {
+                        "type": "string",
+                        "description": "The provider's root, the one Blazer appends /models and /chat/completions to. http://192.168.1.20:1234/v1, https://api.mistral.ai/v1."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["openai", "anthropic"],
+                        "description": "The wire shape. `openai` for almost everything (LM Studio, llama.cpp, Ollama in its OpenAI mode, Mistral, Groq, DeepSeek); `anthropic` for Anthropic's own API and the servers that copy it."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Which model to make the minimal chat call with. Optional: the first one /models lists is used."
+                    },
+                    "key_ref": {
+                        "type": "string",
+                        "description": "The NAME of the variable that holds the key, for the person to read. The key itself comes from the panel's secret field and never from this call."
+                    }
+                },
+                "required": ["base_url", "format"]
+            }),
+            Self::ProposeProvider => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Lowercase, no spaces, the way the person would say it: `mistral`, `lmstudio-casa`."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "What the person recognises in a list: the company name, not the endpoint."
+                    },
+                    "base_url": {
+                        "type": "string",
+                        "description": "The root Blazer appends /models and /chat/completions to, ending in /v1 when the provider uses one. Never the full /chat/completions path."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["openai", "anthropic"],
+                        "description": "The wire shape this provider speaks."
+                    },
+                    "models": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "The model ids the provider serves, exactly as /models spells them."
+                    },
+                    "default_model": {
+                        "type": "string",
+                        "description": "The one to try first. Added to `models` when it is not there."
+                    },
+                    "api_key_env": {
+                        "type": "string",
+                        "description": "The NAME of the environment variable that holds the key (MISTRAL_API_KEY). Never the key: empty for a local server."
+                    },
+                    "source": {
+                        "type": "string",
+                        "enum": ["cloud", "local", "lan"],
+                        "description": "`cloud` for a public host, `local` for this machine, `lan` for the network. It decides the timeouts."
+                    },
+                    "context_size": {
+                        "type": "integer",
+                        "description": "The context window, when the provider publishes one."
+                    }
+                },
+                "required": ["id", "base_url", "format"]
+            }),
+            Self::ProposeGenerationModel => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "The family's name, or the fal id it describes."
+                    },
+                    "display_name": {
+                        "type": "string",
+                        "description": "What the person reads in the picker."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["image", "video"],
+                        "description": "What this model makes. It decides which generation tools can use it."
+                    },
+                    "endpoints": {
+                        "type": "object",
+                        "description": "One fal endpoint per operation, like {\"create_image\": \"fal-ai/mai-image-2.7\"}."
+                    },
+                    "fal_model": {
+                        "type": "string",
+                        "description": "A fal id instead of `endpoints`: fal's schemas decide them, exactly as `import_fal_model` does."
+                    },
+                    "aliases": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Other names the person may say for this model."
+                    }
+                },
+                "required": ["id"]
+            }),
+            Self::ImportFalModel => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "model_id": {
+                        "type": "string",
+                        "description": "The fal id as the page shows it: fal-ai/mai-image-2.7."
+                    }
+                },
+                "required": ["model_id"]
+            }),
             Self::UpdateAgentDraft => serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -4376,6 +4533,10 @@ impl ToolType {
             | Self::ListProjectKnowledge
             | Self::ListProjectAgents => "(no arguments)",
             Self::TestAgent => "message: str",
+            Self::ProbeProvider => "base_url: str, format: openai|anthropic, model?: str, key_ref?: str",
+            Self::ProposeProvider => "id: str, base_url: str, format: openai|anthropic, label?: str, models?: [str], default_model?: str, api_key_env?: str, source?: cloud|local|lan, context_size?: int",
+            Self::ProposeGenerationModel => "id: str, kind?: image|video, display_name?: str, endpoints?: {op: fal_endpoint}, fal_model?: str, aliases?: [str]",
+            Self::ImportFalModel => "model_id: str",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
@@ -4515,6 +4676,10 @@ impl ToolType {
             | Self::ListProjectKnowledge
             | Self::ListProjectAgents => "(no arguments)",
             Self::TestAgent => "message: str",
+            Self::ProbeProvider => "base_url: str, format: openai|anthropic, model?: str, key_ref?: str",
+            Self::ProposeProvider => "id: str, base_url: str, format: openai|anthropic, label?: str, models?: [str], default_model?: str, api_key_env?: str, source?: cloud|local|lan, context_size?: int",
+            Self::ProposeGenerationModel => "id: str, kind?: image|video, display_name?: str, endpoints?: {op: fal_endpoint}, fal_model?: str, aliases?: [str]",
+            Self::ImportFalModel => "model_id: str",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",

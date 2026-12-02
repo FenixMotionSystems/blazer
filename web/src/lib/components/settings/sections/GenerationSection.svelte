@@ -7,10 +7,13 @@
     settingsData,
   } from '$lib/stores/settingsData.svelte';
   import { falIdProblem, GENERATION_OPERATIONS, type GenerationFamily } from '$lib/generationModels';
+  import ConfigDesignerPanel from '$lib/components/settings/ConfigDesignerPanel.svelte';
 
   const copy = $derived(copyFor(app.locale));
 
   let falId = $state('');
+  /// «Añadir con ayuda»: the designer panel, in its generation mode.
+  let designerOpen = $state(false);
   /** What the last attempt said, in the person's language, under the box. */
   let problem = $state<string | null>(null);
 
@@ -81,6 +84,14 @@
       </button>
     </div>
     <div class="hint-box" style="margin-top:4px">{copy.generationAddHint}</div>
+    <!-- The same job by talking: the designer reads the schema and proposes
+         the family, and the panel shows the diff before anything is written. -->
+    <div class="designer-open-row">
+      <button class="preset-btn" type="button" onclick={() => (designerOpen = true)}>
+        {copy.configDesignerAdd}
+      </button>
+      <span class="designer-open-hint">{copy.configDesignerAddHint}</span>
+    </div>
     {#if problem}
       <div class="conn-status s-err">{problem}</div>
     {/if}
@@ -137,6 +148,10 @@
     </div>
   {/if}
 
+  {#if designerOpen}
+    <ConfigDesignerPanel kind="generation_model" onclose={() => (designerOpen = false)} />
+  {/if}
+
   {#if generations.file}
     <div class="hint-box" style="margin:0">
       {copy.generationFiles
@@ -154,5 +169,19 @@
   }
   .fal-row .finput {
     flex: 1;
+  }
+  .designer-open-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+  }
+  .designer-open-hint {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--muted, #98a2b3);
+    flex: 1;
+    min-width: 200px;
   }
 </style>
