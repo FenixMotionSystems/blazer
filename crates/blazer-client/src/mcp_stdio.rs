@@ -1162,6 +1162,42 @@ mod tests {
         assert!(answer["now"].is_string());
     }
 
+    /// The size the encargo asks to hold with a full house: twenty agents,
+    /// every one of them carrying a long report. The list is a status board,
+    /// not a report reader, so it must stay under a cap a tool call can hold
+    /// with room to spare — 24 KB, about 1.2 KB per row. A row carries a name,
+    /// a state, a model, a spend, a context and one trimmed line of ending
+    /// (200 chars at most), so 1.2 KB is generous: anything close to it means
+    /// a report slipped back in. Before `list_line` (18-11) five agents
+    /// answered 122 KB; twenty would have answered near half a megabyte.
+    #[test]
+    fn twenty_agents_with_long_reports_still_fit_one_short_line_each() {
+        const LIST_MAX_BYTES: usize = 24 * 1024;
+        let long = format!(
+            "Resumen corto: hecho.\n{}",
+            "Cuerpo del informe que no debe viajar en la lista.\n".repeat(800)
+        );
+        let agents: Vec<_> = (0..20)
+            .map(|n| finished_agent(&format!("agente-{n:02}"), &long))
+            .collect();
+        let text = agent_list_answer(agents, 4, Some(9.75), 1);
+        assert!(
+            text.len() < LIST_MAX_BYTES,
+            "twenty agents answered {} characters, over the {} byte cap: the list is carrying the reports",
+            text.len(),
+            LIST_MAX_BYTES
+        );
+        assert!(!text.contains("Cuerpo del informe"), "the report body stayed in the list");
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        let listed = answer["agents"].as_array().expect("the agents");
+        assert_eq!(listed.len(), 20, "every agent gets its row");
+        for (n, row) in listed.iter().enumerate() {
+            assert_eq!(row["name"], format!("agente-{n:02}"));
+            assert_eq!(row["ending"], "Resumen corto: hecho.");
+            assert!(row.get("report").is_none(), "a row is not a report: {row}");
+        }
+    }
+
     /// The short line of the end: the report's first line, cut so one runaway
     /// paragraph cannot grow the list again.
     #[test]
