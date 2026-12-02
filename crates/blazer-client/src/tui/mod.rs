@@ -265,8 +265,10 @@ fn tool_verb(tool_name: &str) -> &'static str {
 }
 
 /// Fixed so the system prompt stays the same while servers come and go: which
-/// ones are up reaches the agent as an event (`McpDetectionHook`).
-const MCP_PROMPT_HINT: &str = "## MCP Servers\nMCP servers are configured here. You will be told which are available. `tool_search` lists their tools and arguments; call them with mcp_call(server_name, tool_name, arguments?).";
+/// ones are up reaches the agent as an event (`McpDetectionHook`). The headless
+/// host hands its agents the same line, so the two cannot describe `mcp_call`
+/// differently.
+pub(crate) const MCP_PROMPT_HINT: &str = "## MCP Servers\nMCP servers are configured here. You will be told which are available. `tool_search` lists their tools and arguments; call them with mcp_call(server_name, tool_name, arguments?).";
 
 // =============================================================================
 // Session metadata — stored in ~/.config/blazer/blazer/sessions/{uuid}.json

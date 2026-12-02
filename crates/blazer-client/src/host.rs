@@ -522,6 +522,28 @@ struct ResolvedProvider {
     server_auth_token: Option<String>,
 }
 
+/// The connectors the server owns, for an agent with no screen: read once, when
+/// the agent is built, from the list the server publishes. `None` when there is
+/// no list to read or when it is empty — an agent without connectors is exactly
+/// what every agent was before this.
+async fn server_connectors_for(
+    base_url: &str,
+    token: Option<&str>,
+) -> Option<Arc<dyn blazer_core::agent::McpToolExecutor>> {
+    let catalog = Arc::new(crate::server_mcp::ServerMcpCatalog::new(
+        base_url,
+        token.map(str::to_string),
+    ));
+    match catalog.refresh().await {
+        Ok(published) if published > 0 => Some(catalog),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::debug!(%error, "the server's connectors were not read for this agent");
+            None
+        }
+    }
+}
+
 /// The context window for a direct connection, decided like the TUI does:
 /// the user's `[connection.model_context_sizes]` first, then the catalogue
 /// (the provider's own table, then the lab that publishes the model).
@@ -3438,6 +3460,21 @@ impl Host {
             // what books them: this process must not write its own line for the
             // same call. Direct mode books locally, as always.
             .billed_by_relay(resolved.connection == "server");
+        // The connectors the server owns, exactly as a TUI in server mode gets
+        // them: the agent loop runs here, their keys and their address are on
+        // the server (AGENTS.md, the one exception). `None` in direct mode, and
+        // `None` when the server published none — then this agent keeps exactly
+        // the tools it had.
+        if let Some(base) = resolved.server_tool_base_url.as_deref() {
+            if let Some(connectors) =
+                server_connectors_for(base, resolved.server_auth_token.as_deref()).await
+            {
+                builder = builder
+                    .mcp_executor(connectors.clone())
+                    .with_hook(Arc::new(blazer_mcp::McpDetectionHook::new(connectors)))
+                    .mcp_summary_hint(crate::tui::MCP_PROMPT_HINT.to_string());
+            }
+        }
         // A profile is a base agent plus prompt/limit overrides, applied with
         // the same builder calls the TUI uses. The explicit mode wins after
         // it, exactly like `/mode`.
@@ -12052,5 +12089,144 @@ mod tests {
                 "{name}: {path:?} is not under {here:?}"
             );
         }
+    }
+
+    /// A server that answers the two routes an agent with no screen uses, and
+    /// keeps what it was asked. Nothing real is called.
+    async fn fake_server(
+        answers: Vec<(&'static str, &'static str)>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = Arc::clone(&log);
+                let answers = answers.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head_end, content_len) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (pos + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + content_len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    log.lock().unwrap().push((path.clone(), body));
+                    let payload = answers
+                        .iter()
+                        .find(|(wanted, _)| *wanted == path)
+                        .map(|(_, body)| *body)
+                        .unwrap_or("{}");
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    const ONE_CONNECTOR: &str = r#"{
+        "enabled": true,
+        "servers": [{
+            "name": "correo",
+            "state": "up",
+            "instructions": "Read the inbox; ask before sending.",
+            "tools": [{
+                "serverName": "correo",
+                "toolName": "mail_read",
+                "description": "Reads the inbox",
+                "inputSchema": {"type": "object"},
+                "annotations": {"alwaysAsk": true}
+            }]
+        }]
+    }"#;
+
+    /// An agent started by `blazer mcp` or `blazer run` on a server connection
+    /// has no screen, and used to have no connectors of the server's either: its
+    /// executor was `None`, so the mail of aura was in the web chat and nowhere
+    /// else. It now gets the same list, read from the server.
+    #[tokio::test]
+    async fn an_agent_without_a_screen_sees_the_connector_the_server_owns() {
+        let (base, seen) = fake_server(vec![
+            ("/api/mcp/tools", ONE_CONNECTOR),
+            ("/api/tools/execute", r#"{"success":true,"output":"un correo"}"#),
+        ])
+        .await;
+
+        let connectors = server_connectors_for(&base, Some("a-token"))
+            .await
+            .expect("the server published one connector");
+
+        let tools = connectors.live_mcp_tools().expect("its tools");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].server_name, "correo");
+        assert_eq!(tools[0].tool_name, "mail_read");
+        // The card's `always_ask` came with it: the agent asks before sending.
+        assert!(tools[0].annotations.always_ask);
+        assert_eq!(
+            connectors.live_mcp_instructions(),
+            Some(vec![(
+                "correo".to_string(),
+                "Read the inbox; ask before sending.".to_string()
+            )])
+        );
+        assert!(connectors.knows_mcp_server("correo"));
+
+        let answer = connectors
+            .call_mcp_tool("correo", "mail_read", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(answer, "un correo");
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .last()
+                .map(|(path, _)| path.as_str()),
+            Some("/api/tools/execute")
+        );
+    }
+
+    /// A server with no connectors of its own leaves the agent exactly as it
+    /// was: no executor and no hint claiming an estate that does not exist.
+    #[tokio::test]
+    async fn a_server_with_nothing_to_publish_leaves_the_agent_as_it_was() {
+        let (base, _) = fake_server(vec![(
+            "/api/mcp/tools",
+            r#"{"enabled": false, "servers": []}"#,
+        )])
+        .await;
+
+        assert!(server_connectors_for(&base, None).await.is_none());
     }
 }
