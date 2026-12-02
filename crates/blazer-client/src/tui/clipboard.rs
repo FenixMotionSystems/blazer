@@ -2,6 +2,14 @@ use crate::tui::i18n::t_simple;
 use unic_langid::LanguageIdentifier;
 
 pub fn try_copy_to_clipboard(text: &str) -> bool {
+    // A test build never touches the person's clipboard: the suite has no
+    // business replacing what they copied, and a headless runner has no
+    // clipboard to reach anyway. Report success so the caller's path is the
+    // normal one; the door records the attempt (see `machine_guard`).
+    if crate::tui::machine_guard::barred() {
+        crate::tui::machine_guard::stopped(crate::tui::machine_guard::MachineExit::CopyToClipboard);
+        return true;
+    }
     #[cfg(target_os = "windows")]
     {
         if let Ok(mut clipboard) = arboard::Clipboard::new() {
@@ -101,6 +109,33 @@ mod copy_result_message_tests {
         );
     }
 
+    /// Before the barrier a Ctrl+C test wrote the person's clipboard. In a
+    /// test build both directions stop at the door and no clipboard program
+    /// runs (`Sentinels` pins that half).
+    #[test]
+    fn a_test_build_never_reaches_the_clipboard() {
+        let sentinels = crate::tui::machine_guard_tests::Sentinels::install();
+        blazer_common::machine_guard::forget_attempts();
+
+        assert!(try_copy_to_clipboard("texto de una prueba"));
+        assert_eq!(try_paste_from_clipboard(), None);
+
+        let asked = blazer_common::machine_guard::attempts();
+        assert!(
+            asked.contains(&crate::tui::machine_guard::MachineExit::CopyToClipboard),
+            "{asked:?}"
+        );
+        assert!(
+            asked.contains(&crate::tui::machine_guard::MachineExit::PasteFromClipboard),
+            "{asked:?}"
+        );
+        assert!(
+            sentinels.ran().is_empty(),
+            "no clipboard program may run: {:?}",
+            sentinels.ran()
+        );
+    }
+
     /// The bug: both strings were literals, so an English session was told
     /// «Copiado» / «No se pudo copiar».
     #[test]
@@ -114,6 +149,12 @@ mod copy_result_message_tests {
 }
 
 pub fn try_paste_from_clipboard() -> Option<String> {
+    // Same barrier as the copy: a test build reports "nothing on the
+    // clipboard" instead of reading the person's.
+    if crate::tui::machine_guard::barred() {
+        crate::tui::machine_guard::stopped(crate::tui::machine_guard::MachineExit::PasteFromClipboard);
+        return None;
+    }
     #[cfg(target_os = "windows")]
     {
         // Use Win32 API via arboard — avoids PowerShell subprocess (~300ms startup penalty)

@@ -31,8 +31,10 @@ pub fn open_external(target: &str) -> bool {
     // ChatGPT modal tests opened two real «auth.openai.com … continuar en
     // Codex» login tabs on the desktop of whoever ran the suite. Report
     // «opened» so the code under test takes its normal path.
-    if cfg!(test) {
-        let _ = target;
+    if super::machine_guard::barred() {
+        super::machine_guard::stopped(super::machine_guard::MachineExit::Open(
+            target.to_string(),
+        ));
         return true;
     }
     #[cfg(target_os = "windows")]
@@ -73,7 +75,9 @@ pub fn open_external(target: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_terminal_title;
+    use super::{clean_terminal_title, open_external};
+    use crate::tui::machine_guard::MachineExit;
+    use crate::tui::machine_guard_tests::Sentinels;
 
     #[test]
     fn terminal_titles_cannot_inject_escape_sequences() {
@@ -82,5 +86,32 @@ mod tests {
             "Build]0;owned"
         );
         assert_eq!(clean_terminal_title("\r\n\t"), "Blazer");
+    }
+
+    /// The 01-12 harm: a modal test opened real login tabs. In a test build the
+    /// request must stop at the door — recorded, reported as done, and with no
+    /// program launched (`Sentinels` proves the last part).
+    #[test]
+    fn a_test_build_never_opens_the_browser() {
+        let sentinels = Sentinels::install();
+        blazer_common::machine_guard::forget_attempts();
+        let url = "https://auth.openai.com/authorize?state=t";
+
+        assert!(open_external(url), "the caller takes its normal path");
+
+        let asked = blazer_common::machine_guard::attempts();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|exit| **exit == MachineExit::Open(url.to_string()))
+                .count(),
+            1,
+            "{asked:?}"
+        );
+        assert!(
+            sentinels.ran().is_empty(),
+            "nothing may be launched: {:?}",
+            sentinels.ran()
+        );
     }
 }

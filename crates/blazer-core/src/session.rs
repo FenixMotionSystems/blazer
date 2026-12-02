@@ -1791,12 +1791,22 @@ pub fn workspace_id_from_path(path: &Path) -> String {
 
 /// `~/.blazer/` root. `BLAZER_HOME` overrides the location entirely (tests and
 /// side-by-side isolated installs); when unset it is `<home>/.blazer`.
+///
+/// A build under test never returns the real `~/.blazer`: it gets a temp
+/// directory of its own, because the suite used to leave sub-agent files,
+/// session folders and the odd `client.toml` in the real one (15-11, 01-12).
+/// A test that wants a directory it controls still points `BLAZER_HOME` at
+/// one, which wins over the barrier. See
+/// [`blazer_common::machine_guard`].
 pub fn blazer_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("BLAZER_HOME") {
         let dir = dir.trim();
         if !dir.is_empty() {
             return PathBuf::from(dir);
         }
+    }
+    if blazer_common::machine_guard::active() {
+        return blazer_common::machine_guard::temp_blazer_dir();
     }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -4170,6 +4180,37 @@ mod locked_title_tests {
         // Empty title should be a no-op
         store.append_locked_title("  ").unwrap();
         assert!(!session_has_locked_title(dir.path(), session_id));
+    }
+}
+
+#[cfg(test)]
+mod blazer_dir_tests {
+    use super::blazer_dir;
+    use crate::test_support::{blazer_home_guard, without_blazer_home};
+
+    /// The suite wrote the real `~/.blazer` for months (sub-agent files, a
+    /// `client.toml` at 01:07). In a build under test, the root has to be a
+    /// temp directory, and the same one every time so a write is found again.
+    #[test]
+    fn a_test_build_never_points_the_blazer_dir_at_the_real_home() {
+        let (dir, again) = without_blazer_home(|| (blazer_dir(), blazer_dir()));
+        let real = dirs::home_dir()
+            .expect("a home directory")
+            .join(".blazer");
+        assert_ne!(dir, real, "the suite must not write the real ~/.blazer");
+        assert!(
+            dir.starts_with(std::env::temp_dir()),
+            "{dir:?} lives under the system temp directory"
+        );
+        assert_eq!(dir, again, "one root for the whole process");
+    }
+
+    /// A test that pins its own root still wins: the barrier is a default, not
+    /// a cage.
+    #[test]
+    fn a_pinned_blazer_home_still_wins_over_the_barrier() {
+        let guard = blazer_home_guard();
+        assert_eq!(blazer_dir(), guard.path());
     }
 }
 

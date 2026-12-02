@@ -36,6 +36,13 @@ rand.workspace = true
 # this compiles.
 rand_core = { version = "0.6", features = ["getrandom"] }
 
+[features]
+# Turns `machine_guard::active()` on for a build that is not this crate's own
+# test harness. Cargo does not pass `--test` to a dependency, so every crate
+# whose tests must stay off the person's machine asks for this feature from its
+# `[dev-dependencies]`. A normal build never enables it.
+test-barrier = []
+
 [target.'cfg(target_os = "linux")'.dependencies]
 seccompiler = { version = "0.5", features = ["json"] }
 libc = "0.2"
