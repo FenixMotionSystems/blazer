@@ -11,7 +11,6 @@ function deps(overrides: Partial<SlashDeps> = {}): SlashDeps & { calls: string[]
     setServerModel: async (m) => void calls.push(`setServerModel(${m})`),
     setServerProvider: async (p) => void calls.push(`setServerProvider(${p})`),
     setDirectModel: (m) => void calls.push(`setDirectModel(${m})`),
-    currentEffort: () => '',
     setEffort: async (v) => void calls.push(`setEffort(${v})`),
     setConnectionMode: (m) => void calls.push(`setConnectionMode(${m})`),
     sessionStatus: async () => null,
@@ -106,19 +105,13 @@ describe('runSlash', () => {
     expect(d.calls).toEqual(['setEffort(none)', 'setEffort(minimal)', 'setEffort(max)']);
   });
 
-  test('effort without argument reports the current value and changes nothing', async () => {
-    const d = deps({ currentEffort: () => 'high' });
+  test('effort without argument opens the control and changes nothing', async () => {
+    // It used to answer with the current level and the usage line. The order
+    // configures, so it opens the selector it configures (Javiju, 02-12), and
+    // opening it must never be read as «auto».
+    const d = deps();
     const r = await runSlash('/effort', d);
-    const text = (r as { text: string }).text;
-    expect(text).toContain('high');
-    expect(text).toContain('Uso: /effort');
-    expect(d.calls).toEqual([]);
-  });
-
-  test('effort without argument reports auto when no level is set', async () => {
-    const d = deps({ currentEffort: () => '' });
-    const r = await runSlash('/effort', d);
-    expect((r as { text: string }).text).toContain('auto');
+    expect(r).toEqual({ kind: 'open-model', focus: 'effort' });
     expect(d.calls).toEqual([]);
   });
 
@@ -288,16 +281,13 @@ describe('runSlash /compact', () => {
 });
 
 describe('runSlash /mode', () => {
-  test('mode reports the modes the web chat has, and changes nothing', async () => {
+  test('mode with no argument opens the settings section instead of answering', async () => {
+    // Javiju, 02-12: an order that configures opens the configuration it
+    // changes; it does not answer with a paragraph in the chat.
     const d = deps({ currentChatMode: () => 'chat' });
     const r = await runSlash('/mode', d);
-    const text = (r as { text: string }).text;
+    expect(r).toEqual({ kind: 'open-settings', section: 'permissions' });
     expect(d.calls).toEqual([]);
-    expect(text).toContain('chat');
-    for (const mode of ['chat', 'ask', 'edit', 'auto', 'plan']) expect(text).toContain(mode);
-    // The TUI's `yolo` is not one the server takes for a chat, so it is not
-    // offered here either.
-    expect(text).not.toContain('yolo');
   });
 
   test('mode sets the mode the next turn travels with', async () => {
@@ -320,10 +310,56 @@ describe('runSlash /mode', () => {
     const r = await runSlash('/mode auto', d);
     expect(d.calls).toEqual([]);
     expect((r as { text: string }).text).toContain('directo');
+    // And with no argument there is still nothing to configure: the answer says
+    // why, rather than opening a section that would not do anything.
+    const bare = await runSlash('/mode', deps({ isServerMode: () => false }));
+    expect(bare.kind).toBe('answer');
   });
 
   test('help names /mode', async () => {
     const r = await runSlash('/help', deps());
     expect((r as { text: string }).text).toContain('/mode');
+  });
+});
+
+describe('the orders that configure open the control, with no argument', () => {
+  test('/model opens the model picker on the model list', async () => {
+    const d = deps();
+    expect(await runSlash('/model', d)).toEqual({ kind: 'open-model', focus: 'model' });
+    expect(d.calls).toEqual([]);
+  });
+
+  test('/provider opens the same selector on the provider column', async () => {
+    const d = deps();
+    expect(await runSlash('/provider', d)).toEqual({ kind: 'open-model', focus: 'provider' });
+    expect(d.calls).toEqual([]);
+  });
+
+  test('/effort opens the selector with the effort menu, and writes nothing', async () => {
+    const d = deps();
+    expect(await runSlash('/effort', d)).toEqual({ kind: 'open-model', focus: 'effort' });
+    // Opening the menu must never be read as «auto»: it used to reset the level.
+    expect(d.calls).toEqual([]);
+  });
+
+  test('with an argument the same orders still apply it, and answer', async () => {
+    const d = deps();
+    const model = await runSlash('/model maybe-a-model', d);
+    const provider = await runSlash('/provider some-provider', d);
+    const effort = await runSlash('/effort high', d);
+    const mode = await runSlash('/mode ask', d);
+    expect(d.calls).toEqual([
+      'setServerModel(maybe-a-model)',
+      'setServerProvider(some-provider)',
+      'setEffort(high)',
+      'setChatMode(ask)',
+    ]);
+    for (const r of [model, provider, effort, mode]) expect(r.kind).toBe('answer');
+  });
+
+  test('direct mode answers instead of opening a selector it cannot use', async () => {
+    const direct = deps({ isServerMode: () => false });
+    expect((await runSlash('/provider', direct)).kind).toBe('answer');
+    expect((await runSlash('/effort', direct)).kind).toBe('answer');
   });
 });

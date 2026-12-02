@@ -142,7 +142,6 @@ describe('applySlashPick', () => {
 			setServerModel: async () => {},
 			setServerProvider: async () => {},
 			setDirectModel: () => {},
-			currentEffort: () => '',
 			setEffort: async () => {},
 			setConnectionMode: () => {},
 			sessionStatus: async () => null,

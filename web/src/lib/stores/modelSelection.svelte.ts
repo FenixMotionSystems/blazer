@@ -6,10 +6,18 @@ import { agentModelToApply } from '$lib/agentModel';
 import { app } from '$lib/stores/app.svelte';
 import { rememberSessionModelFor, rememberedSessionModel } from '$lib/stores/sessionModel.svelte';
 
-/** Estado compartido: el chip del cuadro abre desde fuera el modal de ModelSelector. */
-export const modelUi = $state({ modalOpen: false });
+/** Estado compartido: el chip del cuadro abre desde fuera el modal de ModelSelector.
+ *
+ * `focus` dice por qué se abre: el chip del modelo quiere la lista, `/provider`
+ * la columna de proveedores y `/effort` el menú de esfuerzo (Javiju, 02-12: una
+ * orden que configura abre el control que configura, no contesta en el chat). */
+export const modelUi = $state<{ modalOpen: boolean; focus: 'model' | 'provider' | 'effort' }>({
+  modalOpen: false,
+  focus: 'model',
+});
 
-export function openModelModal(): void {
+export function openModelModal(focus: 'model' | 'provider' | 'effort' = 'model'): void {
+  modelUi.focus = focus;
   modelUi.modalOpen = true;
 }
 
