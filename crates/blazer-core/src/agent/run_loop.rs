@@ -512,8 +512,10 @@ impl Agent {
         // each refusal; the text history is never compacted for this.
         let mut request_image_limits = self.effective_image_limits();
         let mut request_too_large_retries: u32 = 0;
-        let mut last_image_report = blazer_common::image_limits::TrimmedImages::default();
-        let mut last_request_body_bytes: u64 = 0;
+        // Both are written before anything reads them inside the loop below
+        // (the request this run builds), so they start uninitialised.
+        let mut last_image_report: blazer_common::image_limits::TrimmedImages;
+        let mut last_request_body_bytes: u64;
         let mut image_budget_notice_sent = false;
         // The weight was the text, not the images: one ordinary summary per
         // turn, and whether it actually ran (a turn whose history is already
@@ -16871,7 +16873,7 @@ mod auto_reviewer_tests {
         ]));
         let reviewer = FakeReviewer::allowing();
         let (host_tx, host_rx) = mpsc::unbounded_channel();
-        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (event_tx, event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
             .session_store_dir(ws.path().to_path_buf())
@@ -16931,7 +16933,7 @@ mod auto_reviewer_tests {
         ]));
         let reviewer = FakeReviewer::allowing();
         let (host_tx, host_rx) = mpsc::unbounded_channel();
-        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (event_tx, event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
             .session_store_dir(ws.path().to_path_buf())
@@ -17070,7 +17072,7 @@ mod auto_reviewer_tests {
         ]));
         let reviewer = FakeReviewer::blocking();
         let (host_tx, host_rx) = mpsc::unbounded_channel();
-        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (event_tx, event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
             .session_store_dir(ws.path().to_path_buf())
@@ -17137,7 +17139,7 @@ mod auto_reviewer_tests {
         ]));
         let reviewer = FakeReviewer::blocking();
         let (host_tx, host_rx) = mpsc::unbounded_channel();
-        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (event_tx, event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
             .session_store_dir(ws.path().to_path_buf())
@@ -17188,7 +17190,7 @@ mod auto_reviewer_tests {
         ]));
         let reviewer = FakeReviewer::failing();
         let (host_tx, host_rx) = mpsc::unbounded_channel();
-        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (event_tx, event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
             .session_store_dir(ws.path().to_path_buf())
@@ -17236,7 +17238,7 @@ mod auto_reviewer_tests {
         ]));
         let reviewer = FakeReviewer::sleeping();
         let (host_tx, host_rx) = mpsc::unbounded_channel();
-        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let (event_tx, event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
             .session_store_dir(ws.path().to_path_buf())
@@ -18367,7 +18369,7 @@ mod plan_children_tests {
         ]));
         let (event_tx, _event_rx) = mpsc::channel(64);
         let session_sid = format!("plan-parent-{}", uuid::Uuid::new_v4());
-        let mut parent = AgentBuilder::new()
+        let parent = AgentBuilder::new()
             .main_provider(provider)
             .session_store_dir(dir.path().to_path_buf())
             .session_id(session_sid.clone())

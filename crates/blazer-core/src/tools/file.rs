@@ -421,7 +421,6 @@ async fn scan_large_file(path: &str, offset: usize, wanted: usize) -> anyhow::Re
                 pending = true;
             }
             if newline.is_none() {
-                at = length;
                 break;
             }
             finished += 1;

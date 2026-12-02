@@ -141,9 +141,13 @@ pub struct DesktopUiArgs {
 
 /// A whole Electron window runs to thousands of nodes, most of them unnamed
 /// layout. This keeps one tree call from eating the model's context.
+#[cfg(feature = "computer-use")]
 const DESKTOP_TREE_LINES: usize = 300;
+#[cfg(feature = "computer-use")]
 const DESKTOP_WAIT_DEFAULT_SECS: u64 = 10;
+#[cfg(feature = "computer-use")]
 const DESKTOP_WAIT_MAX_SECS: u64 = 60;
+#[cfg(feature = "computer-use")]
 const DESKTOP_WAIT_INTERVAL_MS: u64 = 250;
 
 fn default_button() -> String {

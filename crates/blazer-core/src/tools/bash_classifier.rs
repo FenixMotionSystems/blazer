@@ -332,7 +332,11 @@ fn lex(input: &str) -> Vec<Tok> {
             }
         }
     }
-    flush_word!();
+    // The last word, written out instead of through `flush_word!` because the
+    // final reset of `in_word` would be a write nothing reads.
+    if in_word {
+        out.push(Tok::Word(word));
+    }
     out
 }
 

@@ -284,6 +284,10 @@ pub(super) fn extract_xml_tag(s: &str, tag: &str) -> Option<String> {
 /// the same policy the text-protocol parser applies. Dropped calls are
 /// logged; they never reach the wire tail (every wire call must get exactly
 /// one tool result back).
+///
+/// Test-only: the loop itself keeps the refused names through
+/// `filter_native_calls_detailed`, so its log names them.
+#[cfg(test)]
 pub(super) fn filter_native_calls(
     calls: &[blazer_common::llm::NativeToolCall],
     prompt_tools: &[crate::tools::ToolType],
