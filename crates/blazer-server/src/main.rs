@@ -467,7 +467,7 @@ pub struct AppState {
     /// presence of a visible tab and the sending. See [`push`].
     pub push: push::PushService,
     /// Failed logins per client address. In memory, reset by a restart.
-    pub login_limit: Arc<login_limit::LoginLimiter>,
+    pub(crate) login_limit: Arc<login_limit::LoginLimiter>,
 }
 
 #[derive(Clone, Debug)]
@@ -6629,7 +6629,7 @@ mod reopen_catchup_tests {
 
 #[cfg(test)]
 mod coder_launch_path_tests {
-    use super::{handle_client_message, ServerMessage};
+    use super::handle_client_message;
     use crate::project_root_tests::test_state_with_worktrees_dir;
     use axum::extract::ws::Message as WsMessage;
     use blazer_common::ClientMessage;
@@ -7075,7 +7075,6 @@ mod compact_order_tests {
 /// business, and both read `compute_context_window_metrics`.
 #[cfg(test)]
 mod compact_compaction_tests {
-    use super::*;
     use blazer_core::context_metrics::{compute_context_window_metrics, AUTO_PCT};
     use blazer_core::session::now_ts;
     use blazer_core::SessionEntry;

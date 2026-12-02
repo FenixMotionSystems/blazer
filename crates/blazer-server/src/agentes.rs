@@ -2527,7 +2527,6 @@ mod tests {
         assert!(v.contains(&"standalone.md".to_string()));
     }
 
-    #[test]
     /// Memory keeps subdirectories, and the source name must keep them too:
     /// `frontend/api.md` and `backend/api.md` are different notes, and a bare
     /// `api.md` for both would make re-ingesting one delete the other's rows.

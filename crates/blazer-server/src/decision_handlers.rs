@@ -48,7 +48,9 @@ impl DecisionReviewer {
         )))
     }
 
-    /// The block threshold in force (for tests and diagnostics).
+    /// The block threshold in force. Test-only: the review itself reads the
+    /// field, and nothing else asks.
+    #[cfg(test)]
     pub(crate) fn threshold(&self) -> f64 {
         self.threshold
     }

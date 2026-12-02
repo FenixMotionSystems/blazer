@@ -706,6 +706,9 @@ async fn remove_chunk_sidecars(blob: &Path) {
 /// the last reference is dropped and removing the blob fails halfway, nothing
 /// else will ever look at that file again. Returns what it removed rather than
 /// logging quietly, so the manager can say so.
+///
+/// Test-only: nothing in the server calls the sweep yet.
+#[cfg(test)]
 pub async fn sweep_orphan_assets(base_dir: &Path, project: Option<&str>) -> Result<Vec<String>> {
     let pile = project_assets_dir(base_dir, project);
     if !pile.exists() {
@@ -2317,11 +2320,13 @@ mod tests {
         );
     }
 
+    #[test]
     fn extract_preview_on_malformed_pdf_does_not_panic() {
-        // A PDF header followed by garbage: pdf-extract may Err OR panic on it.
-        // extract_preview must swallow both (catch_unwind) and report "pdf_stored"
-        // rather than unwinding out of the upload handler (which reset the
-        // connection → the instant "Failed to fetch" on datasheet uploads).
+        // A PDF header followed by garbage: the parser may Err OR panic on it.
+        // extract_preview must swallow both (the panic guard in
+        // `doc_convert::pdf`) and report "pdf_stored" rather than unwinding out
+        // of the upload handler (which reset the connection → the instant
+        // "Failed to fetch" on datasheet uploads).
         let garbage = b"%PDF-1.7\n<<<< broken \xff\xfe not a real pdf >>>>\n%%EOF";
         let (preview, status) = extract_preview(
             garbage,

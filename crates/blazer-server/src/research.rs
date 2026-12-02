@@ -13,7 +13,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::BackendManager;
-use crate::config::{Config, ResearchConfig, ToolsWebConfig};
+use crate::config::{ResearchConfig, ToolsWebConfig};
+// The tests build a whole `Config`; production only ever hands the settings a
+// `ResearchConfig`.
+#[cfg(test)]
+use crate::config::Config;
 
 /// Sweep cadence: hourly — retention is measured in hours.
 const SWEEP_INTERVAL_SECS: u64 = 3600;
@@ -310,11 +314,17 @@ pub struct ResearchSettings {
     pub max_tool_calls: usize,
     pub max_searches_per_topic: usize,
     pub snapshot_context_pct: u32,
+    /// Only the settings tests read it back; the sweep takes its hours from
+    /// the live [`ResearchConfig`] instead.
+    #[cfg(test)]
     pub retention_hours: u64,
 }
 
 impl ResearchSettings {
-    pub fn from_config(config: &Config) -> Self {
+    /// Test-only: production builds the settings from [`ResearchConfig`] and
+    /// never from a whole [`Config`].
+    #[cfg(test)]
+    pub fn from_config(config: &crate::config::Config) -> Self {
         Self::from_research(&config.research)
     }
 
@@ -327,6 +337,7 @@ impl ResearchSettings {
             max_tool_calls: research.max_tool_calls,
             max_searches_per_topic: research.max_searches_per_topic,
             snapshot_context_pct: research.snapshot_context_pct,
+            #[cfg(test)]
             retention_hours: research.retention_hours,
         }
     }
@@ -1271,7 +1282,6 @@ pub fn save_settings_store(store: &ResearchSettingsStoreFile) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toml::from_str;
 
     #[test]
     fn the_plan_checklist_is_the_cards_checklist() {
