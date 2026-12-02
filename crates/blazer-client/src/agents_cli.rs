@@ -124,6 +124,16 @@ pub async fn run_cli(command: AgentsCommand) -> Result<i32> {
             one_ack(&paths, Request::Send { name, message }).await
         }
         AgentsCommand::Stop { name } => one_ack(&paths, Request::Stop { name }).await,
+        AgentsCommand::Rename { name, new_name } => {
+            match host::request(&paths, &Request::Rename { name, new_name }).await? {
+                Response::Renamed { name } => {
+                    println!("el agente ahora se llama «{name}»");
+                    Ok(0)
+                }
+                Response::Error { message, .. } => Err(anyhow!(message)),
+                other => Err(anyhow!("respuesta inesperada: {other:?}")),
+            }
+        }
     }
 }
 
