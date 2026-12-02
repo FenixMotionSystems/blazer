@@ -127,6 +127,19 @@ const MISTRAL_MODELS = [
   'voxtral-mini-transcribe-2507',
 ];
 
+// Un catálogo mixto como el que sirve un proveedor de verdad: chat junto a
+// embeddings, voz, reconocimiento del habla y rerankers.
+const MIXED_MODELS = [
+  'mimo-v2.6-flash',
+  'mimo-v2.5-pro',
+  'mimo-v2.5-asr',
+  'mimo-v2.5-tts',
+  'cohere-rerank-v3.5',
+  'jina-reranker-v2',
+  'bge-reranker-v2-m3',
+  'text-embedding-3-large',
+];
+
 describe('qué modelos pueden charlar', () => {
   test('el nombre delata a los que no, cuando nadie más lo dice', () => {
     const kindOf = (model: string) => buildRow({ id: 'mistral' }, model).kind;
@@ -135,6 +148,13 @@ describe('qué modelos pueden charlar', () => {
     expect(kindOf('mistral-moderation-latest')).toBe('moderation');
     expect(kindOf('voxtral-mini-tts-2603')).toBe('speech');
     expect(kindOf('voxtral-mini-transcribe-2507')).toBe('transcription');
+  });
+
+  test('un catálogo mixto: los que no charlan no llegan a la lista, y ninguno de chat se pierde', () => {
+    const rows = MIXED_MODELS.map((model) => buildRow({ id: 'mixto' }, model));
+    expect(chatModelRows(rows).map((row) => row.id)).toEqual(['mimo-v2.6-flash', 'mimo-v2.5-pro']);
+    // «Mostrar todos» los devuelve: el filtro no borra nada, solo elige.
+    expect(visibleModelRows(rows, true).map((row) => row.id)).toEqual(MIXED_MODELS);
   });
 
   test('un modelo de chat lo es por defecto: el nombre no basta para esconderlo', () => {

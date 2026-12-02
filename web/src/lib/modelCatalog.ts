@@ -47,9 +47,9 @@ export interface ModelRow {
 /**
  * What a listed model is, as far as picking the model for a chat goes. The
  * server's `ModelKind` (`chat`, `image`, `video`, `speech`, `embedding`) is the
- * base; OCR, moderation and transcription are split out because they are what
- * the picker must hide and the catalogue files them as `chat` (text in, text
- * out), so a non-chat kind from the server would not catch them.
+ * base; OCR, moderation, transcription and rerankers are split out because they
+ * are what the picker must hide and the catalogue files them as `chat` (text
+ * in, text out), so a non-chat kind from the server would not catch them.
  */
 export type ListedKind =
   | 'chat'
@@ -59,7 +59,8 @@ export type ListedKind =
   | 'embedding'
   | 'ocr'
   | 'moderation'
-  | 'transcription';
+  | 'transcription'
+  | 'rerank';
 
 /** The kinds the server can name. Everything else falls to the name. */
 const DECLARED_NON_CHAT: readonly string[] = ['image', 'video', 'speech', 'embedding'];
@@ -75,10 +76,14 @@ const DECLARED_NON_CHAT: readonly string[] = ['image', 'video', 'speech', 'embed
  */
 const NON_CHAT_TOKENS: ReadonlyArray<readonly [ListedKind, readonly string[]]> = [
   ['embedding', ['embed', 'embedding', 'bge', 'gte', 'voyage', 'e5']],
+  // `rerank` cubre `reranker`: el prefijo también vale.
+  ['rerank', ['rerank']],
   ['ocr', ['ocr']],
   ['moderation', ['moderation']],
   ['speech', ['tts', 'playht', 'speech']],
-  ['transcription', ['transcribe', 'transcription', 'whisper', 'stt']],
+  // `asr` es como firman el reconocimiento del habla varios proveedores
+  // (Xiaomi, por ejemplo); la familia de OpenAI dice `whisper`/`transcribe`.
+  ['transcription', ['transcribe', 'transcription', 'whisper', 'stt', 'asr']],
   ['image', ['dalle', 'sdxl', 'flux', 'imagen', 'seedream']],
   ['video', ['sora', 'veo', 'kling', 'runway', 'seedance', 'hailuo']],
 ];
