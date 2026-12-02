@@ -2979,8 +2979,13 @@ impl Agent {
                         }
                     }
 
-                    let requires_approval =
-                        self.tool_requires_approval(&tool_type) || doom_loop_detected;
+                    // What the server says about the tool this `mcp_call`
+                    // names, resolved once: the mode and the person's rules
+                    // are applied to what the call really is.
+                    let mcp_kind = self.mcp_call_kind(&tool_type, &call.arguments);
+                    let requires_approval = !self
+                        .allows_tool_without_host_approval_with(&tool_type, mcp_kind)
+                        || doom_loop_detected;
                     let mut approval_origin = if requires_approval {
                         "pending_user_approval".to_string()
                     } else {
@@ -3159,11 +3164,16 @@ impl Agent {
                     let critical_bash = bash_level == Some(crate::tools::RiskLevel::Critical);
                     let by_mode = risk_decision
                         .map(|decision| decision != crate::tools::Decision::Pass)
-                        .unwrap_or_else(|| self.tool_requires_approval(&tool_type));
+                        .unwrap_or_else(|| {
+                            !self.allows_tool_without_host_approval_with(&tool_type, mcp_kind)
+                        });
+                    let mcp_always_asks = mcp_kind == super::McpCallKind::AlwaysAsk;
                     let requires_approval = super::approval_with_rules(
                         by_mode,
                         &rule_verdict,
-                        super::always_requires_approval(&tool_type) || critical_bash,
+                        super::always_requires_approval(&tool_type)
+                            || critical_bash
+                            || mcp_always_asks,
                     ) || doom_loop_detected;
                     let rule_asks = matches!(
                         rule_verdict,
@@ -3184,6 +3194,7 @@ impl Agent {
                     // tools through unseen. Anything that genuinely needs a
                     // human is refused and sent back to the parent instead.
                     let needs_human = super::always_requires_approval(&tool_type)
+                        || mcp_always_asks
                         || risk_decision
                             .is_some_and(|decision| decision != crate::tools::Decision::Pass)
                             && !matches!(

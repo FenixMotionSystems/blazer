@@ -10,7 +10,7 @@ use crate::transport::PermanentConnectError;
 use crate::types::McpServerConfig;
 use async_trait::async_trait;
 use blazer_core::agent::McpToolExecutor;
-use blazer_core::tools::search::McpToolEntry;
+use blazer_core::tools::search::{McpToolAnnotations, McpToolEntry};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -624,6 +624,7 @@ impl McpToolExecutor for McpConnectionManager {
             };
             for tool in &client.tools {
                 let what = tool.description.as_deref().unwrap_or(&tool.name);
+                let hints = tool.annotations.unwrap_or_default();
                 entries.push(McpToolEntry {
                     server_name: server_name.clone(),
                     tool_name: tool.name.clone(),
@@ -631,6 +632,12 @@ impl McpToolExecutor for McpConnectionManager {
                     // Whole, as the server declared it: `tool_search` decides
                     // what to cut, and only in its one-line listing.
                     input_schema: tool.input_schema.clone(),
+                    annotations: McpToolAnnotations {
+                        read_only: hints.read_only_hint,
+                        destructive: hints.destructive_hint,
+                        always_ask: client.always_ask.iter().any(|name| *name == tool.name),
+                        hints_accepted: server.config.trust_read_only_hints,
+                    },
                 });
             }
         }
@@ -676,6 +683,7 @@ mod tests {
                         url: None,
                         server_type: "stdio".to_string(),
                         tool_timeout_secs: None,
+                        trust_read_only_hints: false,
                     },
                 )
             })

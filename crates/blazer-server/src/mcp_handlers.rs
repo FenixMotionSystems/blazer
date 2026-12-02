@@ -300,6 +300,10 @@ fn config_from_request(
         headers,
         bearer_token_env,
         tool_timeout_secs: previous.and_then(|server| server.tool_timeout_secs),
+        // The person's acceptance of the server's read-only hints is kept when
+        // the form saves the entry again; this form does not ask about it.
+        trust_read_only_hints: previous
+            .is_some_and(|server| server.trust_read_only_hints),
     })
 }
 
@@ -830,6 +834,7 @@ mod tests {
             )]),
             bearer_token_env: Some("BLAZER_TEST_KEY".to_string()),
             tool_timeout_secs: Some(1800),
+            trust_read_only_hints: false,
         };
         let request = McpConfigUpsertRequest {
             url: Some("https://mcp.example.com/mcp".to_string()),
