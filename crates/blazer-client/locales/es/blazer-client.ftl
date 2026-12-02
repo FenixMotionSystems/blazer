@@ -1247,13 +1247,15 @@ mcp-prompts-empty = No hay prompts MCP disponibles.
 mcp-prompts-available = MCP prompts disponibles: { $count }
 mcp-prompt-no-arguments = sin argumentos
 mcp-overview-fetch-error = No se pudo leer MCP del server: { $error }
-mcp-help-text = Sintaxis MCP:\n/mcp\n/mcp registry\n/mcp file\n/mcp reload\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp remove <name>\n/mcp connect <server>\n/mcp disconnect <server>\n/mcp restart <server>\n/mcp resources [server]\n/mcp prompts [server]\nDe momento solo funcionan los MCP por stdio.
+mcp-help-text = Sintaxis MCP:\n/mcp\n/mcp registry\n/mcp file\n/mcp reload\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp connect <server>\n/mcp disconnect <server>\n/mcp restart <server>\n/mcp resources [server]\n/mcp prompts [server]
 mcp-config-path-info = Config MCP del server: { $path }\n\nSintaxis rápida:\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp reload
 mcp-config-path-error = No se pudo resolver la ruta de config MCP: { $error }
 mcp-reload-error = No se pudo recargar la config MCP: { $error }
 mcp-save-error = No se pudo guardar el MCP '{ $name }': { $error }
 mcp-usage-add-stdio = Usa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]
-mcp-usage-add-generic = Usa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]. De momento solo funcionan los MCP por stdio.
+mcp-usage-add-generic = Usa /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...] o /mcp add http <name> <url>
+mcp-usage-add-remote = Usa /mcp add { $transport } <name> <url>
+mcp-url-not-http = La URL tiene que empezar por http:// o https://.
 mcp-usage-remove = Usa /mcp remove <name>
 mcp-remove-request-error = No se pudo eliminar el MCP '{ $name }': { $error }
 mcp-usage-connect = Usa /mcp connect <server>
