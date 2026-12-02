@@ -58,7 +58,10 @@ fn scope_dir_in(
         other => match other.strip_prefix("project:") {
             Some(slug) if crate::sync::is_safe_slug(slug) => {
                 let projects = base_dir.join("projects");
-                Ok(crate::agentes::resolve_project_memory_dir_in(&projects, slug))
+                // A marker that cannot be read is an error here too: the panel
+                // must not show (and then write to) a folder nobody chose.
+                crate::agentes::resolve_project_memory_dir_in(&projects, slug)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
             }
             _ => Err(StatusCode::NOT_FOUND),
         },
