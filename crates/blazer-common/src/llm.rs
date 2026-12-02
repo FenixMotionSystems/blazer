@@ -5085,6 +5085,14 @@ mod openai_compat_tests {
     /// catalog, the same way the server does.
     #[test]
     fn load_direct_provider_catalog_fills_primalabs_models_from_their_origins() {
+        // The refreshed models.dev cache lives in `$HOME/.blazer/models.json`,
+        // and the catalogue reads it too. Once that cache lists a `primalabs`
+        // provider of its own, the id counts as models.dev-described and the
+        // origin fill this test checks is skipped, so the answer depended on
+        // whose machine ran it. A home of its own leaves only the baked
+        // snapshot (which carries the xiaomi origin) and this providers file.
+        // Same lock and guard as the other tests that redirect HOME.
+        let _home_lock = crate::env::test_env::home_lock();
         let dir = std::env::temp_dir().join(format!(
             "blazer-catalog-test-primalabs-{}-{}",
             std::process::id(),
@@ -5093,6 +5101,7 @@ mod openai_compat_tests {
                 .unwrap()
                 .as_nanos()
         ));
+        let _home = crate::env::test_env::HomeGuard::with_home(&dir);
         let blazer_dir = dir.join(".blazer");
         std::fs::create_dir_all(&blazer_dir).unwrap();
         std::fs::write(
