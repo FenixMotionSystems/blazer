@@ -105,6 +105,11 @@ struct ServerState {
     config: McpServerConfig,
     status: McpServerStatus,
     client: Option<Arc<McpClient>>,
+    /// The connector's card, as the last handshake carried it. Kept here, and
+    /// not only inside the client, because that is where the rest of the
+    /// server's state is read from: a screen asking "what does this connector
+    /// ask of me" asks the manager.
+    card: Option<crate::card::ConnectorCard>,
 }
 
 struct Inner {
@@ -176,10 +181,12 @@ impl Inner {
     /// Puts a fresh connection in place and starts watching it.
     fn install(self: &Arc<Self>, name: &str, client: McpClient) -> usize {
         let tool_count = client.tools.len();
+        let card = client.card.clone();
         let client = Arc::new(client);
         if let Some(server) = lock(&self.servers).get_mut(name) {
             server.client = Some(Arc::clone(&client));
             server.status = McpServerStatus::Connected { tool_count };
+            server.card = card;
         }
         self.watch_for_death(name, &client);
         tool_count
@@ -223,6 +230,7 @@ impl Inner {
                 return;
             }
             server.client = None;
+            server.card = None;
             server.status = McpServerStatus::Disconnected {
                 last_error: Some(error.clone()),
             };
@@ -391,6 +399,7 @@ impl McpConnectionManager {
             config,
             status: McpServerStatus::Disconnected { last_error: None },
             client: None,
+            card: None,
         }
     }
 
@@ -608,6 +617,24 @@ impl McpConnectionManager {
     }
 
     /// Return the `McpClient` for a connected server, or `None` if disconnected.
+    /// The card the last handshake of `name` carried, read and validated;
+    /// `None` when that server never connected, carries no card, or carries one
+    /// that could not be read at all.
+    pub fn card_of(&self, name: &str) -> Option<crate::card::ConnectorCard> {
+        lock(&self.inner.servers)
+            .get(name)
+            .and_then(|s| s.card.clone())
+    }
+
+    /// Every card the manager knows about, by server name, for a screen that
+    /// lists what the connectors ask of the person.
+    pub fn cards(&self) -> HashMap<String, crate::card::ConnectorCard> {
+        lock(&self.inner.servers)
+            .iter()
+            .filter_map(|(name, state)| state.card.clone().map(|card| (name.clone(), card)))
+            .collect()
+    }
+
     pub fn client(&self, name: &str) -> Option<Arc<McpClient>> {
         lock(&self.inner.servers)
             .get(name)
