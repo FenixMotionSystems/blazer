@@ -749,6 +749,9 @@ pub(super) async fn handle_modal_enter(&mut self, key: crossterm::event::KeyEven
         if self.handle_task_models_key(key) {
             return true;
         }
+        if self.confirm_remote_prompt() {
+            return true;
+        }
         if let Some(AppModal::ImagePreview(ref path)) = self.modal.clone() {
             open_image_externally(path);
             return true;
@@ -1824,6 +1827,9 @@ where
                                             // leaves the picker open.
                                         } else if app.cancel_rewind_picker() {
                                             // Revert picker handled Esc (back out of confirm or close)
+                                        } else if app.cancel_remote_prompt() {
+                                            // The remote control's question closed; the
+                                            // orders it stands for still answer it.
                                         } else if app.cancel_tools_modal() {
                                         } else if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
                                             let tool_id = m.tool_id.clone();
@@ -2233,6 +2239,14 @@ where
                                             Some(AppModal::RewindPicker(m)) if m.confirming.is_some()
                                         );
                                         if in_rewind_scope {
+                                            continue;
+                                        }
+                                        // The remote control's question is a list: a
+                                        // stray key must not leak into the composer behind it.
+                                        if matches!(
+                                            app.modal.as_ref(),
+                                            Some(AppModal::RemotePrompt(_))
+                                        ) {
                                             continue;
                                         }
                                         if app.update_model_picker_filter(Some(c), false) {
@@ -2978,6 +2992,8 @@ where
                                     } else if app.move_theme_picker_selection(-1) {
                                         continue;
                                     } else if app.move_rewind_picker_selection(-1) {
+                                        continue;
+                                    } else if app.move_remote_prompt(-1) {
                                         continue;
                                     } else if app.move_tools_selection(-1) {
                                         continue;

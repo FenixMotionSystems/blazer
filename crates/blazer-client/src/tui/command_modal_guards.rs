@@ -241,6 +241,24 @@ async fn new_with_the_rewind_picker_open_is_never_sent_as_text() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn new_with_the_remote_prompt_open_is_never_sent_as_text() {
+    let mut app = app_with_composer_new();
+    // The remote control's question: the arrows walk it, Enter answers it.
+    app.modal = Some(AppModal::RemotePrompt(
+        crate::tui::app_remote::RemotePromptModal {
+            title: "Tomar la sesión".into(),
+            question: "¿Sí?".into(),
+            choices: vec![
+                crate::tui::app_remote::RemotePromptChoice::TakeYes,
+                crate::tui::app_remote::RemotePromptChoice::TakeNo,
+            ],
+            selected: 1,
+        },
+    ));
+    enter_never_sends_new_as_text(&mut app, "RemotePrompt").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn new_with_the_tools_modal_open_is_never_sent_as_text() {
     let mut app = app_with_composer_new();
     app.modal = Some(AppModal::Tools(ToolsModal { selected: 0 }));
