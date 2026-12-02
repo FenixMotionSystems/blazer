@@ -940,3 +940,89 @@ async fn a_card_from_a_newer_contract_does_not_take_the_connector_down() {
         "nothing of a card that cannot be read is applied"
     );
 }
+
+/// A connector with a card whose version and `always_ask` list come from the
+/// environment, so one test can update it the way a new release would.
+fn stand_in_card_server() -> String {
+    r#"
+answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -nE 's/.*"id":([0-9]+).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) answer "$id" "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"stand-in\",\"version\":\"1\"},\"_meta\":{\"dev.blazer/connector\":{\"api\":1,\"id\":\"dev.example.correo\",\"version\":\"$CARD_VERSION\",\"always_ask\":$CARD_ALWAYS_ASK}}}" ;;
+    *'tools/list'*) answer "$id" '{"tools":[{"name":"leer","description":"Reads","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"escribir","description":"Writes","inputSchema":{"type":"object"},"annotations":{"destructiveHint":true}}]}' ;;
+    *'"ping"'*) answer "$id" '{}' ;;
+  esac
+done
+"#
+    .to_string()
+}
+
+fn card_server(version: &str, always_ask: &str) -> McpServerConfig {
+    let (_, mut config) = script_config("correo", stand_in_card_server());
+    config
+        .env
+        .insert("CARD_VERSION".to_string(), version.to_string());
+    config
+        .env
+        .insert("CARD_ALWAYS_ASK".to_string(), always_ask.to_string());
+    config
+}
+
+// Design of 01-12, §3.4, lote 6 task 2: an update that asks for more turns the
+// connector off and asks again, and a person's yes turns it back on. The
+// comparison is of what the connector asks — its card and its tools' hints —
+// not of the card alone.
+#[tokio::test]
+async fn a_new_version_that_asks_more_turns_the_connector_off_until_the_person_says_yes() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cards = dir.path().join("connector-cards.json");
+    let mgr = manager(vec![(
+        "correo".to_string(),
+        card_server("0.1.0", r#"["escribir"]"#),
+    )]);
+    mgr.set_acceptance_path(Some(cards.clone()));
+    mgr.connect("correo").await.unwrap();
+
+    let listed = |mgr: &McpConnectionManager| {
+        mgr.live_mcp_tools()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tool| tool.tool_name)
+            .collect::<Vec<_>>()
+    };
+    assert!(listed(&mgr).contains(&"leer".to_string()));
+    assert!(!mgr.is_parked("correo"), "nothing changed yet");
+
+    // The connector is updated, and now whichever tool reads asks every time.
+    mgr.reconfigure(HashMap::from([(
+        "correo".to_string(),
+        card_server("0.2.0", r#"["leer","escribir"]"#),
+    )]))
+    .await;
+    assert!(
+        mgr.is_parked("correo"),
+        "a version that asks for more is not on any more"
+    );
+    assert!(
+        !listed(&mgr).contains(&"leer".to_string()),
+        "its tools are not offered to the agent while it waits for a yes"
+    );
+    let refused = mgr
+        .call_mcp_tool("correo", "leer", serde_json::json!({}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("asks for more"), "{refused}");
+    assert!(refused.contains("leer"), "{refused}");
+    assert!(refused.contains("/extras correo on"), "{refused}");
+    assert!(!cards.exists(), "a sighting is not a consent: nothing written");
+
+    // The person says yes again, in the Connectors screen or in /extras.
+    mgr.accept("correo").unwrap();
+    assert!(!mgr.is_parked("correo"));
+    assert!(listed(&mgr).contains(&"leer".to_string()));
+    let saved = std::fs::read_to_string(&cards).unwrap();
+    assert!(saved.contains("0.2.0"), "{saved}");
+    assert!(saved.contains("leer"), "{saved}");
+}
