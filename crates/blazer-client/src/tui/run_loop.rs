@@ -1192,6 +1192,12 @@ where
         if app.poll_probe_inbox() {
             needs_redraw = true;
         }
+        // In server mode, the watch that says whether the server is still
+        // there: it cuts the turn the deploy killed and asks the restarted
+        // server again for what it keeps in memory.
+        if app.poll_server_link() {
+            needs_redraw = true;
+        }
         if app.poll_models_inbox() {
             needs_redraw = true;
         }

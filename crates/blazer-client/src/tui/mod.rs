@@ -156,6 +156,7 @@ mod app_rewind_picker;
 mod app_scroll;
 mod app_server_backend;
 mod app_server_access;
+mod app_server_link;
 mod app_session_meta;
 mod app_session_model;
 mod app_session_owner;
@@ -640,6 +641,13 @@ pub struct App {
     // Cached sync folder listing (fetched on server-mode startup)
     sync_folders: Vec<blazer_common::session_sync::SyncFolder>,
 
+    /// Whether `blazer-server` is answering, in server mode. Held here so the
+    /// bar can read it on every frame and the turn that died with the relay
+    /// can be cut — see `app_server_link`.
+    server_link: Option<crate::server_link::ServerLink>,
+    /// One notice per outage, however many messages are typed into it.
+    server_hold_announced: bool,
+
     // Shared-memory index entries fetched from the server's /api/memory
 
     // Approval panel navigation (0=Allow once, 1=Allow session, 2=Deny)
@@ -973,6 +981,8 @@ impl Default for App {
             server_backend_state: None,
             server_backend_fetched_at: None,
             sync_folders: Vec::new(),
+            server_link: None,
+            server_hold_announced: false,
             shared_memory_entries: Vec::new(),
             approval_selected: 0,
             deny_input: None,
@@ -1847,6 +1857,17 @@ impl App {
                 CommandPriority::Normal,
                 self.active_session_id.as_deref(),
             );
+            return;
+        }
+
+        // The relay is gone: in server mode the server is the only way to the
+        // model, and after a deploy it is restarting. A POST into the socket it
+        // left behind does not even fail — behind a front it stops answering —
+        // so sending here is how a message ends up waiting behind a turn that
+        // hangs for an hour (02-12). Hold it in the queue the loop drains, say
+        // so once, and let it go out on its own when the server is back.
+        if let Some(retry_in) = self.server_restart_wait() {
+            self.hold_turn_for_server_restart(user_input, pending_images, retry_in);
             return;
         }
 
