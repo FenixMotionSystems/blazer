@@ -2379,7 +2379,12 @@ impl Default for ProviderConfig {
 /// Nothing is lost by managing it: blazer has a first-class temperature
 /// (`ProviderConfig`/`ChatInput`), so every other client already sets the key
 /// and rule (b) was skipping the raw one regardless.
-const MANAGED_BODY_KEYS: [&str; 8] = [
+///
+/// `stream_options` likewise: the Chat Completions client sets it itself, and
+/// the Responses endpoint (ChatGPT subscription) rejects the key outright. A
+/// TUI in server mode relays a chat body that carries it, so without this
+/// entry every relayed turn to a Responses provider was a 400.
+const MANAGED_BODY_KEYS: [&str; 9] = [
     "reasoning",
     "reasoning_effort",
     "thinking",
@@ -2388,6 +2393,7 @@ const MANAGED_BODY_KEYS: [&str; 8] = [
     "cache_control",
     "chat_template_kwargs",
     "temperature",
+    "stream_options",
 ];
 
 /// Merge raw passthrough params into a request body, guarded so explicit
@@ -8600,6 +8606,24 @@ mod native_tool_tests {
             );
         }
         assert_eq!(body["unrelated"], "kept");
+    }
+
+    #[test]
+    fn a_relayed_stream_options_never_reaches_the_responses_endpoint() {
+        // A TUI in server mode sends a Chat Completions body with
+        // `stream_options.include_usage`; the relay hands its raw keys on as
+        // extra_body. The Responses endpoint (the ChatGPT subscription) does
+        // not know the key and answered every turn with a 400. The chat path
+        // sets the key itself, so passthrough never needs to.
+        let mut body = serde_json::json!({"model": "m", "input": [], "stream": true});
+        merge_extra_body(
+            &mut body,
+            Some(&serde_json::json!({"stream_options": {"include_usage": true}})),
+        );
+        assert!(
+            body.get("stream_options").is_none(),
+            "stream_options is managed by blazer and must not pass through"
+        );
     }
 
     #[test]
