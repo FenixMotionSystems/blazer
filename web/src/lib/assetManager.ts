@@ -171,11 +171,6 @@ export function chatRowName(group: ChatAssetGroup, untitled: string): string {
   return group.title.trim() || untitled;
 }
 
-/** Which side made an item. The web says it in words; this is the stable key. */
-export function describeAssetOrigin(origin: ChatAssetItem['origin']): 'generated' | 'uploaded' {
-  return origin === 'model' ? 'generated' : 'uploaded';
-}
-
 /** What a project row says under its name. */
 export function describeProject(summary: ProjectAssetSummary): string {
   const parts: string[] = [];

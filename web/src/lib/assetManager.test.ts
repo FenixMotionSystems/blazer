@@ -3,7 +3,6 @@ import {
   assetSessionLabel,
   buildAssetRows,
   chatRowName,
-  describeAssetOrigin,
   describeDeleteImpact,
   describeProject,
   formatSize,
@@ -198,7 +197,5 @@ describe('chats without a project', () => {
     const row = rows[0];
     if (row.type !== 'chat') throw new Error('not a chat row');
     expect(row.chat.items.map((item) => item.origin)).toEqual(['user', 'model']);
-    expect(describeAssetOrigin('model')).toBe('generated');
-    expect(describeAssetOrigin('user')).toBe('uploaded');
   });
 });
