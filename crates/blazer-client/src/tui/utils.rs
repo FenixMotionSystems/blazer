@@ -107,6 +107,7 @@ pub enum SyncCommand {
     Matrix,
     Lang,
     Remote,
+    Take,
     Deck,
 }
 
@@ -697,6 +698,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Remote),
+    },
+    CommandSpec {
+        // Taking a session over — between two windows of this machine or
+        // between two computers — belongs to the session, not to remote
+        // control (Javiju, 02-12): it is `/session take`, and `/take` is its
+        // shortcut the way `/fork` is `/session fork`'s. `/remote take` still
+        // reaches this row and says where the order moved to.
+        name: "take",
+        short: "take",
+        aliases: &[],
+        desc: "cmddesc-take",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Take),
     },
 ];
 
@@ -1812,6 +1828,7 @@ mod command_wiring_tests {
                             | SyncCommand::Matrix
                             | SyncCommand::Lang
                             | SyncCommand::Remote
+                            | SyncCommand::Take
                             | SyncCommand::Deck
                     ));
                 }

@@ -52,6 +52,7 @@ pub const FAMILIES: &[CommandFamily] = &[
             sub("clear", "clear"),
             sub("rewind", "rewind"),
             sub("fork", "fork"),
+            sub("take", "take"),
         ],
     },
     CommandFamily {
@@ -353,6 +354,25 @@ mod tests {
         assert_eq!(
             normalize_command_line("/provider key sk-123"),
             CommandLine::Row("/key sk-123".to_string())
+        );
+    }
+
+    /// Taking a session over is the session's order (Javiju, 02-12): it is
+    /// spelled `/session take`, and `/take` is its shortcut like `/fork` is
+    /// `/session fork`'s.
+    #[test]
+    fn taking_a_session_is_a_session_order() {
+        assert_eq!(
+            normalize_command_line("/session take"),
+            CommandLine::Row("/take".to_string())
+        );
+        assert_eq!(
+            normalize_command_line("/session take yes"),
+            CommandLine::Row("/take yes".to_string())
+        );
+        assert_eq!(
+            normalize_command_line("/take"),
+            CommandLine::Passthrough("/take".to_string())
         );
     }
 

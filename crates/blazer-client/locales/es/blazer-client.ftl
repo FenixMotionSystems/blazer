@@ -907,6 +907,7 @@ cmd-lang-current = Current language: { $lang }. Usage: /lang en | /lang es
 
 # ── Control remoto (/remote) ─────────────────────────────────────────────────
 cmddesc-remote = Control remoto desde la web: /remote live | off | all | all off
+cmddesc-take = Tomar esta sesión para esta ventana o este equipo (/session take)
 cmd-remote-status-off = Remoto: apagado. «/remote live» ofrece esta sesión; «/remote all» ofrece todas.
 cmd-remote-status-live = Remoto: esta sesión está en vivo.
 cmd-remote-status-kept = Remoto: con copia. Esta sesión se guarda en el servidor al acabar cada turno.
@@ -926,7 +927,9 @@ cmd-remote-no-session = No hay ninguna sesión abierta.
 cmd-remote-not-owner = Esta sesión la tiene otra ventana: aquí solo se puede mirar.
 cmd-remote-now-kept = Remoto: con copia. La sesión ya sale en la web, y su copia se guarda al acabar cada turno.
 cmd-remote-copy-refused = Copia no subida: { $reason }. Se deja de subir esta sesión.
-cmd-remote-usage = Uso: /remote [live | keep | off | all | all off | take | folder | archive | delete]
+cmd-remote-usage = Uso: /remote [live | keep | off | all | all off | folder | archive | delete]
+cmd-remote-take-moved = Tomar una sesión es cosa de la sesión: ahora es «/session take». Esto sigue funcionando.
+remote-take-usage = Uso: /session take  (el «sí» que confirma es /session take yes)
 remote-released = Esta sesión la ha tomado otro equipo. Aquí queda en solo lectura; lo que había está subido.
 remote-lost-ownership = Esta sesión la lleva ahora { $machine }: aquí solo puedes leerla. Lo que no llegó a subirse sigue en este PC: `/session fork` lo guarda como sesión nueva, sin mezclarlo con la otra.
 remote-copy-opened = Copia de { $machine } traída (última subida: { $uploaded }). Abierta en solo lectura: `/remote take` para seguir aquí.
@@ -939,8 +942,8 @@ remote-copy-folder-missing = Esa carpeta no existe en este PC: { $folder }. No s
 remote-copy-nothing-pending = No hay ninguna copia esperando carpeta.
 remote-copy-open-failed = No se pudo abrir la copia: { $error }
 remote-take-taken = Sesión tomada: sigue aquí desde el número de dueño { $epoch }.
-remote-take-away = { $machine } no está conectada. Lo último que subió es de { $uploaded }. Si tenía trabajo sin subir, se quedará allí aparte. Para seguir aquí: `/remote take yes`.
-remote-take-away-no-date = { $machine } no está conectada y no consta la hora de su última subida. Para seguir aquí: `/remote take yes`.
+remote-take-away = { $machine } no está conectada. Lo último que subió es de { $uploaded }. Si tenía trabajo sin subir, se quedará allí aparte. Para seguir aquí: `/session take yes`.
+remote-take-away-no-date = { $machine } no está conectada y no consta la hora de su última subida. Para seguir aquí: `/session take yes`.
 remote-take-no-answer = { $machine } no ha soltado la sesión a tiempo. Si está trabajando, espera a que acabe y vuelve a pedirla.
 remote-take-busy = Otro equipo ya está pidiendo esta sesión.
 remote-take-waiting = Tomando la sesión de { $machine }… esperando al servidor.
@@ -1302,7 +1305,11 @@ help-cmd-session-detail =
     `/session rewind` (también `/rewind`, `/revert` y `/rv`) vuelve a un mensaje:
     corta la conversación ahí y, si quieres, devuelve también los archivos;
     `/session fork [nombre]` (también `/fork`) copia la sesión en otra nueva y
-    deja esta intacta.
+    deja esta intacta;
+    `/session take [yes]` (también `/take`) toma esta sesión para esta ventana o
+    este equipo: entre dos ventanas del mismo PC pide el traspaso a la otra, y
+    de una copia de otro equipo se trae lo que subió. `/session take yes` es la
+    respuesta cuando el otro equipo no está conectado y nadie puede contestar.
     Una `/session` sola enseña esta lista y no manda nada al modelo.
 
 help-cmd-sessions-title = /sessions, /ls
@@ -1390,6 +1397,10 @@ help-cmd-fork-title = /fork
 help-cmd-fork-summary = Copiar esta sesión en otra nueva, dejando esta intacta.
 help-cmd-fork-detail = Crea una sesión nueva con un id nuevo y copia en ella el historial, el título y los ajustes (modelo, proveedor, modo, pensamiento) de la que tienes delante, y la abre. La original se queda como está, en la lista de sesiones. Con `/fork <nombre>` la copia nace con ese título, fijado para que el titulado automático no lo pise. No es `/rewind`: el punto de partida es el final de ahora, no un mensaje anterior.
 
+help-cmd-take-title = /session take, /take
+help-cmd-take-summary = Tomar esta sesión para esta ventana o este equipo.
+help-cmd-take-detail = El traspaso de una sesión es cosa de la sesión, no del control remoto: se pide con `/session take` (o `/take`). Entre dos ventanas del mismo PC, la otra suelta la sesión y esta pasa a escribirla; entre dos equipos, el servidor pide a la dueña que suelte y suba lo último que tenía, y esta se trae esa copia. Si la dueña no está conectada no hay a quién preguntar: el primer `/session take` dice quién la tiene y desde cuándo, y `/session take yes` la toma con lo último que subió (si le quedaba trabajo sin subir, se queda allí aparte). Solo la dueña puede ofrecer una sesión en remoto; pedir el traspaso lo puede hacer cualquiera que vea la copia.
+
 help-cmd-tools-title = /tools
 help-cmd-tools-summary = Los interruptores de herramientas, en un panel.
 help-cmd-tools-detail =
@@ -1430,7 +1441,7 @@ help-cmd-lang-summary = Cambiar idioma entre español e inglés.
 help-cmd-lang-detail = Cambia el idioma de la interfaz. Usa /lang en para inglés o /lang es para español.
 help-cmd-remote-title = /remote, /rem
 help-cmd-remote-summary = Seguir esta sesión desde la web, sin mover el trabajo del PC.
-help-cmd-remote-detail = /remote (o /remote live) ofrece esta sesión mientras la TUI esté abierta: la web la ve, y desde ella puedes escribir, aprobar permisos, responder y parar. /remote off deja de ofrecerla. /remote all ofrece todas las sesiones y las que abras, y se guarda en la configuración; /remote all off lo quita. «/remote keep» hace lo mismo y además guarda una copia de la sesión en el servidor al acabar cada turno, junto a las demás sesiones; al cerrar la TUI se queda ahí, en gris, y se puede leer.
+help-cmd-remote-detail = /remote (o /remote live) ofrece esta sesión mientras la TUI esté abierta: la web la ve, y desde ella puedes escribir, aprobar permisos, responder y parar. /remote off deja de ofrecerla. /remote all ofrece todas las sesiones y las que abras, y se guarda en la configuración; /remote all off lo quita. «/remote keep» hace lo mismo y además guarda una copia de la sesión en el servidor al acabar cada turno, junto a las demás sesiones; al cerrar la TUI se queda ahí, en gris, y se puede leer. /remote folder, /remote archive y /remote delete colocan, archivan o borran las copias de este equipo. Tomar una sesión (el traspaso de dueño) es cosa de la sesión: `/session take`. `/remote take` sigue funcionando y avisa de dónde está ahora.
 help-cmd-deck-title = /deck, /dk
 help-cmd-deck-summary = Publicar las sesiones de esta TUI para el Fenix Deck.
 help-cmd-deck-detail = /deck on anuncia las sesiones de esta TUI al anfitrión de agentes, para que el Deck las vea y pueda aprobar, denegar, parar y dar indicaciones. /deck off deja de anunciarlas y se guarda en la configuración ([deck] enabled). Sin argumento dice cómo está.

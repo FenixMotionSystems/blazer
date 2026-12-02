@@ -1532,6 +1532,12 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-take-title",
+            summary_key: "help-cmd-take-summary",
+            detail_key: "help-cmd-take-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-tools-title",
             summary_key: "help-cmd-tools-summary",
             detail_key: "help-cmd-tools-detail",

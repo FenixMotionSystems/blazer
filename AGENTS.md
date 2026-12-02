@@ -83,7 +83,7 @@ prompt on every request.
 
 | Family | Holds |
 |---|---|
-| `/session` | `new`, `sessions`, `rename`, `compact`, `clear`, `rewind`, `fork` |
+| `/session` | `new`, `sessions`, `rename`, `compact`, `clear`, `rewind`, `fork`, `take` |
 | `/model` | `model`, `models`, `effort`, `context`, `maxoutput`, `toolmode`, `generation` |
 | `/provider` | `provider`, `apiformat`, `key`, `search`, `exa`, `probe` |
 | `/server` | `server`, `login`, `link`, `sync`, `workspace` |
@@ -93,7 +93,7 @@ prompt on every request.
 
 Loose orders, which overlap with nothing: `/mode`, `/attach`, `/ask`, `/goal`,
 `/agents`, `/permisos`, `/todo`, `/theme`, `/lang`, `/help`, `/matrix`, `/mcp`.
-`/rewind` and `/fork` are shortcuts of `/session`.
+`/rewind`, `/fork` and `/take` are shortcuts of `/session`.
 
 What follows from the rule:
 
