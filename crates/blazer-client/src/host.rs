@@ -1600,6 +1600,29 @@ impl HostState {
     fn name_taken(&self, name: &str) -> bool {
         self.agents.contains_key(name) || self.published.values().any(|s| s.summary.name == name)
     }
+
+    /// Forget the desktop mark of `name` once the stop it marks is no longer
+    /// queued.
+    ///
+    /// The mark is only good for the copy still in the queue: a late `watch`
+    /// or a repeated `agent_wait` reads that copy back, and it must not buzz
+    /// twice. A stop that left the queue — collected, answered, or dropped
+    /// when the agent was sent back to work — can never be read again, so
+    /// keeping the name would only make the map grow with every agent the
+    /// host ever parked.
+    fn forget_notice_if_unqueued(&mut self, name: &str) {
+        let Some(remembered) = self.noticed_stops.get(name).cloned() else {
+            return;
+        };
+        let still_queued = self.agents.get(name).is_some_and(|slot| {
+            slot.stops
+                .iter()
+                .any(|event| stop_id(&event.body) == remembered)
+        });
+        if !still_queued {
+            self.noticed_stops.remove(name);
+        }
+    }
 }
 
 /// One turn's hold on its provider's ceiling.
@@ -2596,6 +2619,9 @@ impl Host {
                 self.persist_slot(slot);
             }
         }
+        for name in out.iter().map(|event| event.agent.clone()).collect::<Vec<_>>() {
+            state.forget_notice_if_unqueued(&name);
+        }
         out.sort_by_key(|event| event.seq);
         out
     }
@@ -2620,6 +2646,7 @@ impl Host {
             }
             self.persist_slot(slot);
         }
+        state.forget_notice_if_unqueued(name);
     }
 
     /// The stops still queued for these agents (every agent when `names` is
@@ -2761,6 +2788,7 @@ impl Host {
         if Self::forget_stops(slot, |event| !answered(event)) {
             self.persist_slot(slot);
         }
+        state.forget_notice_if_unqueued(name);
         Ok(())
     }
 
@@ -2847,6 +2875,7 @@ impl Host {
         {
             let mut state = self.lock();
             state.live += 1;
+            state.forget_notice_if_unqueued(name);
         }
         self.persist(name);
         self.lock().announce(name);
@@ -11714,6 +11743,110 @@ mod tests {
             "the switch has to be obeyed: {:?}",
             notices.lock().unwrap()
         );
+    }
+
+    /// The mark that keeps a stop from buzzing twice is only good while the
+    /// stop is still in the queue: that is the copy a late `watch` or a
+    /// repeated `agent_wait` reads back. A collected stop can never be read
+    /// again, so the agent's name must not stay behind (lote 38).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn collecting_a_stop_forgets_its_desktop_mark() {
+        let (_dir, host, notices, name) = a_parked_agent().await;
+        let _ = wait_notices(&notices, 1).await;
+        assert!(
+            host.lock().noticed_stops.contains_key(&name),
+            "the mark is there while the stop waits"
+        );
+
+        let stop = host
+            .next_stop(&[name.clone()], Some(Duration::from_secs(15)))
+            .await
+            .expect("the permission");
+        host.ack_stop(&name, stop.seq);
+        assert!(
+            !host.lock().noticed_stops.contains_key(&name),
+            "a collected stop cannot be read back, so its mark has to go"
+        );
+    }
+
+    /// Answering is the other way a stop leaves the queue (15-11), and the
+    /// same rule applies to what the desktop was told.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answering_a_stop_forgets_its_desktop_mark() {
+        let (_dir, host, notices, name) = a_parked_agent().await;
+        let _ = wait_notices(&notices, 1).await;
+        let id = host
+            .list()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .and_then(|agent| agent.pending)
+            .map(|pending| pending.id)
+            .expect("the pending permission");
+
+        host.reply(&name, &id, "deny", Some("no".into()), None)
+            .unwrap();
+        assert!(
+            !host.lock().noticed_stops.contains_key(&name),
+            "an answered stop is news to nobody: its mark has to go"
+        );
+    }
+
+    /// An agent sent back to work drops the stops of the turn before
+    /// (`resume_with`), so the mark of the stop it dropped goes with them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sending_an_agent_back_to_work_forgets_its_desktop_mark() {
+        let (_dir, host, notices, name) = a_parked_agent().await;
+        let _ = wait_notices(&notices, 1).await;
+        host.stop(&name).unwrap();
+        assert!(wait_status(&host, &name, "stopped").await);
+        assert!(
+            host.lock().noticed_stops.contains_key(&name),
+            "the unanswered stop is still queued"
+        );
+
+        host.send(&name, "sigue").unwrap();
+        assert!(
+            !host.lock().noticed_stops.contains_key(&name),
+            "the stops of the old turn are gone, and their mark with them"
+        );
+    }
+
+    /// A host agent parked on a permission only it can answer, with the
+    /// desktop notices recorded instead of shown.
+    async fn a_parked_agent() -> (
+        tempfile::TempDir,
+        Arc<Host>,
+        Arc<Mutex<Vec<crate::tui::desktop_notice::DesktopNotice>>>,
+        String,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        // The notice is on unless the workspace's own config says otherwise:
+        // say it here so the person's own ~/.blazer/client.toml cannot decide
+        // whether this test passes.
+        std::fs::write(
+            dir.path().join("blazer-client.toml"),
+            "[notify]\ndesktop = true\n",
+        )
+        .unwrap();
+        let call = "<tool_call>{\"name\": \"skill_write\", \"arguments\": {\"name\": \"prueba\", \"description\": \"x\", \"body\": \"# prueba\"}}</tool_call>";
+        let provider = ScriptedProvider::new(vec![text(call), text("no publico")]);
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let sink = notices.clone();
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime"))
+                .with_notifier(move |notice| {
+                    sink.lock().unwrap().push(notice.clone());
+                }),
+        );
+        let mut launch = spec(dir.path(), "publica");
+        launch.wait_replies = true;
+        let (name, _, _) = host
+            .start_with_test_provider(launch, provider, "fake", "fake-model")
+            .unwrap();
+        assert!(wait_status(&host, &name, "waiting_permission").await);
+        (dir, host, notices, name)
     }
 
     /// Only a stop that waits for a person is an interruption. An agent that
