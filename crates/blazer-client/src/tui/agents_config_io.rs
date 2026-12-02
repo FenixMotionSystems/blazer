@@ -105,11 +105,7 @@ pub fn config_path() -> PathBuf {
             }
         }
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".blazer").join("config.toml")
+    blazer_core::blazer_dir().join("config.toml")
 }
 
 /// Names that may not be used for new profiles because they would collide

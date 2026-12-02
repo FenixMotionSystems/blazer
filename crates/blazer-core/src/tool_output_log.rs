@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 
 /// Maximum total size (bytes) of a single session's `tool_outputs/` directory.
 pub const SESSION_OUTPUT_CAP_BYTES: u64 = 50 * 1024 * 1024;
@@ -43,10 +43,7 @@ fn base_dir() -> Result<PathBuf> {
     if let Some(p) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         return Ok(p);
     }
-    let home = dirs::home_dir()
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .ok_or_else(|| anyhow!("Cannot determine home directory"))?;
-    Ok(home.join(".blazer"))
+    Ok(crate::blazer_dir())
 }
 
 /// Returns the `tool_outputs/` directory path for the given session.

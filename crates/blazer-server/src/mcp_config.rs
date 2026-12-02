@@ -11,15 +11,7 @@ pub struct McpConfig {
 
 impl McpConfig {
     pub fn default_path() -> anyhow::Result<PathBuf> {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow::anyhow!("No se pudo resolver HOME para ~/.blazer/mcp.json"))?;
-
-        let mut path = home;
-        path.push(".blazer");
-        path.push("mcp.json");
-        Ok(path)
+        Ok(blazer_core::blazer_dir().join("mcp.json"))
     }
 
     /// The map key is the server's identity, so it wins over whatever `name`
@@ -162,5 +154,24 @@ mod tests {
         let first = serde_json::to_string(&once).unwrap();
         once.normalize();
         assert_eq!(serde_json::to_string(&once).unwrap(), first);
+    }
+
+    /// The MCP servers this host keeps are Blazer's own file, so they follow
+    /// `blazer_dir()` and in a build under test they are the barrier's, never
+    /// the person's `~/.blazer/mcp.json`.
+    #[test]
+    fn a_test_build_keeps_the_mcp_servers_out_of_the_real_blazer_dir() {
+        let path = McpConfig::default_path().expect("a path");
+        let here = blazer_core::blazer_dir();
+        assert!(
+            path.starts_with(&here),
+            "{path:?} is not under {here:?}"
+        );
+        // The barrier's own place is under the system temp directory, so
+        // `~/.blazer` is never where this answers.
+        assert!(
+            here.starts_with(std::env::temp_dir()),
+            "{here:?} is not the barrier's place"
+        );
     }
 }

@@ -161,6 +161,8 @@ async fn reachable(input: &str, base: &Path) -> Result<String> {
 }
 
 fn expand(raw: &str, base: &Path) -> PathBuf {
+    // `~/` here names a file the person asked to generate from: their folder,
+    // not Blazer's, so the real home is right even in a build under test.
     let path = match raw.strip_prefix("~/") {
         Some(rest) => blazer_common::env::home_dir()
             .unwrap_or_default()

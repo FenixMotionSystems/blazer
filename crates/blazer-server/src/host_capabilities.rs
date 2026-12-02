@@ -1,7 +1,5 @@
 use std::path::PathBuf;
 
-use dirs;
-
 use blazer_common::{
     load_all_memory_files_with_options, ClientSurface, MemoryRoot, MemoryScope, PromptWorkload,
     ToolType,
@@ -585,9 +583,7 @@ pub fn build_host_capabilities_manifest(
     let workspace_memory = if let Some(slug) = session_project_scope.as_deref() {
         project_memory_dir(&storage_root, slug)
     } else if is_local {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".blazer")
+        blazer_core::blazer_dir()
             .join("workspaces")
             .join(&workspace_id)
             .join("memory")

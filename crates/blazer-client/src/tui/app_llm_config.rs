@@ -483,7 +483,7 @@ impl App {
 
     /// Try `~/.blazer/tui.toml` (user's TUI-specific config).
     pub(super) fn llm_from_tui_toml() -> Option<ResolvedLlmConfig> {
-        let path = dirs::home_dir()?.join(".blazer").join("tui.toml");
+        let path = blazer_core::blazer_dir().join("tui.toml");
         Self::llm_config_from_toml(&path)
     }
 

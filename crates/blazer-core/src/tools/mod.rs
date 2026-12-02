@@ -4060,8 +4060,7 @@ mod agent_folder_tests {
                 .expect("git without cwd");
             assert!(
                 toplevel.output.contains(&dir.display().to_string()),
-                "git ran outside the agent's folder: {}",
-                toplevel.output
+                "git ran outside the agent's folder: {toplevel:?}"
             );
         }
     }

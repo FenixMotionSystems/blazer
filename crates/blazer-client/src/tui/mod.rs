@@ -838,6 +838,8 @@ pub struct App {
 fn compute_project_label() -> String {
     let root = effective_workspace_dir();
     let display = root.display().to_string();
+    // The person's real home: this is a `~` to show in the top bar, not a
+    // folder anything is written to.
     if let Some(home) = std::env::var_os("HOME") {
         let home = home.to_string_lossy();
         if !home.is_empty() {
@@ -859,7 +861,9 @@ fn effective_workspace_dir() -> PathBuf {
 
     // ~/.blazer/config.toml is a global client config, not a project marker. If
     // root detection climbed all the way to HOME from a child cwd (for example
-    // ~/proyectos), keep the launch cwd as the TUI workspace.
+    // ~/proyectos), keep the launch cwd as the TUI workspace. The person's real
+    // home is the right comparison: what is being asked is whether detection
+    // reached *their* folder, which no barrier changes.
     if let Some(home) = dirs::home_dir() {
         if detected == home && cwd != home && cwd.starts_with(&home) {
             return cwd;
@@ -2266,8 +2270,8 @@ impl App {
                 let config_path = if connection_mode == "server" {
                     find_server_config_path()
                 } else {
-                    find_client_config_path()
-                        .or_else(|| dirs::home_dir().map(|h| h.join(".blazer").join("config.toml")))
+                    let global = blazer_core::blazer_dir().join("config.toml");
+                    find_client_config_path().or_else(|| global.exists().then_some(global))
                 };
                 App::generation_config_with_profiles(
                     config_path.as_deref(),
@@ -2830,10 +2834,7 @@ fn build_local_host_manifest(
 /// `blazer_core::tools::skills::migrate_global_skills_tree`). Server/worktree
 /// trees are NOT touched here; this is only for the local user's tree.
 fn migrate_legacy_global_skills() {
-    let Some(home) = dirs::home_dir() else {
-        return;
-    };
-    let legacy_memory_dir = home.join(".blazer").join("memory");
+    let legacy_memory_dir = blazer_core::blazer_dir().join("memory");
     match blazer_core::tools::skills::migrate_global_skills_tree(
         &legacy_memory_dir,
         &blazer_core::blazer_dir(),

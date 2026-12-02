@@ -136,7 +136,7 @@ impl GenerationTiersConfig {
         if let Some(path) = std::env::var_os("BLAZER_GENERATION_FILE").filter(|p| !p.is_empty()) {
             return Some(std::path::PathBuf::from(path));
         }
-        crate::env::home_dir().map(|home| home.join(".blazer").join("generation.json"))
+        Some(crate::machine_guard::blazer_dir().join("generation.json"))
     }
 
     /// The tiers in `path`, or the defaults when there is no file or it does

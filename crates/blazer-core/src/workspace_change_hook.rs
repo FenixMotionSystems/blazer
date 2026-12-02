@@ -289,6 +289,9 @@ fn is_unbounded_root(root: &Path) -> bool {
     if root == Path::new("/") {
         return true;
     }
+    // The person's real home on purpose: walking *their* folder recursively is
+    // the catastrophe this avoids, and it is their folder whatever the barrier
+    // says about Blazer's own.
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);

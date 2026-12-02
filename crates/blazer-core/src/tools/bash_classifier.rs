@@ -102,6 +102,8 @@ pub struct RiskContext {
 
 impl RiskContext {
     pub fn for_workspace(workspace_root: Option<&Path>, cwd: Option<&Path>) -> Self {
+        // The person's real home on purpose: `$HOME` and `~` in a command mean
+        // their folder, and this only classifies text — it never touches it.
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .filter(|h| !h.is_empty())
@@ -1536,9 +1538,12 @@ fn flag_value(args: &[String], flags: &[&str]) -> Option<String> {
 
 /// Why this command must be refused outright, if it falls in the `Forbidden`
 /// row of the table. `guardrails` calls this so the Windows protections live in
-/// one place with the Windows classification table.
-pub fn forbidden_command_reason(command: &str) -> Option<String> {
-    if classify_bash_command(command) != RiskLevel::Forbidden {
+/// one place with the Windows classification table, and it hands over the
+/// context it already has: the same home and workspace on both halves, instead
+/// of this half reading the process's own (which made the answer depend on
+/// whose machine ran the test).
+pub fn forbidden_command_reason(command: &str, ctx: &RiskContext) -> Option<String> {
+    if classify_bash_command_with(command, ctx) != RiskLevel::Forbidden {
         return None;
     }
     Some(
@@ -1569,8 +1574,26 @@ fn is_fork_bomb(cmd: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// A home of the test's own, not the machine's.
+    ///
+    /// `$env:USERPROFILE` and `~` mean "the person's folder", and whether a
+    /// path is a user's home is a question about its shape (`/home/<one>`),
+    /// not about whose machine runs the test: on a laptop the process home was
+    /// `/home/<name>` and these tests passed, on a CI box with another layout
+    /// they did not. One fixed home keeps the classification they check the
+    /// same everywhere.
+    const TEST_HOME: &str = "/home/ana";
+
+    fn ctx() -> RiskContext {
+        RiskContext {
+            workspace_root: None,
+            cwd: None,
+            home: Some(std::path::PathBuf::from(TEST_HOME)),
+        }
+    }
+
     fn level(cmd: &str) -> RiskLevel {
-        classify_bash_command(cmd)
+        classify_bash_command_with(cmd, &ctx())
     }
 
     /// What the run loop asks of a classified command: `decision_for` on the
@@ -1704,7 +1727,15 @@ mod tests {
     /// that folder sits on. Capitalised, as a Windows profile is.
     fn windows_level(cmd: &str) -> RiskLevel {
         let cwd = std::path::Path::new(r"C:\Users\me\proyecto");
-        classify_bash_command_in(cmd, Some(cwd), Some(cwd))
+        // The same home of the test's own as `level`, so `$env:USERPROFILE`
+        // names a profile of this machine's shape and not whatever the box
+        // running the suite has.
+        let ctx = RiskContext {
+            workspace_root: Some(cwd.to_path_buf()),
+            cwd: Some(cwd.to_path_buf()),
+            home: Some(std::path::PathBuf::from(TEST_HOME)),
+        };
+        classify_bash_command_with(cmd, &ctx)
     }
 
     /// Seen 17-11: the folder had capitals (`C:\Users\…`), and every delete
@@ -2018,11 +2049,11 @@ mod tests {
             "vssadmin delete shadows /all /quiet",
         ] {
             assert!(
-                forbidden_command_reason(cmd).is_some(),
+                forbidden_command_reason(cmd, &ctx()).is_some(),
                 "expected forbidden: {cmd}"
             );
         }
-        assert!(forbidden_command_reason("Get-ChildItem C:\\").is_none());
+        assert!(forbidden_command_reason("Get-ChildItem C:\\", &ctx()).is_none());
     }
 
     #[test]

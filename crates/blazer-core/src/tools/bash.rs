@@ -872,10 +872,8 @@ fn spawn_shell_child(
 
 /// Generates a unique `.log` path under `~/.blazer/tmp/` for command output.
 pub(crate) fn blazer_tmp_log_path() -> anyhow::Result<PathBuf> {
-    let home =
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
     let id = uuid::Uuid::new_v4();
-    let dir = home.join(".blazer").join("tmp");
+    let dir = blazer_common::machine_guard::scratch_dir("tmp");
     // A fresh install has no `~/.blazer/tmp` yet, and every caller opens the
     // log with `create(true)`, which does not make folders: the first `git`
     // an agent ran failed with "No such file or directory" (17-11).
@@ -1068,9 +1066,7 @@ pub(crate) async fn truncate_if_long(output: String) -> anyhow::Result<String> {
 /// [`cleanup_old_tmp_files`] sweeps files older than 7 days. Falls back to the
 /// system temp dir if the home directory can't be resolved.
 pub(crate) fn blazer_tmp_dir() -> PathBuf {
-    dirs::home_dir()
-        .map(|h| h.join(".blazer").join("tmp"))
-        .unwrap_or_else(std::env::temp_dir)
+    blazer_common::machine_guard::scratch_dir("tmp")
 }
 
 /// Generates a unique path under ~/.blazer/tmp/ for storing command output.
@@ -1093,10 +1089,7 @@ pub(crate) fn blazer_tmp_path() -> anyhow::Result<PathBuf> {
 pub fn cleanup_old_tmp_files() {
     crate::tools::task_registry::global_registry().evict_completed(3600);
 
-    let Ok(home) = dirs::home_dir().ok_or(()) else {
-        return;
-    };
-    let tmp = home.join(".blazer").join("tmp");
+    let tmp = blazer_common::machine_guard::scratch_dir("tmp");
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
     // A background task that has been quiet for a week is still running, and
     // its log is where its output will appear. It belongs to the session that

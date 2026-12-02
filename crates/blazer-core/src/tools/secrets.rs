@@ -114,12 +114,6 @@ pub(crate) fn redact_with<'a>(text: &'a str, secrets: &[String]) -> Cow<'a, str>
     Cow::Owned(out)
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
 fn load_secrets() -> Vec<String> {
     let mut secrets = Vec::new();
     let read_json = |path: PathBuf| {
@@ -133,20 +127,19 @@ fn load_secrets() -> Vec<String> {
     if let Some(providers) = blazer_common::llm::writable_providers_path().and_then(read_json) {
         secrets.extend(secrets_from_named_json(&providers));
     }
-    if let Some(blazer_dir) = home().map(|h| h.join(".blazer")) {
-        // `client.toml` can carry an inline key; every `*.env` in the folder
-        // (`blazer.env`, a leftover `codex.env`) is a list of NAME=value, and
-        // `KEY=value` lines read the same way as TOML ones.
-        if let Ok(text) = std::fs::read_to_string(blazer_dir.join("client.toml")) {
-            secrets.extend(secrets_from_config_text(&text));
-        }
-        if let Ok(entries) = std::fs::read_dir(&blazer_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("env") {
-                    if let Ok(text) = std::fs::read_to_string(&path) {
-                        secrets.extend(secrets_from_config_text(&text));
-                    }
+    let blazer_dir = crate::blazer_dir();
+    // `client.toml` can carry an inline key; every `*.env` in the folder
+    // (`blazer.env`, a leftover `codex.env`) is a list of NAME=value, and
+    // `KEY=value` lines read the same way as TOML ones.
+    if let Ok(text) = std::fs::read_to_string(blazer_dir.join("client.toml")) {
+        secrets.extend(secrets_from_config_text(&text));
+    }
+    if let Ok(entries) = std::fs::read_dir(&blazer_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("env") {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    secrets.extend(secrets_from_config_text(&text));
                 }
             }
         }

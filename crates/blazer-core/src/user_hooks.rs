@@ -162,9 +162,7 @@ pub fn hooks_config_path() -> Option<PathBuf> {
         return Some(local);
     }
     // Global
-    dirs::home_dir()
-        .map(|h| h.join(".blazer").join("hooks.json"))
-        .filter(|p| p.exists())
+    Some(crate::blazer_dir().join("hooks.json")).filter(|p| p.exists())
 }
 
 /// Load hooks config from the discovered path, or return empty config.

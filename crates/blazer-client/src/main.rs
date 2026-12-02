@@ -186,10 +186,7 @@ async fn main() -> Result<()> {
     // File logger — writes to ~/.blazer/tui.log so the TUI screen isn't polluted.
     // Enable with: RUST_LOG=debug cargo run -p blazer-client
     // Tail live:   tail -f ~/.blazer/tui.log
-    let log_path = dirs::home_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".blazer")
-        .join("tui.log");
+    let log_path = blazer_core::blazer_dir().join("tui.log");
     // Debug-level logging grows without bound (488MB observed); keep at most
     // one ~10MB previous generation, rotated on the way in AND as the session
     // writes — see `logrotate`.

@@ -6,7 +6,9 @@
 //! process through one of four doors:
 //!
 //! * [`temp_blazer_dir`] — everything that writes `~/.blazer` goes through
-//!   `blazer_core::blazer_dir()`, which asks here first;
+//!   `blazer_core::blazer_dir()`, and the writable config stores
+//!   (`blazer_common::llm::writable_providers_path` and the files beside it)
+//!   ask [`active`] before resolving the real home;
 //! * the browser opener (`open_external`, `blazer_mcp::oauth`);
 //! * the desktop notifier (`notify-send` / `osascript`);
 //! * the clipboard (`wl-copy`/`xclip`/`pbcopy`/`arboard`…).
@@ -114,6 +116,57 @@ pub fn temp_blazer_dir() -> PathBuf {
     DIR.get_or_init(|| temp_dir("blazer-tests")).clone()
 }
 
+/// The `~/.blazer` this process must use: the one place the workspace answers
+/// that question. `blazer_core::blazer_dir()` is this function — `blazer-core`
+/// depends on this crate and not the other way round, so the answer lives here
+/// and core asks for it.
+///
+/// `BLAZER_HOME` wins when it names a folder (tests and side-by-side isolated
+/// installs). Otherwise a build under test gets [`temp_blazer_dir`] and a
+/// normal build gets the real `<home>/.blazer`.
+///
+/// Everything that keeps a file of Blazer's own under the person's home asks
+/// this: the config stores, the credentials, the session logs, the models.dev
+/// cache, the ledger, the price book, the MCP servers, the skills. A site that
+/// builds the path itself with `home_dir().join(".blazer")` keeps reading the
+/// person's folder inside a build under test — that is how the server's suite
+/// came to read the real `models.json` on 02-12 (42.800 times in one run) and,
+/// a week before, the real `routes.json`.
+pub fn blazer_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("BLAZER_HOME") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if active() {
+        return temp_blazer_dir();
+    }
+    crate::env::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".blazer")
+}
+
+/// A folder of this process's own for a tool that keeps a file open while it
+/// runs: `~/.blazer/<name>` in a normal build — `tmp` for the command and git
+/// output, `supershell` for the shells' logs — and in a build under test a
+/// directory the barrier owns.
+///
+/// This is the one folder that does not follow [`blazer_dir`] under test, and
+/// the reason is a log that has to outlive its command. `BLAZER_HOME` is a
+/// process-global every test that pins a folder switches, and several delete
+/// theirs when the test ends: a command that writes its output into a folder a
+/// neighbour takes away mid-run answers with nothing — `git rev-parse
+/// --show-toplevel` "succeeding" with an empty output — and the test that only
+/// ran a command fails on the neighbour's timing. Nothing here is read across
+/// runs, so one folder per process is what it always wanted to be.
+pub fn scratch_dir(name: &str) -> PathBuf {
+    if active() {
+        return temp_dir(&format!("blazer-{name}"));
+    }
+    blazer_dir().join(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +237,111 @@ mod tests {
         );
         forget_attempts();
         assert!(attempts().is_empty());
+    }
+
+    /// Every file of Blazer's own this crate keeps under the person's home, by
+    /// the function that answers its path, with the variable that may move it.
+    ///
+    /// The list is the guard: on 02-12 the server's suite read the real
+    /// `~/.blazer/models.json` 42.800 times in one run because `cache_path`
+    /// built the path with `home_dir()` instead of asking here, and a test's
+    /// answer depended on whose machine ran it. A new home file added without
+    /// joining this list is the same hole again.
+    fn personal_paths() -> Vec<(&'static str, Option<&'static str>, Option<PathBuf>)> {
+        vec![
+            (
+                "accounts.json",
+                Some("BLAZER_ACCOUNTS_FILE"),
+                crate::accounts::default_accounts_path(),
+            ),
+            (
+                "auth.json",
+                Some("BLAZER_AUTH_FILE"),
+                crate::auth::auth_store_path(),
+            ),
+            (
+                "connectors.json",
+                Some("BLAZER_CONNECTORS_FILE"),
+                crate::connectors::ConnectorsConfig::home_path(),
+            ),
+            (
+                "generation-models.json",
+                Some("BLAZER_GENERATION_MODELS_FILE"),
+                crate::generation::catalog::GenerationCatalog::home_path(),
+            ),
+            (
+                "generation.json",
+                Some("BLAZER_GENERATION_FILE"),
+                crate::generation::tiers::GenerationTiersConfig::home_path(),
+            ),
+            (
+                "generation-schemas",
+                None,
+                Some(crate::generation::schema::FalSchemaReader::default_cache_dir()),
+            ),
+            (
+                "ledger",
+                Some("BLAZER_LEDGER_DIR"),
+                crate::ledger::default_dir(),
+            ),
+            (
+                "models.json",
+                None,
+                crate::models_dev::cache_path(),
+            ),
+            (
+                "permissions.json",
+                Some("BLAZER_PERMISSIONS_FILE"),
+                crate::permission_rules::PermissionRules::user_path(),
+            ),
+            (
+                "prices.json",
+                Some("BLAZER_PRICE_BOOK"),
+                crate::price_book::default_path(),
+            ),
+            ("blazer.env", None, Some(blazer_dir().join("blazer.env"))),
+        ]
+    }
+
+    /// The guard for every home file of this crate: in a build under test the
+    /// path is the barrier's, never the person's.
+    #[test]
+    fn a_test_build_keeps_every_personal_file_out_of_the_real_blazer_dir() {
+        let _home_lock = crate::env::test_env::home_lock();
+        let real = crate::env::home_dir()
+            .expect("a home directory")
+            .join(".blazer");
+        let here = blazer_dir();
+        assert!(
+            !here.starts_with(&real),
+            "the barrier's own folder is not the person's: {here:?}"
+        );
+        let mut wrong = Vec::new();
+        for (name, moves_with, path) in personal_paths() {
+            let Some(path) = path else {
+                // No home to build a path from is the only way to have none,
+                // and the barrier always answers one.
+                wrong.push(format!("{name}: no path at all"));
+                continue;
+            };
+            if path.starts_with(&real) {
+                wrong.push(format!("{name}: {path:?} is inside {real:?}"));
+                continue;
+            }
+            // A sibling test may be holding an override of its own
+            // (`BLAZER_AUTH_FILE` and friends) while this one runs; then the
+            // path is that test's file and the promise above is the whole of
+            // it.
+            let overridden = moves_with.is_some_and(|name| std::env::var_os(name).is_some());
+            if !overridden && !path.starts_with(&here) {
+                wrong.push(format!("{name}: {path:?} is not under {here:?}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "every file of ours is the barrier's, not the person's:\n{}",
+            wrong.join("\n")
+        );
     }
 
     /// The recorder is one list shared by every thread: a door called from a

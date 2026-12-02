@@ -35,9 +35,7 @@ pub fn client_key_label(surface: &str) -> String {
 /// is asked for. What tells two installs on the same machine apart — a copy a
 /// TUI writes says which one wrote it.
 pub fn install_id() -> String {
-    crate::auth::home_dir()
-        .map(|home| load_or_create_install_id(&home.join(".blazer")))
-        .unwrap_or_default()
+    load_or_create_install_id(&crate::machine_guard::blazer_dir())
 }
 
 /// The label, from its three parts. Pure, so the format can be tested without

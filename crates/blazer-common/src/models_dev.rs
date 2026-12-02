@@ -397,7 +397,7 @@ pub const REFRESH_TTL_SECS: u64 = 24 * 60 * 60;
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 
 pub(crate) fn cache_path() -> Option<PathBuf> {
-    crate::llm::home_dir().map(|h| h.join(".blazer").join("models.json"))
+    Some(crate::machine_guard::blazer_dir().join("models.json"))
 }
 
 fn now_secs() -> u64 {

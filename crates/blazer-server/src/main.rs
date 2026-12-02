@@ -1542,9 +1542,7 @@ async fn main() -> Result<()> {
         backend,
         mcp_manager: Arc::new(RwLock::new(mcp_manager)),
         github: Arc::new(RwLock::new(github::GithubState::new(
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".blazer/github_accounts.json"),
+            blazer_core::blazer_dir().join("github_accounts.json"),
         ))),
         coder_manager: Arc::new(coder::CoderManager::new(
             PathBuf::from(&config.storage.worktrees_dir)
@@ -2629,9 +2627,7 @@ fn prompt_for(
     // Local clients store workspace memory at ~/.blazer/workspaces/{id}/memory/
     // alongside sessions. Don't include server-storage workspace memory for them.
     let effective_workspace_memory = if is_local_surface {
-        dirs::home_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join(".blazer")
+        blazer_core::blazer_dir()
             .join("workspaces")
             .join(current_workspace_id())
             .join("memory")
@@ -5845,7 +5841,15 @@ mod project_root_tests {
             .insert("default".into(), crate::config::LlmConfig::default());
         let config = std::sync::Arc::new(config);
 
-        let backend = std::sync::Arc::new(crate::backend::BackendManager::new(&config).unwrap());
+        // Same reason as `agentes.rs`'s helper: the state owns its routes
+        // store, and the manager is handed it instead of resolving
+        // `BLAZER_ROUTES_FILE` (one variable for the whole process) or the
+        // person's own `~/.blazer/routes.json`.
+        let routes_path = worktrees_dir.join("routes.json");
+        let backend = std::sync::Arc::new(
+            crate::backend::BackendManager::new_with_routes_path(&config, Some(routes_path))
+                .unwrap(),
+        );
 
         crate::AppState {
             config: config.clone(),

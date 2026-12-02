@@ -36,7 +36,5 @@ impl ToolResult {
 
 /// `~/.blazer/tmp`, the same scratch place `blazer-core` uses.
 pub fn blazer_tmp_dir() -> std::path::PathBuf {
-    dirs::home_dir()
-        .map(|h| h.join(".blazer").join("tmp"))
-        .unwrap_or_else(std::env::temp_dir)
+    blazer_common::machine_guard::scratch_dir("tmp")
 }

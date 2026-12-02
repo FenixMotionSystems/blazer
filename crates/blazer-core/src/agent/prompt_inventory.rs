@@ -44,9 +44,7 @@ fn tui_manifest() -> String {
 /// in that order. Mirrors the block above `base_system_prompt` in
 /// `tui/mod.rs`.
 fn tui_memory_roots(workspace: &std::path::Path) -> Vec<blazer_common::MemoryRoot> {
-    let global_memory_dir = dirs::home_dir()
-        .map(|h| h.join(".blazer").join("memory"))
-        .unwrap_or_else(|| std::path::PathBuf::from(".blazer/memory"));
+    let global_memory_dir = crate::blazer_dir().join("memory");
     let workspace_memory_dir = crate::blazer_workspaces_dir()
         .join(crate::workspace_id_from_path(workspace))
         .join("memory");

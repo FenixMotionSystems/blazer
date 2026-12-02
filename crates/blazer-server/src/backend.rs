@@ -903,6 +903,10 @@ pub struct BackendManager {
     /// Size and mtime of `providers.json` as of the last load. Any other value
     /// means the file changed under us and the next request must re-read it.
     providers_stamp: RwLock<Option<(u64, std::time::SystemTime)>>,
+    /// How many times a default provider named by `routes.json` turned out to
+    /// be gone and the configuration's own took over. Counts, so the log line
+    /// is printed once instead of on every request.
+    deleted_default_fallbacks: std::sync::atomic::AtomicUsize,
     /// Serializes reloads: two concurrent requests noticing the same edit must
     /// not each rebuild every client.
     reload_gate: tokio::sync::Mutex<()>,
@@ -910,6 +914,18 @@ pub struct BackendManager {
 
 impl BackendManager {
     pub fn new(config: &Config) -> Result<Self> {
+        Self::new_with_routes_path(config, blazer_common::llm::writable_routes_path())
+    }
+
+    /// [`BackendManager::new`] over an explicit `routes.json`.
+    ///
+    /// A manager reads the routes store once, at construction. Passing the file
+    /// instead of letting it be resolved from the environment is what lets a
+    /// test state own its store: `BLAZER_ROUTES_FILE` is one variable for the
+    /// whole process, so two tests that set it take turns by luck, and a test
+    /// that sets none reads whatever the person's `~/.blazer` happens to hold
+    /// (02-12).
+    pub fn new_with_routes_path(config: &Config, routes_path: Option<PathBuf>) -> Result<Self> {
         let mut providers = BTreeMap::new();
         let mut configured_provider_ids = config.providers.keys().cloned().collect::<HashSet<_>>();
         if let Some(path) = blazer_common::llm::writable_providers_path() {
@@ -947,9 +963,6 @@ impl BackendManager {
         if providers.is_empty() {
             return Err(anyhow!("no backend providers configured"));
         }
-
-        // Derive the routes.json path (beside providers.json).
-        let routes_path = blazer_common::llm::writable_routes_path();
 
         // Load persisted routes; the store overrides read-only config defaults.
         let stored_routes = routes_path
@@ -1096,6 +1109,7 @@ impl BackendManager {
             routes_path,
             source_config: config.clone(),
             providers_stamp: RwLock::new(providers_file_stamp()),
+            deleted_default_fallbacks: std::sync::atomic::AtomicUsize::new(0),
             reload_gate: tokio::sync::Mutex::new(()),
             slot_schedulers: RwLock::new(BTreeMap::new()),
         })
@@ -1240,6 +1254,44 @@ impl BackendManager {
         }
     }
 
+    /// The provider that should serve the default route, or `None` when the one
+    /// `routes.json` names still exists.
+    ///
+    /// The default route is the one every request that names neither provider
+    /// nor model goes through, so a dangling id here is worse than a dangling
+    /// role: it took the whole server down with `provider 'x' not found` on
+    /// every path (02-12). The configuration's own default takes over, and the
+    /// first provider in the map is the last resort — the same order
+    /// `reload_providers_if_changed` uses when a reload removes the default.
+    fn live_default(
+        providers: &BTreeMap<String, RuntimeProvider>,
+        provider_id: &str,
+        configured_default: &str,
+    ) -> Option<String> {
+        if providers.contains_key(provider_id) {
+            return None;
+        }
+        Some(
+            if providers.contains_key(configured_default) {
+                configured_default.to_string()
+            } else {
+                providers
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| provider_id.to_string())
+            },
+        )
+    }
+
+    /// How many times a default provider named by `routes.json` turned out to
+    /// be gone. The log line is printed on the first one only.
+    #[cfg(test)]
+    fn deleted_default_fallbacks(&self) -> usize {
+        self.deleted_default_fallbacks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn provider_handle_from_map(
         providers: &BTreeMap<String, RuntimeProvider>,
         provider_id: &str,
@@ -1330,6 +1382,44 @@ impl BackendManager {
         self.reload_providers_if_changed().await;
         self.ensure_chatgpt_credential_fresh().await;
         let active_id = self.default_provider_id.read().await.clone();
+        // `routes.json` can outlive the provider it names as the default: a
+        // file an old test left behind pointed at `alpha`, a provider that no
+        // longer existed, and every route answered "provider 'alpha' not found"
+        // — so the web lost its providers and models (02-12). The default pair
+        // falls back to the configuration's own provider, exactly like
+        // `live_role` does for the other roles.
+        let active_fallback = {
+            let providers = self.providers.read().await;
+            Self::live_default(
+                &providers,
+                &active_id,
+                &self.source_config.active_provider_id(),
+            )
+        };
+        let active_id = if let Some(fallback) = active_fallback {
+            // Said once: this runs on every request.
+            if self
+                .deleted_default_fallbacks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                tracing::warn!(
+                    provider = %active_id,
+                    fallback = %fallback,
+                    "routes.json names a default provider that no longer exists; using the configuration's default"
+                );
+            }
+            // Applied to the manager and not only to this route: `title`,
+            // `web_filter`, `ocr` and `designer` fall back to the field, and
+            // every one of them would die on the same dangling id.
+            *self.default_provider_id.write().await = fallback.clone();
+            // The stored model belonged to the provider that is gone: a model
+            // id means nothing on another endpoint.
+            *self.default_model.write().await = None;
+            fallback
+        } else {
+            active_id
+        };
         let configured_fim_provider_id = self.fim_provider_id.read().await.clone();
         let configured_vision_provider_id = self.vision_provider_id.read().await.clone();
         let configured_oracle_provider_id = self.oracle_provider_id.read().await.clone();
@@ -6305,6 +6395,67 @@ pub(crate) mod tests {
         let handle = restarted.route_handles().await.unwrap().agent;
         assert_eq!(handle.id, "cloud");
         assert_eq!(handle.config.model_name.as_deref(), Some("mimo-v2-300b"));
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// A `routes.json` that names a provider which was deleted must not take
+    /// every route down with it.
+    ///
+    /// Deleting a provider leaves the file pointing at it — a store found in
+    /// the wild had `"active_provider_id": "alpha"` with no `alpha` in
+    /// `providers.json` — and `provider_handle_from_map` then answered
+    /// `provider 'alpha' not found` for the agent route, so every surface got
+    /// `convert-failed` (02-12). The other roles already survive a dangling id
+    /// (`live_role`); the default pair now falls back to the configuration's own
+    /// provider the same way, and the model that belonged to the provider that
+    /// is gone goes with it.
+    #[tokio::test]
+    async fn a_routes_file_naming_a_deleted_provider_still_serves_routes() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-deleted-active.json");
+        let auth_path = unique_temp_path("auth-deleted-active.json");
+        let routes_path = unique_temp_path("routes-deleted-active.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+        // The state to reproduce: the store names a provider nobody has.
+        std::fs::write(
+            &routes_path,
+            r#"{"default_provider_id":"gone","default_model":"gone-model"}"#,
+        )
+        .unwrap();
+
+        let config = two_providers();
+        let manager = BackendManager::new(&config).unwrap();
+
+        let handles = manager
+            .route_handles()
+            .await
+            .expect("a deleted provider must not take the routes down");
+        assert_eq!(
+            handles.agent.id, "local",
+            "the route falls back to the configuration's own default provider"
+        );
+        assert_eq!(
+            handles.agent.config.model_name.as_deref(),
+            Some("ornith-1.0-35b"),
+            "the model that belonged to the deleted provider is not sent to its replacement"
+        );
+        assert_eq!(handles.fim.id, "local");
+        assert_eq!(handles.vision.id, "local");
+        assert_eq!(handles.oracle.id, "local");
+
+        assert_eq!(
+            manager.snapshot().await.unwrap().default_provider_id,
+            "local",
+            "the fallback is applied to the manager, so every other route sees it too"
+        );
+        // Said ONCE: a route resolved per request must not print it per request.
+        let _ = manager.route_handles().await.unwrap();
+        assert_eq!(manager.deleted_default_fallbacks(), 1);
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);

@@ -183,9 +183,10 @@ fn client_config_candidates(cwd: Option<&Path>) -> Vec<PathBuf> {
     if let Some(path) = cwd.and_then(find_client_config_path) {
         paths.push(path);
     }
-    if let Some(home) = dirs::home_dir() {
+    {
+        let blazer_dir = blazer_core::blazer_dir();
         for name in ["client.toml", "config.toml"] {
-            let path = home.join(".blazer").join(name);
+            let path = blazer_dir.join(name);
             if path.exists() && !paths.contains(&path) {
                 paths.push(path);
             }
@@ -224,8 +225,7 @@ impl RuntimePaths {
         if let Some(dir) = std::env::var_os("BLAZER_AGENTS_DIR") {
             return Self::default_runtime_in(PathBuf::from(dir));
         }
-        let base = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
-        Self::default_runtime_in(base.join(".blazer").join("agents"))
+        Self::default_runtime_in(blazer_core::blazer_dir().join("agents"))
     }
 
     /// The host's own paths for an agents directory, socket included.
@@ -887,11 +887,9 @@ fn profile_files(cwd: &Path) -> Vec<PathBuf> {
             paths.push(path);
         }
     }
-    if let Some(home) = dirs::home_dir() {
-        let path = home.join(".blazer").join("config.toml");
-        if path.exists() {
-            paths.push(path);
-        }
+    let global = blazer_core::blazer_dir().join("config.toml");
+    if global.exists() {
+        paths.push(global);
     }
     paths
 }
@@ -968,6 +966,10 @@ fn list_profiles(cwd: &Path) -> Vec<ProfileInfo> {
 /// the first declaration of a name winning. No key lives in a profile, and
 /// nothing from the connection is copied in, so this answer is safe to print.
 pub fn profile_summaries(cwd: Option<&Path>) -> Vec<ProfileSummary> {
+    // The person's real home as the anchor, not `blazer_dir()`: it is the
+    // folder a project's own configs are looked for from when the caller names
+    // none (`~/proyectos/blazer-client.toml`), and the global file that follows
+    // `blazer_dir()` is added on top by `profile_files`.
     let root = cwd
         .map(Path::to_path_buf)
         .or_else(dirs::home_dir)
@@ -1028,7 +1030,7 @@ fn find_client_config_path(cwd: &Path) -> Option<PathBuf> {
     if let Some(path) = find_up(cwd, "blazer-client.toml") {
         return Some(path);
     }
-    dirs::home_dir().map(|home| home.join(".blazer").join("client.toml"))
+    Some(blazer_core::blazer_dir().join("client.toml"))
 }
 
 fn find_up(cwd: &Path, name: &str) -> Option<PathBuf> {
@@ -1054,9 +1056,8 @@ fn user_generation_for(cwd: &Path, mode: &str) -> blazer_core::UserAgentGenerati
     };
     find_up(cwd, file)
         .or_else(|| {
-            dirs::home_dir()
-                .map(|home| home.join(".blazer").join("config.toml"))
-                .filter(|path| path.exists())
+            let global = blazer_core::blazer_dir().join("config.toml");
+            global.exists().then_some(global)
         })
         .as_deref()
         .map(crate::tui::App::generation_config_from_toml)
@@ -1078,6 +1079,8 @@ const MODELS_PER_PROVIDER: usize = 40;
 /// and what the Deck will read, so it carries no key and no token: only the
 /// names of things.
 pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
+    // Same anchor as `profile_summaries`: the person's home, because that is
+    // the folder whose project files answer when the caller names none.
     let root = cwd
         .map(Path::to_path_buf)
         .or_else(dirs::home_dir)
@@ -11887,5 +11890,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(client_notice_switch(dir.path()), Some(true));
+    }
+
+    /// Every file of Blazer's own this crate keeps under the person's home goes
+    /// through `blazer_core::blazer_dir()`, which in a build under test is the
+    /// barrier's. Same guard as `machine_guard`'s list for `blazer-common`: a
+    /// path built here with `home().join(".blazer")` would land in the real
+    /// `~/.blazer` and the suite would write the person's `client.toml` again
+    /// (01-12).
+    #[test]
+    fn a_test_build_keeps_the_hosts_own_files_out_of_the_real_blazer_dir() {
+        let cwd = std::env::current_dir().unwrap();
+        let here = blazer_core::blazer_dir();
+        // Under the system temp directory, which is the barrier's own place:
+        // the person's `~/.blazer` is never there, and the comparison does not
+        // read `HOME` again (a sibling test pins it while this one runs).
+        assert!(
+            here.starts_with(std::env::temp_dir()),
+            "the suite must not write a ~/.blazer of its own: {here:?}"
+        );
+        let paths = [
+            ("agents", RuntimePaths::default_runtime().dir.clone()),
+            // `find_client_config_path` is the client's one door to
+            // `~/.blazer/client.toml`, and it asks `blazer_dir()`.
+            ("client.toml", find_client_config_path(&cwd).expect("a config path")),
+            ("tui.toml", here.join("tui.toml")),
+            ("tui.log", here.join("tui.log")),
+        ];
+        for (name, path) in paths {
+            assert!(
+                path.starts_with(&here),
+                "{name}: {path:?} is not under {here:?}"
+            );
+        }
     }
 }
