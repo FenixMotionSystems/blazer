@@ -392,3 +392,23 @@ export function formatVersionDate(iso: string, locale: 'es' | 'en'): string {
     timeStyle: 'short',
   });
 }
+
+/** One folder that announced itself as linked to the project (DA6). */
+export interface LinkedFolder {
+  machine: string;
+  path: string;
+  updatedAt?: string;
+}
+
+/**
+ * A linked folder as one line: the machine, then the folder as that machine
+ * spells it.
+ *
+ * The two computers of one project do not share a path — `D:\x` on the PC and
+ * `/home/user/proyectos/x` on the laptop are the same project — so the line
+ * shows both halves and normalises neither: the path is how the person
+ * recognises which folder of which machine is talking to this project.
+ */
+export function linkedFolderLabel(folder: LinkedFolder): string {
+  return `${folder.machine.trim()} · ${folder.path.trim()}`;
+}

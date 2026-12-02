@@ -379,6 +379,7 @@ mod tests {
                 "link-saved-unchecked",
                 "link-bind-failed",
                 "link-list-failed",
+                "link-announce-failed",
             ] {
                 // A superset of what any one message uses: Fluent ignores
                 // the arguments it is not asked for.

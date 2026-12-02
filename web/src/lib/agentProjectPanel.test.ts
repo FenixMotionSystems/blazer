@@ -9,6 +9,7 @@ import {
   familyBlockState,
   familyLabel,
   instructionTokenEstimate,
+  linkedFolderLabel,
   permissionModeOptions,
   probeMetaLine,
   thinkingChoice,
@@ -128,6 +129,33 @@ describe('the draft lives on the server', () => {
     // P17: the draft and the designer chat died with the tab.
     expect(PANEL_SOURCE).toContain('blazer.designer-session.');
     expect(PANEL_SOURCE).toContain('restoreDraft(');
+  });
+});
+
+describe('the folders linked to a project', () => {
+  // DA6: `/server link` writes one link.toml per folder and the TUI announces
+  // it; the Proyecto tab is where a person sees which machines work on it.
+  test('the project tab lists the folders that announced themselves', () => {
+    expect(PANEL_SOURCE).toContain('copy.projectFolders');
+    expect(PANEL_SOURCE).toContain('/api/projects/${slug}/folders');
+    expect(PANEL_SOURCE).toContain('linkedFolderLabel');
+    // The empty state says what to run, not just "nothing here".
+    expect(PANEL_SOURCE).toContain('copy.projectFoldersEmpty');
+  });
+
+  test('a folder is shown by its machine and its path', () => {
+    expect(linkedFolderLabel({ machine: 'portatil', path: '/home/user/proyectos/x' })).toBe(
+      'portatil · /home/user/proyectos/x',
+    );
+    expect(linkedFolderLabel({ machine: 'workstation', path: 'D:\\x' })).toBe('workstation · D:\\x');
+  });
+
+  test('both languages name the list and its empty state', () => {
+    for (const locale of Object.keys(I18N) as (keyof typeof I18N)[]) {
+      for (const key of ['projectFolders', 'projectFoldersHint', 'projectFoldersEmpty'] as const) {
+        expect(I18N[locale][key].trim().length).toBeGreaterThan(0);
+      }
+    }
   });
 });
 

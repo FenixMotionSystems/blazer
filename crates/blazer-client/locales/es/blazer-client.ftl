@@ -1013,6 +1013,7 @@ link-saved-unchecked = No se pudo comprobar contra el servidor que el proyecto e
 link-bind-failed = No se pudo vincular: { $error }
 link-list-failed = No se pudo leer la lista de proyectos del servidor: { $error }
 link-unknown-project = '{ $slug }' no es un proyecto del servidor. Proyectos: { $projects }.
+link-announce-failed = No se pudo avisar al servidor de que esta carpeta trabaja en el proyecto (el vínculo sí está guardado): { $error }
 
 # ==============================================================================
 # MCP action picker

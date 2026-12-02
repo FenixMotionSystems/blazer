@@ -139,6 +139,56 @@ impl App {
         crate::folder_link::projects_from_api(&body)
     }
 
+    /// Tell the server which folder this is, when it is linked to a project.
+    ///
+    /// The link itself lives on the folder (`link.toml`); the server keeps only
+    /// this list so the Proyecto tab can say «portatil · ~/proyectos/x». A
+    /// folder that is not linked announces nothing — there is no project to
+    /// announce it to.
+    pub(super) async fn announce_folder_link(&mut self) -> std::result::Result<(), String> {
+        let workspace_dir = Self::current_workspace_dir();
+        let legacy = self
+            .connection_snapshot
+            .sync_slug
+            .as_deref()
+            .map(str::to_string);
+        let Some(slug) = crate::folder_link::project_for(
+            &blazer_core::blazer_workspaces_dir(),
+            &workspace_dir,
+            legacy.as_deref(),
+        ) else {
+            return Ok(());
+        };
+        if Self::server_api_token().is_none() {
+            return Err(i18n::t_simple(&i18n::resolve_lang(), "server-no-api-token").to_string());
+        }
+        let machine = blazer_common::client_identity::machine_name();
+        let machine = if machine.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            machine
+        };
+        let url = crate::folder_link::announce_url(&Self::resolved_server_url(), &slug);
+        let body = crate::folder_link::announce_body(&workspace_dir, &machine);
+        let resp = Self::server_http_client()
+            .post(&url)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16().to_string();
+            return Err(i18n::t(
+                &i18n::resolve_lang(),
+                "server-http-status",
+                &[("status", &status)],
+            )
+            .to_string());
+        }
+        Ok(())
+    }
+
     pub(super) async fn refresh_sync_folders(&mut self) {
         let url = Self::resolved_server_url();
         let token = match Self::server_api_token() {

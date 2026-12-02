@@ -17,6 +17,7 @@
     familyLabel,
     formatVersionDate,
     instructionTokenEstimate,
+    linkedFolderLabel,
     permissionModeOptions,
     probeMetaLine,
     thinkingChoice,
@@ -26,6 +27,7 @@
     type AgentFieldDiff,
     type AgentTab,
     type AgentToolFamily,
+    type LinkedFolder,
     type ProbeReport,
   } from '$lib/agentProjectPanel';
   import type { ChatMessage } from '$lib/types';
@@ -869,6 +871,11 @@
   // The knowledge is the project's: one list, shared by every agent (P20/P21).
   // The agent file may still carry a `knowledge` list from before; nothing
   // reads it and this panel no longer offers it.
+  // The folders of this project: one per machine, announced by each TUI that
+  // has a `link.toml` pointing here (DA6). Read-only on this side — a machine
+  // says where it works, the web does not guess it.
+  let linkedFolders = $state<LinkedFolder[]>([]);
+
   let knowledgeFiles = $state<string[]>([]);
   let knowledgeError = $state<string | null>(null);
   let knowledgeBusy = $state(false);
@@ -884,7 +891,19 @@
   });
 
   async function loadProjectExtras(): Promise<void> {
-    await Promise.all([loadMemoryBinding(), loadKnowledge()]);
+    await Promise.all([loadMemoryBinding(), loadKnowledge(), loadLinkedFolders()]);
+  }
+
+  async function loadLinkedFolders(): Promise<void> {
+    try {
+      const res = await serverFetch(`/api/projects/${slug}/folders`);
+      if (!res.ok) return;
+      const body = await res.json();
+      linkedFolders = Array.isArray(body) ? body : [];
+    } catch {
+      // The tab says "none yet", which is also what a server that cannot
+      // answer shows: the list is a convenience, never a blocker.
+    }
   }
 
   async function loadMemoryBinding(): Promise<void> {
@@ -1182,6 +1201,22 @@
           {/if}
         </div>
       {/if}
+
+      <div class="project-folders">
+        <span class="field-label">{copy.projectFolders}</span>
+        <p class="project-hint">{copy.projectFoldersHint}</p>
+        {#if linkedFolders.length > 0}
+          <div class="knowledge-list">
+            {#each linkedFolders as folder}
+              <div class="knowledge-chip">
+                <span>{linkedFolderLabel(folder)}</span>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <div class="empty-knowledge">{copy.projectFoldersEmpty}</div>
+        {/if}
+      </div>
 
       <div class="project-knowledge">
         <span class="field-label">{copy.projectKnowledge}</span>

@@ -123,6 +123,28 @@ pub(crate) fn projects_from_api(body: &str) -> Result<Vec<ServerProject>, String
         .collect())
 }
 
+/// The body of the announcement the server stores: which machine, which path.
+///
+/// The path is the folder as **this** machine spells it. The two computers of
+/// one project write different ones on purpose: «portatil ·
+/// /home/user/proyectos/x» and «workstation · D:\\x» are how a person recognises
+/// which is which, and a normalised path would lose exactly that.
+pub(crate) fn announce_body(workspace_dir: &Path, machine: &str) -> serde_json::Value {
+    serde_json::json!({
+        "machine": machine.trim(),
+        "path": workspace_dir.display().to_string(),
+    })
+}
+
+/// Where a folder announces itself.
+pub(crate) fn announce_url(base_url: &str, slug: &str) -> String {
+    format!(
+        "{}/api/projects/{}/folders",
+        base_url.trim_end_matches('/'),
+        slug
+    )
+}
+
 /// `link.toml` of the folder this process is working in.
 pub(crate) fn link_file(workspace_dir: &Path) -> PathBuf {
     link_file_in(&blazer_core::blazer_workspaces_dir(), workspace_dir)
@@ -271,6 +293,24 @@ mod tests {
         clear_in(&workspaces, &folder).unwrap();
         assert!(read_in(&workspaces, &folder).is_none());
         clear_in(&workspaces, &folder).unwrap();
+    }
+
+    #[test]
+    fn the_announcement_carries_the_machine_and_the_folders_own_path() {
+        // What the server needs to show «portatil · /home/user/proyectos/x»
+        // in the Proyecto tab. The path is the folder as this machine spells
+        // it: the two machines of one project have different ones on purpose.
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = workspace(tmp.path(), "blazer");
+
+        let body = announce_body(&folder, "portatil");
+
+        assert_eq!(body["machine"], "portatil");
+        assert_eq!(body["path"], folder.display().to_string());
+        assert_eq!(
+            announce_url("http://server:8080/", "simracing"),
+            "http://server:8080/api/projects/simracing/folders"
+        );
     }
 
     #[test]

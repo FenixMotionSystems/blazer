@@ -416,6 +416,144 @@ pub async fn unbind_project_memory_handler(
     }
 }
 
+// =============================================================================
+// The folders linked to a project (DA6)
+// =============================================================================
+
+/// One folder that announced itself as linked to this project.
+///
+/// The link lives on the folder (`~/.blazer/workspaces/<id>/link.toml`); this
+/// is only the copy the server keeps so the Proyecto tab can say which
+/// machines are working on the project, and from where. The path each machine
+/// writes is its own (a Windows drive and a Linux home are not the same
+/// string), which is the point: the list is how a person recognises them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LinkedFolder {
+    pub machine: String,
+    pub path: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+}
+
+/// At most this many folders per project. Not a security limit but a sanity
+/// one: a machine that keeps changing its workspace directory must not grow
+/// the file for ever, and the tab lists what a person can read.
+const MAX_LINKED_FOLDERS: usize = 50;
+const MAX_MACHINE_CHARS: usize = 64;
+const MAX_PATH_CHARS: usize = 512;
+
+fn folders_file(project_dir: &Path) -> PathBuf {
+    project_dir.join(".blazer").join("folders.json")
+}
+
+/// The folders announced for a project, oldest announcement first.
+///
+/// A missing or unreadable file is an empty list: that is the truth for a
+/// project nobody has linked a folder to, and a hand-edited file must not take
+/// the panel down with it.
+pub fn linked_folders_in(project_dir: &Path) -> Vec<LinkedFolder> {
+    std::fs::read_to_string(folders_file(project_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<LinkedFolder>>(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_linked_folders_in(project_dir: &Path, folders: &[LinkedFolder]) -> Result<(), String> {
+    let path = folders_file(project_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let rendered = serde_json::to_string_pretty(folders).map_err(|e| e.to_string())?;
+    // Atomic, like every other file the server writes: a crash mid-write
+    // leaves the previous list, never half a file.
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, rendered).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// Store one announcement. The same (machine, path) replaces its entry instead
+/// of piling up (a TUI announces on every start), a new one goes to the end,
+/// and the oldest fall off the front past the cap.
+pub(crate) fn announce_folder_in(
+    project_dir: &Path,
+    machine: &str,
+    path: &str,
+    now: &str,
+) -> Result<(), String> {
+    let machine = machine.trim();
+    let path = path.trim();
+    if machine.is_empty() || path.is_empty() {
+        return Err("a linked folder needs a machine name and a path".into());
+    }
+    if machine.chars().count() > MAX_MACHINE_CHARS || path.chars().count() > MAX_PATH_CHARS {
+        return Err("the machine name or the path is too long".into());
+    }
+    let mut folders = linked_folders_in(project_dir);
+    folders.retain(|folder| !(folder.machine == machine && folder.path == path));
+    folders.push(LinkedFolder {
+        machine: machine.to_string(),
+        path: path.to_string(),
+        updated_at: now.to_string(),
+    });
+    while folders.len() > MAX_LINKED_FOLDERS {
+        folders.remove(0);
+    }
+    write_linked_folders_in(project_dir, &folders)
+}
+
+#[derive(serde::Deserialize)]
+pub struct AnnounceFolderRequest {
+    pub machine: String,
+    pub path: String,
+}
+
+/// POST /api/projects/:slug/folders — a TUI says where it works on this project.
+pub async fn announce_folder_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+    Json(payload): Json<AnnounceFolderRequest>,
+) -> Result<Json<Vec<LinkedFolder>>, Response> {
+    if !is_safe_slug(&slug) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
+    }
+    let dir = project_dir(&state, &slug);
+    if !dir.is_dir() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "project not found"})),
+        )
+            .into_response());
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    announce_folder_in(&dir, &payload.machine, &payload.path, &now).map_err(|error| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error})),
+        )
+            .into_response()
+    })?;
+    Ok(Json(linked_folders_in(&dir)))
+}
+
+/// GET /api/projects/:slug/folders — what the Proyecto tab lists.
+pub async fn list_linked_folders_handler(
+    State(state): State<Arc<crate::AppState>>,
+    AxumPath(slug): AxumPath<String>,
+) -> Result<Json<Vec<LinkedFolder>>, StatusCode> {
+    if !is_safe_slug(&slug) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let dir = project_dir(&state, &slug);
+    if !dir.is_dir() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(linked_folders_in(&dir)))
+}
+
 /// GET /api/projects/memory-targets — projects that own their memory (not
 /// themselves bound elsewhere), for the "bind to existing" picker.
 pub async fn list_memory_targets_handler(
@@ -3815,5 +3953,72 @@ mod tests {
         save_agent_with_history(dir.path(), &slug, &sample_agent("Revisor de estilo", "Two.")).unwrap();
         let listed = list_project_agents(dir.path());
         assert_eq!(listed.len(), 2);
+    }
+
+    // --- DA6: the folders linked to a project ------------------------------
+    //
+    // The TUI announces "this folder (this machine, this path) is linked to
+    // your project"; the Proyecto tab shows the list, so a person sees which
+    // machines are working on it. One file per project, plain JSON, no git.
+
+    #[test]
+    fn a_linked_folder_is_announced_and_listed_with_its_machine_and_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("simracing");
+        std::fs::create_dir_all(&project).unwrap();
+
+        announce_folder_in(&project, "portatil", "/home/user/proyectos/simracing", "t1")
+            .unwrap();
+        announce_folder_in(&project, "workstation", "D:\\simracing", "t2").unwrap();
+
+        let listed = linked_folders_in(&project);
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert!(listed
+            .iter()
+            .any(|f| f.machine == "portatil" && f.path == "/home/user/proyectos/simracing"));
+        assert!(listed
+            .iter()
+            .any(|f| f.machine == "workstation" && f.path == "D:\\simracing"));
+    }
+
+    #[test]
+    fn announcing_the_same_folder_again_updates_it_instead_of_duplicating_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("blog");
+        std::fs::create_dir_all(&project).unwrap();
+
+        announce_folder_in(&project, "portatil", "/home/user/proyectos/blog", "t1").unwrap();
+        announce_folder_in(&project, "portatil", "/home/user/proyectos/blog", "t2").unwrap();
+
+        let listed = linked_folders_in(&project);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(listed[0].updated_at, "t2");
+    }
+
+    #[test]
+    fn a_folder_announcement_needs_a_machine_and_a_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("blog");
+        std::fs::create_dir_all(&project).unwrap();
+
+        assert!(announce_folder_in(&project, "  ", "/home/x", "t1").is_err());
+        assert!(announce_folder_in(&project, "portatil", "   ", "t1").is_err());
+        // Nothing written by a refused announcement.
+        assert!(linked_folders_in(&project).is_empty());
+    }
+
+    #[test]
+    fn a_project_keeps_at_most_fifty_linked_folders() {
+        // Not a security limit but a sanity one: a machine that keeps changing
+        // its workspace directory must not grow the file for ever.
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("blog");
+        std::fs::create_dir_all(&project).unwrap();
+
+        for n in 0..60 {
+            announce_folder_in(&project, "portatil", &format!("/home/user/p{n}"), "t1").unwrap();
+        }
+
+        assert_eq!(linked_folders_in(&project).len(), 50);
     }
 }

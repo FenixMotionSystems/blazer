@@ -2072,6 +2072,11 @@ async fn main() -> Result<()> {
             "/api/projects/{slug}/memory/binding",
             get(agentes::get_project_memory_binding_handler),
         )
+        // Which folders of which machines are linked to this project (DA6).
+        .route(
+            "/api/projects/{slug}/folders",
+            get(agentes::list_linked_folders_handler).post(agentes::announce_folder_handler),
+        )
         .route(
             "/api/projects/memory-targets",
             get(agentes::list_memory_targets_handler),

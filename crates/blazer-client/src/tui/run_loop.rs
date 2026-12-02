@@ -1027,6 +1027,13 @@ where
                         "server" => match app.refresh_server_backend_state() {
                             Ok(_) => {
                                 app.refresh_sync_folders().await;
+                                // Where this folder works, for the Proyecto tab
+                                // of the linked project (DA6). Not worth a
+                                // message at start-up: a server that is up but
+                                // refuses only costs the list.
+                                if let Err(error) = app.announce_folder_link().await {
+                                    tracing::debug!(%error, "could not announce the linked folder");
+                                }
                                 AppStatus::Ready
                             }
                             Err(error) => AppStatus::Error(

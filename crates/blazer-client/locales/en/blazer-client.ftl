@@ -1013,6 +1013,7 @@ link-saved-unchecked = The server could not be asked whether that project exists
 link-bind-failed = Could not link: { $error }
 link-list-failed = Could not read the server's project list: { $error }
 link-unknown-project = '{ $slug }' is not a project on the server. Projects: { $projects }.
+link-announce-failed = The server could not be told that this folder works on the project (the link is saved anyway): { $error }
 
 # ==============================================================================
 # MCP action picker

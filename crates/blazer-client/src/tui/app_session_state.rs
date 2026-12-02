@@ -443,12 +443,24 @@ impl App {
                 }
                 let msg = match crate::folder_link::write(&workspace_dir, &slug) {
                     Ok(path) => {
+                        // Say where this folder works, right away: the person
+                        // just linked it, and the Proyecto tab is where they
+                        // check. A failure here does not undo the link — the
+                        // file is written and the next start announces again.
+                        let announced = self.announce_folder_link().await;
                         let mut text = i18n::t(
                             &lang,
                             "link-bound-saved",
                             &[("slug", &slug), ("path", &path.display().to_string())],
                         )
                         .to_string();
+                        if let Err(error) = announced {
+                            text.push_str(&i18n::t(
+                                &lang,
+                                "link-announce-failed",
+                                &[("error", &error)],
+                            ));
+                        }
                         if let Some(error) = unchecked {
                             text.push_str(&i18n::t(
                                 &lang,
