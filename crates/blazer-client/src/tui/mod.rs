@@ -143,6 +143,7 @@ pub(crate) mod test_env {
 mod app_mcp_client;
 mod app_mcp_local;
 mod app_mcp_picker;
+mod app_mcp_server_side;
 mod app_message_state;
 mod app_model_picker;
 mod app_model_selection;
@@ -395,6 +396,12 @@ pub struct App {
     /// session of this TUI. Started on the first session that wants them.
     pub(crate) local_mcp: Option<Arc<blazer_mcp::McpConnectionManager>>,
     pub(crate) local_mcp_events: Option<tokio::sync::broadcast::Receiver<blazer_mcp::McpEvent>>,
+
+    /// The connectors the server owns, whose keys and address live there: the
+    /// one exception in AGENTS.md. `server_mcp_key` is the address and
+    /// credential it was read with, so `server switch` starts a fresh one.
+    pub(crate) server_mcp: Option<Arc<crate::server_mcp::ServerMcpCatalog>>,
+    pub(crate) server_mcp_key: Option<(String, Option<String>)>,
 
     /// Transient notifications, drawn over everything including modals.
     ///
@@ -897,6 +904,8 @@ impl Default for App {
             connection_snapshot: BlazerClientTomlConnection::default(),
             local_mcp: None,
             local_mcp_events: None,
+            server_mcp: None,
+            server_mcp_key: None,
             toasts: Default::default(),
             session_picker_toast: None,
             history_hint_toast: None,
@@ -2151,6 +2160,10 @@ impl App {
             .unwrap_or_else(|| session_store_dir.clone());
         let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
         let local_mcp = self.ensure_local_mcp();
+        // The server's own connectors, read at every turn: one switched on in
+        // the web is news in this session's next notice, which is when the
+        // model can use it. In direct mode there is no server to ask.
+        let server_mcp = self.ensure_server_mcp().await;
         mcp_ms = step.elapsed().as_millis();
         step = Instant::now();
         let user_hooks =
@@ -2356,10 +2369,23 @@ impl App {
             };
             builder.permission_mode(session_mode::permission_mode_for(builder_mode.as_str()))
         };
+        // One `mcp_call`, two estates: a name this machine runs is answered
+        // here, a name only the server has goes there (AGENTS.md, the
+        // exception). `CompositeMcpExecutor::of` leaves a single side alone.
+        let mcp_executor: Option<Arc<dyn blazer_core::agent::McpToolExecutor>> =
+            blazer_core::agent::CompositeMcpExecutor::of(
+                local_mcp
+                    .clone()
+                    .map(|manager| manager as Arc<dyn blazer_core::agent::McpToolExecutor>),
+                server_mcp
+                    .map(|catalog| catalog as Arc<dyn blazer_core::agent::McpToolExecutor>),
+            );
         if let Some(mcp_manager) = local_mcp {
+            builder = builder.with_hook(Arc::new(blazer_mcp::McpDetectionHook::new(mcp_manager)));
+        }
+        if let Some(mcp_executor) = mcp_executor {
             builder = builder
-                .mcp_executor(mcp_manager.clone())
-                .with_hook(Arc::new(blazer_mcp::McpDetectionHook::new(mcp_manager)))
+                .mcp_executor(mcp_executor)
                 .mcp_summary_hint(MCP_PROMPT_HINT.to_string());
         }
         // Other sessions of this Blazer can reach this turn. The registry keeps

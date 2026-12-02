@@ -53,6 +53,15 @@ pub trait McpToolExecutor: Send + Sync {
     fn foreground_limit(&self) -> Option<std::time::Duration> {
         None
     }
+
+    /// True when the MCP server of that name is this executor's to run,
+    /// connected or not. It is what decides which side of a
+    /// [`CompositeMcpExecutor`](super::CompositeMcpExecutor) answers a
+    /// `mcp_call`: a name on this machine belongs to this machine, and a
+    /// server that is merely down must not be answered by the other side.
+    fn knows_mcp_server(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 // =============================================================================

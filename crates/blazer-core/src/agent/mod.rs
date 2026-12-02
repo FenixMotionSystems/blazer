@@ -1,5 +1,7 @@
 pub mod types;
 pub use types::*;
+mod mcp_composite;
+pub use mcp_composite::CompositeMcpExecutor;
 pub mod canvas_stream;
 mod doom_loop;
 pub mod goal;
