@@ -210,6 +210,7 @@ fn remote_config(url: String) -> McpServerConfig {
         headers: HashMap::new(),
         bearer_token_env: None,
         tool_timeout_secs: None,
+        oauth: None,
     }
 }
 

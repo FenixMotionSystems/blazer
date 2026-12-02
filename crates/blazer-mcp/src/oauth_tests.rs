@@ -40,6 +40,10 @@ struct FakeAuth {
     /// What the metadata says it can do for PKCE. The default is the only
     /// method Blazer speaks.
     challenge_methods: Vec<String>,
+    /// Whether this server registers clients on its own (RFC 7591).
+    registers_clients: bool,
+    /// The body of every registration request, in order.
+    registrations: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Default for FakeAuth {
@@ -48,6 +52,8 @@ impl Default for FakeAuth {
             exchanges: Arc::default(),
             asked: Arc::default(),
             challenge_methods: vec!["S256".to_string()],
+            registers_clients: true,
+            registrations: Arc::default(),
         }
     }
 }
@@ -55,6 +61,13 @@ impl Default for FakeAuth {
 impl FakeAuth {
     fn asked(&self) -> Vec<String> {
         self.asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn registrations(&self) -> Vec<Value> {
+        self.registrations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
@@ -69,12 +82,31 @@ async fn metadata(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(uri.path().to_string());
-    Json(json!({
+    let mut document = json!({
         "issuer": base,
         "authorization_endpoint": format!("{base}/authorize"),
         "token_endpoint": format!("{base}/token"),
         "response_types_supported": ["code"],
         "code_challenge_methods_supported": fake.challenge_methods,
+    });
+    if fake.registers_clients {
+        document["registration_endpoint"] = json!(format!("{base}/register"));
+    }
+    Json(document).into_response()
+}
+
+/// Client registration (RFC 7591): the server issues the identifier, and what
+/// the client asked for is what a test reads back.
+async fn register(State((base, fake)): State<(String, FakeAuth)>, Json(body): Json<Value>) -> Response {
+    let _ = base;
+    fake.registrations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(body);
+    Json(json!({
+        "client_id": "client-from-the-fake-server",
+        "client_secret": "a-secret-the-fake-server-issued",
+        "token_endpoint_auth_method": "client_secret_post",
     }))
     .into_response()
 }
@@ -130,6 +162,7 @@ async fn spawn_auth_server_with(fake: FakeAuth) -> (String, FakeAuth) {
     );
     let app = Router::new()
         .route("/.well-known/oauth-authorization-server", get(metadata))
+        .route("/register", post(register))
         .route("/token", post(token))
         .with_state((base.clone(), fake.clone()));
     tokio::spawn(async move {
@@ -225,6 +258,7 @@ fn remote_config(name: &str, url: &str) -> McpServerConfig {
         headers: HashMap::new(),
         bearer_token_env: None,
         tool_timeout_secs: None,
+        oauth: None,
     }
 }
 
@@ -322,7 +356,7 @@ async fn a_login_keeps_its_pkce_verifier_until_the_answer_comes_back() {
     let server = unique("login");
     let redirect = "http://127.0.0.1:43210/callback";
 
-    let start = oauth::begin_login(&server, &format!("{auth_base}/mcp"), redirect)
+    let start = oauth::begin_login(&server, &format!("{auth_base}/mcp"), redirect, None)
         .await
         .expect("the login did not start");
 
@@ -544,7 +578,7 @@ async fn the_resource_says_which_authorization_server_to_ask() {
     let (mcp_url, resource) = spawn_resource(&[auth_base.clone()], Publishes::UnderThePath).await;
     let server = unique("discovered");
 
-    let start = oauth::begin_login(&server, &mcp_url, "http://127.0.0.1:9/callback")
+    let start = oauth::begin_login(&server, &mcp_url, "http://127.0.0.1:9/callback", None)
         .await
         .expect("the login did not start");
     let pending = oauth::take_pending(&start.state).expect("the login state was not kept");
@@ -589,7 +623,7 @@ async fn a_document_at_the_root_is_found_after_the_path_one() {
     let (auth_base, _) = spawn_auth_server().await;
     let (mcp_url, resource) = spawn_resource(&[auth_base.clone()], Publishes::AtTheRoot).await;
 
-    let start = oauth::begin_login(&unique("root"), &mcp_url, "http://127.0.0.1:9/callback")
+    let start = oauth::begin_login(&unique("root"), &mcp_url, "http://127.0.0.1:9/callback", None)
         .await
         .expect("the login did not start");
     let pending = oauth::take_pending(&start.state).expect("the login state was not kept");
@@ -617,7 +651,7 @@ async fn the_document_is_also_read_from_the_401_challenge() {
     let (auth_base, _) = spawn_auth_server().await;
     let (mcp_url, _) = spawn_resource(&[auth_base.clone()], Publishes::OnlyInTheChallenge).await;
 
-    let start = oauth::begin_login(&unique("challenge"), &mcp_url, "http://127.0.0.1:9/callback")
+    let start = oauth::begin_login(&unique("challenge"), &mcp_url, "http://127.0.0.1:9/callback", None)
         .await
         .expect("the login did not start");
     let pending = oauth::take_pending(&start.state).expect("the login state was not kept");
@@ -635,12 +669,187 @@ async fn a_server_that_cannot_do_s256_is_refused_before_the_browser_opens() {
     let (auth_base, _) = spawn_auth_server_without_s256().await;
     let (mcp_url, _) = spawn_resource(&[auth_base], Publishes::AtTheRoot).await;
 
-    let error = oauth::begin_login(&unique("plain"), &mcp_url, "http://127.0.0.1:9/callback")
+    let error = oauth::begin_login(&unique("plain"), &mcp_url, "http://127.0.0.1:9/callback", None)
         .await
         .err()
         .expect("a server without S256 was accepted");
     assert!(
         error.to_string().contains("S256"),
         "the error does not say what is missing: {error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Who is the client: dynamic registration (RFC 7591)
+// ---------------------------------------------------------------------------
+
+/// A server that offers registration issues the identifier: what the client
+/// sends is its name, the address it comes back to and that it holds no secret.
+/// The identifier it gets is the one it uses from then on, which is why the
+/// fixed `claurst` of the first draft could never work.
+#[tokio::test]
+async fn the_server_issues_the_client_id_and_the_login_uses_it() {
+    let (auth_base, auth) = spawn_auth_server().await;
+    let (mcp_url, _) = spawn_resource(&[auth_base.clone()], Publishes::UnderThePath).await;
+
+    let start = oauth::begin_login(
+        &unique("registered"),
+        &mcp_url,
+        "http://127.0.0.1:9/callback",
+        None,
+    )
+    .await
+    .expect("the login did not start");
+
+    let registrations = auth.registrations();
+    assert_eq!(registrations.len(), 1, "the client was not registered once");
+    assert_eq!(registrations[0]["client_name"], "Blazer");
+    assert_eq!(
+        registrations[0]["redirect_uris"][0], "http://127.0.0.1:9/callback",
+        "the address the person comes back to was not the one registered"
+    );
+    assert_eq!(
+        registrations[0]["token_endpoint_auth_method"], "none",
+        "a client that cannot keep a secret has to say so"
+    );
+
+    let pending = oauth::take_pending(&start.state).expect("the login state was not kept");
+    assert_eq!(pending.client_id, "client-from-the-fake-server");
+    assert!(
+        start
+            .auth_url
+            .contains("client_id=client-from-the-fake-server"),
+        "the authorization url does not carry the id the server issued: {}",
+        start.auth_url
+    );
+    assert!(
+        !start.auth_url.contains("claurst"),
+        "the fixed client id is still in the url: {}",
+        start.auth_url
+    );
+}
+
+/// Registering once is enough: a client that registered before is the same
+/// client the next time, and a server does not have to be asked again.
+#[tokio::test]
+async fn a_registered_client_is_used_again_instead_of_registering_twice() {
+    let (auth_base, auth) = spawn_auth_server().await;
+    let (mcp_url, _) = spawn_resource(&[auth_base.clone()], Publishes::UnderThePath).await;
+    let server = unique("reused");
+
+    oauth::begin_login(&server, &mcp_url, "http://127.0.0.1:9/callback", None)
+        .await
+        .expect("the first login did not start");
+    let start = oauth::begin_login(&server, &mcp_url, "http://127.0.0.1:9/callback", None)
+        .await
+        .expect("the second login did not start");
+
+    assert_eq!(
+        auth.registrations().len(),
+        1,
+        "the server was asked to register the client again"
+    );
+    let pending = oauth::take_pending(&start.state).expect("the login state was not kept");
+    assert_eq!(pending.client_id, "client-from-the-fake-server");
+}
+
+/// A server that registers nobody: the identifier has to come from the
+/// configuration, and the secret with it.
+#[tokio::test]
+async fn without_registration_the_client_id_comes_from_the_configuration() {
+    let (auth_base, auth) = spawn_auth_server_with(FakeAuth {
+        registers_clients: false,
+        ..FakeAuth::default()
+    })
+    .await;
+    let (mcp_url, _) = spawn_resource(&[auth_base], Publishes::AtTheRoot).await;
+    let configured = crate::types::OAuthClientConfig {
+        client_id: Some("client-from-mcp-json".to_string()),
+        client_secret: Some("secret-from-mcp-json".to_string()),
+        scopes: None,
+    };
+
+    let start = oauth::begin_login(
+        &unique("configured"),
+        &mcp_url,
+        "http://127.0.0.1:9/callback",
+        Some(&configured),
+    )
+    .await
+    .expect("the login did not start");
+
+    let pending = oauth::take_pending(&start.state).expect("the login state was not kept");
+    assert_eq!(pending.client_id, "client-from-mcp-json");
+    assert_eq!(
+        pending.client_secret.as_deref(),
+        Some("secret-from-mcp-json")
+    );
+    assert!(
+        start.auth_url.contains("client_id=client-from-mcp-json"),
+        "the configured id did not reach the url: {}",
+        start.auth_url
+    );
+    assert!(auth.registrations().is_empty(), "nobody was to be registered");
+    assert!(
+        !start.auth_url.contains("secret-from-mcp-json"),
+        "the client secret reached a url the browser shows: {}",
+        start.auth_url
+    );
+}
+
+/// Neither registered nor configured: say which key of `mcp.json` is missing
+/// instead of sending a login that the server will refuse.
+#[tokio::test]
+async fn a_server_that_registers_nobody_and_no_configured_id_says_what_is_missing() {
+    let (auth_base, _) = spawn_auth_server_with(FakeAuth {
+        registers_clients: false,
+        ..FakeAuth::default()
+    })
+    .await;
+    let (mcp_url, _) = spawn_resource(&[auth_base], Publishes::AtTheRoot).await;
+
+    let error = oauth::begin_login(&unique("nobody"), &mcp_url, "http://127.0.0.1:9/callback", None)
+        .await
+        .err()
+        .expect("a login without a client was started");
+    let message = error.to_string();
+    assert!(
+        message.contains("oauth") && message.contains("clientId"),
+        "the error does not say what to write in mcp.json: {message}"
+    );
+}
+
+/// The block that marks a server as one that logs in: `"oauth": {}` is enough
+/// when the server registers clients itself, and it carries the identifier when
+/// it does not. Both spellings of each key are accepted, because hand-written
+/// files use both.
+#[test]
+fn the_oauth_block_of_mcp_json_is_read_in_every_shape_it_is_written() {
+    let empty: McpServerConfig =
+        serde_json::from_str(r#"{"type":"http","url":"https://mcp.example.com/mcp","oauth":{}}"#)
+            .expect("an empty oauth block does not parse");
+    assert!(
+        empty.oauth.is_some(),
+        "a server that says it has oauth was left without it"
+    );
+
+    let written: McpServerConfig = serde_json::from_str(
+        r#"{"type":"http","url":"https://mcp.example.com/mcp",
+            "oauth":{"clientId":"abc","client_secret":"s3cret","scopes":["files:read"]}}"#,
+    )
+    .expect("an oauth block with a client does not parse");
+    let oauth = written.oauth.clone().expect("the block was dropped");
+    assert_eq!(oauth.client_id.as_deref(), Some("abc"));
+    assert_eq!(oauth.client_secret.as_deref(), Some("s3cret"));
+    assert_eq!(oauth.scopes, Some(vec!["files:read".to_string()]));
+
+    let none: McpServerConfig = serde_json::from_str(r#"{"command":"kicad-mcp"}"#)
+        .expect("a local server does not parse");
+    assert!(none.oauth.is_none());
+
+    // A client secret printed anywhere is a secret given away.
+    assert!(
+        !format!("{written:?}").contains("s3cret"),
+        "the debug of a config prints the client secret"
     );
 }

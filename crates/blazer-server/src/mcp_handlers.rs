@@ -300,6 +300,9 @@ fn config_from_request(
         headers,
         bearer_token_env,
         tool_timeout_secs: previous.and_then(|server| server.tool_timeout_secs),
+        // The form does not write the oauth block yet; an id written by hand in
+        // `mcp.json` survives an edit from the web.
+        oauth: previous.and_then(|server| server.oauth.clone()),
     })
 }
 
@@ -830,6 +833,11 @@ mod tests {
             )]),
             bearer_token_env: Some("BLAZER_TEST_KEY".to_string()),
             tool_timeout_secs: Some(1800),
+            oauth: Some(blazer_mcp::OAuthClientConfig {
+                client_id: Some("a-client-written-by-hand".to_string()),
+                client_secret: Some("a-secret-written-by-hand".to_string()),
+                scopes: None,
+            }),
         };
         let request = McpConfigUpsertRequest {
             url: Some("https://mcp.example.com/mcp".to_string()),
@@ -843,6 +851,14 @@ mod tests {
             Some("${BLAZER_TEST_HEADER}")
         );
         assert_eq!(config.bearer_token_env.as_deref(), Some("BLAZER_TEST_KEY"));
+        assert_eq!(
+            config
+                .oauth
+                .as_ref()
+                .and_then(|oauth| oauth.client_id.as_deref()),
+            Some("a-client-written-by-hand"),
+            "an edit from the web threw the oauth client away"
+        );
     }
 
     /// A config read back after saving must not print a key it carries.

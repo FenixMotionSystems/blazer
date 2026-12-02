@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::types::McpServerConfig;
+use crate::types::{McpServerConfig, OAuthClientConfig};
 
 /// Where the MCP tokens live inside the credential store: one namespace, one
 /// entry per server.
@@ -524,20 +524,192 @@ pub async fn discover(mcp_url: &str) -> anyhow::Result<Discovered> {
 /// Client identity to use when the server does not register one on its own.
 ///
 /// The fixed `claurst` identity the first draft carried is gone: an
-/// authorization server that lists clients by id would answer 400 to a name it
-/// never issued. What replaces it is the dynamic registration a server offers
+/// authorization server that lists clients by id answers 400 to a name it never
+/// issued. What replaces it is the dynamic registration a server offers
 /// (RFC 7591) or an id from the configuration.
 pub const CLIENT_NAME: &str = "Blazer";
+
+/// A client the authorization server knows, either because it registered it
+/// itself (RFC 7591) or because a person wrote the id in `mcp.json`.
+///
+/// It is kept under `~/.blazer/mcp-oauth/clients/`, written 0600 when it holds
+/// a secret, so the next login — and every refresh after it — uses the same
+/// client instead of registering a new one at every turn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientRegistration {
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    /// The two endpoints this registration belongs to. A server that moved its
+    /// authorization server is a different one, and its registration is no
+    /// good there.
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+}
+
+/// A name a server's own files can be called: anything that is not a letter or
+/// a digit becomes one dash, so two servers cannot land on the same file by
+/// accident when their names differ only in punctuation.
+fn slug(name: &str) -> String {
+    let mut slug: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    // A name made only of punctuation is not a name, and neither is nothing.
+    if slug.trim_matches('-').is_empty() {
+        slug = "server".to_string();
+    }
+    slug
+}
+
+fn client_path(server_name: &str) -> PathBuf {
+    oauth_dir()
+        .join("clients")
+        .join(format!("{}.json", slug(server_name)))
+}
+
+pub fn get_client(server_name: &str) -> Option<ClientRegistration> {
+    let bytes = std::fs::read(client_path(server_name)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn store_client(server_name: &str, client: &ClientRegistration) -> anyhow::Result<()> {
+    let json = serde_json::to_string_pretty(client)?;
+    let path = client_path(server_name);
+    blazer_common::auth::write_secret_file(&path, json.as_bytes()).map_err(|error| {
+        anyhow::anyhow!(
+            "the oauth client could not be written to {}: {error}",
+            path.display()
+        )
+    })
+}
+
+/// Registers this client at the server (RFC 7591) and keeps what it issues.
+///
+/// The request says what the protocol wants a public client to say: a name, the
+/// address the person comes back to, the grant it will use and that it holds no
+/// secret. The answer is the identifier everything from then on is asked under.
+async fn register_client(
+    server_name: &str,
+    client: &reqwest::Client,
+    registration_endpoint: &str,
+    authorization_endpoint: &str,
+    token_endpoint: &str,
+    redirect_uri: &str,
+) -> anyhow::Result<ClientRegistration> {
+    let response = client
+        .post(registration_endpoint)
+        .json(&serde_json::json!({
+            "client_name": CLIENT_NAME,
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none",
+            "application_type": "native",
+        }))
+        .send()
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "registering this client at {registration_endpoint} failed: {error}"
+            )
+        })?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!(
+            "the registration endpoint refused this client with HTTP {status}: {}",
+            body.trim().chars().take(300).collect::<String>()
+        );
+    }
+    let body: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| anyhow::anyhow!("the registration answer is not JSON: {error}"))?;
+    let client_id = body["client_id"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("the registration answer carries no client_id"))?;
+    let registration = ClientRegistration {
+        client_id,
+        client_secret: body["client_secret"].as_str().map(str::to_string),
+        authorization_endpoint: authorization_endpoint.to_string(),
+        token_endpoint: token_endpoint.to_string(),
+    };
+    store_client(server_name, &registration)?;
+    Ok(registration)
+}
+
+/// The client of this login: the one that was registered before, the one the
+/// configuration names, or a new registration — in that order.
+async fn client_for(
+    server_name: &str,
+    http: &reqwest::Client,
+    metadata: &AuthorizationServerMetadata,
+    authorization_endpoint: &str,
+    token_endpoint: &str,
+    redirect_uri: &str,
+    configured: Option<&OAuthClientConfig>,
+) -> anyhow::Result<ClientRegistration> {
+    // A person who wrote an id in `mcp.json` is the one who knows: it wins over
+    // whatever was registered before, which may belong to a client they removed.
+    if let Some(configured) = configured {
+        if let Some(client_id) = configured
+            .client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return Ok(ClientRegistration {
+                client_id: client_id.to_string(),
+                client_secret: configured
+                    .client_secret
+                    .clone()
+                    .filter(|secret| !secret.trim().is_empty()),
+                authorization_endpoint: authorization_endpoint.to_string(),
+                token_endpoint: token_endpoint.to_string(),
+            });
+        }
+    }
+
+    if let Some(previous) = get_client(server_name) {
+        let same_server = previous.authorization_endpoint == authorization_endpoint
+            && previous.token_endpoint == token_endpoint;
+        if same_server {
+            return Ok(previous);
+        }
+    }
+
+    let Some(endpoint) = metadata.registration_endpoint.as_deref() else {
+        anyhow::bail!(
+            "'{server_name}' does not register clients on its own, so a client has to be written in mcp.json: \"oauth\": {{ \"clientId\": \"…\" }} (with \"clientSecret\" when the server issued one)"
+        );
+    };
+    register_client(
+        server_name,
+        http,
+        endpoint,
+        authorization_endpoint,
+        token_endpoint,
+        redirect_uri,
+    )
+    .await
+}
 
 /// Starts an authorization-code login with PKCE for one MCP server.
 ///
 /// `redirect_uri` is where the person's browser will come back to: a loopback
 /// address for the TUI, a route of the web for the server. The verifier stays on
 /// disk under the state, so the answer can be exchanged when it arrives.
+/// `configured` is the server's `oauth` block from `mcp.json`, when it has one.
 pub async fn begin_login(
     server_name: &str,
     mcp_url: &str,
     redirect_uri: &str,
+    configured: Option<&OAuthClientConfig>,
 ) -> anyhow::Result<LoginStart> {
     prune_pending();
     let discovered = discover(mcp_url).await?;
@@ -552,23 +724,42 @@ pub async fn begin_login(
         .clone()
         .expect("discover rejects metadata without one");
 
+    let http = http_client()?;
+    let client = client_for(
+        server_name,
+        &http,
+        &discovered.metadata,
+        &authorization_endpoint,
+        &token_endpoint,
+        redirect_uri,
+        configured,
+    )
+    .await?;
+
     let verifier = pkce_verifier();
     let challenge = pkce_challenge(&verifier);
     let state = random_token();
-    let client_id = "claurst".to_string();
 
     let mut auth_url = format!(
         "{}?response_type=code&client_id={}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={}",
         authorization_endpoint,
-        urlencoding::encode(&client_id),
+        urlencoding::encode(&client.client_id),
         urlencoding::encode(redirect_uri),
         challenge,
         urlencoding::encode(&state),
     );
-    let scope = discovered.scopes.join(" ");
+    let scope = configured
+        .and_then(|configured| configured.scopes.clone())
+        .filter(|scopes| !scopes.is_empty())
+        .unwrap_or_else(|| discovered.scopes.clone())
+        .join(" ");
     if !scope.is_empty() {
         auth_url.push_str(&format!("&scope={}", urlencoding::encode(&scope)));
     }
+    auth_url.push_str(&format!(
+        "&resource={}",
+        urlencoding::encode(&discovered.resource)
+    ));
 
     let pending = PendingLogin {
         server_name: server_name.to_string(),
@@ -576,8 +767,8 @@ pub async fn begin_login(
         authorization_endpoint,
         token_endpoint,
         registration_endpoint: discovered.metadata.registration_endpoint.clone(),
-        client_id,
-        client_secret: None,
+        client_id: client.client_id,
+        client_secret: client.client_secret,
         verifier: verifier.clone(),
         state: state.clone(),
         redirect_uri: redirect_uri.to_string(),

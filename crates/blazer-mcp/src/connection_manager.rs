@@ -543,7 +543,7 @@ impl McpConnectionManager {
         let url = config.url.as_deref().ok_or_else(|| {
             anyhow::anyhow!("MCP server '{}' has no url to log in to", name)
         })?;
-        crate::oauth::begin_login(name, url, redirect_uri).await
+        crate::oauth::begin_login(name, url, redirect_uri, config.oauth.as_ref()).await
     }
 
     /// Answers a login that was started: exchanges the code, keeps the token and
@@ -735,6 +735,7 @@ mod tests {
                         url: None,
                         server_type: "stdio".to_string(),
                         tool_timeout_secs: None,
+                        oauth: None,
                     },
                 )
             })
