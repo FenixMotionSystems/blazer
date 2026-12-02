@@ -273,6 +273,68 @@ impl App {
         Ok((args, env))
     }
 
+    /// The body `POST /api/mcp/config/upsert` gets for one `/mcp add`. A local
+    /// server needs the command that starts it; a remote one is named by the
+    /// url it is reached at, and `sse` is the name an older Blazer wrote for
+    /// the same transport, so it is stored as it was typed. The error is the
+    /// line the person reads, already in their language.
+    pub(super) fn mcp_add_payload(
+        lang: &LanguageIdentifier,
+        parts: &[&str],
+    ) -> std::result::Result<serde_json::Value, String> {
+        let kind = parts.first().copied().unwrap_or_default();
+        let name = parts.get(1).copied().unwrap_or_default().trim();
+        let rest = parts.get(2..).unwrap_or_default();
+        if name.is_empty() {
+            return Err(crate::tui::i18n::t_simple(lang, "mcp-usage-add-generic").into_owned());
+        }
+
+        match kind {
+            "stdio" => {
+                let command = rest.first().copied().unwrap_or_default().trim();
+                if command.is_empty() {
+                    return Err(
+                        crate::tui::i18n::t_simple(lang, "mcp-usage-add-stdio").into_owned()
+                    );
+                }
+                let (args, env) = Self::parse_mcp_stdio_args(lang, &rest[1..])?;
+                Ok(serde_json::json!({
+                    "name": name,
+                    "serverType": "stdio",
+                    "command": command,
+                    "args": args,
+                    "env": env,
+                    "url": serde_json::Value::Null,
+                }))
+            }
+            transport @ ("http" | "sse") => {
+                let url = rest.first().copied().unwrap_or_default().trim();
+                if url.is_empty() {
+                    return Err(crate::tui::i18n::t(
+                        lang,
+                        "mcp-usage-add-remote",
+                        &[("transport", &transport)],
+                    )
+                    .into_owned());
+                }
+                // Only http(s) can be reached, and an entry that cannot would
+                // be saved and then reported as down for ever. The url is not
+                // repeated in the message: it may carry a key in its query.
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return Err(
+                        crate::tui::i18n::t_simple(lang, "mcp-url-not-http").into_owned()
+                    );
+                }
+                Ok(serde_json::json!({
+                    "name": name,
+                    "serverType": transport,
+                    "url": url,
+                }))
+            }
+            _ => Err(crate::tui::i18n::t_simple(lang, "mcp-usage-add-generic").into_owned()),
+        }
+    }
+
     pub(super) fn summarize_name_list(lang: &LanguageIdentifier, names: &[String]) -> String {
         if names.is_empty() {
             return "—".to_string();
@@ -543,42 +605,24 @@ impl App {
                 format!("{server}\n\n{}", self.reload_local_mcp().await)
             }
             Some("add") if parts.get(2).is_none() => self.open_mcp_action_picker(true),
-            Some("add") => match parts.get(2).copied() {
-                Some("stdio") => match (parts.get(3).copied(), parts.get(4).copied()) {
-                    (Some(name), Some(command))
-                        if !name.trim().is_empty() && !command.trim().is_empty() =>
-                    {
-                        match Self::parse_mcp_stdio_args(&lang, &parts[5..]) {
-                            Ok((args, env)) => {
-                                let payload = serde_json::json!({
-                                    "name": name.trim(),
-                                    "serverType": "stdio",
-                                    "command": command.trim(),
-                                    "args": args,
-                                    "env": env,
-                                    "url": serde_json::Value::Null,
-                                });
-                                match Self::upsert_server_mcp_config(&server_url, payload).await {
-                                    Ok(response) => {
-                                        let saved =
-                                            crate::tui::i18n::t_simple(&lang, "mcp-action-saved")
-                                                .into_owned();
-                                        Self::format_mcp_action(&lang, &saved, response)
-                                    }
-                                    Err(error) => crate::tui::i18n::t(
-                                        &lang,
-                                        "mcp-save-error",
-                                        &[("name", &name), ("error", &error)],
-                                    )
-                                    .into_owned(),
-                                }
-                            }
-                            Err(error) => error,
+            Some("add") => match Self::mcp_add_payload(&lang, &parts[2..]) {
+                Ok(payload) => {
+                    let name = parts.get(3).copied().unwrap_or_default();
+                    match Self::upsert_server_mcp_config(&server_url, payload).await {
+                        Ok(response) => {
+                            let saved = crate::tui::i18n::t_simple(&lang, "mcp-action-saved")
+                                .into_owned();
+                            Self::format_mcp_action(&lang, &saved, response)
                         }
+                        Err(error) => crate::tui::i18n::t(
+                            &lang,
+                            "mcp-save-error",
+                            &[("name", &name), ("error", &error)],
+                        )
+                        .into_owned(),
                     }
-                    _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-add-stdio").into_owned(),
-                },
-                _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-add-generic").into_owned(),
+                }
+                Err(message) => message,
             },
             Some("remove") => match parts.get(2).copied() {
                 Some(name) if !name.trim().is_empty() => {
@@ -659,6 +703,91 @@ impl App {
             }
             Some(other) => crate::tui::i18n::t(&lang, "mcp-subcommand-invalid", &[("sub", &other)])
                 .into_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod add_tests {
+    use super::*;
+
+    fn lang() -> LanguageIdentifier {
+        crate::tui::i18n::lang_en()
+    }
+
+    /// The lot that taught the client to reach a remote server left this
+    /// command behind: it only knew how to write a `stdio` entry, so
+    /// `/mcp add http` answered with the stdio syntax, and the help text kept
+    /// saying that only stdio servers work.
+    #[test]
+    fn a_remote_server_added_from_the_tui_carries_its_url() {
+        let payload = App::mcp_add_payload(&lang(), &["http", "mail", "http://127.0.0.1:8081/mcp"])
+            .expect("a remote server with its url");
+
+        assert_eq!(payload["name"], "mail");
+        assert_eq!(payload["serverType"], "http");
+        assert_eq!(payload["url"], "http://127.0.0.1:8081/mcp");
+        assert!(payload.get("command").is_none(), "{payload}");
+    }
+
+    /// `sse` is the name an older Blazer wrote for the same remote transport,
+    /// so a person typing it gets that name stored, not a refusal.
+    #[test]
+    fn sse_is_the_same_remote_server_under_its_old_name() {
+        let payload = App::mcp_add_payload(&lang(), &["sse", "legacy", "https://mcp.example.com/sse"])
+            .expect("a remote server named the old way");
+
+        assert_eq!(payload["serverType"], "sse");
+        assert_eq!(payload["url"], "https://mcp.example.com/sse");
+    }
+
+    #[test]
+    fn a_remote_server_without_a_url_is_refused_and_says_how() {
+        let error = App::mcp_add_payload(&lang(), &["http", "mail"]).expect_err("no url");
+
+        assert!(error.contains("/mcp add http"), "{error}");
+    }
+
+    /// The server refuses a url it cannot reach anyway; saying it here stops
+    /// the entry from being written and then reported as down for ever.
+    #[test]
+    fn a_url_that_is_not_http_is_refused() {
+        let error = App::mcp_add_payload(&lang(), &["http", "mail", "ftp://host/mcp"])
+            .expect_err("an unreachable url");
+
+        assert!(error.contains("http"), "{error}");
+    }
+
+    /// The local case keeps its shape: the command, its arguments and the
+    /// environment the server reads.
+    #[test]
+    fn a_local_server_still_carries_its_command_arguments_and_environment() {
+        let payload = App::mcp_add_payload(
+            &lang(),
+            &["stdio", "fs", "npx", "server", "/tmp", "--env", "KEY=value"],
+        )
+        .expect("a local server");
+
+        assert_eq!(payload["serverType"], "stdio");
+        assert_eq!(payload["command"], "npx");
+        assert_eq!(payload["args"], serde_json::json!(["server", "/tmp"]));
+        assert_eq!(payload["env"]["KEY"], "value");
+        assert!(payload["url"].is_null(), "{payload}");
+    }
+
+    /// The two new lines are shown to a person reading either language; a key
+    /// missing from one of the two files reaches them as `{missing: …}`.
+    #[test]
+    fn the_new_usage_lines_resolve_in_both_languages() {
+        for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
+            let remote = crate::tui::i18n::t(
+                &lang,
+                "mcp-usage-add-remote",
+                &[("transport", &"http")],
+            );
+            assert!(!remote.starts_with("{missing"), "{remote}");
+            let wrong_url = crate::tui::i18n::t_simple(&lang, "mcp-url-not-http");
+            assert!(!wrong_url.starts_with("{missing"), "{wrong_url}");
         }
     }
 }
