@@ -1,0 +1,384 @@
+//! The connectors the server owns, seen from this machine.
+//!
+//! A TUI in server mode runs its own tools, but the connectors that live on the
+//! server — a Docker with its own keys, the mail, the bot — have nothing here to
+//! reach them: their address and their credentials are on the server. AGENTS.md
+//! allows exactly that one exception, and this is its client half:
+//!
+//! - `GET /api/mcp/tools` is the list the server publishes, read when the agent
+//!   is built so `tool_search` and the turn's notice can name them;
+//! - `POST /api/tools/execute` with `mcp_call` is the call, and the server
+//!   refuses any name that is not one of its own.
+//!
+//! The same type is what a headless agent with `connection: server` gets, so the
+//! two cannot disagree about which connectors the server has.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use blazer_core::agent::McpToolExecutor;
+use blazer_core::tools::McpToolEntry;
+
+/// How long the list may take before a turn stops waiting for it. A LAN answers
+/// in single-digit milliseconds; a black-holed address must not cost the turn.
+pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What the server says about one of its connectors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectorState {
+    /// Connected and answering.
+    Up,
+    /// Connecting, or coming back on its own.
+    #[default]
+    Waiting,
+    /// It gave up; someone has to restart it on the server.
+    Down,
+}
+
+/// One connector of the server's, as it publishes it.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConnector {
+    pub name: String,
+    #[serde(default)]
+    pub state: ConnectorState,
+    /// Its handshake's guide, when it wrote one.
+    #[serde(default)]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<McpToolEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogAnswer {
+    #[serde(default)]
+    servers: Vec<ServerConnector>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CallRequest<'a> {
+    tool_name: &'a str,
+    args: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+struct CallAnswer {
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    output: String,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// The server's connectors and the call that reaches them. Shared by every turn
+/// of the session: the list is refreshed where it is read, never copied.
+pub struct ServerMcpCatalog {
+    base_url: String,
+    token: Option<String>,
+    client: reqwest::Client,
+    connectors: Mutex<Vec<ServerConnector>>,
+}
+
+impl ServerMcpCatalog {
+    pub fn new(base_url: impl Into<String>, token: Option<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            token: token.filter(|token| !token.trim().is_empty()),
+            client: reqwest::Client::new(),
+            connectors: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<ServerConnector>> {
+        self.connectors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The list as it is known right now: what the last refresh read.
+    pub fn connectors(&self) -> Vec<ServerConnector> {
+        self.lock().clone()
+    }
+
+    /// Re-reads `GET /api/mcp/tools`. A failure keeps the list it had: a blip
+    /// must not make the session's connectors disappear mid-turn, and the next
+    /// turn asks again. Returns how many the server published.
+    pub async fn refresh(&self) -> Result<usize, String> {
+        let url = format!("{}/api/mcp/tools", self.base_url);
+        let mut request = self.client.get(&url);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = tokio::time::timeout(LIST_TIMEOUT, request.send())
+            .await
+            .map_err(|_| {
+                format!(
+                    "{url} did not answer in {} s",
+                    LIST_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(|error| format!("{url}: {error}"))?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| format!("{url}: {error}"))?;
+        if !status.is_success() {
+            return Err(format!("{url} answered HTTP {}", status.as_u16()));
+        }
+        let answer: CatalogAnswer =
+            serde_json::from_str(&body).map_err(|error| format!("{url}: {error}"))?;
+        let count = answer.servers.len();
+        *self.lock() = answer.servers;
+        Ok(count)
+    }
+}
+
+#[async_trait]
+impl McpToolExecutor for ServerMcpCatalog {
+    async fn call_mcp_tool(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> anyhow::Result<String> {
+        if !self.knows_mcp_server(server_name) {
+            return Err(anyhow::anyhow!(
+                "Unknown MCP server '{server_name}': the server published no connector with that name."
+            ));
+        }
+        let url = format!("{}/api/tools/execute", self.base_url);
+        let mut request = self.client.post(&url).json(&CallRequest {
+            tool_name: "mcp_call",
+            args: serde_json::json!({
+                "server_name": server_name,
+                "tool_name": tool_name,
+                "arguments": arguments,
+            }),
+        });
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| anyhow::anyhow!("Failed to reach the server at {url}: {error}"))?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| anyhow::anyhow!("{url} answered HTTP {}: {error}", status.as_u16()))?;
+        let answer: CallAnswer = serde_json::from_str(&body).map_err(|error| {
+            anyhow::anyhow!(
+                "The server returned an invalid answer (HTTP {}): {error}",
+                status.as_u16()
+            )
+        })?;
+        if !answer.success {
+            return Err(anyhow::anyhow!(
+                "{}",
+                answer.error.unwrap_or_else(|| format!(
+                    "The server refused the call with HTTP {}",
+                    status.as_u16()
+                ))
+            ));
+        }
+        Ok(answer.output)
+    }
+
+    fn live_mcp_tools(&self) -> Option<Vec<McpToolEntry>> {
+        Some(
+            self.connectors()
+                .into_iter()
+                .flat_map(|connector| connector.tools)
+                .collect(),
+        )
+    }
+
+    fn live_mcp_instructions(&self) -> Option<Vec<(String, String)>> {
+        let guides: Vec<(String, String)> = self
+            .connectors()
+            .into_iter()
+            .filter_map(|connector| {
+                let guide = connector.instructions?;
+                let guide = guide.trim().to_string();
+                (!guide.is_empty()).then_some((connector.name, guide))
+            })
+            .collect();
+        (!guides.is_empty()).then_some(guides)
+    }
+
+    fn knows_mcp_server(&self, name: &str) -> bool {
+        self.lock().iter().any(|connector| connector.name == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A server that answers each path with its own canned body and keeps the
+    /// path and body of every request. Nothing real is called.
+    async fn fake_server(
+        answers: Vec<(&'static str, &'static str)>,
+    ) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = Arc::clone(&log);
+                let answers = answers.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head_end, content_len) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (pos + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + content_len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    log.lock().unwrap().push((path.clone(), body));
+                    let payload = answers
+                        .iter()
+                        .find(|(wanted, _)| *wanted == path)
+                        .map(|(_, body)| *body)
+                        .unwrap_or("{}");
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    const ONE_CONNECTOR: &str = r#"{
+        "enabled": true,
+        "servers": [{
+            "name": "correo",
+            "state": "up",
+            "instructions": "Read the inbox; ask before sending.",
+            "tools": [{
+                "serverName": "correo",
+                "toolName": "mail_read",
+                "description": "Reads the inbox",
+                "inputSchema": {"type": "object"},
+                "annotations": {"readOnly": true, "alwaysAsk": true}
+            }]
+        }]
+    }"#;
+
+    #[tokio::test]
+    async fn the_list_the_server_publishes_is_what_the_model_sees() {
+        let (base, seen) = fake_server(vec![("/api/mcp/tools", ONE_CONNECTOR)]).await;
+        let catalog = ServerMcpCatalog::new(&base, Some("a-token".into()));
+
+        assert_eq!(catalog.refresh().await.unwrap(), 1);
+
+        let tools = catalog.live_mcp_tools().expect("a published list");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].server_name, "correo");
+        assert_eq!(tools[0].tool_name, "mail_read");
+        // The card's `always_ask` travelled with the tool: the permission rules
+        // of the 42 lot are the same for a connector that lives on the server.
+        assert!(tools[0].annotations.always_ask);
+        assert_eq!(
+            catalog.live_mcp_instructions(),
+            Some(vec![(
+                "correo".to_string(),
+                "Read the inbox; ask before sending.".to_string()
+            )])
+        );
+        assert!(catalog.knows_mcp_server("correo"));
+        assert!(!catalog.knows_mcp_server("kicad"));
+        assert_eq!(
+            seen.lock().unwrap().first().map(|(path, _)| path.as_str()),
+            Some("/api/mcp/tools")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_is_asked_of_the_server_and_its_answer_comes_back() {
+        let (base, seen) = fake_server(vec![
+            ("/api/mcp/tools", ONE_CONNECTOR),
+            ("/api/tools/execute", r#"{"success":true,"output":"un correo"}"#),
+        ])
+        .await;
+        let catalog = ServerMcpCatalog::new(&base, None);
+        catalog.refresh().await.unwrap();
+
+        let answer = catalog
+            .call_mcp_tool("correo", "mail_read", serde_json::json!({"folder": "inbox"}))
+            .await
+            .unwrap();
+
+        assert_eq!(answer, "un correo");
+        let asked = seen.lock().unwrap().clone();
+        let (path, body) = asked.last().expect("one request");
+        assert_eq!(path, "/api/tools/execute");
+        let sent: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(sent["toolName"], "mcp_call");
+        assert_eq!(sent["args"]["server_name"], "correo");
+        assert_eq!(sent["args"]["tool_name"], "mail_read");
+        // The arguments reach the connector untouched: the server does not
+        // reinterpret them, it hands them over.
+        assert_eq!(sent["args"]["arguments"]["folder"], "inbox");
+    }
+
+    #[tokio::test]
+    async fn a_name_the_server_never_published_is_refused_here() {
+        let (base, seen) = fake_server(vec![(
+            "/api/tools/execute",
+            r#"{"success":true,"output":"nunca"}"#,
+        )])
+        .await;
+        let catalog = ServerMcpCatalog::new(&base, None);
+
+        let error = catalog
+            .call_mcp_tool("nadie", "nada", serde_json::json!({}))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("nadie"), "{error}");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "nothing was sent for a name the server does not have"
+        );
+    }
+}

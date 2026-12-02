@@ -933,6 +933,13 @@ impl McpToolExecutor for McpConnectionManager {
     fn foreground_limit(&self) -> Option<Duration> {
         Some(self.inner.limits.foreground)
     }
+
+    fn knows_mcp_server(&self, name: &str) -> bool {
+        // Configured, not connected: a server this manager owns stays its own
+        // while it is down, so the answer is "it is down", not "never heard of
+        // it" — which is what the other side of a composite would say.
+        lock(&self.inner.servers).contains_key(name)
+    }
 }
 
 #[cfg(test)]

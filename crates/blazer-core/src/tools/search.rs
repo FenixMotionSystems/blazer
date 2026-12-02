@@ -8,7 +8,12 @@ use walkdir::WalkDir;
 use super::bash::truncate_if_long;
 
 /// A tool discovered from a connected MCP server. Plain strings — no blazer-mcp types.
-#[derive(Debug, Clone)]
+///
+/// It travels as JSON when the server publishes the connectors it owns
+/// (`GET /api/mcp/tools`) and when a client reads that answer back, so the
+/// names on the wire are this one's.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpToolEntry {
     pub server_name: String,
     pub tool_name: String,
@@ -17,13 +22,17 @@ pub struct McpToolEntry {
     /// to stay a listing; `select:` and `include_schema` hand it over as it is,
     /// because a tool with rich arguments reached the model broken otherwise.
     pub input_schema: Value,
+    /// A server that says nothing about its tool gets the careful reading:
+    /// asking is the default, not the exception.
+    #[serde(default)]
     pub annotations: McpToolAnnotations,
 }
 
 /// What a server says about one of its tools, and whether the person accepted
 /// that. The hints are the standard's (`annotations` in `tools/list`); the
 /// card's `always_ask` is Blazer's own, inside the handshake's `_meta`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct McpToolAnnotations {
     /// `readOnlyHint`: the server says the tool only reads. A hint, not an
     /// order: it only skips the question when the person accepted it when
