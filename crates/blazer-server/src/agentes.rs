@@ -936,6 +936,9 @@ pub async fn put_agent_handler(
         ));
     }
     let dir = project_dir(&state, &slug);
+    // The panel no longer sends `mcp` (DA3). Silence is not a delete: the
+    // file's own list survives a save that does not name it.
+    let def = preserve_unedited_fields(def, load_project_agent(&dir).as_ref());
     match save_agent_with_history(&dir, DEFAULT_AGENT_SLUG, &def) {
         Ok(()) => Ok(Json(json!({"ok": true, "name": def.name}))),
         Err(e) => Err((
@@ -1082,6 +1085,8 @@ pub async fn put_agent_by_slug_handler(
             .into_response());
     }
     let dir = project_dir(&state, &params.slug);
+    let existing = load_project_agent_by_slug(&dir, Some(&params.agent_slug));
+    let def = preserve_unedited_fields(def, existing.as_ref());
     let result = save_agent_with_history(&dir, &params.agent_slug, &def);
     match result {
         Ok(()) => Ok(Json(json!({"ok": true, "name": def.name}))),
@@ -1135,6 +1140,8 @@ pub async fn create_agent_handler(
                 .into_response())
         }
     };
+    let existing = load_project_agent_by_slug(&dir, Some(&agent_slug));
+    let def = preserve_unedited_fields(def, existing.as_ref());
     match save_agent_with_history(&dir, &agent_slug, &def) {
         Ok(()) => Ok(Json(json!({
             "ok": true,
@@ -3571,6 +3578,81 @@ mod tests {
             None,
         );
         assert!(empty.mcp.is_empty());
+    }
+
+    /// Review lote 35, point 2.1. The promise above was kept by the panel, not
+    /// by this server: no save handler called `preserve_unedited_fields`, so
+    /// the list survived only because the panel echoes the whole JSON back.
+    /// This drives the real handlers with the body the form sends today —
+    /// every field it shows and no `mcp` key at all.
+    #[tokio::test]
+    async fn a_handler_save_that_never_names_mcp_keeps_the_list_the_file_carried() {
+        let worktrees = tempdir().unwrap();
+        std::fs::create_dir_all(worktrees.path().join("projects")).unwrap();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(worktrees.path()));
+
+        let stored = AgentDefinition {
+            name: "Traductor".into(),
+            description: "Traduce notas.".into(),
+            system_prompt: "You translate.".into(),
+            permission_mode: PermissionMode::Default,
+            max_iterations: None,
+            generation: GenerationConfig::default(),
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec!["filesystem".to_string()],
+        };
+        let project = project_dir(&state, "traductor");
+        std::fs::create_dir_all(project.join(".blazer")).unwrap();
+        save_project_agent(&project, &stored).unwrap();
+        save_project_agent_by_slug(&project, "revisor", &stored).unwrap();
+
+        // The form's body: what the panel knows about the agent, minus the
+        // field it no longer offers, with the name it edited.
+        let form = |name: &str| {
+            let mut value = serde_json::to_value(&stored).unwrap();
+            value["name"] = serde_json::json!(name);
+            value.as_object_mut().unwrap().remove("mcp");
+            assert!(!value.as_object().unwrap().contains_key("mcp"));
+            serde_json::from_value::<AgentDefinition>(value).unwrap()
+        };
+
+        let legacy = put_agent_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("traductor".to_string()),
+            axum::Json(form("Traductora")),
+        )
+        .await;
+        assert!(legacy.is_ok(), "the project's agent save went through");
+
+        let specialist = put_agent_by_slug_handler(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(AgentSlugParams {
+                slug: "traductor".to_string(),
+                agent_slug: "revisor".to_string(),
+            }),
+            axum::Json(form("Revisora")),
+        )
+        .await;
+        assert!(specialist.is_ok(), "the specialist save went through");
+
+        for (loaded, name) in [
+            (load_project_agent(&project), "Traductora"),
+            (
+                load_project_agent_by_slug(&project, Some("revisor")),
+                "Revisora",
+            ),
+        ] {
+            let back = loaded.expect("the saved agent");
+            assert_eq!(back.name, name, "the form's edit landed");
+            assert_eq!(
+                back.mcp,
+                vec!["filesystem".to_string()],
+                "a field the form does not send must survive the save"
+            );
+        }
     }
 
     /// DA3, task 5 (P14). A starter is a sentence saying what the agent is good
