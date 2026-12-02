@@ -280,12 +280,19 @@ pub(crate) async fn list_assets_handler(State(state): State<Arc<AppState>>) -> i
 }
 
 /// GET /api/assets/{slug} — drill into one project.
+///
+/// `files` and `artifacts` stay flat (that is what a delete acts on); `chats`
+/// is the same project grouped by conversation, like the loose chats of
+/// `/api/assets`, so the drill-in reads like the rest of the screen (02-12).
 pub(crate) async fn list_project_assets_handler(
     axum::extract::Path(slug): axum::extract::Path<String>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
     let sessions = sessions_dir(&state.config);
+    let chats = crate::files::collect_project_chat_assets(&worktrees_dir, &sessions, slug.trim())
+        .await
+        .unwrap_or_default();
     match crate::files::collect_project_assets(&worktrees_dir, &sessions, slug.trim()).await {
         Ok((files, artifacts)) => (
             StatusCode::OK,
@@ -293,6 +300,7 @@ pub(crate) async fn list_project_assets_handler(
                 "slug": slug.trim(),
                 "files": files,
                 "artifacts": artifacts,
+                "chats": chats,
             })),
         ),
         Err(e) => (
@@ -362,5 +370,151 @@ pub(crate) async fn delete_asset_handler(
             StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({ "error": e.to_string() })),
         ),
+    }
+}
+
+#[cfg(test)]
+mod project_chat_assets_tests {
+    use super::*;
+    use crate::project_root_tests::test_state_with_worktrees_dir;
+    use axum::body::Body;
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+
+    /// A file the person uploaded inside a project's chat.
+    fn upload(base: &std::path::Path, project: Option<&str>, session: &str, id: &str, name: &str) {
+        let pile = crate::files::project_assets_dir(base, project);
+        std::fs::create_dir_all(&pile).unwrap();
+        let stored = format!("{id}-{name}");
+        std::fs::write(pile.join(&stored), b"png").unwrap();
+        let record = serde_json::json!({
+            "id": id,
+            "sessionId": session,
+            "originalName": name,
+            "storedName": stored,
+            "relativePath": format!("workspaces/{session}/assets/{stored}"),
+            "absolutePath": pile.join(&stored).display().to_string(),
+            "mimeType": "image/png",
+            "kind": "image",
+            "sizeBytes": 3,
+            "createdAt": "2026-12-01T11:00:00Z",
+            "textPreview": null,
+            "parseStatus": "parsed",
+            "contentSha256": "sha",
+        });
+        std::fs::write(pile.join(format!("{id}.json")), record.to_string()).unwrap();
+    }
+
+    /// What the model published inside a project's chat.
+    fn published(base: &std::path::Path, session: &str, name: &str) {
+        let dir = crate::files::artifacts_dir(base, session);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("aaa-{name}")), "# listo\n").unwrap();
+    }
+
+    fn index(sessions: &std::path::Path) {
+        std::fs::create_dir_all(sessions).unwrap();
+        std::fs::write(
+            sessions.join("index.json"),
+            serde_json::json!([
+                { "id": "chat-uno", "title": "Diseño del logo", "preview": null,
+                  "project_dir": "viajes", "created_at": "2026-12-01T09:00:00Z",
+                  "last_updated": "2026-12-01T10:00:00Z" },
+                { "id": "chat-dos", "title": "Facturas", "preview": null,
+                  "project_dir": "viajes", "created_at": "2026-12-01T09:30:00Z",
+                  "last_updated": "2026-12-01T09:30:00Z" },
+                { "id": "child", "title": "Subagente", "preview": null,
+                  "project_dir": "viajes", "parent_session_id": "chat-uno",
+                  "created_at": "2026-12-01T09:10:00Z",
+                  "last_updated": "2026-12-01T09:10:00Z" },
+                { "id": "suelto", "title": "Chat suelto", "preview": null,
+                  "project_dir": null, "created_at": "2026-12-01T08:00:00Z",
+                  "last_updated": "2026-12-01T08:00:00Z" }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// The drill-in of a project listed its files flat: the uploads and the
+    /// artifacts of every conversation mixed, with the chat's own title nowhere.
+    /// A loose chat has been grouped by conversation since lote 17; a chat inside
+    /// a project has to read the same way (02-12).
+    #[tokio::test]
+    async fn the_project_view_groups_its_files_by_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let state = std::sync::Arc::new(test_state_with_worktrees_dir(base));
+        let sessions = crate::sessions_dir(&state.config);
+        index(&sessions);
+
+        uploaded_in_project(base, "chat-uno");
+        published(base, "chat-uno", "logo.png");
+        uploaded_in_project(base, "chat-dos");
+        // A loose chat's upload: it belongs to the loose pile, never here.
+        upload(base, None, "suelto", "upl-suelto", "suelta.png");
+
+        let app = Router::new()
+            .route("/api/assets/project/{slug}", get(list_project_assets_handler))
+            .with_state(state);
+        let response = app
+            .oneshot(
+                axum::http::Request::get("/api/assets/project/viajes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        let chats = json["chats"].as_array().expect("the project's chats, grouped");
+        let ids: Vec<&str> = chats
+            .iter()
+            .map(|chat| chat["sessionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2, "one group per chat with files: {json}");
+        assert!(ids.contains(&"chat-uno") && ids.contains(&"chat-dos"), "{ids:?}");
+        assert!(
+            !ids.contains(&"child"),
+            "a subagent's artifacts belong to the chat that spawned it: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"suelto"),
+            "a loose chat is not this project's: {ids:?}"
+        );
+
+        let uno = chats
+            .iter()
+            .find(|chat| chat["sessionId"] == "chat-uno")
+            .unwrap();
+        assert_eq!(uno["title"], "Diseño del logo");
+        let origins: Vec<&str> = uno["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["origin"].as_str().unwrap())
+            .collect();
+        assert!(origins.contains(&"model"), "the published one: {origins:?}");
+        assert!(origins.contains(&"user"), "the uploaded one: {origins:?}");
+        assert_eq!(
+            uno["items"].as_array().unwrap().len(),
+            2,
+            "the file of chat-dos must not land in chat-uno: {uno}"
+        );
+
+        // The flat lists stay: they are what the person deletes by, and a chat
+        // that no longer exists still has its uploads there.
+        assert!(json["files"].as_array().is_some());
+        assert!(json["artifacts"].as_array().is_some());
+    }
+
+    fn uploaded_in_project(base: &std::path::Path, session: &str) {
+        let id = format!("upl-{session}");
+        upload(base, Some("viajes"), session, &id, "foto.png");
     }
 }

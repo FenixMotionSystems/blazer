@@ -163,6 +163,26 @@ export function buildAssetRows(
   return rows;
 }
 
+/**
+ * The rows of one project, opened in the manager.
+ *
+ * The same shapes as the global view, one level down: a chat inside a project
+ * is a group of its own, exactly like a chat without one (lote 17). The uploads
+ * and artifacts no chat claims — a conversation that was deleted keeps its
+ * records in the project's pile — stay flat rows, or those bytes could not be
+ * deleted from here.
+ */
+export function buildScopeAssetRows(
+  files: AssetFile[],
+  chats: ChatAssetGroup[],
+  /** What an untitled chat is called, in the language the screen speaks. */
+  untitled: string,
+  sort: AssetSort = 'recent',
+): AssetRow[] {
+  const grouped = new Set(chats.flatMap((chat) => chat.items.map((item) => item.id)));
+  return buildAssetRows(files.filter((file) => !grouped.has(file.id)), [], untitled, sort, chats);
+}
+
 /** The name of a chat row. A conversation with no title still needs one to
  *  click, and the empty string would leave a blank row. `untitled` comes from
  *  the screen's own copy (`assetUntitled`), so the row speaks the app's

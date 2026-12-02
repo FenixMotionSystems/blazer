@@ -453,9 +453,17 @@ pub async fn summarise_projects(
 
 /// The loose pile: uploads from sessions with no project.
 pub async fn collect_shared_assets(base_dir: &Path) -> Result<Vec<SessionFileRecord>> {
+    collect_pile(base_dir, None).await
+}
+
+/// Every upload in one scope's pile: the loose one (`None`) or a project's.
+pub async fn collect_pile(
+    base_dir: &Path,
+    project: Option<&str>,
+) -> Result<Vec<SessionFileRecord>> {
     let mut files = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let pile = project_assets_dir(base_dir, None);
+    let pile = project_assets_dir(base_dir, project);
     if !pile.exists() {
         return Ok(files);
     }
@@ -513,24 +521,52 @@ pub struct ChatAssetGroup {
 /// that only showed up — the uploads — as anonymous rows, if at all. A project
 /// is one row because drilling in is a click; a chat is one row because the
 /// title is the only thing that tells two conversations apart.
-///
-/// Only top-level sessions: a subagent's artifacts belong to the chat that
-/// spawned it, and a session with no files is not a row.
 pub async fn collect_chat_assets(
     base_dir: &Path,
     sessions_dir: &Path,
 ) -> Result<Vec<ChatAssetGroup>> {
+    chat_asset_groups(base_dir, sessions_dir, None).await
+}
+
+/// The same grouping for the chats that live inside one project (02-12).
+///
+/// Drilling into a project listed its uploads and its artifacts flat: every
+/// conversation mixed, with no title in sight. A chat inside a project reads
+/// like a loose one — a group with its own files — and the pile it draws its
+/// uploads from is the project's.
+pub async fn collect_project_chat_assets(
+    base_dir: &Path,
+    sessions_dir: &Path,
+    slug: &str,
+) -> Result<Vec<ChatAssetGroup>> {
+    if !crate::sync::is_safe_slug(slug) {
+        anyhow::bail!("invalid project slug: {slug}");
+    }
+    chat_asset_groups(base_dir, sessions_dir, Some(slug.trim())).await
+}
+
+/// One group per conversation of this scope: the loose chats (`None`) or the
+/// chats of one project.
+///
+/// Only top-level sessions: a subagent's artifacts belong to the chat that
+/// spawned it, and a session with no files is not a row.
+async fn chat_asset_groups(
+    base_dir: &Path,
+    sessions_dir: &Path,
+    project: Option<&str>,
+) -> Result<Vec<ChatAssetGroup>> {
     let index = blazer_core::load_session_index_in_dir(sessions_dir).unwrap_or_default();
-    let uploads = collect_shared_assets(base_dir).await.unwrap_or_default();
+    let uploads = collect_pile(base_dir, project).await.unwrap_or_default();
 
     let mut groups = Vec::new();
     for entry in index {
-        if entry
+        // The conversation belongs to this scope or it does not.
+        let entry_project = entry
             .project_dir
             .as_deref()
             .map(str::trim)
-            .is_some_and(|slug| !slug.is_empty())
-        {
+            .filter(|slug| !slug.is_empty());
+        if entry_project != project {
             continue;
         }
         if entry.parent_session_id.is_some() || !blazer_core::is_safe_session_id(&entry.id) {

@@ -28,6 +28,7 @@
   import {
     assetSessionLabel,
     buildAssetRows,
+    buildScopeAssetRows,
     chatRowName,
     describeDeleteImpact,
     describeProject,
@@ -62,10 +63,13 @@
     ),
   );
 
+  // Inside a project: the chats carry their files, as the loose ones do, and
+  // whatever no chat claims stays a row of its own (an upload from a deleted
+  // conversation still has to be deletable from here).
   const scopeRows = $derived(
-    buildAssetRows(
+    buildScopeAssetRows(
       [...settingsData.assetsScopeFiles, ...settingsData.assetsScopeArtifacts],
-      [],
+      settingsData.assetsScopeChats,
       copy.assetUntitled,
       sort,
     ),
