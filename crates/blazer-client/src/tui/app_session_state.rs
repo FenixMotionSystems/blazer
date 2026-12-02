@@ -1422,6 +1422,19 @@ impl App {
             Some(QueuedCommand::SlashCommand(cmd))
                 if command_bypasses_ready_gate(cmd.split_whitespace().next().unwrap_or_default())
         );
+        // A message cannot leave while the server is restarting (`/server`
+        // mode): popping it would only push it back with a fresh notice, over
+        // and over, and shuffle the order of everything queued behind it. It
+        // waits at the head of the queue for the watch to say the server is
+        // back. Orders still drain — `/server off` is how someone in this state
+        // gets out of it.
+        let head_is_a_message = matches!(
+            self.command_queue.peek(),
+            Some(QueuedCommand::UserTurn { .. } | QueuedCommand::UserMessage(_))
+        );
+        if head_is_a_message && self.server_restart_wait().is_some() {
+            return;
+        }
         // The global `app.status` conflates every session. A background swarm
         // keeps it `Generating` even when the FOCUSED session is idle, which
         // stranded a member-completion wake on an idle coordinator until the

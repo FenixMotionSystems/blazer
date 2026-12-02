@@ -517,6 +517,22 @@ fn chip_spans(text: &str, theme: &Theme) -> Vec<Span<'static>> {
 }
 
 fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::style::Color) {
+    let (icon, text, colour) = status_summary_of(app, theme);
+    // Server mode, and the server is not answering: the bar keeps whatever the
+    // turn is doing and adds how long until the next try. A turn that hangs on
+    // a socket the deploy left behind reads as "Generando…" for an hour
+    // otherwise, with no hint that the server is what is missing.
+    match app.server_restart_wait() {
+        Some(retry_in) => {
+            let secs = retry_in.as_secs().max(1);
+            let wait = tr!(app, "server-restarting-bar", secs = secs);
+            ("⚠", format!("{text} · {wait}"), theme.warning)
+        }
+        None => (icon, text, colour),
+    }
+}
+
+fn status_summary_of(app: &App, theme: &Theme) -> (&'static str, String, ratatui::style::Color) {
     // Point 7 of the compaction redesign (2026-09-28): pure rendering, never
     // blocking. `compacting_since` is set/cleared by the `Compacting`/
     // `Compacted` events that already flow through the normal AgentMessage
