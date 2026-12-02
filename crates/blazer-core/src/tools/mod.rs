@@ -150,6 +150,7 @@ pub use supershell::{clean_notice_line, global_shell_registry, SuperShellEvent};
 pub mod bash_classifier;
 pub mod browser;
 pub mod computer_use;
+pub mod control_tokens;
 pub mod file;
 pub mod generate;
 pub(crate) mod git_backup;
