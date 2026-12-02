@@ -9030,6 +9030,85 @@ mod tests {
         assert_eq!(limits.get("mistral"), Some(&3), "the file fills the rest");
     }
 
+    /// Lote 30, both tasks at once, as `agents serve` lives it: the environment
+    /// beats `[agent_limits]`, the file beats `/props`, and `/props` speaks only
+    /// for a local provider that neither of them capped. A cloud provider is
+    /// never asked, so it ends with no ceiling at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_ceiling_chain_is_environment_then_file_then_props_then_none() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let blazer = home.path().join(".blazer");
+        std::fs::create_dir_all(&blazer).unwrap();
+        std::fs::write(
+            blazer.join("client.toml"),
+            "[agent_limits]\nlocal = 2\notra = 2\n",
+        )
+        .unwrap();
+        // One fake llama.cpp that says four slots to anyone who asks.
+        let props = FakeProps::serving(r#"{"total_slots":4}"#);
+
+        let previous = std::env::var_os(PROVIDER_LIMITS_ENV);
+        std::env::set_var(PROVIDER_LIMITS_ENV, "local=1");
+        let limits = provider_limits_for_daemon();
+        match previous {
+            Some(value) => std::env::set_var(PROVIDER_LIMITS_ENV, value),
+            None => std::env::remove_var(PROVIDER_LIMITS_ENV),
+        }
+        assert_eq!(limits.get("local"), Some(&1), "the environment is the boss");
+        assert_eq!(limits.get("otra"), Some(&2), "the file names what the environment does not");
+        assert!(!limits.contains_key("sola"), "nothing capped sola by hand");
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(
+            Host::new(10)
+                .with_provider_limits(limits)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime")),
+        );
+
+        // Put by hand: env over file over /props, and /props is not asked.
+        assert_eq!(
+            host.learn_local_ceiling("local", &props.url()).await,
+            LocalSlots::SetByHand(1),
+            "the environment beats the file and /props"
+        );
+        assert_eq!(
+            host.learn_local_ceiling("otra", &props.url()).await,
+            LocalSlots::SetByHand(2),
+            "the file beats /props"
+        );
+        assert_eq!(props.asked(), 0, "the machine spoke for both, so nobody was asked");
+
+        // Nobody capped it: /props is the only voice, and it is a local one.
+        assert_eq!(
+            host.learn_local_ceiling("sola", &props.url()).await,
+            LocalSlots::Slots(4),
+            "only a local provider nobody capped takes /props"
+        );
+        assert_eq!(props.asked(), 1, "one question for sola, and only one");
+        assert!(
+            props.paths().iter().all(|line| line.starts_with("GET /props ")),
+            "the probe asks /props at the server root: {:?}",
+            props.paths()
+        );
+
+        // A cloud provider is not asked and gets no ceiling.
+        assert_eq!(
+            host.learn_local_ceiling("mistral", "https://api.mistral.ai/v1").await,
+            LocalSlots::Remote
+        );
+        assert_eq!(props.asked(), 1, "a cloud provider is never asked");
+
+        let state = host.lock();
+        assert_eq!(state.provider_limits.get("local"), Some(&1));
+        assert_eq!(state.provider_limits.get("otra"), Some(&2));
+        assert_eq!(state.provider_limits.get("sola"), Some(&4));
+        assert!(
+            !state.provider_limits.contains_key("mistral"),
+            "a cloud provider never gets a ceiling"
+        );
+    }
+
     /// 21-11: 30 agents started against a four-slot llama.cpp and 26 ran at
     /// once. The host only had one global ceiling, so a provider's own limit
     /// (llama.cpp's slots, Mistral's half a request per second) could not be
