@@ -38,9 +38,23 @@ pub enum Cli {
     Reply(ReplyOptions),
     /// `blazer mcp`: the stdio MCP wrapper around the host.
     Mcp,
+    /// `blazer connector …`: what a connector made for Blazer is checked with.
+    Connector(ConnectorCommand),
     /// `blazer attach <nombre>`: open the TUI on a headless agent.
     Attach {
         name: String,
+    },
+}
+
+/// What `blazer connector` can do. One order so far: check a connector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectorCommand {
+    /// Connect to a connector and say in plain words what is wrong with it.
+    Check {
+        /// A URL of a remote connector, or the command of a local one.
+        target: String,
+        /// `es` or `en`; the environment decides when it is absent.
+        lang: Option<String>,
     },
 }
 
@@ -153,6 +167,7 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Cli, ParseError> {
             "agents" => return parse_agents(&args[1..]),
             "reply" => return parse_reply(&args[1..]),
             "mcp" => return Ok(Cli::Mcp),
+            "connector" | "conector" => return parse_connector(&args[1..]),
             "attach" => {
                 let name = args.get(1).ok_or_else(|| ParseError {
                     message: "`blazer attach` necesita el nombre del agente.".into(),
@@ -242,7 +257,7 @@ fn help_topic(args: &[&str]) -> Option<String> {
         return None;
     }
     let mut topic = first;
-    if topic == "agents" {
+    if topic == "agents" || topic == "connector" || topic == "conector" {
         if let Some(second) = args.get(1).filter(|word| !word.starts_with('-')) {
             topic.push(' ');
             topic.push_str(second);
@@ -406,6 +421,60 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
         }
         other => Err(ParseError {
             message: format!("Subcomando de `blazer agents` desconocido: «{other}»."),
+        }),
+    }
+}
+
+fn parse_connector(args: &[&str]) -> Result<Cli, ParseError> {
+    let Some(command) = args.first() else {
+        return Err(ParseError {
+            message: "`blazer connector` necesita un subcomando: check.".into(),
+        });
+    };
+    match *command {
+        "check" => {
+            let mut target: Vec<String> = Vec::new();
+            let mut lang = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index] {
+                    "--lang" => {
+                        let value = take_value(args, &mut index, "--lang")?;
+                        if !matches!(value, "es" | "en") {
+                            return Err(ParseError {
+                                message: format!("idioma desconocido «{value}»: usa `es` o `en`."),
+                            });
+                        }
+                        lang = Some(value.to_string());
+                    }
+                    other if other.starts_with('-') && !other.contains(char::is_whitespace) => {
+                        return Err(ParseError {
+                            message: format!(
+                                "No conozco la opción «{other}» de `blazer connector check`."
+                            ),
+                        });
+                    }
+                    // The command of a local connector carries its own flags
+                    // (`python3 hello.py --http 8080`), so anything after the
+                    // first word is the command, not ours.
+                    word => target.push(word.to_string()),
+                }
+                index += 1;
+            }
+            if target.is_empty() {
+                return Err(ParseError {
+                    message: "`blazer connector check` necesita una URL o un comando. Ejemplo: \
+                              blazer connector check \"python3 hello.py\""
+                        .into(),
+                });
+            }
+            Ok(Cli::Connector(ConnectorCommand::Check {
+                target: target.join(" "),
+                lang,
+            }))
+        }
+        other => Err(ParseError {
+            message: format!("Subcomando de `blazer connector` desconocido: «{other}»."),
         }),
     }
 }
@@ -627,6 +696,10 @@ pub fn help_text() -> String {
         ("attach", "Abre la interfaz sobre un agente sin pantalla."),
         ("mcp", "Habla MCP por stdio con las siete herramientas de agentes."),
         (
+            "connector",
+            "Comprueba un conector: saludo, ficha, anotaciones y esquemas.",
+        ),
+        (
             "version",
             "La versión instalada, el commit y la plataforma.",
         ),
@@ -829,6 +902,28 @@ pub fn command_help(topic: &str) -> String {
             "Habla MCP por stdio con las herramientas de agentes.",
             "OPCIONES",
             &[("-h, --help", "Esta ayuda.")],
+        ),
+        "connector" => (
+            "blazer connector <subcomando>",
+            "Comprueba un conector hecho para Blazer.",
+            "SUBCOMANDOS",
+            &[(
+                "check <url|comando>",
+                "Se conecta y dice en llano qué falla: saludo, ficha, anotaciones, esquemas y tiempos.",
+            )],
+        ),
+        "connector check" => (
+            "blazer connector check <url|comando> [--lang es|en]",
+            "Se conecta a un conector y dice en llano qué falla. Sale con 0 si está bien y con 1 si hay algo que arreglar.",
+            "OPCIONES",
+            &[
+                (
+                    "<url|comando>",
+                    "Una URL (http://…/mcp) de un conector remoto, o el comando de uno local entre comillas.",
+                ),
+                ("--lang es|en", "El idioma del informe. Por defecto, BLAZER_LANG o español."),
+                ("-h, --help", "Esta ayuda."),
+            ],
         ),
         "update" | "upgrade" => (
             "blazer update [--check]",

@@ -22,6 +22,7 @@ use std::io::{self, BufWriter};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod cli;
+mod connector_check;
 mod doctor;
 mod log_filter;
 mod logrotate;
@@ -132,6 +133,35 @@ async fn main() -> Result<()> {
         }
         Ok(cli::Cli::Update { check_only }) => return update::run_cli(check_only).await,
         Ok(cli::Cli::Doctor) => return doctor::run().await,
+        // `blazer connector check`: a person writing a connector wants to know
+        // whether it is ready, and the answer is an exit code as much as a
+        // report, so a script can tell.
+        Ok(cli::Cli::Connector(cli::ConnectorCommand::Check { target, lang })) => {
+            let lang = lang
+                .as_deref()
+                .and_then(connector_check::Lang::parse)
+                .unwrap_or_else(connector_check::Lang::from_env);
+            let report = match connector_check::check(lang, &target).await {
+                Ok(report) => report,
+                Err(error) => {
+                    let paint = cli::Paint::new();
+                    let (head, tail) = match lang {
+                        connector_check::Lang::Es => (
+                            format!("No se pudo hablar con «{target}»."),
+                            format!("{error}"),
+                        ),
+                        connector_check::Lang::En => (
+                            format!("Could not talk to «{target}»."),
+                            format!("{error}"),
+                        ),
+                    };
+                    eprintln!("{}\n{}", paint.warn(&head), tail);
+                    std::process::exit(1);
+                }
+            };
+            print!("{}", report.render(&cli::Paint::new()));
+            std::process::exit(if report.problems() == 0 { 0 } else { 1 });
+        }
         // Headless agents spend money too. These two arms used to return
         // before the ledger was switched on below, so from 15-11 (when they
         // were born) not one headless call reached `/cost` (found 28-11).
