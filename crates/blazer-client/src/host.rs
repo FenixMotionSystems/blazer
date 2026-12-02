@@ -2631,6 +2631,72 @@ impl Host {
         }
     }
 
+    /// Give one of the host's agents another name.
+    ///
+    /// The name is cleaned with the rules the core uses for a member
+    /// ([`blazer_core::subagent_name::requested_name`]): trimmed, lowercase,
+    /// letters, digits and dashes, at most 24 characters. A name another
+    /// agent or published session already answers to is refused rather than
+    /// handed `-2`: a rename is a deliberate act, and a suffix nobody asked
+    /// for would leave two names where the caller expected one.
+    ///
+    /// Everything that is keyed by the name moves with it — the map, the
+    /// stops still queued (a `wait` that has not collected them is waiting on
+    /// the old handle), the desktop notice mark and the spec a resume rebuilds
+    /// — and the record on disk is rewritten, so a restarted host shows the
+    /// agent under the name the person gave it. The session id does not
+    /// change: the transcript, the children and the spend stay where they are.
+    pub fn rename(&self, name: &str, new_name: &str) -> std::result::Result<String, Refusal> {
+        let cleaned = blazer_core::subagent_name::requested_name(new_name).ok_or_else(|| {
+            Refusal::new(
+                "invalid_name",
+                format!("«{new_name}» no deja ningún nombre utilizable"),
+            )
+        })?;
+        {
+            let mut state = self.lock();
+            if !state.agents.contains_key(name) {
+                // A published session is named by its own surface; the host
+                // only mirrors it.
+                if state.published_named(name).is_some() {
+                    return Err(Refusal::new(
+                        "not_renameable",
+                        format!(
+                            "«{name}» es una sesión de otra superficie: se renombra allí"
+                        ),
+                    ));
+                }
+                return Err(Refusal::not_found(name));
+            }
+            if cleaned != name && state.name_taken(&cleaned) {
+                return Err(Refusal::new(
+                    "name_taken",
+                    format!("ya hay un agente llamado «{cleaned}»"),
+                ));
+            }
+            let Some(mut slot) = state.agents.remove(name) else {
+                return Err(Refusal::not_found(name));
+            };
+            if cleaned == name {
+                state.agents.insert(name.to_string(), slot);
+                return Ok(cleaned);
+            }
+            slot.summary.name = cleaned.clone();
+            slot.spec.name = Some(cleaned.clone());
+            for stop in slot.stops.iter_mut() {
+                stop.agent = cleaned.clone();
+            }
+            let persisted = slot.summary.clone();
+            state.agents.insert(cleaned.clone(), slot);
+            if let Some(noticed) = state.noticed_stops.remove(name) {
+                state.noticed_stops.insert(cleaned.clone(), noticed);
+            }
+            let _ = state.broadcast.send(HostEvent::State(persisted));
+        }
+        self.persist(&cleaned);
+        Ok(cleaned)
+    }
+
     // -------------------------------------------------------------------------
     // Publishers: sessions another surface (the TUI) owns
     // -------------------------------------------------------------------------
@@ -5627,6 +5693,13 @@ async fn handle_connection(
             };
             write_json(&mut *stream, &response).await?;
         }
+        Request::Rename { name, new_name } => {
+            let response = match host.rename(&name, &new_name) {
+                Ok(name) => Response::Renamed { name },
+                Err(refusal) => error_response(refusal),
+            };
+            write_json(&mut *stream, &response).await?;
+        }
         Request::Focus { name } => {
             let response = if host.has_published(&name) {
                 match host.published_command(&name, CommandKind::Focus).await {
@@ -6207,6 +6280,149 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(15), future)
             .await
             .unwrap_or(false)
+    }
+
+    /// One agent as the host keeps it, without starting anything: renaming is
+    /// about the handle and the record, not about a provider.
+    fn a_slot(name: &str, status: &str) -> AgentSlot {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        AgentSlot {
+            spec: LaunchSpec {
+                name: Some(name.into()),
+                ..spec_in(Path::new("/tmp"))
+            },
+            resolved: None,
+            summary: crate::agents_proto::AgentSummary {
+                name: name.into(),
+                session_id,
+                status: status.into(),
+                model: Some("deepseek-v4.1-flash".into()),
+                provider: Some("opencode-go".into()),
+                cwd: "/tmp".into(),
+                mode: "auto".into(),
+                origin: "mcp".into(),
+                started_at: "2026-12-02T09:00:00Z".into(),
+                updated_at: "2026-12-02T09:10:00Z".into(),
+                current: None,
+                cost_usd: Some(0.5),
+                input_tokens: 10,
+                output_tokens: 2,
+                context_tokens: 42,
+                context_window: Some(200_000),
+                profile: None,
+                connection: Some("direct".into()),
+                queued: false,
+                pending: None,
+                report: None,
+                children: Vec::new(),
+                focused: false,
+                ext: None,
+                quota_remaining: None,
+                quota_resets_at: None,
+                title: None,
+            },
+            cancel: CancellationToken::new(),
+            host_tx: None,
+            pending: None,
+            stops: VecDeque::new(),
+            trace: Vec::new(),
+            tool_args: HashMap::new(),
+            write_paths: Vec::new(),
+            touched_paths: Vec::new(),
+            permissions: Vec::new(),
+            questions: Vec::new(),
+            response: String::new(),
+            final_response: String::new(),
+            error: None,
+            forced_stop: None,
+            steps: 0,
+            live_usage: LiveUsage::default(),
+            calls_after_cap: 0,
+            last_finish_reason: None,
+            capped: Arc::default(),
+            tool_stop_requested: false,
+            finished_turn: true,
+            crash_pending: false,
+        }
+    }
+
+    /// Reported 18-11: the TUI renames its agents, the host's had no way to.
+    /// The rename follows the rules the core uses to name a member (trimmed,
+    /// lowercase, `-` for anything that is not a letter, a digit or a dash),
+    /// keeps the session, moves the queued stops and the tracked name, and
+    /// refuses a name another agent already answers to instead of handing out
+    /// `-2` behind the caller's back.
+    #[test]
+    fn renaming_a_host_agent_keeps_the_session_and_refuses_taken_names() {
+        let dir = tempfile::TempDir::new().expect("a temp dir");
+        let host = Arc::new(Host::new(3).with_state_dir(dir.path().to_path_buf()));
+        let session_id;
+        {
+            let mut state = host.lock();
+            let mut slot = a_slot("vega", "finished");
+            session_id = slot.summary.session_id.clone();
+            slot.stops.push_back(StopEvent {
+                agent: "vega".into(),
+                seq: 1,
+                ts: "2026-12-02T09:10:00Z".into(),
+                body: StopKind::Finished {
+                    report: blazer_common::agent_bus::RunReport {
+                        response: "hecho".into(),
+                        ..Default::default()
+                    },
+                },
+            });
+            state.agents.insert("vega".into(), slot);
+            state.agents.insert("lyra".into(), a_slot("lyra", "finished"));
+        }
+        let mut states = host.lock().broadcast.subscribe();
+
+        let took = host
+            .rename("vega", "  Rigel Nueva ")
+            .expect("the rename goes through");
+        assert_eq!(took, "rigel-nueva", "same rules as the core's names");
+
+        assert!(host.show("vega", None).is_none(), "the old handle is gone");
+        let (renamed, _) = host.show("rigel-nueva", None).expect("the new handle");
+        assert_eq!(renamed.session_id, session_id, "the session is the same");
+        // A stop already queued must be collectable by the name the caller
+        // knows the agent by now, not by the one it was born with.
+        {
+            let state = host.lock();
+            let slot = &state.agents["rigel-nueva"];
+            assert_eq!(slot.stops[0].agent, "rigel-nueva");
+            assert_eq!(slot.spec.name.as_deref(), Some("rigel-nueva"));
+        }
+        // And a screen following the agent hears about it under the new name.
+        match states.try_recv().expect("the state line") {
+            HostEvent::State(summary) => assert_eq!(summary.name, "rigel-nueva"),
+            other => panic!("expected a state line, got {other:?}"),
+        }
+
+        assert_eq!(
+            host.rename("rigel-nueva", "lyra").unwrap_err().code.as_deref(),
+            Some("name_taken"),
+            "a name another agent has is refused, not suffixed"
+        );
+        assert_eq!(
+            host.rename("rigel-nueva", " ... ").unwrap_err().code.as_deref(),
+            Some("invalid_name"),
+            "nothing usable is left after the rules are applied"
+        );
+        assert_eq!(
+            host.rename("nadie", "otro").unwrap_err().code.as_deref(),
+            Some("not_found")
+        );
+        // The record on disk carries the new name: a host that restarts shows
+        // the agent under the handle the person gave it.
+        let record = std::fs::read_to_string(
+            records_dir(dir.path()).join(format!("{session_id}.json")),
+        )
+        .expect("the record");
+        assert!(
+            record.contains("\"rigel-nueva\""),
+            "the persisted record kept the old name: {record}"
+        );
     }
 
     // ------------------------------------------------------------------

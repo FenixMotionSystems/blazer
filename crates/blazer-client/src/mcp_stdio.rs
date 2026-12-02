@@ -36,7 +36,7 @@ STOPS (every stop is kept until delivered; none is lost)
 - crashed: the host process died mid-run. The session is kept: agent_send resumes it.
 
 WHILE IT WORKS
-agent_read shows its messages and tool calls a page at a time: its latest lines, or with `since` the lines after the last one you saw. Every `ts` is UTC; `now` in agent_list and agent_read is the same clock, so compare against it, not against your local time. agent_send to a working agent is a steer it reads at its next step; to a stopped agent it is a new turn. agent_list shows every agent as one short line — state, provider and model, spend, context used, what it is doing now, and the first line of where it ended — never its report: the report arrives whole with the stop from agent_wait, and agent_read has the agent with it. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
+agent_read shows its messages and tool calls a page at a time: its latest lines, or with `since` the lines after the last one you saw. Every `ts` is UTC; `now` in agent_list and agent_read is the same clock, so compare against it, not against your local time. agent_send to a working agent is a steer it reads at its next step; to a stopped agent it is a new turn. agent_rename gives an agent another name (its session and history stay put; a name another agent has is refused, so you learn it instead of guessing a suffix). agent_list shows every agent as one short line — state, provider and model, spend, context used, what it is doing now, and the first line of where it ended — never its report: the report arrives whole with the stop from agent_wait, and agent_read has the agent with it. Up to a few run at once (`max_concurrent` in agent_list); the rest queue.
 
 MODES (`mode`)
 auto (default): approves everything except what is always denied. edit: file edits pass, commands ask. ask: every tool asks. plan: reads and plans, changes nothing. yolo: no questions at all. Always denied, in every mode and whatever you answer: `git push`, image and video generation, and what the safety guardrails refuse. Pushing is the person's call.
@@ -521,6 +521,17 @@ async fn call_tool(
             };
             ack(paths, request).await
         }
+        "agent_rename" => {
+            let request = Request::Rename {
+                name: required(&args, "name")?,
+                new_name: required(&args, "new_name")?,
+            };
+            match host::request(paths, &request).await? {
+                Response::Renamed { name } => Ok(json!({ "name": name }).to_string()),
+                Response::Error { message, .. } => Err(anyhow::anyhow!(message)),
+                other => Err(anyhow::anyhow!("respuesta inesperada: {other:?}")),
+            }
+        }
         other => Err(anyhow::anyhow!("herramienta desconocida: {other}")),
     }
 }
@@ -641,6 +652,18 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {"name": {"type": "string"}},
                 "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "agent_rename",
+            "description": "Give an agent another name, the same rename the TUI offers for its own. The name is cleaned the way member names are (trimmed, lowercase, dashes between words, at most 24 characters) and the answer carries the name it really took. A name another agent already has is refused (`name_taken`) rather than suffixed. Its session, history, children and spend do not move.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The name it answers to now."},
+                    "new_name": {"type": "string", "description": "The name to give it."}
+                },
+                "required": ["name", "new_name"]
             }
         }),
     ]
@@ -1243,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mcp_exposes_the_eight_tools_the_design_names() {
+    fn the_mcp_exposes_the_nine_tools_the_design_names() {
         let tools = tool_definitions();
         let names: Vec<&str> = tools
             .iter()
@@ -1259,7 +1282,8 @@ mod tests {
                 "agent_wait",
                 "agent_reply",
                 "agent_send",
-                "agent_stop"
+                "agent_stop",
+                "agent_rename"
             ]
         );
         for tool in tools {

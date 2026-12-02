@@ -89,6 +89,11 @@ pub enum AgentsCommand {
     Stop {
         name: String,
     },
+    /// Give an agent another name. Its session and history do not move.
+    Rename {
+        name: String,
+        new_name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,7 +330,7 @@ fn parse_run(args: &[&str]) -> Result<Cli, ParseError> {
 fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
     let Some(command) = args.first() else {
         return Err(ParseError {
-            message: "`blazer agents` necesita un subcomando: serve, list, show, watch, send, stop."
+            message: "`blazer agents` necesita un subcomando: serve, list, show, watch, send, stop, rename."
                 .into(),
         });
     };
@@ -385,6 +390,18 @@ fn parse_agents(args: &[&str]) -> Result<Cli, ParseError> {
             })?;
             Ok(Cli::Agents(AgentsCommand::Stop {
                 name: (*name).to_string(),
+            }))
+        }
+        "rename" => {
+            let name = args.get(1).ok_or_else(|| ParseError {
+                message: "`blazer agents rename` necesita un nombre.".into(),
+            })?;
+            let new_name = args.get(2).ok_or_else(|| ParseError {
+                message: "`blazer agents rename` necesita el nombre nuevo.".into(),
+            })?;
+            Ok(Cli::Agents(AgentsCommand::Rename {
+                name: (*name).to_string(),
+                new_name: (*new_name).to_string(),
             }))
         }
         other => Err(ParseError {
@@ -638,6 +655,7 @@ pub fn help_text() -> String {
         ),
         ("agents list|show|watch", "watch admite --jsonl, --events y --once."),
         ("agents send|stop", "Escribe a un agente o páralo."),
+        ("agents rename", "Dale otro nombre a un agente."),
         ("reply <nombre> <id>", "--allow | --deny [motivo] | --answer \"…\""),
     ] {
         let _ = writeln!(out, "  {:<22} {}", paint.brand(flag), description);
@@ -714,6 +732,7 @@ pub fn command_help(topic: &str) -> String {
                 ("watch [nombres…]", "Sigue a los agentes y cuenta lo que les pasa."),
                 ("send <nombre> \"<mensaje>\"", "Escríbele como si fueras su persona."),
                 ("stop <nombre>", "Páralo."),
+                ("rename <nombre> <nuevo>", "Dale otro nombre; la sesión no se mueve."),
             ],
         ),
         "agents serve" => (
@@ -771,6 +790,19 @@ pub fn command_help(topic: &str) -> String {
             "OPCIONES",
             &[
                 ("<nombre>", "El nombre con el que se lanzó."),
+                ("-h, --help", "Esta ayuda."),
+            ],
+        ),
+        "agents rename" => (
+            "blazer agents rename <nombre> <nuevo>",
+            "Le da otro nombre a un agente. La sesión y su historia no se mueven.",
+            "OPCIONES",
+            &[
+                ("<nombre>", "El nombre que tiene ahora."),
+                (
+                    "<nuevo>",
+                    "El nombre nuevo: minúsculas, dígitos y guiones; no puede estar cogido.",
+                ),
                 ("-h, --help", "Esta ayuda."),
             ],
         ),
@@ -981,6 +1013,31 @@ mod tests {
 
     /// `watch | head -1` never woke anyone: the pipe ends only when the watch
     /// dies. `--once` ends the watch itself at the first stop.
+    /// `blazer agents rename <nombre> <nuevo>`: the same rename the MCP
+    /// offers, for a person at a terminal.
+    #[test]
+    fn agents_rename_takes_the_old_name_and_the_new_one() {
+        assert_eq!(
+            parse(&["agents", "rename", "vega", "rigel"]),
+            Ok(Cli::Agents(AgentsCommand::Rename {
+                name: "vega".into(),
+                new_name: "rigel".into(),
+            }))
+        );
+        assert_eq!(
+            parse(&["agents", "rename", "vega"]),
+            Err(ParseError {
+                message: "`blazer agents rename` necesita el nombre nuevo.".into(),
+            })
+        );
+        assert_eq!(
+            parse(&["agents", "rename"]),
+            Err(ParseError {
+                message: "`blazer agents rename` necesita un nombre.".into(),
+            })
+        );
+    }
+
     #[test]
     fn agents_watch_once_ends_at_the_first_stop() {
         assert_eq!(
@@ -1181,13 +1238,14 @@ mod tests {
                     "--wait-replies",
                 ],
             ),
-            ("agents", &["serve", "list", "show", "watch", "send", "stop"]),
+            ("agents", &["serve", "list", "show", "watch", "send", "stop", "rename"]),
             ("agents serve", &["--daemon"]),
             ("agents list", &[]),
             ("agents show", &["<nombre>"]),
             ("agents watch", &["--jsonl", "--events", "--once"]),
             ("agents send", &["<nombre>", "<mensaje>"]),
             ("agents stop", &["<nombre>"]),
+            ("agents rename", &["<nombre>", "<nuevo>"]),
             ("reply", &["--allow", "--deny", "--answer"]),
             ("attach", &["<nombre>"]),
             ("mcp", &[]),

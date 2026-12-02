@@ -255,6 +255,15 @@ pub enum Request {
     Stop {
         name: String,
     },
+    /// Give an agent another name. `new_name` is cleaned with the same rules
+    /// the core uses to name a member (trimmed, lowercase, `-` between the
+    /// words) and must be free: a name another agent already answers to is
+    /// refused, never silently suffixed. The session and its history do not
+    /// move — the name is only the handle.
+    Rename {
+        name: String,
+        new_name: String,
+    },
     Ping,
     /// Test/maintenance hook: stop every agent and close the host.
     Shutdown,
@@ -298,6 +307,11 @@ pub enum Response {
         name: String,
         session_id: String,
         queued: bool,
+    },
+    /// The name an agent answers to after a `Rename`, once the host's rules
+    /// have cleaned it. It is not always what the caller wrote.
+    Renamed {
+        name: String,
     },
     Agents {
         agents: Vec<AgentSummary>,
@@ -490,9 +504,10 @@ pub struct AgentSummary {
     #[serde(default)]
     pub quota_resets_at: Option<String>,
     /// What a person calls this session (a TUI conversation's title), for a
-    /// screen to show instead of `name`. `name` stays the handle orders use
-    /// and never changes; the title can change at any time. Absent means
-    /// there is nothing better than `name`.
+    /// screen to show instead of `name`. `name` is the handle orders use: it
+    /// only changes on purpose, through `Rename`, and the session id is what
+    /// really identifies the agent; the title can change at any time. Absent
+    /// means there is nothing better than `name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
 }
