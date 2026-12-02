@@ -106,6 +106,28 @@ export function serverFrameReason(frame: {
   }
 }
 
+/**
+ * The note `POST /api/push/presence` carries: which session this tab is
+ * showing, whether it is in front, and — when the browser has a push
+ * subscription — which browser it is. The server keeps the endpoint as the
+ * owner of that session, so the notice goes to this browser and not to every
+ * browser the person happens to have. Blazer is one person: this is not a user
+ * id, it is a tab's browser.
+ */
+export function presenceBody(
+  sessionId: string,
+  visible: boolean,
+  endpoint: string | null | undefined,
+): { session_id: string; visible: boolean; endpoint?: string } {
+  const body: { session_id: string; visible: boolean; endpoint?: string } = {
+    session_id: sessionId.trim(),
+    visible,
+  };
+  const trimmed = endpoint?.trim();
+  if (trimmed) body.endpoint = trimmed;
+  return body;
+}
+
 export type PushSupport =
   | 'supported'
   | 'insecure'

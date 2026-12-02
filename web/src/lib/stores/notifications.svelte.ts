@@ -17,6 +17,7 @@ import { copyFor } from '$lib/i18n';
 import { conn, effectiveServerUrl, isServerMode, serverFetch } from './connection.svelte';
 import {
   notificationText,
+  presenceBody,
   pushSupport,
   remoteTransitionReason,
   serverFrameReason,
@@ -29,6 +30,10 @@ import {
 import type { RemoteSessionRow, RemoteState } from '$lib/remote/sessions';
 
 const STORAGE_KEY = 'blazer_notify_enabled';
+/** This browser's push endpoint, once it has one. It is how the server knows
+ *  whose session a tab is showing: `null` until push is on, and a tab without
+ *  it claims no session (the notice then goes to every browser). */
+let pushEndpoint: string | null = null;
 const PRESENCE_MS = 30_000;
 const SW_URL = '/push-sw.js';
 
@@ -278,6 +283,7 @@ async function subscribePush(): Promise<void> {
       body: JSON.stringify({ endpoint: json.endpoint, keys: json.keys, locale: app.locale }),
     });
     if (!saved.ok) throw new Error(`subscribe ${saved.status}`);
+    pushEndpoint = subscription.endpoint;
     notifyState.push = 'on';
   } catch {
     // No push is not a broken Blazer: in-page notices still work and Ajustes
@@ -288,6 +294,7 @@ async function subscribePush(): Promise<void> {
 
 async function unsubscribePush(): Promise<void> {
   notifyState.push = 'off';
+  pushEndpoint = null;
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
   try {
     const registration = await navigator.serviceWorker.getRegistration();
@@ -388,7 +395,7 @@ function postPresence(sessionId: string, visible: boolean): void {
   void serverFetch(`${effectiveServerUrl()}/api/push/presence`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ session_id: sessionId, visible }),
+    body: JSON.stringify(presenceBody(sessionId, visible, pushEndpoint)),
   }).catch(() => null);
 }
 
