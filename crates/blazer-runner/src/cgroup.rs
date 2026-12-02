@@ -287,9 +287,16 @@ mod tests {
     fn the_own_cgroup_is_read_from_the_unified_hierarchy() {
         // Whatever this machine answers, it must be a path under cgroupfs or
         // nothing — never a relative path that would land in the workspace.
-        if let Some(dir) = own_cgroup_dir() {
-            assert!(dir.starts_with(DEFAULT_CGROUP_ROOT), "{dir:?}");
-        }
+        // A machine with no cgroupfs skips out loud: the old `if let` was green
+        // without having checked anything at all (review lote 35, point 2.8).
+        let Some(dir) = own_cgroup_dir() else {
+            eprintln!(
+                "skip: this machine has no cgroupfs under {}",
+                DEFAULT_CGROUP_ROOT
+            );
+            return;
+        };
+        assert!(dir.starts_with(DEFAULT_CGROUP_ROOT), "{dir:?}");
     }
 
     /// The probe is the test's own skip condition, so it has to be honest: it

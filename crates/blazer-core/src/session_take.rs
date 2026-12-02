@@ -11,7 +11,10 @@
 //! Linux and on Windows: both platforms have file locks (D1 already relies on
 //! them) and neither needs a socket, a port or a daemon. A process that dies
 //! mid-hand-over leaves the lock free and the request file behind, and the next
-//! window that asks overwrites it.
+//! window that asks overwrites it. The handover end to end — two real
+//! processes, one letting go while the other takes the lock — is
+//! `blazer-client`'s `tui::app_local_take` test; a unit test here can only fake
+//! the second window, and a fake one proved nothing (review lote 35, point 2.8).
 //!
 //! Nothing about the work is copied: the transcript is on disk, one entry per
 //! step, flushed as each step lands. The window that lets go does so after its
@@ -63,27 +66,6 @@ pub fn clear_request(session_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{session_dir, SessionEntry, SessionStore};
-
-    fn entry(text: &str) -> SessionEntry {
-        SessionEntry::User {
-            content: text.to_string(),
-            ts: crate::session::now_ts(),
-            kind: None,
-        }
-    }
-
-    fn users(store: &SessionStore) -> Vec<String> {
-        store
-            .load()
-            .unwrap()
-            .into_iter()
-            .filter_map(|entry| match entry {
-                SessionEntry::User { content, .. } => Some(content),
-                _ => None,
-            })
-            .collect()
-    }
 
     #[test]
     fn a_request_is_written_read_and_taken_away() {
@@ -111,47 +93,5 @@ mod tests {
 
         clear_request(dir.path());
         assert!(another_window_asks_for_control(dir.path()).is_none());
-    }
-
-    /// The design's test: asking for the control with a turn under way stops
-    /// it, and no step is lost or read twice. The turn's steps are the session
-    /// entries the owner flushed before letting go; the new owner re-reads the
-    /// file and continues from it.
-    #[test]
-    fn taking_control_mid_work_neither_loses_nor_duplicates_a_step() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path();
-        let session = "two-windows";
-        let sd = session_dir(base, session);
-        std::fs::create_dir_all(&sd).unwrap();
-
-        // The owner: one step finished and flushed while the turn was running.
-        let mut owner = SessionStore::new_in_dir(base, session).unwrap();
-        owner.append(&entry("paso 1")).unwrap();
-
-        // The other window asks; the owner sees it on its next loop turn.
-        let other = serde_json::to_vec(&OwnerRequest {
-            pid: 0,
-            requested_at: "2026-12-01T16:00:00Z".into(),
-        })
-        .unwrap();
-        std::fs::write(sd.join(OWNER_REQUEST_FILE), other).unwrap();
-        assert!(another_window_asks_for_control(&sd).is_some());
-
-        // The owner stops the turn (the TUI's `abandon_active_turn` keeps what
-        // the turn already did), drops the lock and turns the request down.
-        drop(owner);
-        clear_request(&sd);
-
-        // The window that asked picks the lock up and continues from disk.
-        let mut next = SessionStore::new_in_dir(base, session).unwrap();
-        next.append(&entry("paso 2")).unwrap();
-
-        let reader = SessionStore::new_in_dir(base, session).unwrap();
-        assert_eq!(
-            users(&reader),
-            vec!["paso 1".to_string(), "paso 2".to_string()],
-            "every step exactly once, in the order it happened"
-        );
     }
 }

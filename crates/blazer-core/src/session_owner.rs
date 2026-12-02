@@ -206,4 +206,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(!session_owner_is_held(dir.path()).unwrap());
     }
+
+    /// The half a unit test CAN put a real lock behind: another handle — which
+    /// is exactly what another process looks like to the OS — keeps the
+    /// session, and the claim says so, with who holds it and since when. The
+    /// handover itself, with a second process that really takes it over, is
+    /// `tui::app_local_take`'s test.
+    #[test]
+    fn a_lock_another_handle_holds_is_reported_with_who_and_since_when() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(OWNER_LOCK_FILE);
+        std::fs::write(&lock_path, "pid=4242\nstarted_at=2026-12-02T09:12:00+00:00\n").unwrap();
+
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        other.try_lock().expect("the other window holds it");
+
+        match claim_session_owner(dir.path()).unwrap() {
+            SessionOwnerClaim::HeldElsewhere(Some(info)) => {
+                assert_eq!(info.pid, 4242);
+                assert_eq!(info.started_at, "2026-12-02T09:12:00+00:00");
+            }
+            other => panic!("a foreign lock must be reported, got {other:?}"),
+        }
+        assert!(session_owner_is_held(dir.path()).unwrap());
+
+        drop(other);
+        assert!(
+            matches!(
+                claim_session_owner(dir.path()).unwrap(),
+                SessionOwnerClaim::Owned(_)
+            ),
+            "the window that lets go leaves the lock free"
+        );
+    }
 }
