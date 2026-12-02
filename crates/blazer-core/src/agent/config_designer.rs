@@ -80,6 +80,16 @@ pub fn system_prompt() -> String {
     PROMPT.trim_end().to_string()
 }
 
+/// What a save wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Applied {
+    pub kind: Kind,
+    /// The provider id or the family id.
+    pub target: String,
+    /// The file it went into, for the person to read.
+    pub file: String,
+}
+
 /// What the probe saw. `answered` is the sign of life the designer needs: a
 /// `/models` that lists models but a chat call that 404s is not a provider
 /// Blazer can use.
@@ -554,6 +564,85 @@ impl Desk {
                     },
                     Vec::new(),
                 )
+            }
+        }
+    }
+
+    /// Write the stored draft where it belongs — and only if it still passes
+    /// the same check the proposal passed.
+    ///
+    /// The person's «Guardar» is the only caller. Validating again here is not
+    /// belt and braces: the file may have changed since the proposal (a second
+    /// tab, a hand edit), and a draft that would no longer load must never be
+    /// written. `Err` carries the problems in the words the model already knows.
+    pub async fn apply(&self) -> Result<Applied, Vec<String>> {
+        let draft = self.current();
+        if draft.entry.is_none() || draft.kind.is_none() {
+            return Err(vec![
+                "there is no draft to save: ask the designer to propose the entry first"
+                    .to_string(),
+            ]);
+        }
+        let target = draft
+            .target
+            .clone()
+            .unwrap_or_else(|| "the entry".to_string());
+        match draft.kind.expect("checked above") {
+            Kind::Provider => {
+                let entry = draft.entry.clone().expect("checked above");
+                let parsed: blazer_common::llm::DirectProviderCatalogEntry =
+                    serde_json::from_value(entry.clone())
+                        .map_err(|error| vec![format!("the entry does not read back: {error}")])?;
+                let problems = self.validate_provider(&entry);
+                if !problems.is_empty() {
+                    return Err(problems);
+                }
+                if let Some(parent) = self.providers_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| {
+                        vec![format!("{}: {error}", self.providers_path.display())]
+                    })?;
+                }
+                blazer_common::providers_store::upsert_at(&self.providers_path, parsed)
+                    .map_err(|error| vec![format!("writing providers.json: {error}")])?;
+                Ok(Applied {
+                    kind: Kind::Provider,
+                    target,
+                    file: self.providers_path.display().to_string(),
+                })
+            }
+            Kind::GenerationModel => {
+                let entry = draft.entry.clone().expect("checked above");
+                let family: blazer_common::generation::ModelFamily =
+                    serde_json::from_value(entry).map_err(|error| {
+                        vec![format!("the family does not read back: {error}")]
+                    })?;
+                let problems = self.validate_family(&family);
+                if !problems.is_empty() {
+                    return Err(problems);
+                }
+                if draft.fal_import {
+                    // The importer, as it is: it reads fal's schemas again and
+                    // leaves them beside the JSON, which is what makes the new
+                    // model offer its qualities and resolutions.
+                    blazer_common::generation::import::add_fal_model_at(
+                        &self.fal_base,
+                        &self.generation_path,
+                        &family.id,
+                    )
+                    .await
+                    .map_err(|error| vec![error])?;
+                } else {
+                    blazer_common::generation::import::save_family(
+                        &self.generation_path,
+                        &family,
+                    )
+                    .map_err(|error| vec![error])?;
+                }
+                Ok(Applied {
+                    kind: Kind::GenerationModel,
+                    target,
+                    file: self.generation_path.display().to_string(),
+                })
             }
         }
     }

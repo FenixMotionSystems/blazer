@@ -174,7 +174,10 @@ pub mod rewind;
 #[cfg(any(feature = "browser", feature = "computer-use"))]
 pub mod screenshot_util;
 pub mod search;
-pub(crate) mod secrets;
+// Public because the configuration designer's turn filters what the person
+// typed before it is composed (`secrets::redact_key_shapes`), and that filter
+// belongs next to the one that masks the secrets Blazer already knows.
+pub mod secrets;
 pub mod skills;
 pub mod skills_audit;
 pub mod system_prompt;

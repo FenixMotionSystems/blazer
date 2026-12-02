@@ -2780,6 +2780,21 @@ impl BackendManager {
             .is_some()
     }
 
+    /// Store the key a provider's configuration designer was given, under the
+    /// same namespace and provider id `add_provider` uses.
+    ///
+    /// `add_provider` refuses an id that is already configured, so it cannot be
+    /// the path a proposal for an existing provider takes; this is the one piece
+    /// of it a save needs (lote 40).
+    pub fn set_provider_api_key(&self, provider_id: &str, key: &str) -> anyhow::Result<()> {
+        let provider_id = provider_id.trim().to_lowercase();
+        if provider_id.is_empty() {
+            anyhow::bail!("a provider key needs the provider's id");
+        }
+        store_provider_api_key(&self.auth_primary_namespace, &provider_id, key.trim())?;
+        Ok(())
+    }
+
     /// Store a key pasted at runtime. Keyed by provider id, the same string the
     /// chain resolves with.
     pub fn set_search_api_key(
