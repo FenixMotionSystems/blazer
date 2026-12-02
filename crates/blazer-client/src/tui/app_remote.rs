@@ -100,9 +100,6 @@ pub(super) enum RemoteRequest {
     /// `/remote keep` — this session, and a copy on the server after each
     /// turn (`/remote live` without one).
     Keep,
-    /// `/remote take [yes]`: take this read-only copy of another computer. The
-    /// yes is only needed when that computer is away.
-    Take { confirm: bool },
     /// `/remote folder [ruta]`: where to continue a copy whose own folder is
     /// not on this computer.
     Folder { path: Option<String> },
@@ -138,7 +135,7 @@ pub(crate) struct PendingRemoteCopy {
     pub proposed: Option<std::path::PathBuf>,
 }
 
-/// A `/remote take` waiting for the yes that moves a session whose owner is
+/// A `/session take` waiting for the yes that moves a session whose owner is
 /// away.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingTake {
@@ -174,7 +171,7 @@ pub(super) enum TakeStep {
     Failed(String),
 }
 
-/// One finished `/remote take`: what the server answered, and for which
+/// One finished `/session take`: what the server answered, and for which
 /// session. Carried from the runtime to the UI thread through
 /// `App::remote_take_inbox`.
 #[derive(Clone, Debug)]
@@ -184,7 +181,7 @@ pub(super) struct RemoteTakeOutcome {
     pub step: TakeStep,
 }
 
-/// The two questions the remote control asks — the yes of `/remote take` and
+/// The two questions the remote control asks — the yes of `/session take` and
 /// the folder of `/remote folder` — as a short list the arrows walk and Enter
 /// answers, like the theme, model and session pickers. The orders stay: this is
 /// the same answer without typing it.
@@ -198,7 +195,7 @@ pub struct RemotePromptModal {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemotePromptChoice {
-    /// `/remote take yes`: the other computer is away and this one takes it.
+    /// `/session take yes`: the other computer is away and this one takes it.
     TakeYes,
     /// Nothing moves; the copy stays where it was.
     TakeNo,
@@ -284,12 +281,10 @@ pub(super) fn parse_remote_request(args: &[&str]) -> RemoteRequest {
         ["all"] => RemoteRequest::All,
         ["all", "off"] => RemoteRequest::AllOff,
         ["keep"] => RemoteRequest::Keep,
-        ["take"] => RemoteRequest::Take { confirm: false },
-        // The yes only matters when the other computer is away; the TUI asks
-        // first and this is the answer.
-        ["take", "yes"] | ["take", "si"] | ["take", "sí"] => {
-            RemoteRequest::Take { confirm: true }
-        }
+        // Taking a session over is not a subcommand of this family: it is
+        // `/session take` (or its shortcut `/take`), decided on 03-12. `take`
+        // falls to the usage line with every other word this family does not
+        // know.
         // `/remote archive` takes the server copy out of the list; `off` puts
         // it back. Deleting is separate and asks first.
         ["archive"] => RemoteRequest::Archive { archived: true },
@@ -318,7 +313,6 @@ impl App {
             RemoteRequest::All => self.remote_all_on(),
             RemoteRequest::AllOff => self.remote_all_off(),
             RemoteRequest::Keep => self.remote_offer_kept(),
-            RemoteRequest::Take { confirm } => self.remote_take_command(confirm),
             RemoteRequest::Archive { archived } => self.remote_archive_command(archived),
             RemoteRequest::Delete { confirm } => self.remote_delete_command(confirm),
             RemoteRequest::Folder { path } => self.remote_folder_command(path),
@@ -594,7 +588,7 @@ impl App {
         })
     }
 
-    /// Ask the yes `/remote take` needs when the other computer is away. The
+    /// Ask the yes `/session take` needs when the other computer is away. The
     /// answer a stray Enter lands on is the one that moves nothing.
     fn open_remote_take_prompt(&mut self) {
         self.modal = Some(AppModal::RemotePrompt(RemotePromptModal {
@@ -707,8 +701,8 @@ impl App {
         self.remote_take_command(confirm)
     }
 
-    /// `/remote take [yes]`: this read-only copy becomes this computer's
-    /// session.
+    /// What `/session take [yes]` runs: this read-only copy becomes this
+    /// computer's session.
     ///
     /// The server asks its owner to let go. With the owner away there is nobody
     /// to ask, so the first take only says who has it and since when; nothing
@@ -742,7 +736,7 @@ impl App {
             return crate::tr!(self, "cmd-remote-no-server").to_string();
         };
         // The wait (up to the server's 20 s) runs on the runtime, not on the
-        // UI thread: `/remote take` used to freeze the whole TUI for it. The
+        // UI thread: taking a session used to freeze the whole TUI for it. The
         // answer lands in `remote_take_inbox` and the loop settles it.
         if self.remote_take_inflight.contains(&key) {
             return crate::tr!(self, "remote-take-inflight", machine = machine).to_string();
@@ -780,7 +774,7 @@ impl App {
         crate::tr!(self, "remote-take-waiting", machine = machine).to_string()
     }
 
-    /// Settle one `/remote take` answer on the UI thread: the side effects
+    /// Settle one `/session take` answer on the UI thread: the side effects
     /// (ownership, the pending question, the refresh) need `&mut self`, which
     /// is why the request only carries the answer back here.
     fn settle_remote_take(&mut self, key: String, machine: String, step: TakeStep) -> String {
@@ -831,7 +825,7 @@ impl App {
                     machine: owner_machine.clone(),
                 });
                 // The yes, asked with a picker: arrows and Enter, the same
-                // answer `/remote take yes` gives.
+                // answer `/session take yes` gives.
                 self.open_remote_take_prompt();
                 match uploaded_at {
                     Some(uploaded_at) => crate::tr!(
@@ -857,7 +851,7 @@ impl App {
         }
     }
 
-    /// Drain the answers of every `/remote take` that finished since the last
+    /// Drain the answers of every `/session take` that finished since the last
     /// frame. The UI thread applies them; the request never did.
     pub(super) fn poll_remote_take_inbox(&mut self) -> bool {
         let finished = match self.remote_take_inbox.lock() {
@@ -2083,7 +2077,7 @@ mod tests {
             });
     }
 
-    /// `/remote take` ya no espera en el hilo de la interfaz: la petición corre
+    /// `/session take` ya no espera en el hilo de la interfaz: la petición corre
     /// en el runtime y deja su respuesta en la bandeja, que el bucle vacía.
     #[test]
     fn a_finished_take_lands_on_the_ui_thread() {
@@ -2124,7 +2118,7 @@ mod tests {
         let body = &rest[..end];
         assert!(
             !body.contains("block_on"),
-            "/remote take must not wait on the UI thread: {body}"
+            "/session take must not wait on the UI thread: {body}"
         );
         assert!(
             body.contains("remote_take_inbox"),
@@ -2578,7 +2572,7 @@ mod tests {
         assert_eq!(second, format!("released:{id}"));
     }
 
-    /// `/remote take` in a session that is not another computer's copy says so
+    /// `/session take` in a session that is not another computer's copy says so
     /// and touches nothing.
     #[test]
     fn taking_what_is_not_a_copy_does_nothing() {
@@ -2586,7 +2580,7 @@ mod tests {
         let mut app = App::default();
         app.lang = crate::tui::i18n::lang_es();
         assert_eq!(
-            app.remote_command(&["take"]),
+            app.take_command(&[]),
             crate::tui::i18n::t_simple(&app.lang, "remote-take-not-a-copy")
         );
         assert!(app.pending_take.is_none());
@@ -2616,16 +2610,11 @@ mod tests {
         assert_eq!(parse_remote_request(&["all"]), RemoteRequest::All);
         assert_eq!(parse_remote_request(&["all", "off"]), RemoteRequest::AllOff);
         assert_eq!(parse_remote_request(&["keep"]), RemoteRequest::Keep);
-        // `/take` is a subcommand of `/remote`, not a new order: the family is
-        // where a session is taken, kept and let go.
-        assert_eq!(
-            parse_remote_request(&["take"]),
-            RemoteRequest::Take { confirm: false }
-        );
-        assert_eq!(
-            parse_remote_request(&["take", "yes"]),
-            RemoteRequest::Take { confirm: true }
-        );
+        // `/remote take` was retired on 03-12: taking a session is
+        // `/session take` (or its shortcut `/take`), and the family answers
+        // the usage line for the word it no longer knows.
+        assert_eq!(parse_remote_request(&["take"]), RemoteRequest::Usage);
+        assert_eq!(parse_remote_request(&["take", "yes"]), RemoteRequest::Usage);
         assert_eq!(
             parse_remote_request(&["folder"]),
             RemoteRequest::Folder { path: None }

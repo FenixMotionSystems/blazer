@@ -703,8 +703,8 @@ pub const COMMANDS: &[CommandSpec] = &[
         // Taking a session over — between two windows of this machine or
         // between two computers — belongs to the session, not to remote
         // control (decided 02-12): it is `/session take`, and `/take` is its
-        // shortcut the way `/fork` is `/session fork`'s. `/remote take` still
-        // reaches this row and says where the order moved to.
+        // shortcut the way `/fork` is `/session fork`'s. `/remote` does not
+        // reach it: the alias was retired on 03-12.
         name: "take",
         short: "take",
         aliases: &[],
