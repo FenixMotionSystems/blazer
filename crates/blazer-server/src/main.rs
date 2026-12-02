@@ -5840,7 +5840,15 @@ mod project_root_tests {
             .insert("default".into(), crate::config::LlmConfig::default());
         let config = std::sync::Arc::new(config);
 
-        let backend = std::sync::Arc::new(crate::backend::BackendManager::new(&config).unwrap());
+        // Same reason as `agentes.rs`'s helper: the state owns its routes
+        // store, and the manager is handed it instead of resolving
+        // `BLAZER_ROUTES_FILE` (one variable for the whole process) or the
+        // person's own `~/.blazer/routes.json`.
+        let routes_path = worktrees_dir.join("routes.json");
+        let backend = std::sync::Arc::new(
+            crate::backend::BackendManager::new_with_routes_path(&config, Some(routes_path))
+                .unwrap(),
+        );
 
         crate::AppState {
             config: config.clone(),
