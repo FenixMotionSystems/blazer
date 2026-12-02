@@ -340,14 +340,23 @@ mod tests {
         ];
 
         // What the run loop actually answers for a child: the fixed refusal
-        // list speaks first, then the mode × level matrix decides the rest.
+        // list speaks first, then the mode × level matrix decides the rest —
+        // and anything the matrix answers with `Review` needs a person, so the
+        // loop refuses it too (`needs_human` in `run_loop.rs`). A child has
+        // nobody to review its calls, which is exactly why the table says so.
         let answer = |level: &RiskLevel, mode: &PermissionMode| -> Decision {
             if refusal(&ToolType::Bash, Some(level)).is_some() {
                 // Critical is on the list; Forbidden is the guardrails' and is
                 // also refused before anything else could pass it.
                 return Decision::Reject;
             }
-            decision_for(level.clone(), mode)
+            match decision_for(level.clone(), mode) {
+                Decision::Pass => Decision::Pass,
+                // Ask, Review and Reject all need somebody the child does not
+                // have; only an explicit allow rule could have let one through,
+                // and this table models the matrix with no rules at all.
+                _ => Decision::Reject,
+            }
         };
 
         for parent in &parent_modes {
@@ -365,7 +374,9 @@ mod tests {
                         (_, RiskLevel::Safe) | (_, RiskLevel::Low) | (_, RiskLevel::Medium) => {
                             Decision::Pass
                         }
-                        (_, RiskLevel::High) => Decision::Review,
+                        // `High` is `Review` in the matrix, and a child has
+                        // no one to review it: production refuses the call.
+                        (_, RiskLevel::High) => Decision::Reject,
                         (_, RiskLevel::Critical) => Decision::Reject,
                         (_, RiskLevel::Forbidden) => Decision::Reject,
                     };
