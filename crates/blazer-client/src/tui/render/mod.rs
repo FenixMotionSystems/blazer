@@ -87,10 +87,22 @@ static SECTION_TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 static SECTION_NS: [std::sync::atomic::AtomicU64; 18] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 
-/// Transcript height-cache outcomes since the last report: hits, misses and
-/// messages that cannot be cached (a tool still marked as running).
-pub(crate) static CHAT_CACHE_COUNTS: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Transcript layout outcomes since the last report.
+///
+/// Height pass: a cached row count (`HEIGHT_HIT`), a message measured again
+/// (`HEIGHT_MISS`), or one that cannot be cached because a tool is running
+/// (`HEIGHT_UNCACHEABLE`). Line pass, only for messages on screen: the lines
+/// came from the line cache (`LINE_HIT`), or the markdown and wrapping were
+/// done again (`LINE_BUILD`). A frame where nothing changed should report
+/// heights and lines, and no misses, no builds.
+pub(crate) static CHAT_CACHE_COUNTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub(crate) const HEIGHT_HIT: usize = 0;
+pub(crate) const HEIGHT_MISS: usize = 1;
+pub(crate) const HEIGHT_UNCACHEABLE: usize = 2;
+pub(crate) const LINE_HIT: usize = 3;
+pub(crate) const LINE_BUILD: usize = 4;
 
 pub(crate) fn count_chat_cache(slot: usize) {
     if SECTION_TRACE_ON.load(std::sync::atomic::Ordering::Relaxed) {
@@ -98,9 +110,12 @@ pub(crate) fn count_chat_cache(slot: usize) {
     }
 }
 
-pub(crate) fn take_chat_cache_counts() -> (u64, u64, u64) {
-    let take = |i: usize| CHAT_CACHE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed);
-    (take(0), take(1), take(2))
+pub(crate) fn take_chat_cache_counts() -> [u64; 5] {
+    let mut out = [0u64; 5];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = CHAT_CACHE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    out
 }
 
 pub(crate) fn enable_section_timing() {

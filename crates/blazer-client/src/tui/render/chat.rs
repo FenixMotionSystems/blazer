@@ -1290,10 +1290,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 show_thinking,
             );
             if let Some(cached_rows) = app.transcript_height_cache.get(&key) {
-                crate::tui::render::count_chat_cache(0);
+                crate::tui::render::count_chat_cache(crate::tui::render::HEIGHT_HIT);
                 cached_rows
             } else {
-                crate::tui::render::count_chat_cache(1);
+                crate::tui::render::count_chat_cache(crate::tui::render::HEIGHT_MISS);
                 let input = MessageRenderInput {
                     app: &*app,
                     theme,
@@ -1318,7 +1318,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 measured
             }
         } else {
-            crate::tui::render::count_chat_cache(2);
+            crate::tui::render::count_chat_cache(crate::tui::render::HEIGHT_UNCACHEABLE);
             let input = MessageRenderInput {
                 app: &*app,
                 theme,
@@ -2010,6 +2010,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 let cached = line_key
                     .as_ref()
                     .and_then(|key| app.transcript_line_cache.get(key, look));
+                crate::tui::render::count_chat_cache(if cached.is_some() {
+                    crate::tui::render::LINE_HIT
+                } else {
+                    crate::tui::render::LINE_BUILD
+                });
                 if let Some(cached) = cached {
                     window_lines.extend(cached.lines.iter().cloned());
                     pending_clickables.extend(cached.clickables.iter().map(shift));

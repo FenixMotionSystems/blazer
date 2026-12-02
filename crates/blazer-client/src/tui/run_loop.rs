@@ -1328,7 +1328,7 @@ where
                     let max = trace_frame_ms[count - 1];
                     let messages = app.active_session().map_or(0, |s| s.messages.len());
                     let sections = crate::tui::render::section_timings();
-                    let (chat_hits, chat_misses, chat_uncacheable) =
+                    let [chat_hits, chat_misses, chat_uncacheable, _, _] =
                         crate::tui::render::take_chat_cache_counts();
                     tracing::info!(
                         target: "blazer::render",
