@@ -9,6 +9,11 @@ Git-ignored `docs/superpowers/` tree; its entry point is
 `docs/organized/` tree is an editorial staging area: curated summaries intended
 to be promoted here later, not copies of the internal plans.
 
+The maintainer's own documents — the pending-fixes notes, the coordination
+roadmap and the archive of retired plans — are not in this repository. They
+live in the project's private repository, outside `docs/`, so nothing here
+points at them: this tree is what is published.
+
 ## Architecture
 
 - `architecture/ARCHITECTURE.md` — high-level system overview, crates, surfaces

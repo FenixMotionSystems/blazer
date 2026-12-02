@@ -342,8 +342,8 @@ fn parse_effort_ladder(template: &str) -> Vec<String> {
 /// do not know it ignore it. A llama.cpp endpoint is different: its template
 /// only consumes the field when it advertises `supports_preserve_reasoning`
 /// in `/props`, and sending it anyway just pays the tokens again for nothing
-/// (PENDING_FIXES documents zero KV-cache reuse on the MI50, so every token
-/// is re-processed on every turn). The capability is ASKED, not guessed.
+/// (the MI50 reuses no KV cache, so every token is re-processed on every
+/// turn). The capability is ASKED, not guessed.
 pub fn plain_replay_allowed(
     preserve_reasoning: bool,
     style: ReasoningStyle,

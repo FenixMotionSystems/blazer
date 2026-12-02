@@ -4,8 +4,8 @@
 //! coder-remote all want the same three answers — "what does this model cost",
 //! "is it free or does it need a key", "what has this session cost so far" —
 //! and this repo has already been bitten by answering a cross-cutting question
-//! per surface: `ProviderConfig` is hand-built in seven places (see
-//! `docs/PENDING_FIXES.md`, "2026-09-05"). Prices live next to the catalogue
+//! per surface: `ProviderConfig` is hand-built in seven places (noted on
+//! 2026-09-05). Prices live next to the catalogue
 //! that carries them, and every surface reads the same function.
 //!
 //! Two invariants run through the whole module:

@@ -126,8 +126,8 @@ pub static PROFILES: &[Profile] = &[
             ```\n\n\
             **Programmatic PDF from Python:** `reportlab` (or `markdown` + reportlab for richer layout).\n\
             Do NOT use `#markdown()` in typst unless you paste the content inside it.\n\n\
-            **Need real LaTeX** (journals, heavy math)? It's too big to bake — see\n\
-            `PENDING_FIXES.md`; without it, stick to md2pdf or typst.\n\n\
+            **Need real LaTeX** (journals, heavy math)? It's too big to bake —\n\
+            without it, stick to md2pdf or typst.\n\n\
             **OCR:** if an OCR endpoint is wired into blazer-server, scanned/handwritten\n\
             inputs can be turned into clean text before you process them — ask for it\n\
             rather than reaching for brittle local OCR.\n\n\
