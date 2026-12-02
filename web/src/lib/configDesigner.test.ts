@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import {
   KEY_NOTICE,
+  KEY_SHAPE_PATTERNS,
   applySummary,
   designerGreeting,
   designerOpeners,
@@ -8,6 +10,7 @@ import {
   draftHeadline,
   fieldLabel,
   isNewEntry,
+  maskKeyShapes,
   messageCarriesKeyNotice,
   saveState,
   valueText,
@@ -172,5 +175,58 @@ describe('los textos del panel', () => {
   test('el aviso de clave quitada se reconoce en el texto del chat', () => {
     expect(messageCarriesKeyNotice(`mi clave es ${KEY_NOTICE}`)).toBe(true);
     expect(messageCarriesKeyNotice('mi LM Studio está en 192.168.1.20:1234')).toBe(false);
+  });
+});
+
+describe('la clave pegada en el chat', () => {
+  const KEY = 'sk-live-1234567890abcdef';
+
+  test('el propio mensaje se ve ya con la clave tapada', () => {
+    const { text, holes } = maskKeyShapes(`mi clave es ${KEY}, ¿vale?`);
+    expect(holes).toBe(1);
+    expect(text).not.toContain(KEY);
+    expect(text).toContain(KEY_NOTICE);
+    expect(text.startsWith('mi clave es ')).toBe(true);
+    expect(text.endsWith(', ¿vale?')).toBe(true);
+  });
+
+  test('dos claves dejan dos avisos', () => {
+    const { text, holes } = maskKeyShapes(
+      `una ${KEY} y otra ghp_${'a'.repeat(24)} y una cabecera Authorization: Bearer abcdefghijklmnop`,
+    );
+    expect(holes).toBe(3);
+    expect(text.split(KEY_NOTICE).length - 1).toBe(3);
+  });
+
+  test('un texto sin claves vuelve tal cual, sin aviso', () => {
+    const plain = 'Mi LM Studio está en http://192.168.1.20:1234 y uso llama-3.3-70b';
+    expect(maskKeyShapes(plain)).toEqual({ text: plain, holes: 0 });
+    expect(maskKeyShapes('').holes).toBe(0);
+  });
+
+  test('las formas son exactamente las del servidor', () => {
+    // The server takes the key out before the model reads it, with the patterns
+    // in `crates/blazer-core/src/tools/secrets.rs`. The panel paints its own
+    // message with the same ones: a list that drifts leaves a hole the other
+    // side does not see (or a notice where nothing was removed).
+    const rust = readFileSync(
+      new URL('../../../crates/blazer-core/src/tools/secrets.rs', import.meta.url),
+      'utf8',
+    );
+    const block = rust.match(/const SHAPES: &\[&str\] = &\[([\s\S]*?)\n\];/);
+    expect(block).not.toBeNull();
+    const server = [...block![1].matchAll(/r"((?:[^"\\]|\\.)*)"/g)].map((match) => match[1]);
+    expect(server.length).toBeGreaterThan(0);
+    expect(KEY_SHAPE_PATTERNS).toEqual(server);
+  });
+});
+
+describe('el chat del panel', () => {
+  test('el mensaje que se guarda para pintar ya viene tapado', () => {
+    const ws = readFileSync(new URL('./stores/ws.svelte.ts', import.meta.url), 'utf8');
+    const start = ws.indexOf('export function sendConfigChatMessage');
+    expect(start).toBeGreaterThan(-1);
+    const body = ws.slice(start, start + 1200);
+    expect(body).toContain('maskKeyShapes(');
   });
 });
