@@ -1257,16 +1257,32 @@ fn provider_catalog_paths(anchor: Option<&Path>) -> Vec<PathBuf> {
     paths
 }
 
+/// The directory the writable config stores live in: the real `~/.blazer`, or
+/// the barrier's temporary directory in a build under test.
+///
+/// The same promise [`crate::machine_guard`] already keeps for the sessions,
+/// the memory and the client config. These five stores were left out of it, so
+/// the server's suite resolved `~/.blazer` and read the person's own
+/// `routes.json` — a file an old test left naming a provider that no longer
+/// exists, which made an unrelated vision test fail (02-12).
+fn writable_config_dir() -> Option<PathBuf> {
+    if crate::machine_guard::active() {
+        return Some(crate::machine_guard::temp_blazer_dir());
+    }
+    home_dir().map(|h| h.join(".blazer"))
+}
+
 /// The path the provider manager writes to: the explicit override if set,
-/// otherwise `~/.blazer/providers.json`. None only if there is no home dir and no
-/// override (writes are then impossible).
+/// otherwise `<config dir>/providers.json` (the real `~/.blazer`, or the
+/// barrier's own directory under test). None only if there is no home dir and
+/// no override (writes are then impossible).
 pub fn writable_providers_path() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("BLAZER_PROVIDERS_FILE")
         .or_else(|| std::env::var_os("CODEX_PROVIDERS_FILE"))
     {
         return Some(PathBuf::from(explicit));
     }
-    home_dir().map(|h| h.join(".blazer").join("providers.json"))
+    writable_config_dir().map(|dir| dir.join("providers.json"))
 }
 
 /// The path the route manager writes to: sits beside `providers.json` so both
@@ -9765,5 +9781,62 @@ mod stream_limit_tests {
         .unwrap();
         assert_eq!(tuned.first_byte_timeout_secs, Some(900));
         assert_eq!(tuned.silence_timeout_secs, Some(240));
+    }
+}
+
+#[cfg(test)]
+mod config_path_barrier_tests {
+    use super::*;
+
+    /// Every writable config store the app has, by name.
+    ///
+    /// The barrier of lote 31 (`machine_guard`) kept the suite out of the real
+    /// `~/.blazer` for sessions, memory and the client config, but these five
+    /// doors were left open: a test build still resolved `~/.blazer` here, so
+    /// the server's suite read the person's own `routes.json` (02-12).
+    fn writable_config_paths() -> Vec<(&'static str, PathBuf)> {
+        [
+            ("providers", writable_providers_path()),
+            ("routes", writable_routes_path()),
+            ("research settings", writable_research_settings_path()),
+            ("skills settings", writable_skills_settings_path()),
+            ("coauthor settings", writable_coauthor_settings_path()),
+        ]
+        .into_iter()
+        .map(|(name, path)| (name, path.unwrap_or_else(|| panic!("{name}: no path"))))
+        .collect()
+    }
+
+    /// A build under test never resolves one of these next to the person's own
+    /// files. This is the same promise `machine_guard` already keeps for
+    /// `blazer_dir()`.
+    #[test]
+    fn a_test_build_keeps_every_writable_config_path_out_of_the_real_blazer_dir() {
+        assert!(
+            crate::machine_guard::active(),
+            "this crate's own tests are a test build"
+        );
+        let real = home_dir().expect("a home directory").join(".blazer");
+        for (name, path) in writable_config_paths() {
+            assert!(
+                !path.starts_with(&real),
+                "{name}: {path:?} is inside the real {real:?}"
+            );
+            assert!(
+                path.starts_with(std::env::temp_dir()),
+                "{name}: {path:?} does not live under the system temp directory"
+            );
+        }
+    }
+
+    /// The barrier moves the whole family together: whatever the providers path
+    /// became, the other four stay beside it.
+    #[test]
+    fn every_writable_config_path_stays_beside_the_providers_file() {
+        let providers = writable_providers_path().expect("a providers path");
+        let dir = providers.parent().expect("a directory");
+        for (name, path) in writable_config_paths() {
+            assert_eq!(path.parent(), Some(dir), "{name}: {path:?}");
+        }
     }
 }

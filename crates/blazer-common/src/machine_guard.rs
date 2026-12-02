@@ -6,7 +6,9 @@
 //! process through one of four doors:
 //!
 //! * [`temp_blazer_dir`] — everything that writes `~/.blazer` goes through
-//!   `blazer_core::blazer_dir()`, which asks here first;
+//!   `blazer_core::blazer_dir()`, and the writable config stores
+//!   (`blazer_common::llm::writable_providers_path` and the files beside it)
+//!   ask [`active`] before resolving the real home;
 //! * the browser opener (`open_external`, `blazer_mcp::oauth`);
 //! * the desktop notifier (`notify-send` / `osascript`);
 //! * the clipboard (`wl-copy`/`xclip`/`pbcopy`/`arboard`…).
