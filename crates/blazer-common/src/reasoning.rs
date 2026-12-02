@@ -136,6 +136,21 @@ pub fn props_url_for_base(base_url: &str) -> String {
     format!("{}/props", root.trim_end_matches('/'))
 }
 
+/// How many requests a llama.cpp serves at once, from a `/props` body.
+///
+/// `total_slots` is the number the server announces for itself (its
+/// `--parallel`), and the only one worth believing: a body without it is not a
+/// slot count, and reading `n_ctx` instead would invent a number the server
+/// never gave.
+pub fn props_total_slots(props_json: &str) -> Option<usize> {
+    let value: Value = serde_json::from_str(props_json).ok()?;
+    value
+        .get("total_slots")
+        .and_then(Value::as_u64)
+        .filter(|slots| *slots > 0)
+        .map(|slots| slots as usize)
+}
+
 /// Minor version of a GPT-5 family id: `gpt-5.6` → 6, `openai/gpt-5.2-codex` → 2.
 /// `None` for unversioned ids (`gpt-5`, `gpt-5-codex`) and non-members. Anchored to
 /// the last path segment so `gpt-50` and `gpt-5o` don't false-match. Mirrors
@@ -723,6 +738,31 @@ pub fn style_for_openai_compat(caps: &ReasoningCaps) -> ReasoningStyle {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The host turns a local provider's slots into its agent ceiling (lote 30),
+    /// so the number has to come from `total_slots` and from nowhere else.
+    #[test]
+    fn the_slots_of_a_props_body_are_the_ones_it_announces() {
+        assert_eq!(props_total_slots(r#"{"total_slots": 4}"#), Some(4));
+        assert_eq!(props_total_slots(r#"{"total_slots": 1}"#), Some(1));
+        // llama.cpp's own body carries more than the field.
+        assert_eq!(
+            props_total_slots(
+                r#"{"chat_template":"{{ enable_thinking }}","default_generation_settings":{"n_ctx":8192},"total_slots":3}"#
+            ),
+            Some(3)
+        );
+        // A body without it is not a slot count: `n_ctx` is one slot's context,
+        // not how many requests the server takes.
+        assert_eq!(
+            props_total_slots(r#"{"default_generation_settings":{"n_ctx":8192}}"#),
+            None
+        );
+        assert_eq!(props_total_slots(r#"{"total_slots": 0}"#), None);
+        assert_eq!(props_total_slots(r#"{"total_slots": "cuatro"}"#), None);
+        assert_eq!(props_total_slots("no es json"), None);
+        assert_eq!(props_total_slots(""), None);
+    }
 
     fn caps_llamacpp() -> ReasoningCaps {
         ReasoningCaps {
