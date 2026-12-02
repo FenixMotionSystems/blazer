@@ -159,19 +159,37 @@ mod tests {
     /// The MCP servers this host keeps are Blazer's own file, so they follow
     /// `blazer_dir()` and in a build under test they are the barrier's, never
     /// the person's `~/.blazer/mcp.json`.
+    ///
+    /// One reading, checked against the system temp directory and the person's
+    /// home — not against a second reading of `blazer_dir()`. `BLAZER_HOME` is
+    /// a process-global and this crate has no lock to keep it still while a
+    /// test pins it; two readings compared with each other is how the client's
+    /// guard came to contradict itself on 02-12 (`informe-vibe-lote-50.md`,
+    /// §1). A path that is the barrier's by these two answers is the barrier's
+    /// by any reading.
     #[test]
     fn a_test_build_keeps_the_mcp_servers_out_of_the_real_blazer_dir() {
-        let path = McpConfig::default_path().expect("a path");
-        let here = blazer_core::blazer_dir();
         assert!(
-            path.starts_with(&here),
-            "{path:?} is not under {here:?}"
+            blazer_common::machine_guard::active(),
+            "this crate's tests are a test build"
+        );
+        let path = McpConfig::default_path().expect("a path");
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("mcp.json"),
+            "the MCP servers are one file of that name: {path:?}"
         );
         // The barrier's own place is under the system temp directory, so
         // `~/.blazer` is never where this answers.
         assert!(
-            here.starts_with(std::env::temp_dir()),
-            "{here:?} is not the barrier's place"
+            path.starts_with(std::env::temp_dir()),
+            "{path:?} is not the barrier's place"
         );
+        if let Some(real) = dirs::home_dir().map(|home| home.join(".blazer")) {
+            assert!(
+                !path.starts_with(&real),
+                "{path:?} is the person's own mcp.json"
+            );
+        }
     }
 }
