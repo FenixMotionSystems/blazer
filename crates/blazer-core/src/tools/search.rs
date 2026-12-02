@@ -13,6 +13,10 @@ pub struct McpToolEntry {
     pub server_name: String,
     pub tool_name: String,
     pub description: String,
+    /// The arguments the server declared, whole. The one-line listing cuts it
+    /// to stay a listing; `select:` and `include_schema` hand it over as it is,
+    /// because a tool with rich arguments reached the model broken otherwise.
+    pub input_schema: Value,
 }
 
 /// Search for text in files using ripgrep.
@@ -607,11 +611,38 @@ fn keywords_for(tool: &ToolType) -> &'static [&'static str] {
         .unwrap_or(&[])
 }
 
+/// A schema past this is cut in the one-line listing, which every search
+/// carries. Asking for one tool gives it whole instead.
+const SCHEMA_CHARS_IN_LISTING: usize = 600;
+
 fn render_mcp_tool_line(entry: &McpToolEntry) -> String {
+    render_mcp_tool_line_with_schema(entry, false)
+}
+
+/// `whole` is what `include_schema` asks for: the arguments as declared.
+fn render_mcp_tool_line_with_schema(entry: &McpToolEntry, whole: bool) -> String {
+    let schema = entry.input_schema.to_string();
+    let shown = if whole {
+        schema
+    } else {
+        schema.chars().take(SCHEMA_CHARS_IN_LISTING).collect()
+    };
     format!(
-        "mcp_call · {}/{} — {}",
-        entry.server_name, entry.tool_name, entry.description
+        "mcp_call · {}/{} — {} Arguments: {}",
+        entry.server_name, entry.tool_name, entry.description, shown
     )
+}
+
+/// One MCP tool as the JSON `select:` answers with, shape-compatible with the
+/// built-in tools' summaries plus where the tool lives.
+fn render_mcp_tool_summary_json(entry: &McpToolEntry) -> Value {
+    json!({
+        "server": entry.server_name,
+        "name": entry.tool_name,
+        "description": entry.description,
+        "parameters": entry.input_schema,
+        "call": "mcp_call(server_name, tool_name, arguments)",
+    })
 }
 
 /// How well `tool` answers the search `terms`; zero means it does not match.
@@ -787,7 +818,7 @@ pub async fn tool_search_filtered_with_connectors(
         .and_then(|v| v.as_u64())
         .map(|value| value as usize);
 
-    let _include_schema = args
+    let include_schema = args
         .get("include_schema")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
@@ -832,6 +863,20 @@ pub async fn tool_search_filtered_with_connectors(
             }
             if let Some(tool) = ToolType::from_name(requested) {
                 matches.push(render_tool_summary_json(tool));
+                continue;
+            }
+            // `select:correo/mail_send`, or `select:mail_send` when only one
+            // server offers it. Same promise as for a built-in tool: the whole
+            // schema, this time the server's.
+            let (server, tool) = match requested.split_once('/') {
+                Some((server, tool)) => (Some(server), tool),
+                None => (None, requested),
+            };
+            if let Some(entry) = mcp_tools
+                .iter()
+                .find(|entry| entry.tool_name == tool && server.is_none_or(|s| entry.server_name == s))
+            {
+                matches.push(render_mcp_tool_summary_json(entry));
             }
         }
 
@@ -904,7 +949,7 @@ pub async fn tool_search_filtered_with_connectors(
         .map(|(score, tool)| (score, render_tool_line(tool)))
         .collect();
     for (score, entry) in mcp_scored {
-        all_results.push((score, render_mcp_tool_line(entry)));
+        all_results.push((score, render_mcp_tool_line_with_schema(entry, include_schema)));
     }
     all_results.sort_by(|a, b| b.0.cmp(&a.0));
     let max_results = explicit_max.unwrap_or(5).clamp(1, 20);
@@ -1020,6 +1065,91 @@ mod tool_search_tests {
             .await
             .unwrap();
         assert!(video.contains("generate_video"), "{video}");
+    }
+
+    /// A connector's tool with the kind of schema a real one has: a few dozen
+    /// documented arguments, with a marker in the last one so a cut schema is
+    /// obvious. Around 3.5 KB, the size the design names.
+    fn a_tool_with_a_rich_schema() -> super::McpToolEntry {
+        let mut properties = serde_json::Map::new();
+        for i in 0..40 {
+            properties.insert(
+                format!("campo_{i}"),
+                json!({
+                    "type": "string",
+                    "description": format!("El campo número {i} de la herramienta, con su explicación de uso."),
+                }),
+            );
+        }
+        properties.insert(
+            "ultimo_campo".to_string(),
+            json!({
+                "type": "string",
+                "description": "FINAL-MARKER: el argumento que va al final del esquema.",
+            }),
+        );
+        super::McpToolEntry {
+            server_name: "correo".to_string(),
+            tool_name: "mail_send".to_string(),
+            description: "Envía un correo.".to_string(),
+            input_schema: json!({ "type": "object", "properties": properties }),
+        }
+    }
+
+    // `tool_search` answered with the first 600 characters of every MCP
+    // schema, so a tool with rich arguments reached the model broken: it could
+    // not see the last arguments, or that there were more.
+    #[tokio::test]
+    async fn select_gives_a_mcp_tools_whole_schema() {
+        let entry = a_tool_with_a_rich_schema();
+        let schema_len = entry.input_schema.to_string().chars().count();
+        assert!(schema_len > 3_000, "the fixture is only {schema_len} chars");
+
+        let out = tool_search_filtered(
+            &json!({ "query": "select:correo/mail_send" }),
+            None,
+            &[entry],
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            out.contains("FINAL-MARKER"),
+            "the schema arrived cut: {out}"
+        );
+        assert!(out.chars().count() > schema_len, "{}", out.chars().count());
+        assert!(out.contains("mail_send"), "{out}");
+        assert!(out.contains("correo"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn include_schema_gives_it_whole_in_a_keyword_search() {
+        let out = tool_search_filtered(
+            &json!({ "query": "mail_send", "include_schema": true }),
+            None,
+            &[a_tool_with_a_rich_schema()],
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("FINAL-MARKER"),
+            "the schema arrived cut: {out}"
+        );
+    }
+
+    // The listing is another matter: it travels with every prompt, so a rich
+    // schema is still cut there.
+    #[tokio::test]
+    async fn the_listing_still_cuts_a_rich_schema() {
+        let out = tool_search_filtered(&json!({}), None, &[a_tool_with_a_rich_schema()])
+            .await
+            .unwrap();
+        let line = out
+            .lines()
+            .find(|line| line.contains("mcp_call · correo/mail_send"))
+            .unwrap_or_else(|| panic!("no line for the tool: {out}"));
+        assert!(!line.contains("FINAL-MARKER"), "{line}");
+        assert!(line.chars().count() <= 700, "{}", line.chars().count());
     }
 
     #[tokio::test]

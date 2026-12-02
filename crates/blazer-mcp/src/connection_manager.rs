@@ -616,8 +616,6 @@ impl McpToolExecutor for McpConnectionManager {
     }
 
     fn live_mcp_tools(&self) -> Option<Vec<McpToolEntry>> {
-        /// A schema past this is cut: it goes in a tool listing the model reads.
-        const SCHEMA_CHARS: usize = 600;
         let servers = lock(&self.inner.servers);
         let mut entries = Vec::new();
         for (server_name, server) in servers.iter() {
@@ -626,16 +624,13 @@ impl McpToolExecutor for McpConnectionManager {
             };
             for tool in &client.tools {
                 let what = tool.description.as_deref().unwrap_or(&tool.name);
-                let schema: String = tool
-                    .input_schema
-                    .to_string()
-                    .chars()
-                    .take(SCHEMA_CHARS)
-                    .collect();
                 entries.push(McpToolEntry {
                     server_name: server_name.clone(),
                     tool_name: tool.name.clone(),
-                    description: format!("{what} Arguments: {schema}"),
+                    description: what.to_string(),
+                    // Whole, as the server declared it: `tool_search` decides
+                    // what to cut, and only in its one-line listing.
+                    input_schema: tool.input_schema.clone(),
                 });
             }
         }
