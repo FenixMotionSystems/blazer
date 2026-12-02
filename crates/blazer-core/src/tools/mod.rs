@@ -90,6 +90,13 @@ const NOT_A_DESIGNER: &str =
 /// `test_agent` arrives at a runtime that cannot run one).
 pub const NOT_A_DESIGNER_TEXT: &str = NOT_A_DESIGNER;
 
+/// What the configuration designer's tools answer when nobody set a desk: the
+/// truth, which is that this runtime has no `providers.json` to propose a change
+/// to.
+const NOT_A_CONFIG_DESIGNER: &str =
+    "This runtime has no configuration folder: the configuration designer's tools only answer in \
+     the web server.";
+
 /// The desk the agent designer works at: its draft, and the catalogues it must
 /// read to fill it with real names.
 ///
@@ -348,6 +355,10 @@ pub struct ToolExecutor {
     /// that owns it. `None` in the TUI and in tests: those have no project,
     /// no catalogue of tools and no models to check a name against.
     designer_desk: std::sync::Mutex<Option<Arc<dyn DesignerDesk>>>,
+    /// The configuration designer's workbench: the two files it may propose a
+    /// change to, and the secret the person typed in the panel. `None` outside
+    /// a `config_designer` turn in the server.
+    config_desk: std::sync::Mutex<Option<Arc<crate::agent::config_designer::Desk>>>,
     project_slug: std::sync::Mutex<Option<String>>,
     /// A trial run of a draft agent (`test_agent`, the «Probar» tab). The agent
     /// is real — its prompt, its model, its tools — but a call that would leave
@@ -1088,6 +1099,7 @@ impl ToolExecutor {
             web_search_filter: std::sync::Mutex::new(None),
             knowledge_search: std::sync::Mutex::new(None),
             designer_desk: std::sync::Mutex::new(None),
+            config_desk: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             probe_mode: std::sync::atomic::AtomicBool::new(false),
             mcp_tools: Vec::new(),
@@ -1123,6 +1135,7 @@ impl ToolExecutor {
             web_search_filter: std::sync::Mutex::new(None),
             knowledge_search: std::sync::Mutex::new(None),
             designer_desk: std::sync::Mutex::new(None),
+            config_desk: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             probe_mode: std::sync::atomic::AtomicBool::new(false),
             mcp_tools: Vec::new(),
@@ -1239,6 +1252,19 @@ impl ToolExecutor {
     /// they always did — DA1's text, which is what a TUI or a test gets.
     pub fn set_designer_desk(&self, desk: Option<Arc<dyn DesignerDesk>>) {
         *self.designer_desk.lock().unwrap() = desk;
+    }
+
+    /// The configuration designer's workbench for this turn: the two files, the
+    /// session's draft folder and the key from the panel's secret field.
+    pub fn set_config_desk(
+        &self,
+        desk: Option<Arc<crate::agent::config_designer::Desk>>,
+    ) {
+        *self.config_desk.lock().unwrap() = desk;
+    }
+
+    fn config_desk(&self) -> Option<Arc<crate::agent::config_designer::Desk>> {
+        self.config_desk.lock().unwrap().clone()
     }
 
     fn designer_desk(&self) -> Option<Arc<dyn DesignerDesk>> {
@@ -2601,6 +2627,25 @@ impl ToolExecutor {
                      '## Current draft' section of your instructions — re-read it \
                      there. Use update_agent_draft to change any field."
                     .to_string()),
+            },
+            // The configuration designer (lote 40): the probe and the three
+            // draft tools. Without a workbench they say so, the same way the
+            // agent designer's do.
+            ToolType::ProbeProvider => match self.config_desk() {
+                Some(desk) => Ok(desk.probe_provider_answer(&args).await),
+                None => Ok(NOT_A_CONFIG_DESIGNER.to_string()),
+            },
+            ToolType::ProposeProvider => match self.config_desk() {
+                Some(desk) => Ok(desk.propose_provider_answer(&args)),
+                None => Ok(NOT_A_CONFIG_DESIGNER.to_string()),
+            },
+            ToolType::ProposeGenerationModel => match self.config_desk() {
+                Some(desk) => Ok(desk.propose_generation_model_answer(&args).await),
+                None => Ok(NOT_A_CONFIG_DESIGNER.to_string()),
+            },
+            ToolType::ImportFalModel => match self.config_desk() {
+                Some(desk) => Ok(desk.import_fal_model_answer(&args).await),
+                None => Ok(NOT_A_CONFIG_DESIGNER.to_string()),
             },
             // ActivateGoal is dispatched by Agent (sets active_goal), not here.
             ToolType::ActivateGoal => Ok("{\"ok\":true}".to_string()),
