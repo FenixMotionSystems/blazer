@@ -186,6 +186,51 @@ pub(super) struct RemoteTakeOutcome {
     pub step: TakeStep,
 }
 
+/// The two questions the remote control asks — the yes of `/remote take` and
+/// the folder of `/remote folder` — as a short list the arrows walk and Enter
+/// answers, like the theme, model and session pickers. The orders stay: this is
+/// the same answer without typing it.
+#[derive(Clone, Debug)]
+pub(super) struct RemotePromptModal {
+    pub title: String,
+    pub question: String,
+    pub choices: Vec<RemotePromptChoice>,
+    pub selected: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RemotePromptChoice {
+    /// `/remote take yes`: the other computer is away and this one takes it.
+    TakeYes,
+    /// Nothing moves; the copy stays where it was.
+    TakeNo,
+    /// `/remote folder <ruta>`, with a folder this computer already has.
+    Folder(std::path::PathBuf),
+    /// The order, for a path none of the offered folders is.
+    FolderManual,
+}
+
+/// The folders the `/remote folder` question offers: the one the copy worked in
+/// when this computer has it, the project that matched by name, and the other
+/// projects here. Only folders that exist, each once — a folder is never
+/// created to fit a session.
+pub(super) fn remote_folder_choices(
+    workspace: &str,
+    proposed: Option<&std::path::Path>,
+    projects: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let mut choices: Vec<std::path::PathBuf> = Vec::new();
+    let candidates = std::iter::once(std::path::PathBuf::from(workspace))
+        .chain(proposed.map(std::path::Path::to_path_buf))
+        .chain(projects.iter().cloned());
+    for folder in candidates {
+        if folder.is_dir() && !choices.contains(&folder) {
+            choices.push(folder);
+        }
+    }
+    choices
+}
+
 /// The three answers that matter, out of the endpoint's status and body.
 /// Pure, so the branches are pinned by a test instead of by what happens to
 /// arrive.
@@ -551,6 +596,100 @@ impl App {
         })
     }
 
+    /// Ask the yes `/remote take` needs when the other computer is away. The
+    /// answer a stray Enter lands on is the one that moves nothing.
+    fn open_remote_take_prompt(&mut self) {
+        self.modal = Some(AppModal::RemotePrompt(RemotePromptModal {
+            title: crate::tr!(self, "remote-prompt-take-title").to_string(),
+            question: crate::tr!(self, "remote-prompt-take-question").to_string(),
+            choices: vec![RemotePromptChoice::TakeYes, RemotePromptChoice::TakeNo],
+            selected: 1,
+        }));
+        self.modal_scroll = 0;
+    }
+
+    /// Ask where to continue a copy whose own folder is not on this computer,
+    /// offering the folders that are.
+    fn open_remote_folder_prompt(
+        &mut self,
+        row: &RemoteCopyRow,
+        proposed: Option<&std::path::Path>,
+    ) {
+        let here = remote_folder_choices(&row.workspace, proposed, &self.known_projects());
+        let mut choices: Vec<RemotePromptChoice> =
+            here.into_iter().map(RemotePromptChoice::Folder).collect();
+        // The order stays for the path none of these is: a folder is never
+        // invented, and the person may know one this list does not.
+        choices.push(RemotePromptChoice::FolderManual);
+        self.modal = Some(AppModal::RemotePrompt(RemotePromptModal {
+            title: crate::tr!(self, "remote-prompt-folder-title").to_string(),
+            question: crate::tr!(
+                self,
+                "remote-prompt-folder-question",
+                folder = row.workspace.clone()
+            )
+            .to_string(),
+            choices,
+            selected: 0,
+        }));
+        self.modal_scroll = 0;
+    }
+
+    /// Up/Down in the remote control's prompt. False when another modal is open.
+    pub(super) fn move_remote_prompt(&mut self, delta: isize) -> bool {
+        let Some(AppModal::RemotePrompt(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if !modal.choices.is_empty() {
+            let len = modal.choices.len() as isize;
+            modal.selected = (modal.selected as isize + delta).clamp(0, len - 1) as usize;
+        }
+        true
+    }
+
+    /// Enter on the remote control's prompt: the choice runs the order it
+    /// stands for, and the prompt closes.
+    pub(super) fn confirm_remote_prompt(&mut self) -> bool {
+        let Some(AppModal::RemotePrompt(modal)) = self.modal.clone() else {
+            return false;
+        };
+        let choice = modal.choices.get(modal.selected).cloned();
+        self.close_modal();
+        let Some(choice) = choice else {
+            return true;
+        };
+        let message = match choice {
+            RemotePromptChoice::TakeYes => self.remote_take_command(true),
+            RemotePromptChoice::TakeNo => {
+                let machine = self
+                    .pending_take
+                    .as_ref()
+                    .map(|pending| pending.machine.clone())
+                    .unwrap_or_default();
+                crate::tr!(self, "remote-prompt-take-left", machine = machine).to_string()
+            }
+            RemotePromptChoice::Folder(folder) => {
+                self.remote_folder_command(Some(folder.display().to_string()))
+            }
+            RemotePromptChoice::FolderManual => {
+                crate::tr!(self, "remote-prompt-folder-manual").to_string()
+            }
+        };
+        self.push_system_message(message);
+        true
+    }
+
+    /// Esc on the remote control's prompt: it closes and says how to answer
+    /// with the orders, which still work.
+    pub(super) fn cancel_remote_prompt(&mut self) -> bool {
+        if !matches!(self.modal, Some(AppModal::RemotePrompt(_))) {
+            return false;
+        }
+        self.close_modal();
+        self.push_system_message(crate::tr!(self, "remote-prompt-closed").to_string());
+        true
+    }
+
     /// `/remote take [yes]`: this read-only copy becomes this computer's
     /// session.
     ///
@@ -674,6 +813,9 @@ impl App {
                     machine: owner_machine.clone(),
                     uploaded_at: uploaded_at.clone(),
                 });
+                // The yes, asked with a picker: arrows and Enter, the same
+                // answer `/remote take yes` gives.
+                self.open_remote_take_prompt();
                 match uploaded_at {
                     Some(uploaded_at) => crate::tr!(
                         self,
@@ -793,6 +935,9 @@ impl App {
                         row: row.clone(),
                         proposed: proposed.clone(),
                     });
+                    // The same answer, without typing the order: a list of the
+                    // folders this computer has (plus the order, for another).
+                    self.open_remote_folder_prompt(row, proposed.as_deref());
                     return match proposed {
                         Some(proposed) => crate::tr!(
                             self,
@@ -2908,5 +3053,56 @@ mod tests {
         app.push_user_message("tecleado aquí");
         app.remote_mark_user_message(&key, "otra cosa", &[]);
         assert_eq!(app.sessions[&key].messages.last().unwrap().kind, None);
+    }
+
+    /// «El «sí» de `/remote take` y la elección de `/remote folder` se hacen
+    /// escribiendo órdenes»: the two questions the remote control asks are
+    /// answered with the arrows and Enter, like every other picker, and the
+    /// orders keep working for anyone who has them in their fingers.
+    #[test]
+    fn the_yes_the_take_question_wants_is_a_picker() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+
+        let said = app.settle_remote_take(
+            "copia".into(),
+            "workstation".into(),
+            TakeStep::NeedsYes {
+                machine: "workstation".into(),
+                uploaded_at: Some("2026-11-18T10:00:00Z".into()),
+            },
+        );
+
+        // The order still explains itself, and the same answer is on screen.
+        assert!(said.contains("/remote take yes"), "{said}");
+        assert!(
+            app.modal.is_some(),
+            "the yes is asked with a picker, not only with an order"
+        );
+    }
+
+    /// The folder question is a list of the folders this computer has, never a
+    /// folder that is not there: the copy is not created to fit a session.
+    #[tokio::test]
+    async fn the_folder_the_copy_asks_for_is_a_picker() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let row = RemoteCopyRow {
+            id: "copia".into(),
+            title: Some("La de la workstation".into()),
+            machine: "workstation".into(),
+            install_id: "inst-workstation".into(),
+            uploaded_at: Some("2026-11-18T10:00:00Z".into()),
+            workspace: "/otra-casa/proyectos/blazer".into(),
+            connected: false,
+        };
+
+        app.open_remote_copy(&row, None).await;
+
+        assert!(
+            app.modal.is_some(),
+            "the folder question opens a picker, not only a line to type"
+        );
     }
 }

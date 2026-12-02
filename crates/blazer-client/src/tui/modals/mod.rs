@@ -49,6 +49,7 @@ pub enum AppModal {
     GenerationApproval(crate::tui::app_generation_approval::GenerationApprovalModal),
     Cost(crate::tui::app_cost_modal::CostModal),
     KeyEntry(crate::tui::app_key_entry::KeyEntryModal),
+    RemotePrompt(crate::tui::app_remote::RemotePromptModal),
 }
 
 /// P13 — theme picker with live preview. Themes themselves live in
@@ -5095,6 +5096,86 @@ pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &T
             .alignment(Alignment::Left)
             .wrap(Wrap { trim: false }),
         inner,
+    );
+}
+
+/// The remote control's two questions, as a list: `/remote take`'s yes and
+/// `/remote folder`'s folder. Arrows walk it, Enter runs the order the row
+/// stands for, Esc leaves it — the shape every other picker here has.
+pub fn render_remote_prompt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(64, 40, f.area());
+    app.modal_rendered_area = Some(area);
+
+    let modal = match app.modal.as_ref() {
+        Some(AppModal::RemotePrompt(modal)) => modal.clone(),
+        _ => return,
+    };
+
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(format!(" {} ", modal.title))
+        .border_style(Style::default().fg(theme.primary));
+    f.render_widget(block, area);
+
+    let inner = area.inner(ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 1,
+    });
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    f.render_widget(
+        Paragraph::new(modal.question.clone())
+            .style(Style::default().fg(theme.fg_dim))
+            .wrap(Wrap { trim: false }),
+        chunks[0],
+    );
+
+    let items: Vec<ListItem> = modal
+        .choices
+        .iter()
+        .enumerate()
+        .map(|(index, choice)| {
+            use crate::tui::app_remote::RemotePromptChoice;
+            let label = match choice {
+                RemotePromptChoice::TakeYes => {
+                    i18n::t_simple(&app.lang, "remote-prompt-take-yes").to_string()
+                }
+                RemotePromptChoice::TakeNo => {
+                    i18n::t_simple(&app.lang, "remote-prompt-take-no").to_string()
+                }
+                RemotePromptChoice::Folder(folder) => i18n::t(
+                    &app.lang,
+                    "remote-prompt-folder-here",
+                    &[("folder", &folder.display().to_string())],
+                )
+                .to_string(),
+                RemotePromptChoice::FolderManual => {
+                    i18n::t_simple(&app.lang, "remote-prompt-folder-manual").to_string()
+                }
+            };
+            ListItem::new(Line::from(Span::raw(label))).style(if index == modal.selected {
+                Style::default().bg(theme.primary).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            })
+        })
+        .collect();
+    let mut state = ListState::default().with_selected(Some(modal.selected));
+    f.render_stateful_widget(List::new(items), chunks[1], &mut state);
+
+    f.render_widget(
+        Paragraph::new(i18n::t_simple(&app.lang, "remote-prompt-keys").to_string())
+            .style(Style::default().fg(theme.fg_dim)),
+        chunks[2],
     );
 }
 
