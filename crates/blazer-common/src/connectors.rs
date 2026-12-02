@@ -186,13 +186,30 @@ impl ConnectorsConfig {
     }
 }
 
+/// One tool of an MCP connector, as the mid-conversation note names it.
+///
+/// The executor is what knows them; this crate only writes the line, so the
+/// note about an MCP connector reads like the note about a native one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpToolSummary {
+    pub server: String,
+    pub tool: String,
+    pub description: String,
+}
+
 /// The note the agent gets when connectors change mid-conversation, or `None`
 /// when nothing it can tell changed. A connector switched on lists its tools
 /// with their arguments, because they are not in the system prompt: the note
 /// has to be enough to use them.
+///
+/// `mcp_tools` is the tool list of the MCP connectors as the executor has it
+/// now: an MCP connector switched on has no `ToolType` to describe, so its
+/// tools come from the server itself. A name that went off is only in
+/// `before`, which is why both sides are read.
 pub fn describe_connector_changes(
     before: &ConnectorsConfig,
     after: &ConnectorsConfig,
+    mcp_tools: &[McpToolSummary],
 ) -> Option<String> {
     let mut lines = Vec::new();
     for connector in CONNECTORS {
@@ -225,6 +242,39 @@ pub fn describe_connector_changes(
                 "Connector {} switched OFF by the person. Do not call {}: they will be refused.",
                 connector.name,
                 names.join(", ")
+            ));
+        }
+    }
+    // The MCP connectors are the same registry: switching one is the same
+    // news, with the tools its server declares.
+    let mut names: Vec<&String> = before.mcp.keys().chain(after.mcp.keys()).collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let was = before.is_mcp_enabled(name);
+        let is = after.is_mcp_enabled(name);
+        if was == is {
+            continue;
+        }
+        if is {
+            let mut line = format!(
+                "MCP connector `{name}` switched ON by the person. You can call its tools now:"
+            );
+            let mut any = false;
+            for tool in mcp_tools.iter().filter(|tool| &tool.server == name) {
+                any = true;
+                line.push_str(&format!("\n- `{}` ({}): {}", tool.tool, name, tool.description));
+            }
+            if !any {
+                line.push_str(
+                    "\n- (it is not connected yet: its tools appear in `tool_search` when it is)",
+                );
+            }
+            lines.push(line);
+        } else {
+            lines.push(format!(
+                "MCP connector `{name}` switched OFF by the person. Do not call its tools: they will be refused. \
+                 Tell the person they can switch it on again in Connectors (web settings) or `/extras` (TUI)."
             ));
         }
     }
@@ -321,7 +371,7 @@ mod tests {
 
     #[test]
     fn switching_on_mid_conversation_tells_the_agent_how_to_call_the_tools() {
-        let note = describe_connector_changes(&ConnectorsConfig::default(), &on(&["youtube"]))
+        let note = describe_connector_changes(&ConnectorsConfig::default(), &on(&["youtube"]), &[])
             .expect("a change makes a note");
         assert!(note.contains("YouTube switched ON"));
         assert!(note.contains("`youtube_inspect`"), "{note}");
@@ -333,7 +383,7 @@ mod tests {
 
     #[test]
     fn switching_off_mid_conversation_says_the_calls_will_be_refused() {
-        let note = describe_connector_changes(&on(&["youtube"]), &ConnectorsConfig::default())
+        let note = describe_connector_changes(&on(&["youtube"]), &ConnectorsConfig::default(), &[])
             .expect("a change makes a note");
         assert!(note.contains("YouTube switched OFF"));
         assert!(note.contains("refused"));
@@ -341,10 +391,13 @@ mod tests {
 
     #[test]
     fn no_change_no_note() {
-        assert!(describe_connector_changes(&on(&["youtube"]), &on(&["youtube"])).is_none());
+        assert!(
+            describe_connector_changes(&on(&["youtube"]), &on(&["youtube"]), &[]).is_none()
+        );
         // A stray id for a connector that does not exist changes nothing.
         assert!(
-            describe_connector_changes(&ConnectorsConfig::default(), &on(&["ghost"])).is_none()
+            describe_connector_changes(&ConnectorsConfig::default(), &on(&["ghost"]), &[])
+                .is_none()
         );
     }
 
