@@ -113,6 +113,13 @@ pub struct BlazerClientToml {
     /// [`BlazerClientTomlDeck`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deck: Option<BlazerClientTomlDeck>,
+    /// `[agent_limits] local = 1, mistral = 2`: how many agents of one
+    /// provider the agent host runs at once. This process does not act on it —
+    /// `agents serve` reads it when it starts — but the writer re-serialises
+    /// the whole file, so the table has to be carried here or changing any
+    /// setting would drop it on the floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_limits: Option<BTreeMap<String, usize>>,
 }
 
 /// `[deck]` — whether this TUI offers its sessions to the agent host, where
