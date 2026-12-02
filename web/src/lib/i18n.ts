@@ -209,6 +209,10 @@ export const I18N = {
     repository: 'Repositorio',
     baseBranch: 'Rama base',
     baseBranchHint: '→ el agente crea',
+    // DA5: a job can run inside a project, with that project's knowledge.
+    jobProject: 'Proyecto (opcional)',
+    jobProjectHint: '→ lee su conocimiento y su memoria',
+    noProject: 'Sin proyecto',
     providerOptional: 'Proveedor (opcional — usa el del servidor)',
     serverDefault: 'Por defecto del servidor',
     describeWhatYouWant: 'Describe lo que quieres que el agente haga',
@@ -1113,6 +1117,10 @@ export const I18N = {
     repository: 'Repository',
     baseBranch: 'Base branch',
     baseBranchHint: '→ agent creates',
+    // DA5: a job can run inside a project, with that project's knowledge.
+    jobProject: 'Project (optional)',
+    jobProjectHint: '→ reads its knowledge and memory',
+    noProject: 'No project',
     providerOptional: 'Provider (optional — uses server default)',
     serverDefault: 'Server default',
     describeWhatYouWant: 'Describe what you want the agent to do',

@@ -2,7 +2,7 @@
   import Icon from '$lib/components/ui/Icon.svelte';
   import type { IconName } from '$lib/components/ui/Icon.svelte';
   import { formatModelLabel } from '$lib/modelLabel';
-  import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos, startCoderLaunch } from '$lib/stores/app.svelte';
+  import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos, fetchProjects, startCoderLaunch } from '$lib/stores/app.svelte';
   import { conn, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import { sendSocketMessage } from '$lib/stores/ws.svelte';
   import { onMount } from 'svelte';
@@ -18,6 +18,10 @@
   let prompt     = $state('');
   let providerId = $state<string | undefined>(undefined);
   let model      = $state('');
+  // DA5: the project this job belongs to, if any. It brings that project's
+  // knowledge and memory to the working agent; without one the job is what it
+  // was (the launch session's own scope).
+  let project    = $state('');
   let attachments = $state<Attachment[]>([]);
   let uploading  = $state(false);
   const draftSessionId =
@@ -57,6 +61,7 @@
 
   onMount(() => {
     fetchGithubAccounts();
+    fetchProjects();
   });
 
   // Once an account is linked, auto-load its repos so the form shows the repo
@@ -77,6 +82,7 @@
       repo,
       base_branch: branch,
       prompt,
+      project: project || undefined,
       provider_id: providerId || undefined,
       model: model || undefined,
     });
@@ -86,6 +92,7 @@
       repo,
       base_branch: branch,
       prompt,
+      project: project || undefined,
       attachment_ids: attachments.map(a => a.id).filter((id): id is string => Boolean(id)),
       provider_id: providerId || undefined,
       model: model || undefined,
@@ -298,6 +305,22 @@
         <input class="finput" bind:value={branch} placeholder="main" />
       {/if}
     </div>
+  </div>
+
+  <!-- Project (optional, DA5) -->
+  <div class="field" style="margin-top: 10px">
+    <label class="flabel">
+      {copy.jobProject}
+      <span class="flabel-hint">{copy.jobProjectHint}</span>
+    </label>
+    <Dropdown
+      options={[
+        { value: '', label: copy.noProject },
+        ...(app.projects ?? []).map((p) => ({ value: p.slug, label: p.name })),
+      ]}
+      value={project}
+      onchange={(v) => project = v}
+    />
   </div>
 
   <!-- Provider / model -->
