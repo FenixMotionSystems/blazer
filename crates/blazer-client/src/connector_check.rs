@@ -457,6 +457,9 @@ pub fn config_for(name: &str, target: &str) -> McpServerConfig {
         bearer_token_env: None,
         tool_timeout_secs: Some(60),
         trust_read_only_hints: false,
+        // The checker reads what a server says before anyone logs in; a
+        // server that needs a login reports that as its own finding.
+        oauth: None,
     }
 }
 

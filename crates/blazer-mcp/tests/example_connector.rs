@@ -44,6 +44,7 @@ fn stdio_config(name: &str, program: &str, args: Vec<String>) -> McpServerConfig
         bearer_token_env: None,
         tool_timeout_secs: Some(30),
         trust_read_only_hints: true,
+        oauth: None,
     }
 }
 
