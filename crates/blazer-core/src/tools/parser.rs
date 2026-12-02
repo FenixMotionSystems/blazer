@@ -192,6 +192,15 @@ fn looks_like_tool_payload(raw: &str) -> bool {
 }
 
 pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallRequest> {
+    // DeepSeek's DSML block form is not a `<tool_call>` envelope at all: the
+    // call lives in its own `invoke` / `parameter` children. Scanned on its
+    // own, before anything looks for a `<tool_call>`: a reply that carries the
+    // block form never carries the JSON one, and the scanner below cannot see
+    // it (2026-11-15: the turn ended as if nothing had been asked).
+    let dsml = parse_dsml_calls(text, allowed_tools);
+    if !dsml.is_empty() {
+        return dsml;
+    }
     // Qwen's text protocol wrote a call with no `<tool_call>` wrapper:
     // `<function=read_file("path": "…", "limit": 400)`. Nothing in the block
     // scanner starts on `<function=`, so without this the call did not exist
@@ -684,12 +693,21 @@ pub(crate) fn strip_tool_markup(text: &str) -> String {
         spans.push((at, end));
         from = end;
     }
+    // A DSML block is markup of the same kind: the parser reads it, so the
+    // rebuild must not keep it next to the calls it produced.
+    spans.extend(dsml_spans(text));
     if spans.is_empty() {
         return text.to_string();
     }
+    // Both families come out in text order, and a span nested inside another
+    // one must not rewind the cursor.
+    spans.sort_unstable();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     for (at, end) in spans {
+        if at < cursor {
+            continue;
+        }
         out.push_str(&text[cursor..at]);
         cursor = end;
     }
@@ -779,6 +797,309 @@ fn parse_xml_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
     Some((name, serde_json::Value::Object(args)))
 }
 
+/// The mark every DSML tag carries, in the two bar spellings that reach the
+/// text: the template's own fullwidth bar (U+FF5C, written here only as an
+/// escape — it is a control token of the model) and a plain-bar twin, which a
+/// proxy or a client may have normalised it to.
+const DSML_MARKS: [&str; 2] = ["\u{FF5C}DSML\u{FF5C}", "|DSML|"];
+
+/// One DSML tag located in the reply.
+struct DsmlTag<'a> {
+    closing: bool,
+    name: &'a str,
+    /// What sits between the tag's name and its `>`.
+    attrs: &'a str,
+    /// Byte just past the tag's `>`, or the end of the text when the stream
+    /// cut the tag in half.
+    end: usize,
+}
+
+impl DsmlTag<'_> {
+    /// Whether the tag says `key="true"`. On a `parameter` that means its value
+    /// is literal text — a shell command, a file's content — and not a JSON
+    /// scalar, which is how DeepSeek marks its string arguments.
+    fn says_true(&self, key: &str) -> bool {
+        self.attrs.contains(&format!("{key}=\"true\""))
+            || self.attrs.contains(&format!("{key}='true'"))
+    }
+}
+
+/// Read the DSML tag that begins at `at`.
+///
+/// `at` points at the tag's `<` when the mark kept it, and at the bar itself
+/// when the stream ate the angle bracket — both arrivals are shapes of their
+/// own. The slash of a closing tag may sit on either side of the mark:
+/// DeepSeek really writes `</|DSML| invoke>`, and `<|/DSML|invoke>` is the same
+/// tag written around the mark.
+fn dsml_tag_at(text: &str, at: usize) -> Option<DsmlTag<'_>> {
+    let mut rest = &text[at..];
+    let mut closing = false;
+    if let Some(after) = rest.strip_prefix('<') {
+        rest = after;
+    }
+    if let Some(after) = rest.strip_prefix('/') {
+        closing = true;
+        rest = after;
+    }
+    rest = strip_dsml_bar(rest)?;
+    if let Some(after) = rest.strip_prefix('/') {
+        closing = true;
+        rest = after;
+    }
+    rest = rest.strip_prefix("DSML")?;
+    rest = strip_dsml_bar(rest)?;
+    // The space between the mark and the tag name is the model's, not ours:
+    // the real block writes `<|DSML| calls>`, a normalised one may not.
+    rest = rest.strip_prefix(' ').unwrap_or(rest);
+    let name_len = rest
+        .find(|c: char| !c.is_ascii_lowercase())
+        .unwrap_or(rest.len());
+    let name = &rest[..name_len];
+    if !matches!(name, "calls" | "invoke" | "parameter") {
+        return None;
+    }
+    rest = &rest[name_len..];
+    let (attrs, end) = match rest.find('>') {
+        Some(gt) => (&rest[..gt], text.len() - rest.len() + gt + 1),
+        // Cut before its `>`: still a tag, and what is left is its attributes.
+        None => (rest, text.len()),
+    };
+    Some(DsmlTag {
+        closing,
+        name,
+        attrs,
+        end,
+    })
+}
+
+/// Consume one bar of a DSML mark: the template's fullwidth one or its
+/// plain-bar twin.
+fn strip_dsml_bar(rest: &str) -> Option<&str> {
+    rest.strip_prefix('\u{FF5C}')
+        .or_else(|| rest.strip_prefix('|'))
+}
+
+/// Where the next DSML tag may begin: the `<` (or `</`) in front of the mark
+/// when it survived, the mark itself when the stream ate it.
+fn next_dsml_tag(text: &str, from: usize) -> Option<usize> {
+    let mark = find_any(text.get(from..)?, &DSML_MARKS)? + from;
+    let head = &text[..mark];
+    let open = if head.ends_with("</") {
+        mark - 2
+    } else if head.ends_with('<') || head.ends_with('/') {
+        // The `<` eaten, or only the `<` of a close tag.
+        mark - 1
+    } else {
+        mark
+    };
+    // Never behind the caller: a scan that resumes on the mark itself would
+    // otherwise hand back the same tag forever.
+    Some(open.max(from))
+}
+
+/// Whether the text before `at` has opened a ``` fence and not closed it. A
+/// DSML block inside one is the model explaining its own format, never a call:
+/// the same rule the `<tool_call>` scanner applies.
+fn in_fenced_block(text: &str, at: usize) -> bool {
+    text[..at].matches("```").count() % 2 == 1
+}
+
+/// Byte offset and length of the `</…DSML… name>` that closes the block opened
+/// before `from`, if the stream let it through. `None` means the block was cut
+/// short: what arrived of it is all there is.
+fn find_dsml_close(text: &str, from: usize, name: &str) -> Option<(usize, usize)> {
+    let mut at = from;
+    while let Some(open) = next_dsml_tag(text, at) {
+        let Some(tag) = dsml_tag_at(text, open) else {
+            at = open + 1;
+            continue;
+        };
+        if tag.name == name {
+            // A second opening of the same tag: the first was never closed.
+            return tag.closing.then(|| (open, tag.end - open));
+        }
+        at = tag.end.max(open + 1);
+    }
+    None
+}
+
+/// Read an invoke's `parameter` children into `params`, out of `text[base..end]`.
+///
+/// Returns false when a parameter lost its name: the call then says it wants a
+/// tool without saying with what, and answering it as malformed is better than
+/// running it with half of what the model asked for.
+fn read_dsml_params(
+    text: &str,
+    base: usize,
+    end: usize,
+    params: &mut serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let bounded = &text[..end];
+    let mut at = base;
+    while at < end {
+        let Some(open) = next_dsml_tag(bounded, at) else {
+            return true;
+        };
+        let Some(tag) = dsml_tag_at(bounded, open) else {
+            at = open + 1;
+            continue;
+        };
+        if tag.closing || tag.name != "parameter" {
+            at = tag.end.max(open + 1);
+            continue;
+        }
+        let Some(key) = xml_attr(tag.attrs, "name").filter(|key| !key.trim().is_empty()) else {
+            return false;
+        };
+        let value_start = tag.end;
+        let (value_end, after) = match find_dsml_close(bounded, value_start, "parameter") {
+            Some((rel, len)) => (rel, rel + len),
+            // A value the stream cut: what arrived is the value.
+            None => (end, end),
+        };
+        let raw = text[value_start..value_end].trim();
+        let value = if tag.says_true("string") {
+            serde_json::Value::String(raw.to_string())
+        } else {
+            serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.to_string()))
+        };
+        params.insert(key, value);
+        at = after.max(open + 1);
+    }
+    true
+}
+
+/// DeepSeek does not always answer with a `<|DSML|tool_call>{json}` envelope:
+/// it writes the block form of its DSML marks — a `calls` wrapper, one
+/// `invoke name="…"` per call and a `parameter name="…"` per argument — and
+/// the parser knew only the JSON one, so the turn "ended" with nothing run.
+/// Seen raw on 2026-11-15 in a `deepseek-v4.1-flash` sub-agent reply; the run
+/// finished on its first turn.
+///
+/// A parameter marked `string="true"` carries literal text (code, commands)
+/// and is taken as written; one without the mark is a single JSON scalar, the
+/// same rule the XML shapes follow.
+///
+/// What cannot be read is answered, never dropped: silence ends runs. A block
+/// that says it wants a tool but cannot be parsed is routed to
+/// [`INVALID_TOOL_NAME`], whose result asks the model for the good format.
+fn parse_dsml_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallRequest> {
+    let mut calls = Vec::new();
+    let mut wrapper: Option<usize> = None;
+    let mut at = 0usize;
+    while let Some(open) = next_dsml_tag(text, at) {
+        if in_fenced_block(text, open) {
+            at = open + 1;
+            continue;
+        }
+        let Some(tag) = dsml_tag_at(text, open) else {
+            at = open + 1;
+            continue;
+        };
+        if tag.closing {
+            at = tag.end.max(open + 1);
+            continue;
+        }
+        if tag.name == "calls" {
+            wrapper.get_or_insert(open);
+            at = tag.end.max(open + 1);
+            continue;
+        }
+        // A stray `parameter` belongs to no invoke: markup, not a call.
+        if tag.name != "invoke" {
+            at = tag.end.max(open + 1);
+            continue;
+        }
+        let Some(name) = xml_attr(tag.attrs, "name").filter(|name| !name.trim().is_empty()) else {
+            calls.push(dsml_malformed_call(&text[open..]));
+            at = tag.end.max(open + 1);
+            continue;
+        };
+        let close = find_dsml_close(text, tag.end, "invoke");
+        let body_end = close.map(|(rel, _)| rel).unwrap_or(text.len());
+        let next = close.map(|(rel, len)| rel + len).unwrap_or(text.len());
+        let mut params = serde_json::Map::new();
+        if read_dsml_params(text, tag.end, body_end, &mut params) {
+            calls.push(resolve_call(
+                name.trim().to_string(),
+                serde_json::Value::Object(params),
+                allowed_tools,
+            ));
+        } else {
+            calls.push(dsml_malformed_call(&text[open..body_end]));
+        }
+        at = next.max(open + 1);
+    }
+    if calls.is_empty() {
+        if let Some(open) = wrapper {
+            // A `calls` wrapper holding no readable invoke — an empty block, or
+            // one the stream cut to its own tail — is still a call the model
+            // tried to make.
+            calls.push(dsml_malformed_call(&text[open..]));
+        }
+    }
+    calls
+}
+
+/// A DSML block that held no readable call. Its result carries the fragment
+/// and the format to write instead: dropping it would end the turn as if
+/// nothing had been asked.
+fn dsml_malformed_call(raw: &str) -> ToolCallRequest {
+    tracing::warn!(
+        raw_head = %log_head_fragment(raw, 240),
+        "DSML block held no readable tool call; answering with an error"
+    );
+    ToolCallRequest {
+        name: INVALID_TOOL_NAME.to_string(),
+        arguments: serde_json::json!({
+            "tool": "(malformed DSML tool call)",
+            "wrote": log_head_fragment(raw, 240),
+            "error": format!(
+                "That tool call arrived in DSML markup and could not be read. Write it again as \
+                 one complete JSON object inside a single <tool_call> block: \
+                 {{\"name\": \"…\", \"arguments\": {{…}}}}. What arrived was: {}",
+                log_head_fragment(raw, 240)
+            ),
+        }),
+    }
+}
+
+/// Every DSML span of `text`, outermost tag first, for [`strip_tool_markup`]:
+/// the model's own markup must not be persisted next to the calls the parser
+/// read, or the next request re-reads it into a second copy of the call.
+fn dsml_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut at = 0usize;
+    while let Some(open) = next_dsml_tag(text, at) {
+        if in_fenced_block(text, open) {
+            at = open + 1;
+            continue;
+        }
+        let Some(tag) = dsml_tag_at(text, open) else {
+            at = open + 1;
+            continue;
+        };
+        if tag.closing {
+            at = tag.end.max(open + 1);
+            continue;
+        }
+        // A wrapper takes its children with it; an invoke, its parameters.
+        let end = match find_dsml_close(text, tag.end, tag.name) {
+            Some((rel, len)) => rel + len,
+            // Unterminated: past the tag there is only its payload.
+            None => text.len(),
+        };
+        spans.push((open, end));
+        at = end.max(open + 1);
+    }
+    spans
+}
+
+/// The earliest of several literal markers, so the two bar spellings of a DSML
+/// mark match in one scan.
+fn find_any(text: &str, needles: &[&str]) -> Option<usize> {
+    needles.iter().filter_map(|needle| text.find(needle)).min()
+}
 /// Read a key=value attribute out of an XML open tag.
 fn xml_attr(attrs: &str, key: &str) -> Option<String> {
     let pat = format!("{key}=\"");
@@ -2371,5 +2692,230 @@ mod envelope_repair_tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "plan_read");
         assert_eq!(calls[0].arguments["filename"], "p.md");
+    }
+}
+
+#[cfg(test)]
+mod dsml_tests {
+    use super::*;
+    use blazer_common::tools::ToolType;
+
+    /// The DSML marks carry the fullwidth bar U+FF5C — a control token of the
+    /// model's own template — and in this file it is written only as the
+    /// escape, never as the character itself.
+    const B: &str = "\u{FF5C}";
+
+    /// The shape the provider really returned (deepseek-v4.1-flash,
+    /// 2026-11-15): a space between the mark and the tag name, and the close
+    /// tag's slash right after the `<`.
+    fn tag(name: &str, attrs: &str) -> String {
+        format!("<{B}DSML{B} {name}{attrs}>")
+    }
+
+    fn close(name: &str) -> String {
+        format!("</{B}DSML{B} {name}>")
+    }
+
+    fn text_param(name: &str, value: &str) -> String {
+        format!(
+            "{}{value}{}",
+            tag("parameter", &format!(" name=\"{name}\" string=\"true\"")),
+            close("parameter")
+        )
+    }
+
+    fn json_param(name: &str, value: &str) -> String {
+        format!(
+            "{}{value}{}",
+            tag("parameter", &format!(" name=\"{name}\"")),
+            close("parameter")
+        )
+    }
+
+    fn invoke(name: &str, params: &str) -> String {
+        format!(
+            "{}{params}{}",
+            tag("invoke", &format!(" name=\"{name}\"")),
+            close("invoke")
+        )
+    }
+
+    fn calls(inner: &str) -> String {
+        format!("{}{inner}{}", tag("calls", ""), close("calls"))
+    }
+
+    /// The reply kept from that run: one essay written and then counted, in a
+    /// single wrapper, with the text parameters marked `string="true"`.
+    fn the_sighting() -> String {
+        let write = invoke(
+            "write_file",
+            &format!(
+                "{}{}",
+                text_param("path", "/tmp/blazer-demo/ensayo-el-mar.md"),
+                text_param("content", "# El mar\n\nEl mar es la frontera más honesta.")
+            ),
+        );
+        let count = invoke(
+            "bash",
+            &format!(
+                "{}{}",
+                text_param(
+                    "command",
+                    "cd /tmp/blazer-demo && sed '1d' ensayo-el-mar.md | wc -w"
+                ),
+                text_param("description", "Cuento las palabras sin contar el título")
+            ),
+        );
+        calls(&format!("{write}{count}"))
+    }
+
+    #[test]
+    fn the_dsml_block_form_runs_its_calls() {
+        let text = format!(
+            "Escribo el ensayo y compruebo el recuento.\n{}",
+            the_sighting()
+        );
+        let calls = parse_tool_calls(&text, &[ToolType::WriteFile, ToolType::Bash]);
+        assert_eq!(calls.len(), 2, "the DSML block is a call: {calls:?}");
+        assert_eq!(calls[0].name, "write_file");
+        assert_eq!(
+            calls[0].arguments["path"],
+            "/tmp/blazer-demo/ensayo-el-mar.md"
+        );
+        assert_eq!(
+            calls[0].arguments["content"],
+            "# El mar\n\nEl mar es la frontera más honesta."
+        );
+        assert_eq!(calls[1].name, "bash");
+        assert_eq!(
+            calls[1].arguments["command"],
+            "cd /tmp/blazer-demo && sed '1d' ensayo-el-mar.md | wc -w"
+        );
+    }
+
+    #[test]
+    fn a_text_parameter_is_literal_and_a_plain_one_is_json() {
+        let call = invoke(
+            "bash",
+            &text_param("command", "printf '%s' \"{\\\"n\\\": 1}\""),
+        );
+        let calls = parse_tool_calls(&call, &[ToolType::Bash]);
+        assert_eq!(
+            calls[0].arguments["command"], "printf '%s' \"{\\\"n\\\": 1}\"",
+            "string=\"true\" is text, never a JSON value"
+        );
+
+        let call = invoke(
+            "read_file",
+            &format!(
+                "{}{}",
+                json_param("limit", "400"),
+                text_param("path", "a/b.rs")
+            ),
+        );
+        let calls = parse_tool_calls(&call, &[ToolType::ReadFile]);
+        assert_eq!(
+            calls[0].arguments["limit"], 400,
+            "bare numbers stay numbers"
+        );
+        assert_eq!(calls[0].arguments["path"], "a/b.rs");
+    }
+
+    #[test]
+    fn the_plain_bar_spelling_runs_too() {
+        let text = the_sighting().replace(B, "|");
+        let calls = parse_tool_calls(&text, &[ToolType::WriteFile, ToolType::Bash]);
+        assert_eq!(
+            calls.len(),
+            2,
+            "a normalised mark is the same mark: {calls:?}"
+        );
+        assert_eq!(calls[0].name, "write_file");
+    }
+
+    #[test]
+    fn a_tag_whose_angle_bracket_the_stream_ate_still_runs() {
+        let text = format!(
+            "trabajo con lo que hay:\n{B}DSML{B} invoke name=\"read_file\">\
+             {B}DSML{B} parameter name=\"path\" string=\"true\">src/main.rs/{B}DSML{B} parameter>"
+        );
+        let calls = parse_tool_calls(&text, &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1, "a trimmed head is still a call: {calls:?}");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "src/main.rs");
+    }
+
+    #[test]
+    fn a_block_the_stream_cut_still_runs_with_what_arrived() {
+        let text = format!(
+            "{}{}src/ma",
+            tag("invoke", " name=\"read_file\""),
+            tag("parameter", " name=\"path\" string=\"true\"")
+        );
+        let calls = parse_tool_calls(&text, &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1, "a truncated call still runs: {calls:?}");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "src/ma");
+    }
+
+    #[test]
+    fn a_wrapper_with_no_readable_invoke_answers_with_an_error() {
+        let text = format!("Termino aquí.\n{}", tag("calls", ""));
+        let calls = parse_tool_calls(&text, &[ToolType::Bash]);
+        assert_eq!(calls.len(), 1, "never silence: {calls:?}");
+        assert_eq!(calls[0].name, INVALID_TOOL_NAME);
+        let error = calls[0].arguments["error"].as_str().unwrap();
+        assert!(error.contains("DSML"), "{error}");
+        assert!(error.contains("Write it again"), "{error}");
+    }
+
+    #[test]
+    fn an_invoke_without_a_name_answers_with_an_error() {
+        let text = format!("{}\n{}", tag("invoke", ""), text_param("path", "a.rs"));
+        let calls = parse_tool_calls(&text, &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, INVALID_TOOL_NAME);
+    }
+
+    #[test]
+    fn a_parameter_without_a_name_answers_with_an_error() {
+        let text = invoke(
+            "write_file",
+            &format!(
+                "{}{}",
+                text_param("path", "a.rs"),
+                format!(
+                    "{}{}",
+                    tag("parameter", " string=\"true\""),
+                    close("parameter")
+                )
+            ),
+        );
+        let calls = parse_tool_calls(&text, &[ToolType::WriteFile]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, INVALID_TOOL_NAME, "half a call never runs");
+    }
+
+    #[test]
+    fn prose_that_names_the_marks_is_not_a_call() {
+        let text = "contestó con su marcado DSML y el turno terminó sin ejecutar nada".to_string();
+        let calls = parse_tool_calls(&text, &[ToolType::Bash]);
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn a_fenced_example_is_not_a_call() {
+        let text = format!("ejemplo:\n```\n{}\n```\nlisto", the_sighting());
+        let calls = parse_tool_calls(&text, &[ToolType::WriteFile, ToolType::Bash]);
+        assert!(calls.is_empty(), "a fenced example is never a call");
+    }
+
+    #[test]
+    fn the_canonical_rebuild_cuts_the_markup_it_read() {
+        let text = format!("antes {} después", the_sighting());
+        let calls = parse_tool_calls(&text, &[ToolType::WriteFile, ToolType::Bash]);
+        assert_eq!(calls.len(), 2);
+        let stripped = strip_tool_markup(&text);
+        assert_eq!(stripped, "antes  después");
     }
 }
