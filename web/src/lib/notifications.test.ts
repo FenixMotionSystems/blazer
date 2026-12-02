@@ -1,6 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import {
   notificationText,
+  presenceBody,
   pushSupport,
   remoteTransitionReason,
   serverFrameReason,
@@ -133,5 +134,28 @@ describe('web push support', () => {
   test('on iOS an installed web app is required', () => {
     expect(pushSupport({ ...base, ios: true })).toBe('ios-needs-install');
     expect(pushSupport({ ...base, ios: true, standalone: true })).toBe('supported');
+  });
+});
+
+describe('the presence note the server reads', () => {
+  test('names the session, whether it is in front, and the browser that has it', () => {
+    expect(presenceBody('s1', true, 'https://push.example/phone')).toEqual({
+      session_id: 's1',
+      visible: true,
+      endpoint: 'https://push.example/phone',
+    });
+  });
+
+  test('a browser with no push subscription claims nothing', () => {
+    expect(presenceBody('s1', false, null)).toEqual({ session_id: 's1', visible: false });
+    expect(presenceBody('s1', true, '  ')).toEqual({ session_id: 's1', visible: true });
+  });
+
+  test('the ids travel without the spaces around them', () => {
+    expect(presenceBody('  s1 ', true, ' https://push.example/phone ')).toEqual({
+      session_id: 's1',
+      visible: true,
+      endpoint: 'https://push.example/phone',
+    });
   });
 });
