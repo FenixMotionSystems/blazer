@@ -667,9 +667,11 @@ import MarqueeText from './ui/MarqueeText.svelte';
               >
                 <span class="sess-dot" class:dot-accent={isProjectGenerating(project, app.generatingSessions)} class:dot-dim={!isProjectGenerating(project, app.generatingSessions)}></span>
                 <span class="sess-title"><MarqueeText text={project.name} /></span>
-                {#if project.hasAgent}
-                  <span class="agent-badge" title={project.agentName ?? 'Agente'}>●</span>
-                {/if}
+                <!-- No agent badge here: a lone `●` that only said "this
+                     project has an agent" had no cell in the grid, so it fell
+                     into an implicit row under the name, misaligned, and its
+                     purple was read as the "generating" dot. The agent is one
+                     click away inside the project. -->
                 <span class="sess-time">{project.sessions.length}</span>
               </div>
             {/each}
@@ -1208,12 +1210,6 @@ import MarqueeText from './ui/MarqueeText.svelte';
   grid-template-areas: "dot title count";
 }
 .project-item .sess-time { grid-area: count; font-size: 11px; color: var(--text-3); }
-.agent-badge {
-  color: var(--accent);
-  font-size: 8px;
-  margin-left: auto;
-  padding-right: 4px;
-}
 
 /* Back button */
 .back-btn {
@@ -1315,7 +1311,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   font-size: 12.5px; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--text-2);
 }
 .sess-item.active .sess-title { color: var(--text); font-weight: 500; }
-.sess-time { grid-area: time; font-size: 10.5px; color: var(--text-3); flex-shrink: 0; }
+.sess-time { grid-area: time; font-size: 10.5px; color: var(--text-3); flex-shrink: 0; transition: opacity 0.12s; }
 .sess-preview {
   grid-area: preview;
   font-size: 11px;
@@ -1360,7 +1356,25 @@ import MarqueeText from './ui/MarqueeText.svelte';
   .sess-item .sess-edit,
   .sess-item .sess-del,
   .sess-item .sess-move { opacity: 1; }
+  /* No hover to wait for: on a single-line row the clock steps aside for good
+     (see the rule under this block) or the buttons would sit on top of it. */
+  .sess-item:has(.sess-move):not(:has(.sess-preview)) .sess-time { opacity: 0; }
+  .sess-item:has(.sess-move):not(:has(.sess-preview)) .sess-title,
+  .sess-item:has(.sess-move):not(:has(.sess-preview)) .sess-rename { padding-right: 48px; }
 }
+
+/* The actions are pinned to the row's bottom right. A row WITH a preview is two
+   lines tall, so they land on the preview, which already keeps them 70px of
+   room. A row WITHOUT one is a single line, and "bottom right" is the clock's
+   own cell: hovering painted the three icons over «20:58». There the clock
+   fades out and the title stops short of the buttons; it keeps its cell, so
+   nothing reflows and the row does not jump under the cursor. */
+.sess-item:has(.sess-move):not(:has(.sess-preview)):hover .sess-time,
+.sess-item:has(.sess-move):not(:has(.sess-preview)):focus-within .sess-time { opacity: 0; }
+.sess-item:has(.sess-move):not(:has(.sess-preview)):hover .sess-title,
+.sess-item:has(.sess-move):not(:has(.sess-preview)):hover .sess-rename,
+.sess-item:has(.sess-move):not(:has(.sess-preview)):focus-within .sess-title,
+.sess-item:has(.sess-move):not(:has(.sess-preview)):focus-within .sess-rename { padding-right: 48px; }
 
 /* The title, while it is being typed: a field in the row, in the same place
    and at the same size as the title it replaces. */
