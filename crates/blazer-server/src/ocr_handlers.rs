@@ -2324,6 +2324,7 @@ done
             bearer_token_env: None,
             tool_timeout_secs: None,
             trust_read_only_hints: false,
+            oauth: None,
         }
     }
 
