@@ -1192,7 +1192,7 @@ mod archive_tests {
             machine: "workstation".into(),
             install_id: install.into(),
             title: "una copia".into(),
-            workspace: "/home/user/proyectos/blazer".into(),
+            workspace: "/home/user/project".into(),
             permission_mode: "auto".into(),
             owner_epoch: 3,
             uploaded_at: String::new(),
