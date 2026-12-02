@@ -1447,7 +1447,7 @@ help-cmd-goal-summary = Set an objective the agent works toward until it's verif
 help-cmd-goal-detail = Give a goal in free text. The agent inspects the project and proposes hard conditions (real shell commands, checked by exit code) and soft criteria (judged). You confirm in a normal chat reply; it then calls the activate_goal tool and works unattended until the contract is met or it gets stuck. Goal Mode is independent of /mode: it changes what "done" means, not tool-approval permissiveness. Run /goal with no argument to see the active goal's status; /goal clear removes it.
 help-cmd-extras-title = /extras, /ext, /conectores, /connectors
 help-cmd-extras-summary = List Blazer's connectors and switch each one on or off.
-help-cmd-extras-detail = Connectors are groups of tools for one outside service (YouTube today) that ship with Blazer and stay off until you switch them on, because each one that is on adds prompt text to every turn. /extras with no argument lists them; /extras youtube on enables one and /extras youtube off disables it. Saved in ~/.blazer/connectors.json.
+help-cmd-extras-detail = Connectors are groups of tools for one outside service (YouTube today) that ship with Blazer and stay off until you switch them on, because each one that is on adds prompt text to every turn. /extras with no argument lists them; /extras youtube on enables one and /extras youtube off disables it. Saved in ~/.blazer/connectors.json. Under them come the MCP servers that carry a card: what they ask, in plain words, and /extras <name> on gives them the yes (kept in ~/.blazer/connector-cards.json).
 
 help-cmd-browser-title = /browser, /br
 help-cmd-browser-summary = Toggle browser tools (headed Chromium automation).
