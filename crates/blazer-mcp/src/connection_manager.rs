@@ -643,6 +643,19 @@ impl McpToolExecutor for McpConnectionManager {
         Some(entries)
     }
 
+    fn live_mcp_instructions(&self) -> Option<Vec<(String, String)>> {
+        let servers = lock(&self.inner.servers);
+        let mut found: Vec<(String, String)> = servers
+            .iter()
+            .filter_map(|(name, server)| {
+                let text = server.client.as_ref()?.instructions.as_deref()?.trim();
+                (!text.is_empty()).then(|| (name.clone(), text.to_string()))
+            })
+            .collect();
+        found.sort();
+        (!found.is_empty()).then_some(found)
+    }
+
     fn foreground_limit(&self) -> Option<Duration> {
         Some(self.inner.limits.foreground)
     }

@@ -39,6 +39,15 @@ pub trait McpToolExecutor: Send + Sync {
         None
     }
 
+    /// Each connected server's own `instructions`, from its handshake: the
+    /// guide it wants the model to have, like a native connector's `guide.md`.
+    /// `None` means no server has anything to say. Read once, when the
+    /// conversation's prompt is built; a server that appears later says it in
+    /// a notice, because the prompt of a started conversation does not change.
+    fn live_mcp_instructions(&self) -> Option<Vec<(String, String)>> {
+        None
+    }
+
     /// How long an agent waits for a call before moving on and hearing about
     /// it when it ends. `None` means it waits for the answer.
     fn foreground_limit(&self) -> Option<std::time::Duration> {

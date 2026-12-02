@@ -29,6 +29,24 @@ done
     )
 }
 
+/// The same stand-in, with a guide of its own in the handshake (`instructions`,
+/// which the standard allows on the initialize result).
+fn stand_in_server_with_instructions(instructions: &str) -> String {
+    format!(
+        r#"
+answer() {{ printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":%s}}\n' "$1" "$2"; }}
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -nE 's/.*"id":([0-9]+).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) answer "$id" '{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"stand-in","version":"1"}},"instructions":"{instructions}"}}' ;;
+    *'tools/list'*) answer "$id" '{{"tools":[{{"name":"echo","description":"Says hi","inputSchema":{{"type":"object"}}}}]}}' ;;
+    *'"ping"'*) answer "$id" '{{}}' ;;
+  esac
+done
+"#
+    )
+}
+
 const ANSWERS_THE_CALL: &str =
     r#"answer "$id" '{"content":[{"type":"text","text":"hi"}],"isError":false}'"#;
 
@@ -614,4 +632,68 @@ async fn remote_answer(
         )
             .into_response(),
     }
+}
+
+// The handshake's `instructions` are the server's own guide. The prompt of a
+// conversation that starts with it must carry them; one that was already
+// running must hear them in the notice, because its prompt cannot change.
+#[tokio::test]
+async fn a_servers_instructions_reach_the_prompt_and_the_notice() {
+    let mgr = Arc::new(manager(vec![
+        script_config(
+            "guiado",
+            stand_in_server_with_instructions("Busca primero la cuenta."),
+        ),
+        script_config("mudo", stand_in_server(ANSWERS_THE_CALL)),
+    ]));
+    let hook = crate::hook::McpDetectionHook::new(Arc::clone(&mgr));
+    mgr.connect("mudo").await.unwrap();
+
+    // The conversation starts: its prompt reads them (that is what the agent
+    // builder does) and the first notice does not repeat them.
+    assert!(mgr.live_mcp_instructions().is_none());
+    let first = hook.pre_turn(None).unwrap().expect("the first notice");
+    assert!(!first.contains("<mcp_instructions"), "{first}");
+
+    // A server appears mid-conversation: its guide rides the notice.
+    mgr.connect("guiado").await.unwrap();
+    assert_eq!(
+        mgr.live_mcp_instructions(),
+        Some(vec![(
+            "guiado".to_string(),
+            "Busca primero la cuenta.".to_string()
+        )])
+    );
+    let notice = hook
+        .pre_turn(None)
+        .unwrap()
+        .expect("the new server is news");
+    assert!(
+        notice.contains("<mcp_instructions server=\"guiado\">"),
+        "{notice}"
+    );
+    assert!(notice.contains("Busca primero la cuenta."), "{notice}");
+    assert!(
+        hook.pre_turn_is_event(),
+        "the instructions ride a notice; changing the prompt would lose the cache"
+    );
+}
+
+#[tokio::test]
+async fn a_server_without_instructions_adds_nothing_to_the_notice() {
+    let mgr = Arc::new(manager(vec![
+        script_config("mudo", stand_in_server(ANSWERS_THE_CALL)),
+        script_config("otro", stand_in_server(ANSWERS_THE_CALL)),
+    ]));
+    let hook = crate::hook::McpDetectionHook::new(Arc::clone(&mgr));
+    mgr.connect("mudo").await.unwrap();
+    hook.pre_turn(None).unwrap().expect("the first notice");
+    assert!(mgr.live_mcp_instructions().is_none());
+
+    mgr.connect("otro").await.unwrap();
+    let notice = hook
+        .pre_turn(None)
+        .unwrap()
+        .expect("the new server is news");
+    assert!(!notice.contains("<mcp_instructions"), "{notice}");
 }

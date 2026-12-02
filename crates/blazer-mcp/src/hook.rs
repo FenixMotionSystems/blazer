@@ -32,7 +32,10 @@ impl From<&McpServerStatus> for Availability {
 /// or the provider's cached prefix is lost, so this travels as an event.
 pub struct McpDetectionHook {
     pub manager: Arc<McpConnectionManager>,
-    last_told: Mutex<BTreeMap<String, Availability>>,
+    /// `None` until the first notice: the prompt of a conversation that is
+    /// starting carries the instructions, so the first notice must not repeat
+    /// them.
+    last_told: Mutex<Option<BTreeMap<String, Availability>>>,
     /// Told as up, then told as not. Its return is news.
     lost: Mutex<std::collections::BTreeSet<String>>,
 }
@@ -41,7 +44,7 @@ impl McpDetectionHook {
     pub fn new(manager: Arc<McpConnectionManager>) -> Self {
         Self {
             manager,
-            last_told: Mutex::new(BTreeMap::new()),
+            last_told: Mutex::new(None),
             lost: Mutex::new(std::collections::BTreeSet::new()),
         }
     }
@@ -57,10 +60,13 @@ impl McpDetectionHook {
             .last_told
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *last_told == now {
+        if last_told.as_ref() == Some(&now) {
             return None;
         }
-        let previous = std::mem::replace(&mut *last_told, now.clone());
+        // The first notice goes out beside the prompt that already carries
+        // every guide; only what appears after it is news the prompt missed.
+        let first_notice = last_told.is_none();
+        let previous = last_told.replace(now.clone()).unwrap_or_default();
         drop(last_told);
 
         let mut lines = vec!["## MCP".to_string()];
@@ -111,6 +117,26 @@ impl McpDetectionHook {
         }
         if !back.is_empty() {
             lines.push(format!("Back up: {}.", back.join(", ")));
+        }
+        // A server this conversation did not start with: its `instructions`
+        // arrive here, because the prompt it was built with does not change.
+        let appeared: Vec<(String, String)> = if first_notice {
+            Vec::new()
+        } else {
+            now.iter()
+                .filter(|(name, state)| {
+                    matches!(state, Availability::Up { .. })
+                        && !matches!(previous.get(*name), Some(Availability::Up { .. }))
+                })
+                .filter_map(|(name, _)| {
+                    let client = self.manager.client(name)?;
+                    let guide = client.instructions.clone()?;
+                    Some((name.clone(), guide))
+                })
+                .collect()
+        };
+        if !appeared.is_empty() {
+            lines.push(blazer_core::tools::system_prompt::build_mcp_instructions_block(&appeared));
         }
         lines.push(
             "`tool_search` lists each server's tools and arguments; call them with `mcp_call`. Do not invent tools."
