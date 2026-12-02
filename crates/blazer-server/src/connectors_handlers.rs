@@ -1,15 +1,18 @@
-//! `/api/connectors`: list Blazer's own connectors and switch them on or off,
-//! and show what the MCP connectors ask of the person.
+//! `/api/connectors`: the single list of connectors — Blazer's own and the MCP
+//! ones — and the switch of each.
+//!
+//! Design of 01-12, lote 4, task 2: one list, one shape. Every row says what it
+//! is (`kind`), where it comes from (`origin`: a native connector, this
+//! machine's MCP server, a project's, or the server's own), its state and its
+//! switch, and carries its card when it has one. The lote 6 screen of MCP
+//! connectors "with a card" is folded in here: the yes to what a connector asks
+//! (lote 6, task 2) and the on/off switch (lote 4, task 1) are the same switch
+//! seen from two sides, and a version that asks for more is off until the
+//! person says yes again.
 //!
 //! The switches are the server's `~/.blazer/connectors.json`, the same file
 //! every agent this server builds reads (`blazer_common::connectors`). A new
 //! conversation picks a change up in its prompt; a running one gets a note.
-//!
-//! Design of 01-12, §3.4, lote 6 task 2: an MCP connector's card says what it
-//! asks — the tools that ask every time, the ones that only read — and that is
-//! said in plain words here, where the person says yes. A version that asks
-//! for more than the accepted one is off, and this page is where it is turned
-//! back on.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -21,8 +24,10 @@ use axum::{
     Json,
 };
 use blazer_common::connectors::{connector_by_id, ConnectorsConfig, CONNECTORS};
+use blazer_core::agent::McpToolExecutor;
 use blazer_mcp::asks::{ConnectorDemands, Demand};
 use blazer_mcp::card::ConnectorCard;
+use blazer_mcp::McpConnectionManager;
 
 #[derive(serde::Deserialize)]
 pub(crate) struct SetConnectorRequest {
@@ -31,19 +36,18 @@ pub(crate) struct SetConnectorRequest {
 
 #[derive(serde::Deserialize)]
 pub(crate) struct SetMcpConnectorRequest {
-    /// The person's yes to what the connector asks now, or taking it back.
-    pub accepted: bool,
+    /// The switch: on is the person saying yes to what the connector asks now,
+    /// off is taking it back.
+    #[serde(alias = "accepted")]
+    pub enabled: bool,
 }
 
-/// One MCP connector, as the Connectors screen shows it: what its card says,
-/// what it asks, and what it asks beyond the yes it already has.
-fn mcp_connector_json(
-    name: &str,
-    card: ConnectorCard,
-    demands: ConnectorDemands,
-    increases: Vec<Demand>,
-) -> serde_json::Value {
-    let asks: Vec<_> = demands
+/// What an MCP connector asks, in the shape a line of text needs.
+fn asks_json(demands: Option<&ConnectorDemands>) -> Vec<serde_json::Value> {
+    let Some(demands) = demands else {
+        return Vec::new();
+    };
+    demands
         .always_ask
         .iter()
         .map(|tool| serde_json::json!({ "kind": "always_ask", "tool": tool }))
@@ -59,7 +63,33 @@ fn mcp_connector_json(
                 .iter()
                 .map(|tool| serde_json::json!({ "kind": "untrusted_output", "tool": tool })),
         )
-        .collect();
+        .collect()
+}
+
+/// One MCP row, from what is known about it. Split from the manager so the
+/// shapes a card and a version change produce can be checked without a running
+/// server (the same reason lote 6 wrote its tests this way).
+#[allow(clippy::too_many_arguments)]
+fn mcp_row_json(
+    name: &str,
+    origin: &str,
+    switch_on: bool,
+    connection_state: &str,
+    card: Option<ConnectorCard>,
+    demands: Option<ConnectorDemands>,
+    increases: Vec<Demand>,
+    tools: Vec<String>,
+) -> serde_json::Value {
+    let parked = switch_on && !increases.is_empty();
+    // On means on: switched on and not waiting for a yes to something new.
+    let enabled = switch_on && !parked;
+    let state = if !switch_on {
+        "off"
+    } else if parked {
+        "parked"
+    } else {
+        connection_state
+    };
     let increases: Vec<_> = increases
         .iter()
         .map(|demand| {
@@ -70,8 +100,15 @@ fn mcp_connector_json(
             })
         })
         .collect();
+    let card = card.unwrap_or_default();
     serde_json::json!({
+        "kind": "mcp",
         "name": name,
+        "origin": origin,
+        "enabled": enabled,
+        "switch_on": switch_on,
+        "state": state,
+        "parked": parked,
         "id": card.id,
         "version": card.version,
         "name_es": card.name.es,
@@ -79,59 +116,75 @@ fn mcp_connector_json(
         "description_es": card.description.es,
         "description_en": card.description.en,
         "scope": card.scope,
-        "asks": asks,
+        "asks": asks_json(demands.as_ref()),
         "increases": increases,
-        // Off until the person says yes again, when it asks for more.
-        "accepted": increases.is_empty(),
-        "parked": !increases.is_empty(),
+        "tools": tools,
         "warnings": card.warnings,
     })
 }
 
-/// Every MCP connector this server has read a card from, with what it asks.
-pub(crate) fn mcp_connectors_json(
-    manager: Option<&blazer_mcp::McpConnectionManager>,
+/// One MCP connector, as the single list shows it: what its card says, what it
+/// asks, what it asks beyond the yes it already has, and its switch.
+fn mcp_connector_json(
+    manager: &McpConnectionManager,
+    name: &str,
+    config: &ConnectorsConfig,
 ) -> serde_json::Value {
-    let mut connectors = Vec::new();
-    if let Some(manager) = manager {
-        let mut names: Vec<String> = manager.cards().into_keys().collect();
-        names.sort();
-        for name in names {
-            let (Some(card), Some(demands)) = (manager.card_of(&name), manager.demands_of(&name))
-            else {
-                continue;
-            };
-            connectors.push(mcp_connector_json(
-                &name,
-                card,
-                demands,
-                manager.increases_of(&name),
-            ));
-        }
-    }
-    serde_json::json!(connectors)
+    let connection_state = match manager.server_status(name) {
+        Some(blazer_mcp::McpServerStatus::Connected { .. }) => "on",
+        Some(blazer_mcp::McpServerStatus::Connecting)
+        | Some(blazer_mcp::McpServerStatus::Failed { .. }) => "waiting",
+        _ => "down",
+    };
+    mcp_row_json(
+        name,
+        manager.origin_of(name).as_str(),
+        config.is_mcp_enabled(name),
+        connection_state,
+        manager.card_of(name),
+        manager.demands_of(name),
+        manager.increases_of(name),
+        manager.tool_names_of(name),
+    )
 }
 
-/// Every connector Blazer ships with, and whether it is on.
-pub(crate) fn connectors_json(config: &ConnectorsConfig) -> serde_json::Value {
-    let connectors: Vec<_> = CONNECTORS
+/// Blazer's own connectors first, then the MCP ones: one array, one screen.
+fn connectors_json(
+    config: &ConnectorsConfig,
+    manager: Option<&McpConnectionManager>,
+) -> serde_json::Value {
+    let mut rows: Vec<serde_json::Value> = CONNECTORS
         .iter()
         .map(|connector| {
+            let enabled = config.is_enabled(connector.id);
             serde_json::json!({
+                "kind": "native",
                 "id": connector.id,
                 "name": connector.name,
                 "description": connector.description,
                 "tools": connector.tools.iter().map(|t| t.name()).collect::<Vec<_>>(),
-                "enabled": config.is_enabled(connector.id),
+                "enabled": enabled,
+                "origin": "native",
+                "state": if enabled { "on" } else { "off" },
                 // False when this server was built without `blazer-extras`.
                 "available": blazer_core::EXTRAS_COMPILED,
             })
         })
         .collect();
-    serde_json::json!({ "connectors": connectors })
+    if let Some(manager) = manager {
+        let mut names = manager.server_names();
+        names.sort();
+        rows.extend(
+            names
+                .iter()
+                .map(|name| mcp_connector_json(manager, name, config)),
+        );
+    }
+    serde_json::json!({ "connectors": rows })
 }
 
-/// Switch one connector in the file at `path`. Errors name what went wrong.
+/// Switch one native connector in the file at `path`. Errors name what went
+/// wrong.
 pub(crate) fn switch_connector(path: &Path, id: &str, enabled: bool) -> Result<(), String> {
     let connector = connector_by_id(id).ok_or_else(|| format!("unknown connector '{id}'"))?;
     let mut config = ConnectorsConfig::load_from(path);
@@ -141,19 +194,33 @@ pub(crate) fn switch_connector(path: &Path, id: &str, enabled: bool) -> Result<(
         .map_err(|e| format!("could not save connectors.json: {e}"))
 }
 
+/// Switch one MCP connector in the file at `path`. The name has to be one this
+/// server has; a name it does not know is refused, not written.
+pub(crate) fn switch_mcp_connector(
+    path: &Path,
+    name: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut config = ConnectorsConfig::load_from(path);
+    config.set_mcp_enabled(name, enabled);
+    config
+        .save_to(path)
+        .map_err(|e| format!("could not save connectors.json: {e}"))
+}
+
 pub(crate) async fn list_connectors_handler(
     State(state): State<Arc<crate::AppState>>,
 ) -> impl IntoResponse {
     let manager = crate::mcp_handlers::active_mcp_manager(&state).await;
-    let mut answer = connectors_json(&ConnectorsConfig::load());
-    if let Some(object) = answer.as_object_mut() {
-        object.insert("mcp".to_string(), mcp_connectors_json(manager.as_deref()));
-    }
-    Json(answer)
+    Json(connectors_json(
+        &ConnectorsConfig::load(),
+        manager.as_deref(),
+    ))
 }
 
-/// `PUT /api/connectors/mcp/{name}`: the person says yes to what an MCP
-/// connector asks now, or takes that yes back.
+/// `PUT /api/connectors/mcp/{name}`: the switch of an MCP connector. Turning it
+/// on is also the yes to what it asks now, which is what clears a version that
+/// asked for more.
 pub(crate) async fn set_mcp_connector_handler(
     State(state): State<Arc<crate::AppState>>,
     UrlPath(name): UrlPath<String>,
@@ -165,26 +232,42 @@ pub(crate) async fn set_mcp_connector_handler(
             Json(serde_json::json!({ "error": "no MCP connector to answer for" })),
         );
     };
-    let outcome = if request.accepted {
-        manager.accept(&name).map(|_| ())
-    } else {
-        manager.withdraw(&name)
-    };
-    match outcome {
-        Ok(()) => (
-            StatusCode::OK,
+    if !manager.knows_mcp_server(&name) {
+        let mut known = manager.server_names();
+        known.sort();
+        return (
+            StatusCode::NOT_FOUND,
             Json(serde_json::json!({
-                "mcp": mcp_connectors_json(Some(manager.as_ref()))
+                "error": format!("unknown MCP connector '{name}'. Configured: {}", known.join(", "))
             })),
-        ),
-        Err(error) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": error })),
-        ),
+        );
     }
+    let Some(path) = ConnectorsConfig::home_path() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "no HOME to keep connectors.json in" })),
+        );
+    };
+    if let Err(error) = switch_mcp_connector(&path, &name, request.enabled) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error })),
+        );
+    }
+    if request.enabled {
+        // The yes to the card travels with the switch. A connector with no card
+        // has nothing to accept and is simply on.
+        let _ = manager.accept(&name);
+    }
+    let config = ConnectorsConfig::load_from(&path);
+    (
+        StatusCode::OK,
+        Json(connectors_json(&config, Some(manager.as_ref()))),
+    )
 }
 
 pub(crate) async fn set_connector_handler(
+    State(state): State<Arc<crate::AppState>>,
     UrlPath(id): UrlPath<String>,
     Json(request): Json<SetConnectorRequest>,
 ) -> impl IntoResponse {
@@ -195,10 +278,16 @@ pub(crate) async fn set_connector_handler(
         );
     };
     match switch_connector(&path, &id, request.enabled) {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(connectors_json(&ConnectorsConfig::load_from(&path))),
-        ),
+        Ok(()) => {
+            let manager = crate::mcp_handlers::active_mcp_manager(&state).await;
+            (
+                StatusCode::OK,
+                Json(connectors_json(
+                    &ConnectorsConfig::load_from(&path),
+                    manager.as_deref(),
+                )),
+            )
+        }
         Err(error) if error.starts_with("unknown connector") => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": error })),
@@ -213,24 +302,102 @@ pub(crate) async fn set_connector_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blazer_mcp::types::McpOrigin;
+    use std::collections::HashMap;
 
-    #[test]
-    fn the_list_shows_every_connector_with_its_tools_and_switch() {
-        let json = connectors_json(&ConnectorsConfig::default());
-        let youtube = json["connectors"]
+    fn server(name: &str) -> blazer_mcp::McpServerConfig {
+        blazer_mcp::McpServerConfig {
+            name: name.to_string(),
+            server_type: "stdio".to_string(),
+            url: None,
+            command: Some(name.to_string()),
+            args: vec![],
+            env: Default::default(),
+            headers: Default::default(),
+            bearer_token_env: None,
+            tool_timeout_secs: None,
+            trust_read_only_hints: false,
+            oauth: None,
+        }
+    }
+
+    /// Two connectors that have never connected, one of this machine and one a
+    /// project brought: enough to see the rows and their switch.
+    fn two_servers() -> McpConnectionManager {
+        McpConnectionManager::with_limits_and_origins(
+            HashMap::from([
+                ("correo".to_string(), server("correo")),
+                ("kicad".to_string(), server("kicad")),
+            ]),
+            HashMap::from([
+                ("correo".to_string(), McpOrigin::Local),
+                ("kicad".to_string(), McpOrigin::Project),
+            ]),
+            blazer_mcp::McpLimits::default(),
+        )
+    }
+
+    fn row<'a>(json: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        json["connectors"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|c| c["id"] == "youtube")
-            .expect("youtube is listed");
-        assert_eq!(youtube["name"], "YouTube");
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is listed: {json}"))
+    }
+
+    #[test]
+    fn the_list_shows_every_native_connector_with_its_tools_and_switch() {
+        let json = connectors_json(&ConnectorsConfig::default(), None);
+        let youtube = row(&json, "YouTube");
+        assert_eq!(youtube["kind"], "native");
+        assert_eq!(youtube["origin"], "native");
         assert_eq!(youtube["enabled"], false);
+        assert_eq!(youtube["state"], "off");
         assert_eq!(youtube["available"], blazer_core::EXTRAS_COMPILED);
         assert!(youtube["tools"]
             .as_array()
             .unwrap()
             .iter()
             .any(|t| t == "youtube_inspect"));
+        assert_eq!(
+            json["connectors"].as_array().unwrap().len(),
+            CONNECTORS.len(),
+            "with no MCP server the list is Blazer's own"
+        );
+    }
+
+    // Design of 01-12, lote 4 task 2: one list. The MCP connectors are rows of
+    // the same array, each saying where it came from and whether it is on —
+    // and one nobody switched on is off.
+    #[test]
+    fn the_same_list_carries_the_mcp_connectors_with_where_they_come_from() {
+        let manager = two_servers();
+        let json = connectors_json(&ConnectorsConfig::default(), Some(&manager));
+        assert_eq!(
+            json["connectors"].as_array().unwrap().len(),
+            CONNECTORS.len() + 2
+        );
+
+        let correo = row(&json, "correo");
+        assert_eq!(correo["kind"], "mcp");
+        assert_eq!(correo["origin"], "local");
+        assert_eq!(correo["switch_on"], false);
+        assert_eq!(correo["enabled"], false, "a new connector is born off");
+        assert_eq!(correo["state"], "off");
+
+        let kicad = row(&json, "kicad");
+        assert_eq!(kicad["origin"], "project", "a project brought this one");
+
+        // Switching it on is one file write, and the row says so.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("connectors.json");
+        switch_mcp_connector(&path, "correo", true).unwrap();
+        let json = connectors_json(&ConnectorsConfig::load_from(&path), Some(&manager));
+        let correo = row(&json, "correo");
+        assert_eq!(correo["switch_on"], true);
+        assert_eq!(correo["enabled"], true);
+        assert_eq!(correo["state"], "down", "switched on, not connected yet");
     }
 
     #[test]
@@ -243,6 +410,19 @@ mod tests {
         assert!(!ConnectorsConfig::load_from(&path).is_enabled("youtube"));
         let error = switch_connector(&path, "ghost", true).unwrap_err();
         assert!(error.starts_with("unknown connector"), "{error}");
+    }
+
+    #[test]
+    fn an_mcp_switch_is_kept_beside_the_native_ones() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("connectors.json");
+        switch_connector(&path, "youtube", true).unwrap();
+        switch_mcp_connector(&path, "correo", true).unwrap();
+        let config = ConnectorsConfig::load_from(&path);
+        assert!(config.is_enabled("youtube"), "the native one is still there");
+        assert!(config.is_mcp_enabled("correo"));
+        switch_mcp_connector(&path, "correo", false).unwrap();
+        assert!(!ConnectorsConfig::load_from(&path).is_mcp_enabled("correo"));
     }
 
     fn mail_card() -> blazer_mcp::card::ConnectorCard {
@@ -267,18 +447,26 @@ mod tests {
         }
     }
 
-    // Design of 01-12, §3.4, lote 6 task 2: the Connectors screen gets what the
-    // connector asks, in the shape a line of text needs, and whether it is off
-    // waiting for a yes.
-    #[test]
-    fn an_mcp_connector_says_what_it_asks_and_what_it_now_asks_beyond_that() {
-        let json = mcp_connector_json(
+    fn mail_row(switch_on: bool, increases: Vec<Demand>) -> serde_json::Value {
+        mcp_row_json(
             "correo",
-            mail_card(),
-            mail_demands(),
-            vec![Demand::AlwaysAsk("mail_delete".to_string())],
-        );
+            "server",
+            switch_on,
+            "on",
+            Some(mail_card()),
+            Some(mail_demands()),
+            increases,
+            vec!["mail_read".to_string(), "mail_send".to_string()],
+        )
+    }
+
+    // Lote 6 task 2, kept inside the single list: the row says in plain words
+    // what the connector asks and what it now asks beyond that.
+    #[test]
+    fn an_mcp_row_says_what_it_asks_and_what_it_now_asks_beyond_that() {
+        let json = mail_row(true, vec![Demand::AlwaysAsk("mail_delete".to_string())]);
         assert_eq!(json["name"], "correo");
+        assert_eq!(json["origin"], "server");
         assert_eq!(json["name_es"], "Correo");
         assert_eq!(json["name_en"], "Mail");
         assert_eq!(json["version"], "0.4.0");
@@ -296,21 +484,27 @@ mod tests {
         );
         assert_eq!(json["increases"][0]["kind"], "always_ask");
         assert_eq!(json["increases"][0]["tool"], "mail_delete");
-        assert_eq!(json["accepted"], false);
+        assert_eq!(json["accepted"].is_null(), true, "one switch, not two");
         assert_eq!(json["parked"], true, "off until the person says yes again");
+        assert_eq!(json["enabled"], false, "a version that asks more is not on");
+        assert_eq!(json["state"], "parked");
     }
 
     #[test]
-    fn a_connector_that_asks_nothing_new_is_on() {
-        let json = mcp_connector_json("correo", mail_card(), mail_demands(), Vec::new());
-        assert_eq!(json["accepted"], true);
+    fn an_mcp_connector_that_asks_nothing_new_is_on_when_its_switch_is_on() {
+        let json = mail_row(true, Vec::new());
         assert_eq!(json["parked"], false);
+        assert_eq!(json["enabled"], true);
+        assert_eq!(json["state"], "on");
         assert_eq!(json["increases"].as_array().unwrap().len(), 0);
+        assert_eq!(json["tools"].as_array().unwrap().len(), 2);
     }
 
     #[test]
-    fn with_no_manager_the_mcp_list_is_empty_and_that_is_not_an_error() {
-        let json = mcp_connectors_json(None);
-        assert_eq!(json.as_array().unwrap().len(), 0);
+    fn a_switched_off_connector_says_off_whatever_it_asks() {
+        let json = mail_row(false, Vec::new());
+        assert_eq!(json["switch_on"], false);
+        assert_eq!(json["enabled"], false);
+        assert_eq!(json["state"], "off");
     }
 }

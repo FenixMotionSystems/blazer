@@ -5,33 +5,31 @@
     askLines,
     connectorHeading,
     increaseLines,
+    isMcp,
     jailWarning,
+    originLabel,
     stateLabel,
-    type McpConnector,
+    type ConnectorRow,
+    type McpRow,
   } from '$lib/connectorCard';
   import { app } from '$lib/stores/app.svelte';
   import { effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 
-  type Connector = {
-    id: string;
-    name: string;
-    description: string;
-    tools: string[];
-    enabled: boolean;
-    available?: boolean;
-  };
-
   const copy = $derived(copyFor(app.locale));
 
-  let connectors = $state<Connector[]>([]);
-  /// The MCP servers that carry a card, with what they ask (§3.4 of the
-  /// design). Nothing is connected here: the server reads what each one said
-  /// in its handshake.
-  let mcpConnectors = $state<McpConnector[]>([]);
+  /// One list: Blazer's own connectors and the MCP ones, each saying where it
+  /// comes from and whether it is on (lote 4 of the 01-12 design, task 2).
+  let connectors = $state<ConnectorRow[]>([]);
   let loading = $state(true);
   let loadError = $state<string | null>(null);
   let busyId = $state<string | null>(null);
   let rowErrors = $state<Record<string, string>>({});
+
+  /** The key a row is known by: its id when it is Blazer's own, its name when
+   *  it is an MCP server. */
+  function rowKey(connector: ConnectorRow): string {
+    return isMcp(connector) ? connector.name : connector.id;
+  }
 
   /** Reads `{ error }` from a failed answer, falling back to the status code. */
   async function errorFrom(res: Response): Promise<string> {
@@ -47,10 +45,8 @@
       if (!res.ok) throw new Error(await errorFrom(res));
       const data = await res.json();
       connectors = Array.isArray(data?.connectors) ? data.connectors : [];
-      mcpConnectors = Array.isArray(data?.mcp) ? data.mcp : [];
     } catch (e) {
       connectors = [];
-      mcpConnectors = [];
       loadError = e instanceof Error ? e.message : String(e);
     } finally {
       loading = false;
@@ -58,62 +54,42 @@
   }
 
   /** The box flips in the DOM as soon as it is clicked. If the server refuses,
-   *  the list keeps its old value, so the box is put back by hand to match it. */
-  async function toggle(connector: Connector, el: HTMLInputElement) {
+   *  the list keeps its old value, so the box is put back by hand to match it.
+   *
+   *  One request for both kinds: a native connector's switch and an MCP
+   *  connector's are the same `{ enabled }`, and both answer with the whole
+   *  list. Turning an MCP one on is also the yes to what it asks now, which is
+   *  what clears a version that asked for more. */
+  async function toggle(connector: ConnectorRow, el: HTMLInputElement) {
     const next = el.checked;
-    busyId = connector.id;
-    rowErrors = { ...rowErrors, [connector.id]: '' };
+    const key = rowKey(connector);
+    busyId = key;
+    rowErrors = { ...rowErrors, [key]: '' };
+    const path = isMcp(connector)
+      ? `/api/connectors/mcp/${encodeURIComponent(connector.name)}`
+      : `/api/connectors/${encodeURIComponent(connector.id)}`;
     try {
-      const res = await serverFetch(
-        `${effectiveServerUrl()}/api/connectors/${encodeURIComponent(connector.id)}`,
-        {
-          method: 'PUT',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ enabled: next }),
-        },
-      );
+      const res = await serverFetch(`${effectiveServerUrl()}${path}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      });
       if (!res.ok) throw new Error(await errorFrom(res));
       const data = await res.json();
       connectors = Array.isArray(data?.connectors) ? data.connectors : connectors;
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e);
-      rowErrors = { ...rowErrors, [connector.id]: `${copy.connectorsSaveError}: ${detail}` };
+      const words = isMcp(connector) ? copy.connectorsMcpSaveError : copy.connectorsSaveError;
+      rowErrors = { ...rowErrors, [key]: `${words}: ${detail}` };
     } finally {
       busyId = null;
-      const current = connectors.find((c) => c.id === connector.id);
+      const current = connectors.find((row) => rowKey(row) === key);
       el.checked = current ? current.enabled : connector.enabled;
     }
   }
 
-  /** The yes to what an MCP connector asks, or taking it back. The answer is
-   *  the new list, so the mark and the lines move together. */
-  async function toggleMcp(connector: McpConnector, el: HTMLInputElement) {
-    const next = el.checked;
-    busyId = connector.name;
-    rowErrors = { ...rowErrors, [connector.name]: '' };
-    try {
-      const res = await serverFetch(
-        `${effectiveServerUrl()}/api/connectors/mcp/${encodeURIComponent(connector.name)}`,
-        {
-          method: 'PUT',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ accepted: next }),
-        },
-      );
-      if (!res.ok) throw new Error(await errorFrom(res));
-      const data = await res.json();
-      if (Array.isArray(data?.mcp)) mcpConnectors = data.mcp;
-    } catch (e) {
-      const detail = e instanceof Error ? e.message : String(e);
-      rowErrors = {
-        ...rowErrors,
-        [connector.name]: `${copy.connectorsMcpSaveError}: ${detail}`,
-      };
-    } finally {
-      busyId = null;
-      const current = mcpConnectors.find((c) => c.name === connector.name);
-      el.checked = current ? !current.parked : !connector.parked;
-    }
+  function mcpRows(): McpRow[] {
+    return connectors.filter((row): row is McpRow => isMcp(row));
   }
 
   onMount(loadConnectors);
@@ -131,36 +107,58 @@
     <div class="hint-box" style="font-style:italic;color:var(--text-3)">{copy.connectorsEmpty}</div>
   {:else}
     <ul class="cx-list">
-      {#each connectors as connector (connector.id)}
+      {#each connectors as connector (rowKey(connector))}
         <li class="cx-row">
           <div class="cx-main">
-            <div class="cx-name">{connector.name}</div>
-            <div class="cx-desc">{(copy as Record<string, string>)[`connectorDesc_${connector.id}`] ?? connector.description}</div>
-            <div class="cx-tools">{connector.tools.join(' · ')}</div>
-            {#if connector.available === false}
+            <div class="cx-name">
+              {isMcp(connector) ? connectorHeading(connector, app.locale) : connector.name}
+            </div>
+            <div class="cx-desc">
+              {#if isMcp(connector)}
+                {originLabel(connector, copy as Record<string, string>)}
+                · {stateLabel(connector, copy as Record<string, string>)}
+              {:else}
+                {(copy as Record<string, string>)[`connectorDesc_${connector.id}`] ?? connector.description}
+              {/if}
+            </div>
+            <div class="cx-tools">
+              {#if isMcp(connector)}
+                {(connector.tools ?? []).join(' · ')}
+              {:else}
+                {connector.tools.join(' · ')}
+              {/if}
+            </div>
+            {#if isMcp(connector)}
+              {#each askLines(connector, copy as Record<string, string>) as line}
+                <div class="cx-tools">{line}</div>
+              {/each}
+              {#each increaseLines(connector, copy as Record<string, string>) as line}
+                <div class="cx-error">{line}</div>
+              {/each}
+            {:else if connector.available === false}
               <div class="cx-error">{copy.connectorsUnavailable}</div>
             {/if}
-            {#if rowErrors[connector.id]}
-              <div class="cx-error">{rowErrors[connector.id]}</div>
+            {#if rowErrors[rowKey(connector)]}
+              <div class="cx-error">{rowErrors[rowKey(connector)]}</div>
             {/if}
           </div>
-          <label class="cx-switch" class:busy={busyId === connector.id}>
+          <label class="cx-switch" class:busy={busyId === rowKey(connector)}>
             <!-- A switch per connector, never a form: the label above reads
                  like a username to a password manager, so the box is named
                  after its connector and every manager is told to stay out
                  (see passwordManagers.test.ts). -->
             <input
               type="checkbox"
-              name={`connector-${connector.id}`}
+              name={`connector-${rowKey(connector)}`}
               role="switch"
-              aria-label={connector.name}
+              aria-label={isMcp(connector) ? connectorHeading(connector, app.locale) : connector.name}
               autocomplete="off"
               data-1p-ignore="true"
               data-lpignore="true"
               data-bwignore="true"
               data-protonpass-ignore="true"
               checked={connector.enabled}
-              disabled={busyId !== null || connector.available === false}
+              disabled={busyId !== null || (!isMcp(connector) && connector.available === false)}
               onchange={(e) => toggle(connector, e.currentTarget)}
             />
             <span class="cx-track" aria-hidden="true"><span class="cx-knob"></span></span>
@@ -168,53 +166,9 @@
         </li>
       {/each}
     </ul>
-  {/if}
-
-  <div class="card-label" style="margin-top:14px">{copy.connectorsMcpTitle}</div>
-  <p class="hint-box" style="margin:0">{copy.connectorsMcpIntro}</p>
-  {#if mcpConnectors.length === 0}
-    <div class="hint-box" style="font-style:italic;color:var(--text-3)">{copy.connectorsMcpEmpty}</div>
-  {:else}
-    <ul class="cx-list">
-      {#each mcpConnectors as connector (connector.name)}
-        <li class="cx-row">
-          <div class="cx-main">
-            <div class="cx-name">{connectorHeading(connector, app.locale)}</div>
-            <div class="cx-desc">{connector.id ?? connector.name} · {stateLabel(connector, copy as Record<string, string>)}</div>
-            {#each askLines(connector, copy as Record<string, string>) as line}
-              <div class="cx-tools">{line}</div>
-            {/each}
-            {#each increaseLines(connector, copy as Record<string, string>) as line}
-              <div class="cx-error">{line}</div>
-            {/each}
-            {#if rowErrors[connector.name]}
-              <div class="cx-error">{rowErrors[connector.name]}</div>
-            {/if}
-          </div>
-          <label class="cx-switch" class:busy={busyId === connector.name}>
-            <!-- Same rule as the connectors above: named after what it
-                 switches, and kept out of every password manager. -->
-            <input
-              type="checkbox"
-              name={`connector-mcp-${connector.name}`}
-              role="switch"
-              aria-label={connectorHeading(connector, app.locale)}
-              autocomplete="off"
-              data-1p-ignore="true"
-              data-lpignore="true"
-              data-bwignore="true"
-              data-protonpass-ignore="true"
-              checked={!connector.parked}
-              disabled={busyId !== null}
-              onchange={(e) => toggleMcp(connector, e.currentTarget)}
-            />
-          </label>
-        </li>
-      {/each}
-    </ul>
-    {#if jailWarning(mcpConnectors, copy as Record<string, string>)}
+    {#if jailWarning(mcpRows(), copy as Record<string, string>)}
       <div class="hint-box" style="color:var(--text-3)">
-        {jailWarning(mcpConnectors, copy as Record<string, string>)}
+        {jailWarning(mcpRows(), copy as Record<string, string>)}
       </div>
     {/if}
   {/if}

@@ -4,8 +4,10 @@
  * tools that ask every time, the ones that only read — and an update that asks
  * for more has to be named line by line.
  *
- * The server sends the card and the comparison (`/api/connectors`, the `mcp`
- * array); the words are here, in both languages, so the component stays markup.
+ * Lote 4 of the same design folds this into one list: `/api/connectors` sends
+ * one array of rows, each saying what it is (`kind`) and where it comes from
+ * (`origin`). The words are here, in both languages, so the component stays
+ * markup.
  */
 
 /** One thing a connector wants from a tool. */
@@ -19,6 +21,22 @@ export type ConnectorIncrease = {
   kind: string;
   tool: string;
   detail?: string;
+};
+
+/** Where a row comes from: Blazer itself, this machine, a project, or the server. */
+export type ConnectorOrigin = 'native' | 'local' | 'server' | 'project';
+
+/** Blazer's own connector, as the server lists it. */
+export type NativeConnector = {
+  kind: 'native';
+  id: string;
+  name: string;
+  description: string;
+  tools: string[];
+  enabled: boolean;
+  origin: 'native';
+  state: string;
+  available?: boolean;
 };
 
 /** A connector with a card, as the server lists it. */
@@ -38,7 +56,30 @@ export type McpConnector = {
   warnings?: string[];
 };
 
+/** An MCP row of the single list: a card when it has one, its switch, and where
+ *  it came from. */
+export type McpRow = McpConnector & {
+  kind: 'mcp';
+  origin: ConnectorOrigin;
+  enabled: boolean;
+  state: string;
+  tools?: string[];
+};
+
+/** One row of the single Connectors list. */
+export type ConnectorRow = NativeConnector | McpRow;
+
 type Copy = Record<string, string | undefined>;
+
+/** Whether this row is an MCP connector rather than one of Blazer's own. */
+export function isMcp(row: ConnectorRow): row is McpRow {
+  return row.kind === 'mcp';
+}
+
+/** Where the row comes from, in the person's language. */
+export function originLabel(row: ConnectorRow, copy: Copy): string {
+  return copy[`connectorsOrigin_${row.origin}`] ?? row.origin;
+}
 
 /** The name in the person's language, falling back to the other one. */
 export function connectorLabel(connector: McpConnector, locale: string): string {
@@ -88,9 +129,17 @@ export function increaseLines(connector: McpConnector, copy: Copy): string[] {
   });
 }
 
-/** On, or off waiting for the person's yes. */
-export function stateLabel(connector: McpConnector, copy: Copy): string {
-  return connector.parked ? (copy.connectorsMcpStateWaiting ?? '') : (copy.connectorsMcpStateOn ?? '');
+/** On, off, connecting or down; an MCP row waiting for a yes says so. */
+export function stateLabel(row: ConnectorRow | McpConnector, copy: Copy): string {
+  if ('kind' in row && row.kind === 'native') {
+    return row.enabled ? (copy.connectorsStateOn ?? '') : (copy.connectorsStateOff ?? '');
+  }
+  const mcp = row as McpRow;
+  if (mcp.parked || mcp.state === 'parked') return copy.connectorsMcpStateWaiting ?? '';
+  if (mcp.state === 'waiting') return copy.connectorsStateWaiting ?? '';
+  if (mcp.state === 'down') return copy.connectorsStateDown ?? '';
+  if (mcp.state === 'off') return copy.connectorsStateOff ?? '';
+  return copy.connectorsMcpStateOn ?? '';
 }
 
 /** The no-jail warning, when any of these connectors may run on this machine. */

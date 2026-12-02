@@ -4,10 +4,14 @@ import {
   connectorHeading,
   connectorLabel,
   increaseLines,
+  isMcp,
   jailWarning,
+  originLabel,
   stateLabel,
   toolsOf,
   type McpConnector,
+  type McpRow,
+  type NativeConnector,
 } from './connectorCard';
 
 const copy: Record<string, string> = {
@@ -110,5 +114,66 @@ describe('what a connector asks, in words', () => {
     expect(jailWarning([mail({ scope: 'local' })], copy)).toContain('sin jaula');
     expect(jailWarning([mail({ scope: 'any' })], copy)).toContain('sin jaula');
     expect(jailWarning([], copy)).toBeNull();
+  });
+});
+
+/** Lote 4 of the 01-12 design, task 2: one list. The rows of Blazer's own
+ *  connectors and the MCP ones travel together, and the words say what each
+ *  one is and where it comes from. */
+describe('the single list', () => {
+  const nativeRow: NativeConnector = {
+    kind: 'native',
+    id: 'youtube',
+    name: 'YouTube',
+    description: 'Search videos',
+    tools: ['youtube_search', 'youtube_inspect'],
+    enabled: false,
+    origin: 'native',
+    state: 'off',
+  };
+  const mcpRow: McpRow = { ...mail(), kind: 'mcp', origin: 'project', enabled: false, state: 'off' };
+  const single = {
+    ...copy,
+    connectorsOrigin_native: 'de Blazer',
+    connectorsOrigin_local: 'MCP de este equipo',
+    connectorsOrigin_server: 'MCP del servidor',
+    connectorsOrigin_project: 'MCP del proyecto',
+    connectorsStateOn: 'encendido',
+    connectorsStateOff: 'apagado',
+    connectorsStateWaiting: 'conectando',
+    connectorsStateDown: 'caído',
+  };
+
+  it('tells the two kinds apart', () => {
+    expect(isMcp(nativeRow)).toBe(false);
+    expect(isMcp(mcpRow)).toBe(true);
+  });
+
+  it('says where each row comes from', () => {
+    expect(originLabel(nativeRow, single)).toBe('de Blazer');
+    expect(originLabel(mcpRow, single)).toBe('MCP del proyecto');
+    expect(originLabel({ ...mcpRow, origin: 'server' }, single)).toBe('MCP del servidor');
+    expect(originLabel({ ...mcpRow, origin: 'local' }, single)).toBe('MCP de este equipo');
+    // A row of an origin with no words yet still says something.
+    expect(originLabel({ ...mcpRow, origin: 'unknown' as never }, {})).toBe('unknown');
+  });
+
+  it('says the state of both kinds in the same line', () => {
+    expect(stateLabel(nativeRow, single)).toBe('apagado');
+    expect(stateLabel({ ...nativeRow, enabled: true, state: 'on' }, single)).toBe('encendido');
+    expect(stateLabel(mcpRow, single)).toBe('apagado');
+    expect(stateLabel({ ...mcpRow, enabled: true, state: 'on' }, single)).toBe('encendido');
+    expect(stateLabel({ ...mcpRow, enabled: true, state: 'waiting' }, single)).toBe('conectando');
+    expect(stateLabel({ ...mcpRow, enabled: true, state: 'down' }, single)).toBe('caído');
+    expect(stateLabel({ ...mcpRow, enabled: false, state: 'parked' }, single)).toBe(
+      'pide más de lo que aceptaste',
+    );
+  });
+
+  it('keeps the plain words of what an mcp connector asks', () => {
+    expect(askLines(mcpRow, single)[0]).toBe('Pide permiso siempre: mail_reply, mail_send');
+    expect(increaseLines({ ...mcpRow, increases: [{ kind: 'always_ask', tool: 'mail_delete' }] }, single)).toEqual([
+      'Ahora además: mail_delete pide permiso siempre',
+    ]);
   });
 });

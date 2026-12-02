@@ -1,5 +1,6 @@
 // McpConfig: loads ~/.blazer/mcp.json
 
+use crate::types::McpOrigin;
 use crate::McpServerConfig;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -67,17 +68,65 @@ impl McpConfig {
     /// are skipped; a malformed one is skipped with a warning rather than taking
     /// every other server down with it.
     pub fn load_cascade(project_root: Option<&Path>) -> Self {
+        Self::load_cascade_with_origins(project_root).0
+    }
+
+    /// The same merge, saying where each server came from: the global file is
+    /// this machine's, and anything a project adds is that project's (lote 4
+    /// of the 01-12 design: the single list says where each one comes from).
+    pub fn load_cascade_with_origins(
+        project_root: Option<&Path>,
+    ) -> (Self, HashMap<String, McpOrigin>) {
         let mut mcp_servers: HashMap<String, McpServerConfig> = HashMap::new();
-        for path in Self::cascade_paths(project_root) {
+        let mut origins: HashMap<String, McpOrigin> = HashMap::new();
+        for (index, path) in Self::cascade_paths(project_root).into_iter().enumerate() {
+            let origin = if index == 0 {
+                McpOrigin::Local
+            } else {
+                McpOrigin::Project
+            };
             if !path.exists() {
                 continue;
             }
             match Self::load_from(&path) {
-                Ok(config) => mcp_servers.extend(config.mcp_servers),
+                Ok(config) => {
+                    for name in config.mcp_servers.keys() {
+                        origins.insert(name.clone(), origin);
+                    }
+                    mcp_servers.extend(config.mcp_servers)
+                }
                 Err(e) => tracing::warn!("ignoring MCP config: {e}"),
             }
         }
-        Self { mcp_servers }
+        (Self { mcp_servers }, origins)
+    }
+
+    /// Only what a project's own files declare, without this machine's set.
+    ///
+    /// A server the project brings is the project's: an agent working there
+    /// gets it beside the global ones, and a session of another project does
+    /// not see it at all.
+    pub fn load_project_only(project_root: &Path) -> (Self, HashMap<String, McpOrigin>) {
+        let mut mcp_servers: HashMap<String, McpServerConfig> = HashMap::new();
+        let mut origins: HashMap<String, McpOrigin> = HashMap::new();
+        for path in [
+            project_root.join(".mcp.json"),
+            project_root.join(".blazer").join("mcp.json"),
+        ] {
+            if !path.exists() {
+                continue;
+            }
+            match Self::load_from(&path) {
+                Ok(config) => {
+                    for name in config.mcp_servers.keys() {
+                        origins.insert(name.clone(), McpOrigin::Project);
+                    }
+                    mcp_servers.extend(config.mcp_servers)
+                }
+                Err(e) => tracing::warn!("ignoring MCP config: {e}"),
+            }
+        }
+        (Self { mcp_servers }, origins)
     }
 
     /// Load from an explicit path (useful for testing).
@@ -155,6 +204,33 @@ mod tests {
             Some(Some("shared")),
             ".blazer/mcp.json must win the collision"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Lote 4 of the 01-12 design, task 2: the single list says where each
+    /// server came from. What a project brings is the project's; this
+    /// machine's file is this machine's; and only what the project adds can be
+    /// given to a session of that project without dragging the global set.
+    #[test]
+    fn the_cascade_says_which_servers_are_the_projects() {
+        let root = std::env::temp_dir().join("blazer_mcp_origins_test");
+        let _ = std::fs::remove_dir_all(&root);
+        write_servers(&root.join(".mcp.json"), &["from_repo"]);
+
+        let (merged, origins) = McpConfig::load_cascade_with_origins(Some(&root));
+        assert!(merged.mcp_servers.contains_key("from_repo"));
+        assert_eq!(origins.get("from_repo"), Some(&McpOrigin::Project));
+
+        let (only, only_origins) = McpConfig::load_project_only(&root);
+        assert_eq!(only.mcp_servers.len(), 1);
+        assert!(only.mcp_servers.contains_key("from_repo"));
+        assert_eq!(only_origins.get("from_repo"), Some(&McpOrigin::Project));
+
+        // No project, no project servers: the global file is not read here.
+        let (none, none_origins) = McpConfig::load_project_only(&root.join("nowhere"));
+        assert!(none.mcp_servers.is_empty());
+        assert!(none_origins.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }
