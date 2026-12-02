@@ -3437,7 +3437,7 @@ impl Host {
                     .await;
                 match settle {
                     Ok(Ok(())) => {}
-                    Ok(Err(error)) => self.note_error(name, format!("{error:#}")),
+                    Ok(Err(error)) => self.note_turn_error(name, &error),
                     Err(_) => {
                         drop(agent);
                         let _ = handler.await;
@@ -3452,7 +3452,7 @@ impl Host {
                     }
                 }
             }
-            Ok(Err(error)) => self.note_error(name, format!("{error:#}")),
+            Ok(Err(error)) => self.note_turn_error(name, &error),
             Err(_) => {
                 drop(agent);
                 let _ = handler.await;
@@ -3504,6 +3504,16 @@ impl Host {
             .and_then(|slot| slot.resolved.as_ref())
             .map(|resolved| resolved.catalog.clone())
             .unwrap_or_default()
+    }
+
+    /// A turn's failure on its way to the screen. A core error that has words
+    /// of its own here is said in the language the person reads; anything else
+    /// keeps the sentence the core wrote.
+    fn note_turn_error(&self, name: &str, error: &anyhow::Error) {
+        let lang = crate::tui::i18n::resolve_lang();
+        let message = crate::tui::i18n::session_error_text(&lang, error)
+            .unwrap_or_else(|| format!("{error:#}"));
+        self.note_error(name, message);
     }
 
     fn note_error(&self, name: &str, message: String) {
@@ -11462,6 +11472,50 @@ mod tests {
             assert!(!question.contains("missing"), "{question}");
             assert!(question.contains("¿sigo?"), "{question}");
         }
+    }
+
+    /// Review lote 35, point 2.9. A session another window holds used to come
+    /// back as one sentence printed twice, in both languages at once. The core
+    /// now carries who and since when, and the words are the `.ftl`'s: one
+    /// sentence per language, with the facts inside.
+    #[test]
+    fn a_session_held_by_another_window_is_said_once_per_language() {
+        let held = blazer_core::SessionHeldElsewhere {
+            session_id: "6f1c2b7a".into(),
+            pid: Some(4242),
+            since: Some("09:12".into()),
+        };
+        let error = anyhow::Error::new(held.clone());
+
+        let es = crate::tui::i18n::session_error_text(&crate::tui::i18n::lang_es(), &error)
+            .expect("the session's own words");
+        assert!(es.contains("está abierta en otra ventana"), "{es}");
+        assert!(es.contains("6f1c2b7a"), "{es}");
+        assert!(es.contains("4242") && es.contains("09:12"), "{es}");
+        assert!(!es.contains("is open in another window"), "one language: {es}");
+
+        let en = crate::tui::i18n::session_error_text(&crate::tui::i18n::lang_en(), &error)
+            .expect("the session's own words");
+        assert!(en.contains("is open in another window"), "{en}");
+        assert!(en.contains("4242") && en.contains("09:12"), "{en}");
+        assert!(!en.contains("está abierta"), "one language: {en}");
+
+        // A lock file that named nobody still has a sentence of its own.
+        let anonymous = anyhow::Error::new(blazer_core::SessionHeldElsewhere {
+            session_id: "6f1c2b7a".into(),
+            pid: None,
+            since: None,
+        });
+        let plain = crate::tui::i18n::session_error_text(&crate::tui::i18n::lang_es(), &anonymous)
+            .expect("the session's own words");
+        assert!(plain.contains("está abierta en otra ventana"), "{plain}");
+        assert!(!plain.contains("missing"), "{plain}");
+
+        // Any other error keeps the core's sentence untouched.
+        let other = anyhow::anyhow!("the provider said no");
+        assert!(
+            crate::tui::i18n::session_error_text(&crate::tui::i18n::lang_es(), &other).is_none()
+        );
     }
 
     /// The config switch is one line in the file the client already reads;
