@@ -107,7 +107,7 @@ describe('runSlash', () => {
 
   test('effort without argument opens the control and changes nothing', async () => {
     // It used to answer with the current level and the usage line. The order
-    // configures, so it opens the selector it configures (Javiju, 02-12), and
+    // configures, so it opens the selector it configures (decided 02-12), and
     // opening it must never be read as «auto».
     const d = deps();
     const r = await runSlash('/effort', d);
@@ -282,7 +282,7 @@ describe('runSlash /compact', () => {
 
 describe('runSlash /mode', () => {
   test('mode with no argument opens the settings section instead of answering', async () => {
-    // Javiju, 02-12: an order that configures opens the configuration it
+    // Decided 02-12: an order that configures opens the configuration it
     // changes; it does not answer with a paragraph in the chat.
     const d = deps({ currentChatMode: () => 'chat' });
     const r = await runSlash('/mode', d);

@@ -357,7 +357,7 @@ mod tests {
         );
     }
 
-    /// Taking a session over is the session's order (Javiju, 02-12): it is
+    /// Taking a session over is the session's order (decided 02-12): it is
     /// spelled `/session take`, and `/take` is its shortcut like `/fork` is
     /// `/session fork`'s.
     #[test]
