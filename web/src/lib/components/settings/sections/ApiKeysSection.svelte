@@ -180,9 +180,20 @@
     <div class="field">
       <label class="flabel" for="key-label">{copy.labelOptional}</label>
       <div class="input-row">
+        <!-- A name for a key, not a login: it sits right under the account's
+             username, which is close enough for every password manager to
+             offer to save it. The `name` says what the field is, and the
+             ignore attributes tell each manager to stay out (see
+             passwordManagers.test.ts). -->
         <input
           id="key-label"
+          name="api-key-label"
           class="finput"
+          autocomplete="off"
+          data-1p-ignore="true"
+          data-lpignore="true"
+          data-bwignore="true"
+          data-protonpass-ignore="true"
           bind:value={newLabel}
           placeholder={copy.labelOptional == "Label (optional)" ? "e.g. linux-laptop" : "p.ej. portátil-linux"}
         />
