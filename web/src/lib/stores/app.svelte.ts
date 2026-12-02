@@ -173,6 +173,11 @@ export const app = $state({
   /** The skill proposed after the last turn, by session, until answered or lapsed. */
   skillProposals: {} as Record<string, { id: string; name: string; description: string }>,
   incognito:     false,
+  // The permission mode this chat's turns travel with (`/mode`). Kept in
+  // memory only: a reload returns to `chat`, so a mode that stops asking is
+  // never inherited by the next time the tab is opened. The server reads it
+  // from each message and builds the turn's permissions from it.
+  chatMode:      'chat' as import('$lib/chat/chatModes').ChatMode,
   // Deep Research: per-chat toggle, localStorage-persisted, rides on every
   // message while on (spec §B1). Toggling off mid-run does not kill the run.
   deepResearch:  loadDeepResearch(),

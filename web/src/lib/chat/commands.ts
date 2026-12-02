@@ -21,6 +21,7 @@ import type { ChatRecap } from './recap';
 export type RenameOutcome =
   | { ok: true; title: string }
   | { ok: false; reason: 'empty' | 'server' | 'remote' };
+import { chatModeLines, chatModeNames, CHAT_MODES, isChatMode } from './chatModes';
 
 export type SlashResult =
   | { kind: 'answer'; text: string }
@@ -60,6 +61,11 @@ export interface SlashDeps {
   renameChat(title: string): Promise<RenameOutcome>;
   /** `/recap`: the summary the server writes from this chat's transcript. */
   recapChat(): Promise<ChatRecap | null>;
+  /** The permission mode this chat's next turn travels with (`chat` by
+   *  default). One of the `CHAT_MODES` the server reads; anything else it
+   *  folds into `chat`. */
+  currentChatMode(): string;
+  setChatMode(mode: string): void;
   newChat(): void;
   isBusy(): boolean;
 }
@@ -86,6 +92,7 @@ const T = {
       '/compact — compactar esta conversación con el modelo de la sesión',
       '/rename <título> — ponerle nombre a esta conversación (igual que el lápiz de la barra)',
       '/recap — tarjeta con lo hecho hasta aquí y el paso siguiente',
+      '/mode [chat|ask|edit|auto|plan] — modo de permisos del chat; sin argumento los lista',
       '/server | /direct — modo de conexión',
       '/clear, /new — chat nuevo',
       '/help — esto',
@@ -111,6 +118,9 @@ const T = {
     recapNoModel: 'No hay ningún modelo con el que escribir el resumen.',
     recapFailed: 'No se pudo escribir el resumen ahora mismo.',
     recapUnreachable: 'No se pudo leer la sesión para resumirla.',
+    chatModeOk: (m: string) => `Modo del chat: ${m}`,
+    chatModeUnknown: (m: string) => `Modo desconocido: ${m}  —  aquí hay: ${chatModeNames()}`,
+    chatModeDirect: 'En modo directo no hay modos de permiso: los aplica el servidor.',
     newChat: 'Chat nuevo listo.',
     unknown: (c: string) => `Comando desconocido: ${c}  —  /help lista los que hay.`,
   },
@@ -125,6 +135,7 @@ const T = {
       '/compact — compact this conversation with the session\'s model',
       '/rename <title> — name this conversation (the sidebar pencil does the same)',
       '/recap — card with what has been done and the next step',
+      '/mode [chat|ask|edit|auto|plan] — permission mode of the chat; with no argument it lists them',
       '/server | /direct — connection mode',
       '/clear, /new — new chat',
       '/help — this',
@@ -150,6 +161,9 @@ const T = {
     recapNoModel: 'There is no model to write the summary with.',
     recapFailed: 'The summary could not be written right now.',
     recapUnreachable: 'The session could not be read to recap it.',
+    chatModeOk: (m: string) => `Chat mode: ${m}`,
+    chatModeUnknown: (m: string) => `Unknown mode: ${m}  —  this chat has: ${chatModeNames()}`,
+    chatModeDirect: 'Direct mode has no permission modes: the server applies them.',
     newChat: 'New chat ready.',
     unknown: (c: string) => `Unknown command: ${c}  —  /help lists what exists.`,
   },
@@ -274,6 +288,21 @@ export async function runSlash(
         default:
           return answer(t.recapFailed);
       }
+    }
+
+    case '/mode': {
+      // Modes are the server's: it reads one from each message and the chat
+      // runs on it. Direct mode talks to the provider with no tools of the
+      // server's, so there is nothing to choose there.
+      if (!deps.isServerMode()) return answer(t.chatModeDirect);
+      const requested = parsed.arg.split(/\s+/)[0].toLowerCase();
+      // Without an argument this only reports: it must never reset the mode.
+      if (!requested) {
+        return answer([t.chatModeOk(deps.currentChatMode() || CHAT_MODES[0]), ...chatModeLines(locale)].join('\n'));
+      }
+      if (!isChatMode(requested)) return answer(t.chatModeUnknown(parsed.arg));
+      deps.setChatMode(requested);
+      return answer(whenBusy(t.chatModeOk(requested)));
     }
 
     case '/server':

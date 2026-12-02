@@ -20,6 +20,8 @@ function deps(overrides: Partial<SlashDeps> = {}): SlashDeps & { calls: string[]
     compactSession: () => void calls.push('compactSession'),
     renameChat: async (title) => ({ ok: true as const, title }),
     recapChat: async () => null,
+    currentChatMode: () => 'chat',
+    setChatMode: (m) => void calls.push(`setChatMode(${m})`),
     newChat: () => void calls.push('newChat'),
     isBusy: () => false,
     ...overrides,
@@ -282,5 +284,46 @@ describe('runSlash /compact', () => {
     expect(text).toContain('/compact');
     expect(text).toContain('/rename');
     expect(text).toContain('/recap');
+  });
+});
+
+describe('runSlash /mode', () => {
+  test('mode reports the modes the web chat has, and changes nothing', async () => {
+    const d = deps({ currentChatMode: () => 'chat' });
+    const r = await runSlash('/mode', d);
+    const text = (r as { text: string }).text;
+    expect(d.calls).toEqual([]);
+    expect(text).toContain('chat');
+    for (const mode of ['chat', 'ask', 'edit', 'auto', 'plan']) expect(text).toContain(mode);
+    // The TUI's `yolo` is not one the server takes for a chat, so it is not
+    // offered here either.
+    expect(text).not.toContain('yolo');
+  });
+
+  test('mode sets the mode the next turn travels with', async () => {
+    const d = deps({ currentChatMode: () => 'chat' });
+    const r = await runSlash('/mode auto', d);
+    expect(d.calls).toEqual(['setChatMode(auto)']);
+    expect((r as { text: string }).text).toContain('auto');
+  });
+
+  test('a mode the web does not have is refused, and the answer lists the ones it has', async () => {
+    const d = deps();
+    const r = await runSlash('/mode yolo', d);
+    const text = (r as { text: string }).text;
+    expect(d.calls).toEqual([]);
+    expect(text).toContain('chat, ask, edit, auto, plan');
+  });
+
+  test('mode in direct mode says the server is the one that applies it', async () => {
+    const d = deps({ isServerMode: () => false });
+    const r = await runSlash('/mode auto', d);
+    expect(d.calls).toEqual([]);
+    expect((r as { text: string }).text).toContain('directo');
+  });
+
+  test('help names /mode', async () => {
+    const r = await runSlash('/help', deps());
+    expect((r as { text: string }).text).toContain('/mode');
   });
 });
