@@ -3190,21 +3190,20 @@ impl Agent {
                             )
                         || rule_asks;
                     if self.is_subagent && needs_human {
-                        let reason = "Esta acción necesita la aprobación de una persona y un \
-                                      subagente no puede pedirla. No la repitas: devuelve al \
-                                      agente principal lo que necesitas que haga y por qué."
-                            .to_string();
-                        let _ = self
-                            .event_tx
-                            .send(AgentMessage::ToolCompleted {
-                                tool_id: tool_id.clone(),
-                                result: ToolResult {
-                                    success: false,
-                                    output: String::new(),
-                                    error: Some(reason.clone()),
-                                },
-                            })
-                            .await;
+                        // The same door as the fixed list: one sentence and one
+                        // notice. A `Review` (the matrix's answer for `High`), a
+                        // rule that asks, or a tool that always asks all mean a
+                        // person's yes, and a child has nobody to ask.
+                        let refusal = super::subagent_policy::Refusal::NeedsThePerson;
+                        let reason = refusal.reason().to_string();
+                        announce_not_run(
+                            &self.event_tx,
+                            &tool_id,
+                            &call.name,
+                            &call.arguments,
+                            &reason,
+                        )
+                        .await;
                         self.record_tool_outcome(
                             &mut tool_results_block,
                             &call.name,
@@ -3212,6 +3211,11 @@ impl Agent {
                             native_call_id.as_deref(),
                         )
                         .await;
+                        self.report_refusal_to_coordinator(
+                            &call.name,
+                            &call.arguments,
+                            &refusal,
+                        );
                         continue;
                     }
 
@@ -17897,6 +17901,113 @@ mod subagent_policy_tests {
             "the coordinator must be told what its child tried: {said}"
         );
         assert!(said.contains(&name), "the notice names the child: {said}");
+    }
+
+    /// Review lote 35, point 2.7. The second refusal door — a call that needs
+    /// a person's yes — wrote a Spanish sentence of its own and told nobody, so
+    /// the coordinator never learned what its child needed. It must use the
+    /// same notice and the same words as the fixed list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_call_that_needs_a_person_reaches_the_coordinator_too() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        // A rule of the person's that asks. That is the door this test is
+        // about: the reviewer has nobody to speak to and the fixed list does
+        // not cover it, so the child must be refused and its parent told.
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".blazer")).unwrap();
+        std::fs::write(
+            dir.path().join(".blazer").join("permissions.json"),
+            r#"{"ask": ["bash(killall*)"]}"#,
+        )
+        .unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "w2".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({
+                        "command": "killall blazer-no-such-process",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "finished".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "free the port",
+                "mode": "async",
+            }))
+            .await;
+        let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let sid = parsed["session_id"].as_str().unwrap().to_string();
+        let name = parsed["name"].as_str().unwrap().to_string();
+
+        // The fixed list's own words: one label for the notice the coordinator
+        // reads, one sentence for the child.
+        let refusal = crate::agent::subagent_policy::Refusal::NeedsThePerson;
+        let label = refusal.label_es();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut said = String::new();
+        while std::time::Instant::now() < deadline {
+            agent.drain_background_events();
+            said = agent
+                .history
+                .iter()
+                .map(|message| message.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if said.contains(label) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        agent.running_subagents.close(&sid);
+
+        assert!(
+            said.contains(label),
+            "the coordinator must hear the refusal the fixed list sends: {said}"
+        );
+        assert!(said.contains(&name), "the notice names the child: {said}");
+        assert!(
+            said.contains("rechazado por"),
+            "the notice is the same one, not a sentence of its own: {said}"
+        );
+
+        // And the child reads the same sentence the first door gives it.
+        let child_file = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent")
+            .join(&sid)
+            .join("conversation.jsonl");
+        let child_said = std::fs::read_to_string(&child_file).unwrap_or_default();
+        assert!(
+            child_said.contains(refusal.reason()),
+            "the child must read the shared refusal text, not a second wording: {child_said}"
+        );
     }
 
     /// Lote 24 — a child of a `plan` parent is read-only: the folder where the
