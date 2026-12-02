@@ -2335,6 +2335,13 @@ done
             "correo".to_string(),
             stand_in_connector(),
         )])));
+        // A connector is off until the person switches it on (lote 4 of the
+        // 01-12 design): these tests are about calling a switched-on one.
+        let switches = dir.join("connectors.json");
+        let mut config = blazer_common::connectors::ConnectorsConfig::default();
+        config.set_mcp_enabled("correo", true);
+        config.save_to(&switches).unwrap();
+        manager.set_connectors_path(Some(switches));
         manager.connect_all().await.unwrap();
         *state.mcp_manager.write().await = Some(manager);
         Arc::new(state)

@@ -112,6 +112,14 @@ pub fn connector_by_id(id: &str) -> Option<&'static Connector> {
 pub struct ConnectorsConfig {
     #[serde(default)]
     pub enabled: BTreeMap<String, bool>,
+    /// The MCP connectors, by the name they have in `mcp.json`.
+    ///
+    /// A map of its own, not the one above, because an MCP server may be
+    /// called `youtube` and the two switches are two different yeses. A name
+    /// missing here is off: a server that appears in `mcp.json` tomorrow has
+    /// not been accepted by anyone yet.
+    #[serde(default)]
+    pub mcp: BTreeMap<String, bool>,
 }
 
 impl ConnectorsConfig {
@@ -159,6 +167,16 @@ impl ConnectorsConfig {
 
     pub fn set_enabled(&mut self, id: &str, on: bool) {
         self.enabled.insert(id.to_string(), on);
+    }
+
+    /// Whether an MCP connector is on. One the file has never named is off:
+    /// the person has not said yes to it.
+    pub fn is_mcp_enabled(&self, name: &str) -> bool {
+        self.mcp.get(name).copied().unwrap_or(false)
+    }
+
+    pub fn set_mcp_enabled(&mut self, name: &str, on: bool) {
+        self.mcp.insert(name.to_string(), on);
     }
 
     /// False only for a tool that belongs to a connector that is off. Tools
@@ -230,6 +248,21 @@ pub fn disabled_tool_refusal(tool: &ToolType) -> Option<String> {
         tool.name(),
         connector.name
     ))
+}
+
+/// What a call to a tool of a switched-off MCP connector answers.
+///
+/// The same rule as [`disabled_tool_refusal`], with the server's name instead
+/// of a tool's: an MCP server that has not been switched on is one the person
+/// has not accepted yet, and the answer says where the switch is.
+pub fn disabled_mcp_refusal(server: &str) -> String {
+    let read_from = ConnectorsConfig::home_path()
+        .map(|path| format!(" The switches I read are in {}.", path.display()))
+        .unwrap_or_default();
+    format!(
+        "Error: the MCP connector `{server}` is switched off.{read_from} \
+         Do not retry it; tell the person they can switch it on in Connectors (web settings) or `/extras` (TUI)."
+    )
 }
 
 #[cfg(test)]
@@ -335,6 +368,50 @@ mod tests {
             refusal.contains(&path.display().to_string()),
             "the refusal must say which file it read: {refusal}"
         );
+    }
+
+    // Lote 4 of the 01-12 design: an MCP connector is a citizen of the same
+    // registry as Blazer's own, with the same kind of switch. One that has
+    // never been switched is off: a server that appears in `mcp.json` tomorrow
+    // has not been accepted by anyone yet.
+    #[test]
+    fn an_mcp_connector_is_off_until_it_is_switched_on() {
+        let config = ConnectorsConfig::default();
+        assert!(!config.is_mcp_enabled("correo"));
+
+        let mut switched = config.clone();
+        switched.set_mcp_enabled("correo", true);
+        assert!(switched.is_mcp_enabled("correo"));
+        assert!(!switched.is_mcp_enabled("kicad"), "one name, one switch");
+
+        // The switch is kept in the same file as the others, beside them, so
+        // one look tells the whole story.
+        let dir = std::env::temp_dir().join(format!("blazer-mcp-switches-{}", std::process::id()));
+        let path = dir.join("connectors.json");
+        let mut both = on(&["youtube"]);
+        both.set_mcp_enabled("correo", true);
+        both.save_to(&path).unwrap();
+        let read = ConnectorsConfig::load_from(&path);
+        assert!(
+            read.is_enabled("youtube"),
+            "the native switch is still there"
+        );
+        assert!(read.is_mcp_enabled("correo"), "and so is the MCP one");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A native connector and an MCP server with the same name are two
+        // different things, and so are their switches.
+        let mut same_name = ConnectorsConfig::default();
+        same_name.set_mcp_enabled("youtube", true);
+        assert!(!same_name.is_enabled("youtube"));
+    }
+
+    #[test]
+    fn the_mcp_refusal_names_the_server_and_where_to_switch_it_on() {
+        let refusal = disabled_mcp_refusal("correo");
+        assert!(refusal.contains("`correo`"), "{refusal}");
+        assert!(refusal.contains("switched off"), "{refusal}");
+        assert!(refusal.contains("Connectors"), "{refusal}");
     }
 
     /// The switches are kept where `blazer_dir()` says, and nowhere else: the

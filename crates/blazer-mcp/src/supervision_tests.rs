@@ -81,7 +81,29 @@ fn quick_limits() -> McpLimits {
 }
 
 fn quick_manager(servers: Vec<(String, McpServerConfig)>) -> McpConnectionManager {
-    McpConnectionManager::with_limits(servers.into_iter().collect(), quick_limits())
+    switched_on(McpConnectionManager::with_limits(
+        servers.into_iter().collect(),
+        quick_limits(),
+    ))
+}
+
+/// A manager whose servers the person has already switched on.
+///
+/// An MCP connector is off until somebody says yes (lote 4 of the 01-12
+/// design, its own test below). A test about supervision, transports or
+/// permissions is not about that switch and has to start from a connector
+/// that is on, or it would be testing the switch in every test.
+fn switched_on(mgr: McpConnectionManager) -> McpConnectionManager {
+    let mut config = blazer_common::connectors::ConnectorsConfig::default();
+    for name in mgr.server_names() {
+        config.set_mcp_enabled(&name, true);
+    }
+    let dir = std::env::temp_dir().join(format!("blazer-mcp-switches-{}", uuid_like()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("connectors.json");
+    config.save_to(&path).expect("a test can write its switches");
+    mgr.set_connectors_path(Some(path));
+    mgr
 }
 
 async fn next_event(events: &mut broadcast::Receiver<McpEvent>) -> McpEvent {
@@ -135,7 +157,7 @@ fn uuid_like() -> u128 {
 }
 
 fn manager(servers: Vec<(String, McpServerConfig)>) -> McpConnectionManager {
-    McpConnectionManager::new(servers.into_iter().collect())
+    switched_on(McpConnectionManager::new(servers.into_iter().collect()))
 }
 
 async fn wait_for(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
@@ -505,7 +527,7 @@ async fn a_remote_that_goes_quiet_is_lost_and_then_recovered() {
         trust_read_only_hints: false,
         oauth: None,
     };
-    let mgr = McpConnectionManager::with_limits(
+    let mgr = switched_on(McpConnectionManager::with_limits(
         HashMap::from([("remote".to_string(), config)]),
         McpLimits {
             connect: Duration::from_secs(1),
@@ -515,7 +537,7 @@ async fn a_remote_that_goes_quiet_is_lost_and_then_recovered() {
             // Long enough to set the server back on while it recovers.
             recovery_delays: vec![Duration::from_millis(300); 5],
         },
-    );
+    ));
     let mut events = mgr.subscribe();
     mgr.connect_all().await.unwrap();
     wait_for("the remote to connect", Duration::from_secs(3), || {
@@ -1027,4 +1049,68 @@ async fn a_new_version_that_asks_more_turns_the_connector_off_until_the_person_s
     let saved = std::fs::read_to_string(&cards).unwrap();
     assert!(saved.contains("0.2.0"), "{saved}");
     assert!(saved.contains("leer"), "{saved}");
+}
+
+/// Lote 4 of the 01-12 design: an MCP connector is off until the person
+/// switches it on, and off means neither offered — `tool_search` reads exactly
+/// this list — nor called. The switch is a file read on every look, so a yes
+/// given in the web or in `/extras` lands on the next turn with no restart.
+#[tokio::test]
+async fn an_mcp_connector_that_is_off_is_neither_offered_nor_called() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let switches = dir.path().join("connectors.json");
+    std::fs::write(&switches, r#"{"mcp":{"standin":false}}"#).unwrap();
+
+    let mgr = McpConnectionManager::new(HashMap::from([script_config(
+        "standin",
+        stand_in_server(ANSWERS_THE_CALL),
+    )]));
+    mgr.set_connectors_path(Some(switches.clone()));
+    mgr.connect("standin").await.unwrap();
+    assert!(is_connected(&mgr, "standin"));
+
+    let offered = mgr.live_mcp_tools().unwrap_or_default();
+    assert!(
+        offered.is_empty(),
+        "a switched-off connector is not offered: {offered:?}"
+    );
+    let refused = mgr
+        .call_mcp_tool("standin", "echo", serde_json::json!({}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("switched off"), "{refused}");
+    assert!(refused.contains("standin"), "{refused}");
+
+    // The person switches it on: the file is read again, and this turn
+    // already offers it.
+    std::fs::write(&switches, r#"{"mcp":{"standin":true}}"#).unwrap();
+    let offered = mgr.live_mcp_tools().unwrap_or_default();
+    assert_eq!(offered.len(), 1, "{offered:?}");
+    assert_eq!(offered[0].tool_name, "echo");
+    let answer = mgr
+        .call_mcp_tool("standin", "echo", serde_json::json!({}))
+        .await
+        .expect("a switched-on connector answers");
+    assert!(answer.contains("hi"), "{answer}");
+}
+
+/// A server that has just been added to `mcp.json` has not been accepted by
+/// anyone: no switch in the file means off.
+#[tokio::test]
+async fn a_connector_nobody_switched_on_is_off() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let switches = dir.path().join("connectors.json");
+    std::fs::write(&switches, r#"{"enabled":{"youtube":true}}"#).unwrap();
+
+    let mgr = McpConnectionManager::new(HashMap::from([script_config(
+        "brand-new",
+        stand_in_server(ANSWERS_THE_CALL),
+    )]));
+    mgr.set_connectors_path(Some(switches));
+    mgr.connect("brand-new").await.unwrap();
+    assert!(
+        mgr.live_mcp_tools().unwrap_or_default().is_empty(),
+        "a new connector is born switched off"
+    );
 }

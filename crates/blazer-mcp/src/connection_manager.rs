@@ -127,6 +127,10 @@ struct Inner {
     /// Where those yeses are kept. `None` is the person's own file; a test
     /// points it somewhere of its own.
     acceptance_path: Mutex<Option<std::path::PathBuf>>,
+    /// Where the on/off switches are kept, same rule: `None` is the person's
+    /// `connectors.json`, a test points it at a file of its own. Read on every
+    /// look, so a yes given in the web lands on the next turn.
+    connectors_path: Mutex<Option<std::path::PathBuf>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -466,6 +470,7 @@ impl McpConnectionManager {
                         .unwrap_or_default(),
                 ),
                 acceptance_path: Mutex::new(None),
+                connectors_path: Mutex::new(None),
             }),
         }
     }
@@ -704,6 +709,29 @@ impl McpConnectionManager {
         *lock(&self.inner.acceptance_path) = path;
     }
 
+    /// Where this manager reads the MCP switches from. `None` is the person's
+    /// `~/.blazer/connectors.json`; a test points it at a file of its own.
+    pub fn set_connectors_path(&self, path: Option<std::path::PathBuf>) {
+        *lock(&self.inner.connectors_path) = path;
+    }
+
+    /// The switches as they are on disk right now. Read per call, not kept:
+    /// the person switches a connector on in another window and the next turn
+    /// has to see it without a restart.
+    fn switches(&self) -> blazer_common::connectors::ConnectorsConfig {
+        let path = lock(&self.inner.connectors_path)
+            .clone()
+            .or_else(blazer_common::connectors::ConnectorsConfig::home_path);
+        path.map(|path| blazer_common::connectors::ConnectorsConfig::load_from(&path))
+            .unwrap_or_default()
+    }
+
+    /// Whether the person has switched this connector on. A name the file does
+    /// not carry is off.
+    pub fn is_switched_on(&self, name: &str) -> bool {
+        self.switches().is_mcp_enabled(name)
+    }
+
     /// What this connector asks of the person right now, from its card and
     /// from what each of its tools claims. `None` for a server with no card.
     pub fn demands_of(&self, name: &str) -> Option<ConnectorDemands> {
@@ -812,6 +840,13 @@ impl McpToolExecutor for McpConnectionManager {
         let Some(client) = self.client(server_name) else {
             return Err(self.not_available(server_name));
         };
+        // Off is off: a connector nobody switched on is not called, and the
+        // answer says where the switch is instead of pretending it is broken.
+        if !self.is_switched_on(server_name) {
+            return Err(anyhow::anyhow!(
+                blazer_common::connectors::disabled_mcp_refusal(server_name)
+            ));
+        }
         // A version that asks for more than the person accepted is off until
         // they say yes again: its tools are not offered and its calls stop
         // here, with the reason spelled out instead of a mystery.
@@ -873,9 +908,15 @@ impl McpToolExecutor for McpConnectionManager {
 
     fn live_mcp_tools(&self) -> Option<Vec<McpToolEntry>> {
         let acceptance = self.inner.acceptance();
+        let switches = self.switches();
         let servers = lock(&self.inner.servers);
         let mut entries = Vec::new();
         for (server_name, server) in servers.iter() {
+            // What is off is not offered: `tool_search` reads this list, and a
+            // tool the person has not switched on must not appear in it.
+            if !switches.is_mcp_enabled(server_name) {
+                continue;
+            }
             let Some(client) = &server.client else {
                 continue;
             };
@@ -911,9 +952,12 @@ impl McpToolExecutor for McpConnectionManager {
 
     fn live_mcp_instructions(&self) -> Option<Vec<(String, String)>> {
         let acceptance = self.inner.acceptance();
+        let switches = self.switches();
         let servers = lock(&self.inner.servers);
         let mut found: Vec<(String, String)> = servers
             .iter()
+            // A switched-off connector's guide is not in the prompt either.
+            .filter(|(name, _)| switches.is_mcp_enabled(name))
             .filter(|(name, server)| match Inner::demands_of(server) {
                 // A connector waiting for a yes is not in the prompt either.
                 Some(now) => acceptance
@@ -942,9 +986,12 @@ impl McpToolExecutor for McpConnectionManager {
     }
 
     fn mcp_servers(&self) -> Option<Vec<McpServerSnapshot>> {
+        let switches = self.switches();
         let servers = lock(&self.inner.servers);
         let mut found: Vec<McpServerSnapshot> = servers
             .iter()
+            // The notice tells the model what it has; what is off, it has not.
+            .filter(|(name, _)| switches.is_mcp_enabled(name))
             .map(|(name, server)| McpServerSnapshot {
                 name: name.clone(),
                 state: match &server.status {
