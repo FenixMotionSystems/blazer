@@ -75,6 +75,7 @@ mod live_sinks;
 mod login_limit;
 mod mcp_config;
 mod mcp_handlers;
+mod mcp_project;
 mod memory_api;
 mod ocr_handlers;
 mod permissions_handlers;
@@ -426,6 +427,10 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub backend: Arc<BackendManager>,
     pub mcp_manager: Arc<RwLock<Option<Arc<blazer_mcp::McpConnectionManager>>>>,
+    /// The MCP servers a project brings (its `.mcp.json`), one manager each,
+    /// built the first time a session works there (lote 4 of the 01-12 design,
+    /// task 4). They sit beside the server's own and never replace them.
+    pub project_mcp: Arc<mcp_project::ProjectMcpManagers>,
     pub github: Arc<RwLock<github::GithubState>>,
     pub coder_manager: Arc<coder::CoderManager>,
     pub session_manager: Arc<SessionManager>,
@@ -1559,6 +1564,7 @@ async fn main() -> Result<()> {
         config: config.clone(),
         backend,
         mcp_manager: Arc::new(RwLock::new(mcp_manager)),
+        project_mcp: Arc::new(Default::default()),
         github: Arc::new(RwLock::new(github::GithubState::new(
             blazer_core::blazer_dir().join("github_accounts.json"),
         ))),
@@ -4932,9 +4938,29 @@ async fn handle_client_message(
             if matches!(resolved_workload, PromptWorkload::Autonomous) {
                 builder = builder.use_builtin_agent("coder");
             }
-            if let Some(mgr) = state.mcp_manager.read().await.clone() {
-                builder = builder.mcp_executor(mgr.clone());
-                builder = builder.with_hook(Arc::new(McpDetectionHook::new(mgr)));
+            // The MCP servers of this turn: the server's own, plus what the
+            // session's project brings (lote 4 of the 01-12 design, task 4). A
+            // name both sides have is the project's: it is the one the person
+            // working there is looking at.
+            let project_mcp: Option<Arc<dyn blazer_core::agent::McpToolExecutor>> = match
+                current_project_root.as_deref()
+            {
+                Some(root) => state
+                    .project_mcp
+                    .for_project(root)
+                    .await
+                    .map(|manager| manager as Arc<dyn blazer_core::agent::McpToolExecutor>),
+                None => None,
+            };
+            let server_mcp: Option<Arc<dyn blazer_core::agent::McpToolExecutor>> =
+                state.mcp_manager.read().await.clone().map(|manager| {
+                    manager as Arc<dyn blazer_core::agent::McpToolExecutor>
+                });
+            if let Some(executor) =
+                blazer_core::agent::CompositeMcpExecutor::of(project_mcp, server_mcp)
+            {
+                builder = builder.mcp_executor(executor.clone());
+                builder = builder.with_hook(Arc::new(McpDetectionHook::new(executor)));
             }
 
             let resolved_context_window =
@@ -5967,6 +5993,7 @@ mod project_root_tests {
             config: config.clone(),
             backend,
             mcp_manager: std::sync::Arc::new(RwLock::new(None)),
+            project_mcp: std::sync::Arc::new(Default::default()),
             github: std::sync::Arc::new(RwLock::new(crate::github::GithubState::new(
                 worktrees_dir.join("github_accounts.json"),
             ))),

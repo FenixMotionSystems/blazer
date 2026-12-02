@@ -746,6 +746,13 @@ impl McpConnectionManager {
         self.switches().is_mcp_enabled(name)
     }
 
+    /// Replaces where the servers are said to come from. A reload of the
+    /// cascade can bring a project's server in, and the single list has to say
+    /// so.
+    pub fn set_origins(&self, origins: HashMap<String, McpOrigin>) {
+        *lock(&self.inner.origins) = origins;
+    }
+
     /// Where this server's configuration came from; this machine's when
     /// nobody said otherwise.
     pub fn origin_of(&self, name: &str) -> McpOrigin {
