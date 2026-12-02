@@ -115,6 +115,8 @@ export function formatSize(bytes: number): string {
 export function buildAssetRows(
   files: AssetFile[],
   projects: ProjectAssetSummary[],
+  /** What an untitled chat is called, in the language the screen speaks. */
+  untitled: string,
   sort: AssetSort = 'recent',
   chats: ChatAssetGroup[] = [],
 ): AssetRow[] {
@@ -147,7 +149,7 @@ export function buildAssetRows(
         (chat): AssetRow => ({
           type: 'chat',
           key: `chat:${chat.sessionId}`,
-          name: chatRowName(chat),
+          name: chatRowName(chat, untitled),
           sizeBytes: chat.sizeBytes ?? 0,
           at: chat.newestAt ?? '',
           chat,
@@ -162,8 +164,10 @@ export function buildAssetRows(
 }
 
 /** The name of a chat row. A conversation with no title still needs one to
- *  click, and the empty string would leave a blank row. */
-export function chatRowName(group: ChatAssetGroup, untitled = 'Sin título'): string {
+ *  click, and the empty string would leave a blank row. `untitled` comes from
+ *  the screen's own copy (`assetUntitled`), so the row speaks the app's
+ *  language instead of the Spanish one it used to fall back to. */
+export function chatRowName(group: ChatAssetGroup, untitled: string): string {
   return group.title.trim() || untitled;
 }
 

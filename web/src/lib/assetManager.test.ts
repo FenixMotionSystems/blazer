@@ -11,6 +11,11 @@ import {
   type ProjectAssetSummary,
   type ChatAssetGroup,
 } from './assetManager';
+import { copyFor } from './i18n';
+
+/** The words the panel hands the list, one per language. */
+const untitledEs = copyFor('es').assetUntitled;
+const untitledEn = copyFor('en').assetUntitled;
 
 function file(over: Partial<AssetFile> = {}): AssetFile {
   return {
@@ -57,6 +62,7 @@ describe('buildAssetRows', () => {
     const rows = buildAssetRows(
       [file({ id: 'old', createdAt: '2026-08-01T00:00:00Z' })],
       [project({ newestAt: '2026-08-04T23:00:00Z' })],
+      untitledEs,
     );
     expect(rows[0].type).toBe('project');
     expect(rows[1].type).toBe('file');
@@ -66,6 +72,7 @@ describe('buildAssetRows', () => {
     const rows = buildAssetRows(
       [file({ id: 'small', sizeBytes: 10 })],
       [project({ sizeBytes: 900_000 })],
+      untitledEs,
       'largest',
     );
     expect(rows[0].name).toBe('hypercar');
@@ -76,12 +83,17 @@ describe('buildAssetRows', () => {
     const rows = buildAssetRows(
       [file({ createdAt: '2026-01-01T00:00:00Z' })],
       [project({ newestAt: null })],
+      untitledEs,
     );
     expect(rows[0].type).toBe('file');
   });
 
   test('a file with no original name still has something to click', () => {
-    const rows = buildAssetRows([file({ originalName: '', storedName: 'f1-x.bin' })], []);
+    const rows = buildAssetRows(
+      [file({ originalName: '', storedName: 'f1-x.bin' })],
+      [],
+      untitledEs,
+    );
     expect(rows[0].name).toBe('f1-x.bin');
   });
 });
@@ -156,6 +168,7 @@ describe('chats without a project', () => {
     const rows = buildAssetRows(
       [file({ id: 'old', createdAt: '2026-08-01T00:00:00Z' })],
       [project({ newestAt: '2026-08-02T00:00:00Z' })],
+      untitledEs,
       'recent',
       [chat({ newestAt: '2026-08-05T00:00:00Z' })],
     );
@@ -164,17 +177,24 @@ describe('chats without a project', () => {
     expect(rows[1].type).toBe('project');
   });
 
-  test('an untitled chat still has a name to click', () => {
-    expect(chatRowName(chat({ title: '   ' }))).toBe('Sin título');
+  test('an untitled chat is named in the language the app speaks', () => {
+    // The row used to say «Sin título» in English too: the parameter that
+    // carries the translated word had a Spanish default and nobody passed it.
+    const blank = chat({ title: '   ' });
+    expect(chatRowName(blank, untitledEs)).toBe('Sin título');
+    expect(chatRowName(blank, untitledEn)).toBe('Untitled');
+    // And through the list the panel actually builds, in English.
+    const rows = buildAssetRows([], [], untitledEn, 'recent', [blank]);
+    expect(rows[0].name).toBe('Untitled');
   });
 
   test('a chat with nothing inside is not a row', () => {
-    const rows = buildAssetRows([], [], 'recent', [chat({ items: [] })]);
+    const rows = buildAssetRows([], [], untitledEs, 'recent', [chat({ items: [] })]);
     expect(rows).toEqual([]);
   });
 
   test('each item keeps its origin so the row can say who made it', () => {
-    const rows = buildAssetRows([], [], 'recent', [chat()]);
+    const rows = buildAssetRows([], [], untitledEs, 'recent', [chat()]);
     const row = rows[0];
     if (row.type !== 'chat') throw new Error('not a chat row');
     expect(row.chat.items.map((item) => item.origin)).toEqual(['user', 'model']);
