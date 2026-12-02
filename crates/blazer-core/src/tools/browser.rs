@@ -599,6 +599,39 @@ mod tests {
         assert!(message.contains("no se ejecuta automáticamente"));
     }
 
+    /// The install hint is what a person reads when the browser will not run,
+    /// and the one link that helps points into this repository. A source check,
+    /// like the others in `agent/mod.rs`: the link is a string in this file and
+    /// there is nothing else to observe. It catches the two ways it rots —
+    /// the owner left behind by the move, and a guide that was renamed.
+    #[test]
+    fn every_guide_link_in_the_install_hints_points_into_this_repo() {
+        let source = include_str!("browser.rs");
+        let link =
+            regex::Regex::new(r#"https://github\.com/([^/\s]+)/([^/\s]+)/blob/([^/\s]+)/([^\s"\\]+)"#)
+                .unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut seen = 0;
+        for caps in link.captures_iter(source) {
+            seen += 1;
+            let (owner, repo, branch, path) = (&caps[1], &caps[2], &caps[3], &caps[4]);
+            assert_eq!(
+                owner, "FenixMotionSystems",
+                "the project moved: the link still names {owner}, whose fork will not follow"
+            );
+            assert_eq!(repo, "blazer");
+            assert_eq!(branch, "main", "the link has to name the branch it lives on");
+            assert!(
+                root.join(path).is_file(),
+                "the guide the hint links to is gone: {path}"
+            );
+        }
+        assert!(
+            seen >= 2,
+            "both install hints tell the person where to read"
+        );
+    }
+
     #[test]
     fn cdp_does_not_require_a_webdriver_binary() {
         let browser = DetectedBrowser {
