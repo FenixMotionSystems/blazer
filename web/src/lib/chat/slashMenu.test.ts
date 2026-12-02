@@ -84,9 +84,11 @@ describe('slashMenuItems', () => {
 	});
 
 	test('typing an alias, or its shortcut, still finds the order it reaches', () => {
-		for (const typed of ['/clear', '/c', '/n']) {
-			expect(slashMenuItems(typed, 'es').map((entry) => entry.name)).toEqual(['/new']);
-		}
+		// `/c` is the shortcut of `/clear` (which is `/new` here) AND the start
+		// of `/cost`, so the menu offers both, each with its own row.
+		expect(slashMenuItems('/clear', 'es').map((entry) => entry.name)).toEqual(['/new']);
+		expect(slashMenuItems('/c', 'es').map((entry) => entry.name)).toEqual(['/cost', '/new']);
+		expect(slashMenuItems('/n', 'es').map((entry) => entry.name)).toEqual(['/new']);
 	});
 });
 
@@ -116,6 +118,7 @@ describe('applySlashPick', () => {
 	test('every order in the list is one commands.ts runs', () => {
 		const known = new Set([
 			'/help', '/model', '/effort', '/provider', '/server', '/direct', '/clear', '/new',
+			'/status', '/cost',
 		]);
 		for (const entry of SLASH_COMMANDS) expect(known.has(entry.name)).toBe(true);
 	});

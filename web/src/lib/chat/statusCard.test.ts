@@ -1,0 +1,117 @@
+import { describe, expect, test } from 'bun:test';
+import { costCard, fetchSessionStatus, statusCard } from './statusCard';
+import type { SessionCost } from '$lib/sessionCost';
+
+/** A fetch that answers one body, and remembers what it was asked. */
+function answering(body: unknown, init: { status?: number } = {}) {
+  const seen: string[] = [];
+  const doFetch = async (input: string) => {
+    seen.push(input);
+    return new Response(JSON.stringify(body), { status: init.status ?? 200 });
+  };
+  return { seen, doFetch };
+}
+
+const STATUS = {
+  mode: 'chat',
+  messages: 12,
+  usedTokens: 12_345,
+  real: true,
+  estimatedTokens: 12_345,
+  maxContextTokens: 200_000,
+  autoCompactAtTokens: 180_000,
+  lastInputTokens: 12_345,
+};
+
+describe('fetchSessionStatus', () => {
+  test('asks for the session status with the pair the next turn will use', async () => {
+    const { seen, doFetch } = answering(STATUS);
+    const status = await fetchSessionStatus('http://localhost:8090', 's1', { providerId: 'primalabs', model: 'mimo-v2.6-pro' }, doFetch);
+    expect(status).toEqual(STATUS);
+    expect(seen[0]).toBe('http://localhost:8090/api/sessions/s1/status?provider_id=primalabs&model=mimo-v2.6-pro');
+  });
+
+  test('a server that does not answer is null, not an exception', async () => {
+    const status = await fetchSessionStatus('http://localhost:8090', 's1', { providerId: null, model: null }, async () => {
+      throw new Error('offline');
+    });
+    expect(status).toBeNull();
+  });
+
+  test('an error status is null too, and the card says nothing was read', async () => {
+    const { doFetch } = answering({ error: 'no' }, { status: 500 });
+    expect(await fetchSessionStatus('http://x', 's1', { providerId: null, model: null }, doFetch)).toBeNull();
+  });
+});
+
+describe('statusCard', () => {
+  test('names the pair, the context and the mode, in Spanish', () => {
+    const card = statusCard(STATUS, { providerId: 'primalabs', model: 'mimo-v2.6-pro' }, 'es');
+    const labels = card.rows.map((row) => row.label);
+    expect(labels).toEqual(['Proveedor', 'Modelo', 'Contexto', 'Mensajes', 'Modo']);
+    const context = card.rows.find((row) => row.label === 'Contexto')!.value;
+    // Used, the window it is a share of, and that share.
+    expect(context).toContain('12k');
+    expect(context).toContain('200k');
+    expect(context).toContain('6 %');
+    // The provider counted it, so the card is not guessing.
+    expect(card.note ?? '').not.toContain('estimado');
+  });
+
+  test('says when the figure is an estimate instead of a count', () => {
+    const card = statusCard({ ...STATUS, real: false, lastInputTokens: null }, { providerId: null, model: null }, 'es');
+    expect(card.note ?? '').toContain('Estimado');
+  });
+
+  test('a session nobody could measure still answers, and says why', () => {
+    const card = statusCard(null, { providerId: 'primalabs', model: 'mimo-v2.6-pro' }, 'es');
+    expect(card.rows.map((row) => row.label)).toEqual(['Proveedor', 'Modelo']);
+    expect(card.note).toContain('No se pudo leer');
+  });
+
+  test('the same card in English', () => {
+    const card = statusCard(STATUS, { providerId: 'primalabs', model: 'mimo-v2.6-pro' }, 'en');
+    expect(card.rows.map((row) => row.label)).toEqual(['Provider', 'Model', 'Context', 'Messages', 'Mode']);
+    expect(card.rows[0].value).toBe('primalabs');
+  });
+});
+
+describe('costCard', () => {
+  const counted: SessionCost = {
+    enabled: true,
+    calls: 12,
+    costUsd: 0.0432,
+    unpricedCalls: 0,
+    inputTokens: 120_000,
+    outputTokens: 8_000,
+    cachedTokens: 40_000,
+  };
+
+  test('the session spend, as the ledger books it', () => {
+    const card = costCard(counted, 'es');
+    const rows = Object.fromEntries(card.rows.map((row) => [row.label, row.value]));
+    expect(rows['Llamadas']).toBe('12');
+    expect(rows['Gasto']).toBe('$0.04');
+    expect(rows['Tokens']).toContain('120k');
+    expect(rows['Tokens']).toContain('40k');
+    expect(card.note ?? '').not.toContain('sin precio');
+  });
+
+  test('a figure with calls nobody priced says the total is higher', () => {
+    const card = costCard({ ...counted, unpricedCalls: 2, costUsd: 0.02 }, 'en');
+    expect(card.note ?? '').toContain('2');
+    expect(card.note ?? '').toContain('higher');
+  });
+
+  test('no ledger, no figures: the card says so instead of showing $0.00', () => {
+    const card = costCard({ enabled: false }, 'es');
+    expect(card.rows).toEqual([]);
+    expect(card.note).toContain('libro de gastos');
+  });
+
+  test('a chat that has spent nothing says nothing was recorded', () => {
+    const card = costCard({ enabled: true, calls: 0 }, 'es');
+    expect(card.rows).toEqual([]);
+    expect(card.note).toContain('No hay');
+  });
+});

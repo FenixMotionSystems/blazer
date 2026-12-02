@@ -239,6 +239,24 @@ export interface ChatMessage {
   /** `role: 'system'` only: the slash command the user typed that this note
    *  answers. Shown above the answer, so the note says what produced it. */
   command?: string;
+  /** `role: 'system'` only: a picture a command drew (`/status`, `/cost`).
+   *  A card, not a paragraph: two labels in a row are read at a glance, the
+   *  same two as prose are read twice. Never persisted and never sent. */
+  card?: CommandCard;
+}
+
+/** A row of a command card: what is being said, and its figure. */
+export interface CommandCardRow {
+  label: string;
+  value: string;
+}
+
+/** What `/status` and `/cost` draw. `note` says where the figures come from —
+ *  or why there are none. */
+export interface CommandCard {
+  kind: 'status' | 'cost';
+  rows: CommandCardRow[];
+  note?: string;
 }
 
 export interface ChatSession {

@@ -23,7 +23,9 @@ export function formatSessionCost(cost: SessionCost | null): string {
   return (cost.unpricedCalls ?? 0) > 0 ? `${amount}+` : amount;
 }
 
-function tokens(n: number | undefined): string {
+/** A token count as the surfaces print it: `900`, `12k`, `1.2M`. Exported so
+ *  `/status` and the cost card print the same figure the header does. */
+export function formatTokenCount(n: number | undefined): string {
   const v = n ?? 0;
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
   if (v >= 1_000) return `${Math.round(v / 1_000)}k`;
@@ -35,10 +37,33 @@ export function describeSessionCost(cost: SessionCost | null): string {
   if (!cost?.enabled || !cost.calls) return '';
   const parts = [
     `Gasto de esta conversación: ${cost.calls} llamada${cost.calls === 1 ? '' : 's'}`,
-    `${tokens(cost.inputTokens)} de entrada (${tokens(cost.cachedTokens)} en caché) · ${tokens(cost.outputTokens)} de salida`,
+    `${formatTokenCount(cost.inputTokens)} de entrada (${formatTokenCount(cost.cachedTokens)} en caché) · ${formatTokenCount(cost.outputTokens)} de salida`,
   ];
   if ((cost.unpricedCalls ?? 0) > 0) {
     parts.push(`${cost.unpricedCalls} sin precio conocido: el total real es algo mayor`);
   }
   return parts.join('\n');
+}
+
+/**
+ * `GET /api/ledger/session/{id}`: the session's row of the ledger, asked by
+ * whoever needs the figures now (`/cost` in the chat, and the header through
+ * `stores/sessionCost`). `null` when the server does not answer, which is not
+ * the same as a session that spent nothing: the card says nothing was read.
+ */
+export async function fetchSessionCost(
+  baseUrl: string,
+  id: string,
+  doFetch: (input: string, init: RequestInit) => Promise<Response>,
+): Promise<SessionCost | null> {
+  if (!id.trim()) return null;
+  try {
+    const res = await doFetch(`${baseUrl}/api/ledger/session/${encodeURIComponent(id)}`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as SessionCost;
+  } catch {
+    return null;
+  }
 }

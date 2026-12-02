@@ -278,7 +278,30 @@
 </script>
 
 {#each messages as msg (msg.id)}
-  {#if msg.role === 'system' && msg.command}
+  {#if msg.role === 'system' && msg.card}
+    <!-- A card a command drew (`/status`, `/cost`). Same block as an answer,
+         but the figures are rows: a label and its value are read at a glance,
+         and a wall of "Proveedor: …" sentences is not. -->
+    <div class="msg-wrap command" data-msg-id={msg.id}>
+      <div class="msg-ava cmd" aria-hidden="true">/</div>
+      <div class="msg-body">
+        <div class="msg-meta">{copy.commandLabel} · {msg.timestamp || ''}</div>
+        <div class="cmd-card">
+          <div class="cmd-line"><span class="cmd-prompt" aria-hidden="true">›</span><code>{msg.command}</code></div>
+          {#if msg.card.rows.length}
+            <dl class="card-rows">
+              {#each msg.card.rows as row}
+                <div class="card-row"><dt>{row.label}</dt><dd>{row.value}</dd></div>
+              {/each}
+            </dl>
+          {/if}
+          {#if msg.card.note}
+            <div class="card-note">{msg.card.note}</div>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {:else if msg.role === 'system' && msg.command}
     <!-- The answer to a slash command. It sits in the conversation's own
          column (same wrapper as a message, so it lines up in both answer
          styles and on a phone) but is drawn as a small console block: the
@@ -898,6 +921,22 @@
   color: var(--text); white-space: nowrap;
 }
 .note-desc { color: var(--text-2); }
+/* A command's card (`/status`, `/cost`): one row per figure. The label column
+   is as wide as the longest label, so the values line up and are compared
+   without reading the words again. */
+.card-rows {
+  display: grid; grid-template-columns: max-content 1fr;
+  column-gap: 16px; row-gap: 5px; align-items: baseline;
+  margin: 0; padding: 9px 12px;
+  font-size: 13px; line-height: 1.5;
+}
+.card-row { display: contents; }
+.card-rows dt { color: var(--text-3); }
+.card-rows dd { margin: 0; color: var(--text); font-family: var(--font-mono); overflow-wrap: anywhere; }
+.card-note {
+  padding: 0 12px 9px;
+  font-size: 12px; line-height: 1.45; color: var(--text-3);
+}
 @media (max-width: 640px) {
   .system-note-wrap { padding: 4px 12px; }
   .system-note { grid-template-columns: 1fr; }

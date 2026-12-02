@@ -735,6 +735,159 @@ pub async fn rename_session_handler(
 }
 
 // ---------------------------------------------------------------------------
+// GET /api/sessions/:id/status  (`/status` of the web chat)
+// ---------------------------------------------------------------------------
+//
+// What the chat's status card shows: the mode the session runs in, how much
+// context it holds, and where compaction would fire. Read-only: it measures and
+// writes nothing, and it calls no model.
+
+use blazer_core::context_metrics::{compute_context_window_metrics, AUTO_PCT};
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct StatusQuery {
+    /// The pair the next turn will be sent with. Its model is what fixes the
+    /// window the figures are a share of; absent, the active route answers.
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// The session's picture, as `/status` draws it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionStatus {
+    /// The mode the session was created in, when its transcript says.
+    pub mode: Option<String>,
+    /// Messages of the conversation, from the last compaction on.
+    pub messages: usize,
+    /// What the card shows as "context used": the provider's own count of the
+    /// last call when there is one, the estimate over the transcript otherwise.
+    pub used_tokens: usize,
+    /// true = the provider counted it, false = estimated here.
+    pub real: bool,
+    pub estimated_tokens: usize,
+    pub max_context_tokens: usize,
+    pub auto_compact_at_tokens: usize,
+    pub last_input_tokens: Option<u64>,
+}
+
+/// [`SessionStatus`] from a transcript. Pure, and the only place the card's
+/// arithmetic lives: the figures come from `compute_context_window_metrics`, the
+/// same function the TUI's header and `/status` read, so the two surfaces cannot
+/// disagree about what "context used" means.
+pub(crate) fn status_report_from_entries(
+    entries: &[blazer_core::SessionEntry],
+    max_context_tokens: usize,
+) -> SessionStatus {
+    use blazer_core::SessionEntry;
+
+    let mode = entries.iter().rev().find_map(|entry| match entry {
+        SessionEntry::SessionMeta { mode, .. } => mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        _ => None,
+    });
+    // Only what the model still sees: the last compaction's summary stands in
+    // for everything above it.
+    let start = blazer_core::session::last_compaction_index(entries).unwrap_or(0);
+    let messages = entries[start..]
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                SessionEntry::User { .. } | SessionEntry::Assistant { .. }
+            )
+        })
+        .count();
+    let last_input_tokens = entries.iter().rev().find_map(|entry| match entry {
+        SessionEntry::LlmCallUsage { input_tokens, .. } => Some(*input_tokens),
+        _ => None,
+    });
+    let metrics = compute_context_window_metrics(
+        entries,
+        max_context_tokens,
+        None,
+        None,
+        AUTO_PCT,
+        last_input_tokens.map(|tokens| tokens as usize),
+    );
+    SessionStatus {
+        mode,
+        messages,
+        used_tokens: last_input_tokens
+            .map(|tokens| tokens as usize)
+            .unwrap_or(metrics.estimated_context_tokens),
+        real: last_input_tokens.is_some(),
+        estimated_tokens: metrics.estimated_context_tokens,
+        max_context_tokens: metrics.max_context_tokens,
+        auto_compact_at_tokens: metrics.auto_compact_threshold_tokens,
+        last_input_tokens,
+    }
+}
+
+pub async fn session_status_handler(
+    State(state): State<Arc<crate::AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<StatusQuery>,
+) -> impl IntoResponse {
+    if !is_safe_session_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid session id" })),
+        )
+            .into_response();
+    }
+    // The window belongs to the model the next turn goes with. A pair that does
+    // not resolve is measured against the active route: a card with the wrong
+    // window is worse than no card, and a card with none is worse than both.
+    let max_context_tokens = match state
+        .backend
+        .provider_handle_for_request(query.provider_id.as_deref(), query.model.as_deref())
+        .await
+    {
+        Ok(handle) => handle.config.context_size_for_active_model() as usize,
+        Err(error) => {
+            warn!(
+                session = %id,
+                %error,
+                "status asked for a pair that did not resolve; measuring against the active route"
+            );
+            match state.backend.active_provider_handle().await {
+                Ok(handle) => handle.config.context_size_for_active_model() as usize,
+                Err(_) => blazer_core::compaction::CompactionConfig::default().max_context_tokens,
+            }
+        }
+    };
+    let path = blazer_core::session::session_file_path(&sessions_dir(&state.config), &id);
+    if !path.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "session not found" })),
+        )
+            .into_response();
+    }
+    let entries = match blazer_core::session::load_entries_from_path(&path) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": error.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    (
+        StatusCode::OK,
+        Json(status_report_from_entries(&entries, max_context_tokens)),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
 // Archive helpers
 // ---------------------------------------------------------------------------
 
@@ -1238,5 +1391,146 @@ mod archive_tests {
             !session_dir(&dir, "s4").exists(),
             "and the browser could throw the copy out"
         );
+    }
+}
+
+/// `/status` in the web chat: what a session holds right now.
+///
+/// It measures and it changes nothing — no model is called, nothing is
+/// written. The numbers come from the same function every other surface
+/// derives them from (`compute_context_window_metrics`), so the card cannot
+/// disagree with the TUI's `<status>` about what "context used" means.
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use blazer_core::session::now_ts;
+    use blazer_core::SessionEntry;
+
+    fn start(id: &str) -> SessionEntry {
+        SessionEntry::SessionStart {
+            session_id: id.to_string(),
+            project_dir: None,
+            ts: now_ts(),
+        }
+    }
+
+    fn meta_mode(mode: &str) -> SessionEntry {
+        SessionEntry::SessionMeta {
+            title: None,
+            preview: None,
+            mode: Some(mode.to_string()),
+            ephemeral: None,
+            title_locked: None,
+            model: None,
+            provider_id: None,
+            ts: now_ts(),
+        }
+    }
+
+    fn user(text: &str) -> SessionEntry {
+        SessionEntry::User {
+            content: text.to_string(),
+            ts: now_ts(),
+            kind: None,
+        }
+    }
+
+    fn assistant(text: &str) -> SessionEntry {
+        SessionEntry::Assistant {
+            content: text.to_string(),
+            thinking: None,
+            ts: now_ts(),
+            input_tokens: None,
+            output_tokens: None,
+            model: None,
+            provider: None,
+            kind: None,
+        }
+    }
+
+    fn usage(input: u64) -> SessionEntry {
+        SessionEntry::LlmCallUsage {
+            input_tokens: input,
+            output_tokens: 10,
+            cached_input_tokens: None,
+            cache_write_input_tokens: None,
+            ts: now_ts(),
+        }
+    }
+
+    fn compaction(part: u32, summary: &str) -> SessionEntry {
+        SessionEntry::Compaction {
+            summary: summary.to_string(),
+            part,
+            ts: now_ts(),
+            rung: None,
+            trigger: None,
+            report: None,
+            replay_history: None,
+        }
+    }
+
+    #[test]
+    fn a_session_nobody_counted_yet_is_estimated_and_says_so() {
+        let entries = vec![
+            start("s1"),
+            meta_mode("chat"),
+            user("hola"),
+            assistant("qué tal"),
+        ];
+        let status = status_report_from_entries(&entries, 200_000);
+        assert_eq!(status.mode.as_deref(), Some("chat"));
+        assert_eq!(status.messages, 2);
+        assert!(!status.real, "no provider has counted this session yet");
+        assert!(status.used_tokens > 0, "the estimate is still a number");
+        assert_eq!(status.used_tokens, status.estimated_tokens);
+        assert_eq!(status.max_context_tokens, 200_000);
+        assert_eq!(status.auto_compact_at_tokens, 180_000);
+        assert_eq!(status.last_input_tokens, None);
+    }
+
+    #[test]
+    fn the_providers_count_of_the_last_call_wins_over_the_estimate() {
+        let entries = vec![
+            start("s1"),
+            meta_mode("chat"),
+            user("hola"),
+            assistant("qué tal"),
+            usage(1_234),
+        ];
+        let status = status_report_from_entries(&entries, 200_000);
+        assert!(status.real, "the provider counted it");
+        assert_eq!(status.used_tokens, 1_234);
+        assert_eq!(status.last_input_tokens, Some(1_234));
+    }
+
+    #[test]
+    fn a_compacted_session_counts_from_the_summary_on() {
+        let long = "x".repeat(8_000);
+        let entries = vec![
+            start("s1"),
+            meta_mode("chat"),
+            user(&long),
+            assistant(&long),
+            compaction(1, "lo hablado hasta aquí"),
+            user("y luego"),
+            assistant("vale"),
+        ];
+        let status = status_report_from_entries(&entries, 200_000);
+        assert_eq!(
+            status.messages, 2,
+            "only what follows the marker is still the conversation"
+        );
+        assert!(
+            status.estimated_tokens < 1_000,
+            "the summarised turns no longer count: {}",
+            status.estimated_tokens
+        );
+    }
+
+    #[test]
+    fn a_session_that_never_named_a_mode_says_none() {
+        let entries = vec![start("s1"), user("hola")];
+        assert_eq!(status_report_from_entries(&entries, 200_000).mode, None);
     }
 }

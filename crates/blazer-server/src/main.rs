@@ -136,6 +136,7 @@ use session_manager::{AgentHandle, SessionManager};
 use sessions::{
     archive_session_handler, delete_session_handler, export_session_handler,
     import_session_handler, list_sessions_handler, rename_session_handler,
+    session_status_handler,
 };
 use util::*;
 
@@ -1727,6 +1728,12 @@ async fn main() -> Result<()> {
             post(remote::take_session_handler),
         )
         .route("/api/sessions/{id}", delete(delete_session_handler))
+        // What the chat's `/status` card shows: the session's context, its mode
+        // and where compaction fires. Measured, never written.
+        .route(
+            "/api/sessions/{id}/status",
+            get(session_status_handler),
+        )
         // D6 — out of the list, every file still there; `{"archived": false}`
         // brings it back. `?archived=1` lists the archived ones.
         .route(
