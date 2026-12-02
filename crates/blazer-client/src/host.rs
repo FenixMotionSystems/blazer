@@ -64,6 +64,77 @@ pub fn provider_limits_from_str(raw: &str) -> BTreeMap<String, usize> {
         })
         .collect()
 }
+
+/// What asking a local provider how many requests it serves at once came back
+/// with. llama.cpp answers it in `/props` (`total_slots`, its `--parallel`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalSlots {
+    /// It said how many: this is the ceiling its agents run under.
+    Slots(usize),
+    /// It answered, but not with a `total_slots` a ceiling can be built from.
+    Silent(String),
+    /// Nothing answered at its `/props`.
+    Unreachable(String),
+    /// Not a local endpoint: this host does not ask cloud providers.
+    Remote,
+    /// The machine set this provider's ceiling by hand. The probe is not the
+    /// boss, so it did not even ask.
+    SetByHand(usize),
+}
+
+impl LocalSlots {
+    /// The line this answer leaves in the daemon's registry (`host.log`), when
+    /// it deserves one. A ceiling that was read is not news; a local provider
+    /// whose slots could not be read is, because the machine is then running
+    /// with the limit it used to have: none.
+    pub fn notice(&self, provider: &str) -> Option<String> {
+        match self {
+            Self::Silent(why) => Some(format!(
+                "anfitrión: el proveedor local «{provider}» contestó a /props {why}; sus agentes corren sin tope"
+            )),
+            Self::Unreachable(why) => Some(format!(
+                "anfitrión: el proveedor local «{provider}» no contestó a /props ({why}); sus agentes corren sin tope"
+            )),
+            Self::Slots(_) | Self::Remote | Self::SetByHand(_) => None,
+        }
+    }
+}
+
+/// Ask a local provider what `/props` knows about its slots.
+///
+/// Only a local endpoint is asked: a cloud provider has no `/props`, and
+/// guessing one from its answer would be inventing a ceiling. A short timeout
+/// because this happens before an agent starts; llama.cpp answers at once when
+/// it is up.
+async fn probe_local_slots(base_url: &str) -> LocalSlots {
+    if !blazer_common::stream_guard::endpoint_is_local(base_url) {
+        return LocalSlots::Remote;
+    }
+    let url = blazer_common::reasoning::props_url_for_base(base_url);
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return LocalSlots::Unreachable(error.to_string()),
+    };
+    let body = match client.get(&url).send().await {
+        Ok(response) if response.status().is_success() => match response.text().await {
+            Ok(body) => body,
+            Err(error) => return LocalSlots::Unreachable(error.to_string()),
+        },
+        Ok(response) => {
+            return LocalSlots::Silent(format!("con HTTP {}", response.status().as_u16()))
+        }
+        Err(error) => return LocalSlots::Unreachable(error.to_string()),
+    };
+    match blazer_common::reasoning::props_total_slots(&body) {
+        Some(slots) => LocalSlots::Slots(slots),
+        None => LocalSlots::Silent("sin total_slots".into()),
+    }
+}
+
 const TRACE_LIMIT: usize = 5_000;
 /// How many trace lines a record keeps for `show` after a restart. The file is
 /// rewritten on every state change, so it holds the tail, not the whole run:
@@ -1359,6 +1430,10 @@ pub struct HostState {
     /// Turns running right now, by provider id. Only the providers with a
     /// ceiling get an entry; the rest are not counted at all.
     provider_live: HashMap<String, usize>,
+    /// What each local provider said about its own slots, by provider id: the
+    /// probe is asked once and the answer is kept, so a daemon that started
+    /// twenty agents asked its llama.cpp once.
+    slot_answers: BTreeMap<String, LocalSlots>,
     broadcast: broadcast::Sender<HostEvent>,
     /// The id of the last stop this host announced on the desktop, by agent.
     /// Reading a stop again (a late `watch`, a repeated `agent_wait`) replays
@@ -1572,6 +1647,7 @@ impl Host {
                 max_concurrent: max_concurrent.max(1),
                 provider_limits: BTreeMap::new(),
                 provider_live: HashMap::new(),
+                slot_answers: BTreeMap::new(),
                 broadcast,
                 noticed_stops: HashMap::new(),
             })),
@@ -1671,6 +1747,45 @@ impl Host {
             .collect();
         self.lock().provider_limits = limits;
         self
+    }
+
+    /// Learn a local provider's ceiling from its own `/props`, unless the
+    /// machine already set one by hand: the environment (and, later, the
+    /// file) is the boss, never the probe.
+    ///
+    /// One question per provider per daemon. A llama.cpp that is down must not
+    /// cost every start its five seconds, and its answer cannot improve by
+    /// asking again while the daemon lives.
+    pub async fn learn_local_ceiling(&self, provider: &str, base_url: &str) -> LocalSlots {
+        if let Some(limit) = self.lock().provider_limits.get(provider).copied() {
+            return LocalSlots::SetByHand(limit);
+        }
+        if let Some(answer) = self.lock().slot_answers.get(provider).cloned() {
+            return answer;
+        }
+        let answer = probe_local_slots(base_url).await;
+        {
+            let mut state = self.lock();
+            state
+                .slot_answers
+                .insert(provider.to_string(), answer.clone());
+            if let LocalSlots::Slots(slots) = answer {
+                // Nobody set a ceiling while the probe was in the air, and
+                // nobody sets one behind this line: the start path is the only
+                // writer after construction.
+                state
+                    .provider_limits
+                    .entry(provider.to_string())
+                    .or_insert(slots);
+            }
+        }
+        // Only the first answer is news: the cache above keeps a llama.cpp
+        // that never said its slots from putting a line in host.log on every
+        // start.
+        if let Some(notice) = answer.notice(provider) {
+            eprintln!("{notice}");
+        }
+        answer
     }
 
     /// Take one of this provider's slots for the turn.
@@ -1903,8 +2018,35 @@ impl Host {
     }
 
     /// Start an agent with a provider chosen from the host configuration.
+    ///
+    /// Tests only: the daemon never takes this door, because a local
+    /// provider's slots have to be read first and that is async
+    /// (`start_discovering`).
+    #[cfg(test)]
     pub fn start(self: &Arc<Self>, spec: LaunchSpec) -> Result<(String, String, bool)> {
         let resolved = resolved_provider(&spec)?;
+        self.start_with_provider(spec, resolved)
+    }
+
+    /// The daemon's start path: a local provider first says how many requests
+    /// it serves at once, and the agent starts under that ceiling. Nothing is
+    /// asked of a cloud provider, of a server-mode relay, or of a provider the
+    /// machine already capped by hand.
+    async fn start_discovering(
+        self: &Arc<Self>,
+        spec: LaunchSpec,
+        resolved: ResolvedProvider,
+    ) -> Result<(String, String, bool)> {
+        if resolved.connection == "direct" {
+            if let Some(base_url) = resolved
+                .catalog
+                .get(&resolved.provider_id)
+                .map(|config| config.base_url.clone())
+            {
+                self.learn_local_ceiling(&resolved.provider_id, &base_url)
+                    .await;
+            }
+        }
         self.start_with_provider(spec, resolved)
     }
 
@@ -2147,6 +2289,43 @@ impl Host {
                 server_auth_token: None,
             },
         )
+    }
+
+    /// Tests: like `start_with_test_provider`, with the provider also living at
+    /// `base_url`, so the local slot discovery has a `/props` to ask. The tests
+    /// answer it themselves; a real llama.cpp is never touched.
+    pub async fn start_with_test_provider_at(
+        self: &Arc<Self>,
+        spec: LaunchSpec,
+        provider: Arc<dyn LlmProvider>,
+        provider_id: impl Into<String>,
+        model: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Result<(String, String, bool)> {
+        let provider_id = provider_id.into();
+        let mut catalog = HashMap::new();
+        catalog.insert(
+            provider_id.clone(),
+            ProviderConfig {
+                base_url: base_url.into(),
+                ..ProviderConfig::default()
+            },
+        );
+        self.start_discovering(
+            spec,
+            ResolvedProvider {
+                provider,
+                provider_id,
+                model: model.into(),
+                catalog,
+                tool_mode: None,
+                context_window: None,
+                connection: "direct".into(),
+                server_tool_base_url: None,
+                server_auth_token: None,
+            },
+        )
+        .await
     }
 
     /// Tests: give a recovered agent a provider double so `send` can resume
@@ -5347,7 +5526,13 @@ async fn handle_connection(
             // A start the host refuses — a bad origin, a folder that is not
             // there — is answered, not dropped: a closed connection left the
             // reason nowhere the person could read it.
-            let started = LaunchSpec::from_request(&request).and_then(|spec| host.start(spec));
+            let started = match LaunchSpec::from_request(&request) {
+                Ok(spec) => match resolved_provider(&spec) {
+                    Ok(resolved) => host.start_discovering(spec, resolved).await,
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
             match started {
                 Ok((name, session_id, queued)) => {
                     write_json(
@@ -8847,6 +9032,230 @@ mod tests {
         for name in [&first, &second] {
             let _ = host.stop(name);
         }
+    }
+
+    /// A fake llama.cpp for the slot probe: it answers every request with the
+    /// `/props` body it was given and records the path it was asked for. Never
+    /// a real server — the tests do not touch aura's llama.cpp.
+    struct FakeProps {
+        url: String,
+        asked: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl FakeProps {
+        fn serving(body: &'static str) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let asked: Arc<StdMutex<Vec<String>>> = Arc::default();
+            let recorded = Arc::clone(&asked);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut head = [0u8; 4096];
+                    let read = stream.read(&mut head).unwrap_or(0);
+                    let line = String::from_utf8_lossy(&head[..read])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    recorded.lock().unwrap().push(line);
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            Self { url, asked }
+        }
+
+        /// A URL nobody listens on: the port was taken and given back.
+        fn closed() -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            drop(listener);
+            url
+        }
+
+        fn url(&self) -> String {
+            self.url.clone()
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.lock().unwrap().len()
+        }
+
+        fn paths(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    /// 21-11: 30 agents against a four-slot llama.cpp, 26 at once. The ceiling
+    /// was only what the machine typed by hand, and a local server already says
+    /// its own number: `/props` → `total_slots`. The fifth agent waits, and the
+    /// server is asked once, not once per agent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_local_slots_of_a_four_slot_provider_are_its_ceiling_and_the_fifth_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let props = FakeProps::serving(r#"{"chat_template":"{{ enable_thinking }}","total_slots":4}"#);
+        let host = Arc::new(
+            Host::new(10)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime")),
+        );
+        let provider = Arc::new(BlockingProvider::new());
+        let mut names = Vec::new();
+        for index in 0..5 {
+            let (name, _, queued) = host
+                .start_with_test_provider_at(
+                    spec(dir.path(), &format!("tarea {index}")),
+                    provider.clone(),
+                    "local",
+                    "m",
+                    props.url(),
+                )
+                .await
+                .unwrap();
+            if index < 4 {
+                assert!(!queued, "agent {index} has one of the four slots");
+            } else {
+                assert!(
+                    queued,
+                    "the fifth agent waits in the queue: four slots, not five"
+                );
+            }
+            names.push(name);
+        }
+        assert_eq!(
+            props.asked(),
+            1,
+            "one /props per provider, not one per agent: {:?}",
+            props.paths()
+        );
+        assert_eq!(
+            props.paths(),
+            vec!["GET /props HTTP/1.1".to_string()],
+            "the probe asks the server root, not /v1/props"
+        );
+        provider.release();
+        for name in &names {
+            let _ = host.stop(name);
+        }
+    }
+
+    /// What the machine puts by hand is the boss: the env var (and, in lote 30's
+    /// second task, `[agent_limits]`) leaves `/props` with nothing to ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ceiling_put_by_hand_beats_the_local_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let props = FakeProps::serving(r#"{"total_slots":4}"#);
+        let host = Arc::new(
+            Host::new(10)
+                .with_provider_limits(BTreeMap::from([("local".to_string(), 2usize)]))
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime")),
+        );
+        let learned = host.learn_local_ceiling("local", &props.url()).await;
+        assert_eq!(learned, LocalSlots::SetByHand(2));
+        assert_eq!(
+            host.lock().provider_limits.get("local"),
+            Some(&2),
+            "the hand-made ceiling is still the one in force"
+        );
+        assert_eq!(props.asked(), 0, "nothing to ask when the machine spoke");
+
+        let provider = Arc::new(BlockingProvider::new());
+        let mut names = Vec::new();
+        for index in 0..3 {
+            let (name, _, queued) = host
+                .start_with_test_provider_at(
+                    spec(dir.path(), &format!("tarea {index}")),
+                    provider.clone(),
+                    "local",
+                    "m",
+                    props.url(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                queued,
+                index == 2,
+                "with two slots the third agent is the one that waits"
+            );
+            names.push(name);
+        }
+        provider.release();
+        for name in &names {
+            let _ = host.stop(name);
+        }
+    }
+
+    /// A local provider that does not say how many slots it has leaves the host
+    /// exactly as it was — no ceiling — and says so once in the registry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_provider_without_slots_gets_no_ceiling_and_a_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(
+            Host::new(10)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime")),
+        );
+
+        // It answers, but without `total_slots` (a single-slot build reports no
+        // count, and `n_ctx` is not how many requests it takes).
+        let quiet = FakeProps::serving(r#"{"default_generation_settings":{"n_ctx":8192}}"#);
+        let answer = host.learn_local_ceiling("local", &quiet.url()).await;
+        assert!(
+            matches!(answer, LocalSlots::Silent(_)),
+            "a body without total_slots is not a ceiling: {answer:?}"
+        );
+        assert!(
+            host.lock().provider_limits.is_empty(),
+            "nothing was learned, so nothing is capped"
+        );
+        let line = answer.notice("local").expect("the registry gets a line");
+        assert!(
+            line.contains("local") && line.contains("total_slots") && line.contains("/props"),
+            "the line says who and why: {line}"
+        );
+        assert_eq!(line.lines().count(), 1, "one line in the registry: {line}");
+
+        // And when nobody answers at all.
+        let answer = host
+            .learn_local_ceiling("otro", &FakeProps::closed())
+            .await;
+        assert!(
+            matches!(answer, LocalSlots::Unreachable(_)),
+            "a dead /props is not a ceiling: {answer:?}"
+        );
+        assert!(
+            host.lock().provider_limits.is_empty(),
+            "an unreachable /props leaves the host as it was"
+        );
+        let line = answer.notice("otro").expect("the registry gets a line");
+        assert!(
+            line.contains("otro") && line.contains("/props"),
+            "the line says who and why: {line}"
+        );
+        assert_eq!(line.lines().count(), 1, "one line in the registry: {line}");
+    }
+
+    /// A cloud provider's `/props` is nobody's business here, and it is never
+    /// asked. Nor is a provider the machine capped by hand.
+    #[tokio::test]
+    async fn only_a_local_provider_with_no_ceiling_is_asked_for_its_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(
+            Host::new(3)
+                .with_sessions_root(dir.path().join("sessions"))
+                .with_mailbox_root(dir.path().join("swarm-runtime")),
+        );
+        let answer = host
+            .learn_local_ceiling("mistral", "https://api.mistral.ai/v1")
+            .await;
+        assert_eq!(answer, LocalSlots::Remote);
+        assert!(answer.notice("mistral").is_none(), "a remote endpoint is not news");
+        assert!(host.lock().provider_limits.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
