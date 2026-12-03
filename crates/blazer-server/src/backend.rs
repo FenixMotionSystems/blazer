@@ -8536,7 +8536,16 @@ pub(crate) mod tests {
                             .then(|| line["authorization:".len()..].trim().to_string())
                     })
                     .unwrap_or_default();
-                recorded.lock().unwrap().push(authorization);
+                recorded.lock().unwrap().push(format!(
+                    "{} {authorization}",
+                    asked
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                ));
                 let response = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -8653,13 +8662,32 @@ pub(crate) mod tests {
             .expect("a provider that is not the subscription is untouched");
         upstream.abort();
 
-        // The list, and the price book that rides along with it: two requests,
-        // both on this provider's key.
+        // The list, the price book that rides along with it, and — since lot
+        // 69 — one `/props` ask for the reasoning caps the snapshot paints.
         let headers = seen.lock().unwrap().clone();
         assert!(!headers.is_empty(), "the provider was asked: {headers:?}");
+        for header in &headers {
+            let (path, authorization) = header.split_once(' ').unwrap_or(("", header));
+            if path.ends_with("/props") {
+                // llama.cpp ignores the header: a key here would be news.
+                assert!(
+                    authorization.is_empty(),
+                    "the caps probe carries no key: {header}"
+                );
+            } else {
+                assert_eq!(
+                    authorization, "Bearer sk-local",
+                    "every other request uses this provider's key: {header}"
+                );
+            }
+        }
         assert!(
-            headers.iter().all(|header| header == "Bearer sk-local"),
-            "the subscription's dead token is not this provider's business: {headers:?}"
+            headers
+                .iter()
+                .filter(|header| !header.starts_with("/props"))
+                .count()
+                >= 2,
+            "the list and the price book were asked: {headers:?}"
         );
 
         let _ = std::fs::remove_file(providers_path);
