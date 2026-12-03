@@ -40,9 +40,10 @@ pub(super) enum SelectorOutcome {
     /// without losing the filter or the cursor. The picker was opened with what
     /// was cached, so this is the second half of that answer (03-12).
     ServerModelPickerRefreshed {
-        /// `None` when the refresh failed: the picker is open with the list it
-        /// already showed, so there is nothing to fix and nothing to say.
-        state: Option<ServerBackendStateView>,
+        /// The provider's list, as the server has it now. A refresh that FAILED
+        /// does not arrive here: it settles as a `Settled` that says so while
+        /// the picker keeps the list it opened with.
+        state: ServerBackendStateView,
         provider_id: String,
     },
     /// `/models` against a direct endpoint: open the picker with its models,
@@ -181,9 +182,6 @@ impl App {
                 self.push_system_message(message);
             }
             SelectorOutcome::ServerModelPickerRefreshed { state, provider_id } => {
-                let Some(state) = state else {
-                    return;
-                };
                 self.update_server_backend_cache(state.clone());
                 let models = state
                     .providers
