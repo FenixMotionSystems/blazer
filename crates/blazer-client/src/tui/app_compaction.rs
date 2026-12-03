@@ -259,6 +259,11 @@ impl App {
                     system: DIRECT_TITLE_PROMPT.to_string(),
                     messages: vec![LlmChatMessage::text("user", truncate_inline(&message, 500))],
                     session_id,
+                    // Loose work, and it says so: a title that names the
+                    // conversation it belongs to is not the conversation's next
+                    // answer, and a relay must not let one displace the other
+                    // (03-12). Same as the recap's call, a few lines above.
+                    slot_call_kind: blazer_common::llm::CallKind::Aux,
                     ..Default::default()
                 };
                 let cancel = CancellationToken::new();
