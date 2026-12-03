@@ -1702,6 +1702,7 @@ mod a_cut_answer {
             "{events:?}"
         );
     }
+}
 
 /// 03-12: el 429 de la suscripción traía `usage_limit_reached` y el bucle lo
 /// leyó como un límite pasajero. Con el tipo en el texto, la clase ya es la
@@ -1737,4 +1738,72 @@ fn a_spent_subscription_carries_the_hour_of_its_window() {
     // Y ningún otro 429 se toca: un límite de ritmo conserva sus palabras.
     assert!(subscription_reset_marker(429, "slow down", &windows).is_empty());
     assert!(subscription_reset_marker(503, body, &windows).is_empty());
+}
+
+/// Un `blazer-server` de mentira para una sola respuesta HTTP: el estado que
+/// pida la prueba, con las cabeceras que pida y el cuerpo que pida. Devuelve la
+/// URL base.
+async fn spawn_http_reply(status: u16, headers: &[(&str, &str)], body: &str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let status = status.to_string();
+    let mut head = format!(
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let response = format!("{head}{body}");
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 8192];
+        let _ = socket.read(&mut buf).await;
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.shutdown().await;
+    });
+    format!("http://{addr}")
+}
+
+/// 03-12: la ventana que se acaba de gastar la cuenta la misma respuesta que la
+/// rechaza, en sus cabeceras. Antes de mirar el estado, para que el 429 no se
+/// lleve por delante el único dato que dice cuánto queda.
+#[tokio::test]
+async fn a_429_that_says_the_window_is_full_paints_it_before_the_refusal() {
+    let body = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":3600}}"#;
+    let url = spawn_http_reply(
+        429,
+        &[
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-window-minutes", "300"),
+        ],
+        body,
+    )
+    .await;
+    let mut rx = OpenAiResponsesClient::new(config(&url))
+        .stream_completion(chat_input(), CancellationToken::new());
+    let mut events = Vec::new();
+    while let Some(event) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the client hung")
+    {
+        let terminal = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+        events.push(event);
+        if terminal {
+            break;
+        }
+    }
+    let windows = events
+        .iter()
+        .find_map(|event| match event {
+            StreamEvent::Usage(windows) => Some(windows.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the refusal carries the window: {events:?}"));
+    assert_eq!(windows[0].used_percent, 100.0, "{windows:?}");
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Error { .. })),
+        "and the refusal still ends the turn: {events:?}"
+    );
 }
