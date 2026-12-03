@@ -20,14 +20,18 @@
 
 use crate::tui::app_tools::ToolsModal;
 use crate::tui::modals::{AppModal, HelpModal, ModelPickerModal, PickerTarget};
-use crate::tui::paste::ClipboardImage;
+use crate::tui::paste::Clipboard;
 use crate::tui::App;
 
 /// A clipboard with nothing on it, which is what an image-only clipboard looks
 /// like to a terminal that swallowed the paste.
 struct NoImage;
 
-impl ClipboardImage for NoImage {
+impl Clipboard for NoImage {
+    fn text(&mut self) -> Option<String> {
+        None
+    }
+
     fn image(&mut self) -> Result<String, String> {
         Err("no image".to_string())
     }

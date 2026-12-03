@@ -44,6 +44,9 @@ points at them: this tree is what is published.
 
 ## Reference
 
+- `terminal-keyboard-support.md` — what Shift+Enter, Ctrl+V, Ctrl+Shift+V, Alt+V,
+  text paste and image paste do in kitty, WezTerm, Windows Terminal, conhost,
+  VS Code, Warp, GNOME Terminal/VTE, Alacritty, iTerm2 and Ghostty
 - `contributions-welcome.md` — ideas we would welcome as contributions but do not plan to build
 
 - `audit-2026-06-17.md` — security audit record

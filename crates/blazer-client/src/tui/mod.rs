@@ -29,7 +29,18 @@ mod commands;
 pub(crate) mod rehome;
 pub(crate) mod desktop_notice;
 mod input_trace;
+mod keymap;
 mod run_loop;
+mod terminal;
+
+/// Whether the kitty keyboard enhancement flags should be pushed at startup.
+///
+/// `probe` is crossterm's own answer to `CSI ? u`. The terminal profile can
+/// refuse it where the protocol is known to break the terminal (xterm.js in a
+/// WSL shell loses dead keys), and `BLAZER_KEYBOARD_PROTOCOL` overrides both.
+pub(crate) fn should_enable_keyboard_enhancement(probe: bool) -> bool {
+    terminal::TerminalProfile::detect().should_enable_keyboard_enhancement(probe)
+}
 mod panic_guard;
 mod session_handler;
 #[cfg(test)]
@@ -541,6 +552,14 @@ pub struct App {
     /// Whether the terminal window/pane currently has OS focus.
     /// Set via crossterm FocusGained/FocusLost events.
     terminal_focused: bool,
+    /// Which terminal this process runs in, detected once at startup. What
+    /// its chords can deliver decides what the TUI says when a paste brings
+    /// nothing: a terminal that keeps Ctrl+V needs a different way out than
+    /// an empty clipboard.
+    terminal_profile: terminal::TerminalProfile,
+    /// The "this terminal keeps Ctrl+V" notice is worth saying once, not on
+    /// every paste that arrives empty.
+    image_paste_hint_shown: bool,
     /// System notices waiting for the run loop to show them between frames
     /// (only queued while the window is not in front: `desktop_notice`).
     pending_desktop_notices: Vec<desktop_notice::QueuedNotice>,
@@ -1010,6 +1029,8 @@ impl Default for App {
             brand_badge_clicks: vec![],
             brand_badge_rect: None,
             terminal_focused: true,
+            terminal_profile: terminal::TerminalProfile::default(),
+            image_paste_hint_shown: false,
             pending_desktop_notices: Vec::new(),
             published_desktop_notices: Vec::new(),
             desktop_notifier: desktop_notice::system_notifier(),
