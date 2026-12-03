@@ -2011,11 +2011,9 @@ where
                                         } else if app.mention_popup_selected.is_some() {
                                             app.mention_popup_selected = None;
                                         } else if app.command_menu_selected.is_some() {
-                                            app.command_menu_selected = None;
-                                            if let Some(s) = app.active_session_mut() {
-                                                s.input.clear();
-                                                s.input_cursor = 0;
-                                            }
+                                            // Esc closes the menu. The line
+                                            // stays, arguments included.
+                                            app.close_command_menu();
                                         } else if app.mode_menu_selected.is_some() {
                                             app.mode_menu_selected = None;
                                         } else if app
