@@ -1072,10 +1072,13 @@ fn non_empty_owned(value: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Replay an append-only transcript into the session's current pair. Each
-/// field takes its last non-empty value: a title or mode line written after
-/// the pair carries neither and must not erase it.
-pub fn session_model_pair_from_entries(entries: &[SessionEntry]) -> SessionModelPair {
+/// The pair the session's own metadata records. Each field takes its last
+/// non-empty value: a title or mode line written after the pair carries
+/// neither and must not erase it.
+///
+/// Only `SessionMeta` lines: this is what `/model` (and the first turn, see
+/// `AgentBuilder`) writes, as opposed to what an answer happens to say.
+pub fn session_meta_pair_from_entries(entries: &[SessionEntry]) -> SessionModelPair {
     let mut pair = SessionModelPair::default();
     for entry in entries {
         if let SessionEntry::SessionMeta {
@@ -1090,6 +1093,39 @@ pub fn session_model_pair_from_entries(entries: &[SessionEntry]) -> SessionModel
             if let Some(value) = non_empty_owned(provider_id.as_deref()) {
                 pair.provider_id = Some(value);
             }
+        }
+    }
+    pair
+}
+
+/// Replay an append-only transcript into the session's current pair.
+///
+/// The metadata wins (`/model` is a decision). What it does not say is filled
+/// from the **last answer**, newest first, one half at a time: a session made
+/// before the pair was written to `session_meta` still says in every row which
+/// model wrote it, and reopening it on the installation default instead
+/// (03-12: two ChatGPT sessions came back on inkling-2-mini) is the one answer
+/// that is certainly wrong.
+pub fn session_model_pair_from_entries(entries: &[SessionEntry]) -> SessionModelPair {
+    let mut pair = session_meta_pair_from_entries(entries);
+    if pair.model.is_some() && pair.provider_id.is_some() {
+        return pair;
+    }
+    for entry in entries.iter().rev() {
+        let SessionEntry::Assistant {
+            model, provider, ..
+        } = entry
+        else {
+            continue;
+        };
+        if pair.model.is_none() {
+            pair.model = non_empty_owned(model.as_deref());
+        }
+        if pair.provider_id.is_none() {
+            pair.provider_id = non_empty_owned(provider.as_deref());
+        }
+        if pair.model.is_some() && pair.provider_id.is_some() {
+            break;
         }
     }
     pair
@@ -5013,6 +5049,68 @@ mod session_model_pair_tests {
         assert_eq!(session.name, "Título");
         assert_eq!(session.preview.as_deref(), Some("un preview"));
         assert_eq!(session.mode, "plan");
+    }
+
+    /// 03-12: dos sesiones hechas con ChatGPT se reabrieron con Inkling («Esta
+    /// sesión no guardaba modelo; se usará inkling-2-mini»). Su `session_meta`
+    /// no llevaba la pareja, pero cada respuesta dice con qué modelo se
+    /// escribió: la última manda antes que el modelo por defecto.
+    #[test]
+    fn a_session_without_a_pair_keeps_the_model_of_its_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw_entries(
+            dir.path(),
+            "chatgpt-session",
+            &[
+                r#"{"type":"session_meta","title":"Plan de inferencia","ts":"2026-12-02T17:07:50Z"}"#,
+                r#"{"type":"assistant","content":"hola","model":"gpt-6.1-terra","provider":"chatgpt","ts":"2026-12-02T17:08:00Z"}"#,
+                r#"{"type":"assistant","content":"y esto","model":"gpt-6.2-sol","provider":"chatgpt","ts":"2026-12-02T17:09:00Z"}"#,
+            ],
+        );
+
+        let pair = load_session_model_pair_in_dir(dir.path(), "chatgpt-session");
+        assert_eq!(pair.model.as_deref(), Some("gpt-6.2-sol"), "the last answer");
+        assert_eq!(pair.provider_id.as_deref(), Some("chatgpt"));
+    }
+
+    /// La pareja que la persona eligió con `/model` manda: es una decisión, y
+    /// una respuesta posterior no la reescribe.
+    #[test]
+    fn the_pair_the_person_picked_outranks_the_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw_entries(
+            dir.path(),
+            "chosen",
+            &[
+                r#"{"type":"session_meta","model":"gpt-6.2-sol","provider_id":"chatgpt","ts":"2026-12-02T17:07:50Z"}"#,
+                r#"{"type":"assistant","content":"hola","model":"gpt-6.2-sol","provider":"local","ts":"2026-12-02T17:08:00Z"}"#,
+            ],
+        );
+
+        let pair = load_session_model_pair_in_dir(dir.path(), "chosen");
+        assert_eq!(pair.provider_id.as_deref(), Some("chatgpt"), "the person's choice");
+    }
+
+    /// Media pareja se completa con la respuesta, y solo con la mitad que falta.
+    #[test]
+    fn a_half_pair_is_completed_by_the_answer_that_named_both() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw_entries(
+            dir.path(),
+            "half",
+            &[
+                r#"{"type":"session_meta","model":"gpt-6.2-sol","ts":"2026-12-02T17:07:50Z"}"#,
+                r#"{"type":"assistant","content":"hola","model":"otro-modelo","provider":"chatgpt","ts":"2026-12-02T17:08:00Z"}"#,
+            ],
+        );
+
+        let pair = load_session_model_pair_in_dir(dir.path(), "half");
+        assert_eq!(pair.model.as_deref(), Some("gpt-6.2-sol"), "the model was recorded");
+        assert_eq!(
+            pair.provider_id.as_deref(),
+            Some("chatgpt"),
+            "the provider comes from the answer"
+        );
     }
 
     #[test]

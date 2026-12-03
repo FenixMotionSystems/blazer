@@ -862,6 +862,21 @@ impl AgentBuilder {
         };
         session.migrate_legacy_swarm_injections()?;
         let entries = session.load()?;
+        // The pair this turn is being built with, on disk from the first turn.
+        //
+        // `/model` writes it the moment it is picked. A session that stayed on
+        // the installation default — or inherited the pair of the conversation
+        // it was born from — left no trace at all, and reopening it fell back to
+        // the default ("Esta sesión no guardaba modelo; se usará inkling-2-mini",
+        // 03-12). Only when the session's own metadata says nothing: a later
+        // answer must not rewrite a pair the person chose.
+        if !is_subagent {
+            if let (Some(model), Some(provider)) = (model_name.as_deref(), provider_id.as_deref()) {
+                if crate::session::session_meta_pair_from_entries(&entries).is_empty() {
+                    let _ = session.append_model_pair(provider, model);
+                }
+            }
+        }
         let mut history = Vec::new();
         // Contracts this session has already read. Not part of the
         // conversation — a fact about the session that outlives the `Agent`,
@@ -2855,6 +2870,57 @@ mod tests {
             assistant.thinking.as_deref(),
             Some("check the build graph first"),
             "the reasoning was written to disk and must come back with the turn"
+        );
+    }
+
+    /// 03-12: la pareja solo se guardaba con `/model`. Una sesión que se quedó
+    /// con el modelo por defecto —o que lo heredó de otra— no dejaba rastro, y
+    /// al reabrirla volvía a la instalación en vez de a sí misma. El primer
+    /// turno la escribe, que es cuando el agente ya sabe con qué va a hablar.
+    #[test]
+    fn the_first_turn_writes_the_pair_the_session_is_on() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "first-turn-pair";
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let _agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .model_name("gpt-6.2-sol".into())
+            .provider_id("chatgpt".into())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id.to_string())
+            .workspace_dir(dir.path().to_path_buf())
+            .build(event_tx)
+            .expect("agent builds");
+
+        let pair = crate::session::load_session_model_pair_in_dir(dir.path(), session_id);
+        assert_eq!(pair.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(pair.provider_id.as_deref(), Some("chatgpt"));
+
+        // Y una sesión que ya lo decía no recibe otra línea en cada turno.
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let _agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .model_name("gpt-6.2-sol".into())
+            .provider_id("chatgpt".into())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id.to_string())
+            .workspace_dir(dir.path().to_path_buf())
+            .build(event_tx)
+            .expect("agent rebuilds");
+        let raw = std::fs::read_to_string(
+            dir.path()
+                .join(session_id)
+                .join("conversation.jsonl"),
+        )
+        .expect("the transcript is there");
+        assert_eq!(
+            raw.matches("\"provider_id\":\"chatgpt\"").count(),
+            1,
+            "the pair is written once, not on every turn:\n{raw}"
         );
     }
 
