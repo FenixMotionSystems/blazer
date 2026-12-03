@@ -288,6 +288,25 @@ mod tests {
         );
     }
 
+    // The double-Esc hint sits in the status bar for half a second, in
+    // whatever language the interface is in. The exit warning right above it
+    // already speaks both; this line is the one that explains the key that
+    // no longer eats the message.
+    #[test]
+    fn the_double_escape_hint_speaks_both_languages() {
+        for lang in [lang_es(), lang_en()] {
+            let msg = t_simple(&lang, "esc-again-to-clear");
+            assert!(
+                !msg.starts_with("{missing"),
+                "esc-again-to-clear missing for {lang:?}: {msg}"
+            );
+        }
+        assert_ne!(
+            t_simple(&lang_es(), "esc-again-to-clear"),
+            t_simple(&lang_en(), "esc-again-to-clear")
+        );
+    }
+
     // The four orders whose argument is a closed list borrow `/effort`'s
     // selector, and every word in it is new: the frame, the value in force and
     // each option's meaning. Missing one of these in either language shows the

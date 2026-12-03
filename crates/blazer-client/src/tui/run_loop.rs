@@ -1903,6 +1903,12 @@ where
                                     }
                                 }
                                 (KeyCode::Esc, _) => {
+                                    // Every Esc press spends the arm of the
+                                    // double-Esc clean, whatever Esc means this
+                                    // time: closing a menu must not leave the
+                                    // next press one step away from eating the
+                                    // message (see `App::esc_on_a_draft`).
+                                    let esc_doubled = app.take_esc_clear_arm();
                                     // Writing «Otra respuesta» in the normal
                                     // box: Esc goes back to the options and
                                     // keeps the text for the next time. It
@@ -2044,18 +2050,16 @@ where
                                                     "⏸ Swarm pausado — {n} miembro(s) reutilizable(s)."
                                                 )),
                                                 Some(_) => {}
-                                                None => {
-                                                    if let Some(s) = app.active_session_mut() {
-                                                        s.input.clear();
-                                                        s.input_cursor = 0;
-                                                    }
-                                                }
+                                                // Nothing written, nothing to
+                                                // clean.
+                                                None => {}
                                             }
                                         } else {
-                                            if let Some(s) = app.active_session_mut() {
-                                                s.input.clear();
-                                                s.input_cursor = 0;
-                                            }
+                                            // Esc never eats what is written:
+                                            // one press arms, a second one
+                                            // inside the window cleans it and
+                                            // leaves an undo behind.
+                                            app.esc_on_a_draft(esc_doubled);
                                         }
                                     }
                                 }

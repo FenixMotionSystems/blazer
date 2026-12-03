@@ -624,6 +624,10 @@ pub struct App {
 
     // Exit confirmation: set on first Ctrl+C, exit on second within 2 s
     exit_prompt_until: Option<Instant>,
+    /// "A second Esc cleans the composer" is armed until this instant. Set by
+    /// an Esc that had nothing else to do on a written message; see
+    /// `App::esc_on_a_draft`.
+    esc_clear_armed_until: Option<Instant>,
     /// Who owns the keyboard while an approval or ask_user prompt is on
     /// screen — see `prompt_guard`.
     prompt_guard: prompt_guard::PromptGuard,
@@ -1013,6 +1017,7 @@ impl Default for App {
             file_index_root: None,
             server_ws_tx: None,
             exit_prompt_until: None,
+            esc_clear_armed_until: None,
             prompt_guard: Default::default(),
             cached_model_label: std::cell::RefCell::new(None),
             server_model_tool_modes: std::cell::RefCell::new(std::collections::HashMap::new()),

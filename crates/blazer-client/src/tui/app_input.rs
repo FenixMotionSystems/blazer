@@ -1,6 +1,13 @@
 use super::*;
 use crate::tui::messages::line_for_cursor;
 
+/// How long two consecutive Escs still count as a double press.
+///
+/// Short on purpose. Esc is also "close this menu", "drop this toast" and
+/// "stop the turn", so the window only has to be long enough for a deliberate
+/// double tap — the same 500 ms Vibe uses for its own double Esc.
+const DOUBLE_ESC_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
 impl App {
     pub(super) fn clear_selection(&mut self) {
         self.selection_anchor = None;
@@ -188,6 +195,52 @@ impl App {
         true
     }
 
+    /// Clear the "a second Esc cleans the composer" arm and say whether it was
+    /// live.
+    ///
+    /// Called once per Esc press, whatever Esc then means: any other meaning
+    /// of the key breaks the double press instead of leaving it armed for the
+    /// next unrelated press.
+    pub(super) fn take_esc_clear_arm(&mut self) -> bool {
+        self.esc_clear_armed_until
+            .take()
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    /// Whether the status bar should say a second Esc will clean the message.
+    pub(super) fn esc_clear_is_armed(&self) -> bool {
+        self.esc_clear_armed_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+            && self
+                .active_session()
+                .map_or(false, |s| !s.input.trim().is_empty())
+    }
+
+    /// Esc on a message that is being written.
+    ///
+    /// Esc never eats the draft. It means a lot of things on this screen — it
+    /// closes menus, kills a toast, cancels a turn — and when none of those
+    /// apply it used to wipe the half-written message on the spot, with no
+    /// undo. Two consecutive presses inside [`DOUBLE_ESC_WINDOW`] clean the
+    /// composer, and that clean goes on the undo stack (`Ctrl+Z` brings it
+    /// back), the same way a paste or a delete does.
+    ///
+    /// Returns whether the composer was cleaned.
+    pub(super) fn esc_on_a_draft(&mut self, doubled: bool) -> bool {
+        if !doubled {
+            self.esc_clear_armed_until = Some(std::time::Instant::now() + DOUBLE_ESC_WINDOW);
+            return false;
+        }
+        self.push_undo();
+        if let Some(s) = self.active_session_mut() {
+            s.input.clear();
+            s.input_cursor = 0;
+        }
+        self.clear_input_selection();
+        self.refresh_command_menu();
+        true
+    }
+
     /// Whether this Up came from holding the key rather than pressing it.
     ///
     /// Two signals, because neither is enough alone. Kitty's keyboard protocol
@@ -362,6 +415,64 @@ mod tests {
         session.input_cursor = cursor;
         session.input_available_width = width;
         app
+    }
+
+    #[test]
+    fn escape_keeps_what_is_written() {
+        // Reported 03-12: Esc wiped a half-written message, with no undo. It
+        // has nine meanings on this screen; erasing the text was the ninth.
+        let mut app = app_with_input("arregla el bug de la cola", 26, 80);
+        assert!(!app.esc_on_a_draft(false), "a first Esc only arms");
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "arregla el bug de la cola",
+            "Esc must never eat the draft"
+        );
+        assert_eq!(app.active_session().unwrap().input_cursor, 26);
+    }
+
+    #[test]
+    fn a_second_escape_cleans_it_and_undo_brings_it_back() {
+        let mut app = app_with_input("arregla el bug de la cola", 26, 80);
+        app.esc_on_a_draft(false);
+        assert!(app.esc_on_a_draft(true), "the double Esc cleans");
+        assert!(app.active_session().unwrap().input.is_empty());
+        assert_eq!(app.active_session().unwrap().input_cursor, 0);
+        app.undo_input();
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "arregla el bug de la cola",
+            "cleaning goes on the undo stack"
+        );
+    }
+
+    #[test]
+    fn a_slow_second_escape_does_not_clean() {
+        let mut app = app_with_input("no me borres", 11, 80);
+        app.esc_clear_armed_until =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!app.take_esc_clear_arm(), "the window has passed");
+        assert!(!app.esc_clear_is_armed());
+    }
+
+    #[test]
+    fn every_other_escape_disarms_the_clean() {
+        // Esc closing a menu must not leave the next press one away from
+        // eating the message.
+        let mut app = app_with_input("con argumentos", 14, 80);
+        app.esc_on_a_draft(false);
+        assert!(app.esc_clear_is_armed());
+        assert!(app.take_esc_clear_arm());
+        assert!(!app.esc_clear_is_armed(), "taking the arm spends it");
+        assert_eq!(app.active_session().unwrap().input, "con argumentos");
+    }
+
+    #[test]
+    fn an_empty_message_has_nothing_to_warn_about() {
+        let mut app = app_with_input("", 0, 80);
+        app.esc_clear_armed_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        assert!(!app.esc_clear_is_armed(), "nothing written, no hint");
     }
 
     #[test]
