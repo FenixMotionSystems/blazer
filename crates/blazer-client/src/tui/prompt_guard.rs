@@ -122,6 +122,20 @@ impl App {
             .map(|question| format!("question:{}", question.question))
     }
 
+    /// One keystroke reached the loop, whatever the input layer made of it.
+    ///
+    /// Called before the key is dispatched or the action is applied: the
+    /// prompt has to see the previous key's time when it decides whether it
+    /// was born mid-sentence. A paste and a line break are keystrokes too —
+    /// they used to leave this clock at the last typed character, so a
+    /// permission that appeared right after a paste was born armed and the
+    /// next Enter approved a tool (review of lot 61, A1).
+    pub(super) fn note_key_for_prompt_guard(&mut self, now: Instant) {
+        let prompt_id = self.pending_prompt_id();
+        self.prompt_guard.observe(prompt_id.as_deref(), now);
+        self.prompt_guard.take_key(now);
+    }
+
     /// The one question every key branch asks: may the prompt act on this key?
     ///
     /// A question being answered in the composer is not the prompt taking the
