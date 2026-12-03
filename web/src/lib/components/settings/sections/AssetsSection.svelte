@@ -25,9 +25,11 @@
   import { copyFor } from '$lib/i18n';
   import { requestLoadSession } from '$lib/stores/ws.svelte';
   import { effectiveServerUrl, serverAssetUrl } from '$lib/stores/connection.svelte';
+  import ArtifactLibrary from '$lib/components/library/ArtifactLibrary.svelte';
+  import { fetchLibrary, library } from '$lib/stores/library.svelte';
+  import type { LibraryChat, LibraryItem } from '$lib/artifactLibrary';
   import {
     assetSessionLabel,
-    buildAssetRows,
     buildScopeAssetRows,
     chatRowName,
     describeDeleteImpact,
@@ -40,7 +42,9 @@
   } from '$lib/assetManager';
 
   let sort = $state<AssetSort>('recent');
-  let pending = $state<{ file: AssetFile; impact: string } | null>(null);
+  let pending = $state<{ id: string; name: string; impact: string; scope: string | null } | null>(
+    null,
+  );
   let busy = $state(false);
   const copy = $derived(copyFor(app.locale));
 
@@ -50,16 +54,6 @@
   const sessionTitles = $derived(
     Object.fromEntries(
       (app.chatSessions ?? []).map((s: { id: string; title: string }) => [s.id, s.title]),
-    ),
-  );
-
-  const rows = $derived(
-    buildAssetRows(
-      settingsData.assetsShared,
-      settingsData.assetsProjects,
-      copy.assetUntitled,
-      sort,
-      settingsData.assetsChats,
     ),
   );
 
@@ -109,15 +103,36 @@
     a.click();
   }
 
-  /** Never delete before showing who else holds the bytes. */
-  async function askToDelete(file: AssetFile) {
+  /** A library item is downloaded from the route its origin belongs to, in the
+   *  chat it lives in: the same URLs the chat's own cards use. */
+  function downloadItem(item: LibraryItem) {
+    const route = item.origin === 'model' ? 'artifacts' : 'files';
+    const a = document.createElement('a');
+    a.href = serverAssetUrl(
+      `${effectiveServerUrl()}/api/${route}/download/${item.sessionId}/${item.id}`,
+    );
+    a.download = item.name;
+    a.click();
+  }
+
+  /** Never delete before showing who else holds the bytes.
+   *
+   *  The scope is the one the file lives in, not the one the screen shows: a
+   *  library row can be deleted from the whole-library view, where there is no
+   *  drill-in to say which pile to look in. */
+  async function askToDelete(id: string, name: string, scope: string | null) {
     try {
-      const references = await fetchAssetReferences(file.id, settingsData.assetsScope);
-      pending = { file, impact: describeDeleteImpact(references, file.id) };
+      const references = await fetchAssetReferences(id, scope);
+      pending = { id, name, impact: describeDeleteImpact(references, id), scope };
     } catch {
       // If the references cannot be read we still offer the delete, but say so
       // rather than implying the consequences are known.
-      pending = { file, impact: 'No se ha podido comprobar qué sesiones lo enlazan.' };
+      pending = {
+        id,
+        name,
+        impact: 'No se ha podido comprobar qué sesiones lo enlazan.',
+        scope,
+      };
     }
   }
 
@@ -125,12 +140,25 @@
     if (!pending) return;
     busy = true;
     try {
-      await deleteAsset(pending.file.id, settingsData.assetsScope);
+      await deleteAsset(pending.id, pending.scope);
       pending = null;
+      await Promise.all([fetchAssets(), fetchLibrary(true)]);
     } finally {
       busy = false;
     }
   }
+
+  /** The row's delete goes through the same confirm the drill-in uses; the
+   *  scope comes from the chat the file lives in. */
+  function deleteFromLibrary(item: LibraryItem, chat: LibraryChat) {
+    void askToDelete(item.id, item.name, chat.project);
+  }
+
+  // The page reads the same listing the `@` picker does, so the two can never
+  // disagree about what exists.
+  $effect(() => {
+    if (!settingsData.assetsScope) void fetchLibrary();
+  });
 </script>
 
 <div class="assets">
@@ -145,23 +173,24 @@
       {/if}
     </nav>
 
-    <div class="sorts">
-      <button class:on={sort === 'recent'} onclick={() => (sort = 'recent')}>Recientes</button>
-      <button class:on={sort === 'largest'} onclick={() => (sort = 'largest')}>Tamaño</button>
-    </div>
+    {#if settingsData.assetsScope}
+      <div class="sorts">
+        <button class:on={sort === 'recent'} onclick={() => (sort = 'recent')}>Recientes</button>
+        <button class:on={sort === 'largest'} onclick={() => (sort = 'largest')}>Tamaño</button>
+      </div>
+    {/if}
   </div>
 
-  {#if settingsData.assetsError}
-    <p class="error">{settingsData.assetsError}</p>
-  {:else if settingsData.assetsLoading}
-    <p class="muted">Cargando…</p>
-  {:else}
-    {@const shown = settingsData.assetsScope ? scopeRows : rows}
-    {#if shown.length === 0}
+  {#if settingsData.assetsScope}
+    {#if settingsData.assetsError}
+      <p class="error">{settingsData.assetsError}</p>
+    {:else if settingsData.assetsLoading}
+      <p class="muted">Cargando…</p>
+    {:else if scopeRows.length === 0}
       <p class="muted">Nada guardado todavía.</p>
     {:else}
       <ul class="list">
-        {#each shown as row (row.key)}
+        {#each scopeRows as row (row.key)}
           <li class="row" class:group={row.type === 'project' || row.type === 'chat'}>
             {#if row.type === 'project'}
               <button class="main" onclick={() => fetchProjectAssets(row.summary.slug)}>
@@ -212,9 +241,47 @@
                 </span>
                 <span class="size">{formatSize(row.sizeBytes)}</span>
                 <span class="when">{shortDate(row.at)}</span>
-                <button class="del" onclick={() => askToDelete(row.file)}>Borrar</button>
+                <button
+                  class="del"
+                  onclick={() => askToDelete(row.file.id, row.file.originalName || row.file.id, settingsData.assetsScope)}
+                >Borrar</button>
               </div>
             {/if}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  {:else}
+    <!-- The whole library, organized like the @ picker: the person's files in
+         one tab and the agent's in the other, each conversation a group that
+         folds, with its header stuck to the top while its files scroll. One
+         component for the two places, so they cannot drift apart. -->
+    <p class="hint">{copy.libraryIntro}</p>
+    {#if library.error}
+      <p class="error">{library.error}</p>
+    {/if}
+    <ArtifactLibrary
+      chats={library.chats}
+      mode="page"
+      loading={library.loading && library.chats.length === 0}
+      ondownload={downloadItem}
+      ondelete={deleteFromLibrary}
+    />
+    {#if settingsData.assetsProjects.length > 0}
+      <h4 class="section-title">{copy.libraryProjects}</h4>
+      <ul class="list">
+        {#each settingsData.assetsProjects as project (project.slug)}
+          <li class="row group">
+            <button class="main" onclick={() => fetchProjectAssets(project.slug)}>
+              <span class="icon" aria-hidden="true"><Icon name="folder" size={13} /></span>
+              <span class="body">
+                <span class="name">{project.slug}</span>
+                <span class="meta">{describeProject(project)}</span>
+              </span>
+              <span class="size">{formatSize(project.sizeBytes)}</span>
+              <span class="when">{shortDate(project.newestAt ?? '')}</span>
+              <span class="chev" aria-hidden="true">›</span>
+            </button>
           </li>
         {/each}
       </ul>
@@ -223,7 +290,7 @@
 
   {#if pending}
     <div class="confirm">
-      <p class="what">Borrar <strong>{pending.file.originalName || pending.file.id}</strong></p>
+      <p class="what">Borrar <strong>{pending.name}</strong></p>
       <p class="impact">{pending.impact}</p>
       <div class="actions">
         <button class="cancel" onclick={() => (pending = null)} disabled={busy}>Cancelar</button>
@@ -323,6 +390,15 @@
   .actions button:disabled { opacity: 0.6; cursor: default; }
 
   .muted { color: var(--text-3); font-size: 12px; margin: 4px 0; }
+  .hint { color: var(--text-3); font-size: 12px; margin: 0; }
+  .section-title {
+    margin: 12px 0 2px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-3);
+  }
   .error { color: var(--red); font-size: 12px; margin: 4px 0; }
 
   /* Paths and file names have no spaces to break at, so on a phone they set
