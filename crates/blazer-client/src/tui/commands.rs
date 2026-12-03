@@ -2464,6 +2464,31 @@ mod argument_error_tests {
         assert!(!second.trim().is_empty());
         assert_ne!(first, second, "the two states must not read the same");
     }
+
+    /// Review of lot 66 (B1): `/effort on` is the same word the picker offers
+    /// for «Activado», and the order used to refuse it as unknown.
+    #[test]
+    fn effort_on_is_accepted_by_the_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _path = crate::tui::config_paths::test_override::override_client_config_path(
+            dir.path().join("blazer-client.toml"),
+        );
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+
+        app.execute_or_queue_command("/effort on".to_string());
+
+        let text = last_system_message(&app);
+        assert!(
+            !text.contains("desconocido"),
+            "the order takes the word: {text}"
+        );
+        assert_eq!(
+            app.connection_snapshot.reasoning_effort.as_deref(),
+            Some("on"),
+            "{text}"
+        );
+    }
 }
 
 #[cfg(test)]

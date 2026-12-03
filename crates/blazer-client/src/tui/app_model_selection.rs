@@ -106,7 +106,7 @@ impl App {
 
         if matches!(
             normalized.as_str(),
-            "minimal" | "low" | "medium" | "high" | "max" | "none" | "xhigh"
+            "minimal" | "low" | "medium" | "high" | "max" | "none" | "on" | "xhigh"
         ) {
             return Ok(Some(normalized));
         }
@@ -194,6 +194,12 @@ impl App {
         };
 
         let label = effort.as_deref().unwrap_or("auto");
+        // The confirmation reads like the row the person chose: the picker's
+        // word («Muy alto»), not the wire's (`xhigh`) (review of lot 66, B8).
+        let shown = effort
+            .as_deref()
+            .map(|value| self.effort_display_label(value))
+            .unwrap_or_else(|| label.to_string());
         let effort_before = self.current_reasoning_effort_value();
         let next_turn = if self.is_agent_busy() && effort_before != label {
             super::commands::next_turn_note(&self.lang, true)
@@ -257,7 +263,7 @@ impl App {
                     let base = i18n::t(
                         &self.lang,
                         "effort-set-server",
-                        &[("effort", &label), ("path", &path)],
+                        &[("effort", &shown), ("path", &path)],
                     )
                     .to_string();
                     let mut message = if let Some(warn) = provider_warning {
@@ -278,7 +284,7 @@ impl App {
             }) {
                 Ok(path) => {
                     let base =
-                        i18n::t(&self.lang, "effort-set-direct", &[("effort", &label), ("path", &path)])
+                        i18n::t(&self.lang, "effort-set-direct", &[("effort", &shown), ("path", &path)])
                             .to_string();
                     let mut message = if let Some(warn) = provider_warning {
                         format!("{}{}", base, warn)
@@ -392,6 +398,17 @@ impl App {
             rung("xhigh", "effort-label-xhigh", "effort-detail-xhigh"),
             rung("max", "effort-label-max", "effort-detail-max"),
         ]
+    }
+
+    /// The picker's word for a stored effort value, so a confirmation reads
+    /// like the row the person chose («Muy alto») and not like the wire
+    /// (`xhigh`). A value the picker has no row for is shown as it is.
+    pub(super) fn effort_display_label(&self, value: &str) -> String {
+        Self::all_effort_picker_options(&self.lang)
+            .into_iter()
+            .find(|option| option.value.as_deref() == Some(value))
+            .map(|option| option.label)
+            .unwrap_or_else(|| value.to_string())
     }
 
     /// Keeps "Default" plus only the options the given provider/model
@@ -516,13 +533,18 @@ impl App {
             .unwrap_or(0);
         let label = self.effort_picker_provider_label(provider_id);
         let in_force_label = in_force.clone().unwrap_or_else(|| "auto".to_string());
+        // The subtitle names the effort the way the rows below it do.
+        let in_force_shown = in_force
+            .as_deref()
+            .map(|value| self.effort_display_label(value))
+            .unwrap_or_else(|| in_force_label.clone());
         let subtitle = i18n::t(
             &self.lang,
             "effort-picker-pair",
             &[
                 ("provider", &label),
                 ("model", &model),
-                ("effort", &in_force_label),
+                ("effort", &in_force_shown),
             ],
         )
         .to_string();
@@ -1240,6 +1262,109 @@ fn chatgpt_session_app() -> App {
     app.active_session_mut().expect("a session").provider_id = Some("chatgpt".into());
     app.active_session_mut().expect("a session").model = Some("gpt-6.2-sol".into());
     app
+    }
+
+    /// Review of lot 66 (B1): this branch put «Activado» (`on`) in the picker
+    /// and in the error message that lists the possible values, but not in
+    /// `normalize_reasoning_effort_arg`. Choosing the row the picker offered
+    /// answered «Effort 'on' desconocido. Valores posibles: … on …».
+    #[test]
+    fn choosing_on_in_the_picker_turns_reasoning_on() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _path = crate::tui::config_paths::test_override::override_client_config_path(
+            dir.path().join("blazer-client.toml"),
+        );
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [{
+                    "id": "local",
+                    "label": "Local",
+                    "provider": "openai",
+                    "baseUrl": "http://local",
+                    "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini"],
+                    "modelEffortValues": {"inkling-2-mini": ["none", "on"]}
+                }]
+            }))
+            .unwrap(),
+        );
+
+        app.open_effort_picker();
+        let Some(AppModal::EffortPicker(modal)) = app.modal.as_mut() else {
+            panic!("the picker opens in server mode");
+        };
+        let row = modal
+            .options
+            .iter()
+            .position(|option| option.value.as_deref() == Some("on"))
+            .expect("the server announced `on` and the picker offers it");
+        modal.filtered_indices = vec![row];
+        modal.selected = 0;
+        app.confirm_effort_choice();
+
+        let text = app
+            .active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        assert!(
+            !text.contains("desconocido"),
+            "a word the picker offers cannot be unknown: {text}"
+        );
+        assert!(
+            app.connection_snapshot.reasoning_effort.as_deref() == Some("on"),
+            "the choice is saved on this connection: {text}"
+        );
+    }
+
+    /// Review of lot 66 (B8): the picker paints «Muy alto» for `xhigh`, and
+    /// the line that confirms the choice said the raw `xhigh`. One set of
+    /// words on both sides of the same choice.
+    #[test]
+    fn the_confirmation_uses_the_pickers_word() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _path = crate::tui::config_paths::test_override::override_client_config_path(
+            dir.path().join("blazer-client.toml"),
+        );
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+
+        let message = app.set_reasoning_effort_for_current_connection(Some("xhigh"));
+
+        assert!(
+            message.contains("activo: Muy alto"),
+            "the same word the picker paints: {message}"
+        );
+        assert!(
+            !message.contains("activo: xhigh"),
+            "the confirmation is not the wire's word: {message}"
+        );
+    }
+
+    /// And the picker's own subtitle, which names the effort in force.
+    #[test]
+    fn the_picker_subtitle_uses_the_pickers_word() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.reasoning_effort = Some("xhigh".into());
+
+        app.open_effort_picker();
+
+        let Some(AppModal::EffortPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker opens in direct mode");
+        };
+        assert!(
+            modal.subtitle.contains("Muy alto"),
+            "the subtitle and the rows speak the same words: {}",
+            modal.subtitle
+        );
     }
 }
 

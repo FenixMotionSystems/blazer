@@ -1151,6 +1151,34 @@ mod tests {
         );
     }
 
+    /// Review of lot 66 (B1): the Deck's effort order is the third entry for
+    /// `on` — the word the picker offers for «Activado». It went through the
+    /// same validator and was refused as unknown.
+    #[test]
+    fn the_deck_accepts_on_as_an_effort() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _path = crate::tui::config_paths::test_override::override_client_config_path(
+            dir.path().join("blazer-client.toml"),
+        );
+        let (mut app, _parent_rx, _child_rx) = app_with_two_sessions();
+
+        let answer = app.deck_apply_order(DeckOrder::SetModel {
+            session_id: "child".into(),
+            model: None,
+            reasoning_effort: Some("on".into()),
+        });
+
+        assert!(
+            answer.ok,
+            "the Deck takes the word the picker offers: {:?}",
+            answer.message
+        );
+        assert_eq!(
+            app.connection_snapshot.reasoning_effort.as_deref(),
+            Some("on")
+        );
+    }
+
     /// Denying takes the same path and leaves its own line.
     #[test]
     fn a_deny_from_the_deck_rejects_in_the_session_that_asked() {
