@@ -1501,7 +1501,11 @@ impl App {
     }
 
     pub(super) async fn process_next_queued_command(&mut self) {
-        if self.modal.is_some() {
+        // A modal in front holds the orders, and only them: see
+        // `queue_waits_for_the_modal`. It used to hold everything, so a message
+        // left waiting while the agent worked sat in the queue until the person
+        // closed whatever they had opened to read (03-12).
+        if self.queue_waits_for_the_modal() {
             return;
         }
         // Most queued commands wait for AppStatus::Ready because they interact
@@ -1743,6 +1747,119 @@ mod blank_notice_tests {
             .messages
             .iter()
             .any(|message| matches!(message.role, MessageRole::System) && message.content == "hola"));
+    }
+}
+
+#[cfg(test)]
+mod queue_and_the_modal_in_front_tests {
+    use crate::tui::App;
+    use crate::tui::AppStatus;
+    use blazer_core::command_queue::{CommandPriority, QueuedCommand};
+
+    /// A modal that opens without I/O and answers none of the queue's keys.
+    fn with_a_modal_in_front() -> App {
+        let mut app = App::default();
+        app.status = AppStatus::Ready;
+        app.modal = Some(crate::tui::modals::AppModal::ImagePreview(
+            "/tmp/captura.png".into(),
+        ));
+        app
+    }
+
+    /// Reported 03-12: with a modal open the queue did not drain at all, so a
+    /// message left waiting while the agent worked sat there until the person
+    /// closed the modal. A message is not on the modal's tab — it goes to the
+    /// conversation behind it — so it leaves.
+    #[tokio::test]
+    async fn a_message_at_the_head_goes_out_behind_the_modal() {
+        let mut app = with_a_modal_in_front();
+        app.command_queue().push(
+            QueuedCommand::UserTurn {
+                text: "revisa el informe".into(),
+                images: Vec::new(),
+            },
+            CommandPriority::Normal,
+        );
+
+        app.process_next_queued_command().await;
+
+        assert!(
+            app.command_queue().is_empty(),
+            "the message left the queue while the modal stayed open"
+        );
+        assert!(app.modal.is_some(), "the modal is still the one in front");
+        let sent = app
+            .active_session()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.content == "revisa el informe");
+        assert!(sent, "the message reached the conversation behind it");
+    }
+
+    /// An order does wait for the modal: most of them open a modal of their
+    /// own, and one landing on top of the one being read would eat it.
+    #[tokio::test]
+    async fn an_order_waits_for_the_modal_to_close() {
+        let mut app = with_a_modal_in_front();
+        app.lang = crate::tui::i18n::lang_es();
+        app.command_queue().push(
+            QueuedCommand::SlashCommand("/lang en".into()),
+            CommandPriority::Normal,
+        );
+
+        app.process_next_queued_command().await;
+
+        assert_eq!(
+            app.command_queue().len(),
+            1,
+            "the order waited for the modal to close"
+        );
+        assert_eq!(app.lang, crate::tui::i18n::lang_es(), "it did not run");
+
+        app.modal = None;
+        app.process_next_queued_command().await;
+
+        assert!(app.command_queue().is_empty(), "closing it lets it go");
+        assert_eq!(app.lang, crate::tui::i18n::lang_en(), "and it ran");
+    }
+
+    /// The status bar says why nothing left: otherwise «N en cola» over a modal
+    /// reads as a broken queue.
+    #[test]
+    fn the_bar_says_the_order_is_waiting_for_the_modal() {
+        let mut app = with_a_modal_in_front();
+        app.command_queue().push(
+            QueuedCommand::SlashCommand("/lang en".into()),
+            CommandPriority::Normal,
+        );
+        let hint = super::super::chrome::shortcut_text_for_tests(&app);
+        assert!(
+            hint.contains("modal"),
+            "the bar names the reason: {hint:?}"
+        );
+
+        app.modal = None;
+        let hint = super::super::chrome::shortcut_text_for_tests(&app);
+        assert!(
+            !hint.contains("modal"),
+            "with no modal there is nothing to wait for: {hint:?}"
+        );
+    }
+
+    /// The line the bar borrows exists in both languages, or one of them reads
+    /// `{missing: queue-modal-hint}` at the exact moment it has to explain
+    /// itself.
+    #[test]
+    fn the_modal_reason_is_written_in_both_languages() {
+        for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
+            let text = crate::tui::i18n::t_simple(&lang, "queue-modal-hint").to_string();
+            assert!(
+                !text.contains("missing:"),
+                "queue-modal-hint is not translated: {text:?}"
+            );
+            assert!(text.contains("modal"), "it names the modal: {text:?}");
+        }
     }
 }
 
@@ -2477,6 +2594,56 @@ mod queued_message_per_session_tests {
         );
         assert!(coord.input.is_empty(), "nor dropped in its composer");
         assert!(hub.claim_next(&member_id).unwrap().is_none());
+    }
+
+    /// An order keeps its panel too: `/lang` left waiting in the coordinator
+    /// cannot run while the member's panel is on screen, and it runs in the
+    /// coordinator when that panel is back in front.
+    ///
+    /// The audit of 03-12 asked for `push_from` on `QueuedCommand::SlashCommand`
+    /// because the queue was one for the whole app. Lote 56 removed the origin
+    /// with the shared queue (`782d7273`, `c39e7c4a`): what waits in a session's
+    /// queue is that session's, orders included. This is the guard for the
+    /// order half, which lote 56's own tests did not cover.
+    #[tokio::test]
+    async fn a_queued_order_runs_in_the_chat_it_was_typed_in() {
+        let (mut app, _root, _hub, _coordinator_id, _member_id) = coordinator_and_member();
+        app.lang = crate::tui::i18n::lang_es();
+        app.status = AppStatus::Generating;
+        app.active_session_mut().unwrap().is_agent_running = true;
+        app.sessions["coord"].command_queue.push(
+            QueuedCommand::SlashCommand("/lang en".into()),
+            CommandPriority::Normal,
+        );
+        assert_eq!(
+            app.sessions["coord"].command_queue.len(),
+            1,
+            "the order waits in the coordinator's queue"
+        );
+
+        // Alt+W to the idle member while the coordinator keeps working.
+        app.active_session_id = Some("member".into());
+        app.process_next_queued_command().await;
+        assert_eq!(
+            app.lang,
+            crate::tui::i18n::lang_es(),
+            "another panel's order must not run here"
+        );
+        assert_eq!(
+            app.sessions["coord"].command_queue.len(),
+            1,
+            "and it is still waiting where it was typed"
+        );
+
+        app.active_session_id = Some("coord".into());
+        app.status = AppStatus::Ready;
+        app.process_next_queued_command().await;
+        assert_eq!(
+            app.lang,
+            crate::tui::i18n::lang_en(),
+            "it ran in its own chat"
+        );
+        assert!(app.sessions["coord"].command_queue.is_empty());
     }
 
     /// A wake the app composes itself is queued in the session it is aimed at

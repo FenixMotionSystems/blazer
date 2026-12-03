@@ -797,14 +797,11 @@ pub(super) async fn handle_modal_enter(&mut self, key: crossterm::event::KeyEven
             return true;
         }
         if matches!(self.modal.as_ref(), Some(AppModal::Help(_))) {
-            // The help as a launcher: Enter
-            // runs the highlighted command or
-            // mode; anything that only
-            // explains falls back to its
-            // detail (as before).
-            if !self.launch_selected_help_entry() {
-                self.open_help_detail();
-            }
+            // Enter reads the row: its ficha, every time. Running is Ctrl+R
+            // (`run_selected_help_entry`), so browsing the help cannot empty a
+            // conversation — `/clear` is the first entry of the list (Javiju,
+            // 03-12).
+            self.open_help_detail();
             return true;
         }
         if self.confirm_effort_picker() {
@@ -1747,6 +1744,12 @@ where
                             {
                                 continue;
                             }
+                            // The ChatGPT tab's four letters, routed here for the
+                            // same reason: what the legend announces has to be
+                            // answered before the composer takes the character.
+                            if app.chatgpt_takes_the_key(key) {
+                                continue;
+                            }
                             let is_copy_shortcut = is_ctrl_c_key(&key);
                             if !is_copy_shortcut && app.selection_anchor.is_some() {
                                 app.clear_selection();
@@ -1796,6 +1799,13 @@ where
                                 continue;
                             }
                             match (key.code, key.modifiers) {
+                                // Ctrl+R runs the order the help is showing.
+                                (KeyCode::Char('r'), KeyModifiers::CONTROL)
+                                    if matches!(app.modal, Some(AppModal::Help(_))) =>
+                                {
+                                    app.run_selected_help_entry();
+                                    continue;
+                                }
                                 // Ctrl+R renames the row under the cursor and
                                 // Ctrl+D (twice, on the same row) deletes it.
                                 // Both have to be modifiers: the picker filters
@@ -1948,59 +1958,13 @@ where
                                     {
                                         continue;
                                     }
+                                    // A modal in front takes Esc and q through the
+                                    // same table (`modals::keys`), so both keys
+                                    // mean exactly the same in every modal.
                                     if app.modal.is_some() {
-                                        // Check if ProviderPicker has api_key_step open (dismiss step only)
-                                        let was_api_step =
-                                            if let Some(AppModal::ProviderPicker(m)) = app.modal.as_mut() {
-                                                m.api_key_step.take().is_some()
-                                            } else {
-                                                false
-                                            };
-                                        if was_api_step {
-                                            // Step closed, modal stays open
-                                        } else if app.session_picker_cancel_rename() {
-                                            // A title being typed: Esc drops it and
-                                            // leaves the picker open.
-                                        } else if app.cancel_rewind_picker() {
-                                            // Revert picker handled Esc (back out of confirm or close)
-                                        } else if app.cancel_remote_prompt() {
-                                            // The remote control's question closed; the
-                                            // orders it stands for still answer it.
-                                        } else if app.cancel_tools_modal() {
-                                        } else if let Some(AppModal::SwarmSpawnApproval(m)) = app.modal.clone() {
-                                            let tool_id = m.tool_id.clone();
-                                            let session_id = m.session_id.clone();
-                                            app.modal = None;
-                                            if let Some(s) = app.sessions.get(&session_id) {
-                                                if let Some(tx) = &s.agent_host_tx {
-                                                    let _ = tx.send(HostMessage::RejectTool { tool_id });
-                                                }
-                                            }
-                                        } else if app.agent_delete_cancel() {
-                                            // delete-confirm Esc → back to list, modal stays open
-                                        } else if app.cancel_theme_picker() {
-                                            // theme picker Esc → original theme restored
-                                        } else if app.sync_modal_close_bind_picker() {
-                                            // Bind-memory picker Esc → back to Target screen
-                                        } else if matches!(app.modal, Some(AppModal::Help(_))) {
-                                            if !app.close_help_detail() {
-                                                app.modal = None;
-                                            }
-                                        } else if app.return_to_task_models_from_picker() {
-                                            // Esc on a picker borrowed by /models:
-                                            // one step back, choosing nothing.
-                                        } else if app.agent_new_clear_filter() {
-                                            // Esc with something typed in a
-                                            // profile selector: the filter
-                                            // goes, the form stays.
-                                        } else if app.handle_task_models_key(key) {
-                                            // TaskModels Esc: save and close.
-                                        } else {
-                                            app.close_modal();
-                                        }
+                                        app.close_modal_from_the_key();
                                         continue;
                                     }
-
                                     // The warning is the only thing on
                                     // screen that says what Esc does («Esc
                                     // para cancelar»), so Esc is exactly that
@@ -2196,7 +2160,12 @@ where
                                 }
                                 (KeyCode::Enter, KeyModifiers::NONE) => {
                                     if app.modal.is_some() && app.startup_complete {
-                                        if app.handle_modal_enter(key).await {
+                                        let enters = app
+                                            .modal
+                                            .as_ref()
+                                            .map(|modal| crate::tui::modals::keys::modal_keys(modal).enter_chooses)
+                                            .unwrap_or(false);
+                                        if enters && app.handle_modal_enter(key).await {
                                             continue;
                                         }
                                         // Nothing in the modal consumed Enter: the key is
@@ -2365,6 +2334,16 @@ where
                                 }
                                 (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                                     if app.startup_complete {
+                                        // `q` closes the modal in front wherever
+                                        // a letter is not text — the same path
+                                        // Esc takes. The table says which modals
+                                        // those are (`modals::keys`).
+                                        if let Some(modal) = app.modal.as_ref() {
+                                            if crate::tui::modals::keys::closes_modal(modal, &key) {
+                                                app.close_modal_from_the_key();
+                                                continue;
+                                            }
+                                        }
                                         if let Some(AppModal::ImagePreview(ref path)) = app.modal.clone() {
                                             if c == 'o' || c == 'O' {
                                                 open_image_externally(path);
@@ -3221,7 +3200,12 @@ where
                                 }
                                 (KeyCode::PageUp, _) => {
                                     if !app.move_help_selection(-10) {
-                                        if app.modal.is_some() {
+                                        let pages = app
+                                            .modal
+                                            .as_ref()
+                                            .map(|modal| crate::tui::modals::keys::modal_keys(modal).pages)
+                                            .unwrap_or(false);
+                                        if pages {
                                             app.scroll_up_by(app.modal_scroll_step().saturating_mul(2));
                                         } else {
                                             app.smooth_page_up();
@@ -3299,7 +3283,12 @@ where
                                 }
                                 (KeyCode::PageDown, _) => {
                                     if !app.move_help_selection(10) {
-                                        if app.modal.is_some() {
+                                        let pages = app
+                                            .modal
+                                            .as_ref()
+                                            .map(|modal| crate::tui::modals::keys::modal_keys(modal).pages)
+                                            .unwrap_or(false);
+                                        if pages {
                                             app.scroll_down_by(app.modal_scroll_step().saturating_mul(2));
                                         } else {
                                             app.smooth_page_down();

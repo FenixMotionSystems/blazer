@@ -87,16 +87,14 @@ impl App {
                     }
                     ClickAction::LaunchHelpEntry(idx) => {
                         // The row under the cursor becomes the selection, then
-                        // the click answers exactly like Enter would: launch,
-                        // or open the detail when the entry only explains.
+                        // the click answers exactly like Enter would: it reads
+                        // the row. Running is the help's own key (Ctrl+R).
                         if let Some(AppModal::Help(modal)) = self.modal.as_mut() {
                             if idx < modal.filtered_indices.len() {
                                 modal.selected = idx;
                             }
                         }
-                        if !self.launch_selected_help_entry() {
-                            self.open_help_detail();
-                        }
+                        self.open_help_detail();
                         return;
                     }
                     ClickAction::SyncSelectTarget(idx) => {

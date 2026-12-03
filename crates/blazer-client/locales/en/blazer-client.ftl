@@ -564,6 +564,7 @@ input-title-steer = Steer
 queue-empty = queue empty
 in-queue = In queue:
 queue-edit-hint = · Ctrl+T edit · Ctrl+Shift+T recover
+queue-modal-hint = · waits for the modal to close
 images-title = Attachments
 esc-remove-last = Esc removes last
 commands-title = Commands
@@ -1386,6 +1387,12 @@ help-cmd-provider-summary = Open the provider selector; the one you pick is this
 help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments. For one that is not listed (PrimaLabs, a local llama.cpp, any OpenAI-compatible endpoint), pick "Custom provider…" at the end of the picker and fill in id, base URL (e.g. https://api.primalabs.ai/v1), model and key. In direct mode it is saved to ~/.blazer/providers.json with the key kept apart in the credential store; in server mode it is added to the server.\n`/provider` is also the family: `/provider apiformat`, `/provider key`, `/provider search`, `/provider exa` and `/provider probe` do the same as their shortcuts.
 
 help-filter-hint = type to filter (regex)
+help-hint-move = move
+help-hint-detail = detail
+help-hint-run = run
+help-hint-close = close
+help-run-confirm-title = Run it?
+help-run-asks-again = { $command } cannot be undone. Ctrl+R again to run it.
 
 help-cmd-server-title = /server, /srv
 help-cmd-server-summary = Switch between server mode and direct mode.
