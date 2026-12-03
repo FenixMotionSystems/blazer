@@ -9,10 +9,14 @@
 //! kept beside the session (`<id>.recap`) for the next resume.
 //!
 //! It only fires on its own when a session is reopened from disk (the TUI had
-//! been closed). A TUI that stays open never recaps by itself; `/recap` is
-//! always there by hand.
+//! been closed) **and** the automatic recap is turned on: `[recap]` in
+//! `client.toml`, or the Recap row of `/models` (03-12, block A, point 5 — a
+//! recap is a model call nobody asked for, and no provider's safety or quota is
+//! knowable from here). A TUI that stays open never recaps by itself; `/recap`
+//! is always there by hand, switch or no switch.
 
 use super::*;
+use super::task_models::recap_settings;
 use blazer_core::recap::{
     recap_card, recap_prompt, recap_visible_messages, RECAP_KIND, RECAP_MAX_TOKENS,
     RECAP_MIN_VISIBLE, RECAP_SYSTEM, RECAP_TRANSCRIPT_BUDGET,
@@ -31,10 +35,15 @@ const RECAP_IDLE_MINUTES: i64 = 10;
 /// be one the person can see in the bar while the card is being written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RecapRoute {
-    /// The "Recap" slot of `/models`: the person pinned a model for this, so
-    /// that is what answers even when it is not the session's. `server_model`
-    /// names it for the server.
-    Slot { server_model: Option<String> },
+    /// The "Recap" row of `/models` — or the `[recap]` table of
+    /// `client.toml`: the person pinned a pair for this, so that is what
+    /// answers even when it is not the session's. Both halves travel in server
+    /// mode: a bare model is not a route there, and the server would resolve
+    /// it against whichever provider it happened to have active.
+    Slot {
+        server_provider: Option<String>,
+        server_model: Option<String>,
+    },
     /// Nothing pinned: the pair this session is on, provider included.
     ///
     /// A recap is part of the conversation it describes, so it answers with
@@ -53,7 +62,7 @@ impl RecapRoute {
     /// The model a card being written belongs to, for the notice that says so.
     fn model(&self) -> Option<&str> {
         match self {
-            RecapRoute::Slot { server_model } => server_model.as_deref(),
+            RecapRoute::Slot { server_model, .. } => server_model.as_deref(),
             RecapRoute::Session { model, .. } => model.as_deref(),
         }
     }
@@ -88,6 +97,26 @@ pub(super) fn resume_plan(
     } else {
         ResumePlan::Generate
     }
+}
+
+/// The plan for a session that was just loaded from disk, with the automatic
+/// recap's switch applied first.
+///
+/// OFF means nothing at all happens on a resume — not the model call, not the
+/// card, and not the mechanical away summary either, which is part of this
+/// same plan (03-12, block A, point 5: with the recap off, a resume says
+/// nothing). A typed `/recap` is a different thing and is never gated here:
+/// the person asking for one, right now, is not a call nobody asked for.
+pub(super) fn resume_recap_plan(
+    enabled: bool,
+    gap: Duration,
+    visible: usize,
+    stored_count: Option<usize>,
+) -> ResumePlan {
+    if !enabled {
+        return ResumePlan::Nothing;
+    }
+    resume_plan(gap, visible, stored_count)
 }
 
 /// The last recap of a session, kept beside it (`<id>.recap`) so a later resume
@@ -145,6 +174,11 @@ pub(super) struct RecapOutcome {
 impl App {
     /// `/recap`, typed. Only LAUNCHES the side call — it must not hold the loop.
     /// The card arrives through `poll_recap_inbox`.
+    ///
+    /// Never gated by the switch that keeps the automatic recap off: typing
+    /// `/recap` IS asking for one, which is the opposite of the call nobody
+    /// asked for. `[recap]`'s pair still writes it, because that is the pair
+    /// the person chose for recaps.
     pub(super) fn start_recap(&mut self) {
         let Some(session_id) = self.active_session_id.clone() else {
             return;
@@ -169,6 +203,17 @@ impl App {
     /// the only moment the TUI "comes back". Decides between nothing, the
     /// mechanical summary, the stored recap and a fresh call.
     pub(super) fn begin_resume_recap(&mut self) {
+        // Off unless the person asked for it. Turned on in `/models` → Recap,
+        // or with `[recap] enabled = true` in `client.toml` (03-12, block A,
+        // point 5: nobody can know from here whether a provider is safe or has
+        // quota left, so a recap is never shipped on).
+        //
+        // Read once and used for the plan too: the switch is the file's, and
+        // reading it twice could straddle a `/models` save.
+        let recap_on = self.recap_enabled();
+        if !recap_on {
+            return;
+        }
         let Some(session_id) = self.active_session_id.clone() else {
             return;
         };
@@ -185,7 +230,12 @@ impl App {
         let gap = Utc::now().signed_duration_since(last_updated);
         let sidecar = recap_sidecar_path(&session_id);
         let stored = sidecar.as_deref().and_then(load_stored_recap);
-        match resume_plan(gap, visible.len(), stored.as_ref().map(|r| r.count)) {
+        match resume_recap_plan(
+            recap_on,
+            gap,
+            visible.len(),
+            stored.as_ref().map(|r| r.count),
+        ) {
             ResumePlan::Nothing => {}
             ResumePlan::Mechanical => self.inject_away_summary_if_needed(),
             ResumePlan::ShowStored => {
@@ -240,9 +290,14 @@ impl App {
         // process default is another provider entirely.
         let connection = self.session_connection_snapshot();
         let (slot, provider, model) = match &route {
-            RecapRoute::Slot { server_model } => {
-                (Some(TaskSlot::Recap), None, server_model.clone())
-            }
+            RecapRoute::Slot {
+                server_provider,
+                server_model,
+            } => (
+                Some(TaskSlot::Recap),
+                server_provider.clone(),
+                server_model.clone(),
+            ),
             RecapRoute::Session { provider, model } => (None, provider.clone(), model.clone()),
         };
         let inbox = self.recap_inbox.clone();
@@ -272,11 +327,37 @@ impl App {
         });
     }
 
+    /// Whether the automatic recap is on as `client.toml` stands NOW.
+    ///
+    /// Read live, on every resume, never snapshotted at startup: `/models`
+    /// writes the switch, and a session reopened right after must obey the
+    /// file the person just edited. A file that does not parse is OFF — a
+    /// preference nobody can read must not spend money.
+    pub(super) fn recap_enabled(&self) -> bool {
+        let Ok((_, config)) = Self::load_client_toml_for_write() else {
+            return false;
+        };
+        recap_settings(&config, &self.resolved_connection_mode_snapshot()).enabled
+    }
+
     /// Decide where the recap's model comes from (see [`RecapRoute`]).
+    ///
+    /// `[recap]`'s pair (or the `recap` slot it is laid over) wins over the
+    /// session's, and it arrives here as an ordinary task binding, so direct
+    /// mode dials the provider's own `base_url` and key exactly as any other
+    /// background call does.
     fn recap_route(&self, connection: &BlazerClientTomlConnection) -> RecapRoute {
         if let Some(binding) = Self::task_binding(connection, TaskSlot::Recap) {
             let server = Self::resolved_connection_mode_for(connection) == "server";
             return RecapRoute::Slot {
+                // The pair, not the model alone: with eleven providers
+                // announcing the same model, a bare name is how a request ends
+                // up on whichever provider the server has active.
+                server_provider: if server {
+                    binding.provider().map(str::to_string)
+                } else {
+                    None
+                },
                 server_model: server.then(|| binding.model().to_string()),
             };
         }
@@ -449,6 +530,42 @@ mod tests {
         assert_eq!(
             resume_plan(Duration::hours(5), 1, None),
             ResumePlan::Mechanical
+        );
+    }
+
+    /// The decision, with no network anywhere near it. With the recap off the
+    /// plan is `Nothing` for every gap: not the model call, not the stored
+    /// card, and not the mechanical away summary either — a resume with the
+    /// recap off says nothing (03-12, block A, point 5).
+    #[test]
+    fn with_the_recap_off_a_resume_plans_nothing_at_all() {
+        // Every shape of "away", including the short one that never planned
+        // anything: off is Nothing for all of them.
+        let cases = [
+            (Duration::hours(194), 6, None),
+            (Duration::hours(5), 1, None),
+            (Duration::hours(5), 6, Some(6)),
+            (Duration::minutes(1), 2, None),
+        ];
+        for (gap, visible, stored) in cases {
+            assert_eq!(
+                resume_recap_plan(false, gap, visible, stored),
+                ResumePlan::Nothing,
+                "off: {gap:?}, {visible} visible, stored {stored:?}"
+            );
+        }
+        // …and ON, the cases that were a recap before the switch existed still
+        // are one: the switch only ever takes a plan away.
+        for (gap, visible, stored) in &cases[..3] {
+            assert_ne!(
+                resume_recap_plan(true, *gap, *visible, *stored),
+                ResumePlan::Nothing,
+                "on: {gap:?}, {visible} visible, stored {stored:?}"
+            );
+        }
+        assert_eq!(
+            resume_recap_plan(true, Duration::hours(194), 6, None),
+            ResumePlan::Generate
         );
     }
 
@@ -754,8 +871,11 @@ mod route_tests {
         panic!("the recap never came back");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn the_recap_asks_the_sessions_own_provider_and_model() {
+        // A config of this test's own: a `[workloads].recap` pinned on the
+        // machine running the suite would otherwise be the route.
+        let (_home, _path) = client_toml("");
         let (url, seen) = recording_server();
         let mut app = server_app_on(&url, "chatgpt", "gpt-6-astra");
         app.start_recap();
@@ -770,9 +890,13 @@ mod route_tests {
 
     /// The card names the model that is writing it, so the person is never
     /// told «Generating…» about a model they cannot see.
-    #[tokio::test(flavor = "multi_thread")]
+    /// One thread per test, not one per runtime: the config override the
+    /// switch reads is thread-local, and a multi-threaded runtime would poll
+    /// this body on a worker that never saw it.
+    #[tokio::test]
     async fn the_generating_card_names_the_model_doing_the_recap() {
         let (url, _seen) = recording_server();
+        let (_home, _path) = client_toml(RECAP_ON_IN_THE_FILE);
         let mut app = server_app_on(&url, "chatgpt", "gpt-6-astra");
         app.begin_resume_recap();
         let pending = app
@@ -788,5 +912,123 @@ mod route_tests {
             pending.content
         );
         finish_recap(&mut app).await;
+    }
+
+    // ---- the switch, 03-12 -------------------------------------------------
+    //
+    // Javiju, 03-12 (block A, point 5): the recap that fires on coming back to
+    // a session is OFF unless somebody asked for it. A recap is a model call
+    // nobody requested, and no provider's safety or quota is knowable from
+    // here, so the default spends nothing and says nothing.
+
+    /// The smallest `client.toml` that turns the automatic recap on — the
+    /// same line the docs teach.
+    const RECAP_ON_IN_THE_FILE: &str = "[recap]\nenabled = true\n";
+
+    /// A `client.toml` this test alone reads. The override is thread-local, so
+    /// no parallel test writes into (or reads from) this file, and nothing
+    /// touches the real `~/.blazer` — the same seam the omen-alpha config
+    /// tests use (`config_paths::test_override`).
+    fn client_toml(
+        text: &str,
+    ) -> (
+        tempfile::TempDir,
+        crate::tui::config_paths::test_override::Guard,
+    ) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("client.toml");
+        std::fs::write(&path, text).expect("write the test config");
+        let guard = crate::tui::config_paths::test_override::override_client_config_path(path);
+        (dir, guard)
+    }
+
+    /// Nothing in the file, nothing pinned in `/models`: coming back to the
+    /// session plans nothing, starts nothing and asks the server nothing.
+    #[tokio::test]
+    async fn a_resume_with_no_recap_configuration_asks_nothing() {
+        let (_home, _path) = client_toml("");
+        let (url, seen) = recording_server();
+        let mut app = server_app_on(&url, "chatgpt", "gpt-6-astra");
+
+        app.begin_resume_recap();
+
+        assert!(
+            app.recap_inflight.is_empty(),
+            "no call may have been launched"
+        );
+        assert!(
+            !app.active_session()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| m.kind.as_deref() == Some(RECAP_PENDING_KIND)),
+            "not even the «Generating…» notice: a resume with the recap off says nothing"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "no model call, not even one that fails: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    /// `[recap] enabled = true, provider, model`: the call goes to that pair,
+    /// not to the session's.
+    #[tokio::test]
+    async fn the_recap_table_names_the_pair_the_side_call_carries() {
+        let (_home, _path) = client_toml(
+            "[recap]\nenabled = true\nprovider = \"opencode-go\"\nmodel = \"deepseek-v4-flash\"\n",
+        );
+        let (url, seen) = recording_server();
+        let mut app = server_app_on(&url, "chatgpt", "gpt-6-astra");
+
+        app.begin_resume_recap();
+        finish_recap(&mut app).await;
+
+        let bodies = seen.lock().unwrap().clone();
+        let body: serde_json::Value =
+            serde_json::from_str(bodies.first().expect("one call")).unwrap();
+        assert_eq!(body["providerId"], "opencode-go", "{body}");
+        assert_eq!(body["model"], "deepseek-v4-flash", "{body}");
+    }
+
+    /// `[recap] enabled = true` and no pair: on, with the session's own model
+    /// and provider — the pair the bar shows.
+    #[tokio::test]
+    async fn a_recap_with_no_pair_of_its_own_uses_the_sessions() {
+        let (_home, _path) = client_toml(RECAP_ON_IN_THE_FILE);
+        let (url, seen) = recording_server();
+        let mut app = server_app_on(&url, "chatgpt", "gpt-6-astra");
+
+        app.begin_resume_recap();
+        finish_recap(&mut app).await;
+
+        let bodies = seen.lock().unwrap().clone();
+        let body: serde_json::Value =
+            serde_json::from_str(bodies.first().expect("one call")).unwrap();
+        assert_eq!(body["providerId"], "chatgpt", "{body}");
+        assert_eq!(body["model"], "gpt-6-astra", "{body}");
+    }
+
+    /// `[recap] enabled = false` and nothing pinned: nothing, as with no file
+    /// at all. An explicit «no» beats the absence of a file.
+    #[tokio::test]
+    async fn an_explicit_false_leaves_the_resume_silent() {
+        let (_home, _path) = client_toml("[recap]\nenabled = false\n");
+        let (url, seen) = recording_server();
+        let mut app = server_app_on(&url, "chatgpt", "gpt-6-astra");
+
+        app.begin_resume_recap();
+
+        assert!(
+            app.recap_inflight.is_empty(),
+            "no call may have been launched"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "no model call: {:?}",
+            seen.lock().unwrap()
+        );
     }
 }

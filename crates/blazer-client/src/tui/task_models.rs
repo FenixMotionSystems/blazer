@@ -3,7 +3,9 @@
 //! `docs/specs/2026-08-13-tui-per-task-models-design.md`.
 
 use super::app_context_metrics::resolve_context_from_map;
-use super::models::{BlazerClientTomlConnection, BlazerClientTomlWorkloads};
+use super::models::{
+    BlazerClientToml, BlazerClientTomlConnection, BlazerClientTomlWorkloads, TaskModelPref,
+};
 use blazer_common::llm::{DirectProviderCatalogEntry, ProviderConfig};
 use blazer_common::workload::WorkloadBinding;
 
@@ -20,6 +22,22 @@ use blazer_common::workload::WorkloadBinding;
 /// the file stores and what the pickers compare against. A row does not SHOW
 /// it: it shows the word of the interface language (`task-models-inherited`).
 pub const INHERITED: &str = "(heredado)";
+
+/// The value the recap row's provider list carries for «off» — stored, never
+/// shown: the row draws the word of the interface language
+/// (`task-models-off`). It exists because the recap row is a switch as well as
+/// a pair, and «inherit» cannot mean "off" (03-12: with the recap off the row
+/// must say so instead of reading «hereda», which would promise a card nobody
+/// will write).
+pub const RECAP_OFF: &str = "(apagado)";
+
+/// Whether a `/models` provider entry is one of the words this modal invented
+/// rather than a provider id: «inherit» and the recap's «off». Both mean "no
+/// provider", and both are stored by name, so `set_row` puts a row back on
+/// either without knowing which index it sits at.
+pub fn is_row_sentinel(id: &str) -> bool {
+    id == INHERITED || id == RECAP_OFF
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskSlot {
@@ -97,6 +115,127 @@ pub fn compaction_slot_that_fits<'a>(
         return (None, true);
     }
     (Some(binding), false)
+}
+
+/// What the automatic recap says in the file, once `[recap]` and the older
+/// `[workloads].<mode>.recap` slot have been read together.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecapSettings {
+    /// Whether coming back to a session recaps by itself.
+    ///
+    /// ON when `[recap] enabled = true`, and also when a `recap` slot is
+    /// pinned in `/models`: lote 68 shipped that slot before the switch
+    /// existed, and whoever pinned a model there asked for recaps — turning
+    /// them off underneath would silently take away a feature they set up.
+    /// `enabled = false` does not veto a pinned slot (the switch is an OR, one
+    /// sentence, no precedence puzzle); `/models` drops the slot when it writes
+    /// the «off» entry, so the two never contradict each other in a file the
+    /// interface wrote.
+    pub enabled: bool,
+    /// The provider that writes the card: `[recap]`'s when it names one, else
+    /// the slot's. `None` means the session's own.
+    pub provider: Option<String>,
+    /// Same rule for the model.
+    pub model: Option<String>,
+}
+
+/// One half of a pair as the file can hold it: trimmed, and empty is absent.
+fn named(value: Option<&String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The `[workloads]` block one connection mode reads. `server` and `direct`
+/// never mix: a provider id only means something inside its own catalog.
+fn workloads_block<'a>(
+    workloads: Option<&'a BlazerClientTomlWorkloads>,
+    mode: &str,
+) -> Option<&'a std::collections::BTreeMap<String, TaskModelPref>> {
+    let workloads = workloads?;
+    Some(if mode == "server" {
+        &workloads.server
+    } else {
+        &workloads.direct
+    })
+}
+
+/// The automatic recap as the file states it, for `mode`.
+///
+/// One function, so the switch and the pair can never disagree: the off/on
+/// decision, the route of the card and the `/models` row all read this.
+pub fn recap_settings(config: &BlazerClientToml, mode: &str) -> RecapSettings {
+    let recap = config.recap.as_ref();
+    let slot = workloads_block(config.workloads.as_ref(), mode)
+        .and_then(|entries| entries.get(TaskSlot::Recap.as_str()));
+    RecapSettings {
+        enabled: recap.and_then(|recap| recap.enabled).unwrap_or(false) || slot.is_some(),
+        provider: named(recap.and_then(|recap| recap.provider.as_ref()))
+            .or_else(|| named(slot.and_then(|slot| slot.provider.as_ref()))),
+        model: named(recap.and_then(|recap| recap.model.as_ref()))
+            .or_else(|| named(slot.and_then(|slot| slot.model.as_ref()))),
+    }
+}
+
+/// The `[workloads]` table `slot` must resolve against: the file's own, with
+/// `[recap]` laid over the `recap` entry of `mode`'s block.
+///
+/// The recap keeps ONE home in the file (`[recap]`), but its route is resolved
+/// like any other task's, through `resolve_task_binding` — that is what makes
+/// direct mode dial the chosen provider's `base_url` with its own key, and
+/// server mode name the pair, instead of a second request path that would
+/// drift from this one. `[recap]` naming only one half keeps the other half of
+/// the slot (or, when there is no slot, the caller's own pair).
+pub fn workloads_for_slot(
+    config: &BlazerClientToml,
+    slot: TaskSlot,
+    mode: &str,
+) -> Option<BlazerClientTomlWorkloads> {
+    let mut workloads = config.workloads.clone();
+    if slot != TaskSlot::Recap {
+        return workloads;
+    }
+    let settings = recap_settings(config, mode);
+    if settings.provider.is_none() && settings.model.is_none() {
+        return workloads;
+    }
+    let with_recap = workloads.get_or_insert_with(BlazerClientTomlWorkloads::default);
+    let entries = if mode == "server" {
+        &mut with_recap.server
+    } else {
+        &mut with_recap.direct
+    };
+    entries.insert(
+        TaskSlot::Recap.as_str().to_string(),
+        TaskModelPref {
+            provider: settings.provider,
+            model: settings.model,
+        },
+    );
+    workloads
+}
+
+/// The recap row's provider list, as the switch says it must read.
+///
+/// Off, index 0 is [`RECAP_OFF`]: a row that said «(heredado)» while nothing
+/// will ever fire would promise a card nobody writes. On, index 0 stays
+/// [`INHERITED`] — on, with the session's own model — and the «off» entry sits
+/// right under it, because that is the only way back from on: there is no
+/// other row, key or file line a person would find.
+pub fn recap_provider_options(providers: Vec<String>, enabled: bool) -> Vec<String> {
+    let mut providers = providers;
+    if providers.is_empty() {
+        providers.push(INHERITED.to_string());
+    }
+    providers[0] = if enabled {
+        INHERITED.to_string()
+    } else {
+        RECAP_OFF.to_string()
+    };
+    if enabled {
+        providers.insert(1, RECAP_OFF.to_string());
+    }
+    providers
 }
 
 /// Turn a stored preference into a concrete binding for the CURRENT mode, or
@@ -338,6 +477,10 @@ impl super::App {
         slot: TaskSlot,
     ) -> Option<WorkloadBinding> {
         let (_, config) = Self::load_client_toml_for_write().ok()?;
+        // `[recap]` laid over the `recap` entry, so the automatic recap's route
+        // is resolved by exactly the code every other task's is.
+        let mode = Self::resolved_connection_mode_for(connection);
+        let workloads = workloads_for_slot(&config, slot, &mode);
         // `direct_provider_catalog_for()`, NOT the raw `load_direct_provider_catalog`.
         // The raw catalog describes what COULD be configured — presets and
         // models.dev entries the user never set up — and its `api_key` is empty
@@ -348,9 +491,9 @@ impl super::App {
             connection.auth_namespace.as_deref().unwrap_or("tui"),
         );
         resolve_task_binding(
-            config.workloads.as_ref(),
+            workloads.as_ref(),
             slot,
-            &Self::resolved_connection_mode_for(connection),
+            &mode,
             &Self::resolved_server_url_for(connection),
             Self::server_api_token_for(connection).as_deref(),
             |id| {
@@ -394,10 +537,12 @@ impl super::App {
             )),
             WorkloadBinding::Direct { model, .. } => {
                 let (_, config) = Self::load_client_toml_for_write().ok()?;
-                let provider_id = config
-                    .workloads
-                    .as_ref()?
-                    .direct
+                let mode = Self::resolved_connection_mode_for(connection);
+                // The same table `task_binding` resolved, `[recap]` included:
+                // asking the file again here would dial the slot's provider
+                // while the binding named `[recap]`'s model.
+                let workloads = workloads_for_slot(&config, slot, &mode)?;
+                let provider_id = workloads_block(Some(&workloads), &mode)?
                     .get(slot.as_str())?
                     .provider
                     .clone()?;
@@ -1039,6 +1184,169 @@ mod tests {
             .find(|(id, _)| id == "mixed")
             .expect("mixed offered");
         assert_eq!(mixed.1, vec!["sees".to_string()]);
+    }
+
+    // ---- the automatic recap's switch, 03-12 -------------------------------
+
+    fn client_toml(text: &str) -> BlazerClientToml {
+        toml::from_str(text).expect("client toml parses")
+    }
+
+    /// No `[recap]`, no pinned slot: nothing. This is the default every
+    /// install gets (Javiju, 03-12, block A, point 5), and the reason the file
+    /// is never stamped with the table.
+    #[test]
+    fn with_no_config_and_no_slot_the_recap_says_nothing() {
+        let settings = recap_settings(&client_toml(""), "direct");
+        assert!(!settings.enabled, "a recap is never shipped on");
+        assert_eq!((settings.provider, settings.model), (None, None));
+    }
+
+    #[test]
+    fn the_recap_table_turns_it_on_and_names_its_pair() {
+        let settings = recap_settings(
+            &client_toml(
+                "[recap]\nenabled = true\n\
+                 provider = \"opencode-go\"\nmodel = \"deepseek-v4-flash\"\n",
+            ),
+            "direct",
+        );
+        assert!(settings.enabled);
+        assert_eq!(settings.provider.as_deref(), Some("opencode-go"));
+        assert_eq!(settings.model.as_deref(), Some("deepseek-v4-flash"));
+    }
+
+    #[test]
+    fn the_recap_table_without_a_pair_turns_it_on_for_the_session_to_write() {
+        let settings = recap_settings(&client_toml("[recap]\nenabled = true\n"), "direct");
+        assert!(settings.enabled);
+        assert_eq!(
+            (settings.provider, settings.model),
+            (None, None),
+            "no pair of its own: the session's writes it"
+        );
+    }
+
+    #[test]
+    fn an_explicit_false_with_no_slot_leaves_it_off() {
+        assert!(!recap_settings(&client_toml("[recap]\nenabled = false\n"), "direct").enabled);
+    }
+
+    /// Lote 68 shipped the slot, and whoever pinned a model there asked for
+    /// recaps: the switch is an OR with it, not a veto.
+    #[test]
+    fn a_pinned_recap_slot_still_turns_it_on() {
+        let config = client_toml(
+            "[workloads.direct.recap]\nprovider = \"lmstudio\"\nmodel = \"qwen3.6-4b\"\n",
+        );
+        let settings = recap_settings(&config, "direct");
+        assert!(settings.enabled, "a pinned slot is a request for recaps");
+        assert_eq!(settings.provider.as_deref(), Some("lmstudio"));
+        assert_eq!(settings.model.as_deref(), Some("qwen3.6-4b"));
+        // The other mode's block is the other mode's business.
+        assert!(!recap_settings(&config, "server").enabled);
+    }
+
+    #[test]
+    fn the_recap_table_beats_the_slot_half_by_half() {
+        let config = client_toml(
+            "[recap]\nenabled = true\nmodel = \"deepseek-v4-flash\"\n\
+             [workloads.direct.recap]\nprovider = \"lmstudio\"\nmodel = \"qwen3.6-4b\"\n",
+        );
+        let settings = recap_settings(&config, "direct");
+        assert_eq!(
+            settings.provider.as_deref(),
+            Some("lmstudio"),
+            "the half [recap] does not name is the slot's"
+        );
+        assert_eq!(settings.model.as_deref(), Some("deepseek-v4-flash"));
+    }
+
+    /// `[recap]` is read even when the file has no `[workloads]` at all, and
+    /// the overlay never invents the other mode's block.
+    #[test]
+    fn the_overlay_builds_the_recap_entry_from_the_table_alone() {
+        let config = client_toml("[recap]\nenabled = true\nprovider = \"p\"\nmodel = \"x\"\n");
+        let workloads = workloads_for_slot(&config, TaskSlot::Recap, "server").expect("a table");
+        assert_eq!(
+            workloads.server[TaskSlot::Recap.as_str()],
+            TaskModelPref {
+                provider: Some("p".into()),
+                model: Some("x".into())
+            }
+        );
+        assert!(workloads.direct.is_empty(), "the other mode is not invented");
+    }
+
+    /// A model with no provider is a half entry in direct mode (an endpoint is
+    /// the provider), but the server resolves a bare model name — and it now
+    /// carries no provider instead of guessing one.
+    #[test]
+    fn a_recap_model_with_no_provider_still_travels_to_the_server() {
+        let config = client_toml("[recap]\nenabled = true\nmodel = \"x\"\n");
+        let workloads = workloads_for_slot(&config, TaskSlot::Recap, "server").unwrap();
+        let binding = resolve_task_binding(
+            Some(&workloads),
+            TaskSlot::Recap,
+            "server",
+            "http://server:8181",
+            None,
+            no_direct_providers,
+        )
+        .expect("a binding");
+        assert_eq!(
+            binding,
+            WorkloadBinding::Server {
+                ip: "http://server:8181".into(),
+                auth: None,
+                model: "x".into(),
+                provider: None,
+            }
+        );
+        // Direct mode has nowhere to dial: the caller keeps the session's pair
+        // rather than posting at a provider nobody named.
+        assert!(resolve_task_binding(
+            Some(&workloads),
+            TaskSlot::Recap,
+            "direct",
+            "http://server:8181",
+            None,
+            no_direct_providers,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_other_slots_read_the_file_as_it_is() {
+        let config = client_toml(
+            "[recap]\nenabled = true\nmodel = \"x\"\n\
+             [workloads.direct.title]\nprovider = \"lmstudio\"\nmodel = \"qwen3.6-4b\"\n",
+        );
+        let workloads = workloads_for_slot(&config, TaskSlot::Title, "direct").unwrap();
+        assert!(
+            !workloads.direct.contains_key(TaskSlot::Recap.as_str()),
+            "only the recap slot sees the overlay"
+        );
+    }
+
+    /// Off, the row must not read «(heredado)»: nothing will write a card. On,
+    /// index 0 is «(heredado)» — on with the session's model — and «(apagado)»
+    /// sits right under it, which is the only way back from on.
+    #[test]
+    fn the_recap_row_reads_off_while_off_and_inherit_while_on() {
+        let base = || vec![INHERITED.to_string(), "local".to_string()];
+        assert_eq!(
+            recap_provider_options(base(), false),
+            vec![RECAP_OFF.to_string(), "local".to_string()]
+        );
+        assert_eq!(
+            recap_provider_options(base(), true),
+            vec![
+                INHERITED.to_string(),
+                RECAP_OFF.to_string(),
+                "local".to_string()
+            ]
+        );
     }
 
     #[test]
