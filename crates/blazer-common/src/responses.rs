@@ -207,10 +207,10 @@ impl OpenAiResponsesClient {
     pub fn new(config: ProviderConfig) -> Self {
         Self {
             config,
-            http: reqwest::Client::builder()
-                .user_agent(crate::llm::LLM_USER_AGENT)
-                .build()
-                .unwrap_or_default(),
+            // The shared client, not one per instance: a `Client` carries the
+            // TLS connector, and building one reloads the system CA store
+            // (~12 ms) — the cost the TUI paid hundreds of times per turn.
+            http: crate::llm::shared_http_client(),
         }
     }
 

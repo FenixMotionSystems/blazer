@@ -3144,17 +3144,58 @@ pub struct OpenAiCompatClient {
     reasoning_caps: Arc<tokio::sync::OnceCell<crate::reasoning::ReasoningCaps>>,
 }
 
-/// HTTP client for LLM providers. Sets a connect_timeout so a dead/unreachable
-/// provider (down host, bad DNS, dropped by a firewall) fails fast instead of
-/// hanging the session for the OS-default TCP timeout (can be minutes). NO total
-/// request timeout: a streaming completion may legitimately run for a long time
-/// (slow local models on the MI50), and connect is instant for those.
+/// How many TLS clients this process has actually built, anywhere.
+///
+/// Building one is not free: reqwest's rustls stack reads the whole system CA
+/// store on every `Client::build()` — one `rustls_platform_verifier: Loaded 113
+/// CA root certificates` line and ~12 ms each. On 2026-12-02 a single turn of
+/// the TUI built 333 of them (4 s with the screen frozen on Enter), which is
+/// what this counter exists to catch. The TUI reports the per-turn delta in its
+/// `turn build timings` line, and the tests assert on it.
+static HTTP_CLIENTS_BUILT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// How many TLS clients this process has built so far.
+pub fn http_clients_built() -> usize {
+    HTTP_CLIENTS_BUILT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count a client built outside this module — the TUI's token-carrying client
+/// for `blazer-server`, for instance — so the per-process number covers every
+/// one of them and not just the provider clients.
+pub fn note_http_client_built() {
+    HTTP_CLIENTS_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The one HTTP client every LLM call shares.
+///
+/// A `reqwest::Client` is a connection pool plus a TLS connector. Cloning one
+/// shares both; building one pays for both again, and the TLS half means
+/// re-reading the system's CA certificates. A per-provider (or per-request)
+/// client therefore costs what a shared one costs exactly once, and nothing
+/// after that.
+///
+/// Sets a connect_timeout so a dead/unreachable provider (down host, bad DNS,
+/// dropped by a firewall) fails fast instead of hanging the session for the
+/// OS-default TCP timeout (can be minutes). NO total request timeout: a
+/// streaming completion may legitimately run for a long time (slow local models
+/// on the MI50), and connect is instant for those.
+pub fn shared_http_client() -> Client {
+    static SHARED: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            note_http_client_built();
+            Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(30))
+                .user_agent(LLM_USER_AGENT)
+                .build()
+                .unwrap_or_else(|_| Client::new())
+        })
+        .clone()
+}
+
 fn build_llm_http_client() -> Client {
-    Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .user_agent(LLM_USER_AGENT)
-        .build()
-        .unwrap_or_else(|_| Client::new())
+    shared_http_client()
 }
 
 /// How Blazer names itself to model providers. OpenCode Go asks every client

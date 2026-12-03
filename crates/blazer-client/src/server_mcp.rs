@@ -88,7 +88,10 @@ impl ServerMcpCatalog {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.filter(|token| !token.trim().is_empty()),
-            client: reqwest::Client::new(),
+            // Shared, not minted here: this catalogue is rebuilt whenever the
+            // address or the credential changes, and a fresh client each time
+            // is another TLS connector and another read of the CA store.
+            client: blazer_common::llm::shared_http_client(),
             connectors: Mutex::new(Vec::new()),
         }
     }
