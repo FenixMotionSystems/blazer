@@ -9649,6 +9649,14 @@ pub(crate) mod native_loop_tests {
                 },
                 done(),
             ],
+            // The child answered without using a tool, so the harness puts one
+            // note in its history and it gets one more call: that is this turn.
+            vec![
+                StreamEvent::Token {
+                    content: "no había nada que leer; first-result".into(),
+                },
+                done(),
+            ],
             // Resumed turn.
             vec![
                 StreamEvent::Token {
@@ -16958,6 +16966,14 @@ mod auto_reviewer_tests {
             vec![
                 StreamEvent::Token {
                     content: "primera tarea hecha".into(),
+                },
+                done(),
+            ],
+            // The child's first turn used no tool, so the harness answers it
+            // with one note and one more call before the result is reported.
+            vec![
+                StreamEvent::Token {
+                    content: "no había nada que leer; primera tarea hecha".into(),
                 },
                 done(),
             ],
