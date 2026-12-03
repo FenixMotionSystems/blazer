@@ -106,7 +106,7 @@ impl App {
 
         if matches!(
             normalized.as_str(),
-            "minimal" | "low" | "medium" | "high" | "max" | "none" | "xhigh"
+            "minimal" | "low" | "medium" | "high" | "max" | "none" | "on" | "xhigh"
         ) {
             return Ok(Some(normalized));
         }
@@ -194,6 +194,12 @@ impl App {
         };
 
         let label = effort.as_deref().unwrap_or("auto");
+        // The confirmation reads like the row the person chose: the picker's
+        // word («Muy alto»), not the wire's (`xhigh`) (review of lot 66, B8).
+        let shown = effort
+            .as_deref()
+            .map(|value| self.effort_display_label(value))
+            .unwrap_or_else(|| label.to_string());
         let effort_before = self.current_reasoning_effort_value();
         let next_turn = if self.is_agent_busy() && effort_before != label {
             super::commands::next_turn_note(&self.lang, true)
@@ -257,7 +263,7 @@ impl App {
                     let base = i18n::t(
                         &self.lang,
                         "effort-set-server",
-                        &[("effort", &label), ("path", &path)],
+                        &[("effort", &shown), ("path", &path)],
                     )
                     .to_string();
                     let mut message = if let Some(warn) = provider_warning {
@@ -278,7 +284,7 @@ impl App {
             }) {
                 Ok(path) => {
                     let base =
-                        i18n::t(&self.lang, "effort-set-direct", &[("effort", &label), ("path", &path)])
+                        i18n::t(&self.lang, "effort-set-direct", &[("effort", &shown), ("path", &path)])
                             .to_string();
                     let mut message = if let Some(warn) = provider_warning {
                         format!("{}{}", base, warn)
@@ -362,53 +368,47 @@ impl App {
     /// part of the wire vocabulary — it's a sentinel meaning "use the
     /// provider/model's own default" — so it's always kept regardless of
     /// capability filtering.
+    ///
+    /// `value` is the rung as the API spells it (`none`, `low`, `on`…): that is
+    /// what goes on the wire, and a translated value would be rejected. The
+    /// `label` is the person's word for it, and it is the same word the web's
+    /// selector paints for the same rung — one model, one ladder, named one way
+    /// on both surfaces (lote 66: the TUI said `none`/`low` where the web said
+    /// «Desactivado»/«Bajo», and the TUI had no `on` rung at all, so a
+    /// thinking on/off endpoint could not be turned back on from here).
     fn all_effort_picker_options(lang: &unic_langid::LanguageIdentifier) -> Vec<EffortPickerOption> {
-        // The rungs themselves stay as the API spells them: `none`, `low`,
-        // `high` are what goes on the wire, and a translated value would be
-        // rejected. Only the sentinel's name and every explanation are ours.
         let detail = |key: &str| i18n::t_simple(lang, key).to_string();
+        let rung = |value: &str, label_key: &str, detail_key: &str| EffortPickerOption {
+            label: i18n::t_simple(lang, label_key).to_string(),
+            value: Some(value.into()),
+            detail: detail(detail_key),
+        };
         vec![
             EffortPickerOption {
                 label: i18n::t_simple(lang, "effort-option-default").to_string(),
                 value: None,
                 detail: detail("effort-detail-default"),
             },
-            EffortPickerOption {
-                label: "none".into(),
-                value: Some("none".into()),
-                detail: detail("effort-detail-none"),
-            },
-            EffortPickerOption {
-                label: "minimal".into(),
-                value: Some("minimal".into()),
-                detail: detail("effort-detail-minimal"),
-            },
-            EffortPickerOption {
-                label: "low".into(),
-                value: Some("low".into()),
-                detail: detail("effort-detail-low"),
-            },
-            EffortPickerOption {
-                label: "medium".into(),
-                value: Some("medium".into()),
-                detail: detail("effort-detail-medium"),
-            },
-            EffortPickerOption {
-                label: "high".into(),
-                value: Some("high".into()),
-                detail: detail("effort-detail-high"),
-            },
-            EffortPickerOption {
-                label: "xhigh".into(),
-                value: Some("xhigh".into()),
-                detail: detail("effort-detail-xhigh"),
-            },
-            EffortPickerOption {
-                label: "max".into(),
-                value: Some("max".into()),
-                detail: detail("effort-detail-max"),
-            },
+            rung("none", "effort-label-none", "effort-detail-none"),
+            rung("on", "effort-label-on", "effort-detail-on"),
+            rung("minimal", "effort-label-minimal", "effort-detail-minimal"),
+            rung("low", "effort-label-low", "effort-detail-low"),
+            rung("medium", "effort-label-medium", "effort-detail-medium"),
+            rung("high", "effort-label-high", "effort-detail-high"),
+            rung("xhigh", "effort-label-xhigh", "effort-detail-xhigh"),
+            rung("max", "effort-label-max", "effort-detail-max"),
         ]
+    }
+
+    /// The picker's word for a stored effort value, so a confirmation reads
+    /// like the row the person chose («Muy alto») and not like the wire
+    /// (`xhigh`). A value the picker has no row for is shown as it is.
+    pub(super) fn effort_display_label(&self, value: &str) -> String {
+        Self::all_effort_picker_options(&self.lang)
+            .into_iter()
+            .find(|option| option.value.as_deref() == Some(value))
+            .map(|option| option.label)
+            .unwrap_or_else(|| value.to_string())
     }
 
     /// Keeps "Default" plus only the options the given provider/model
@@ -533,13 +533,18 @@ impl App {
             .unwrap_or(0);
         let label = self.effort_picker_provider_label(provider_id);
         let in_force_label = in_force.clone().unwrap_or_else(|| "auto".to_string());
+        // The subtitle names the effort the way the rows below it do.
+        let in_force_shown = in_force
+            .as_deref()
+            .map(|value| self.effort_display_label(value))
+            .unwrap_or_else(|| in_force_label.clone());
         let subtitle = i18n::t(
             &self.lang,
             "effort-picker-pair",
             &[
                 ("provider", &label),
                 ("model", &model),
-                ("effort", &in_force_label),
+                ("effort", &in_force_shown),
             ],
         )
         .to_string();
@@ -763,8 +768,8 @@ mod effort_picker_filter_tests {
     // the one setting the model cannot honour. Only "Default" survives now.
     // The picker used to hand out options in the order they were typed — `none`
     // below `high`, `max` above `xhigh` — so the ladder read as noise in the
-    // modal. Weakest to strongest, always: Default, none, minimal, low, medium,
-    // high, xhigh, max.
+    // modal. Weakest to strongest, always: Default, none, on, minimal, low,
+    // medium, high, xhigh, max — the same order the web's selector uses.
     #[test]
     fn all_effort_picker_options_run_from_lax_to_strong() {
         let values: Vec<Option<String>> = App::all_effort_picker_options(&crate::tui::i18n::lang_es())
@@ -776,6 +781,7 @@ mod effort_picker_filter_tests {
             vec![
                 None,
                 Some("none".into()),
+                Some("on".into()),
                 Some("minimal".into()),
                 Some("low".into()),
                 Some("medium".into()),
@@ -784,6 +790,45 @@ mod effort_picker_filter_tests {
                 Some("max".into()),
             ]
         );
+    }
+
+    /// One rung, one word, on both surfaces: these are the labels the web's
+    /// selector paints for the same values (`reasoningEffort*` in
+    /// `web/src/lib/i18n.ts`), in both languages. The value stays the API's
+    /// word — that is what goes on the wire.
+    #[test]
+    fn every_rung_is_named_the_same_way_the_web_names_it() {
+        let labels = |lang| {
+            App::all_effort_picker_options(&lang)
+                .into_iter()
+                .filter_map(|option| option.value.map(|value| (value, option.label)))
+                .collect::<std::collections::BTreeMap<String, String>>()
+        };
+
+        let es = labels(crate::tui::i18n::lang_es());
+        assert_eq!(es["none"], "Desactivado");
+        assert_eq!(es["on"], "Activado");
+        assert_eq!(es["minimal"], "Mínimo");
+        assert_eq!(es["low"], "Bajo");
+        assert_eq!(es["medium"], "Medio");
+        assert_eq!(es["high"], "Alto");
+        assert_eq!(es["xhigh"], "Muy alto");
+        assert_eq!(es["max"], "Máximo");
+        assert_eq!(
+            App::all_effort_picker_options(&crate::tui::i18n::lang_es())[0].label,
+            "Auto",
+            "the sentinel is the web's word too"
+        );
+
+        let en = labels(crate::tui::i18n::lang_en());
+        assert_eq!(en["none"], "Off");
+        assert_eq!(en["on"], "On");
+        assert_eq!(en["minimal"], "Minimal");
+        assert_eq!(en["low"], "Low");
+        assert_eq!(en["medium"], "Medium");
+        assert_eq!(en["high"], "High");
+        assert_eq!(en["xhigh"], "Extra high");
+        assert_eq!(en["max"], "Max");
     }
 
     // Filtering drops rungs the model can't honour but must never reshuffle:
@@ -1219,6 +1264,109 @@ fn chatgpt_session_app() -> App {
     app.active_session_mut().expect("a session").provider_id = Some("chatgpt".into());
     app.active_session_mut().expect("a session").model = Some("gpt-6.2-sol".into());
     app
+    }
+
+    /// Review of lot 66 (B1): this branch put «Activado» (`on`) in the picker
+    /// and in the error message that lists the possible values, but not in
+    /// `normalize_reasoning_effort_arg`. Choosing the row the picker offered
+    /// answered «Effort 'on' desconocido. Valores posibles: … on …».
+    #[test]
+    fn choosing_on_in_the_picker_turns_reasoning_on() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _path = crate::tui::config_paths::test_override::override_client_config_path(
+            dir.path().join("blazer-client.toml"),
+        );
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [{
+                    "id": "local",
+                    "label": "Local",
+                    "provider": "openai",
+                    "baseUrl": "http://local",
+                    "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini"],
+                    "modelEffortValues": {"inkling-2-mini": ["none", "on"]}
+                }]
+            }))
+            .unwrap(),
+        );
+
+        app.open_effort_picker();
+        let Some(AppModal::EffortPicker(modal)) = app.modal.as_mut() else {
+            panic!("the picker opens in server mode");
+        };
+        let row = modal
+            .options
+            .iter()
+            .position(|option| option.value.as_deref() == Some("on"))
+            .expect("the server announced `on` and the picker offers it");
+        modal.filtered_indices = vec![row];
+        modal.selected = 0;
+        app.confirm_effort_choice();
+
+        let text = app
+            .active_session()
+            .and_then(|session| session.messages.last())
+            .map(|message| message.content.clone())
+            .unwrap_or_default();
+        assert!(
+            !text.contains("desconocido"),
+            "a word the picker offers cannot be unknown: {text}"
+        );
+        assert!(
+            app.connection_snapshot.reasoning_effort.as_deref() == Some("on"),
+            "the choice is saved on this connection: {text}"
+        );
+    }
+
+    /// Review of lot 66 (B8): the picker paints «Muy alto» for `xhigh`, and
+    /// the line that confirms the choice said the raw `xhigh`. One set of
+    /// words on both sides of the same choice.
+    #[test]
+    fn the_confirmation_uses_the_pickers_word() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _path = crate::tui::config_paths::test_override::override_client_config_path(
+            dir.path().join("blazer-client.toml"),
+        );
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+
+        let message = app.set_reasoning_effort_for_current_connection(Some("xhigh"));
+
+        assert!(
+            message.contains("activo: Muy alto"),
+            "the same word the picker paints: {message}"
+        );
+        assert!(
+            !message.contains("activo: xhigh"),
+            "the confirmation is not the wire's word: {message}"
+        );
+    }
+
+    /// And the picker's own subtitle, which names the effort in force.
+    #[test]
+    fn the_picker_subtitle_uses_the_pickers_word() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.reasoning_effort = Some("xhigh".into());
+
+        app.open_effort_picker();
+
+        let Some(AppModal::EffortPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker opens in direct mode");
+        };
+        assert!(
+            modal.subtitle.contains("Muy alto"),
+            "the subtitle and the rows speak the same words: {}",
+            modal.subtitle
+        );
     }
 }
 

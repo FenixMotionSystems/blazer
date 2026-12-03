@@ -39,6 +39,7 @@ fn compaction_prompt_tail(prompt: &str) -> String {
 
 #[cfg(test)]
 mod goal_judge_test_support;
+mod reads_before_concluding;
 mod repeat_guard;
 use doom_loop::{
     assistant_message_kind, batch_signature, is_doom_loop, is_turn_paused_notice,
@@ -227,6 +228,12 @@ pub struct Agent {
     /// (tool approval, AskUser) must stay the no-ops they were when members
     /// had no host at all — nobody answers on a member's host channel.
     is_subagent: bool,
+    /// Whether this child's one answer is the whole deliverable: a `sub_agent`
+    /// (and a resumed one) hands one result back and ends. A swarm member is
+    /// addressed again and again, so nobody has to be told to read first — the
+    /// next message says it. The reads-before-concluding note is for the first
+    /// kind only.
+    concludes_once: bool,
     /// The `auto`-mode reviewer (P4), injected by the surface. `None` keeps the
     /// pre-P4 behaviour: a High action in `auto` passes without a review.
     action_reviewer: Option<Arc<dyn crate::reviewer::ActionReviewer>>,
@@ -5686,6 +5693,12 @@ impl Agent {
             .account(self.tool_executor.ledger_user())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
+            // One result and done: this child's single answer is what the
+            // coordinator reads, so the harness checks it opened something
+            // before it reports (see `reads_before_concluding`) — except in a
+            // swarm turn, where the same tool gives birth to a live member that
+            // is addressed again and again.
+            .concludes_once(self.swarm_context.is_none())
             .resolved_runtime(&runtime)
             // Same durable runtime as the host, exactly as `spawn_swarm_member`
             // does it. Without this the child is built with `durable_events:

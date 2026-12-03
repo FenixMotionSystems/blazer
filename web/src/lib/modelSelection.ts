@@ -53,6 +53,29 @@ export function effortLabel(copy: EffortLabels, allowed: string[] | null, value:
   return effortOptions(copy, allowed).find((option) => option.value === value)?.label ?? copy.reasoningEffortAuto;
 }
 
+/** Lo mínimo que hace falta del provider del backend para leer su escalera. */
+export interface EffortLadderProvider {
+  modelEffortValues?: Record<string, string[]>;
+}
+
+/**
+ * La escalera que el servidor ya anuncia para este modelo (`modelEffortValues`
+ * en `/api/backend`), o `null` cuando no dice nada de él.
+ *
+ * Es la MISMA respuesta que lee la TUI: un modelo, una escalera. El endpoint
+ * `/api/backend/valid-efforts` queda para un servidor que calle sobre este par
+ * (una versión vieja, o un modelo que no lleva ninguna escalera), y el
+ * vocabulario completo solo mientras se carga.
+ */
+export function serverEffortLadder(
+  provider: EffortLadderProvider | null | undefined,
+  model: string,
+): string[] | null {
+  if (!provider || !model) return null;
+  const values = provider.modelEffortValues?.[model];
+  return Array.isArray(values) && values.length > 0 ? values : null;
+}
+
 /** Modelo sobre el que se lee/guarda el esfuerzo: solo en modo server; el borrador manda sobre el activo. */
 export function reasoningModelFor(isServerMode: boolean, draftModel: string, activeModel: string | undefined): string {
   if (!isServerMode) return '';

@@ -7,7 +7,7 @@
   import { modelPrefs } from '$lib/stores/modelFavorites.svelte';
   import { menuModels, sameModel } from '$lib/modelFavorites';
   import { formatModelLabel } from '$lib/modelLabel';
-  import { effortOptions, effortLabelOf, modelRefFor, refsForMode, storedEffort } from '$lib/modelSelection';
+  import { effortOptions, effortLabelOf, modelRefFor, refsForMode, serverEffortLadder, storedEffort } from '$lib/modelSelection';
   import ModelSelector from '$lib/components/ModelSelector.svelte';
 
   const copy = $derived(copyFor(app.locale));
@@ -50,10 +50,18 @@
   );
 
   $effect(() => {
-    const providerId = activeProvider?.id;
+    const provider = activeProvider;
+    const providerId = provider?.id;
     const model = effortModel;
     if (!providerId || !model) {
       validEfforts = null;
+      return;
+    }
+    // The ladder the server already announced, the same one the TUI paints;
+    // the endpoint only for a server that says nothing about this pair.
+    const announced = serverEffortLadder(provider, model);
+    if (announced) {
+      validEfforts = announced;
       return;
     }
     let cancelled = false;

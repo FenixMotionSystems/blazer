@@ -714,12 +714,18 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// The characters a shell's primary prompt ends with (`bash-5.3$ `, `# ` for
+/// root, `% ` for zsh, the `❯` of the modern prompts). A line that ends on one
+/// of these and has nothing after it is the shell sitting at its prompt.
+const SHELL_PROMPT_ENDS: &[char] = &['$', '#', '%', '❯'];
+
 /// Check if a line looks like an interactive prompt waiting for user input.
 ///
 /// Uses a multi-signal approach:
 /// 1. Strong keyword match (password, passphrase, etc.) — always true
-/// 2. Suffix match against known prompt patterns
-/// 3. Heuristic: line is short (<80 chars) and ends with common prompt chars
+/// 2. The shell's own prompt, standing alone — always false
+/// 3. Suffix match against known prompt patterns
+/// 4. Heuristic: line is short (<80 chars) and ends with common prompt chars
 pub fn looks_like_prompt(line: &str) -> bool {
     let clean = strip_ansi(line);
     if clean.trim().is_empty() {
@@ -731,6 +737,15 @@ pub fn looks_like_prompt(line: &str) -> bool {
     // Strong keyword match — these always indicate a prompt
     if PROMPT_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
         return true;
+    }
+
+    // The prompt itself, with nothing after it, is not a question. bash prints
+    // `bash-5.3$ ` again as soon as the command it was running ends, and the
+    // detector read that as "waiting for input" and woke the agent for a shell
+    // that was simply ready for the next order (reported 03-12). `> ` stays a
+    // prompt: that is PS2, and bash only shows it mid-command.
+    if trimmed.chars().last().is_some_and(|c| SHELL_PROMPT_ENDS.contains(&c)) {
+        return false;
     }
 
     // Suffix match
@@ -755,6 +770,47 @@ pub fn looks_like_prompt(line: &str) -> bool {
     }
 
     false
+}
+
+/// Whether this line is the terminal repeating an order SuperShell just wrote.
+///
+/// A PTY echoes what is typed into it, so the log carries the order itself
+/// (`bash-5.3$ sleep 5; echo done`) before any output does. That line is neither
+/// the answer to the order nor a question about it: it is the order. Only the
+/// most recent execution counts — the echo of a write arrives as it is written,
+/// not later — and the text before it has to be the prompt, so an output line
+/// that ends with the same words as the command is left alone.
+fn echoes_the_order_just_written(line: &str, executions: &[ExecEntry]) -> bool {
+    let Some(last) = executions.last() else {
+        return false;
+    };
+    let command = last.command.lines().last().unwrap_or("").trim_end();
+    if command.is_empty() {
+        return false;
+    }
+    let clean = strip_ansi(line);
+    let Some(prompt) = clean.trim_end().strip_suffix(command) else {
+        return false;
+    };
+    let prompt = prompt.trim_end();
+    prompt.is_empty()
+        || prompt
+            .chars()
+            .last()
+            .is_some_and(|c| SHELL_PROMPT_ENDS.contains(&c) || c == '>')
+}
+
+/// Whether this line, the last the shell wrote, is asking for something.
+///
+/// The one decision the blocking detector makes, kept out of the polling loop
+/// so it can be read (and tested) as a sequence: an order SuperShell wrote, the
+/// echo of it, the prompt, the output. `executions` is what SuperShell itself
+/// wrote to this shell.
+pub fn line_waits_for_input(line: &str, executions: &[ExecEntry]) -> bool {
+    if echoes_the_order_just_written(line, executions) {
+        return false;
+    }
+    looks_like_prompt(line)
 }
 
 /// Longest snippet of shell output a notice carries. A notice is a status, not
@@ -797,6 +853,42 @@ fn matches_watch_pattern(line: &str, patterns: &[String]) -> Option<String> {
             None
         }
     })
+}
+
+/// Whether a log line is SuperShell's own bookkeeping — the
+/// `[EXEC n | date | order]` marker it writes before every order — and not
+/// output the command produced.
+///
+/// Review of lot 66 (B6): the marker carries the whole order, so the
+/// `watch_patterns` scan used to match the order itself the moment it was
+/// written (`echo "Proceed?"` fired a `Proceed?` watch before anything ran).
+fn is_exec_marker(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("[EXEC ") && trimmed.ends_with(']')
+}
+
+/// One pass of the `watch_patterns` scan over the lines a shell wrote.
+///
+/// The marker SuperShell writes and the echo the terminal repeats are
+/// bookkeeping, not output: a pattern that matches either says nothing about
+/// what the command printed. Returns the pattern and the clean line, in the
+/// order the lines arrived.
+fn watch_pattern_hits(
+    lines: &[&str],
+    patterns: &[String],
+    executions: &[ExecEntry],
+) -> Vec<(String, String)> {
+    let mut hits = Vec::new();
+    for line in lines {
+        let stripped = strip_ansi(line);
+        if is_exec_marker(&stripped) || echoes_the_order_just_written(&stripped, executions) {
+            continue;
+        }
+        if let Some(matched_pattern) = matches_watch_pattern(&stripped, patterns) {
+            hits.push((matched_pattern, clean_notice_line(&stripped)));
+        }
+    }
+    hits
 }
 
 pub(crate) fn start_blocking_watcher(
@@ -867,23 +959,27 @@ pub(crate) fn start_blocking_watcher(
 
                 // Get current watch_patterns from handle
                 let patterns = handle.watch_patterns.lock().unwrap().clone();
+                let executions = handle
+                    .exec_index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
 
                 if !patterns.is_empty() {
-                    for line in &new_lines {
-                        let stripped = strip_ansi(line);
-                        if let Some(matched_pattern) = matches_watch_pattern(&stripped, &patterns) {
-                            let event = SuperShellEvent::WatchPatternMatched {
-                                shell_id: shell_id.clone(),
-                                pattern: matched_pattern,
-                                matched_line: clean_notice_line(&stripped),
-                                owner: handle.owner.clone(),
-                            };
-                            let note = event.agent_note();
-                            global_shell_registry().broadcast(event);
+                    for (matched_pattern, matched_line) in
+                        watch_pattern_hits(&new_lines, &patterns, &executions)
+                    {
+                        let event = SuperShellEvent::WatchPatternMatched {
+                            shell_id: shell_id.clone(),
+                            pattern: matched_pattern,
+                            matched_line,
+                            owner: handle.owner.clone(),
+                        };
+                        let note = event.agent_note();
+                        global_shell_registry().broadcast(event);
 
-                            if let (Some(tx), Some(note)) = (injection_tx.as_ref(), note) {
-                                let _ = tx.send(note);
-                            }
+                        if let (Some(tx), Some(note)) = (injection_tx.as_ref(), note) {
+                            let _ = tx.send(note);
                         }
                     }
                 }
@@ -914,7 +1010,14 @@ pub(crate) fn start_blocking_watcher(
                 .unwrap_or("")
                 .to_string();
 
-            if !looks_like_prompt(&last_line) {
+            if !line_waits_for_input(
+                &last_line,
+                &handle
+                    .exec_index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ) {
                 continue;
             }
 
@@ -1278,6 +1381,92 @@ mod tests {
         let json = serde_json::to_string(&ev).unwrap();
         assert!(json.contains("stdin_blocking"), "json: {json}");
         assert!(json.contains("\"owner\":\"sub-a\""), "json: {json}");
+    }
+
+    /// A shell at its own prompt is ready for the next order, not waiting on
+    /// this one: bash prints `bash-5.3$ ` again when the command it was running
+    /// ended. Sol saw the false alert on 03-12, right after launching a command
+    /// that then finished fine.
+    #[test]
+    fn the_shells_own_prompt_is_not_a_request_for_input() {
+        assert!(!looks_like_prompt("bash-5.3$ "));
+        assert!(
+            !looks_like_prompt("\x1b[1;32msol@casa\x1b[0m:\x1b[1;34m~/src\x1b[0m$ "),
+            "a coloured prompt is the same prompt"
+        );
+        // The rule does not cost a real question: it still asks.
+        assert!(looks_like_prompt("Continue? [Y/n] "));
+    }
+
+    /// The real sequence, as it lands in the log: the order SuperShell wrote,
+    /// the echo the terminal repeats of it, the prompt, and then the output.
+    /// None of the first three is an answer or a request.
+    ///
+    /// Review of lot 66 (B6): the old version used `sleep 5; echo done`, and
+    /// none of its lines would have been a prompt even without the echo rule,
+    /// so it never exercised `echoes_the_order_just_written`. The orders here
+    /// end in `?` and `:`, which `looks_like_prompt` reads as a question.
+    #[test]
+    fn the_echo_of_the_order_and_the_prompt_ask_nothing() {
+        let executions = vec![ExecEntry {
+            number: 1,
+            line: 0,
+            command: "echo Proceed?".to_string(),
+            timestamp: chrono::Utc::now(),
+        }];
+
+        for line in [
+            "bash-5.3$ echo Proceed?",
+            "bash-5.3$",
+            "bash-5.3$ ",
+        ] {
+            assert!(
+                !line_waits_for_input(line, &executions),
+                "this line asks for nothing: {line:?}"
+            );
+        }
+        // The same text with no prompt in front of it is output: the docstring
+        // promises that only the prompt plus the order is the echo.
+        assert!(
+            line_waits_for_input("Almost done:", &executions),
+            "an output line that ends like an order is still output"
+        );
+
+        // The output of the order is not a question either.
+        assert!(!line_waits_for_input("done", &executions));
+
+        // What does ask is still caught, echo or no echo.
+        assert!(line_waits_for_input("Continue? [Y/n] ", &executions));
+        assert!(line_waits_for_input("[sudo] password for sol: ", &executions));
+    }
+
+    /// Review of lot 66 (B6): the `[EXEC n | date | order]` marker SuperShell
+    /// writes before every order carries the whole order, so the
+    /// `watch_patterns` scan read it as output: `echo "Proceed?"` fired a
+    /// `Proceed?` watch the moment it was written, before anything ran.
+    #[test]
+    fn the_exec_marker_and_the_echo_are_not_watched() {
+        let executions = vec![ExecEntry {
+            number: 1,
+            line: 0,
+            command: "echo \"Proceed?\"".to_string(),
+            timestamp: chrono::Utc::now(),
+        }];
+        let patterns = vec!["Proceed?".to_string()];
+        let lines = [
+            "[EXEC 1 | 2026-12-03T10:00:00Z | echo \"Proceed?\"]",
+            "bash-5.3$ echo \"Proceed?\"",
+            "Proceed?",
+        ];
+
+        let hits = watch_pattern_hits(&lines, &patterns, &executions);
+
+        assert_eq!(
+            hits.len(),
+            1,
+            "only the command's own output is an answer: {hits:?}"
+        );
+        assert_eq!(hits[0].0, "Proceed?");
     }
 
     #[test]

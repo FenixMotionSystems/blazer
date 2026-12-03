@@ -568,6 +568,9 @@ impl Agent {
         // The closing todo note is worth one extra call, not a loop: a model
         // that answers twice with the same open list closes the turn.
         let mut todo_close_note_sent = false;
+        // The same, for a child that is concluding without having looked at
+        // anything. One call, once.
+        let mut read_first_note_sent = false;
         self.todo_reminder.start_run();
         // What the model is told when its own reply came back as one line
         // repeated to death. Wording follows the other system notes in this
@@ -2413,6 +2416,36 @@ impl Agent {
                             }
                             continue;
                         }
+                    }
+                    // A one-shot child is concluding without a single tool
+                    // call: nothing was read, searched or run, so whatever it
+                    // is about to answer about has not been looked at. Nobody
+                    // watches it work — the coordinator only sees the result —
+                    // so the harness says it once and gives it one call to look
+                    // (03-12, a design sub-agent's draft with no file read).
+                    // The evidence is the count of batches, never the prose or
+                    // the words of the task; the note itself tells the child to
+                    // say so plainly when the task needs no file at all.
+                    //
+                    // Not for a swarm member: it is addressed again and again,
+                    // so its next message is the nudge.
+                    if !read_first_note_sent
+                        && reads_before_concluding::applies(
+                            self.concludes_once,
+                            self.turn_toolcall_batches.len(),
+                        )
+                    {
+                        read_first_note_sent = true;
+                        let note = reads_before_concluding::NOTE;
+                        tracing::info!(
+                            target: "blazer::reminders",
+                            "a child concluded with no tool call; asking it to read first"
+                        );
+                        self.history.push(ChatMessage::text("user", note));
+                        if native {
+                            self.native_turn_tail.push(ChatMessage::text("user", note));
+                        }
+                        continue;
                     }
                     // No more tool calls → agent loop is truly done
                     let visible_response = strip_model_internal_blocks(&full_response);
@@ -5715,9 +5748,136 @@ pub(crate) mod native_loop_tests {
         assert!(second.contains("continues=no"), "{second}");
     }
 
+    /// A child that answered out of its own head gets one note and one more
+    /// call: "you have not read anything; read before concluding". Seen 03-12,
+    /// a design sub-agent handed in a draft without opening a single file.
+    ///
+    /// The evidence is a count — no tool call in the whole run — never the
+    /// child's prose or the words of its task.
+    #[tokio::test]
+    async fn a_child_that_concludes_without_a_tool_call_is_asked_to_read_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "El diseño me parece correcto.".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "No había leído nada; lo miro.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("child-no-tools".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .is_subagent(true)
+            .concludes_once(true)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("revisa el diseño".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(
+            inputs.len(),
+            2,
+            "the note buys the child exactly one more call, never a loop"
+        );
+        let second = format!("{:?}", inputs[1].messages);
+        assert!(
+            second.contains("have not read a single file"),
+            "the child is told what it did not do: {second}"
+        );
+    }
+
+    /// The main agent is not a child: the person it is talking to can see that
+    /// nothing was read and say so, and a chat answer from what the model knows
+    /// is a real answer.
+    #[tokio::test]
+    async fn the_agent_talking_to_the_person_is_never_nagged_for_reading() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "Dos más dos son cuatro.".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("parent-no-tools".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("cuánto es dos más dos".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "answering a question costs one call, as it always did"
+        );
+    }
+
+    /// A swarm member is a child too, but it is addressed again and again: the
+    /// next message is the nudge, so its own turn must not buy an extra call
+    /// (which is what the fourteen swarm tests said when the rule was "any
+    /// child").
+    #[tokio::test]
+    async fn a_swarm_member_is_not_nagged_between_messages() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "recibido".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("member-no-tools".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .is_subagent(true)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("hola".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "a member answers in one call and waits for the next message"
+        );
+    }
+
     /// The list was created at the start and then left behind: the harness
     /// puts the note in a tool result after N calls with items open, and stops
     /// as soon as the list moves.
+
     #[tokio::test]
     async fn a_stale_todo_list_earns_a_note_after_the_configured_calls() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -9621,6 +9781,14 @@ pub(crate) mod native_loop_tests {
             vec![
                 StreamEvent::Token {
                     content: "first-result".into(),
+                },
+                done(),
+            ],
+            // The child answered without using a tool, so the harness puts one
+            // note in its history and it gets one more call: that is this turn.
+            vec![
+                StreamEvent::Token {
+                    content: "no había nada que leer; first-result".into(),
                 },
                 done(),
             ],
@@ -16933,6 +17101,14 @@ mod auto_reviewer_tests {
             vec![
                 StreamEvent::Token {
                     content: "primera tarea hecha".into(),
+                },
+                done(),
+            ],
+            // The child's first turn used no tool, so the harness answers it
+            // with one note and one more call before the result is reported.
+            vec![
+                StreamEvent::Token {
+                    content: "no había nada que leer; primera tarea hecha".into(),
                 },
                 done(),
             ],

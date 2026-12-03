@@ -503,11 +503,13 @@ pub struct BackendProviderView {
     pub model_output_tokens: BTreeMap<String, u32>,
     pub model_reasoning_efforts: BTreeMap<String, String>,
     /// The reasoning-effort ladder each model actually takes, keyed by model id
-    /// — an override when the provider has one, else models.dev, and absent when
-    /// nobody describes the model. The TUI's `/effort` and its profile form read
-    /// this in server mode: the models a server alone carries are missing from
-    /// the client's own copy of the catalogue, and they used to fall back to the
-    /// generic levels.
+    /// — the person's own override when there is one, else the catalogue's
+    /// rungs, else the built-in table, and absent when the model takes none.
+    /// The TUI's `/effort` and its profile form read this in server mode, and so
+    /// does the web's effort selector: the models a server alone carries are
+    /// missing from any client's own copy of the catalogue, and when each
+    /// surface fell back on its own table the same model showed two ladders.
+    /// See `effective_effort_ladders`.
     #[serde(default)]
     pub model_effort_values: BTreeMap<String, Vec<String>>,
     pub vision_supported: bool,
@@ -555,6 +557,102 @@ pub struct BackendProviderView {
 pub struct ModelPriceView {
     pub input: f64,
     pub output: f64,
+}
+
+/// The reasoning ladder every advertised model of this provider takes, keyed by
+/// model id: the person's own when written by hand, else the catalogue's rungs,
+/// else the built-in table — the same answer `/api/backend/valid-efforts`
+/// gives. One field, read by both surfaces: the TUI's `/effort` picker and
+/// profile form, and the web's effort selector. On 03-12 the same Inkling model
+/// showed `low/medium/high/max` in the TUI and `none/on` in the web — one model,
+/// two ladders — because each surface asked a different server question.
+///
+/// `caps` is what the endpoint announced in `/props` (see
+/// `BackendManager::probed_effort_caps`). It used to be
+/// `ReasoningCaps::default()`, which says `is_llamacpp = false`: the
+/// llama.cpp branch never ran here, so a toggle-only local model was painted
+/// the generic five levels instead of `none/on`, and one with no reasoning
+/// control showed a selector it did not have (review of lot 66, B2).
+fn effective_effort_ladders(
+    provider_id: &str,
+    config: &LlmConfig,
+    caps: &blazer_common::reasoning::ReasoningCaps,
+) -> BTreeMap<String, Vec<String>> {
+    // One catalogue read for the whole provider: the entry is cloned once and
+    // every model of it asks that entry. The version that asked the catalogue
+    // per model cloned the whole baked snapshot thousands of times, and the
+    // snapshot took minutes (the server suite never finished).
+    let entry = blazer_common::llm::catalog_entry_for(provider_id);
+    let mut out = BTreeMap::new();
+    for model in config.advertised_models() {
+        let (values, _name) = efforts_answer_with_entry(
+            config.manual_effort_values_for(&model),
+            provider_id,
+            &model,
+            caps,
+            entry.as_ref(),
+        );
+        if !values.is_empty() {
+            out.insert(model, values);
+        }
+    }
+    out
+}
+
+/// Ask a llama.cpp endpoint what its chat template can do, the one `/props`
+/// call the reasoning answers are read from.
+///
+/// Any failure — no server, a 404 from something that is not llama.cpp, a body
+/// that is not JSON — falls back to empty caps, which is exactly the answer
+/// the catalogue and the table already gave.
+async fn probe_props_caps(base_url: &str) -> blazer_common::reasoning::ReasoningCaps {
+    let url = blazer_common::reasoning::props_url_for_base(base_url);
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+    else {
+        return blazer_common::reasoning::ReasoningCaps::default();
+    };
+    match client.get(&url).send().await {
+        Ok(response) => match response.text().await {
+            Ok(body) => blazer_common::reasoning::parse_props_caps(&body),
+            Err(_) => blazer_common::reasoning::ReasoningCaps::default(),
+        },
+        Err(_) => blazer_common::reasoning::ReasoningCaps::default(),
+    }
+}
+
+/// The `valid`/`providerName` pair the server answers for one model: the
+/// hand-written ladder first, then what the endpoint announced about itself,
+/// then the catalogue and the built-in tables.
+///
+/// It lives beside the snapshot because both readers need the same answer — the
+/// snapshot for every surface (`effective_effort_ladders`) and the
+/// `/api/backend/valid-efforts` endpoint for a surface asking about one pair.
+/// Two implementations of this chain are how one model came to show two
+/// ladders.
+pub fn efforts_answer(
+    manual: Option<Vec<String>>,
+    provider_id: &str,
+    model: &str,
+    caps: &blazer_common::reasoning::ReasoningCaps,
+) -> (Vec<String>, String) {
+    let entry = blazer_common::llm::catalog_entry_for(provider_id);
+    efforts_answer_with_entry(manual, provider_id, model, caps, entry.as_ref())
+}
+
+/// [`efforts_answer`] with the provider's catalogue entry already in hand.
+pub fn efforts_answer_with_entry(
+    manual: Option<Vec<String>>,
+    provider_id: &str,
+    model: &str,
+    caps: &blazer_common::reasoning::ReasoningCaps,
+    entry: Option<&blazer_common::llm::DirectProviderCatalogEntry>,
+) -> (Vec<String>, String) {
+    match manual.filter(|values| !values.is_empty()) {
+        Some(values) => (values, model.to_string()),
+        None => blazer_common::llm::valid_efforts_with_caps_and_entry(provider_id, model, caps, entry),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -866,6 +964,18 @@ pub struct BackendManager {
     /// point is that a conversation's next turn finds the slot its cache is
     /// in, and a scheduler created per request would forget everything.
     slot_schedulers: RwLock<BTreeMap<String, Arc<crate::slots::SlotScheduler>>>,
+    /// What each endpoint announced about its reasoning control in `/props`,
+    /// with when it was asked.
+    ///
+    /// The snapshot runs on every `/api/backend` and answered the llama.cpp
+    /// question without asking it: `ReasoningCaps::default()` says
+    /// `is_llamacpp = false`, so a toggle-only llama.cpp was painted the
+    /// generic `low/medium/high/max` and one with no reasoning control showed
+    /// a selector it never had (review of lot 66, B2). One probe per provider
+    /// per minute gives the snapshot the same answer
+    /// `/api/backend/valid-efforts` gets, without putting a `/props` timeout
+    /// in front of every refresh.
+    effort_caps: RwLock<BTreeMap<String, (std::time::Instant, blazer_common::reasoning::ReasoningCaps)>>,
     /// Clients built for a (provider, model) pair other than the provider's
     /// configured one. Kept so a per-request model does not pay for a fresh
     /// connection pool on every turn.
@@ -1133,6 +1243,7 @@ impl BackendManager {
             deleted_default_fallbacks: std::sync::atomic::AtomicUsize::new(0),
             reload_gate: tokio::sync::Mutex::new(()),
             slot_schedulers: RwLock::new(BTreeMap::new()),
+            effort_caps: RwLock::new(BTreeMap::new()),
         })
     }
 
@@ -2007,7 +2118,70 @@ impl BackendManager {
         self.embeddings_provider_id.read().await.is_some()
     }
 
+    /// How long one `/props` answer is reused. A running server's chat
+    /// template does not change without a restart, and a minute keeps the
+    /// snapshot off the network on every refresh it serves.
+    const EFFORT_CAPS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// What this endpoint announced about its reasoning control, asked once
+    /// per provider per [`Self::EFFORT_CAPS_TTL`].
+    ///
+    /// Shared by the snapshot and `/api/backend/valid-efforts` so the two
+    /// surfaces answer with the same caps — that is the whole point of lote 66
+    /// (one ladder for the TUI and the web). Only a llama.cpp endpoint is
+    /// asked: it is the only one that serves `/props`, and `ReasoningCaps`
+    /// only changes an answer when `is_llamacpp` is true.
+    pub async fn probed_effort_caps(
+        &self,
+        provider_id: &str,
+    ) -> blazer_common::reasoning::ReasoningCaps {
+        let target = {
+            let providers = self.providers.read().await;
+            providers
+                .get(provider_id)
+                .filter(|runtime| runtime.config.provider == "llamacpp")
+                .map(|runtime| runtime.config.base_url.clone())
+        };
+        let Some(base_url) = target else {
+            return blazer_common::reasoning::ReasoningCaps::default();
+        };
+        if let Some((asked_at, caps)) = self.effort_caps.read().await.get(provider_id) {
+            if asked_at.elapsed() < Self::EFFORT_CAPS_TTL {
+                return caps.clone();
+            }
+        }
+        let caps = probe_props_caps(&base_url).await;
+        self.effort_caps
+            .write()
+            .await
+            .insert(provider_id.to_string(), (std::time::Instant::now(), caps.clone()));
+        caps
+    }
+
+    /// The probed caps of every provider the snapshot has to ask about.
+    async fn snapshot_effort_caps(
+        &self,
+    ) -> BTreeMap<String, blazer_common::reasoning::ReasoningCaps> {
+        let ids: Vec<String> = {
+            let providers = self.providers.read().await;
+            providers
+                .iter()
+                .filter(|(_, runtime)| runtime.config.provider == "llamacpp")
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let mut caps = BTreeMap::new();
+        for id in ids {
+            caps.insert(id.clone(), self.probed_effort_caps(&id).await);
+        }
+        caps
+    }
+
     pub async fn snapshot(&self) -> Result<BackendStateView> {
+        // Before the provider list is read: the probe is async, and the guard
+        // must not cross an await. Only llama.cpp endpoints are asked; every
+        // other provider keeps the default caps and the table it had.
+        let effort_caps = self.snapshot_effort_caps().await;
         let routes = self.route_handles().await?;
         let active_id = routes.agent.id.clone();
         let providers = self.providers.read().await;
@@ -2027,6 +2201,7 @@ impl BackendManager {
         let configured_decision_model = self.decision_model.read().await.clone();
         let configured_designer_model = self.designer_model.read().await.clone();
 
+        let no_probe = blazer_common::reasoning::ReasoningCaps::default();
         let views = providers
             .iter()
             .map(|(id, runtime)| {
@@ -2045,7 +2220,11 @@ impl BackendManager {
                     model_context_sizes: runtime.config.model_context_sizes.clone(),
                     model_output_tokens: runtime.config.model_output_tokens.clone(),
                     model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
-                    model_effort_values: runtime.config.model_effort_values(),
+                    model_effort_values: effective_effort_ladders(
+                        id,
+                        &runtime.config,
+                        effort_caps.get(id).unwrap_or(&no_probe),
+                    ),
                     vision_supported: runtime.config.vision_supported_for_active_model(),
                     vision_capable: runtime.config.any_model_supports_vision(),
                     model_metadata_source: runtime.config.model_metadata_source.clone(),
@@ -7918,6 +8097,13 @@ pub(crate) mod tests {
             },
         );
         config.providers.insert("alpha".into(), alpha);
+        // A catalogue provider, so the rungs models.dev lists for this exact
+        // model are in the answer both surfaces read.
+        let mut catalogued = local_provider("Abliteration", "abliterated-model");
+        catalogued.models = vec!["abliterated-model".into()];
+        config
+            .providers
+            .insert("abliteration-ai".into(), catalogued);
         let manager = BackendManager::new(&config).unwrap();
 
         let view = manager.snapshot().await.unwrap();
@@ -7927,16 +8113,186 @@ pub(crate) mod tests {
             Some(&vec!["low".to_string(), "max".to_string()]),
             "the ladder of the model that declares one"
         );
-        assert!(
-            !alpha.model_effort_values.contains_key("alpha-model"),
-            "a model nobody describes stays out of the map: {:?}",
-            alpha.model_effort_values
+        assert_eq!(
+            alpha.model_effort_values.get("alpha-model"),
+            Some(&vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "max".to_string()
+            ]),
+            "a model nobody describes still answers with the table's ladder: a \
+             surface that got nothing here fell back on its own list and showed \
+             a second ladder for the same model (lote 66)"
         );
 
         let json = serde_json::to_value(alpha).unwrap();
         assert!(
             json.get("modelEffortValues").is_some(),
             "the wire name the TUI reads: {json}"
+        );
+
+        // The Inkling case of 03-12: the catalogue names seven rungs for this
+        // model, and this is the field the TUI and the web both paint.
+        let catalogued = view
+            .providers
+            .iter()
+            .find(|p| p.id == "abliteration-ai")
+            .unwrap();
+        assert_eq!(
+            catalogued.model_effort_values.get("abliterated-model"),
+            Some(&vec![
+                "none".to_string(),
+                "minimal".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string()
+            ]),
+            "the catalogue's rungs, not a surface's own guess"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// A local stand-in for a llama.cpp `/props` endpoint. Answers every GET
+    /// with `body`, so the snapshot's probe never touches the network.
+    async fn fake_props_endpoint(body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    /// Review of lot 66 (B2): the snapshot built its ladders with
+    /// `ReasoningCaps::default()`, which says `is_llamacpp = false`, so the
+    /// llama.cpp branch never ran there. A template with only a thinking
+    /// switch was painted the generic `low/medium/high/max` instead of the
+    /// `none/on` it actually has.
+    #[tokio::test]
+    async fn a_toggle_only_llamacpp_paints_none_and_on_in_the_snapshot() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-props-toggle.json");
+        let auth_path = unique_temp_path("auth-props-toggle.json");
+        let routes_path = unique_temp_path("routes-props-toggle.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        // A chat template that knows `enable_thinking` and no named tiers:
+        // llama.cpp's on/off shape.
+        let base_url = fake_props_endpoint(
+            r#"{"chat_template":"{% if enable_thinking %}thinking{% endif %}","chat_template_caps":{}}"#,
+        )
+        .await;
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut local = local_provider("Local", "inkling-2-mini");
+        local.base_url = base_url;
+        config.providers.insert("local".into(), local);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        let local = view.providers.iter().find(|p| p.id == "local").unwrap();
+        assert_eq!(
+            local.model_effort_values.get("inkling-2-mini"),
+            Some(&vec!["none".to_string(), "on".to_string()]),
+            "the template's own answer, not the generic five levels"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The other side of the same question: a template with no reasoning
+    /// control at all. The snapshot must say nothing for that model, so the
+    /// selector stays hidden instead of offering four levels that do nothing.
+    #[tokio::test]
+    async fn a_llamacpp_without_reasoning_control_gets_no_ladder_in_the_snapshot() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-props-none.json");
+        let auth_path = unique_temp_path("auth-props-none.json");
+        let routes_path = unique_temp_path("routes-props-none.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let base_url = fake_props_endpoint(
+            r#"{"chat_template":"{% for m in messages %}{{ m.content }}{% endfor %}","chat_template_caps":{}}"#,
+        )
+        .await;
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut local = local_provider("Local", "plain-model");
+        local.base_url = base_url;
+        config.providers.insert("local".into(), local);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        let local = view.providers.iter().find(|p| p.id == "local").unwrap();
+        assert!(
+            !local.model_effort_values.contains_key("plain-model"),
+            "no reasoning control means no ladder: {:?}",
+            local.model_effort_values
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// And a template that announces its own tiers (Qwen3.8's `xhigh`): the
+    /// snapshot offers those, not the table's, or the request fails on a rung
+    /// the model never had.
+    #[tokio::test]
+    async fn a_llamacpp_with_its_own_ladder_keeps_its_rungs_in_the_snapshot() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-props-ladder.json");
+        let auth_path = unique_temp_path("auth-props-ladder.json");
+        let routes_path = unique_temp_path("routes-props-ladder.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let base_url = fake_props_endpoint(
+            r#"{"chat_template":"{% if enable_thinking %}x{% endif %}","chat_template_caps":{"reasoning_effort_levels":["low","medium","xhigh"]}}"#,
+        )
+        .await;
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut local = local_provider("Local", "qwen3.8-27b");
+        local.base_url = base_url;
+        config.providers.insert("local".into(), local);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let view = manager.snapshot().await.unwrap();
+        let local = view.providers.iter().find(|p| p.id == "local").unwrap();
+        assert_eq!(
+            local.model_effort_values.get("qwen3.8-27b"),
+            Some(&vec![
+                "none".to_string(),
+                "low".to_string(),
+                "medium".to_string(),
+                "xhigh".to_string()
+            ]),
+            "the tiers the template names, not the table's"
         );
 
         let _ = std::fs::remove_file(providers_path);
@@ -8282,7 +8638,16 @@ pub(crate) mod tests {
                             .then(|| line["authorization:".len()..].trim().to_string())
                     })
                     .unwrap_or_default();
-                recorded.lock().unwrap().push(authorization);
+                recorded.lock().unwrap().push(format!(
+                    "{} {authorization}",
+                    asked
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                ));
                 let response = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -8399,13 +8764,32 @@ pub(crate) mod tests {
             .expect("a provider that is not the subscription is untouched");
         upstream.abort();
 
-        // The list, and the price book that rides along with it: two requests,
-        // both on this provider's key.
+        // The list, the price book that rides along with it, and — since lot
+        // 69 — one `/props` ask for the reasoning caps the snapshot paints.
         let headers = seen.lock().unwrap().clone();
         assert!(!headers.is_empty(), "the provider was asked: {headers:?}");
+        for header in &headers {
+            let (path, authorization) = header.split_once(' ').unwrap_or(("", header));
+            if path.ends_with("/props") {
+                // llama.cpp ignores the header: a key here would be news.
+                assert!(
+                    authorization.is_empty(),
+                    "the caps probe carries no key: {header}"
+                );
+            } else {
+                assert_eq!(
+                    authorization, "Bearer sk-local",
+                    "every other request uses this provider's key: {header}"
+                );
+            }
+        }
         assert!(
-            headers.iter().all(|header| header == "Bearer sk-local"),
-            "the subscription's dead token is not this provider's business: {headers:?}"
+            headers
+                .iter()
+                .filter(|header| !header.starts_with("/props"))
+                .count()
+                >= 2,
+            "the list and the price book were asked: {headers:?}"
         );
 
         let _ = std::fs::remove_file(providers_path);
