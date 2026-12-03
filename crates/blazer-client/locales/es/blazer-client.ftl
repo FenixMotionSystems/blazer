@@ -1405,7 +1405,7 @@ help-cmd-model-detail = Abre un selector filtrable de modelos para cambiar el mo
 
 help-cmd-effort-title = /effort, /e
 help-cmd-effort-summary = Ver/cambiar nivel de esfuerzo de razonamiento.
-help-cmd-effort-detail = Controla la profundidad del razonamiento. El selector enseña solo los niveles que admite el modelo de esta sesión (la escala completa es none, minimal, low, medium, high, xhigh, max; «Predeterminado» deja el del proveedor). Mayor esfuerzo usa más tokens y tarda más, pero razona mejor.
+help-cmd-effort-detail = Controla la profundidad del razonamiento. El selector enseña solo los niveles que admite el modelo de esta sesión (la escala completa es none, on, minimal, low, medium, high, xhigh, max; «Auto» deja el del proveedor). Mayor esfuerzo usa más tokens y tarda más, pero razona mejor.
 
 help-cmd-generation-title = /generation, /gen
 help-cmd-generation-summary = Niveles de generación de imagen y vídeo (Ember, Bolt, Blaze).

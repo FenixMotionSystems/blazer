@@ -1404,7 +1404,7 @@ help-cmd-model-detail = Opens a filterable model picker to switch the active LLM
 
 help-cmd-effort-title = /effort, /e
 help-cmd-effort-summary = View/change thinking effort level.
-help-cmd-effort-detail = Controls reasoning depth. The picker only shows the levels this session's model accepts (the full scale is none, minimal, low, medium, high, xhigh, max; «Default» keeps the provider's). Higher effort uses more tokens and takes longer, but reasons better.
+help-cmd-effort-detail = Controls reasoning depth. The picker only shows the levels this session's model accepts (the full scale is none, on, minimal, low, medium, high, xhigh, max; «Auto» keeps the provider's). Higher effort uses more tokens and takes longer, but reasons better.
 
 help-cmd-generation-title = /generation, /gen
 help-cmd-generation-summary = Image and video generation tiers (Ember, Bolt, Blaze).
