@@ -351,6 +351,12 @@ impl App {
     /// (older), Ctrl+R (older too, as in readline), Enter (accept) and Esc
     /// (give the draft back). With a modal open it stays out of the way: in the
     /// session picker Ctrl+R is still rename.
+    ///
+    /// Any other key accepts the match and leaves the search, the way readline
+    /// does: the found line is the composer's, and the key does there what it
+    /// always does. Leaving the search open kept the next letter going to the
+    /// query instead of the line — ←/→/Fin and then a letter rewrote the whole
+    /// thing (03-12).
     pub(super) fn handle_history_search_key(&mut self, key: KeyEvent) -> bool {
         let open = self
             .active_session()
@@ -367,7 +373,15 @@ impl App {
         match key.code {
             KeyCode::Enter => self.history_search_accept(),
             KeyCode::Esc => self.history_search_cancel(),
-            KeyCode::Backspace => self.history_search_backspace(),
+            KeyCode::Backspace => {
+                if self.history_search_backspace() {
+                    return true;
+                }
+                // An empty query leaves nothing to widen: the search is over,
+                // and Backspace then deletes in the line it found.
+                self.history_search_accept();
+                false
+            }
             KeyCode::Up => self.history_search_older(),
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.history_search_older()
@@ -377,7 +391,12 @@ impl App {
             {
                 self.history_search_type(ch)
             }
-            _ => false,
+            _ => {
+                // Not a key of the search: accept what it found and let the
+                // composer have the key.
+                self.history_search_accept();
+                false
+            }
         }
     }
 
@@ -737,6 +756,60 @@ mod tests {
         assert!(app.handle_history_search_key(key(KeyCode::Enter)));
         assert!(app.active_session().unwrap().history_search.is_none());
         assert_eq!(app.active_session().unwrap().input, "mira el lote 60");
+    }
+
+    /// 03-12: with the search open, ←/→/Fin/Inicio/Supr were handed to the
+    /// composer while the search stayed open, so the next letter went into the
+    /// query — which no longer matched, and the composer was emptied.
+    #[test]
+    fn an_editing_key_accepts_the_match_and_closes_the_search() {
+        for nav in [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Delete,
+            KeyCode::Tab,
+        ] {
+            let mut app = with_history(&["arregla el lote 57", "mira el lote 60"]);
+            assert!(app.handle_history_search_key(ctrl_r()));
+            for ch in "lote 6".chars() {
+                assert!(app.handle_history_search_key(key(KeyCode::Char(ch))));
+            }
+            assert_eq!(app.active_session().unwrap().input, "mira el lote 60");
+
+            assert!(
+                !app.handle_history_search_key(key(nav)),
+                "{nav:?} belongs to the composer once the search lets go"
+            );
+            let session = app.active_session().unwrap();
+            assert!(
+                session.history_search.is_none(),
+                "{nav:?} left the search open"
+            );
+            assert_eq!(
+                session.input, "mira el lote 60",
+                "{nav:?} must not touch the line it found"
+            );
+
+            // And the next letter is a letter of the line, not of the query.
+            assert!(!app.handle_history_search_key(key(KeyCode::Char(' '))));
+            assert!(app.active_session().unwrap().history_search.is_none());
+        }
+    }
+
+    /// Backspace with an empty query is the end of the search too: it used to
+    /// fall through to the composer and eat a letter of the line it had found,
+    /// with the search still open.
+    #[test]
+    fn backspace_with_an_empty_query_closes_the_search() {
+        let mut app = with_history(&["una vieja", "otra vieja"]);
+        assert!(app.handle_history_search_key(ctrl_r()));
+        assert_eq!(app.active_session().unwrap().input, "otra vieja");
+
+        assert!(!app.handle_history_search_key(key(KeyCode::Backspace)));
+        assert!(app.active_session().unwrap().history_search.is_none());
+        assert_eq!(app.active_session().unwrap().input, "otra vieja");
     }
 
     #[test]
