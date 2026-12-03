@@ -54,6 +54,9 @@ pub async fn run_cli(options: RunOptions) -> Result<i32> {
         mode: options.mode.clone(),
         profile: options.profile.clone(),
         connection: options.connection.clone(),
+        // `blazer run` says nothing about it: the profile, then the connection
+        // in `client.toml`, decide.
+        effort: None,
         name: options.name.clone(),
         max_cost,
         max_steps,
