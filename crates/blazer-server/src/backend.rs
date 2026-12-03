@@ -1379,6 +1379,18 @@ impl BackendManager {
                 }
             };
 
+        self.apply_chatgpt_credential(credential.access_token).await
+    }
+
+    /// Put a renewed bearer in the provider and drop every client built with
+    /// the old one.
+    ///
+    /// Split from the store round trip so a test can hand over a token without
+    /// the network. Dropping the provider's own client is not enough: a turn
+    /// that names a model other than the provider's active one is served by
+    /// `model_clients`, one client per (provider, model), each carrying the
+    /// bearer that was current when it was built.
+    async fn apply_chatgpt_credential(&self, access_token: String) -> SubscriptionCredential {
         // Rebuild only when the token actually moved. `subscription_credential`
         // returns the stored one untouched on the common path, and rebuilding a
         // client per turn would throw away connection reuse for nothing.
@@ -1387,7 +1399,7 @@ impl BackendManager {
             let unchanged = providers
                 .get("chatgpt")
                 .and_then(|runtime| runtime.config.api_key.as_deref())
-                == Some(credential.access_token.as_str());
+                == Some(access_token.as_str());
             if unchanged {
                 return SubscriptionCredential::Usable;
             }
@@ -1397,8 +1409,19 @@ impl BackendManager {
         let Some(runtime) = providers.get_mut("chatgpt") else {
             return SubscriptionCredential::NotSubscribed;
         };
-        runtime.config.api_key = Some(credential.access_token);
+        runtime.config.api_key = Some(access_token);
         runtime.forget_client();
+        drop(providers);
+
+        // The per-(provider, model) cache is the other half: every client in it
+        // carries the bearer that was current when it was built, and a turn
+        // naming a model that is not the provider's active one goes through
+        // there. Without this, a renewed token left those clients answering 401
+        // until the process restarted.
+        self.model_clients
+            .write()
+            .await
+            .retain(|(provider_id, _), _| provider_id.as_str() != "chatgpt");
         SubscriptionCredential::Usable
     }
 
@@ -8581,5 +8604,159 @@ pub(crate) mod tests {
             metrics.auto_compact_threshold_tokens, 244_800,
             "90 % of 272k, not the 945 000 a 1.05M window would wait for"
         );
+    }
+
+    /// A fake `/responses` endpoint: it records the bearer of every request and
+    /// closes with a finished stream. Enough to see which token a client
+    /// carries on the wire, without reaching ChatGPT.
+    async fn spawn_responses_upstream() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = sock.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                    // The whole request, body included: answering after the
+                    // head alone makes the client see its body write fail and
+                    // retry, which files a phantom connection here.
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length: ")
+                                    .or_else(|| line.strip_prefix("Content-Length: "))
+                            })
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if text.len() >= head_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let asked = String::from_utf8_lossy(&raw).to_string();
+                let authorization = asked
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .starts_with("authorization:")
+                            .then(|| line["authorization:".len()..].trim().to_string())
+                    })
+                    .unwrap_or_default();
+                recorded.lock().unwrap().push(authorization);
+                let body =
+                    "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen, handle)
+    }
+
+    /// 03-12, audit finding 6: a renewed subscription bearer must reach the
+    /// clients already built for the provider's OTHER models.
+    ///
+    /// `ensure_chatgpt_credential_fresh` rebuilt the provider's own client, but
+    /// `model_clients` keeps one per (provider, model), each carrying the
+    /// bearer of the moment it was built. A turn naming `gpt-6.2-sol` while the
+    /// provider sat on `gpt-6-astra` therefore used a client built with the
+    /// expired token and answered 401 until the process restarted — once every
+    /// ten days, and hidden by deploys that restart the server anyway.
+    #[tokio::test]
+    async fn a_renewed_subscription_token_reaches_the_clients_built_for_other_models() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-chatgpt-renewed.json");
+        let auth_path = unique_temp_path("auth-chatgpt-renewed.json");
+        let routes_path = unique_temp_path("routes-chatgpt-renewed.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let (base, seen, upstream) = spawn_responses_upstream().await;
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("chatgpt".into());
+        let mut chatgpt = local_provider("ChatGPT (suscripción)", "gpt-6-astra");
+        // The real subscription speaks the Responses wire; with no account in
+        // the store `to_provider_config_for` does not force it, so say it here.
+        chatgpt.provider = "responses".into();
+        chatgpt.base_url = base;
+        chatgpt.api_key = Some("at-old".into());
+        config.providers.insert("chatgpt".into(), chatgpt);
+        let manager = BackendManager::new(&config).unwrap();
+
+        // A model that is not the provider's own: its client lives in the
+        // per-(provider, model) cache, the one renewal used to leave behind.
+        let model = "gpt-6.2-sol-audit";
+        let first = manager
+            .provider_handle_for("chatgpt", Some(model))
+            .await
+            .unwrap();
+        let cached = manager
+            .provider_handle_for("chatgpt", Some(model))
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first.client, &cached.client),
+            "the pair's client is cached, or this test proves nothing"
+        );
+
+        // The renewal, as the store hands it over once the token has moved.
+        assert_eq!(
+            manager.apply_chatgpt_credential("at-new".into()).await,
+            SubscriptionCredential::Usable
+        );
+
+        let renewed = manager
+            .provider_handle_for("chatgpt", Some(model))
+            .await
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&first.client, &renewed.client),
+            "a renewed token must not leave the cached client in place"
+        );
+
+        // What each client actually puts on the wire.
+        for handle in [first, renewed] {
+            let mut rx = handle.client.stream_completion(
+                blazer_common::llm::ChatInput::default(),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+        }
+        upstream.abort();
+
+        let headers = seen.lock().unwrap().clone();
+        assert_eq!(
+            headers,
+            vec!["Bearer at-old".to_string(), "Bearer at-new".to_string()],
+            "the second turn carries the renewed bearer"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
     }
 }
