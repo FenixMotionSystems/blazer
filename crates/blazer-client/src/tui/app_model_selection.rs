@@ -347,52 +347,35 @@ impl App {
     /// part of the wire vocabulary — it's a sentinel meaning "use the
     /// provider/model's own default" — so it's always kept regardless of
     /// capability filtering.
+    ///
+    /// `value` is the rung as the API spells it (`none`, `low`, `on`…): that is
+    /// what goes on the wire, and a translated value would be rejected. The
+    /// `label` is the person's word for it, and it is the same word the web's
+    /// selector paints for the same rung — one model, one ladder, named one way
+    /// on both surfaces (lote 66: the TUI said `none`/`low` where the web said
+    /// «Desactivado»/«Bajo», and the TUI had no `on` rung at all, so a
+    /// thinking on/off endpoint could not be turned back on from here).
     fn all_effort_picker_options(lang: &unic_langid::LanguageIdentifier) -> Vec<EffortPickerOption> {
-        // The rungs themselves stay as the API spells them: `none`, `low`,
-        // `high` are what goes on the wire, and a translated value would be
-        // rejected. Only the sentinel's name and every explanation are ours.
         let detail = |key: &str| i18n::t_simple(lang, key).to_string();
+        let rung = |value: &str, label_key: &str, detail_key: &str| EffortPickerOption {
+            label: i18n::t_simple(lang, label_key).to_string(),
+            value: Some(value.into()),
+            detail: detail(detail_key),
+        };
         vec![
             EffortPickerOption {
                 label: i18n::t_simple(lang, "effort-option-default").to_string(),
                 value: None,
                 detail: detail("effort-detail-default"),
             },
-            EffortPickerOption {
-                label: "none".into(),
-                value: Some("none".into()),
-                detail: detail("effort-detail-none"),
-            },
-            EffortPickerOption {
-                label: "minimal".into(),
-                value: Some("minimal".into()),
-                detail: detail("effort-detail-minimal"),
-            },
-            EffortPickerOption {
-                label: "low".into(),
-                value: Some("low".into()),
-                detail: detail("effort-detail-low"),
-            },
-            EffortPickerOption {
-                label: "medium".into(),
-                value: Some("medium".into()),
-                detail: detail("effort-detail-medium"),
-            },
-            EffortPickerOption {
-                label: "high".into(),
-                value: Some("high".into()),
-                detail: detail("effort-detail-high"),
-            },
-            EffortPickerOption {
-                label: "xhigh".into(),
-                value: Some("xhigh".into()),
-                detail: detail("effort-detail-xhigh"),
-            },
-            EffortPickerOption {
-                label: "max".into(),
-                value: Some("max".into()),
-                detail: detail("effort-detail-max"),
-            },
+            rung("none", "effort-label-none", "effort-detail-none"),
+            rung("on", "effort-label-on", "effort-detail-on"),
+            rung("minimal", "effort-label-minimal", "effort-detail-minimal"),
+            rung("low", "effort-label-low", "effort-detail-low"),
+            rung("medium", "effort-label-medium", "effort-detail-medium"),
+            rung("high", "effort-label-high", "effort-detail-high"),
+            rung("xhigh", "effort-label-xhigh", "effort-detail-xhigh"),
+            rung("max", "effort-label-max", "effort-detail-max"),
         ]
     }
 
@@ -730,8 +713,8 @@ mod effort_picker_filter_tests {
     // the one setting the model cannot honour. Only "Default" survives now.
     // The picker used to hand out options in the order they were typed — `none`
     // below `high`, `max` above `xhigh` — so the ladder read as noise in the
-    // modal. Weakest to strongest, always: Default, none, minimal, low, medium,
-    // high, xhigh, max.
+    // modal. Weakest to strongest, always: Default, none, on, minimal, low,
+    // medium, high, xhigh, max — the same order the web's selector uses.
     #[test]
     fn all_effort_picker_options_run_from_lax_to_strong() {
         let values: Vec<Option<String>> = App::all_effort_picker_options(&crate::tui::i18n::lang_es())
@@ -743,6 +726,7 @@ mod effort_picker_filter_tests {
             vec![
                 None,
                 Some("none".into()),
+                Some("on".into()),
                 Some("minimal".into()),
                 Some("low".into()),
                 Some("medium".into()),
@@ -751,6 +735,45 @@ mod effort_picker_filter_tests {
                 Some("max".into()),
             ]
         );
+    }
+
+    /// One rung, one word, on both surfaces: these are the labels the web's
+    /// selector paints for the same values (`reasoningEffort*` in
+    /// `web/src/lib/i18n.ts`), in both languages. The value stays the API's
+    /// word — that is what goes on the wire.
+    #[test]
+    fn every_rung_is_named_the_same_way_the_web_names_it() {
+        let labels = |lang| {
+            App::all_effort_picker_options(&lang)
+                .into_iter()
+                .filter_map(|option| option.value.map(|value| (value, option.label)))
+                .collect::<std::collections::BTreeMap<String, String>>()
+        };
+
+        let es = labels(crate::tui::i18n::lang_es());
+        assert_eq!(es["none"], "Desactivado");
+        assert_eq!(es["on"], "Activado");
+        assert_eq!(es["minimal"], "Mínimo");
+        assert_eq!(es["low"], "Bajo");
+        assert_eq!(es["medium"], "Medio");
+        assert_eq!(es["high"], "Alto");
+        assert_eq!(es["xhigh"], "Muy alto");
+        assert_eq!(es["max"], "Máximo");
+        assert_eq!(
+            App::all_effort_picker_options(&crate::tui::i18n::lang_es())[0].label,
+            "Auto",
+            "the sentinel is the web's word too"
+        );
+
+        let en = labels(crate::tui::i18n::lang_en());
+        assert_eq!(en["none"], "Off");
+        assert_eq!(en["on"], "On");
+        assert_eq!(en["minimal"], "Minimal");
+        assert_eq!(en["low"], "Low");
+        assert_eq!(en["medium"], "Medium");
+        assert_eq!(en["high"], "High");
+        assert_eq!(en["xhigh"], "Extra high");
+        assert_eq!(en["max"], "Max");
     }
 
     // Filtering drops rungs the model can't honour but must never reshuffle:
