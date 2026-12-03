@@ -1598,10 +1598,18 @@ mod server_tool_mode_tests {
     // 2026-11-13 (encargo 37): a server-mode session never learned that the
     // server's tool mode had changed — the cache was read once and reused for
     // the life of the process. Building the agent asks again.
+    //
+    // Since 2026-12-03 it asks without waiting: a stale cache used to mean a
+    // blocking `/api/backend` on the thread the person is typing on, and one
+    // Enter in the log of that day spent 333 blocking reads on it. The read
+    // goes to the runtime, the loop takes the answer, and the next turn runs
+    // with it — which is what this test now walks.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_server_mode_agent_picks_up_a_tool_mode_change_on_the_next_turn() {
         let url = pretend_server(vec![TEXT_STATE, NATIVE_STATE]);
         let mut app = server_mode_app(&url);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.backend_refresh_tx = Some(tx);
 
         // Turn 1: the cache is empty, so this reads the server.
         assert_eq!(
@@ -1617,11 +1625,31 @@ mod server_tool_mode_tests {
                 - std::time::Duration::from_secs(1),
         );
 
-        // Turn 2 — what `handle_submit` hands the `AgentBuilder`.
+        // Turn 2 — what `handle_submit` hands the `AgentBuilder` — uses what it
+        // already has and leaves the read on its way. It does not wait.
+        assert_eq!(
+            app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
+            ToolMode::Text
+        );
+        assert!(
+            app.refreshing_backend,
+            "the read must be on the runtime, not on the drawing thread"
+        );
+
+        // The loop takes the answer, exactly as `run_loop` does.
+        let state = rx
+            .recv()
+            .await
+            .expect("the refresh answers")
+            .expect("a state");
+        app.refreshing_backend = false;
+        app.update_server_backend_cache(state);
+
+        // Turn 3 runs with the mode the server reports now.
         assert_eq!(
             app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
             ToolMode::Native,
-            "the next turn must run with the mode the server reports now"
+            "the next turn after the answer must run with the mode the server reports"
         );
     }
 
