@@ -146,9 +146,24 @@ impl App {
             Vec::new()
         };
         let cwd = std::env::current_dir().ok();
+        let server_labels: Vec<(String, String)> = if is_server {
+            self.server_backend_state
+                .as_ref()
+                .map(|state| {
+                    state
+                        .providers
+                        .iter()
+                        .map(|provider| (provider.id.clone(), provider.label.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         agent_form_options_for(
             is_server,
             &server_providers,
+            &server_labels,
             &server_efforts,
             cwd.as_deref(),
             &namespaces,
@@ -179,7 +194,8 @@ impl App {
             options.models_by_provider,
         )
         .with_effort_ladders(options.effort_ladders)
-        .with_inherited_provider(inherited);
+        .with_inherited_provider(inherited)
+        .with_provider_labels(options.provider_labels);
         // The first typed character lands at the end of the field, not in
         // front of what was already there.
         modal.park_cursor();
@@ -219,7 +235,8 @@ impl App {
             &existing,
         )
         .with_effort_ladders(options.effort_ladders)
-        .with_inherited_provider(inherited);
+        .with_inherited_provider(inherited)
+        .with_provider_labels(options.provider_labels);
         modal.park_cursor();
         self.modal = Some(AppModal::AgentNew(modal));
     }
@@ -617,6 +634,35 @@ impl App {
         modal.error = None;
         true
     }
+
+    /// ↑/↓ in the profile form: on a selector they walk what the filter left.
+    /// Returns true when the form took the key, so the arrows do not also
+    /// scroll the conversation behind it.
+    pub(super) fn agent_new_move_highlight(&mut self, delta: isize) -> bool {
+        let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.move_highlight(delta)
+    }
+
+    /// Enter in the profile form: take the option the highlight is on, when
+    /// there is one to take. False means nothing was pending, so Enter goes on
+    /// to save the form as it always did.
+    pub(super) fn agent_new_commit_highlight(&mut self) -> bool {
+        let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.commit_highlight()
+    }
+
+    /// Esc with something typed in a selector: unwind the filter and keep the
+    /// form open. True when there was a filter to drop.
+    pub(super) fn agent_new_clear_filter(&mut self) -> bool {
+        let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.clear_filter()
+    }
 }
 
 /// The reason a profile identifier is unusable, said in the user's language.
@@ -638,6 +684,9 @@ fn localized_name_error(lang: &LanguageIdentifier, problem: NameProblem, name: &
 struct AgentFormOptions {
     base_options: Vec<String>,
     provider_options: Vec<String>,
+    /// Provider id -> the name the Proveedores screen shows for it, so the
+    /// form can name it the same way and the filter find it by either.
+    provider_labels: Vec<(String, String)>,
     models_by_provider: Vec<(String, Vec<String>)>,
     effort_ladders: Vec<(String, Vec<(String, Vec<String>)>)>,
 }
@@ -652,6 +701,7 @@ struct AgentFormOptions {
 fn agent_form_options_for(
     is_server: bool,
     server_providers: &[(String, Vec<String>)],
+    server_provider_labels: &[(String, String)],
     server_efforts: &[(String, Vec<(String, Vec<String>)>)],
     anchor: Option<&Path>,
     auth_namespaces: &[String],
@@ -659,18 +709,26 @@ fn agent_form_options_for(
     let mut base_options = builtin_agent_names();
     base_options.sort();
 
-    let (provider_options, models_by_provider) = if is_server {
+    let (provider_options, provider_labels, models_by_provider) = if is_server {
         (
             server_providers
                 .iter()
                 .map(|(id, _)| id.clone())
                 .collect(),
+            server_provider_labels.to_vec(),
             server_providers.to_vec(),
         )
     } else {
         let configured = load_keyed_provider_catalog(anchor, auth_namespaces);
         (
             configured.iter().map(|entry| entry.id.clone()).collect(),
+            configured
+                .iter()
+                .filter_map(|entry| {
+                    let label = entry.label.as_deref()?.trim();
+                    (!label.is_empty()).then(|| (entry.id.clone(), label.to_string()))
+                })
+                .collect(),
             configured
                 .iter()
                 .map(|entry| (entry.id.clone(), entry.models.clone()))
@@ -685,6 +743,7 @@ fn agent_form_options_for(
         },
         base_options,
         provider_options,
+        provider_labels,
         models_by_provider,
     }
 }
@@ -836,14 +895,14 @@ mod tests {
     /// The box used to take 80% of the screen whatever the form held, which in
     /// a tall terminal drew a full-height frame with a hole under the last
     /// field. It is now as tall as its eight fields, the help line and the
-    /// footer — plus the two borders.
+    /// three-line footer — plus the two borders.
     #[test]
     fn the_box_is_as_tall_as_the_form() {
         let mut app = agent_form_app(super::super::modals::AgentFormField::Name);
         draw_agent_new_sized(&mut app, 90, 60);
         let area = app.modal_rendered_area.expect("the modal records its box");
-        // 7 fields of 3 rows + the system prompt's 5 + help 2 + footer 1.
-        assert_eq!(area.height, 26 + 3 + 2, "content plus its two borders");
+        // 7 fields of 3 rows + the system prompt's 5 + help 2 + footer 3.
+        assert_eq!(area.height, 26 + 5 + 2, "content plus its two borders");
         assert!(
             area.height < 60 * 80 / 100,
             "and well short of the share it used to take: {}",
@@ -852,19 +911,26 @@ mod tests {
     }
 
     /// The keys footer ran past the box: 70 characters in a box that is 70% of
-    /// the terminal, so at 90 columns the Spanish one lost its tail. It has to
-    /// read whole in an 80-column terminal, in both languages.
+    /// the terminal, so at 90 columns the Spanish one lost its tail. It now
+    /// takes three lines, and every one of them has to read whole in an
+    /// 80-column terminal, in both languages.
     #[test]
     fn the_keys_footer_fits_in_eighty_columns() {
         for lang in [crate::tui::i18n::lang_es(), crate::tui::i18n::lang_en()] {
-            let footer = crate::tui::i18n::t_simple(&lang, "agent-form-footer").to_string();
             let mut app = agent_form_app(super::super::modals::AgentFormField::Name);
             app.lang = lang.clone();
             let screen = draw_agent_new_sized(&mut app, 80, 40);
-            assert!(
-                screen.contains(&footer),
-                "{lang}: the footer is cut at 80 columns:\n{screen}"
-            );
+            for key in [
+                "agent-form-footer-nav",
+                "agent-form-footer-pick",
+                "agent-form-footer-save",
+            ] {
+                let line = crate::tui::i18n::t_simple(&lang, key).to_string();
+                assert!(
+                    screen.contains(&line),
+                    "{lang}: {key} is cut at 80 columns:\n{screen}"
+                );
+            }
         }
     }
 
@@ -1058,7 +1124,7 @@ mod tests {
         std::env::set_var("HOME", &dir);
         let _guard = HomeGuard(previous_home);
 
-        let options = super::agent_form_options_for(false, &[], &[], Some(&dir), &[]);
+        let options = super::agent_form_options_for(false, &[], &[], &[], Some(&dir), &[]);
         let (providers, models) = (options.provider_options, options.models_by_provider);
         assert_eq!(
             providers,
@@ -1105,7 +1171,7 @@ mod tests {
             .expect("the auth store is writable");
 
         let namespaces = blazer_common::auth_lookup_namespaces(Some("tui"));
-        let options = super::agent_form_options_for(false, &[], &[], Some(&anchor), &namespaces);
+        let options = super::agent_form_options_for(false, &[], &[], &[], Some(&anchor), &namespaces);
 
         assert!(
             options.provider_options.iter().any(|id| id == &candidate.id),
@@ -1197,7 +1263,7 @@ mod tests {
             "minimax".to_string(),
             vec!["m2".to_string()],
         )];
-        let options = super::agent_form_options_for(true, &server, &[], None, &[]);
+        let options = super::agent_form_options_for(true, &server, &[], &[], None, &[]);
         assert_eq!(options.provider_options, vec!["minimax".to_string()]);
         assert_eq!(options.models_by_provider, server);
     }
@@ -1848,6 +1914,47 @@ mod tests {
         assert!(screen.contains("Filtrar"), "and the box says what it is:\n{screen}");
     }
 
+    /// The list's footer named `[e] editar` and nothing else: Enter opens the
+    /// same editor, and typing filters the list above. Both work, so both are
+    /// written down, in the two languages.
+    #[test]
+    fn the_list_footer_names_enter_and_typing() {
+        for (lang, enter, typing) in [
+            (
+                crate::tui::i18n::lang_es(),
+                "[e]/[Enter] editar",
+                "escribe filtrar",
+            ),
+            (
+                crate::tui::i18n::lang_en(),
+                "[e]/[Enter] edit",
+                "type to filter",
+            ),
+        ] {
+            let mut app = agents_list_app(vec!["oraculo"]);
+            app.lang = lang.clone();
+            let theme = crate::tui::theme::Theme::default();
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 30)).unwrap();
+            terminal
+                .draw(|f| crate::tui::modals::render_agents_list_modal(f, &mut app, &theme))
+                .unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            for expected in [enter, typing] {
+                assert!(
+                    screen.contains(expected),
+                    "{lang}: the list footer must say {expected:?}:\n{screen}"
+                );
+            }
+        }
+    }
+
     /// The form as the person sees it, for the cursor tests below.
     fn form(app: &super::App) -> &AgentNewModal {
         match app.modal.as_ref() {
@@ -1990,5 +2097,252 @@ mod tests {
         let result = append_profile_to_path(&path, &new);
         assert!(result.is_err());
         assert!(!path.exists());
+    }
+
+    /// The four selectors of the profile form, with labels to prove that the
+    /// filter and the field read both the id and the name the Proveedores
+    /// screen shows.
+    fn picker_form() -> AgentNewModal {
+        let mut modal = AgentNewModal::new(
+            vec!["plan".into(), "build".into()],
+            vec![
+                "openai".into(),
+                "private-cloud".into(),
+                "zhipu".into(),
+                "zulu".into(),
+            ],
+            vec![],
+        )
+        .with_provider_labels(vec![
+            ("openai".into(), "OpenAI".into()),
+            ("zhipu".into(), "Zeta".into()),
+        ]);
+        modal.focused_field = AgentFormField::Provider;
+        modal
+    }
+
+    /// Typing in a selector narrows it; it never lands in the value. Before
+    /// this the four fields ignored the keyboard, so a list of thirty
+    /// providers could only be walked one arrow at a time.
+    #[test]
+    fn typing_in_a_selector_filters_it_instead_of_changing_the_value() {
+        let mut m = picker_form();
+        for c in "pri".chars() {
+            m.type_char(c);
+        }
+        assert_eq!(m.filter, "pri", "what was typed is the filter");
+        assert_eq!(
+            m.filtered_selector_options(AgentFormField::Provider),
+            vec!["private-cloud".to_string()],
+            "only the provider that contains it, and no other"
+        );
+        assert_eq!(m.selected_provider(), None, "nothing has been committed");
+
+        m.backspace();
+        assert_eq!(m.filter, "pr", "and ⌫ belongs to the filter too");
+    }
+
+    /// A provider is named twice: the id the profile saves and the label the
+    /// screen shows. Either one finds it.
+    #[test]
+    fn the_filter_reads_the_provider_label_as_well_as_its_id() {
+        let mut m = picker_form();
+        for c in "zeta".chars() {
+            m.type_char(c);
+        }
+        assert_eq!(
+            m.filtered_selector_options(AgentFormField::Provider),
+            vec!["zhipu".to_string()],
+            "the label alone finds the provider"
+        );
+
+        m.clear_filter();
+        for c in "clo".chars() {
+            m.type_char(c);
+        }
+        assert_eq!(
+            m.filtered_selector_options(AgentFormField::Provider),
+            vec!["private-cloud".to_string()],
+            "and so does the id when no label says it"
+        );
+    }
+
+    /// ↑↓ walk what the filter left, Enter takes the one under the highlight
+    /// and drops the filter.
+    #[test]
+    fn the_arrows_walk_the_filtered_list_and_enter_takes_the_highlight() {
+        let mut m = picker_form();
+        m.type_char('z');
+        assert_eq!(
+            m.filtered_selector_options(AgentFormField::Provider),
+            vec!["zhipu".to_string(), "zulu".to_string()]
+        );
+        assert_eq!(m.highlight, 0, "a fresh filter starts at the first match");
+
+        assert!(m.move_highlight(1));
+        assert_eq!(m.highlight, 1);
+        assert!(m.move_highlight(1), "the last one is the last one");
+        assert_eq!(m.highlight, 1);
+
+        assert!(m.commit_highlight(), "Enter takes the highlight");
+        assert_eq!(m.selected_provider(), Some("zulu"));
+        assert_eq!(m.filter, "", "and the filter is done with");
+    }
+
+    /// Esc with something typed unwinds the filter, not the form.
+    #[test]
+    fn escape_clears_the_filter_and_leaves_the_form_open() {
+        let mut app = agent_form_app(AgentFormField::Provider);
+        type_text(&mut app, "pri");
+        assert_eq!(form(&app).filter, "pri");
+
+        assert!(
+            app.agent_new_clear_filter(),
+            "Esc with a filter is the form's"
+        );
+        assert!(matches!(app.modal, Some(AppModal::AgentNew(_))));
+        assert_eq!(form(&app).filter, "");
+        assert!(
+            !app.agent_new_clear_filter(),
+            "and with nothing typed Esc goes back to closing the form"
+        );
+    }
+
+    /// The arrows belong to a selector; a text field keeps them for the
+    /// cursor and the form's scrolling. With nothing typed ↑/↓ do what ←/→
+    /// does — a highlight nobody can see would be a cursor nobody follows.
+    #[test]
+    fn the_form_takes_the_arrows_only_on_a_selector() {
+        let mut app = agent_form_app(AgentFormField::Provider);
+        assert_eq!(form(&app).selected_provider(), None);
+        assert!(app.agent_new_move_highlight(1));
+        assert_eq!(
+            form(&app).selected_provider(),
+            Some("opencode-go"),
+            "↓ picked the next provider, and the field shows it"
+        );
+        assert!(
+            !app.agent_new_commit_highlight(),
+            "nothing was being filtered, so Enter still saves"
+        );
+
+        let mut text = agent_form_app(AgentFormField::Description);
+        assert!(!text.agent_new_move_highlight(1));
+        let mut free_model = agent_form_app(AgentFormField::Model);
+        assert!(
+            !free_model.agent_new_move_highlight(1),
+            "a provider with no model list leaves the Model field as free text"
+        );
+    }
+
+    /// Changing field drops the filter and puts the highlight back on what the
+    /// field actually holds: the arrows should start from the value.
+    #[test]
+    fn changing_field_drops_the_filter_and_parks_the_highlight_on_the_value() {
+        let mut m = picker_form();
+        m.provider_index = 3; // "zhipu"
+        m.type_char('z');
+        assert!(m.move_highlight(1)); // "zulu", not taken
+
+        m.focus_next(); // → Model
+        assert_eq!(m.filter, "", "the filter does not travel to the next field");
+        m.focus_prev(); // → Provider
+        assert_eq!(m.highlight, 3, "back on the provider the field holds");
+    }
+
+    /// A provider reads like it does on the Proveedores screen: its label and,
+    /// in brackets, the id the profile saves.
+    #[test]
+    fn a_provider_reads_with_its_label_and_its_id() {
+        let m = picker_form();
+        assert_eq!(
+            m.selector_display(AgentFormField::Provider, "zhipu", "(heredar)"),
+            "Zeta (zhipu)"
+        );
+        assert_eq!(
+            m.selector_display(AgentFormField::Provider, "private-cloud", "(heredar)"),
+            "private-cloud",
+            "a provider with no label of its own shows its id alone"
+        );
+        assert_eq!(
+            m.selector_display(AgentFormField::Provider, "(inherit)", "(heredar)"),
+            "(heredar)",
+            "the sentinel keeps the word the locale file gives it"
+        );
+        assert_eq!(
+            m.selector_display(AgentFormField::Base, "plan", "(heredar)"),
+            "plan",
+            "and the other three selectors are their value"
+        );
+    }
+
+    /// The footer used to say «[Tab] siguiente», and Shift+Tab worked anyway.
+    /// Two more lines name it and the new selector keys, in both languages.
+    #[test]
+    fn the_footer_says_how_to_go_back_and_how_to_pick() {
+        for (lang, back, pick, save) in [
+            (
+                crate::tui::i18n::lang_es(),
+                "[Shift+Tab] anterior",
+                "[↑↓] elegir · escribe para filtrar · [Esc] limpiar",
+                "[Enter] guardar · [Esc] cancelar",
+            ),
+            (
+                crate::tui::i18n::lang_en(),
+                "[Shift+Tab] prev",
+                "[↑↓] choose · type to filter · [Esc] clear",
+                "[Enter] save · [Esc] cancel",
+            ),
+        ] {
+            let mut app = agent_form_app(AgentFormField::Name);
+            app.lang = lang.clone();
+            let screen = draw_agent_new_sized(&mut app, 100, 45);
+            for expected in [back, pick, save] {
+                assert!(
+                    screen.contains(expected),
+                    "{lang}: the footer must say {expected:?}:\n{screen}"
+                );
+            }
+        }
+    }
+
+    /// The form shows the provider the way the Proveedores screen does, not as
+    /// a bare id nobody recognises.
+    #[test]
+    fn the_provider_field_shows_the_label_and_the_id() {
+        let mut app = agent_form_app(AgentFormField::Provider);
+        match app.modal.as_mut() {
+            Some(AppModal::AgentNew(modal)) => {
+                modal.provider_labels =
+                    vec![("opencode-go".to_string(), "OpenCode Go".to_string())];
+                modal.provider_index = 1;
+            }
+            _ => panic!("the form"),
+        }
+        let screen = draw_agent_new_sized(&mut app, 100, 45);
+        assert!(
+            screen.contains("OpenCode Go (opencode-go)"),
+            "the provider's label and its id are on screen:\n{screen}"
+        );
+    }
+
+    /// While something is typed, the field says what is being filtered, which
+    /// option the highlight is on and how many are left.
+    #[test]
+    fn the_focused_selector_shows_the_filter_and_what_is_highlighted() {
+        let mut app = agent_form_app(AgentFormField::Provider);
+        match app.modal.as_mut() {
+            Some(AppModal::AgentNew(modal)) => {
+                modal.provider_labels =
+                    vec![("opencode-go".to_string(), "OpenCode Go".to_string())];
+            }
+            _ => panic!("the form"),
+        }
+        type_text(&mut app, "op");
+        let screen = draw_agent_new_sized(&mut app, 100, 45);
+        assert!(
+            screen.contains("op▏ · OpenCode Go (opencode-go) (1/1)"),
+            "the filter, the highlighted option and its place:\n{screen}"
+        );
     }
 }
