@@ -1762,12 +1762,13 @@ impl Agent {
                             // an exhausted balance is topped up or left, a 429
                             // that outlived its retries names the wait the
                             // provider asked for and the way out, a 413 points at
-                            // compacting. The provider's own words stay in front.
-                            let message =
-                                match blazer_common::provider_error::advice(kind, &message) {
-                                    Some(advice) => format!("{message}\n\n{advice}"),
-                                    None => message,
-                                };
+                            // compacting. The provider's own words stay in front
+                            // — except for a spent subscription, whose refusal is
+                            // a JSON body and whose answer is the hour it comes
+                            // back (03-12).
+                            let message = blazer_common::provider_error::message_for_the_person(
+                                kind, &message,
+                            );
                             let _ = self
                                 .event_tx
                                 .send(AgentMessage::Error {
@@ -5208,6 +5209,66 @@ pub(crate) mod native_loop_tests {
         assert!(
             !seen.iter().any(|m| matches!(m, AgentMessage::Error { .. })),
             "the turn must end on the answer, not an error"
+        );
+    }
+
+    /// 03-12, la madrugada de ChatGPT: la ventana de la suscripción se gastó a
+    /// mitad de turno. El 429 se reintentó cinco veces («El proveedor pidió
+    /// esperar 2 s…») y al final la persona leyó el JSON crudo, en inglés, en el
+    /// transcript y otra vez en una notificación del escritorio. Esperar no
+    /// rellena una ventana: el turno termina una vez, diciendo cuándo vuelve.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spent_subscription_ends_the_turn_with_the_hour_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"responses HTTP 429 (rate limit / quota): {"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":3600}}"#;
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::Error {
+                message: body.into(),
+            }],
+            vec![done()],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("subscription-limit".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent.run_with_images("go".into(), vec![]).await.unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "a spent window is not retried"
+        );
+        assert!(
+            !seen.iter().any(
+                |m| matches!(m, AgentMessage::SkillNotice { text } if text.contains("esperar"))
+            ),
+            "no «wait 2 s» notice for something waiting cannot fix"
+        );
+        let error = seen
+            .iter()
+            .find_map(|m| match m {
+                AgentMessage::Error { message } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("the person is told");
+        assert!(error.contains("límite de tu suscripción de ChatGPT"), "{error}");
+        assert!(error.contains("subscription limit"), "{error}");
+        assert!(
+            !error.contains("usage_limit_reached"),
+            "the JSON does not reach the screens: {error}"
         );
     }
 
