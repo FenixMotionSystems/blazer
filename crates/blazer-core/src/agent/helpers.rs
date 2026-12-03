@@ -502,10 +502,30 @@ pub(super) fn build_profile_listing(
         {
             facts.push(format!("effort: {effort}"));
         }
-        let purpose = builtin
+        // What the person wrote beats what the type says, and the label they
+        // see in `/agents` is the one worth quoting. The builtin description
+        // stays as the fallback: a profile with nothing written on it still
+        // says what it does.
+        let written = profile
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|description| !description.is_empty());
+        let generic = builtin
             .get(&profile.base)
             .map(|definition| definition.description.trim().trim_end_matches('.'))
             .filter(|description| !description.is_empty());
+        let label = profile
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        let purpose = match (label, written) {
+            (Some(label), Some(written)) => Some(format!("{label}: {written}")),
+            (Some(label), None) => generic.map(|generic| format!("{label}: {generic}")),
+            (None, Some(written)) => Some(written.to_string()),
+            (None, None) => generic.map(str::to_string),
+        };
         lines.push(match purpose {
             Some(purpose) => format!("- {name} ({}) — {purpose}", facts.join(", ")),
             None => format!("- {name} ({})", facts.join(", ")),
@@ -694,6 +714,37 @@ mod tests {
         assert!(
             listing.contains("effort: low"),
             "the effort is half of why this profile exists: {listing}"
+        );
+    }
+
+    /// The person's own words beat the type's generic ones, and the label the
+    /// person sees in `/agents` is the one the agent should quote back.
+    ///
+    /// `/agents` writes `name` and `description` into `[agents.<id>]`; the core
+    /// struct dropped both on the floor, so the only thing the agent could say
+    /// about a profile was its bare key. That is the other half of «no me dice
+    /// qué perfiles tienes»: it could say the keys and nothing about them.
+    #[test]
+    fn the_profile_listing_quotes_the_persons_name_and_description() {
+        let mut profiles: BTreeMap<String, crate::UserAgentProfile> = BTreeMap::new();
+        profiles.insert(
+            "oraculo".into(),
+            crate::UserAgentProfile {
+                base: "plan".into(),
+                name: Some("  Oráculo  ".into()),
+                description: Some("answers the hard questions about the cache".into()),
+                ..Default::default()
+            },
+        );
+        let listing = build_profile_listing(&profiles);
+        assert!(
+            listing.contains("Oráculo: answers the hard questions about the cache"),
+            "the description and the label must reach the agent, trimmed: {listing}"
+        );
+        // The base's generic description is the fallback, not a second line.
+        assert!(
+            !listing.contains("Read-only planning agent"),
+            "the person's own words replace the type's, they do not pile up: {listing}"
         );
     }
 

@@ -65,6 +65,17 @@ impl GenerationConfig {
 pub struct UserAgentProfile {
     /// Name of the builtin agent type this profile extends.
     pub base: String,
+    /// What the person calls this profile (`name` in the TOML). The section key
+    /// is the id the agent must pass as `profile`; this is the label, and the
+    /// TUI's profile editor has always written it. Carried so the listing the
+    /// agent reads can say it instead of leaving a bare identifier.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// What the profile is FOR, in the person's own words (`description`). The
+    /// editor writes it; the listing prefers it over the base type's generic
+    /// description, because "Oracle on deepseek" says more than "execute".
+    #[serde(default)]
+    pub description: Option<String>,
     /// Provider ID from providers.json. None = inherit coordinator's active provider.
     #[serde(default)]
     pub provider: Option<String>,
