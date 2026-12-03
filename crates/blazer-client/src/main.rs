@@ -309,7 +309,9 @@ async fn main() -> Result<()> {
     // how big a cell is. Must happen now: raw mode is on, and nothing else is
     // reading the keyboard yet.
     tui::detect_image_picker();
-    let keyboard_enhancement_supported = supports_keyboard_enhancement().unwrap_or(false);
+    let keyboard_enhancement_supported = tui::should_enable_keyboard_enhancement(
+        supports_keyboard_enhancement().unwrap_or(false),
+    );
     if keyboard_enhancement_supported {
         execute!(
             stdout,
