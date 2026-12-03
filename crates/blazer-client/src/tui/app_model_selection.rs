@@ -554,7 +554,9 @@ impl App {
             kind: EffortPickerKind::Effort,
         }));
         self.modal_scroll = 0;
-        i18n::t_simple(&self.lang, "effort-picker-opened").to_string()
+        // Nothing for the chat: the legend is on the selector's border, and an
+        // announcement per opening filled the conversation (lote 70).
+        String::new()
     }
 
     /// The effort that would ride the next request for this pair: this

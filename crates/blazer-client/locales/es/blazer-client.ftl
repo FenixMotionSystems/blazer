@@ -503,7 +503,6 @@ cmd-server-access-error = Cloudflare Access: no se pudo guardar: { $error }
 # Model picker (app_model_picker.rs)
 # ==============================================================================
 model-picker-no-models = sin modelos todavía: refresca
-model-picker-opened-hint = Selector de modelos abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.
 model-picker-server-models-title = Modelos de { $provider }
 model-picker-server-subtitle-cached = Server { $url }  │  { $provider }  │  lista cacheada
 model-picker-active-provider-not-found = No se encontró el provider activo en la respuesta del server.
@@ -1020,7 +1019,6 @@ cmd-theme-list-title = Temas disponibles:
 cmd-theme-active = (activo)
 theme-picker-title = Selector de tema
 theme-picker-subtitle = ↑/↓ previsualiza en vivo · Enter aplicar · Esc restaurar
-theme-picker-opened-hint = Selector de tema abierto: muévete para previsualizar, Enter para aplicar, Esc para restaurar.
 cmd-rename-usage = Uso: /rename <nuevo título>
 cmd-rename-set = Título fijado: { $title }
 cmd-rename-save-failed = No se pudo guardar el título: { $error }
@@ -1108,7 +1106,6 @@ effort-dropped-for-model = Reasoning effort quitado: { $model } no acepta '{ $ef
 # nombres de los escalones (none, low, high…) son los que viajan a la API: no se
 # traducen. «Default» es el centinela nuestro, y cada escalón lleva su frase.
 effort-picker-title = Esfuerzo de razonamiento
-effort-picker-opened = Selector de effort abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.
 effort-option-default = Default
 effort-detail-default = usa el valor del provider/modelo
 effort-detail-default-model = el que tiene configurado este modelo: { $effort }
