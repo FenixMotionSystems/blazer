@@ -16,6 +16,14 @@ use tokio_util::sync::CancellationToken;
 
 static BLAZER_HOME_LOCK: Mutex<()> = Mutex::new(());
 
+/// The crate-wide lock over the process globals that decide where personal
+/// files land (`BLAZER_HOME`, the tool-output base dir). A test that overrides
+/// one of them holds this, so the barrier's picture of those places is never
+/// taken halfway through someone else's override.
+pub(crate) fn hold_the_globals() -> MutexGuard<'static, ()> {
+    BLAZER_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Points `BLAZER_HOME` at a fresh tempdir for the lifetime of the guard and
 /// restores the previous value on Drop (even on panic). Holds the crate-wide
 /// lock, so a second guard blocks until the first is dropped.

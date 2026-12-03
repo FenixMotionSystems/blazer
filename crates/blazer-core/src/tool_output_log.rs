@@ -190,12 +190,9 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
 
-    /// Mutex to serialize tests that mutate the global base dir override.
-    fn test_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-    }
-
+    // The override is a process global the home barrier also reads, so it is
+    // serialized by the barrier's own lock, not a private one: with two locks
+    // the barrier's picture could be taken mid-override (lote 52 report, 03-12).
     struct BaseGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         _tmp: TempDir,
@@ -203,7 +200,7 @@ mod tests {
 
     impl BaseGuard {
         fn new() -> Self {
-            let lock = test_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let lock = crate::test_support::hold_the_globals();
             let tmp = TempDir::new().expect("tempdir");
             set_base_dir_for_tests(Some(tmp.path().to_path_buf()));
             Self {
