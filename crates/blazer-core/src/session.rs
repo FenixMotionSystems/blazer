@@ -264,9 +264,20 @@ pub enum SessionEntry {
     /// (attachment notes), results batched in one message came back one per
     /// tool, and native calls came back as `<tool_call>` text: every new turn
     /// re-billed the previous one without cache (2026-10-22).
+    ///
+    /// `appended` is the copy of a turn still in flight: the steps that have
+    /// already closed are written as they happen, so a process that dies
+    /// mid-turn keeps its native form instead of being rebuilt as calls written
+    /// in text (Codex writes every item into its rollout the same way). Such an
+    /// entry extends the turn's wire copy where the last one left it; the turn's
+    /// own end writes the whole thing again with `appended: false`, which
+    /// replaces the turn as it always did. Kept as one variant on purpose: the
+    /// turn's wire is one thing, whole or partial.
     WireTurn {
         messages: Vec<blazer_common::llm::ChatMessage>,
         ts: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        appended: bool,
     },
     Attachment {
         file_id: String,
