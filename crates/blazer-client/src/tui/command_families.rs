@@ -41,6 +41,17 @@ const fn sub(sub: &'static str, row: &'static str) -> FamilySubcommand {
 }
 
 pub const FAMILIES: &[CommandFamily] = &[
+    // The daily orders come first, and their family is what hangs from them —
+    // never the other way round (03-12: `/compact` is an order of its own).
+    CommandFamily {
+        name: "compact",
+        free_form_args: true,
+        subcommands: &[FamilySubcommand {
+            sub: "undo",
+            row: "compact",
+            fixed_args: &["undo"],
+        }],
+    },
     CommandFamily {
         name: "session",
         free_form_args: false,
@@ -136,6 +147,20 @@ pub const FAMILIES: &[CommandFamily] = &[
         ],
     },
 ];
+
+/// The orders typed every day — and spelled the same way in Claude Code, Codex,
+/// opencode and Mistral Vibe. They are listed by their own name in the
+/// coordinator's prompt and in `/help`, and the family they belong to only
+/// groups the rare spellings that hang from them.
+pub const DAILY_ORDERS: &[&str] = &[
+    "compact", "clear", "new", "sessions", "model", "status", "cost", "usage", "context", "help",
+    "agents", "mcp", "rewind",
+];
+
+/// Whether this row is one of the daily orders above.
+pub fn is_daily(row: &str) -> bool {
+    DAILY_ORDERS.contains(&row)
+}
 
 /// Where a typed line lands.
 #[derive(Debug, PartialEq, Eq)]
@@ -284,18 +309,6 @@ pub fn matching_subcommands(
         .collect()
 }
 
-/// Every row the prompt must not list on its own: the families themselves and
-/// the rows they hold.
-pub fn rows_spoken_for_by_a_family(families: &[CommandFamily]) -> Vec<&'static str> {
-    let mut spoken = Vec::new();
-    for family in families {
-        spoken.push(family.name);
-        spoken.extend(family.subcommands.iter().map(|candidate| candidate.row));
-    }
-    spoken.dedup();
-    spoken
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,6 +389,52 @@ mod tests {
         );
     }
 
+    /// `/compact` is an order of its own, the name Claude Code, Codex and Vibe
+    /// use, and its subcommands hang from it: `/compact undo` keeps working,
+    /// `/compact` still takes its own words, and `/session compact` reaches the
+    /// same row without a word of warning (journal of 03-12).
+    #[test]
+    fn compacting_is_an_order_of_its_own_with_its_subcommands() {
+        let compact = family_of("/compact").expect("/compact is an order of its own");
+        let subs: Vec<&str> = compact.subcommands.iter().map(|sub| sub.sub).collect();
+        assert_eq!(subs, vec!["undo"]);
+        assert_eq!(
+            normalize_command_line("/compact undo"),
+            CommandLine::Row("/compact undo".to_string())
+        );
+        assert_eq!(
+            normalize_command_line("/compact con cuidado"),
+            CommandLine::Row("/compact con cuidado".to_string())
+        );
+        assert_eq!(
+            normalize_command_line("/session compact"),
+            CommandLine::Row("/compact".to_string())
+        );
+    }
+
+    /// Resuming a saved conversation is spelled `/resume` in Claude Code and in
+    /// Codex; here it is the sessions picker under its own name too.
+    #[test]
+    fn resuming_a_conversation_is_the_name_the_others_use() {
+        assert_eq!(
+            resolve_command_spec("/resume").map(|spec| spec.name),
+            Some("sessions")
+        );
+    }
+
+    /// The daily list is what keeps the prompt honest, so a name that is not a
+    /// row (a typo, an order that was renamed) must fail loudly instead of
+    /// quietly hiding that order from the coordinator.
+    #[test]
+    fn every_daily_order_names_a_real_row() {
+        for name in DAILY_ORDERS {
+            assert!(
+                resolve_command_spec(&format!("/{name}")).is_some(),
+                "/{name} is in DAILY_ORDERS and is not a row"
+            );
+        }
+    }
+
     /// A spelling may carry its own argument: `/skills on` is `/sk on`.
     #[test]
     fn a_subcommand_can_carry_its_own_argument() {
@@ -445,18 +504,6 @@ mod tests {
 
         let typo = family_help_text(&es(), session, Some("inventado"));
         assert!(typo.contains("inventado"), "{text}");
-    }
-
-    /// The rows a family already speaks for are not repeated in the prompt.
-    #[test]
-    fn the_prompt_does_not_repeat_what_a_family_says() {
-        let spoken = rows_spoken_for_by_a_family(FAMILIES);
-        for family in FAMILIES {
-            assert!(spoken.contains(&family.name), "{}", family.name);
-            for sub in family.subcommands {
-                assert!(spoken.contains(&sub.row), "{}", sub.row);
-            }
-        }
     }
 
     /// As soon as the space after the family name is typed, the menu offers

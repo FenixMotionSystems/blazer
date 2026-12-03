@@ -2171,8 +2171,9 @@ impl App {
         // started with, so a memory saved mid-session does not move the head
         // of the cached prefix.
         //
-        // The command list is built from `COMMANDS` (never hand-written) and in
-        // table order, so two turns in the same language send the same bytes.
+        // The command list is built from `COMMANDS` and `DAILY_ORDERS` (never
+        // hand-written), daily orders first and the families after, so two turns
+        // in the same language send the same bytes.
         let system_prompt = format!(
             "{}\n\n{}",
             base_system_prompt,
