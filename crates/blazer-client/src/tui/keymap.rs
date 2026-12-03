@@ -544,7 +544,10 @@ mod apply_tests {
 
     #[test]
     fn an_empty_paste_is_what_names_the_terminal_and_the_way_out_once() {
-        let mut app = app_in(crate::tui::terminal::TerminalFamily::VsCode);
+        // A terminal that really keeps Ctrl+V: Windows Terminal (and VS Code
+        // on Windows, which the per-OS table below covers — on Linux Ctrl+V
+        // reaches the application, so there is nothing to explain).
+        let mut app = app_in(crate::tui::terminal::TerminalFamily::WindowsTerminal);
         let mut clipboard = FakeClipboard::empty();
 
         // An empty paste from the terminal (a Ctrl+V it kept for itself, an
@@ -560,7 +563,7 @@ mod apply_tests {
             hints[0]
         );
         assert!(
-            hints[0].contains("VS Code"),
+            hints[0].contains("Windows Terminal"),
             "the notice names the terminal that keeps the chord: {}",
             hints[0]
         );
