@@ -1094,12 +1094,11 @@ pub fn session_meta_pair_from_entries(entries: &[SessionEntry]) -> SessionModelP
             let model = non_empty_owned(model.as_deref());
             let provider_id = non_empty_owned(provider_id.as_deref());
             if model.is_some() || provider_id.is_some() {
-                if model.is_some() {
-                    pair.model = model;
-                }
-                if provider_id.is_some() {
-                    pair.provider_id = provider_id;
-                }
+                // Both halves, or the half that was said and nothing for the
+                // other: a line that names only a model has not inherited the
+                // provider of the model it replaced.
+                pair.model = model;
+                pair.provider_id = provider_id;
             }
         }
     }
