@@ -187,6 +187,8 @@ impl App {
             }
         }
         self.modal = Some(AppModal::TaskModels(modal));
+        // The pointer and the shared window start at the top of the rows.
+        self.modal_scroll = 0;
     }
 
     /// Key handling while the modal is open. Returns true when the key was

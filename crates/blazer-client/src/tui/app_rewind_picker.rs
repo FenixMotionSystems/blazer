@@ -176,6 +176,9 @@ impl App {
             if let Some(AppModal::RewindPicker(modal)) = self.modal.as_mut() {
                 modal.confirming = Some(index);
                 modal.scope = 0;
+                // The question is a list of its own: its window starts on the
+                // first answer.
+                self.modal_scroll = 0;
             }
             return true;
         }

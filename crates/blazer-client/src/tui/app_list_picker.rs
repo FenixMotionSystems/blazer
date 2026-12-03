@@ -15,6 +15,7 @@
 //! borrow it, `/toolmode`, `/apiformat`, `/extras`, `/permisos` — ignored the
 //! click, and the theme and MCP pickers too (seen by Javiju, 03-12).
 
+use super::app_rewind_picker::RewindScope;
 use super::models::ClickAction;
 use super::modals::AppModal;
 use super::App;
@@ -61,22 +62,56 @@ impl App {
     /// `true` when it moved. The theme picker previews the row it lands on,
     /// as the arrows do.
     pub(super) fn select_list_row(&mut self, index: usize) -> bool {
-        let (selected, len) = match self.modal.as_mut() {
-            Some(AppModal::EffortPicker(m)) => (&mut m.selected, m.filtered_indices.len()),
-            Some(AppModal::ThemePicker(m)) => (&mut m.selected, m.filtered_indices.len()),
-            Some(AppModal::McpActionPicker(m)) => (&mut m.selected, m.filtered_indices.len()),
-            Some(AppModal::McpRegistryPicker(m)) => (&mut m.selected, m.filtered_indices.len()),
+        // `/tools` reads its switches live (and from disk), so the length is
+        // asked for before the modal is borrowed — and only for that panel.
+        let switches = if matches!(self.modal, Some(AppModal::Tools(_))) {
+            self.tools_switches().len()
+        } else {
+            0
+        };
+        let moved = match self.modal.as_mut() {
+            Some(AppModal::EffortPicker(m)) => pick(&mut m.selected, index, m.filtered_indices.len()),
+            Some(AppModal::ThemePicker(m)) => pick(&mut m.selected, index, m.filtered_indices.len()),
+            Some(AppModal::McpActionPicker(m)) => {
+                pick(&mut m.selected, index, m.filtered_indices.len())
+            }
+            Some(AppModal::McpRegistryPicker(m)) => {
+                pick(&mut m.selected, index, m.filtered_indices.len())
+            }
+            // `/rewind` asks twice: which message, then what goes back. The
+            // row under the pointer means whichever of the two lists is drawn.
+            Some(AppModal::RewindPicker(m)) => match m.confirming {
+                Some(_) => pick(&mut m.scope, index, RewindScope::ALL.len()),
+                None => pick(&mut m.selected, index, m.entries.len()),
+            },
+            Some(AppModal::Tools(m)) => pick(&mut m.selected, index, switches),
+            // The agents list highlights a PROFILE, and the filter means the
+            // third row is not necessarily the third profile.
+            Some(AppModal::AgentsList(m)) => {
+                let visible = m.visible();
+                match visible.get(index) {
+                    Some(profile) => pick(&mut m.selected, *profile, m.profiles.len()),
+                    None => false,
+                }
+            }
+            Some(AppModal::TaskModels(m)) => pick(&mut m.selected, index, m.rows.len()),
             _ => return false,
         };
-        if index >= len || *selected == index {
-            return false;
-        }
-        *selected = index;
-        if matches!(self.modal, Some(AppModal::ThemePicker(_))) {
+        if moved && matches!(self.modal, Some(AppModal::ThemePicker(_))) {
             self.preview_theme_picker_selection();
         }
-        true
+        moved
     }
+}
+
+/// Put `slot` on `value`, if that is a row of a list of `len` and it is not
+/// already there. The one rule every picker's highlight follows.
+fn pick(slot: &mut usize, value: usize, len: usize) -> bool {
+    if value >= len || *slot == value {
+        return false;
+    }
+    *slot = value;
+    true
 }
 
 #[cfg(test)]
@@ -97,7 +132,7 @@ mod tests {
     /// and return the screen as text rows.
     fn draw(app: &mut App) -> Vec<String> {
         let theme = Theme::default();
-        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 50)).unwrap();
         terminal
             .draw(|f| match app.modal.as_ref() {
                 Some(AppModal::EffortPicker(_)) => {
@@ -111,6 +146,17 @@ mod tests {
                 }
                 Some(AppModal::McpRegistryPicker(_)) => {
                     crate::tui::modals::render_mcp_registry_picker_modal(f, app, &theme)
+                }
+                // The four lote 73 brought in (below).
+                Some(AppModal::RewindPicker(_)) => {
+                    crate::tui::modals::render_rewind_picker_modal(f, app, &theme)
+                }
+                Some(AppModal::Tools(_)) => crate::tui::modals::render_tools_modal(f, app, &theme),
+                Some(AppModal::AgentsList(_)) => {
+                    crate::tui::modals::render_agents_list_modal(f, app, &theme)
+                }
+                Some(AppModal::TaskModels(_)) => {
+                    crate::tui::modals::render_task_models_modal(f, app, &theme)
                 }
                 _ => panic!("not a list picker"),
             })
@@ -290,6 +336,31 @@ mod tests {
         draw(&mut mcp);
         mcp.handle_click(0, 0);
         assert!(mcp.modal.is_none(), "MCP actions: a click outside closes it");
+
+        // Lote 73: the four that took the mouse later close the same way.
+        let mut rewind = app_with_a_conversation();
+        rewind.handle_command("/rewind");
+        draw(&mut rewind);
+        assert!(rewind.modal.is_some(), "/rewind opens");
+        rewind.handle_click(0, 0);
+        assert!(rewind.modal.is_none(), "/rewind: a click outside closes it");
+
+        let mut tools = app();
+        tools.handle_command("/tools");
+        draw(&mut tools);
+        assert!(tools.modal.is_some(), "/tools opens");
+        tools.handle_click(0, 0);
+        assert!(tools.modal.is_none(), "/tools: a click outside closes it");
+
+        let mut agents = app_with_profiles(0);
+        draw(&mut agents);
+        agents.handle_click(0, 0);
+        assert!(agents.modal.is_none(), "/agents: a click outside closes it");
+
+        let mut models = app_with_task_rows();
+        draw(&mut models);
+        models.handle_click(0, 0);
+        assert!(models.modal.is_none(), "/models: a click outside closes it");
     }
 
     /// The session picker, with the same synthetic pointer: hover moves, a
@@ -390,6 +461,383 @@ mod tests {
             Some(AppModal::SessionPicker(m)) => m.selected,
             _ => panic!("no session picker"),
         }
+    }
+
+    // ---- lote 73: the four pickers lote 70 left behind ---------------------
+    //
+    // `/rewind`, `/tools`, `/agents` and `/models` are lists of rows that
+    // answered neither the pointer nor a click: the wheel moved a
+    // `modal_scroll` they never read. From here every modal that is a list of
+    // rows takes the mouse, and these four take it the same way as the rest:
+    // hover marks the row, a click is Enter, the wheel moves, a click outside
+    // closes.
+
+    fn said(role: crate::tui::MessageRole, text: &str, at: i64) -> crate::tui::ChatMessage {
+        use chrono::TimeZone;
+        crate::tui::ChatMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role,
+            content: text.to_string(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc.timestamp_opt(at, 0).unwrap().into(),
+        }
+    }
+
+    /// `/rewind` with three things said, so the list has rows to point at.
+    fn app_with_a_conversation() -> App {
+        use crate::tui::MessageRole;
+        let mut app = app();
+        if let Some(session) = app.active_session_mut() {
+            session.messages = vec![
+                said(MessageRole::User, "uno", 10),
+                said(MessageRole::Assistant, "dos", 20),
+                said(MessageRole::User, "tres", 30),
+            ];
+        }
+        app
+    }
+
+    fn profile(name: &str) -> crate::tui::agents_config_io::ProfileEntry {
+        crate::tui::agents_config_io::ProfileEntry {
+            name: name.to_string(),
+            display_name: Some(format!("Perfil {name}")),
+            base: "general".to_string(),
+            provider: None,
+            model: None,
+            description: None,
+        }
+    }
+
+    /// `/models` with the seven rows it always has, the first two knowing a
+    /// provider so a row can be opened.
+    fn app_with_task_rows() -> App {
+        let mut app = app();
+        let options = vec![
+            (
+                vec!["(heredado)".to_string(), "local".into(), "otro".into()],
+                vec![
+                    ("local".to_string(), vec!["m1".into(), "m2".into()]),
+                    ("otro".to_string(), vec!["o1".into(), "o2".into()]),
+                ],
+            ),
+            (vec!["(heredado)".to_string(), "sinlista".into()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
+        ];
+        app.modal = Some(AppModal::TaskModels(crate::tui::modals::TaskModelsModal::new(
+            false,
+            "configuración local de esta TUI".into(),
+            options,
+        )));
+        app
+    }
+
+    /// The precondition of any pointer answer: each of the four says where its
+    /// rows landed, and the row it names is the row drawn there.
+    #[test]
+    fn the_four_pickers_left_behind_say_where_their_rows_were_drawn() {
+        let _home = HomeGuard::new();
+
+        let mut rewind = app_with_a_conversation();
+        rewind.handle_command("/rewind");
+        assert_rows_line_up(&mut rewind, "tres", "rewind picker");
+
+        let mut tools = app();
+        tools.handle_command("/tools");
+        assert_rows_line_up(&mut tools, "Computer-use", "tools panel");
+
+        let mut agents = app();
+        agents.modal = Some(AppModal::AgentsList(
+            crate::tui::modals::AgentsListModal::new(vec![profile("uno"), profile("dos")]),
+        ));
+        draw(&mut agents);
+        let geometry = agents
+            .modal_list
+            .unwrap_or_else(|| panic!("agents list: the list must say where it was drawn"));
+        assert_eq!(geometry.index_at(geometry.top), Some(geometry.offset), "agents list");
+
+        let mut models = app_with_task_rows();
+        draw(&mut models);
+        let geometry = models
+            .modal_list
+            .unwrap_or_else(|| panic!("/models: the rows must say where they were drawn"));
+        assert_eq!(
+            geometry.item_height, 3,
+            "a `/models` row is its three lines"
+        );
+        assert_eq!(geometry.index_at(geometry.top), Some(0), "/models");
+    }
+
+    /// 03-12: `/rewind` ignored the pointer and the click. The highlight now
+    /// follows the pointer, and one click chooses that message — which is the
+    /// first of the two steps Enter takes — and a click on a scope row then
+    /// finishes the rewind exactly as Enter would.
+    #[tokio::test]
+    async fn the_rewind_picker_answers_the_pointer_and_one_click_rewinds() {
+        let _home = HomeGuard::new();
+        let mut app = app_with_a_conversation();
+        app.handle_command("/rewind");
+        draw(&mut app);
+        assert_eq!(rewind_selected(&app), 0);
+
+        // Newest first: row 1 is «dos», which cuts the conversation at it.
+        let (x, y) = point_at(&app, 1);
+        assert!(
+            app.handle_modal_hover(x, y),
+            "the highlight follows the pointer"
+        );
+        assert_eq!(rewind_selected(&app), 1);
+
+        let (x, y) = point_at(&app, 1);
+        app.handle_click(x, y);
+        app.answer_pending_modal_click().await;
+        let Some(AppModal::RewindPicker(modal)) = app.modal.as_ref() else {
+            panic!("the click chose the message and the scope question opened");
+        };
+        assert!(modal.confirming.is_some());
+        assert_eq!(modal.confirming, Some(1), "the message under the click");
+
+        // The second step is its own list: row 0 is «only the conversation».
+        draw(&mut app);
+        let (x, y) = point_at(&app, 1);
+        assert!(
+            app.handle_modal_hover(x, y),
+            "the pointer marks the answer it is over"
+        );
+        let (x, y) = point_at(&app, 0);
+        app.handle_click(x, y);
+        app.answer_pending_modal_click().await;
+
+        assert!(app.modal.is_none(), "the choice closes the picker");
+        let texts: Vec<String> = app
+            .active_session()
+            .unwrap()
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect();
+        assert_eq!(
+            texts.first().map(String::as_str),
+            Some("uno"),
+            "the rewind cut where clicked"
+        );
+        assert_eq!(texts.len(), 2, "and it said what it cut");
+    }
+
+    fn rewind_selected(app: &App) -> usize {
+        match app.modal.as_ref() {
+            Some(AppModal::RewindPicker(modal)) => modal.selected,
+            _ => panic!("the rewind picker is not open"),
+        }
+    }
+
+    /// `/tools`: the pointer marks the switch and one click flips it, which is
+    /// what Enter does there.
+    #[tokio::test]
+    async fn the_tools_panel_answers_the_pointer_and_one_click_flips_the_switch() {
+        let _home = HomeGuard::new();
+        let mut app = app();
+        app.handle_command("/tools");
+        draw(&mut app);
+        assert_eq!(tools_selected(&app), 0);
+        assert!(
+            app.active_session().unwrap().show_thinking,
+            "it starts on, so a click that does nothing is visible"
+        );
+
+        let (x, y) = point_at(&app, 3);
+        assert!(app.handle_modal_hover(x, y));
+        assert_eq!(tools_selected(&app), 3, "row 3 is the thinking switch");
+
+        let (x, y) = point_at(&app, 3);
+        app.handle_click(x, y);
+        app.answer_pending_modal_click().await;
+        assert!(
+            !app.active_session().unwrap().show_thinking,
+            "the click flipped the switch under it"
+        );
+    }
+
+    fn tools_selected(app: &App) -> usize {
+        match app.modal.as_ref() {
+            Some(AppModal::Tools(modal)) => modal.selected,
+            _ => panic!("the tools panel is not open"),
+        }
+    }
+
+    /// `/agents`: the pointer and a click choose the profile under them, which
+    /// is the row Enter would open.
+    #[tokio::test]
+    async fn the_agents_list_answers_the_pointer_and_one_click_opens_the_row() {
+        let _home = HomeGuard::new();
+        let mut app = app_with_profiles(0);
+        draw(&mut app);
+        assert_eq!(agents_selected(&app), 0);
+
+        let (x, y) = point_at(&app, 2);
+        assert!(app.handle_modal_hover(x, y));
+        assert_eq!(agents_selected(&app), 2, "the third profile, not the third row");
+
+        let (x, y) = point_at(&app, 1);
+        app.handle_click(x, y);
+        app.answer_pending_modal_click().await;
+
+        // The click must leave the modal exactly where Enter leaves it for the
+        // same row: the same status, or the same editor.
+        let mut by_key = app_with_profiles(1);
+        assert!(by_key
+            .handle_modal_enter(crossterm::event::KeyEvent::from(
+                crossterm::event::KeyCode::Enter
+            ))
+            .await);
+        assert_eq!(
+            describe(&app),
+            describe(&by_key),
+            "a click on a row is Enter on that row"
+        );
+    }
+
+    fn app_with_profiles(selected: usize) -> App {
+        let mut app = app();
+        app.modal = Some(AppModal::AgentsList(
+            crate::tui::modals::AgentsListModal::new(vec![
+                profile("uno"),
+                profile("dos"),
+                profile("tres"),
+            ]),
+        ));
+        if let Some(AppModal::AgentsList(list)) = app.modal.as_mut() {
+            list.selected = selected;
+        }
+        app
+    }
+
+    fn agents_selected(app: &App) -> usize {
+        match app.modal.as_ref() {
+            Some(AppModal::AgentsList(modal)) => modal.selected,
+            _ => panic!("the agents list is not open"),
+        }
+    }
+
+    /// What the screen is showing, as one string: enough to tell two states
+    /// apart without naming every modal.
+    fn describe(app: &App) -> String {
+        match app.modal.as_ref() {
+            Some(AppModal::AgentsList(modal)) => format!(
+                "list selected={} status={:?}",
+                modal.selected,
+                modal.status.as_deref().unwrap_or_default()
+            ),
+            Some(AppModal::AgentNew(modal)) => format!("editor for {:?}", modal.name),
+            Some(AppModal::ProviderPicker(modal)) => {
+                format!("providers of row {:?}", modal.title)
+            }
+            Some(AppModal::TaskModels(modal)) => {
+                format!("rows selected={}", modal.selected)
+            }
+            other => format!("{:?}", other.map(modal_name).unwrap_or("nothing")),
+        }
+    }
+
+    fn modal_name(modal: &AppModal) -> &'static str {
+        match modal {
+            AppModal::AgentsList(_) => "agents-list",
+            AppModal::AgentNew(_) => "agent-form",
+            AppModal::ProviderPicker(_) => "provider-picker",
+            AppModal::TaskModels(_) => "task-models",
+            AppModal::RewindPicker(_) => "rewind",
+            AppModal::Tools(_) => "tools",
+            _ => "other",
+        }
+    }
+
+    /// `/models`: a row is three lines tall, and clicking anywhere on it opens
+    /// that row's provider list, as Enter does.
+    #[tokio::test]
+    async fn the_models_rows_answer_the_pointer_and_one_click_opens_the_row() {
+        let _home = HomeGuard::new();
+        let mut app = app_with_task_rows();
+        draw(&mut app);
+        assert_eq!(task_row(&app), 0);
+
+        // A row is its three lines: pointing at the third one is pointing at
+        // the row (the one above, so the highlight has somewhere to move).
+        let (x, y) = point_at(&app, 3);
+        assert!(app.handle_modal_hover(x, y));
+        assert_eq!(task_row(&app), 3);
+        let (x, y) = point_at(&app, 2);
+        assert!(
+            app.handle_modal_hover(x, y + 2),
+            "the third line of a row is that row"
+        );
+        assert_eq!(task_row(&app), 2);
+
+        let (x, y) = point_at(&app, 3);
+        app.handle_click(x, y + 1);
+        app.answer_pending_modal_click().await;
+        assert_eq!(
+            describe(&app),
+            describe(&app_with_the_row_opened(3)),
+            "the click opened the row it landed on"
+        );
+    }
+
+    /// `/models` with a row already opened by Enter, to compare against.
+    fn app_with_the_row_opened(row: usize) -> App {
+        let mut app = app_with_task_rows();
+        if let Some(AppModal::TaskModels(modal)) = app.modal.as_mut() {
+            modal.selected = row;
+        }
+        app.handle_task_models_key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Enter,
+        ));
+        app
+    }
+
+    fn task_row(app: &App) -> usize {
+        match app.modal.as_ref() {
+            Some(AppModal::TaskModels(modal)) => modal.selected,
+            _ => panic!("the /models modal is not open"),
+        }
+    }
+
+    /// The wheel over each of the four: a list that fits moves its highlight
+    /// one row per notch instead of moving a `modal_scroll` nobody reads.
+    #[test]
+    fn the_wheel_moves_the_highlight_of_the_four_pickers() {
+        let _home = HomeGuard::new();
+
+        let mut rewind = app_with_a_conversation();
+        rewind.handle_command("/rewind");
+        draw(&mut rewind);
+        assert!(rewind.wheel_modal_list(3), "the rewind list owns the wheel");
+        assert_eq!(rewind_selected(&rewind), 1);
+
+        let mut tools = app();
+        tools.handle_command("/tools");
+        draw(&mut tools);
+        assert!(tools.wheel_modal_list(-3), "the tools panel owns the wheel");
+        assert_eq!(
+            tools_selected(&tools),
+            0,
+            "the first row is as far up as the wheel goes"
+        );
+
+        let mut agents = app_with_profiles(0);
+        draw(&mut agents);
+        assert!(agents.wheel_modal_list(3), "the agents list owns the wheel");
+        assert_eq!(agents_selected(&agents), 1);
+
+        let mut models = app_with_task_rows();
+        draw(&mut models);
+        assert!(models.wheel_modal_list(3), "/models owns the wheel");
+        assert_eq!(task_row(&models), 1);
     }
 
     /// A long MCP list scrolls its window and keeps the highlight, like the
