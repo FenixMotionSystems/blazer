@@ -154,6 +154,214 @@ pub fn delete_range(text: &mut String, start: usize, end: usize) {
     text.replace_range(start..end.min(text.len()), "");
 }
 
+/// A cursor inside one form field: where the next character goes, and the
+/// edits that happen around it.
+///
+/// The prompt has always had one (`input_cursor` plus the boundary helpers
+/// above). The modal forms only appended and popped — `string.push(c)`,
+/// `string.pop()` — so the cursor could not be seen and could not move: a typo
+/// in the middle of a profile description could only be fixed by deleting
+/// everything after it and typing it again (reported 2026-12-03). This is the
+/// same arithmetic over one field, so a form behaves like the composer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldCursor {
+    at: usize,
+}
+
+impl FieldCursor {
+    /// Where the cursor is: a byte offset into the field's text.
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
+    /// The cursor, clamped into `text` and onto a character boundary. Text that
+    /// shrank under it (a paste, a field reset) must never panic a `drain`.
+    fn clamped(&self, text: &str) -> usize {
+        let mut at = self.at.min(text.len());
+        while at > 0 && !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    }
+
+    /// Put the cursor at `at` (clamped), for a field that just got the focus or
+    /// whose text was replaced.
+    pub fn set(&mut self, text: &str, at: usize) {
+        self.at = at;
+        self.at = self.clamped(text);
+    }
+
+    pub fn to_end(&mut self, text: &str) {
+        self.at = text.len();
+    }
+
+    pub fn to_start(&mut self) {
+        self.at = 0;
+    }
+
+    pub fn left(&mut self, text: &str) {
+        let at = self.clamped(text);
+        self.at = prev_char_boundary(text, at);
+    }
+
+    pub fn right(&mut self, text: &str) {
+        let at = self.clamped(text);
+        self.at = next_char_boundary(text, at);
+    }
+
+    /// Ctrl+←: the start of the word before the cursor.
+    pub fn word_left(&mut self, text: &str) {
+        let at = self.clamped(text);
+        self.at = previous_word_boundary(text, at);
+    }
+
+    /// Ctrl+→: the start of the word after the cursor.
+    pub fn word_right(&mut self, text: &str) {
+        let at = self.clamped(text);
+        self.at = next_word_boundary(text, at);
+    }
+
+    /// Insert a character where the cursor is, not at the end.
+    pub fn insert(&mut self, text: &mut String, c: char) {
+        let at = self.clamped(text);
+        text.insert(at, c);
+        self.at = at + c.len_utf8();
+    }
+
+    /// Backspace: the character before the cursor. True if something went.
+    pub fn backspace(&mut self, text: &mut String) -> bool {
+        let at = self.clamped(text);
+        if at == 0 {
+            self.at = 0;
+            return false;
+        }
+        let start = prev_char_boundary(text, at);
+        delete_range(text, start, at);
+        self.at = start;
+        true
+    }
+
+    /// Delete: the character AFTER the cursor. True if something went.
+    pub fn delete(&mut self, text: &mut String) -> bool {
+        let at = self.clamped(text);
+        if at >= text.len() {
+            self.at = text.len();
+            return false;
+        }
+        let end = next_char_boundary(text, at);
+        delete_range(text, at, end);
+        self.at = at;
+        true
+    }
+
+    /// Ctrl+Backspace: the word before the cursor, and the spaces after it.
+    pub fn delete_word(&mut self, text: &mut String) -> bool {
+        let at = self.clamped(text);
+        if at == 0 {
+            self.at = 0;
+            return false;
+        }
+        let start = previous_word_boundary(text, at);
+        delete_range(text, start, at);
+        self.at = start;
+        true
+    }
+}
+
+#[cfg(test)]
+mod field_cursor_tests {
+    use super::FieldCursor;
+
+    /// The whole bug in one test: the cursor used to be the end of the string,
+    /// always, so typing landed after everything and Backspace ate the last
+    /// character whatever the person wanted.
+    #[test]
+    fn a_character_goes_where_the_cursor_is() {
+        let mut text = String::from("ac");
+        let mut cursor = FieldCursor::default();
+        cursor.set(&text, 1);
+        cursor.insert(&mut text, 'b');
+        assert_eq!(text, "abc");
+        assert_eq!(cursor.at(), 2, "the cursor follows the character");
+    }
+
+    #[test]
+    fn left_right_home_and_end_move_it_without_touching_the_text() {
+        let text = String::from("año");
+        let mut cursor = FieldCursor::default();
+        cursor.to_end(&text);
+        assert_eq!(cursor.at(), text.len());
+        cursor.left(&text);
+        assert_eq!(cursor.at(), 3, "the `o` is one byte, the `ñ` is two");
+        cursor.left(&text);
+        assert_eq!(cursor.at(), 1, "onto the `ñ`, not into the middle of it");
+        cursor.left(&text);
+        assert_eq!(cursor.at(), 0);
+        cursor.left(&text);
+        assert_eq!(cursor.at(), 0, "left at the start stays put");
+        cursor.right(&text);
+        assert_eq!(cursor.at(), 1);
+        cursor.to_end(&text);
+        cursor.right(&text);
+        assert_eq!(cursor.at(), text.len(), "right at the end stays put");
+        cursor.to_start();
+        assert_eq!(cursor.at(), 0);
+        assert_eq!(text, "año", "moving never edits");
+    }
+
+    #[test]
+    fn ctrl_arrows_jump_a_word() {
+        let text = String::from("hola mundo cruel");
+        let mut cursor = FieldCursor::default();
+        cursor.to_end(&text);
+        cursor.word_left(&text);
+        assert_eq!(&text[cursor.at()..], "cruel");
+        cursor.word_left(&text);
+        assert_eq!(&text[cursor.at()..], "mundo cruel");
+        cursor.word_right(&text);
+        assert_eq!(&text[cursor.at()..], " cruel");
+    }
+
+    #[test]
+    fn backspace_and_delete_work_in_the_middle() {
+        let mut text = String::from("abc");
+        let mut cursor = FieldCursor::default();
+        cursor.set(&text, 2);
+        assert!(cursor.backspace(&mut text));
+        assert_eq!(text, "ac");
+        assert_eq!(cursor.at(), 1);
+
+        cursor.set(&text, 1);
+        assert!(cursor.delete(&mut text));
+        assert_eq!(text, "a");
+        assert!(!cursor.delete(&mut text), "nothing after the cursor");
+        cursor.set(&text, 0);
+        assert!(!cursor.backspace(&mut text), "nothing before it");
+    }
+
+    #[test]
+    fn ctrl_backspace_takes_the_word_before_the_cursor() {
+        let mut text = String::from("hola mundo");
+        let mut cursor = FieldCursor::default();
+        cursor.to_end(&text);
+        assert!(cursor.delete_word(&mut text));
+        assert_eq!(text, "hola ");
+        assert_eq!(cursor.at(), 5);
+    }
+
+    /// Text that shrank under the cursor (a paste, a field reset) must clamp,
+    /// not panic on a slice that is no longer a character boundary.
+    #[test]
+    fn a_cursor_past_the_end_of_the_text_clamps() {
+        let mut cursor = FieldCursor::default();
+        cursor.to_end("largo");
+        let mut short = String::from("añ");
+        cursor.insert(&mut short, 'x');
+        assert_eq!(short, "añx");
+        assert_eq!(cursor.at(), short.len());
+    }
+}
+
 /// Present tool args/output stored as escaped JSON as real multi-line text.
 /// Tool payloads often arrive as a one-line JSON blob whose string values
 /// carry literal `\n` sequences (e.g. switch_mode's `{"mode":"plan"}`, or a

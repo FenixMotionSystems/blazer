@@ -6,6 +6,7 @@ use super::agents_config_io::{
     update_profile_in_path, AgentsConfigError, NameProblem, NewProfile, ProfileEntry,
 };
 use super::list_filter::{edit_filter, FilterEdit};
+use crossterm::event::{KeyCode, KeyModifiers};
 use super::modals::{AgentNewModal, AgentsListModal, AppModal};
 use super::App;
 use crate::tui::i18n;
@@ -172,15 +173,17 @@ impl App {
     pub(super) fn open_agent_new_from_list(&mut self) {
         let options = self.agent_form_options();
         let inherited = self.inherited_provider_id();
-        self.modal = Some(AppModal::AgentNew(
-            AgentNewModal::new(
-                options.base_options,
-                options.provider_options,
-                options.models_by_provider,
-            )
-            .with_effort_ladders(options.effort_ladders)
-            .with_inherited_provider(inherited),
-        ));
+        let mut modal = AgentNewModal::new(
+            options.base_options,
+            options.provider_options,
+            options.models_by_provider,
+        )
+        .with_effort_ladders(options.effort_ladders)
+        .with_inherited_provider(inherited);
+        // The first typed character lands at the end of the field, not in
+        // front of what was already there.
+        modal.park_cursor();
+        self.modal = Some(AppModal::AgentNew(modal));
     }
 
     /// Open the edit-profile modal for `name`, prefilled from disk (V4).
@@ -209,16 +212,16 @@ impl App {
         };
         let options = self.agent_form_options();
         let inherited = self.inherited_provider_id();
-        self.modal = Some(AppModal::AgentNew(
-            AgentNewModal::new_for_edit(
-                options.base_options,
-                options.provider_options,
-                options.models_by_provider,
-                &existing,
-            )
-            .with_effort_ladders(options.effort_ladders)
-            .with_inherited_provider(inherited),
-        ));
+        let mut modal = AgentNewModal::new_for_edit(
+            options.base_options,
+            options.provider_options,
+            options.models_by_provider,
+            &existing,
+        )
+        .with_effort_ladders(options.effort_ladders)
+        .with_inherited_provider(inherited);
+        modal.park_cursor();
+        self.modal = Some(AppModal::AgentNew(modal));
     }
 
     /// Enter-key equivalent of pressing `[e]` on the currently highlighted
@@ -566,6 +569,35 @@ impl App {
         modal.cycle_dropdown(delta)
     }
 
+    /// The cursor keys, for the field being typed in: ←/→, Ctrl+←/→ by word,
+    /// Inicio/Fin, and Delete. Returns true when the form took the key, so the
+    /// arm below does not treat it as a move in the picker behind the form.
+    ///
+    /// Nothing here did anything before: the form only appended and popped, so
+    /// the cursor was wherever the end of the string happened to be and a typo
+    /// in the middle could not be reached (2026-12-03).
+    pub(super) fn agent_new_cursor_key(
+        &mut self,
+        code: KeyCode,
+        modifiers: KeyModifiers,
+    ) -> bool {
+        let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        match code {
+            KeyCode::Left if modifiers.contains(KeyModifiers::CONTROL) => modal.cursor_word_left(),
+            KeyCode::Right if modifiers.contains(KeyModifiers::CONTROL) => {
+                modal.cursor_word_right()
+            }
+            KeyCode::Left => modal.cursor_left(),
+            KeyCode::Right => modal.cursor_right(),
+            KeyCode::Home => modal.cursor_home(),
+            KeyCode::End => modal.cursor_end(),
+            KeyCode::Delete => modal.delete_forward(),
+            _ => false,
+        }
+    }
+
     /// Route a typed character into the focused field. Returns true if consumed.
     pub(super) fn agent_new_type_char(&mut self, c: char) -> bool {
         let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
@@ -721,7 +753,8 @@ mod tests {
         append_profile_to_path, load_profiles_from_path, NewProfile,
     };
     use super::super::agents_config_io::NameProblem;
-    use super::super::modals::{AgentFormField, AgentNewModal, AgentsListModal};
+    use super::super::modals::{AgentFormField, AgentNewModal, AgentsListModal, AppModal};
+    use crossterm::event::{KeyCode, KeyModifiers};
     use tempfile::tempdir;
 
     fn profile(name: &str) -> super::super::agents_config_io::ProfileEntry {
@@ -1813,6 +1846,135 @@ mod tests {
             "the filtered-out row is gone:\n{screen}"
         );
         assert!(screen.contains("Filtrar"), "and the box says what it is:\n{screen}");
+    }
+
+    /// The form as the person sees it, for the cursor tests below.
+    fn form(app: &super::App) -> &AgentNewModal {
+        match app.modal.as_ref() {
+            Some(AppModal::AgentNew(modal)) => modal,
+            _ => panic!("the profile form must be open"),
+        }
+    }
+
+    fn type_text(app: &mut super::App, text: &str) {
+        for c in text.chars() {
+            assert!(app.agent_new_type_char(c), "a text field takes {c}");
+        }
+    }
+
+    /// The bug of 2026-12-03, as a test: the fields only appended and popped, so
+    /// the cursor was the end of the string and a typo in the middle could not
+    /// be reached without deleting everything after it.
+    #[test]
+    fn a_form_field_is_edited_where_the_cursor_is() {
+        let mut app = agent_form_app(AgentFormField::Description);
+        type_text(&mut app, "hola mudo");
+        // Two lefts put the cursor between `mu` and `do`.
+        for _ in 0..2 {
+            assert!(app.agent_new_cursor_key(KeyCode::Left, KeyModifiers::NONE));
+        }
+        assert_eq!(form(&app).cursor.at(), "hola mu".len());
+        type_text(&mut app, "n");
+        assert_eq!(form(&app).description, "hola mundo", "the n went in the middle");
+        assert_eq!(form(&app).cursor.at(), "hola mun".len());
+
+        // Backspace takes the character BEFORE the cursor, not the last one.
+        app.agent_new_backspace();
+        assert_eq!(form(&app).description, "hola mudo");
+        assert_eq!(form(&app).cursor.at(), "hola mu".len());
+    }
+
+    /// Inicio/Fin and Ctrl+←/→ work like they do in the prompt.
+    #[test]
+    fn home_end_and_the_word_jumps_move_the_form_cursor() {
+        let mut app = agent_form_app(AgentFormField::Description);
+        type_text(&mut app, "uno dos tres");
+        assert_eq!(form(&app).cursor.at(), "uno dos tres".len());
+
+        assert!(app.agent_new_cursor_key(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(form(&app).cursor.at(), 0);
+        assert!(app.agent_new_cursor_key(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(form(&app).cursor.at(), "uno dos tres".len());
+
+        assert!(app.agent_new_cursor_key(
+            KeyCode::Left,
+            KeyModifiers::CONTROL
+        ));
+        assert_eq!(&form(&app).description[form(&app).cursor.at()..], "tres");
+        assert!(app.agent_new_cursor_key(
+            KeyCode::Right,
+            KeyModifiers::CONTROL
+        ));
+        assert_eq!(form(&app).cursor.at(), "uno dos tres".len());
+    }
+
+    /// Delete removes what is AFTER the cursor; Backspace what is before it.
+    #[test]
+    fn delete_works_ahead_of_the_cursor() {
+        let mut app = agent_form_app(AgentFormField::Description);
+        type_text(&mut app, "abc");
+        for _ in 0..2 {
+            assert!(app.agent_new_cursor_key(KeyCode::Left, KeyModifiers::NONE));
+        }
+        assert!(app.agent_new_cursor_key(
+            KeyCode::Delete,
+            KeyModifiers::NONE
+        ));
+        assert_eq!(form(&app).description, "ac");
+    }
+
+    /// A selector keeps its arrows: only a field that takes text answers the
+    /// cursor keys, so Base/Provider/Effort still cycle.
+    #[test]
+    fn a_selector_is_not_a_text_field() {
+        let mut app = agent_form_app(AgentFormField::Base);
+        assert!(!app.agent_new_cursor_key(KeyCode::Left, KeyModifiers::NONE));
+        assert!(!app.agent_new_cursor_key(KeyCode::End, KeyModifiers::NONE));
+    }
+
+    /// Moving to another field puts the cursor at the end of THAT field, so the
+    /// first character typed does not land in front of what is already there.
+    #[test]
+    fn changing_field_parks_the_cursor_at_the_end() {
+        let mut app = agent_form_app(AgentFormField::Description);
+        type_text(&mut app, "descripcion");
+        assert!(app.agent_new_cursor_key(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(form(&app).cursor.at(), 0);
+        assert!(app.agent_new_cycle_field(false));
+        match app.modal.as_ref() {
+            Some(AppModal::AgentNew(modal)) => {
+                assert_eq!(modal.focused_field, AgentFormField::SystemPrompt);
+                assert_eq!(
+                    modal.cursor.at(),
+                    modal.system_prompt.len(),
+                    "the next field starts with the cursor at its end"
+                );
+            }
+            _ => panic!("form"),
+        }
+    }
+
+    /// And the field shows it: the cell the cursor sits on is drawn reversed
+    /// (the screen used to show the text and no cursor at all).
+    #[test]
+    fn the_focused_field_draws_a_visible_cursor() {
+        let mut app = agent_form_app(AgentFormField::Description);
+        type_text(&mut app, "hola");
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 40)).unwrap();
+        terminal
+            .draw(|f| crate::tui::modals::render_agent_new_modal(f, &mut app, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let reversed = buffer.content.iter().filter(|cell| {
+            cell.modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        });
+        assert!(
+            reversed.count() >= 1,
+            "the focused field must show where the next character goes"
+        );
     }
 
     #[test]
