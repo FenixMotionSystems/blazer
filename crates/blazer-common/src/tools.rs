@@ -2511,6 +2511,18 @@ impl ToolType {
                                     "type": "string",
                                     "description": "Optional user-defined profile name from config. If set, overrides `agent_type` and routes to that profile's provider."
                                 },
+                                "provider": {
+                                    "type": "string",
+                                    "description": "Where this member runs, without a profile: a provider id from `list_models` (`opencode-go`, or `tui:mistral` when this machine's provider clashes with the server's). Leave it out to use the coordinator's provider."
+                                },
+                                "model": {
+                                    "type": "string",
+                                    "description": "The model that provider serves (`deepseek-v4.1-flash`), from `list_models`. A pair this host does not serve is refused with the list of what it does — never run on the coordinator's model instead."
+                                },
+                                "effort": {
+                                    "type": "string",
+                                    "description": "Optional reasoning effort for that model (`high`, `max`…). One the model does not take is refused with the levels it does."
+                                },
                                 "description": {
                                     "type": "string",
                                     "description": "Human-readable explanation shown to the user in the approval dialog."
@@ -2539,6 +2551,18 @@ impl ToolType {
                     "profile": {
                         "type": "string",
                         "description": "LEGACY single-member form: optional user-defined profile name from config. Overrides `agent_type`."
+                    },
+                    "provider": {
+                        "type": "string",
+                        "description": "LEGACY single-member form: provider id from `list_models`. Defaults to the coordinator's."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "LEGACY single-member form: the model that provider serves. A pair this host does not serve is refused."
+                    },
+                    "effort": {
+                        "type": "string",
+                        "description": "LEGACY single-member form: optional reasoning effort for that model."
                     }
                 },
                 "required": []
@@ -2563,6 +2587,18 @@ impl ToolType {
                     "profile": {
                         "type": "string",
                         "description": "Optional user-defined profile name from config. If set, overrides `agent_type` and routes to that profile's provider."
+                    },
+                    "provider": {
+                        "type": "string",
+                        "description": "Where the member runs, without a profile: a provider id from `list_models`."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "The model that provider serves, from `list_models`. A pair this host does not serve is refused."
+                    },
+                    "effort": {
+                        "type": "string",
+                        "description": "Optional reasoning effort for that model."
                     },
                     "description": {
                         "type": "string",
@@ -4561,8 +4597,8 @@ impl ToolType {
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
-            Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: str, profile?: str, description: str}] (min 1) — creates/returns a swarm_id",
-            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, description: str",
+            Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: str, profile?: str, provider?: str, model?: str, effort?: str, description: str}] (min 1) — creates/returns a swarm_id",
+            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, provider?: str, model?: str, effort?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SwarmClose => "session_id: str, or \"all\" with swarm_id?: str to close the ADDRESSED swarm only",
             Self::SwarmList => "scope?: this_session|attached|all, status?: str, swarm_id?: str, include_closed?: bool",
@@ -4704,8 +4740,8 @@ impl ToolType {
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
-            Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
-            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str",
+            Self::SwarmSpawn => "members: [{objective: str, name?: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, provider?: str, model?: str, effort?: str, description: str}] — spawn the FULL team in one call",
+            Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, provider?: str, model?: str, effort?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SwarmClose => "session_id: str, or \"all\" with swarm_id?: str to close the ADDRESSED swarm only",
             Self::SwarmList => "scope?: this_session|attached|all, status?: str, swarm_id?: str, include_closed?: bool",
@@ -4878,6 +4914,16 @@ pub struct SwarmSpawnMember {
     pub workspace: Option<String>,
     pub agent_type: Option<String>,
     pub profile: Option<String>,
+    /// Lote 75 — where this member runs, without a throwaway profile: a
+    /// provider this host has (`opencode-go`, `tui:mistral`) and the model it
+    /// serves (`deepseek-v4.1-flash`). Either alone is allowed: a provider
+    /// alone takes its default model, a model alone must be served by the
+    /// coordinator's own provider. Neither means the coordinator's model, as
+    /// before. A pair that cannot be true is refused, never rerouted.
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// The reasoning effort for that model (`high`, `max`…), when it takes one.
+    pub effort: Option<String>,
     pub description: String,
 }
 
@@ -4910,6 +4956,12 @@ pub fn parse_swarm_spawn_members(
             workspace: string_field("workspace"),
             agent_type: string_field("agent_type"),
             profile: string_field("profile"),
+            provider: string_field("provider"),
+            model: string_field("model"),
+            // `effort` is what the tool asks for; `reasoning_effort` is the
+            // name sub_agent has always taken, and a coordinator that learned
+            // one will type the other.
+            effort: string_field("effort").or_else(|| string_field("reasoning_effort")),
             description: string_field("description").unwrap_or_default(),
         })
     }

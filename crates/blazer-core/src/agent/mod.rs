@@ -1814,6 +1814,61 @@ fn first_user_objective(jsonl: &std::path::Path) -> Option<String> {
 // impl Agent
 // =============================================================================
 
+/// Lote 75 — where a spawned member ended up running, as the coordinator is
+/// told it. `provider` is the catalogue key the coordinator named (`mistral`,
+/// `tui:mistral`); `model` is what that provider is asked for.
+struct MemberRun {
+    provider: String,
+    model: String,
+    effort: Option<String>,
+}
+
+/// What one swarm member named about its own model, as a per-spawn override.
+///
+/// `None` when it named nothing: the member keeps today's answer — the
+/// profile's pair, or the coordinator's model. A provider alone takes that
+/// provider's default model; a model alone must be served by the coordinator's
+/// provider (refused with the list, and with the provider that does serve it).
+fn member_runtime_override(
+    member: &blazer_common::tools::SwarmSpawnMember,
+) -> Result<Option<crate::AgentRuntimeOverride>, String> {
+    let named = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let provider = named(&member.provider);
+    // «auto», «default» and an empty string all mean «whatever the model does
+    // on its own»: the request with nothing in it, same as sub_agent.
+    let effort = match named(&member.effort) {
+        Some(raw)
+            if matches!(
+                raw.to_lowercase().as_str(),
+                "auto" | "default" | "clear" | "off"
+            ) =>
+        {
+            None
+        }
+        Some(raw) => Some(raw.to_lowercase()),
+        None => None,
+    };
+    let model = named(&member.model);
+    if provider.is_none() && model.is_none() && effort.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(crate::AgentRuntimeOverride {
+        provider_id: provider,
+        model,
+        generation: crate::GenerationConfig {
+            reasoning_effort: effort,
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+}
+
 impl Agent {
     pub fn permission_mode_system_prompt(mode: &PermissionMode) -> &'static str {
         match mode {
@@ -7402,7 +7457,7 @@ impl Agent {
         session_id: String,
         briefing: String,
         swarm_id: Option<crate::swarm_event::SwarmId>,
-    ) -> Result<(), String> {
+    ) -> Result<MemberRun, String> {
         let profile_name = member.profile.as_deref();
         let agent_type_str = if let Some(pname) = profile_name {
             match self.user_generation.profiles.get(pname) {
@@ -7416,8 +7471,27 @@ impl Agent {
                 .unwrap_or_else(|| "execute".to_string())
         };
         let agent_type = agent_type_str.as_str();
-        let runtime = self.resolve_child_runtime(profile_name, agent_type, None)?;
+        // Lote 75 — what this member named about its model. `None` keeps
+        // today's answer: the profile's pair, or the coordinator's model.
+        let overrides = member_runtime_override(member)?;
+        let runtime = self.resolve_child_runtime(profile_name, agent_type, overrides.as_ref())?;
+        // A pair the host cannot serve is an error with the list of what it
+        // does, checked before a single byte is sent. Nothing falls back to the
+        // coordinator's model: the same rule the relay follows.
+        self.check_spawn_target(
+            &runtime.provider_id,
+            overrides.as_ref().and_then(|named| named.model.as_deref()),
+            overrides
+                .as_ref()
+                .and_then(|named| named.generation.reasoning_effort.as_deref()),
+            &runtime.model,
+        )?;
         let (child_provider, child_provider_config) = self.provider_for_runtime(&runtime)?;
+        let run = MemberRun {
+            provider: runtime.provider_id.clone(),
+            model: runtime.model.clone(),
+            effort: runtime.generation.reasoning_effort.clone(),
+        };
 
         let workspace = member
             .workspace
@@ -7654,7 +7728,7 @@ impl Agent {
                 }
             });
         });
-        Ok(())
+        Ok(run)
     }
 
     async fn handle_swarm_spawn(&mut self, args: &serde_json::Value) -> String {
@@ -7753,21 +7827,29 @@ impl Agent {
                 member.agent_type.as_deref().unwrap_or("execute"),
                 &plan,
             );
-            if let Err(e) = self
+            let run = match self
                 .spawn_swarm_member(member, session_id.clone(), briefing, swarm_id.clone())
                 .await
             {
-                spawn_errors.push(serde_json::json!({
-                    "objective": member.objective,
-                    "error": e,
-                }));
-                continue;
-            }
+                Ok(run) => run,
+                Err(e) => {
+                    spawn_errors.push(serde_json::json!({
+                        "objective": member.objective,
+                        "error": e,
+                    }));
+                    continue;
+                }
+            };
             spawned.push(serde_json::json!({
                 "session_id": session_id,
                 "agent_type": member.agent_type.as_deref().unwrap_or("execute"),
                 "objective": member.objective,
                 "name": member.name,
+                // Lote 75 — where it runs is part of the answer: the
+                // coordinator asked for this model and can tell the person.
+                "provider": run.provider,
+                "model": run.model,
+                "effort": run.effort,
             }));
         }
 

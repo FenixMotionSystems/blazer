@@ -10148,6 +10148,180 @@ pub(crate) mod native_loop_tests {
         agent.running_subagents.close(&sid);
     }
 
+    /// Lote 75, tarea 1 — a swarm member can be put on any provider + model
+    /// this machine has, without a throwaway profile. The coordinator says
+    /// «deepseek v4.1 flash in opencode-go» and the member runs there.
+    ///
+    /// What it runs on is part of the answer: the spawn result names the
+    /// provider and the model, so the coordinator can tell the person (and
+    /// itself) where the member works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_swarm_member_can_be_spawned_on_a_named_provider_and_model() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "member done".into(),
+            },
+            done(),
+        ]]));
+        // The provider the member is asked for, with the model it serves.
+        let mut catalog = std::collections::HashMap::new();
+        catalog.insert(
+            "opencode-go".to_string(),
+            blazer_common::llm::ProviderConfig {
+                provider: blazer_common::llm::ProviderKind::OpenAiCompat,
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model_name: Some("deepseek-v4.1-flash".into()),
+                ..Default::default()
+            },
+        );
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .provider_id("local".into())
+            .model_name("inkling".into())
+            .provider_catalog(catalog)
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [{
+                    "objective": "flash task",
+                    "agent_type": "execute",
+                    "provider": "opencode-go",
+                    "model": "deepseek-v4.1-flash",
+                    "effort": "high",
+                    "description": "on the flash model"
+                }]
+            }))
+            .await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result).expect("spawn returns json");
+        let spawned = parsed["spawned"]
+            .as_array()
+            .expect("spawned list")
+            .clone();
+        // Clean up before asserting: a live member parks on its mailbox, so a
+        // panicking test would leave the blocking turn waiting for work.
+        for member in &spawned {
+            if let Some(sid) = member["session_id"].as_str() {
+                agent.running_subagents.close(sid);
+            }
+        }
+        assert_eq!(spawned.len(), 1, "the member spawns, got: {result}");
+        assert_eq!(
+            spawned[0]["provider"].as_str(),
+            Some("opencode-go"),
+            "the result says where the member runs: {result}"
+        );
+        assert_eq!(
+            spawned[0]["model"].as_str(),
+            Some("deepseek-v4.1-flash"),
+            "the result names the model: {result}"
+        );
+        assert_eq!(
+            spawned[0]["effort"].as_str(),
+            Some("high"),
+            "the result names the effort: {result}"
+        );
+    }
+
+    /// Lote 75, tarea 1 — a pair that cannot be true is refused with a reason,
+    /// never run on the active model. Same rule as the relay's (lote 71): the
+    /// model the coordinator named is the model, or nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_swarm_member_with_an_incoherent_pair_is_refused_not_rerouted() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let mut catalog = std::collections::HashMap::new();
+        catalog.insert(
+            "opencode-go".to_string(),
+            blazer_common::llm::ProviderConfig {
+                provider: blazer_common::llm::ProviderKind::OpenAiCompat,
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model_name: Some("deepseek-v4.1-flash".into()),
+                ..Default::default()
+            },
+        );
+        catalog.insert(
+            "mistral".to_string(),
+            blazer_common::llm::ProviderConfig {
+                provider: blazer_common::llm::ProviderKind::OpenAiCompat,
+                base_url: "http://127.0.0.1:2/v1".into(),
+                model_name: Some("mistral-large".into()),
+                ..Default::default()
+            },
+        );
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(dir.path().to_path_buf())
+            .provider_id("local".into())
+            .model_name("inkling".into())
+            .provider_catalog(catalog)
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid,
+            members: Vec::new(),
+        });
+
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [{
+                    "objective": "wrong pair",
+                    "agent_type": "execute",
+                    "provider": "opencode-go",
+                    "model": "mistral-large",
+                    "description": "a pair that cannot be"
+                }]
+            }))
+            .await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result).expect("spawn returns json");
+        let spawned = parsed["spawned"].as_array().expect("spawned list").clone();
+        // Clean up before asserting: today the pair is ignored and a live
+        // member would park on its mailbox for ever.
+        for member in &spawned {
+            if let Some(sid) = member["session_id"].as_str() {
+                agent.running_subagents.close(sid);
+            }
+        }
+        assert!(
+            spawned.is_empty(),
+            "nothing runs on a pair that cannot be true: {result}"
+        );
+        let errors = parsed["errors"].as_array().expect("errors list");
+        assert_eq!(errors.len(), 1, "one refusal: {result}");
+        let error = errors[0]["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("mistral-large") && error.contains("opencode-go"),
+            "the refusal names the model and the provider: {error}"
+        );
+        assert!(
+            error.contains("mistral"),
+            "and where the model really lives: {error}"
+        );
+    }
+
     /// Phase 4: the batch approval modal's payload (`approved_indices`) selects
     /// the spawned subset; the tool result lists approved and rejected members.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
