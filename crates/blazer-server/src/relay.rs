@@ -1955,7 +1955,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         let turns = Arc::new(RelayTurns::new());
         let turn = turns.begin(Some("conv-1"), CallKind::Session);
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
 
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
