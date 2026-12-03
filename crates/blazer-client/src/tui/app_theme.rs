@@ -91,7 +91,9 @@ impl App {
             original_theme_name: self.active_theme_name.clone(),
         }));
         self.modal_scroll = 0;
-        crate::tr!(self, "theme-picker-opened-hint").to_string()
+        // Nothing for the chat: the subtitle already says that moving previews
+        // and Esc restores (lote 70).
+        String::new()
     }
 
     /// Name of the theme currently under the picker cursor.

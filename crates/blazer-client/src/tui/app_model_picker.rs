@@ -167,7 +167,10 @@ impl App {
             target: super::modals::PickerTarget::Active,
         }));
         self.modal_scroll = 0;
-        i18n::t_simple(&self.lang, "model-picker-opened-hint").into()
+        // Nothing for the chat: the picker's own border already says how to
+        // use it, and «Selector de modelos abierto…» on every `/model` was
+        // noise in the conversation (lote 70). The choice says its outcome.
+        String::new()
     }
 
     /// The provider config `/model` asks for its list, in direct mode.

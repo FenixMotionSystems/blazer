@@ -503,7 +503,6 @@ cmd-server-access-error = Cloudflare Access: could not save: { $error }
 # Model picker (app_model_picker.rs)
 # ==============================================================================
 model-picker-no-models = No models yet: refresh
-model-picker-opened-hint = Model picker opened. Use ↑↓ and Enter to select, type to filter.
 model-picker-server-models-title = Models for { $provider }
 model-picker-server-subtitle-cached = Server { $url }  │  { $provider }  │  cached list
 model-picker-active-provider-not-found = Active provider not found in server response.
@@ -1020,7 +1019,6 @@ cmd-theme-list-title = Available themes:
 cmd-theme-active = (active)
 theme-picker-title = Theme picker
 theme-picker-subtitle = ↑/↓ previews live · Enter keeps · Esc restores
-theme-picker-opened-hint = Theme picker open: move to preview, Enter to keep, Esc to restore.
 cmd-rename-usage = Usage: /rename <new title>
 cmd-rename-set = Title set: { $title }
 cmd-rename-save-failed = Could not save the title: { $error }
@@ -1108,7 +1106,6 @@ effort-dropped-for-model = Reasoning effort cleared: { $model } does not accept 
 # names (none, low, high…) are what goes on the wire and stay as they are;
 # "Default" is our sentinel, and every rung carries its one-line meaning.
 effort-picker-title = Reasoning effort
-effort-picker-opened = Effort picker open. Use ↑↓ and Enter to choose, type to filter.
 effort-option-default = Default
 effort-detail-default = uses the value of the provider and the model
 effort-detail-default-model = the one this model is configured with: { $effort }

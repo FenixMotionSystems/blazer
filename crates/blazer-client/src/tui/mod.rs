@@ -40,6 +40,8 @@ mod paste_hint_tests;
 mod paste_per_modal_tests;
 #[cfg(test)]
 mod composer_clearing_tests;
+#[cfg(test)]
+mod picker_notice_tests;
 mod swarm_message_card;
 mod swarm_supervisor;
 
