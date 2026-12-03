@@ -98,6 +98,36 @@ pub(super) fn paste_line(text: &str) -> String {
     out
 }
 
+
+/// What a `v` chord means, or `None` when it is not a paste at all.
+///
+/// Which chord arrives is up to the terminal, and almost every one of them
+/// keeps some form of it: Windows Terminal and VS Code keep Ctrl+V for
+/// themselves, so Ctrl+Alt+V and Alt+V exist for them; nearly every Linux
+/// terminal pastes on Ctrl+Shift+V. Two arms of the key match used to decide
+/// this, and the Ctrl+Shift+V one simply was not there — the key vanished. One
+/// table instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PasteShortcut {
+    /// The clipboard's text, and its image only when there is no text.
+    Text,
+    /// The clipboard's image, whatever else the clipboard carries.
+    Image,
+}
+
+/// Which paste `modifiers` asks for, if any. Ctrl anywhere means text (Ctrl+V,
+/// Ctrl+Shift+V, Ctrl+Alt+V — the last two are what the terminals that keep
+/// Ctrl+V leave us); Alt without Ctrl means the image alone.
+pub(super) fn paste_shortcut(modifiers: KeyModifiers) -> Option<PasteShortcut> {
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        return Some(PasteShortcut::Text);
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        return Some(PasteShortcut::Image);
+    }
+    None
+}
+
 impl App {
     /// One paste, routed by one table.
     ///
@@ -554,5 +584,82 @@ mod paste_routing_tests {
             app.toasts.is_empty(),
             "the paste went to a modal: there is nothing to tell the composer about"
         );
+    }
+}
+
+/// The chords that paste, and what each one pastes.
+///
+/// Reported from a Linux terminal: Ctrl+Shift+V — the paste chord of most
+/// terminals — did nothing, because the key match took Ctrl+V only without
+/// Shift (audit 03-12, #14 and the lot's `paste-shortcuts`).
+#[cfg(test)]
+mod paste_shortcut_tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('v'), modifiers)
+    }
+
+    #[test]
+    fn ctrl_shift_v_pastes_text() {
+        let v = key(KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert_eq!(
+            paste_shortcut(v.modifiers),
+            Some(PasteShortcut::Text),
+            "Ctrl+Shift+V is how most Linux terminals paste"
+        );
+    }
+
+    #[test]
+    fn the_chords_the_terminals_leave_us_keep_their_meaning() {
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ] {
+            assert_eq!(
+                paste_shortcut(modifiers),
+                Some(PasteShortcut::Text),
+                "{modifiers:?}: a Ctrl chord pastes text"
+            );
+        }
+        for modifiers in [KeyModifiers::ALT, KeyModifiers::ALT | KeyModifiers::SHIFT] {
+            assert_eq!(
+                paste_shortcut(modifiers),
+                Some(PasteShortcut::Image),
+                "{modifiers:?}: Alt+V is the image one"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_v_is_not_a_paste() {
+        assert_eq!(paste_shortcut(KeyModifiers::NONE), None);
+        assert_eq!(paste_shortcut(KeyModifiers::SHIFT), None);
+    }
+
+    #[test]
+    fn the_help_names_every_chord_that_pastes() {
+        for lang_tag in ["es", "en"] {
+            let lang: unic_langid::LanguageIdentifier = lang_tag.parse().expect("valid tag");
+            let entries = crate::tui::modals::help_entries();
+            let ctrl_v = entries
+                .iter()
+                .find(|entry| {
+                    crate::tui::i18n::t_simple(&lang, entry.title_key).to_string() == "Ctrl+V"
+                })
+                .unwrap_or_else(|| panic!("{lang_tag}: no Ctrl+V help entry"));
+            let detail = crate::tui::i18n::t_simple(&lang, ctrl_v.detail_key).to_string();
+            assert!(detail.contains("Ctrl+Shift+V"), "{lang_tag}: {detail}");
+            assert!(detail.contains("Ctrl+Alt+V"), "{lang_tag}: {detail}");
+            let alt_v = entries
+                .iter()
+                .find(|entry| {
+                    crate::tui::i18n::t_simple(&lang, entry.title_key).to_string() == "Alt+V"
+                })
+                .unwrap_or_else(|| panic!("{lang_tag}: no Alt+V help entry"));
+            let detail = crate::tui::i18n::t_simple(&lang, alt_v.detail_key).to_string();
+            assert!(detail.contains("Alt+V"), "{lang_tag}: {detail}");
+        }
     }
 }
