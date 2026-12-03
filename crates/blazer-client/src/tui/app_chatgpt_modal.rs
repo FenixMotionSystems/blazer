@@ -298,7 +298,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::i18n::lang_es;
+    use crate::tui::i18n::{lang_en, lang_es};
 
     #[test]
     fn a_pending_state_carries_the_code_to_type() {
@@ -443,5 +443,82 @@ mod tests {
         assert_eq!(chatgpt_code_toast(false).0, ToastKind::Error);
         assert_eq!(chatgpt_browser_toast(true).0, ToastKind::Success);
         assert_eq!(chatgpt_browser_toast(false).0, ToastKind::Error);
+    }
+
+    /// The body of the modal, on screen, in the language of the session.
+    ///
+    /// Every line of it was a Spanish literal in the source: an English session
+    /// that opened «Link ChatGPT» read «Vincular ChatGPT», «Sin vincular.» and
+    /// «Esperando a que lo apruebes…». The toasts below had already been moved
+    /// to keys; this is the rest of the same screen.
+    fn render_in(lang: unic_langid::LanguageIdentifier, link: ChatGptLink) -> String {
+        use crate::tui::modals::{render_chatgpt_modal, AppModal};
+        use crate::tui::theme::Theme;
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut app = App::default();
+        app.lang = lang;
+        app.modal = Some(AppModal::ChatGpt(ChatGptModal {
+            link,
+            ..ChatGptModal::new()
+        }));
+        let theme = Theme::default();
+        let backend = TestBackend::new(100, 60);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_chatgpt_modal(f, &mut app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn pending() -> ChatGptLink {
+        ChatGptLink::Pending {
+            user_code: "FJKT-Q9W2".to_string(),
+            verification_uri: "https://auth.openai.com/codex/device".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_modal_body_speaks_the_language_of_the_session() {
+        let states = [
+            ("unlinked", ChatGptLink::None),
+            ("pending", pending()),
+            ("linked", ChatGptLink::Linked),
+            ("expired", ChatGptLink::Expired),
+        ];
+        for (name, link) in states {
+            let english = render_in(lang_en(), link.clone());
+            assert!(
+                !english.contains("{missing"),
+                "the {name} state has a key with no English entry"
+            );
+            let spanish = render_in(lang_es(), link);
+            assert!(
+                !spanish.contains("{missing"),
+                "the {name} state has a key with no Spanish entry"
+            );
+            assert_ne!(
+                english, spanish,
+                "the {name} state renders the same in both languages"
+            );
+        }
+
+        let english = render_in(lang_en(), ChatGptLink::None);
+        assert!(english.contains("Link ChatGPT"), "{english}");
+        assert!(english.contains("Not linked"), "{english}");
+        assert!(!english.contains("Sin vincular"), "{english}");
+
+        let english = render_in(lang_en(), pending());
+        assert!(english.contains("Waiting for you to approve"), "{english}");
+        assert!(english.contains("Press c to copy"), "{english}");
+        assert!(english.contains("You can close this"), "{english}");
+        assert!(!english.contains("código"), "{english}");
+        assert!(!english.contains("cerrar"), "{english}");
     }
 }

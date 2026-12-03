@@ -6543,11 +6543,17 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         _ => return,
     };
 
+    // Every line here is catalogue text. The whole screen used to be Spanish
+    // literals, so an English session read «Vincular ChatGPT» and «Sin
+    // vincular.» in the middle of its own login.
+    let lang = app.lang.clone();
+    let t = |key: &str| i18n::t_simple(&lang, key).to_string();
+
     f.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" Vincular ChatGPT ")
+        .title(format!(" {} ", t("chatgpt-modal-title")))
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
@@ -6558,7 +6564,12 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::styled(
-        format!("servidor · {}", App::resolved_server_url()),
+        i18n::t(
+            &lang,
+            "chatgpt-server-line",
+            &[("url", &App::resolved_server_url())],
+        )
+        .to_string(),
         Style::default().fg(theme.fg_dim),
     )));
     lines.push(Line::from(""));
@@ -6566,12 +6577,12 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     match &modal.link {
         ChatGptLink::Linked => {
             lines.push(Line::from(Span::styled(
-                "● Cuenta vinculada",
+                t("chatgpt-linked-badge"),
                 Style::default().fg(theme.success),
             )));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "La credencial vive en el servidor y sobrevive a los deploys.",
+                t("chatgpt-linked-detail"),
                 Style::default().fg(theme.fg_dim),
             )));
         }
@@ -6579,8 +6590,15 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             user_code,
             verification_uri,
         } => {
-            lines.push(Line::from(format!("Ve a  {verification_uri}")));
-            lines.push(Line::from("e introduce este código:"));
+            lines.push(Line::from(
+                i18n::t(
+                    &lang,
+                    "chatgpt-pending-go",
+                    &[("uri", verification_uri)],
+                )
+                .to_string(),
+            ));
+            lines.push(Line::from(t("chatgpt-pending-code-intro")));
             lines.push(Line::from(""));
             // The one thing the user actually has to read across the room.
             lines.push(Line::from(Span::styled(
@@ -6591,27 +6609,27 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             )));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Esperando a que lo apruebes… (r para refrescar)",
+                t("chatgpt-pending-waiting"),
                 Style::default().fg(theme.fg_dim),
             )));
             let assistance = match (modal.browser_opened, modal.code_copied) {
-                (true, true) => "Navegador abierto · código copiado al portapapeles.",
-                (true, false) => "Navegador abierto · pulsa c para copiar el código.",
-                (false, true) => "Código copiado · pulsa o para abrir el navegador.",
-                (false, false) => "Pulsa c para copiar y o para abrir el navegador.",
+                (true, true) => "chatgpt-assist-both",
+                (true, false) => "chatgpt-assist-browser",
+                (false, true) => "chatgpt-assist-code",
+                (false, false) => "chatgpt-assist-hint",
             };
             lines.push(Line::from(Span::styled(
-                assistance,
+                t(assistance),
                 Style::default().fg(theme.fg_dim),
             )));
             lines.push(Line::from(Span::styled(
-                "Puedes cerrar: el servidor sigue esperando.",
+                t("chatgpt-pending-can-close"),
                 Style::default().fg(theme.fg_dim),
             )));
         }
         ChatGptLink::Expired => {
             lines.push(Line::from(Span::styled(
-                "El código caducó sin aprobarse.",
+                t("chatgpt-expired"),
                 Style::default().fg(theme.warning),
             )));
         }
@@ -6622,25 +6640,23 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             )));
         }
         ChatGptLink::None => {
-            lines.push(Line::from("Sin vincular."));
+            lines.push(Line::from(t("chatgpt-unlinked")));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Es distinto de una clave de API: otro endpoint y otra factura.",
+                t("chatgpt-unlinked-detail"),
                 Style::default().fg(theme.fg_dim),
             )));
         }
     }
 
     lines.push(Line::from(""));
-    let hint = match modal.link {
-        ChatGptLink::Linked => "d desvincular · r refrescar · esc cerrar",
-        ChatGptLink::Pending { .. } => {
-            "c copiar código · o abrir navegador · r refrescar · esc cerrar"
-        }
-        _ => "⏎ vincular · r refrescar · esc cerrar",
+    let hint_key = match modal.link {
+        ChatGptLink::Linked => "chatgpt-keys-linked",
+        ChatGptLink::Pending { .. } => "chatgpt-keys-pending",
+        _ => "chatgpt-keys-unlinked",
     };
     lines.push(Line::from(Span::styled(
-        hint,
+        t(hint_key),
         Style::default().fg(theme.fg_dim),
     )));
 

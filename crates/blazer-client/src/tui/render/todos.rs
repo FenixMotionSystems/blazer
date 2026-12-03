@@ -60,7 +60,14 @@ pub fn render_todo_strip(f: &mut Frame, area: Rect, app: &App, theme: &crate::tu
         .iter()
         .filter(|item| item.status == TodoStatus::Done)
         .count();
-    let title = format!(" Tareas {}/{} ", done, todos.len());
+    // The strip's header, in the language of the TUI: it was the one line of
+    // the panel written in Spanish whatever the session spoke.
+    let title = crate::tui::i18n::t(
+        &app.lang,
+        "todo-strip-title",
+        &[("done", &done), ("total", &todos.len())],
+    )
+    .to_string();
 
     let mut lines: Vec<Line> = Vec::new();
     for item in shown_items(todos) {
@@ -113,6 +120,44 @@ mod tests {
             created_at: 0,
             completed_at: None,
         }
+    }
+
+    /// The strip's header was Spanish in the source: an English session read
+    /// «Tareas 1/3» over its own task list.
+    #[test]
+    fn the_strip_header_speaks_the_language_of_the_tui() {
+        use crate::tui::i18n::{lang_en, lang_es};
+        use crate::tui::theme::Theme;
+        use ratatui::{backend::TestBackend, Terminal};
+
+        fn header(lang: unic_langid::LanguageIdentifier) -> String {
+            let mut app = App::default();
+            app.lang = lang;
+            if let Some(session) = app.sessions.values_mut().next() {
+                session.todos = vec![
+                    item("una", TodoStatus::Done),
+                    item("otra", TodoStatus::InProgress),
+                ];
+            }
+            let theme = Theme::default();
+            let backend = TestBackend::new(60, 10);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|f| render_todo_strip(f, f.area(), &app, &theme))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        }
+
+        let spanish = header(lang_es());
+        let english = header(lang_en());
+        assert!(spanish.contains("Tareas 1/2"), "{spanish}");
+        assert!(english.contains("Todos 1/2"), "{english}");
     }
 
     #[test]
