@@ -13,6 +13,7 @@ mode-yolo = 🔥 yolo
 mode-plan = 📋 plan
 exit-prompt = ⚠  Press Ctrl+C again to exit  ⚠
 cancel-hint = (Esc to cancel)
+esc-again-to-clear = Esc again to clear
 queue-count = { $count } queued
 
 # ==============================================================================

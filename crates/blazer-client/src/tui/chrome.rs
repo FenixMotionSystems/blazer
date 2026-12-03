@@ -451,6 +451,14 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
             ));
         }
     }
+    // A second Esc cleans the message and the first one did nothing visible:
+    // say so while the window lasts, or the double press is a secret.
+    if app.esc_clear_is_armed() {
+        status_spans.push(Span::styled(
+            format!(" · {} ", tr!(app, "esc-again-to-clear")),
+            Style::default().fg(theme.warning),
+        ));
+    }
     // P5b — right-side shortcuts as chips (bg = theme.bg_alt,
     // fg = theme.bg) so the eye reads them as actionable tags
     // instead of dim prose. Split on whitespace: each non-empty
