@@ -1661,29 +1661,39 @@ impl ToolExecutor {
     /// the panic comes back as an ordinary failed result and the agent reads it
     /// and goes on. The detail — the message, where it blew up, and a backtrace
     /// — is written to the log, which is `~/.blazer/tui.log` in the TUI.
-    pub async fn execute_with_cancel(
-        &self,
+    /// Boxed on purpose. The guard leaves the tool's own state machine — the
+    /// size of the whole `ToolType` match, in a debug build — off the caller's
+    /// frame; inlined, it pushed a 2 MB tokio worker over the edge and
+    /// `host::tests::only_the_agent_that_was_asked_signs_as_co_author`
+    /// overflowed its stack. On the heap the frame stays small and the guard
+    /// costs one allocation per call.
+    pub fn execute_with_cancel<'a>(
+        &'a self,
         tool: ToolType,
         args: serde_json::Value,
         cancel: Option<tokio_util::sync::CancellationToken>,
-    ) -> anyhow::Result<ToolExecutionResult> {
-        let name = tool.name().to_string();
-        let run = std::panic::AssertUnwindSafe(self.execute_unprotected(tool, args, cancel));
-        match futures::FutureExt::catch_unwind(run).await {
-            Ok(result) => result,
-            Err(payload) => {
-                let detail = panic_text(&payload);
-                tracing::error!(
-                    tool = %name,
-                    "the tool panicked; it goes back to the model as a failed result: {detail}"
-                );
-                Err(anyhow::anyhow!(
-                    "la herramienta falló internamente: {detail}. / the tool failed internally: \
-                     {detail}. Nothing was left half-done that a retry cannot finish; say what \
-                     you were doing and try another way."
-                ))
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<ToolExecutionResult>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let name = tool.name().to_string();
+            let run = std::panic::AssertUnwindSafe(self.execute_unprotected(tool, args, cancel));
+            match futures::FutureExt::catch_unwind(run).await {
+                Ok(result) => result,
+                Err(payload) => {
+                    let detail = panic_text(&payload);
+                    tracing::error!(
+                        tool = %name,
+                        "the tool panicked; it goes back to the model as a failed result: {detail}"
+                    );
+                    Err(anyhow::anyhow!(
+                        "la herramienta falló internamente: {detail}. / the tool failed \
+                         internally: {detail}. Nothing was left half-done that a retry cannot \
+                         finish; say what you were doing and try another way."
+                    ))
+                }
             }
-        }
+        })
     }
 
     /// The tool call itself, with nothing between it and a panic. Only
