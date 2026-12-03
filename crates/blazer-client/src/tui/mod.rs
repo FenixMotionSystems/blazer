@@ -79,6 +79,7 @@ mod app_generation_approval;
 mod app_generation_tiers_modal;
 mod app_goal;
 mod app_help;
+mod app_modal_close;
 mod app_history;
 mod app_input;
 mod app_key_entry;

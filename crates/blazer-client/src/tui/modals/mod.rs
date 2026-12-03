@@ -1,4 +1,5 @@
 pub mod hints;
+pub mod keys;
 
 use crate::tr;
 use crate::tui::agents_config_io::{NewProfile, ProfileEntry};
