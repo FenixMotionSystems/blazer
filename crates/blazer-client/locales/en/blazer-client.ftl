@@ -1414,7 +1414,7 @@ help-hint-detail = detail
 help-hint-run = run
 help-hint-close = close
 help-run-confirm-title = Run it?
-help-run-asks-again = { $command } cannot be undone. Ctrl+R again to run it.
+help-run-asks-again = { $command } cannot be undone. Ctrl+E again to run it.
 
 help-cmd-server-title = /server, /srv
 help-cmd-server-summary = Switch between server mode and direct mode.
@@ -1515,7 +1515,13 @@ help-cmd-deck-detail = /deck on announces this TUI's sessions to the agent host,
 
 help-cmd-help-title = /help, /h, /?
 help-cmd-help-summary = Show this help modal.
-help-cmd-help-detail = Opens the filterable help modal with all commands, modes, shortcuts, tools, and concepts.
+help-cmd-help-detail =
+    Opens the filterable help modal with every order, mode, shortcut, tool and
+    concept. Type to filter (each word is a regular expression and all of them
+    must match). Enter opens the sheet of the highlighted row: what the order
+    does, how it is written and what it touches. Enter runs nothing. To run the
+    order the sheet describes, Ctrl+E; Esc goes back to the list, and Esc again
+    closes the modal.
 
 help-cmd-rename-title = /rename, /rn
 help-cmd-rename-summary = Rename the current session (fixed, not overwritten).
@@ -1599,25 +1605,34 @@ help-cmd-matrix-summary = Replay the Matrix rain (2s).
 help-cmd-matrix-detail = Replays the startup screen's character rain for two seconds. Pure decoration: it touches neither the session nor the turn.
 
 # Modes
-help-mode-chat-title = chat
+help-mode-chat-title = /mode chat
 help-mode-chat-summary = Default mode: reads without asking, asks for the rest.
 help-mode-chat-detail = The standard mode. Reading never asks; the rest asks as the agent decides. In every mode, your /permissions rules can deny, ask for or allow specific tools and commands.
 
-help-mode-ask-title = ask
+help-mode-ask-title = /mode ask
 help-mode-ask-summary = Asks for UI confirmation on every tool use.
 help-mode-ask-detail = Every tool invocation requires explicit user approval through the UI. safest mode for exploration.
 
-help-mode-edit-title = edit
+help-mode-edit-title = /mode edit
 help-mode-edit-summary = Auto reads and edits; bash/git with UI review.
 help-mode-edit-detail = File reads and edits happen automatically. Bash and git commands still require UI review before execution.
 
-help-mode-auto-title = auto
+help-mode-auto-title = /mode auto
 help-mode-auto-summary = Bypass all permissions.
 help-mode-auto-detail = All tools execute without any approval. Use with caution — the agent can modify files and run commands freely.
 
-help-mode-plan-title = plan
+help-mode-plan-title = /mode plan
 help-mode-plan-summary = Read-only and planning mode.
 help-mode-plan-detail = The agent can only read files and plan. No modifications are allowed. Useful for analysis and architecture discussions.
+
+help-mode-yolo-title = /mode yolo
+help-mode-yolo-summary = Asks nothing: only the hard barriers and the always-ask tools still stop it.
+help-mode-yolo-detail =
+    Like /mode auto, and then some: the agent asks permission for no tool at
+    all. Only the hard barriers (what is refused outright) and the tools that
+    always ask — the ones that spend money or write skills — still stop a call.
+    Only you can put the session here: the agent cannot switch itself into this
+    mode. If in doubt, do not use it.
 
 # Shortcuts
 footer-keys-cancel = Esc cancel
@@ -1655,8 +1670,15 @@ help-key-bang-reminder-summary = Prefix your message to send a non-interrupting 
 help-key-bang-reminder-detail = Sends the text and attached images as a visible, subdued reminder message. The agent reads it at the next safe step without interrupting its current work.
 
 help-key-esc-title = Esc
-help-key-esc-summary = Close modal/menu, cancel approval, or back out of detail.
-help-key-esc-detail = Context-dependent: closes open modals, cancels tool approvals, dismisses an open notice or menu, clears the input, or in the help modal backs out of detail view before closing. While the agent is working, cancels the current generation.
+help-key-esc-summary = Close modal/menu, cancel approval, or clean the message with two presses.
+help-key-esc-detail =
+    Context-dependent: closes open modals, cancels tool approvals, dismisses an
+    open notice or menu, cancels the Ctrl+C exit warning, or in the help modal
+    goes back from the sheet to the list before closing. While the agent is
+    working, cancels the current generation.
+    Esc never wipes what you have written. Two Escs in a row clean the message,
+    and Ctrl+Z brings it back: the clean goes on the undo stack like any other
+    delete.
 
 help-key-ctrl-c-title = Ctrl+C
 help-key-ctrl-c-summary = Quit the application (press twice).
@@ -1683,7 +1705,7 @@ help-key-tab-detail = With the command menu open, completes the highlighted comm
 
 help-key-shift-tab-title = Shift+Tab
 help-key-shift-tab-summary = Walk through the sub-agents full screen.
-help-key-shift-tab-detail = From the coordinator or the grid, opens the first sub-agent full screen. Full screen, it moves to the next one; after the last one it goes back to the grid. In pickers, it moves the selection up.
+help-key-shift-tab-detail = From the coordinator or the grid, opens the first sub-agent full screen. Full screen, it moves to the next one; after the last one it goes back to the grid. In pickers, it moves the selection up. It does not change the permission mode: that is /mode (/mode plan, /mode auto…).
 
 help-key-alt-digit-title = Alt+0 … Alt+9
 help-key-alt-digit-summary = Go to the coordinator (Alt+0) or to sub-agent number N (Alt+1 to Alt+9).

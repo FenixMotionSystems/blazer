@@ -85,10 +85,11 @@ impl App {
                                 idx.min(modal.filtered_indices.len().saturating_sub(1));
                         }
                     }
-                    ClickAction::LaunchHelpEntry(idx) => {
+                    ClickAction::OpenHelpEntry(idx) => {
                         // The row under the cursor becomes the selection, then
                         // the click answers exactly like Enter would: it reads
-                        // the row. Running is the help's own key (Ctrl+R).
+                        // the sheet. Running the order is `Ctrl+E`, never a
+                        // pointer landing on a list of orders.
                         if let Some(AppModal::Help(modal)) = self.modal.as_mut() {
                             if idx < modal.filtered_indices.len() {
                                 modal.selected = idx;
@@ -399,7 +400,7 @@ impl App {
                     | ClickAction::SelectProviderEntry(_)
                     | ClickAction::SelectModelEntry(_)
                     | ClickAction::SelectSessionEntry(_)
-                    | ClickAction::LaunchHelpEntry(_)
+                    | ClickAction::OpenHelpEntry(_)
                     | ClickAction::SyncSelectTarget(_)
                     | ClickAction::SyncToggleSession(_)
                     | ClickAction::SyncToggleMemory(_)
@@ -505,7 +506,7 @@ impl App {
                     }
                 }
             }
-            ClickAction::LaunchHelpEntry(idx) => {
+            ClickAction::OpenHelpEntry(idx) => {
                 if let Some(AppModal::Help(modal)) = self.modal.as_mut() {
                     if idx < modal.filtered_indices.len() && modal.selected != idx {
                         modal.selected = idx;
@@ -545,7 +546,7 @@ impl App {
             }
             let visual_idx = modal.scroll + y.saturating_sub(area.y + 1) as usize;
             return (visual_idx < modal.filtered_indices.len())
-                .then_some(ClickAction::LaunchHelpEntry(visual_idx));
+                .then_some(ClickAction::OpenHelpEntry(visual_idx));
         }
 
         let inner = area.inner(ratatui::layout::Margin {
