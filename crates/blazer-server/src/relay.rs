@@ -465,6 +465,10 @@ pub async fn relay_chat_completions(
     // Read before anything moves out of the request: the slot fields are the
     // reason a llama-server conversation comes back to its own cache.
     let (slot_session, slot_kind) = blazer_slot_fields(&request);
+    // Lifted here, with the other Blazer fields, and before the literal below
+    // takes `request` apart: `messages`, `chat_template_kwargs` and `extra` are
+    // moved out of it, so borrowing the whole struct later does not compile.
+    let session_parent = parent_session(&request);
     let tool_choice = request.tool_choice;
     let (system, messages) = split_messages(request.messages);
     if system.trim().is_empty() && messages.is_empty() {
@@ -488,10 +492,6 @@ pub async fn relay_chat_completions(
         }
     };
 
-    // Read before the literal takes `request` apart field by field: `extra` and
-    // `chat_template_kwargs` are moved out of it there, and a borrow of the
-    // whole struct is not possible afterwards.
-    let session_parent = parent_session(&request);
     let mut input = ChatInput {
         system,
         messages,
