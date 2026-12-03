@@ -461,13 +461,16 @@ impl App {
         // detached task, and a sibling TUI process could rewrite it while
         // this metadata call is in flight.
         let connection = self.connection_snapshot.clone();
-        // Server mode only. In direct mode the Title binding may live on a
-        // different provider than the one `backend_complete` dials, so its
-        // model name would be applied to the wrong endpoint (direct mode names
-        // the title through `backend_title`, which resolves the binding whole).
-        let requested_model = Self::task_binding(&connection, TaskSlot::Title)
-            .filter(|_| Self::resolved_connection_mode_for(&connection) == "server")
-            .map(|binding| binding.model().to_string());
+        // The pair this session runs on, captured before the spawn so the
+        // detached task never reads `self`.
+        //
+        // It is what the metadata and title calls name. They used to name at
+        // most a model — the Title slot's, in server mode — so the server, a
+        // relay, answered with its ACTIVE provider: on 03-12 that was the one a
+        // sibling session had left behind, and a session whose bar said
+        // `gpt-6.2-sol` was titled by Inkling. A Title slot still wins for the
+        // title itself (`backend_title` resolves that binding whole).
+        let (session_model, session_provider) = self.session_model_pair();
         // With no Title slot, direct mode names the session with the model the
         // person already chose (`TitleModel::Active`), on any provider. Nothing
         // is picked for them, so the aggregator refusal of the recap does not
@@ -506,7 +509,8 @@ impl App {
                 system,
                 prompt,
                 512,
-                requested_model,
+                session_provider.clone(),
+                session_model.clone(),
                 meta_session,
             )
             .await;
@@ -525,6 +529,8 @@ impl App {
                 &connection,
                 representative_user,
                 Some(work_session.clone()),
+                session_provider,
+                session_model,
             )
             .await;
             if let Err(error) = &dedicated {

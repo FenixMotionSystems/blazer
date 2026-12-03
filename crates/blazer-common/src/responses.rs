@@ -275,6 +275,100 @@ fn cut_finish_reason(reason: &str) -> String {
     }
 }
 
+/// Eight hex digits of a SHA-256: enough to tell two heads apart in a log line,
+/// short enough to read. Not a security boundary.
+fn short_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The head of a Responses request reduced to what the provider's cache reads
+/// first: the cache key, `instructions`, `tools`, and how many input items
+/// there are, each as a short hash of its exact JSON.
+///
+/// Logged on every call (`blazer::cache`), on the machine that really talks to
+/// the provider — in server mode that is the relay, whose body nobody else
+/// sees. Two consecutive calls of one conversation must print the same
+/// `instructions=` and `tools=`; if they do not, the head changed on OUR side
+/// and the provider is not to blame. `first_items` hashes the leading input
+/// items, so a history that stopped being append-only shows up as a different
+/// `first_items=` while `items=` still grows.
+pub(crate) fn request_head_fingerprint(body: &Value) -> String {
+    let hash_of = |key: &str| {
+        body.get(key)
+            .map(|value| short_hash(&value.to_string()))
+            .unwrap_or_else(|| "none".to_string())
+    };
+    let items = body.get("input").and_then(Value::as_array);
+    let count = items.map_or(0, Vec::len);
+    // The first 4 items: the part of the history that is supposed never to
+    // move. (Only meaningful once there are at least 4; a shorter history
+    // prints the hash of what it has.)
+    let first_items = items
+        .map(|items| {
+            short_hash(
+                &items
+                    .iter()
+                    .take(4)
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "key={} instructions={} tools={} items={} first_items={}",
+        body.get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .unwrap_or("none"),
+        hash_of("instructions"),
+        hash_of("tools"),
+        count,
+        first_items
+    )
+}
+
+/// The first value found under `key`, at any depth.
+fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|inner| find_key(inner, key))),
+        Value::Array(items) => items.iter().find_map(|inner| find_key(inner, key)),
+        _ => None,
+    }
+}
+
+/// What the provider itself says about the cache of one finished call.
+///
+/// GPT-5.6 and later answer with a `prompt_cache_diagnostics` object (`type`,
+/// `reason`, `comparison_reusable_tokens`, `cache_missed_tokens`) and count
+/// writes apart from reads in `input_tokens_details`. Both are the provider's
+/// own account of a miss — `tools_changed`, say — which is worth more than
+/// anything inferred from our side of the wire. Searched at any depth because
+/// the subscription endpoint is a restricted variant of the API and has not
+/// always put things where the documentation does. `None` when the response
+/// says nothing about either.
+pub(crate) fn provider_cache_account(event: &Value) -> Option<String> {
+    let diagnostics = find_key(event, "prompt_cache_diagnostics").filter(|value| !value.is_null());
+    let written = find_key(event, "cache_write_tokens").filter(|value| !value.is_null());
+    if diagnostics.is_none() && written.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Some(diagnostics) = diagnostics {
+        parts.push(format!("diagnostics={diagnostics}"));
+    }
+    if let Some(written) = written {
+        parts.push(format!("cache_write_tokens={written}"));
+    }
+    Some(parts.join(" "))
+}
+
 /// What goes in `prompt_cache_key`: the key the provider uses to find the
 /// prefix it cached for the previous call of this same conversation.
 ///
@@ -299,6 +393,58 @@ fn prompt_cache_key(session_id: Option<&str>, session_parent: Option<&str>) -> O
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
+}
+
+/// The session the subscription derives cache affinity from: the parent's for a
+/// sub-agent, the conversation's own otherwise.
+///
+/// Codex builds both `session-id` and `thread-id` from the same identity
+/// (`codex-api/src/requests/headers.rs`: `build_session_headers`), and sorts a
+/// child's out on the parent's — a sub-agent starts with its parent's system
+/// prompt, so the parent's cached prefix is the one worth reusing. Blazer has
+/// one conversation per thread, so both headers carry this value.
+fn affinity_session(session_id: Option<&str>, session_parent: Option<&str>) -> Option<String> {
+    let parent = session_parent.map(str::trim).filter(|id| !id.is_empty());
+    if let Some(parent) = parent {
+        return Some(parent.to_string());
+    }
+    session_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// The header that hands a turn its sticky routing token.
+const TURN_STATE_HEADER: &str = "x-codex-turn-state";
+
+/// Attach what the subscription routes and caches by.
+///
+/// `prompt_cache_key` alone did not make `gpt-6.2-sol` reuse anything
+/// (2026-12-03: 0 cached tokens on every call of a 20k prefix, while
+/// `gpt-6.1-terra` hit 96-98 % with the same body). Codex's own comment names
+/// the missing half: «ChatGPT derives cache affinity from the Responses
+/// session-id header» (`core/src/client.rs`). It sends `session-id`,
+/// `thread-id` and `x-client-request-id` on every Responses request
+/// (`codex-api/src/endpoint/responses.rs`); the last one is the request's own,
+/// so two calls of one conversation never look like a retry of each other.
+///
+/// Nothing is invented here: with no conversation there is no claim to make, so
+/// a request that belongs to none sends none of the three.
+fn apply_affinity_headers(
+    mut request: reqwest::RequestBuilder,
+    session: Option<&str>,
+    turn_state: Option<&crate::llm::TurnState>,
+) -> reqwest::RequestBuilder {
+    if let Some(session) = session {
+        request = request
+            .header("session-id", session)
+            .header("thread-id", session)
+            .header("x-client-request-id", uuid::Uuid::new_v4().to_string());
+    }
+    if let Some(token) = turn_state.and_then(crate::llm::TurnState::token) {
+        request = request.header(TURN_STATE_HEADER, token);
+    }
+    request
 }
 
 /// The summary lines inside a reasoning item, in order.
@@ -643,6 +789,15 @@ impl LlmProvider for OpenAiResponsesClient {
             input.session_id.as_deref(),
             input.session_parent.as_deref(),
         );
+        // The ids the subscription routes and caches by, and the turn's
+        // sticky-routing token. Both are per-request here because the provider
+        // config (and the client built from it) is shared by every session and
+        // every turn.
+        let affinity_session = affinity_session(
+            input.session_id.as_deref(),
+            input.session_parent.as_deref(),
+        );
+        let turn_state = input.turn_state.clone();
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let temperature = input.temperature.or(self.config.temperature);
         // Per-turn wins over the model-wide setting (see ChatInput).
@@ -735,6 +890,12 @@ impl LlmProvider for OpenAiResponsesClient {
                 );
             }
 
+            // The head as the provider will read it, hashed. Always on (one
+            // short line per call): the relay is the only machine that sees
+            // this body in server mode, and it is the body the cache answers to.
+            let head = request_head_fingerprint(&body);
+            tracing::info!(target: "blazer::cache", model = %model, "request head: {head}");
+
             let mut request = http.post(&url).json(&body);
             if !api_key.trim().is_empty() {
                 request = request.bearer_auth(&api_key);
@@ -746,6 +907,7 @@ impl LlmProvider for OpenAiResponsesClient {
                 session_id.as_deref(),
                 &extra_headers,
             );
+            request = apply_affinity_headers(request, affinity_session.as_deref(), turn_state.as_deref());
 
             // The first-byte limit starts with the request and covers the wait
             // for the response head too. Cancellable, so a pause need not wait
@@ -789,6 +951,19 @@ impl LlmProvider for OpenAiResponsesClient {
                     return;
                 }
             };
+            // The turn's sticky-routing token, if this answer carried one: the
+            // endpoint hands it out on the turn's first request and every later
+            // request of the same turn must replay it. Read before the status
+            // check because a refusal is still part of the turn's routing.
+            if let Some(state) = turn_state.as_deref() {
+                if let Some(token) = response
+                    .headers()
+                    .get(TURN_STATE_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                {
+                    state.remember(token);
+                }
+            }
             // Before the status check on purpose: a 429 is exactly the moment
             // the user most needs to see what is left and when it comes back.
             let windows = crate::usage::windows_from_codex_headers(response.headers());
@@ -1317,6 +1492,15 @@ impl LlmProvider for OpenAiResponsesClient {
                             }
                             if calls.is_empty() {
                                 salvage_final_calls(&event, &mut calls);
+                            }
+                            // The provider's own account of the cache, when it
+                            // gives one: the reason for a miss is its to name.
+                            if let Some(account) = provider_cache_account(&event) {
+                                tracing::info!(
+                                    target: "blazer::cache",
+                                    model = %model,
+                                    "provider cache account: {account}; {head}"
+                                );
                             }
                             if let Some(usage) = event
                                 .get("response")

@@ -53,6 +53,16 @@ impl PromptFingerprint {
     pub fn message_count(&self) -> usize {
         self.messages.len()
     }
+
+    /// The head of the request as two short hashes, for the log line: two
+    /// calls of one conversation that print the same `tools=` and `system=`
+    /// had the same head, and one that differs says which half moved.
+    pub fn head_label(&self) -> String {
+        format!(
+            "tools={:08x} system={:08x}",
+            self.tools as u32, self.system as u32
+        )
+    }
 }
 
 /// How a message in the shared region changed.
@@ -251,6 +261,27 @@ mod tests {
             compare(Some(&before), &now).unwrap().divergence,
             Some(Divergence::System)
         );
+    }
+
+    /// The log label: equal heads print equal text however the messages grow,
+    /// and a moved half changes only its own field.
+    #[test]
+    fn the_head_label_names_which_half_moved() {
+        let before = fp("t", "s", &[("user", "a")]).head_label();
+        let longer = fp("t", "s", &[("user", "a"), ("assistant", "b")]).head_label();
+        assert_eq!(before, longer);
+        let other_tools = fp("t2", "s", &[("user", "a")]).head_label();
+        let other_system = fp("t", "s2", &[("user", "a")]).head_label();
+        let field = |label: &str, name: &str| {
+            label
+                .split_whitespace()
+                .find(|part| part.starts_with(name))
+                .map(str::to_string)
+        };
+        assert_ne!(field(&before, "tools="), field(&other_tools, "tools="));
+        assert_eq!(field(&before, "system="), field(&other_tools, "system="));
+        assert_ne!(field(&before, "system="), field(&other_system, "system="));
+        assert_eq!(field(&before, "tools="), field(&other_system, "tools="));
     }
 
     #[test]

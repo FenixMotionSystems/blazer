@@ -243,6 +243,17 @@ pub(crate) fn model_for(provider: &ServerBackendProviderView) -> Option<String> 
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum PairError {
+    /// Neither half was named, and guessing one is exactly what the relay rule
+    /// forbids: the server's active provider is whatever session touched it
+    /// last, not this one's choice.
+    NoPair,
+    /// A model was named and no provider was; nothing in the server's state
+    /// says who serves it, or several do. The message names the candidates so
+    /// the person can pick.
+    UnknownModel {
+        model: String,
+        candidates: Vec<String>,
+    },
     /// The server does not have that provider. A server-mode agent can only
     /// run on a provider the server is configured with.
     UnknownProvider {
@@ -255,18 +266,49 @@ pub(crate) enum PairError {
 }
 
 /// The `(provider, model)` a server-mode agent runs on: what the launcher
-/// asked for (a flag, a profile, the session's own pair), and otherwise the
-/// server's active pair.
+/// asked for — a flag, a profile, the session's own pair — and nothing else.
+///
+/// It used to fall back to the server's ACTIVE pair, which is only what some
+/// other session touched last. A caller that names neither half gets an error
+/// instead (the relay's rule: a request without a pair is a mistake, not a
+/// prompt to choose on the person's behalf), and a caller that names a model
+/// without a provider gets the providers that announce it — or an error naming
+/// them when there is more than one.
 pub(crate) fn pair(
     state: &ServerBackendStateView,
     requested_provider: Option<&str>,
     requested_model: Option<&str>,
 ) -> Result<(String, String), PairError> {
-    let provider_id = requested_provider
+    let requested_provider = requested_provider
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| state.active_provider_id.trim().to_string());
+        .filter(|value| !value.is_empty());
+    let requested_model = requested_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let Some(provider_id) = requested_provider else {
+        let Some(model) = requested_model else {
+            return Err(PairError::NoPair);
+        };
+        // A bare model is a half, and the server's catalogue is the only place
+        // that can complete it. Without a single answer it is not completed.
+        let candidates: Vec<String> = state
+            .providers
+            .iter()
+            .filter(|provider| {
+                provider.models.iter().any(|m| m.trim() == model)
+                    || provider.active_model.as_deref().map(str::trim) == Some(model)
+            })
+            .map(|provider| provider.id.clone())
+            .collect();
+        return match candidates.len() {
+            1 => Ok((candidates[0].clone(), model.to_string())),
+            _ => Err(PairError::UnknownModel {
+                model: model.to_string(),
+                candidates,
+            }),
+        };
+    };
+    let provider_id = provider_id.to_string();
     let Some(provider) = provider(state, &provider_id) else {
         return Err(PairError::UnknownProvider {
             provider_id,
@@ -278,8 +320,6 @@ pub(crate) fn pair(
         });
     };
     let model = requested_model
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
         .map(str::to_string)
         .or_else(|| model_for(provider))
         .ok_or_else(|| PairError::NoModel {
@@ -590,17 +630,31 @@ mod tests {
         }))
     }
 
+    /// A request that names no pair is an error, not the server's active pair.
+    ///
+    /// The active provider is whatever session touched it last: on 03-12 that
+    /// sent a `gpt-6.2-sol` turn to the local model, which answered as if it
+    /// were sol.
     #[test]
-    fn the_server_without_a_named_pair_is_the_one_its_state_names() {
+    fn a_server_agent_without_a_named_pair_refuses_to_choose_one() {
         let state = two_providers();
-        assert_eq!(
-            pair(&state, None, None).unwrap(),
-            ("qwencloud".to_string(), "qwen4-max-preview".to_string())
-        );
+        assert_eq!(pair(&state, None, None).unwrap_err(), PairError::NoPair);
         // What `blazer run --provider/--model` sends: both, untouched.
         assert_eq!(
             pair(&state, Some("deepseek"), Some("deepseek-v4.1-flash")).unwrap(),
             ("deepseek".to_string(), "deepseek-v4.1-flash".to_string())
+        );
+        // A bare model is completed only when exactly one provider announces it.
+        assert_eq!(
+            pair(&state, None, Some("deepseek-v4.1-flash")).unwrap(),
+            ("deepseek".to_string(), "deepseek-v4.1-flash".to_string())
+        );
+        assert_eq!(
+            pair(&state, None, Some("nadie-lo-tiene")).unwrap_err(),
+            PairError::UnknownModel {
+                model: "nadie-lo-tiene".into(),
+                candidates: vec![],
+            }
         );
     }
 

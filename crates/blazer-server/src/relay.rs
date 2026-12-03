@@ -54,6 +54,15 @@ pub(crate) struct OpenAiChatRequest {
     /// all. Blazer's own field: removed before anything goes upstream.
     #[serde(default)]
     blazer_session_parent: Option<String>,
+    /// The sticky-routing token the caller's turn is pinned to, if it has one.
+    ///
+    /// The provider's contract is a token per turn: it hands one out on the
+    /// turn's first answer and every later request of that same turn replays
+    /// it. A relayed turn spans two machines, so the token has to travel — in,
+    /// as this field (`blazer_turn_state`, like `blazer_session_id` and
+    /// friends), and back, in the terminal chunk of the answer stream.
+    #[serde(default)]
+    blazer_turn_state: Option<String>,
     /// OpenAI tool definitions: [{"type":"function","function":{…}}]
     /// (the flat {name,description,parameters} shape is tolerated too).
     #[serde(default)]
@@ -433,9 +442,14 @@ impl Drop for RelayTurn {
 fn sse_stream(
     rx: mpsc::Receiver<StreamEvent>,
     turn: RelayTurn,
+    turn_state: Arc<blazer_common::llm::TurnState>,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> {
+    let state = SseState {
+        turn_state: Some(turn_state),
+        ..SseState::default()
+    };
     stream::unfold(
-        (rx, false, SseState::default(), turn),
+        (rx, false, state, turn),
         |(mut rx, mut finished, mut state, turn)| async move {
             if finished {
                 return None;
@@ -489,6 +503,9 @@ pub async fn relay_chat_completions(
     // takes `request` apart: `messages`, `chat_template_kwargs` and `extra` are
     // moved out of it, so borrowing the whole struct later does not compile.
     let session_parent = parent_session(&request);
+    // The turn's routing token, seeded with whatever the caller already knows:
+    // the cell is what the provider layer reads the token from.
+    let turn_state = turn_state_cell(&request);
     let tool_choice = request.tool_choice;
     let (system, messages) = split_messages(request.messages);
     if system.trim().is_empty() && messages.is_empty() {
@@ -503,10 +520,15 @@ pub async fn relay_chat_completions(
     .await
     {
         Ok(resolved) => resolved,
+        // A request that named no route is the CALLER's mistake, not a broken
+        // backend: it gets 400 and a sentence saying what is missing.
+        Err(error) if error.names_a_missing_pair => {
+            return (StatusCode::BAD_REQUEST, error.message).into_response()
+        }
         Err(error) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("backend unavailable: {error}"),
+                format!("backend unavailable: {}", error.message),
             )
                 .into_response();
         }
@@ -540,6 +562,7 @@ pub async fn relay_chat_completions(
         // conversation to the endpoint and re-read the whole prefix.
         session_parent,
         slot_call_kind: slot_kind,
+        turn_state: Some(turn_state.clone()),
         ..Default::default()
     };
     // TOML `request_options` form the BASE layer under the request params:
@@ -612,8 +635,9 @@ pub async fn relay_chat_completions(
     }
 
     // What the stream has said that only the terminal chunk can repeat: whether
-    // a native tool call was emitted, and the cache split of the prompt.
-    let sse = sse_stream(rx, turn);
+    // a native tool call was emitted, the cache split of the prompt, and the
+    // turn's routing token.
+    let sse = sse_stream(rx, turn, turn_state);
 
     Response::builder()
         .status(StatusCode::OK)
@@ -630,11 +654,37 @@ pub async fn relay_chat_completions(
         })
 }
 
+/// What the relay says when a request names no route at all.
+///
+/// Two languages in one string, like the rest of what the server writes to a
+/// screen: the TUI shows the relay's own words, and this sentence is the whole
+/// answer to "why did this not run".
+pub(crate) const NO_PAIR_NOTICE: &str = "la petición no nombra proveedor ni modelo: este servidor es un relay y no elige por ti. Manda el proveedor y el modelo de la sesión. / the request names neither a provider nor a model: this server is a relay and does not choose for you. Send the session's provider and model.";
+
+/// Why a relay request could not be routed, and whose fault that is.
+struct RelayResolveError {
+    message: String,
+    /// The caller named something that does not exist — or named nothing at
+    /// all — so the answer is a 400 and a sentence, not a 500.
+    names_a_missing_pair: bool,
+}
+
+impl RelayResolveError {
+    fn no_pair() -> Self {
+        Self {
+            message: NO_PAIR_NOTICE.to_string(),
+            names_a_missing_pair: true,
+        }
+    }
+}
+
 /// Resolve the upstream client for a relay request. `provider_id` and `model`
 /// are taken as the pair they are: an explicit provider wins, a bare model is
 /// resolved against the providers' lists, and a named pair that does not
-/// resolve is an error. Only a request that names neither falls back to the
-/// active provider.
+/// resolve is an error. A request that names NEITHER is an error too: falling
+/// back to the active provider made the server pick whatever the last session
+/// left behind (03-12: turns and titles answered by the local model while the
+/// caller's bar said `gpt-6.2-sol`).
 ///
 /// Also returns the resolved provider's lowered TOML `request_options`, so
 /// the caller can lay them UNDER the request's explicit params (precedence:
@@ -651,13 +701,24 @@ async fn resolve_relay_provider(
         Option<SlotHandle>,
         ResolvedPair,
     ),
-    String,
+    RelayResolveError,
 > {
+    // A pair, or nothing at all. `provider_handle_for_request(None, None)`
+    // answers with the ACTIVE provider — that is the silent fallback this
+    // rule exists to remove.
+    if !names_a_pair(provider_id, model) {
+        return Err(RelayResolveError::no_pair());
+    }
     let handle = state
         .backend
         .provider_handle_for_request(provider_id, model)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| RelayResolveError {
+            message: error.to_string(),
+            // The caller named a pair and it did not resolve: their mistake,
+            // and the message says which half.
+            names_a_missing_pair: true,
+        })?;
     // `provider_handle_for_request` hands back a client built for exactly the
     // pair asked for, and caches it. Rebuilding here would construct a second
     // client per request and throw away the cached one, on the hottest path
@@ -781,6 +842,36 @@ fn parent_session(request: &OpenAiChatRequest) -> Option<String> {
         .map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
+}
+
+/// The cell a relayed request reads and writes the turn's routing token in.
+///
+/// Seeded with the caller's token when it sent one — a turn that started on a
+/// direct connection and continues through the relay keeps its route — and left
+/// empty otherwise, so the provider's answer can set it.
+fn turn_state_cell(request: &OpenAiChatRequest) -> Arc<blazer_common::llm::TurnState> {
+    let cell = blazer_common::llm::TurnState::new();
+    if let Some(token) = request
+        .blazer_turn_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        cell.remember(token);
+    }
+    cell
+}
+
+/// Whether a relayed request names a route at all.
+///
+/// Blank counts as absent: a UI that writes an empty field has not chosen a
+/// provider, and treating `Some("")` as a route would send the request to the
+/// provider called "" — or, worse, quietly to the active one.
+fn names_a_pair(provider_id: Option<&str>, model: Option<&str>) -> bool {
+    fn named(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
+    named(provider_id).is_some() || named(model).is_some()
 }
 
 fn blazer_slot_fields(request: &OpenAiChatRequest) -> (Option<String>, CallKind) {
@@ -941,7 +1032,7 @@ enum SsePayload {
 /// prompt came from cache (it rides the terminal chunk's `usage`, because
 /// OpenAI's shape puts the cache inside `prompt_tokens_details` and the client
 /// reads it only there).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct SseState {
     had_tool_calls: bool,
     /// Whether any text reached the client. An answer that never started is
@@ -953,6 +1044,10 @@ struct SseState {
     cancelled: bool,
     cached_tokens: Option<u64>,
     cache_written_tokens: Option<u64>,
+    /// The turn's routing token, read from the provider's own answer once it
+    /// gave one. Shared with the request, so the answer can hand it back to the
+    /// caller: the terminal chunk is the only place left once the stream began.
+    turn_state: Option<Arc<blazer_common::llm::TurnState>>,
 }
 
 impl SseState {
@@ -1229,7 +1324,7 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
             if let Some(details) = state.prompt_tokens_details() {
                 usage["prompt_tokens_details"] = details;
             }
-            let chunk = serde_json::json!({
+            let mut chunk = serde_json::json!({
                 "object": "chat.completion.chunk",
                 "choices": [{
                     "index": 0,
@@ -1238,6 +1333,13 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
                 }],
                 "usage": usage
             });
+            // The turn's routing token, for the caller's next request of the
+            // same turn. It cannot ride a response header — the head went out
+            // with the first token — so it rides the terminal chunk, where the
+            // subscription windows already go.
+            if let Some(token) = state.turn_state.as_deref().and_then(|cell| cell.token()) {
+                chunk["blazer_turn_state"] = serde_json::json!(token);
+            }
             SsePayload::Terminal(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
         }
         Some(StreamEvent::Error { message }) => SsePayload::Terminal(error_terminal(&message)),
@@ -1688,6 +1790,79 @@ mod tests {
         assert!(frame.ends_with("data: [DONE]\n\n"), "{frame}");
     }
 
+    /// The turn's routing token has to travel back: the response head went out
+    /// with the first token, so the terminal chunk is the only place left — the
+    /// same reason the subscription windows ride a frame of their own.
+    #[test]
+    fn the_terminal_chunk_hands_back_the_turns_routing_token() {
+        let cell = blazer_common::llm::TurnState::new();
+        cell.remember("route-77");
+        let mut state = SseState {
+            turn_state: Some(cell),
+            answer_emitted: true,
+            ..SseState::default()
+        };
+        let frame = terminal_of(Some(done_with(Some("stop"))), &mut state);
+        assert!(
+            frame.contains("\"blazer_turn_state\":\"route-77\""),
+            "the caller cannot replay a token it never received: {frame}"
+        );
+
+        // A turn the endpoint never pinned says nothing rather than an empty key.
+        let mut unpinned = SseState {
+            answer_emitted: true,
+            ..SseState::default()
+        };
+        let frame = terminal_of(Some(done_with(Some("stop"))), &mut unpinned);
+        assert!(!frame.contains("blazer_turn_state"), "{frame}");
+    }
+
+    /// A relayed request seeds the cell with the token its caller brought: a
+    /// turn that started on a direct connection and continues through the relay
+    /// must stay on the backend it was pinned to.
+    #[test]
+    fn a_relayed_request_reads_the_callers_routing_token() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hola"}],
+            "blazer_turn_state": "route-12"
+        }))
+        .expect("the request parses");
+        assert_eq!(
+            turn_state_cell(&request).token().as_deref(),
+            Some("route-12")
+        );
+
+        let plain: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hola"}]
+        }))
+        .expect("the request parses");
+        assert_eq!(turn_state_cell(&plain).token(), None);
+    }
+
+    /// A relayed request without a pair is refused, and the sentence says what
+    /// is missing — in both languages, because it reaches a screen.
+    ///
+    /// The old behaviour was `provider_handle_for_request(None, None)`, i.e. the
+    /// server's ACTIVE provider: whatever session touched it last. That is how
+    /// a `gpt-6.2-sol` turn was answered by the local model on 03-12.
+    #[test]
+    fn a_relayed_request_without_a_pair_is_refused() {
+        assert!(!names_a_pair(None, None));
+        assert!(!names_a_pair(Some("  "), Some("")));
+        assert!(names_a_pair(Some("chatgpt"), None));
+        assert!(names_a_pair(None, Some("gpt-6.2-sol")));
+
+        let refusal = RelayResolveError::no_pair();
+        assert!(refusal.names_a_missing_pair, "the caller's mistake: a 400");
+        assert!(refusal.message.contains("proveedor"), "{}", refusal.message);
+        assert!(refusal.message.contains("provider"), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("relay"),
+            "the sentence has to say the server does not choose: {}",
+            refusal.message
+        );
+    }
+
     #[test]
     fn a_channel_that_closes_without_an_ending_says_so() {
         let mut state = SseState::default();
@@ -1754,7 +1929,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         let turns = Arc::new(RelayTurns::new());
         let turn = turns.begin(Some("conv-1"), CallKind::Session);
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
 
         // The next answer for the same conversation takes its place.
         let replacement = turns.begin(Some("conv-1"), CallKind::Session);
@@ -1827,7 +2002,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         let turns = Arc::new(RelayTurns::new());
         let turn = turns.begin(Some("conv-1"), CallKind::Session);
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
         tx.send(StreamEvent::Token { content: "Blur Cam y".into() })
             .await
             .unwrap();
@@ -1930,7 +2105,7 @@ mod tests {
             turn.cancel_token(),
         )
         .await;
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
 
         sse.next().await.expect("the first frame arrives");
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1970,12 +2145,12 @@ mod tests {
         let (turn_tx, turn_rx) = mpsc::channel(4);
         let session = turns.begin(Some("conv-1"), CallKind::Session);
         let session_token = session.cancel_token();
-        let mut turn_frames = Box::pin(sse_stream(turn_rx, session));
+        let mut turn_frames = Box::pin(sse_stream(turn_rx, session, blazer_common::llm::TurnState::new()));
 
         let (aux_tx, aux_rx) = mpsc::channel(4);
         let aux = turns.begin(Some("conv-1"), CallKind::Aux);
         let aux_token = aux.cancel_token();
-        let mut aux_frames = Box::pin(sse_stream(aux_rx, aux));
+        let mut aux_frames = Box::pin(sse_stream(aux_rx, aux, blazer_common::llm::TurnState::new()));
 
         assert!(
             !session_token.is_cancelled(),
@@ -3769,7 +3944,7 @@ mod tests {
             turn.cancel_token(),
         )
         .await;
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
         let mut frames = String::new();
         while let Some(Ok(bytes)) = sse.next().await {
             frames.push_str(&String::from_utf8_lossy(&bytes));
@@ -3861,7 +4036,7 @@ mod tests {
             turn.cancel_token(),
         )
         .await;
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
         let mut frames = String::new();
         while let Some(Ok(bytes)) = sse.next().await {
             frames.push_str(&String::from_utf8_lossy(&bytes));

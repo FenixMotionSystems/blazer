@@ -387,11 +387,34 @@ fn an_unreadable_image_becomes_a_note_not_a_panic() {
     );
 }
 
+/// What a one-shot fake provider answered: the request head as it arrived
+/// (request line and headers) and the request body.
+struct Captured {
+    head: String,
+    body: String,
+}
+
+impl Captured {
+    /// One request header's value, by case-insensitive name.
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim())
+        })
+    }
+}
+
 /// One-shot server that replies to the first POST with `sse` and hands back the
-/// request body it captured.
-async fn spawn_sse_server(sse: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+/// request head and body it captured.
+async fn spawn_sse_server_capturing(
+    sse: &'static str,
+    extra_response_headers: &str,
+) -> (String, tokio::task::JoinHandle<Captured>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let extra_response_headers = extra_response_headers.to_string();
     let handle = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut raw = Vec::new();
@@ -414,19 +437,33 @@ async fn spawn_sse_server(sse: &'static str) -> (String, tokio::task::JoinHandle
                     .unwrap_or(0);
                 if text.len() >= head_end + 4 + len {
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n{extra_response_headers}\r\n{}",
                         sse.len(),
                         sse
                     );
                     let _ = socket.write_all(response.as_bytes()).await;
                     let _ = socket.flush().await;
-                    return text[head_end + 4..].to_string();
+                    return Captured {
+                        head: text[..head_end].to_string(),
+                        body: text[head_end + 4..].to_string(),
+                    };
                 }
             }
         }
-        String::new()
+        Captured {
+            head: String::new(),
+            body: String::new(),
+        }
     });
     (format!("http://{addr}"), handle)
+}
+
+/// One-shot server that replies to the first POST with `sse` and hands back the
+/// request body it captured.
+async fn spawn_sse_server(sse: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+    let (base, captured) = spawn_sse_server_capturing(sse, "").await;
+    let handle = tokio::spawn(async move { captured.await.map(|c| c.body).unwrap_or_default() });
+    (base, handle)
 }
 
 const SSE: &str = concat!(
@@ -1322,7 +1359,7 @@ mod prompt_cache {
         "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n";
 
     /// Drain a stream to its end; the body is what the fake server kept.
-    async fn body_of(input: ChatInput) -> serde_json::Value {
+    pub(super) async fn body_of(input: ChatInput) -> serde_json::Value {
         let (base, server) = spawn_sse_server(ONE_COMPLETED).await;
         let client = OpenAiResponsesClient::new(config(&base));
         let mut rx = client.stream_completion(input, CancellationToken::new());
@@ -1387,6 +1424,147 @@ mod prompt_cache {
         assert_eq!(prompt_cache_key(Some("  "), None), None);
         assert_eq!(prompt_cache_key(None, Some(" ")), None);
         assert_eq!(prompt_cache_key(None, None), None);
+    }
+}
+
+/// The headers the ChatGPT subscription derives its cache affinity from.
+///
+/// `prompt_cache_key` was not enough: on 2026-12-03 `gpt-6.2-sol` missed its
+/// cache on every call while `gpt-6.1-terra` hit 96-98 %, with the same client,
+/// the same server and a byte-identical request head. Codex sends three more
+/// headers — `session-id`, `thread-id` and `x-client-request-id`
+/// (`codex-api/src/requests/headers.rs`, `endpoint/responses.rs`) — and its own
+/// comment says why: «ChatGPT derives cache affinity from the Responses
+/// session-id header» (`core/src/client.rs`). Blazer sent none of them.
+mod cache_affinity {
+    use super::*;
+    use crate::llm::TurnState;
+
+    const ONE_COMPLETED: &str =
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n";
+
+    async fn capture_of(input: ChatInput) -> Captured {
+        capture_with(input, "").await
+    }
+
+    async fn capture_with(input: ChatInput, response_headers: &str) -> Captured {
+        let sse: &'static str = ONE_COMPLETED;
+        let (base, server) = spawn_sse_server_capturing(sse, response_headers).await;
+        let client = OpenAiResponsesClient::new(config(&base));
+        let mut rx = client.stream_completion(input, CancellationToken::new());
+        while rx.recv().await.is_some() {}
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_carries_the_three_headers_codex_sends() {
+        let mut input = chat_input();
+        input.session_id = Some("conv-7c19ddf3".into());
+        let captured = capture_of(input).await;
+        assert_eq!(
+            captured.header("session-id"),
+            Some("conv-7c19ddf3"),
+            "the session id is what ChatGPT routes the cache by: {}",
+            captured.head
+        );
+        assert_eq!(
+            captured.header("thread-id"),
+            Some("conv-7c19ddf3"),
+            "one conversation is one thread here: {}",
+            captured.head
+        );
+        let request_id = captured
+            .header("x-client-request-id")
+            .unwrap_or_else(|| panic!("no x-client-request-id: {}", captured.head));
+        assert!(!request_id.trim().is_empty(), "{}", captured.head);
+    }
+
+    /// A sub-agent starts on its parent's cached prefix, so it must not name a
+    /// session of its own: Codex sends the parent's ids for a child, and Blazer
+    /// already keys the cache as `subagent:<parent>`.
+    #[tokio::test]
+    async fn a_subagent_names_its_parents_session_and_thread() {
+        let mut input = chat_input();
+        input.session_id = Some("child-1".into());
+        input.session_parent = Some("parent-9".into());
+        let captured = capture_of(input).await;
+        assert_eq!(captured.header("session-id"), Some("parent-9"), "{}", captured.head);
+        assert_eq!(captured.header("thread-id"), Some("parent-9"), "{}", captured.head);
+    }
+
+    /// A request with no conversation says so by sending nothing, rather than
+    /// by claiming a session every other such request would share.
+    #[tokio::test]
+    async fn no_conversation_means_no_affinity_headers() {
+        let captured = capture_of(chat_input()).await;
+        assert!(captured.header("session-id").is_none(), "{}", captured.head);
+        assert!(captured.header("thread-id").is_none(), "{}", captured.head);
+        assert!(captured.header("x-client-request-id").is_none(), "{}", captured.head);
+    }
+
+    /// `x-client-request-id` identifies the request, not the conversation: two
+    /// calls of one session must not look like a retry of each other.
+    #[tokio::test]
+    async fn every_request_gets_its_own_client_request_id() {
+        let mut first = chat_input();
+        first.session_id = Some("conv-1".into());
+        let mut second = chat_input();
+        second.session_id = Some("conv-1".into());
+        let a = capture_of(first).await;
+        let b = capture_of(second).await;
+        assert_ne!(
+            a.header("x-client-request-id"),
+            b.header("x-client-request-id"),
+            "{} / {}",
+            a.head,
+            b.head
+        );
+    }
+
+    /// `x-codex-turn-state` is a sticky-routing token: the endpoint answers the
+    /// first request of a turn with it and the client replays it on every later
+    /// request of that same turn (`core/src/client.rs`: «must be replayed for
+    /// all requests within the same turn», and sending it across turns «can
+    /// cause routing bugs»).
+    #[tokio::test]
+    async fn the_turn_state_is_captured_and_replayed_within_the_turn() {
+        let turn = TurnState::new();
+        let mut first = chat_input();
+        first.session_id = Some("conv-1".into());
+        first.turn_state = Some(turn.clone());
+        let captured = capture_with(first, "x-codex-turn-state: route-77\r\n").await;
+        assert!(
+            captured.header("x-codex-turn-state").is_none(),
+            "the turn's first request has no token to replay yet: {}",
+            captured.head
+        );
+        assert_eq!(
+            turn.token().as_deref(),
+            Some("route-77"),
+            "the answer's routing token never reached the client"
+        );
+
+        let mut second = chat_input();
+        second.session_id = Some("conv-1".into());
+        second.turn_state = Some(turn.clone());
+        let captured = capture_of(second).await;
+        assert_eq!(
+            captured.header("x-codex-turn-state"),
+            Some("route-77"),
+            "every later request of the turn replays it: {}",
+            captured.head
+        );
+
+        // A new turn is a new cell, and the old token must not travel.
+        let mut next_turn = chat_input();
+        next_turn.session_id = Some("conv-1".into());
+        next_turn.turn_state = Some(TurnState::new());
+        let captured = capture_of(next_turn).await;
+        assert!(
+            captured.header("x-codex-turn-state").is_none(),
+            "a token from a finished turn must not leak into the next: {}",
+            captured.head
+        );
     }
 }
 
@@ -1807,5 +1985,136 @@ async fn a_429_that_says_the_window_is_full_paints_it_before_the_refusal() {
     assert!(
         matches!(events.last(), Some(StreamEvent::Error { .. })),
         "and the refusal still ends the turn: {events:?}"
+    );
+}
+
+// ── The head of the request stays put while the conversation grows ──────────
+
+fn tool_defs() -> Vec<NativeToolDef> {
+    ["read_file", "grep", "bash", "edit_file"]
+        .iter()
+        .map(|name| NativeToolDef {
+            name: (*name).to_string(),
+            description: format!("the {name} tool"),
+            parameters: json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+                "required": ["path"],
+            }),
+        })
+        .collect()
+}
+
+/// A conversation `calls` tool round-trips long, on one session with tools.
+fn conversation(calls: usize) -> ChatInput {
+    let mut messages = vec![ChatMessage::text("user", "mira los ficheros")];
+    for n in 0..calls {
+        messages.push(ChatMessage::assistant_tool_calls(
+            "",
+            vec![crate::llm::NativeToolCall {
+                id: format!("call_{n}"),
+                name: "read_file".into(),
+                arguments: json!({"path": format!("/f{n}"), "limit": 10}),
+            }],
+        ));
+        messages.push(ChatMessage::tool_result(format!("call_{n}"), format!("body {n}")));
+    }
+    ChatInput {
+        system: "eres un agente".into(),
+        messages,
+        tools: Some(tool_defs()),
+        session_id: Some("sess-1".into()),
+        ..Default::default()
+    }
+}
+
+/// The cache reads the request from the top: `instructions`, `tools`, then the
+/// input in order. Two consecutive calls of one conversation must therefore
+/// agree byte for byte on the first two and on the key, and the second call's
+/// input must start with the whole of the first call's — a history that only
+/// grows. Anything else is OUR change of the head, and the provider's cache
+/// cannot be blamed for missing it.
+#[tokio::test]
+async fn two_consecutive_calls_share_instructions_tools_key_and_an_append_only_input() {
+    use prompt_cache::body_of;
+    let first = body_of(conversation(2)).await;
+    let second = body_of(conversation(3)).await;
+
+    for field in ["instructions", "tools", "prompt_cache_key", "model", "reasoning"] {
+        assert_eq!(
+            first.get(field).map(Value::to_string),
+            second.get(field).map(Value::to_string),
+            "`{field}` moved between two calls of one conversation:\n{first}\n{second}"
+        );
+    }
+    let before = first["input"].as_array().unwrap();
+    let after = second["input"].as_array().unwrap();
+    assert!(after.len() > before.len());
+    for (index, item) in before.iter().enumerate() {
+        assert_eq!(
+            item.to_string(),
+            after[index].to_string(),
+            "input item {index} was rewritten instead of appended to"
+        );
+    }
+}
+
+/// The log line that makes the test above checkable in production: the same
+/// head prints the same hashes, a longer history only changes `items`.
+#[test]
+fn the_head_fingerprint_does_not_move_when_only_the_history_grows() {
+    let body_of_len = |calls: usize| {
+        let input = conversation(calls);
+        json!({
+            "prompt_cache_key": "sess-1",
+            "instructions": input.system,
+            "tools": OpenAiResponsesClient::build_tools(&input),
+            "input": OpenAiResponsesClient::build_input(&input, true, true),
+        })
+    };
+    let short = request_head_fingerprint(&body_of_len(2));
+    let long = request_head_fingerprint(&body_of_len(5));
+    let field = |line: &str, name: &str| {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(name).map(str::to_string))
+            .unwrap_or_default()
+    };
+    for stable in ["key=", "instructions=", "tools=", "first_items="] {
+        assert_eq!(field(&short, stable), field(&long, stable), "{short} / {long}");
+    }
+    assert_ne!(field(&short, "items="), field(&long, "items="));
+
+    // And a head that DID change says so.
+    let mut changed = body_of_len(2);
+    changed["tools"].as_array_mut().unwrap().reverse();
+    assert_ne!(
+        field(&request_head_fingerprint(&changed), "tools="),
+        field(&short, "tools="),
+        "a reordered tool list is a different head"
+    );
+}
+
+/// The provider's own account of a miss, wherever the endpoint put it.
+#[test]
+fn the_provider_account_of_the_cache_is_found_at_any_depth() {
+    let event = json!({
+        "type": "response.completed",
+        "response": {
+            "usage": {"input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 4096}},
+            "prompt_cache_diagnostics": {
+                "type": "cache_miss",
+                "reason": "tools_changed",
+                "comparison_reusable_tokens": 5629,
+                "cache_missed_tokens": 5629
+            }
+        }
+    });
+    let account = provider_cache_account(&event).expect("both are reported");
+    assert!(account.contains("tools_changed"), "{account}");
+    assert!(account.contains("cache_write_tokens=4096"), "{account}");
+    assert_eq!(
+        provider_cache_account(&json!({"response": {"usage": {}}})),
+        None,
+        "a response that says nothing yields no line"
     );
 }

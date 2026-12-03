@@ -422,6 +422,54 @@ impl CallKind {
     }
 }
 
+/// The sticky-routing token of ONE turn, and nothing else.
+///
+/// `x-codex-turn-state` is Codex's contract with the subscription endpoint: the
+/// answer to a turn's first request carries the token in a response header, and
+/// the client replays it on every later request of that same turn — retries, a
+/// continuation, the calls the tool loop makes after a result. Sending it in
+/// another turn is not allowed («would replay the previous turn's
+/// sticky-routing token into the next turn, which violates the client/server
+/// contract and can cause routing bugs», `core/src/client.rs`), which is why
+/// the cell belongs to the turn and not to `ProviderConfig` — that one is built
+/// once and shared by every session and every turn.
+///
+/// Set once, like Codex's `OnceLock`: the first token of a turn is the routing
+/// decision, and a later answer cannot move the turn to another backend.
+#[derive(Debug, Default)]
+pub struct TurnState {
+    token: std::sync::Mutex<Option<String>>,
+}
+
+impl TurnState {
+    pub fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+
+    /// The token this turn is pinned to, if the endpoint gave one.
+    pub fn token(&self) -> Option<String> {
+        self.token
+            .lock()
+            .ok()
+            .and_then(|token| token.clone())
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
+    }
+
+    /// Remember the turn's token. The first one wins.
+    pub fn remember(&self, token: &str) {
+        let token = token.trim();
+        if token.is_empty() {
+            return;
+        }
+        if let Ok(mut slot) = self.token.lock() {
+            if slot.is_none() {
+                *slot = Some(token.to_string());
+            }
+        }
+    }
+}
+
 /// Conversation input — provider-independent.
 #[derive(Clone, Debug, Default)]
 pub struct ChatInput {
@@ -498,6 +546,12 @@ pub struct ChatInput {
     /// task cost» cannot add the child's calls to its parent. Only ever sent to
     /// a Blazer relay (see `ProviderConfig::blazer_relay`).
     pub session_parent: Option<String>,
+    /// The token this TURN is pinned to, when the caller keeps one.
+    ///
+    /// Shared by every request the agent loop makes inside one turn, so the
+    /// endpoint routes them all to the same place; a new turn gets a new cell.
+    /// See [`TurnState`] for why it cannot live on the provider config.
+    pub turn_state: Option<std::sync::Arc<TurnState>>,
     /// How much image data this REQUEST may carry. `None` uses the defaults
     /// (8 images, 8 MB). Per-request by nature: the agent loop lowers it while
     /// retrying a 413 and may remember a smaller effective ceiling for the
@@ -4135,6 +4189,17 @@ impl LlmProvider for OpenAiCompatClient {
                             CallKind::Session => "session",
                             CallKind::Aux => "aux",
                         });
+                        // The turn's routing token, when this client has one:
+                        // the relay replays it on the provider's own header, so
+                        // a turn that began on a direct connection and goes on
+                        // through the relay stays on the same backend.
+                        if let Some(token) = input
+                            .turn_state
+                            .as_deref()
+                            .and_then(TurnState::token)
+                        {
+                            body["blazer_turn_state"] = serde_json::json!(token);
+                        }
                     }
                     Ok(body)
                 };
@@ -4414,6 +4479,19 @@ impl LlmProvider for OpenAiCompatClient {
                                             continue;
                                         }
                                     };
+                                    // The turn's routing token, when this is a
+                                    // Blazer relay that learned one from the
+                                    // provider. It rides the terminal chunk
+                                    // because the response head went out with
+                                    // the first token.
+                                    if let Some(state) = input.turn_state.as_deref() {
+                                        if let Some(token) = value
+                                            .get("blazer_turn_state")
+                                            .and_then(|v| v.as_str())
+                                        {
+                                            state.remember(token);
+                                        }
+                                    }
                                     let counts = openai_compat_usage_counts(&value);
                                     if let Some(prompt) = counts.prompt {
                                         tok_eval = prompt as usize;

@@ -649,9 +649,12 @@ impl App {
                 self.server_backend_state.as_ref(),
                 self.default_session_pair(),
             );
+            // A pair we could not complete is not a pair: it asks the person
+            // with the selector instead of running on a provider nobody chose.
+            let unpaired = model.is_some() && provider_id.is_none();
             state.model = model.clone();
             state.provider_id = provider_id.clone();
-            state.model_pair_pending = from_default;
+            state.model_pair_pending = from_default || unpaired;
             if from_default {
                 inherited_default_model = model.clone();
             }

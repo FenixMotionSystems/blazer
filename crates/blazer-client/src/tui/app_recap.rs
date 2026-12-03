@@ -320,6 +320,10 @@ impl App {
                 RECAP_SYSTEM.to_string(),
                 prompt,
                 RECAP_MAX_TOKENS,
+                // The recap's provider is the recap's own business: lote 68
+                // makes it name the session's pair. This branch names a model,
+                // and a model alone still resolves on the server.
+                None,
                 requested,
                 Some(session_id.clone()),
             )
@@ -335,6 +339,7 @@ impl App {
                     RECAP_SYSTEM.to_string(),
                     short_prompt,
                     RECAP_MAX_TOKENS,
+                    None,
                     None,
                     Some(session_id.clone()),
                 )

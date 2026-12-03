@@ -85,6 +85,15 @@ pub enum WorkloadBinding {
         #[serde(default)]
         auth: Option<String>,
         model: String,
+        /// The provider the model belongs to.
+        ///
+        /// A server request takes a PAIR. A slot that named only a model left the
+        /// server to find who serves it — and with eleven providers announcing
+        /// `gpt-6.2-sol`, or with none announcing it, that search ends on
+        /// whichever provider the server has active, which is whatever a
+        /// sibling session used last.
+        #[serde(default)]
+        provider: Option<String>,
     },
 }
 
@@ -104,6 +113,15 @@ impl WorkloadBinding {
             WorkloadBinding::Direct { auth, .. } | WorkloadBinding::Server { auth, .. } => {
                 auth.as_deref()
             }
+        }
+    }
+
+    /// The provider this binding names, when it names one. A direct binding
+    /// does not need to: its endpoint IS the provider.
+    pub fn provider(&self) -> Option<&str> {
+        match self {
+            WorkloadBinding::Direct { .. } => None,
+            WorkloadBinding::Server { provider, .. } => provider.as_deref(),
         }
     }
 
@@ -158,6 +176,7 @@ mod tests {
             ip: "http://server:8181".into(),
             auth: Some("blazer-key".into()),
             model: "mimo-v2.5".into(),
+            provider: Some("local".into()),
         };
         assert_eq!(
             b.resolve_endpoint(Workload::Llm),
@@ -175,6 +194,7 @@ mod tests {
             ip: "http://server:8181/".into(),
             auth: None,
             model: "m".into(),
+            provider: None,
         };
         assert_eq!(
             b.resolve_endpoint(Workload::Ocr),
