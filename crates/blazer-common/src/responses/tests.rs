@@ -387,11 +387,34 @@ fn an_unreadable_image_becomes_a_note_not_a_panic() {
     );
 }
 
+/// What a one-shot fake provider answered: the request head as it arrived
+/// (request line and headers) and the request body.
+struct Captured {
+    head: String,
+    body: String,
+}
+
+impl Captured {
+    /// One request header's value, by case-insensitive name.
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim())
+        })
+    }
+}
+
 /// One-shot server that replies to the first POST with `sse` and hands back the
-/// request body it captured.
-async fn spawn_sse_server(sse: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+/// request head and body it captured.
+async fn spawn_sse_server_capturing(
+    sse: &'static str,
+    extra_response_headers: &str,
+) -> (String, tokio::task::JoinHandle<Captured>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let extra_response_headers = extra_response_headers.to_string();
     let handle = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut raw = Vec::new();
@@ -414,19 +437,33 @@ async fn spawn_sse_server(sse: &'static str) -> (String, tokio::task::JoinHandle
                     .unwrap_or(0);
                 if text.len() >= head_end + 4 + len {
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n{extra_response_headers}\r\n{}",
                         sse.len(),
                         sse
                     );
                     let _ = socket.write_all(response.as_bytes()).await;
                     let _ = socket.flush().await;
-                    return text[head_end + 4..].to_string();
+                    return Captured {
+                        head: text[..head_end].to_string(),
+                        body: text[head_end + 4..].to_string(),
+                    };
                 }
             }
         }
-        String::new()
+        Captured {
+            head: String::new(),
+            body: String::new(),
+        }
     });
     (format!("http://{addr}"), handle)
+}
+
+/// One-shot server that replies to the first POST with `sse` and hands back the
+/// request body it captured.
+async fn spawn_sse_server(sse: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+    let (base, captured) = spawn_sse_server_capturing(sse, "").await;
+    let handle = tokio::spawn(async move { captured.await.map(|c| c.body).unwrap_or_default() });
+    (base, handle)
 }
 
 const SSE: &str = concat!(
@@ -1387,6 +1424,147 @@ mod prompt_cache {
         assert_eq!(prompt_cache_key(Some("  "), None), None);
         assert_eq!(prompt_cache_key(None, Some(" ")), None);
         assert_eq!(prompt_cache_key(None, None), None);
+    }
+}
+
+/// The headers the ChatGPT subscription derives its cache affinity from.
+///
+/// `prompt_cache_key` was not enough: on 2026-12-03 `gpt-6.2-sol` missed its
+/// cache on every call while `gpt-6.1-terra` hit 96-98 %, with the same client,
+/// the same server and a byte-identical request head. Codex sends three more
+/// headers — `session-id`, `thread-id` and `x-client-request-id`
+/// (`codex-api/src/requests/headers.rs`, `endpoint/responses.rs`) — and its own
+/// comment says why: «ChatGPT derives cache affinity from the Responses
+/// session-id header» (`core/src/client.rs`). Blazer sent none of them.
+mod cache_affinity {
+    use super::*;
+    use crate::llm::TurnState;
+
+    const ONE_COMPLETED: &str =
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n";
+
+    async fn capture_of(input: ChatInput) -> Captured {
+        capture_with(input, "").await
+    }
+
+    async fn capture_with(input: ChatInput, response_headers: &str) -> Captured {
+        let sse: &'static str = ONE_COMPLETED;
+        let (base, server) = spawn_sse_server_capturing(sse, response_headers).await;
+        let client = OpenAiResponsesClient::new(config(&base));
+        let mut rx = client.stream_completion(input, CancellationToken::new());
+        while rx.recv().await.is_some() {}
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_carries_the_three_headers_codex_sends() {
+        let mut input = chat_input();
+        input.session_id = Some("conv-7c19ddf3".into());
+        let captured = capture_of(input).await;
+        assert_eq!(
+            captured.header("session-id"),
+            Some("conv-7c19ddf3"),
+            "the session id is what ChatGPT routes the cache by: {}",
+            captured.head
+        );
+        assert_eq!(
+            captured.header("thread-id"),
+            Some("conv-7c19ddf3"),
+            "one conversation is one thread here: {}",
+            captured.head
+        );
+        let request_id = captured
+            .header("x-client-request-id")
+            .unwrap_or_else(|| panic!("no x-client-request-id: {}", captured.head));
+        assert!(!request_id.trim().is_empty(), "{}", captured.head);
+    }
+
+    /// A sub-agent starts on its parent's cached prefix, so it must not name a
+    /// session of its own: Codex sends the parent's ids for a child, and Blazer
+    /// already keys the cache as `subagent:<parent>`.
+    #[tokio::test]
+    async fn a_subagent_names_its_parents_session_and_thread() {
+        let mut input = chat_input();
+        input.session_id = Some("child-1".into());
+        input.session_parent = Some("parent-9".into());
+        let captured = capture_of(input).await;
+        assert_eq!(captured.header("session-id"), Some("parent-9"), "{}", captured.head);
+        assert_eq!(captured.header("thread-id"), Some("parent-9"), "{}", captured.head);
+    }
+
+    /// A request with no conversation says so by sending nothing, rather than
+    /// by claiming a session every other such request would share.
+    #[tokio::test]
+    async fn no_conversation_means_no_affinity_headers() {
+        let captured = capture_of(chat_input()).await;
+        assert!(captured.header("session-id").is_none(), "{}", captured.head);
+        assert!(captured.header("thread-id").is_none(), "{}", captured.head);
+        assert!(captured.header("x-client-request-id").is_none(), "{}", captured.head);
+    }
+
+    /// `x-client-request-id` identifies the request, not the conversation: two
+    /// calls of one session must not look like a retry of each other.
+    #[tokio::test]
+    async fn every_request_gets_its_own_client_request_id() {
+        let mut first = chat_input();
+        first.session_id = Some("conv-1".into());
+        let mut second = chat_input();
+        second.session_id = Some("conv-1".into());
+        let a = capture_of(first).await;
+        let b = capture_of(second).await;
+        assert_ne!(
+            a.header("x-client-request-id"),
+            b.header("x-client-request-id"),
+            "{} / {}",
+            a.head,
+            b.head
+        );
+    }
+
+    /// `x-codex-turn-state` is a sticky-routing token: the endpoint answers the
+    /// first request of a turn with it and the client replays it on every later
+    /// request of that same turn (`core/src/client.rs`: «must be replayed for
+    /// all requests within the same turn», and sending it across turns «can
+    /// cause routing bugs»).
+    #[tokio::test]
+    async fn the_turn_state_is_captured_and_replayed_within_the_turn() {
+        let turn = TurnState::new();
+        let mut first = chat_input();
+        first.session_id = Some("conv-1".into());
+        first.turn_state = Some(turn.clone());
+        let captured = capture_with(first, "x-codex-turn-state: route-77\r\n").await;
+        assert!(
+            captured.header("x-codex-turn-state").is_none(),
+            "the turn's first request has no token to replay yet: {}",
+            captured.head
+        );
+        assert_eq!(
+            turn.token().as_deref(),
+            Some("route-77"),
+            "the answer's routing token never reached the client"
+        );
+
+        let mut second = chat_input();
+        second.session_id = Some("conv-1".into());
+        second.turn_state = Some(turn.clone());
+        let captured = capture_of(second).await;
+        assert_eq!(
+            captured.header("x-codex-turn-state"),
+            Some("route-77"),
+            "every later request of the turn replays it: {}",
+            captured.head
+        );
+
+        // A new turn is a new cell, and the old token must not travel.
+        let mut next_turn = chat_input();
+        next_turn.session_id = Some("conv-1".into());
+        next_turn.turn_state = Some(TurnState::new());
+        let captured = capture_of(next_turn).await;
+        assert!(
+            captured.header("x-codex-turn-state").is_none(),
+            "a token from a finished turn must not leak into the next: {}",
+            captured.head
+        );
     }
 }
 
