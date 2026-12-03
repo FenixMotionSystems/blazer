@@ -502,6 +502,7 @@ model-picker-no-matching-models = No hay modelos que coincidan con el filtro act
 # Input area
 # ==============================================================================
 input-title = Mensaje
+input-title-search = historial: { $query }
 input-title-answer = Respuesta a la pregunta
 input-title-reminder = Recordatorio
 reminder-label = Recordatorio

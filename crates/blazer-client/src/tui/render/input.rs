@@ -58,7 +58,21 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         .active_session()
         .and_then(|s| s.pending_user_question.as_ref())
         .is_some_and(|question| question.freeform_active);
-    let (title_text, title_color) = if answering_question {
+    // Ctrl+R borrowed the composer: the title says the text is a match from the
+    // history and how it was found, not something typed now.
+    let history_search = app
+        .active_session()
+        .and_then(|s| s.history_search.as_ref())
+        .map(|search| search.query.clone());
+    let (title_text, title_color) = if let Some(query) = history_search {
+        (
+            format!(
+                " {} ",
+                crate::tui::i18n::t(&app.lang, "input-title-search", &[("query", &query)])
+            ),
+            theme.accent,
+        )
+    } else if answering_question {
         (
             format!(
                 " {}{}{} ",

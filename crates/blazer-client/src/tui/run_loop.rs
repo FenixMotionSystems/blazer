@@ -1750,6 +1750,12 @@ where
                             if app.chatgpt_takes_the_key(key) {
                                 continue;
                             }
+                            // Ctrl+R searches the project's history in the
+                            // composer, and while it is open the letters are its
+                            // query, not text for the chat behind it.
+                            if app.handle_history_search_key(key) {
+                                continue;
+                            }
                             let is_copy_shortcut = is_ctrl_c_key(&key);
                             if !is_copy_shortcut && app.selection_anchor.is_some() {
                                 app.clear_selection();
