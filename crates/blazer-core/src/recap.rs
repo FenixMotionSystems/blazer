@@ -20,7 +20,12 @@ pub const RECAP_KIND: &str = "recap";
 /// A recap of one message is just that message again.
 pub const RECAP_MIN_VISIBLE: usize = 2;
 /// Room for a reasoning model to think and still answer in ~60 words.
-pub const RECAP_MAX_TOKENS: u32 = 512;
+///
+/// The answer is ~90 tokens of JSON, and `/no_think` is a request, not a
+/// guarantee: at 512 a model that thought first spent the whole cap thinking
+/// and the JSON arrived cut mid-word (03-12). The prompt is bounded and the
+/// model stops on its own, so a generous cap costs nothing when it is not used.
+pub const RECAP_MAX_TOKENS: u32 = 2048;
 /// Of the ~8k the side call may use, what the transcript can take (the system
 /// prompt and the away line take the rest).
 pub const RECAP_TRANSCRIPT_BUDGET: usize = 7500;
@@ -136,11 +141,17 @@ pub fn recap_prompt(visible: &[&ChatMessage], away: Option<Duration>, budget: us
     prompt
 }
 
-/// Lenient on purpose: models wrap JSON in fences or prose. Anything that does
-/// not yield a usable `summary` degrades to the whole reply as the summary —
-/// a slightly ugly card beats an error for a convenience feature.
+/// Lenient on purpose: models wrap JSON in fences or prose, and a reasoning
+/// model opens with a `thinking` block that is not the card. Anything that does
+/// not yield a usable `summary` degrades to the reply's own words — a slightly
+/// ugly card beats an error for a convenience feature, and a card of tags or
+/// braces is not words at all.
 pub fn parse_recap_response(raw: &str) -> (String, Option<String>) {
-    let trimmed = raw.trim();
+    // Reasoning is not the answer: the recap asked for a JSON object, and a
+    // model that thought first put that in front of it (` thinking…`, painted
+    // verbatim on 03-12).
+    let visible = crate::strip_thinking_blocks(raw);
+    let trimmed = visible.trim();
     let parse = |text: &str| -> Option<(String, Option<String>)> {
         let value: serde_json::Value = serde_json::from_str(text).ok()?;
         let summary = value.get("summary")?.as_str()?.trim().to_string();
@@ -164,7 +175,50 @@ pub fn parse_recap_response(raw: &str) -> (String, Option<String>) {
             }
         }
     }
+    // A reply cut before the JSON closed still carries its summary: the output
+    // cap landed inside the string, not before it (03-12). Read what is there
+    // instead of showing braces and quotes.
+    if let Some(summary) = salvage_json_string(trimmed, "summary") {
+        return (summary, salvage_json_string(trimmed, "next_action"));
+    }
     (trimmed.to_string(), None)
+}
+
+/// The string value of `key` in a JSON object that was cut before it closed.
+///
+/// `text` is what the model wrote, already stripped of its reasoning block:
+/// find the key, its colon, and read the quoted value to its closing quote or
+/// to the end of what arrived. Escapes are undone for the common cases.
+fn salvage_json_string(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let after_key = &text[text.find(&needle)? + needle.len()..];
+    let value = after_key.split_once(':')?.1.trim_start();
+    let mut chars = value.chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in chars {
+        if escaped {
+            out.push(match ch {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                other => other,
+            });
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => break,
+            other => out.push(other),
+        }
+    }
+    // A cut that landed on an escape leaves a trailing backslash behind.
+    let out = out.trim_end_matches('\\').trim().to_string();
+    (!out.is_empty()).then_some(out)
 }
 
 /// The reply as a card shows it: the summary, then the next step after an
@@ -353,6 +407,58 @@ mod tests {
         // JSON without a usable summary is not "valid" either.
         let (summary, _) = parse_recap_response(r#"{"summary":"","next_action":"x"}"#);
         assert_eq!(summary, r#"{"summary":"","next_action":"x"}"#);
+    }
+
+    /// 03-12: the card was painted verbatim as
+    /// ` thinkingThe user was away…</think>{"summary": …`. Reasoning is not the
+    /// card: it is stripped before anything is read.
+    #[test]
+    fn reasoning_before_the_json_is_not_part_of_the_card() {
+        let raw = " thinkingThe user was away for 8 hours and asked about the login.</think>{\"summary\":\"Vas por el login.\",\"next_action\":\"Probar el token\"}";
+        let (summary, next) = parse_recap_response(raw);
+        assert_eq!(summary, "Vas por el login.");
+        assert_eq!(next.as_deref(), Some("Probar el token"));
+        assert!(!summary.contains("think"), "{summary}");
+    }
+
+    /// The output cap cut the JSON mid-word (03-12). The value of `summary` is
+    /// still there and still readable, so the card shows that instead of a row
+    /// of braces.
+    #[test]
+    fn a_reply_cut_before_the_json_closes_still_yields_its_summary() {
+        let raw = r#"{"summary":"El usuario estuvo ausente 8 h y estab"#;
+        let (summary, next) = parse_recap_response(raw);
+        assert_eq!(summary, "El usuario estuvo ausente 8 h y estab");
+        assert_eq!(next, None);
+        // The same, behind the reasoning that used up the cap in the first
+        // place.
+        let raw = format!("{raw}");
+        let raw = format!("<think>the user was away</think>{raw}");
+        assert_eq!(
+            parse_recap_response(&raw).0,
+            "El usuario estuvo ausente 8 h y estab"
+        );
+    }
+
+    /// Text that is not JSON at all keeps its words and loses its tags.
+    #[test]
+    fn prose_is_the_card_and_its_tags_are_not() {
+        let raw = "No pude resumirlo. <think>me lo pienso</think>";
+        assert_eq!(parse_recap_response(raw).0, "No pude resumirlo.");
+        // An unclosed reasoning tag leaves nothing to show, and nothing to
+        // show is an error, not a tag on screen.
+        assert!(recap_card("<think>a medias").is_err());
+    }
+
+    /// The answer is ~90 tokens of JSON; the cap was 512 in total, so a model
+    /// that thought first spent it thinking and the JSON arrived cut. The cap
+    /// has to leave room for both.
+    #[test]
+    fn the_output_cap_leaves_room_for_thinking_and_the_answer() {
+        assert!(
+            RECAP_MAX_TOKENS >= 1536,
+            "the cap ({RECAP_MAX_TOKENS}) is the answer plus the thinking"
+        );
     }
 
     #[test]
