@@ -9,7 +9,7 @@
   import { isFavorite } from '$lib/modelFavorites';
   import { CAPABILITY_LABELS, buildRow, chatModelRows, favoriteRows, filterRows, formatContext, formatPrice, visibleModelRows, type ProviderModelData } from '$lib/modelCatalog';
   import { createModelPicker, IDLE_PICKER_STATE, type PickerState, type RefreshTarget } from '$lib/modelPicker';
-  import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, seedManualModel, storedEffort, modelRefFor, DIRECT_PROVIDER_REF, refsForMode } from '$lib/modelSelection';
+  import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, seedManualModel, serverEffortLadder, storedEffort, modelRefFor, DIRECT_PROVIDER_REF, refsForMode } from '$lib/modelSelection';
 
   // `showPill=false`: el modal vive aquí pero lo abre el chip del cuadro (modelUi.modalOpen).
   let { tone = 'chat', showPill = true }: { tone?: 'chat' | 'coder'; showPill?: boolean } = $props();
@@ -176,12 +176,25 @@
   // supports (e.g. MiniMax only documents "none"). `null` = unknown/loading,
   // in which case effortOptions() shows the full vocabulary so the dropdown
   // is never empty while the fetch is in flight.
+  //
+  // The server's own answer comes first: `/api/backend` carries the ladder of
+  // every model it has (`modelEffortValues`), and it is the field the TUI's
+  // `/effort` reads. Asking a second endpoint for the same question is how one
+  // model ended up with two ladders — `low/medium/high/max` in the TUI and
+  // `none/on` here, on 03-12. The endpoint stays for a server that says nothing
+  // about this pair.
   let validEfforts = $state<string[] | null>(null);
   $effect(() => {
-    const providerId = activeProvider?.id;
+    const provider = activeProvider;
+    const providerId = provider?.id;
     const model = reasoningEffortModel;
     if (!providerId || !model) {
       validEfforts = null;
+      return;
+    }
+    const announced = serverEffortLadder(provider, model);
+    if (announced) {
+      validEfforts = announced;
       return;
     }
     let cancelled = false;

@@ -1105,21 +1105,34 @@ provider-active-session = Provider for this session: { $provider }  ·  model: {
 session-model-defaulted = This session did not store a model; { $model } will be used. Change it with /model.
 effort-dropped-for-model = Reasoning effort cleared: { $model } does not accept '{ $effort }'. Pick one again with /effort.
 # The /effort picker and the order's notices (app_model_selection.rs). The rung
-# names (none, low, high…) are what goes on the wire and stay as they are;
-# "Default" is our sentinel, and every rung carries its one-line meaning.
+# The /effort picker and the order's notes (app_model_selection.rs). The rung
+# VALUES (none, low, high…) are what goes on the wire and stay as they are;
+# "Auto" is our sentinel, and every rung carries its one-line meaning.
 effort-picker-title = Reasoning effort
 effort-picker-opened = Effort picker open. Use ↑↓ and Enter to choose, type to filter.
-effort-option-default = Default
+effort-option-default = Auto
 effort-detail-default = uses the provider/model's own value
 effort-detail-default-model = the one this model is configured with: { $effort }
+# Each rung's label is the same word the web's selector paints for that value
+# (`reasoningEffort*` in `web/src/lib/i18n.ts`): one model, one ladder, named
+# the same way on both surfaces.
+effort-label-none = Off
+effort-label-on = On
+effort-label-minimal = Minimal
+effort-label-low = Low
+effort-label-medium = Medium
+effort-label-high = High
+effort-label-xhigh = Extra high
+effort-label-max = Max
 effort-detail-none = turns reasoning off where the provider allows it
+effort-detail-on = turns reasoning on where the only knob is a switch
 effort-detail-minimal = OpenAI-compatible
 effort-detail-low = fast, widely supported
 effort-detail-medium = balanced
 effort-detail-high = more reasoning
 effort-detail-xhigh = one rung above high
 effort-detail-max = the highest rung
-effort-unknown-value = Unknown effort '{ $value }'. Possible values: auto | none | minimal | low | medium | high | max | xhigh
+effort-unknown-value = Unknown effort '{ $value }'. Possible values: auto | none | on | minimal | low | medium | high | max | xhigh
 effort-status-server = Current reasoning effort: { $effort }  ·  provider: { $provider }  ·  model: { $model }
 effort-picker-pair = provider: { $provider }  ·  model: { $model }  ·  current effort: { $effort }
 effort-picker-no-provider = no provider

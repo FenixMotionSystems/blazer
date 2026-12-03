@@ -1,5 +1,6 @@
 import { describe, test, expect } from 'bun:test';
-import { effortOptions, effortLabel, reasoningModelFor, seedManualModel, storedEffort, modelRefFor, refsForMode } from './modelSelection';
+import { I18N } from '$lib/i18n';
+import { effortOptions, effortLabel, reasoningModelFor, seedManualModel, serverEffortLadder, storedEffort, modelRefFor, refsForMode } from './modelSelection';
 
 const copy = {
   reasoningEffortAuto: 'Auto', reasoningEffortOff: 'Off', reasoningEffortOn: 'On',
@@ -17,6 +18,44 @@ describe('effortOptions', () => {
   test('etiquetas', () => {
     expect(effortLabel(copy, null, 'xhigh')).toBe('Muy alto');
     expect(effortLabel(copy, ['low'], 'high')).toBe('Auto');
+  });
+});
+
+/**
+ * Una sola escalera: la que el servidor ya anuncia para el modelo
+ * (`modelEffortValues` en `/api/backend`), que es la misma que lee la TUI. Hasta
+ * el 03-12 la web preguntaba a otro endpoint y el mismo Inkling salía
+ * `low/medium/high/max` en la TUI y `none/on` aquí.
+ */
+describe('la escalera del servidor', () => {
+  const INKLING = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const provider = { modelEffortValues: { 'inkling-2-mini': INKLING } };
+
+  test('el modelo lleva las ruedas que anuncia el servidor', () => {
+    expect(serverEffortLadder(provider, 'inkling-2-mini')).toEqual(INKLING);
+    expect(effortOptions(copy, serverEffortLadder(provider, 'inkling-2-mini')).map((o) => o.value))
+      .toEqual(['', ...INKLING]);
+  });
+
+  test('del que no dice nada, decide el endpoint; una escalera vacía no es escalera', () => {
+    expect(serverEffortLadder(provider, 'otro-modelo')).toBeNull();
+    expect(serverEffortLadder(null, 'inkling-2-mini')).toBeNull();
+    expect(serverEffortLadder(provider, '')).toBeNull();
+    expect(serverEffortLadder({ modelEffortValues: { m: [] } }, 'm')).toBeNull();
+  });
+
+  /**
+   * Las mismas palabras que pinta la TUI para cada rueda
+   * (`effort-label-*` en `crates/blazer-client/locales/{es,en}`), en los dos
+   * idiomas: un modelo, una escalera, nombrada igual en las dos superficies.
+   */
+  test('las palabras son las mismas que las de la TUI', () => {
+    const ladder = serverEffortLadder(provider, 'inkling-2-mini');
+    const labels = (locale: 'es' | 'en') =>
+      effortOptions(I18N[locale] as never, ladder).map((o) => o.label);
+
+    expect(labels('es')).toEqual(['Auto', 'Desactivado', 'Mínimo', 'Bajo', 'Medio', 'Alto', 'Muy alto', 'Máximo']);
+    expect(labels('en')).toEqual(['Auto', 'Off', 'Minimal', 'Low', 'Medium', 'High', 'Extra high', 'Max']);
   });
 });
 

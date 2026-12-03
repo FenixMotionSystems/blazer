@@ -1105,21 +1105,33 @@ provider-active-session = Proveedor de esta sesión: { $provider }  ·  modelo: 
 session-model-defaulted = Esta sesión no guardaba modelo; se usará { $model }. Puedes cambiarlo con /model.
 effort-dropped-for-model = Reasoning effort quitado: { $model } no acepta '{ $effort }'. Vuelve a elegirlo con /effort.
 # El selector de /effort y los avisos de la orden (app_model_selection.rs). Los
-# nombres de los escalones (none, low, high…) son los que viajan a la API: no se
-# traducen. «Default» es el centinela nuestro, y cada escalón lleva su frase.
+# valores de los escalones (none, low, high…) son los que viajan a la API: no se
+# traducen. «Auto» es el centinela nuestro, y cada escalón lleva su frase.
 effort-picker-title = Esfuerzo de razonamiento
 effort-picker-opened = Selector de effort abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.
-effort-option-default = Default
+effort-option-default = Auto
 effort-detail-default = usa el valor del provider/modelo
 effort-detail-default-model = el que tiene configurado este modelo: { $effort }
+# El rótulo de cada escalón es la misma palabra que pinta el selector de la web
+# para ese mismo valor (`reasoningEffort*` en `web/src/lib/i18n.ts`): un modelo,
+# una escalera, nombrada igual en las dos superficies.
+effort-label-none = Desactivado
+effort-label-on = Activado
+effort-label-minimal = Mínimo
+effort-label-low = Bajo
+effort-label-medium = Medio
+effort-label-high = Alto
+effort-label-xhigh = Muy alto
+effort-label-max = Máximo
 effort-detail-none = desactiva reasoning cuando el provider lo permite
+effort-detail-on = enciende reasoning donde solo hay un interruptor
 effort-detail-minimal = OpenAI compatible
 effort-detail-low = rápido, ampliamente soportado
 effort-detail-medium = equilibrado
 effort-detail-high = más razonamiento
 effort-detail-xhigh = un escalón por encima de high
 effort-detail-max = el escalón más alto
-effort-unknown-value = Effort '{ $value }' desconocido. Valores posibles: auto | none | minimal | low | medium | high | max | xhigh
+effort-unknown-value = Effort '{ $value }' desconocido. Valores posibles: auto | none | on | minimal | low | medium | high | max | xhigh
 effort-status-server = Reasoning effort actual: { $effort }  ·  provider: { $provider }  ·  modelo: { $model }
 effort-picker-pair = provider: { $provider }  ·  modelo: { $model }  ·  esfuerzo actual: { $effort }
 effort-picker-no-provider = sin proveedor

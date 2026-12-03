@@ -80,6 +80,13 @@ export interface BackendProvider {
    *  host many models with wildly different reasoning-effort support, so this is
    *  keyed per model rather than one flat value for the whole provider. */
   modelReasoningEfforts?: Record<string, string>;
+  /** The reasoning-effort ladder each model actually takes (model id → the
+   *  rungs, weakest first, as the server resolved them: the person's own
+   *  override, else the catalogue, else the built-in table). It is the same
+   *  field the TUI reads (`modelEffortValues` on its own backend view), so one
+   *  model shows one ladder on both surfaces. Absent only when the model takes
+   *  no effort at all. */
+  modelEffortValues?: Record<string, string[]>;
   /** Per-model origin of the metadata when it was gap-filled from another provider's
    *  catalog entry (model id → "xiaomi/mimo-v2.6-pro"). Absent for own/no data. */
   modelMetadataSource?: Record<string, string>;
