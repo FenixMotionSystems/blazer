@@ -49,16 +49,15 @@ impl App {
     /// its ledger line with `deepseek`. The global provider is only what a
     /// session with none of its own inherits.
     pub(super) fn turn_provider_id(&self) -> Option<String> {
-        if self.resolved_connection_mode_snapshot() == "server" {
-            // The session's own provider, completed with the server's only when
-            // the session has none: the same rule the turn's request follows.
-            Some(self.session_server_provider_id()).filter(|id| !id.trim().is_empty())
-        } else {
-            let (_, session_provider) = self.session_model_pair();
-            session_provider
-                .or_else(|| self.connection_snapshot.provider.clone())
-                .filter(|id| !id.trim().is_empty())
-        }
+        // The session's own provider, and only that. The server's active
+        // provider (or `[connection]` in direct mode) says where the app would
+        // go, not where this conversation's turns are sent: writing it here is
+        // how ChatGPT answers ended up saved as `local`. A pair with no
+        // provider has none to name, and the TUI asks for one at the first
+        // send instead of borrowing it.
+        self.session_model_pair()
+            .1
+            .filter(|id| !id.trim().is_empty())
     }
 
     /// The pair a session born without one inherits: this installation's
@@ -481,10 +480,12 @@ mod pair_tests {
         );
     }
 
-    /// Una sesión sin pareja sí hereda lo que el servidor tenga activo: es el
-    /// único dato que hay.
+    /// Una sesión sin proveedor no hereda el del servidor al firmar: `local` es
+    /// donde el servidor está, no el proveedor al que esta conversación manda
+    /// sus turnos. Escribirlo era lo que hacía que el siguiente resume creyera
+    /// que el modelo era de otro proveedor.
     #[test]
-    fn a_session_with_no_pair_inherits_the_servers_provider() {
+    fn a_session_without_a_provider_does_not_borrow_the_servers() {
         use crate::tui::App;
         let mut app = App::default();
         app.connection_snapshot.mode = Some("server".into());
@@ -493,7 +494,11 @@ mod pair_tests {
         app.set_focused_session_pair(None, None)
             .expect("the session takes the empty pair");
 
-        assert_eq!(app.turn_provider_id().as_deref(), Some("local"));
+        assert_eq!(
+            app.turn_provider_id(),
+            None,
+            "the server's active provider is not this session's"
+        );
     }
 
     /// En modo directo `/provider` también es de la sesión: una conversación en
@@ -515,12 +520,71 @@ mod pair_tests {
             "the session's provider, not the installation's"
         );
 
-        // Y una sesión sin proveedor propio hereda el global, que es el único
-        // dato que hay.
+        // Y una sesión sin proveedor propio no hereda el global: el agente no
+        // puede firmar un proveedor que la conversación no eligió.
         let mut inherited = App::default();
         inherited.connection_snapshot.mode = Some("direct".into());
         inherited.connection_snapshot.provider = Some("deepseek".into());
-        assert_eq!(inherited.turn_provider_id().as_deref(), Some("deepseek"));
+        assert_eq!(inherited.turn_provider_id(), None);
+    }
+
+    /// La cabecera nombra lo que el turno va a mandar. Un modelo sin proveedor
+    /// no es una pareja: decir «gpt-6.2-sol» a secas esconde que nadie ha
+    /// elegido dónde va.
+    #[test]
+    fn the_header_says_no_provider_in_both_languages() {
+        use crate::tui::App;
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:1".into());
+        app.server_backend_state = Some(aura("local", "inkling-2-mini"));
+        app.set_focused_session_pair(None, Some("gpt-6.2-sol".into()))
+            .expect("the session takes the pair");
+
+        assert_eq!(
+            app.resolve_model_provider_label(),
+            "gpt-6.2-sol (sin proveedor)"
+        );
+        app.lang = crate::tui::i18n::lang_en();
+        assert_eq!(
+            app.resolve_model_provider_label(),
+            "gpt-6.2-sol (no provider)"
+        );
+    }
+
+    /// Con un modelo y sin proveedor, el primer envío pide la pareja en vez de
+    /// mandar el turno al proveedor activo: el relay rechaza una petición sin
+    /// pareja, y rellenarla aquí es lo que firmó respuestas de ChatGPT como
+    /// `local`.
+    #[tokio::test]
+    async fn the_first_send_asks_for_the_missing_provider() {
+        use crate::tui::modals::AppModal;
+        use crate::tui::{App, SubmitKind};
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        // Unreachable on purpose: the question must come before any request.
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(aura("local", "inkling-2-mini"));
+        app.set_focused_session_pair(None, Some("gpt-6.2-sol".into()))
+            .expect("the session takes the pair");
+        app.active_session_mut().unwrap().input = "hola".into();
+        app.active_session_mut().unwrap().input_cursor = 4;
+
+        app.handle_submit_kind(SubmitKind::Typed).await;
+
+        assert!(
+            matches!(app.modal, Some(AppModal::ProviderPicker(_))),
+            "the first send must ask for the provider the pair is missing"
+        );
+        assert!(
+            app.active_session().unwrap().messages.is_empty(),
+            "nothing may be sent on a pair nobody chose"
+        );
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "hola",
+            "the typed message stays in the box"
+        );
     }
 
     /// El servidor de la 03-12: local con inkling, ChatGPT con gpt-6.2-sol.
