@@ -95,6 +95,12 @@ impl App {
                 }
             }
             Some(AppModal::TaskModels(m)) => pick(&mut m.selected, index, m.rows.len()),
+            // The rest of the audit (lote 73).
+            Some(AppModal::RemotePrompt(m)) => pick(&mut m.selected, index, m.choices.len()),
+            Some(AppModal::GenerationTiers(m)) => {
+                let rows = m.rows();
+                pick(&mut m.selected, index, rows)
+            }
             _ => return false,
         };
         if moved && matches!(self.modal, Some(AppModal::ThemePicker(_))) {

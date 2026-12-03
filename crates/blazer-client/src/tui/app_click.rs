@@ -18,15 +18,12 @@ impl App {
                 if self.return_to_task_models_from_picker() {
                     return;
                 }
-                match self.modal {
-                    Some(AppModal::GenerationTiers(_)) => {
-                        self.close_and_save_generation_tiers();
-                    }
-                    Some(AppModal::TaskModels(_)) => {
-                        self.close_and_save_task_models();
-                    }
-                    _ => self.close_modal(),
-                }
+                // One path out: a click outside means exactly what Esc means
+                // here — the rewind's question steps back, a theme preview is
+                // restored, a swarm-spawn proposal is rejected (it used to be
+                // closed without telling the host, and the tool hung), the
+                // generation tiers and `/models` save and close.
+                self.close_modal_from_the_key();
                 return;
             }
 
@@ -566,11 +563,14 @@ impl App {
                     | AppModal::ThemePicker(_)
                     | AppModal::McpActionPicker(_)
                     | AppModal::McpRegistryPicker(_)
-                    // Lote 73: the last four that painted rows of their own.
+                    // Lote 73: the six that painted rows of their own, and
+                    // the audit that found the last two.
                     | AppModal::RewindPicker(_)
                     | AppModal::Tools(_)
                     | AppModal::AgentsList(_)
                     | AppModal::TaskModels(_)
+                    | AppModal::RemotePrompt(_)
+                    | AppModal::GenerationTiers(_)
             )
         ) {
             return self

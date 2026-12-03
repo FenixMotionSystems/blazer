@@ -491,6 +491,17 @@ impl App {
             Some(AppModal::TaskModels(m)) => {
                 wheel_list(&mut self.modal_scroll, &mut m.selected, drawn, m.rows.len(), delta)
             }
+            // The rest of the audit (lote 73): the remote control's question
+            // and the generation tiers. Both fit their box, so the notch steps
+            // the highlight instead of moving a window they never read.
+            Some(AppModal::RemotePrompt(m)) => {
+                let len = m.choices.len();
+                wheel_list(&mut self.modal_scroll, &mut m.selected, drawn, len, delta)
+            }
+            Some(AppModal::GenerationTiers(m)) => {
+                let len = m.rows();
+                wheel_list(&mut self.modal_scroll, &mut m.selected, drawn, len, delta)
+            }
             _ => return false,
         }
         true
