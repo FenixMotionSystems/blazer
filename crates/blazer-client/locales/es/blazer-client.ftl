@@ -247,6 +247,9 @@ generation-cancelled = Generación cancelada por el usuario.
 queue-recovered-all = Mensajes devueltos al cuadro de entrada: { $count }.
 queue-nothing-recoverable = No había ningún mensaje tuyo que recuperar: en la cola solo quedan comandos.
 queue-recovered = Primer elemento de la cola recuperado en el input para editarlo.
+queue-promoted = ⚡ Adelantado: lo leerá en el siguiente paso.
+queue-demoted = ⏳ Devuelto al final: se entregará cuando el agente termine su turno.
+queue-cannot-promote = No se puede adelantar: el turno está acabando; saldrá enseguida.
 reminder-failed = No se pudo enviar el recordatorio (el agente no está activo).
 tool-rejected = No uses esa herramienta. { $reason }
 tool-rejected-stop = Generación detenida por rechazo de herramienta. Redirigiendo orden…
@@ -586,7 +589,7 @@ queue-label-at-the-end = ⏳ Al final
 queue-label-at-the-end-server = ⏳ Al final · esperando al servidor
 queue-label-now = ⚡ Ya
 queue-label-now-when-answered = ⚡ Ya · se leerá cuando contestes
-queue-edit-hint = · Ctrl+T editar · Ctrl+Shift+T recuperar
+queue-edit-hint = · Alt+↑ ya / al final · Ctrl+T editar · Ctrl+Shift+T recuperar
 queue-modal-hint = · espera a que cierres el modal
 images-title = Adjuntos
 esc-remove-last = Esc quita último
@@ -1687,6 +1690,11 @@ help-key-ctrl-enter-detail = Envía el texto y las imágenes adjuntas como un me
 help-key-ctrl-shift-enter-title = Ctrl+Shift+Enter
 help-key-ctrl-shift-enter-summary = Redirigir: cancelar y reorientar la tarea actual.
 help-key-ctrl-shift-enter-detail = Cancela la generación actual e inyecta tu nuevo texto como un cambio de dirección explícito. Si el agente no está trabajando, se envía como un mensaje que sigue marcado como cambio de dirección. Requiere un terminal con protocolo de teclado Kitty; en el terminal integrado de VSCode puede no registrarse — usa entonces "!steer <texto>" como texto normal, que funciona siempre.
+
+help-key-alt-up-title = Alt+↑
+help-key-alt-up-summary = Cambiar un mensaje en cola entre «al final» y «ya».
+help-key-alt-up-detail =
+    Actúa sobre el primer mensaje tuyo que espera en la cola. Si iba «al final», pasa a «ya» y el agente lo lee en el siguiente hueco (cuando acabe la herramienta o la respuesta que esté escribiendo), sin cortar nada. Si aún no lo ha leído, la misma tecla lo devuelve a «al final», para que salga cuando el agente termine el turno. Las órdenes y los avisos de la app no cambian de tipo.
 
 help-key-bang-steer-title = !steer <texto>
 help-key-bang-steer-summary = Prefijo para redirigir la tarea actual del agente.

@@ -130,6 +130,52 @@ impl App {
         }
     }
 
+    /// Alt+↑: the topmost message the person wrote changes kind. «At the end»
+    /// jumps to «now» (read at the next safe step, with no interruption); a
+    /// «now» the model has not read yet goes back to the end of the turn.
+    ///
+    /// Orders and the app's own wakes are not theirs to move and stay where
+    /// they are. A message can only become «now» while an agent is there to
+    /// read it: without one, nothing changes and the caller says why.
+    pub(super) fn flip_queued_message_kind(&mut self) -> QueuedKindFlip {
+        // The way back needs nothing running: the reminder is still waiting in
+        // the box, and taking it out of there is the whole job.
+        if let Some(id) = self.command_queue().demote_first_user_message() {
+            self.withdraw_reminder(&id);
+            return QueuedKindFlip::Demoted;
+        }
+        // «Now» means the next safe step, which needs an agent to reach it.
+        let listening = self.active_session().is_some_and(|session| {
+            session
+                .agent_host_tx
+                .as_ref()
+                .is_some_and(|tx| !tx.is_closed())
+        });
+        if !listening {
+            return QueuedKindFlip::NobodyListening;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let Some((text, images)) = self.command_queue().promote_first_user_message(id.clone())
+        else {
+            return QueuedKindFlip::Nothing;
+        };
+        if let Some(session) = self.active_session_mut() {
+            // The box is this session's own, and the pictures travel with the
+            // words — the same entry Ctrl+Enter would have made.
+            session
+                .injection_box
+                .push(blazer_core::injection_box::PendingInjection {
+                    id,
+                    text,
+                    note: None,
+                    images,
+                    images_stored: false,
+                    locked: false,
+                });
+        }
+        QueuedKindFlip::Promoted
+    }
+
     /// The chips a message's pictures travel with, the same shape a turn's
     /// message carries.
     pub(super) fn chat_image_attachments(
@@ -827,6 +873,124 @@ mod reminder_dispatch_tests {
         assert!(!app.send_active_reminder("retry".into()));
         assert!(app.active_session().unwrap().messages.is_empty());
         assert_eq!(app.active_session().unwrap().pending_images.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod queue_kind_tests {
+    use super::*;
+
+    /// A session whose agent is there to read what the box hands it. The
+    /// receiver must outlive the call, or the channel reads as closed.
+    fn with_a_listening_agent(app: &mut App) -> tokio::sync::mpsc::UnboundedReceiver<HostMessage> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.active_session_mut().unwrap().agent_host_tx = Some(tx);
+        rx
+    }
+
+    fn queued_at_the_end(app: &mut App, text: &str, images: Vec<ImageAttachment>) {
+        app.command_queue().push(
+            QueuedCommand::UserTurn {
+                text: text.into(),
+                images,
+            },
+            CommandPriority::Normal,
+        );
+    }
+
+    /// Design of 2026-12-03 (B), decided by Javiju: Alt+↑ over a message left
+    /// «at the end» moves it to «ya» without the person writing it again, and
+    /// its pictures go with it.
+    #[test]
+    fn alt_up_moves_the_first_queued_message_to_now() {
+        let mut app = App::default();
+        let _rx = with_a_listening_agent(&mut app);
+        let image = ImageAttachment {
+            path: "/tmp/captura.png".into(),
+            mime_type: "image/png".into(),
+        };
+        queued_at_the_end(&mut app, "mira el log", vec![image.clone()]);
+
+        assert_eq!(app.flip_queued_message_kind(), QueuedKindFlip::Promoted);
+
+        match app.command_queue().peek() {
+            Some(QueuedCommand::Reminder { text, images, .. }) => {
+                assert_eq!(text, "mira el log");
+                assert_eq!(images, vec![image.clone()]);
+            }
+            other => panic!("expected a reminder at the head: {other:?}"),
+        }
+        let waiting = app.active_session().unwrap().injection_box.take_ready();
+        assert_eq!(waiting.len(), 1, "it waits in this session's box");
+        assert_eq!(waiting[0].text, "mira el log");
+        assert_eq!(waiting[0].images, vec![image]);
+        assert!(
+            app.active_session().unwrap().messages.is_empty(),
+            "nothing is in the chat until the model reads it"
+        );
+    }
+
+    /// The way back, with the same key: a «ya» the model has not read yet goes
+    /// back to the end of the turn and leaves the box.
+    #[test]
+    fn alt_up_takes_an_unread_now_back_to_the_end() {
+        let mut app = App::default();
+        let _rx = with_a_listening_agent(&mut app);
+        queued_at_the_end(&mut app, "mira el log", vec![]);
+        assert_eq!(app.flip_queued_message_kind(), QueuedKindFlip::Promoted);
+
+        assert_eq!(app.flip_queued_message_kind(), QueuedKindFlip::Demoted);
+
+        assert_eq!(
+            app.command_queue().peek(),
+            Some(QueuedCommand::UserTurn {
+                text: "mira el log".into(),
+                images: vec![],
+            })
+        );
+        assert!(
+            app.active_session().unwrap().injection_box.is_empty(),
+            "back at the end is not delivered"
+        );
+    }
+
+    /// An empty queue, an order or one of the app's own wakes: nothing to
+    /// change, and nothing said about it.
+    #[test]
+    fn alt_up_says_nothing_about_orders_or_an_empty_queue() {
+        let mut app = App::default();
+        let _rx = with_a_listening_agent(&mut app);
+        assert_eq!(app.flip_queued_message_kind(), QueuedKindFlip::Nothing);
+
+        app.command_queue().push(
+            QueuedCommand::SlashCommand("/compact".into()),
+            CommandPriority::High,
+        );
+        app.command_queue().push(
+            QueuedCommand::UserMessage("[wake] terminó".into()),
+            CommandPriority::Normal,
+        );
+        assert_eq!(app.flip_queued_message_kind(), QueuedKindFlip::Nothing);
+        assert_eq!(app.command_queue().len(), 2, "both keep waiting");
+    }
+
+    /// With no agent listening there is no next safe step to promise: the
+    /// message stays where it was, and the person is told.
+    #[test]
+    fn without_an_agent_to_read_it_a_message_cannot_jump_ahead() {
+        let mut app = App::default();
+        queued_at_the_end(&mut app, "mira el log", vec![]);
+
+        assert_eq!(
+            app.flip_queued_message_kind(),
+            QueuedKindFlip::NobodyListening
+        );
+
+        assert!(matches!(
+            app.command_queue().peek(),
+            Some(QueuedCommand::UserTurn { .. })
+        ));
+        assert!(app.active_session().unwrap().injection_box.is_empty());
     }
 }
 
