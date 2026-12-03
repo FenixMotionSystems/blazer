@@ -131,6 +131,16 @@ impl SyncModal {
         }
     }
 
+    /// Append pasted text to the "nuevo" slug name. A slug is one token, so
+    /// whatever line breaks or tabs came with the paste go; only meaningful
+    /// when "nuevo" is the selected target, like `type_char`.
+    pub fn paste_text(&mut self, text: &str) {
+        if self.target_index == usize::MAX {
+            self.new_slug_name
+                .push_str(&crate::tui::paste::paste_line(text));
+        }
+    }
+
     /// Backspace on the "nuevo" slug name. Only meaningful when
     /// `target_index == usize::MAX`.
     pub fn backspace(&mut self) {
@@ -723,6 +733,22 @@ impl super::App {
             return false;
         }
         modal.type_char(c);
+        true
+    }
+
+    /// Text pasted into the "nuevo" slug name field on the Target screen.
+    /// Returns true if consumed — mirrors `sync_modal_type_char`.
+    pub(super) fn sync_modal_paste_text(&mut self, text: &str) -> bool {
+        let Some(super::modals::AppModal::Sync(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.screen != SyncScreen::Target || modal.target_index != usize::MAX {
+            return false;
+        }
+        if crate::tui::paste::paste_line(text).is_empty() {
+            return false;
+        }
+        modal.paste_text(text);
         true
     }
 

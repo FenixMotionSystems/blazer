@@ -162,6 +162,25 @@ impl App {
         false
     }
 
+    /// Text pasted while /help is open: its filter, as one line. With an entry
+    /// open there is no filter on screen, so the paste is not the help's.
+    pub(super) fn help_paste_text(&mut self, text: &str) -> bool {
+        let text = crate::tui::paste::paste_line(text);
+        if text.is_empty() {
+            return false;
+        }
+        let lang = self.lang.clone();
+        let Some(crate::tui::modals::AppModal::Help(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if modal.detail_open {
+            return false;
+        }
+        modal.filter.push_str(&text);
+        Self::refilter_help(modal, |k| crate::tui::i18n::t_simple(&lang, k).to_string());
+        true
+    }
+
     pub(super) fn update_help_filter(&mut self, ch: Option<char>, backspace: bool) -> bool {
         let lang = self.lang.clone();
         if let Some(crate::tui::modals::AppModal::Help(m)) = self.modal.as_mut() {
