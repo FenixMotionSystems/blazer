@@ -625,6 +625,32 @@ impl App {
         true
     }
 
+    /// Text pasted while the agents list is open: the filter, as one line.
+    /// A paste is never the single-letter action keys — those are keys, and
+    /// nobody presses `d` by pasting a name.
+    pub(super) fn agents_list_paste_text(&mut self, text: &str) -> bool {
+        let Some(super::modals::AppModal::AgentsList(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let text = crate::tui::paste::paste_line(text);
+        if text.is_empty() {
+            return false;
+        }
+        modal.filter.push_str(&text);
+        modal.settle();
+        true
+    }
+
+    /// Text pasted into the focused field of the new-profile form.
+    pub(super) fn agent_new_paste_text(&mut self, text: &str) -> bool {
+        let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.paste_text(text);
+        modal.error = None;
+        true
+    }
+
     /// Backspace in the focused field. Returns true if consumed.
     pub(super) fn agent_new_backspace(&mut self) -> bool {
         let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() else {

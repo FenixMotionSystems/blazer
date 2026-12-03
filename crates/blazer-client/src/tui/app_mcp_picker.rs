@@ -182,6 +182,28 @@ impl App {
         }
     }
 
+    /// Text pasted while an MCP picker is open: its filter, as one line.
+    pub(super) fn mcp_picker_paste_text(&mut self, text: &str) -> bool {
+        let text = crate::tui::paste::paste_line(text);
+        if text.is_empty() {
+            return false;
+        }
+        match self.modal.as_mut() {
+            Some(AppModal::McpActionPicker(modal)) => {
+                modal.filter.push_str(&text);
+                Self::refilter_mcp_action_picker(modal);
+                show_first_match(&mut modal.selected, &mut modal.scroll);
+            }
+            Some(AppModal::McpRegistryPicker(modal)) => {
+                modal.filter.push_str(&text);
+                Self::refilter_mcp_registry_picker(modal);
+                show_first_match(&mut modal.selected, &mut modal.scroll);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(super) fn move_mcp_picker_selection(&mut self, delta: isize) -> bool {
         match self.modal.as_mut() {
             Some(AppModal::McpActionPicker(modal)) => {

@@ -161,6 +161,21 @@ impl App {
         true
     }
 
+    /// Text pasted while the theme picker is open: its filter, as one line.
+    pub(super) fn theme_picker_paste_text(&mut self, text: &str) -> bool {
+        let Some(AppModal::ThemePicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let text = crate::tui::paste::paste_line(text);
+        if text.is_empty() {
+            return false;
+        }
+        modal.filter.push_str(&text);
+        // The same re-filter a typed character runs, with no edit: it also
+        // re-previews the theme under the cursor.
+        self.update_theme_picker_filter(None, false)
+    }
+
     /// Enter: keep the previewed theme, persist it, close the modal.
     pub(super) fn confirm_theme_picker(&mut self) -> bool {
         if !matches!(self.modal, Some(AppModal::ThemePicker(_))) {

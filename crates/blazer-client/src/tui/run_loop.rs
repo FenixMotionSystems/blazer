@@ -1814,7 +1814,7 @@ where
                                     // (Windows Terminal, VS Code): Alt+V below is
                                     // the one that always arrives.
                                     let text = try_paste_from_clipboard().unwrap_or_default();
-                                    app.paste_text_key(&text);
+                                    app.paste_text(&text);
                                 }
                                 (KeyCode::Char('v' | 'V'), modifiers)
                                     if modifiers.contains(KeyModifiers::ALT) =>
@@ -3335,13 +3335,11 @@ where
                         }
                         Event::Paste(text) => {
                             if app.startup_complete {
-                                if app.generation_approval_paste(&text)
-                                    || app.key_entry_paste(&text)
-                                    || app.modal_text_paste(&text)
-                                {
-                                    continue;
-                                }
-                                app.paste_text_key(&text);
+                                // One table decides where a paste goes, modal
+                                // fields and filters included. A modal that no
+                                // handler names swallows it: the composer
+                                // behind the modal never takes it.
+                                app.paste_text(&text);
                             }
                         }
                         Event::Mouse(mouse) => match mouse.kind {

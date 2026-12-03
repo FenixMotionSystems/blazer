@@ -77,24 +77,67 @@ fn split_pasted_paths(text: &str) -> Vec<String> {
     tokens
 }
 
-impl App {
-    /// A paste that arrived as text, routed to wherever the keyboard is: the
-    /// provider API-key field, the custom-provider form, or the composer.
-    pub(super) fn paste_text_key(&mut self, text: &str) {
-        if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
-            if let Some(step) = modal.api_key_step.as_mut() {
-                step.input.insert_str(step.cursor, text);
-                step.cursor += text.len();
-                return;
-            }
+/// One line out of a paste, for a field that is one line.
+///
+/// Tabs and line breaks become a single space — a pasted table still reads as
+/// its words — and control characters go, because a field cannot show them and
+/// they would still travel with the message. Empty when nothing printable is
+/// left, which is what tells a field there is nothing to take.
+pub(super) fn paste_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if ch == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
         }
-        if matches!(self.modal, Some(AppModal::ProviderCustom(_))) {
-            self.provider_custom_paste_text(text);
+        out.push(ch);
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+impl App {
+    /// One paste, routed by one table.
+    ///
+    /// The keyboard has a single owner at a time: whatever modal is open owns
+    /// it, and the composer gets the paste only when no modal is. This used to
+    /// be a chain of two special cases — the provider API-key field and the
+    /// custom-provider form — and the composer, so a paste aimed at any other
+    /// modal (a filter, the profile form, the sync slug) was dropped without a
+    /// word (audit 03-12, #14).
+    ///
+    /// The empty-paste notice belongs to the composer alone: a paste a modal
+    /// took is not a paste that failed, and one a modal with no field swallowed
+    /// has nowhere else to go.
+    pub(super) fn paste_text(&mut self, text: &str) {
+        if self.modal_paste_text(text) || self.modal.is_some() {
             return;
         }
-        if self.modal.is_none() && self.paste_into_input_box(text) == PasteOutcome::Empty {
+        if self.paste_into_input_box(text) == PasteOutcome::Empty {
             self.raise_paste_hint();
         }
+    }
+
+    /// Every modal with a text field, and where its paste goes. Each one
+    /// answers for its own field and returns false when it is not the open
+    /// modal; `AppModal`'s order is kept only so the table reads like the enum.
+    fn modal_paste_text(&mut self, text: &str) -> bool {
+        self.model_picker_paste_text(text)
+            || self.effort_picker_paste_text(text)
+            || self.provider_picker_paste_text(text)
+            || self.provider_custom_paste_text(text)
+            || self.session_picker_paste_text(text)
+            || self.mcp_picker_paste_text(text)
+            || self.agents_list_paste_text(text)
+            || self.agent_new_paste_text(text)
+            || self.sync_modal_paste_text(text)
+            || self.help_paste_text(text)
+            || self.theme_picker_paste_text(text)
+            || self.key_entry_paste(text)
+            || self.generation_approval_paste(text)
+            || self.modal_text_paste(text)
     }
 
     /// The paste brought nothing at all. On Windows that is what a terminal
@@ -385,5 +428,131 @@ mod paste_tests {
         assert_eq!(split_pasted_paths("  'x y.png'  "), vec!["x y.png"]);
         assert_eq!(split_pasted_paths("--file=\"a b.png\""), vec!["--file=a b.png"]);
         assert!(split_pasted_paths("   \n\t ").is_empty());
+    }
+}
+
+/// Where one paste goes, modal by modal.
+///
+/// The chain this replaced knew exactly two modals — the provider API-key step
+/// and the custom-provider form — and the composer. A paste aimed at anything
+/// else (a filter, the profile form) was dropped in silence: the person saw the
+/// clipboard do nothing at all (audit 03-12, #14).
+#[cfg(test)]
+mod paste_routing_tests {
+    use super::*;
+    use crate::tui::app_tools::ToolsModal;
+
+    fn model_picker(models: &[&str]) -> AppModal {
+        AppModal::ModelPicker(ModelPickerModal {
+            title: String::new(),
+            subtitle: String::new(),
+            all_models: models.iter().map(|m| m.to_string()).collect(),
+            model_labels: vec![None; models.len()],
+            filtered_indices: (0..models.len()).collect(),
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            target: PickerTarget::Active,
+        })
+    }
+
+    #[test]
+    fn a_paste_with_the_model_picker_open_narrows_its_filter() {
+        let mut app = App::default();
+        app.modal = Some(model_picker(&["claude-sonnet-4", "gpt-5.1"]));
+
+        app.paste_text("gpt");
+
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("the paste closed the picker");
+        };
+        assert_eq!(modal.filter, "gpt");
+        assert_eq!(
+            modal.filtered_indices,
+            vec![1],
+            "the filter is re-run after the paste, not after the next key"
+        );
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "",
+            "the composer behind the modal took the paste"
+        );
+    }
+
+    #[test]
+    fn a_paste_with_the_profile_form_open_lands_in_the_focused_field() {
+        let mut app = App::default();
+        let mut form = AgentNewModal::new(Vec::new(), Vec::new(), Vec::new());
+        form.focused_field = AgentFormField::Description;
+        form.name = "sin tocar".into();
+        app.modal = Some(AppModal::AgentNew(form));
+
+        app.paste_text("revisa\nlos parches");
+
+        let Some(AppModal::AgentNew(form)) = app.modal.as_ref() else {
+            panic!("the paste closed the form");
+        };
+        assert_eq!(
+            form.description, "revisa los parches",
+            "a one-line field takes one line, and not the line break"
+        );
+        assert_eq!(form.name, "sin tocar", "the paste went to the wrong field");
+        assert_eq!(app.active_session().unwrap().input, "");
+    }
+
+    #[test]
+    fn a_paste_with_help_open_narrows_its_filter() {
+        let mut app = App::default();
+        app.modal = Some(AppModal::Help(HelpModal {
+            all: Vec::new(),
+            filtered_indices: Vec::new(),
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            detail_open: false,
+        }));
+
+        app.paste_text("copiar");
+
+        let Some(AppModal::Help(modal)) = app.modal.as_ref() else {
+            panic!("the paste closed help");
+        };
+        assert_eq!(modal.filter, "copiar");
+        assert_eq!(app.active_session().unwrap().input, "");
+    }
+
+    #[test]
+    fn a_paste_with_a_modal_that_has_no_field_never_reaches_the_composer() {
+        let mut app = App::default();
+        app.modal = Some(AppModal::Tools(ToolsModal { selected: 0 }));
+
+        app.paste_text("texto que nadie pidio");
+
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "",
+            "a modal without a field must swallow the paste, not leak it behind itself"
+        );
+        assert!(
+            app.toasts.is_empty(),
+            "the empty-paste notice is the composer's, not a modal's"
+        );
+    }
+
+    #[test]
+    fn a_paste_that_a_modal_takes_raises_no_empty_paste_notice() {
+        let mut app = App::default();
+        app.modal = Some(model_picker(&["gpt-5.1"]));
+
+        // An empty paste is what a terminal that keeps Ctrl+V leaves behind
+        // when the clipboard holds only an image.
+        app.paste_text("");
+
+        assert!(
+            app.toasts.is_empty(),
+            "the paste went to a modal: there is nothing to tell the composer about"
+        );
     }
 }
