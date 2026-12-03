@@ -1425,11 +1425,25 @@ impl App {
         // each caller — `/new` and friends stayed written in the box when one of
         // them forgot (reported 03-12). Pictures pasted beside the line go with
         // it: an order never sends them.
-        if let Some(session) = self.active_session_mut() {
-            session.input.clear();
-            session.input_cursor = 0;
-            session.pending_images.clear();
-            session.input_draft.clear();
+        //
+        // What the box holds is only taken when it was showing THIS order — the
+        // line itself, or the beginning of it that the menu completed. An order
+        // launched from `/help`, or from any other door that spells a command the
+        // person did not type, never came from the box and does not eat the draft
+        // being written in it.
+        let shown = self
+            .active_session()
+            .map(|session| session.input.trim().to_string())
+            .unwrap_or_default();
+        let from_the_box =
+            shown.is_empty() || cmd.starts_with(&shown) || shown.starts_with(cmd.trim());
+        if from_the_box {
+            if let Some(session) = self.active_session_mut() {
+                session.input.clear();
+                session.input_cursor = 0;
+                session.pending_images.clear();
+                session.input_draft.clear();
+            }
         }
         // The family spelling is normalised BEFORE routing: `/session compact`
         // has to wait for the turn like `/compact`, and the queue must hold

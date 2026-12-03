@@ -137,3 +137,22 @@ fn a_family_spelling_empties_the_composer_too() {
 
     assert_eq!(composer_dirt(&app, &key, "/session new"), None);
 }
+
+/// An order that did not come from the box — one launched from `/help`, or from
+/// any other door that runs a spelling the person did not type — does not take
+/// what was being written there with it: the box belongs to the draft, and the
+/// draft is not that order's.
+#[test]
+fn an_order_that_did_not_come_from_the_box_leaves_the_draft_alone() {
+    let _home = HomeGuard::new();
+    let mut app = app_with_composer_holding("una idea a medias");
+    let key = app.active_session_id.clone().unwrap();
+
+    app.execute_or_queue_command("/help".to_string());
+
+    let session = app.sessions.get(&key).expect("the session");
+    assert_eq!(
+        session.input, "una idea a medias",
+        "the draft was being written: the order never came from the box"
+    );
+}
