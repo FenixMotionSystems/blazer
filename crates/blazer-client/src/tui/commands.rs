@@ -390,20 +390,7 @@ impl App {
                         String::new()
                     }
                 };
-                if !msg.trim().is_empty() {
-                    if let Some(s) = self.active_session_mut() {
-                        s.messages.push(ChatMessage {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            role: MessageRole::System,
-                            content: msg,
-                            thinking: None,
-                            tools: vec![],
-                            attachments: vec![],
-                            kind: None,
-                            timestamp: chrono::Local::now().into(),
-                        });
-                    }
-                }
+                self.push_system_message(msg);
             }
             SyncCommand::Model => {
                 // The setter adds the next-turn note only when the model or
@@ -1345,18 +1332,10 @@ impl App {
                 {
                     msg.push_str(&next_turn_note(&self.lang, true));
                 }
-                if let Some(s) = self.active_session_mut() {
-                    s.messages.push(ChatMessage {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        role: MessageRole::System,
-                        content: msg,
-                        thinking: None,
-                        tools: vec![],
-                        attachments: vec![],
-                        kind: None,
-                        timestamp: chrono::Local::now().into(),
-                    });
-                }
+                // The shared door, so an order that only opened a picker
+                // leaves nothing behind: `/provider` alone pushed a «System»
+                // row with no text (03-12).
+                self.push_system_message(msg);
             }
             SyncCommand::Apiformat => {
                 let msg = match parts.get(1).copied() {
@@ -1394,18 +1373,7 @@ impl App {
                 // saved, instead of making the user type it again. The full
                 // story is in `server_command`.
                 let msg = self.server_command(&parts[1..]);
-                if let Some(s) = self.active_session_mut() {
-                    s.messages.push(ChatMessage {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        role: MessageRole::System,
-                        content: msg,
-                        thinking: None,
-                        tools: vec![],
-                        attachments: vec![],
-                        kind: None,
-                        timestamp: chrono::Local::now().into(),
-                    });
-                }
+                self.push_system_message(msg);
             }
             SyncCommand::Usage => {
                 let message = self.usage_report();
@@ -2593,6 +2561,48 @@ mod localized_command_texts {
             assert!(!es.starts_with("{missing"), "{key} missing in es");
             assert!(!en.starts_with("{missing"), "{key} missing in en");
             assert_ne!(es, en, "{key} is not translated");
+        }
+    }
+}
+
+#[cfg(test)]
+mod blank_notice_command_tests {
+    use super::*;
+    use crate::tui::i18n::lang_es;
+
+    /// 03-12: right after «Generación cancelada por el usuario» a «System» row
+    /// with nothing in it appeared. `/provider` with no argument only opens the
+    /// picker — no text to say — and it pushed that empty answer as a notice
+    /// anyway. `/mode` had the same shape and an `if` of its own instead of the
+    /// shared door.
+    #[test]
+    fn an_order_that_only_opens_a_picker_leaves_no_blank_system_row() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        for order in ["/provider", "/mode"] {
+            let mut app = App::default();
+            app.lang = lang_es();
+            app.connection_snapshot.mode = Some("direct".into());
+            app.connection_snapshot.provider = Some("custom".into());
+            app.connection_snapshot.model = Some("modelo".into());
+
+            app.handle_command(order);
+
+            let blank = app
+                .active_session()
+                .expect("the app starts with a session")
+                .messages
+                .iter()
+                .filter(|message| matches!(message.role, MessageRole::System))
+                .filter(|message| message.content.trim().is_empty())
+                .count();
+            assert_eq!(
+                blank, 0,
+                "{order} left a blank notice in the transcript"
+            );
+            assert!(
+                app.modal.is_some() || app.mode_menu_selected.is_some(),
+                "{order}: the picker is the answer; the row is not"
+            );
         }
     }
 }

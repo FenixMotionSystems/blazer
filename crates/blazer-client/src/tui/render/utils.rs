@@ -524,15 +524,21 @@ pub fn tool_row(tool: &ToolExecution) -> ToolRow {
 /// behind, say). Without this it would still take a "Blazer" header and a
 /// separator.
 pub fn message_draws_nothing(msg: &blazer_common::ChatMessage, show_thinking: bool) -> bool {
-    matches!(msg.role, blazer_common::MessageRole::Assistant)
-        && msg.content.trim().is_empty()
+    // Every role: a row with no text, no thinking, no tool card and no picture
+    // has nothing to draw, and drawing only its «System»/«You» header promises
+    // something that is not there. Seen as a «System» row with nothing under it
+    // right after «Generación cancelada por el usuario» (03-12). The guards on
+    // the way in cover the ones written from now on; this one covers a
+    // transcript that already carries one.
+    msg.content.trim().is_empty()
         && !(show_thinking
             && msg
                 .thinking
                 .as_deref()
                 .is_some_and(|t| !t.trim().is_empty()))
-        && !msg.tools.is_empty()
-        && msg.tools.iter().all(|t| tool_row(t) == ToolRow::Hidden)
+        && msg.attachments.is_empty()
+        && (msg.tools.is_empty()
+            || msg.tools.iter().all(|t| tool_row(t) == ToolRow::Hidden))
 }
 
 /// What a tool call will do, in one line, for the tool's row in the chat and
