@@ -4697,3 +4697,80 @@ fn main() { println!(\"hola\"); }
         );
     }
 }
+
+#[cfg(test)]
+mod blank_notice_paint_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn notice_label(app: &App) -> String {
+        let label = crate::tui::i18n::t_simple(&app.lang, "system-label").into_owned();
+        label
+            .split("{$timestamp}")
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+
+    fn paint(app: &mut App) -> String {
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn push_system(app: &mut App, content: &str) {
+        app.active_session_mut().unwrap().messages.push(ChatMessage {
+            id: format!("sys-{content}"),
+            role: MessageRole::System,
+            content: content.to_string(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        });
+    }
+
+    /// A notice with no text is not a notice: painting its «System» label
+    /// promises something that is not there. The transcript can still carry one
+    /// (a row written before the guards, a session copied from elsewhere), so
+    /// the last word is at the paint point.
+    #[test]
+    fn a_system_row_with_no_text_is_not_painted() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let label = notice_label(&app);
+        assert!(!label.is_empty(), "the label is what must not appear");
+
+        push_system(&mut app, "   ");
+        let screen = paint(&mut app);
+        assert!(
+            !screen.contains(&label),
+            "a blank notice painted its label: {screen}"
+        );
+    }
+
+    /// And the real notice next door still paints, label included: the rule is
+    /// about the empty one, not about notices.
+    #[test]
+    fn a_real_notice_still_paints_its_row() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let label = notice_label(&app);
+
+        push_system(&mut app, "Generación cancelada por el usuario.");
+        let screen = paint(&mut app);
+        assert!(screen.contains(&label), "{screen}");
+        assert!(screen.contains("Generación cancelada"), "{screen}");
+    }
+}
