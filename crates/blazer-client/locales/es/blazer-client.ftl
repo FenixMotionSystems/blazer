@@ -1579,6 +1579,8 @@ task-slot-title = Título
 task-slot-web-filter = Filtro web
 task-slot-vision = Visión
 task-slot-recap = Recap
+# El nombre de la fila de /review: el modelo que revisa el diff actual.
+task-slot-review = Revisión
 # El nombre de la fila del resumen que escriben /compact y el escalón automático.
 task-slot-compaction = Compactación
 task-slot-default = Por defecto

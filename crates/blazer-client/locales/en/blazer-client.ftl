@@ -1579,6 +1579,8 @@ task-slot-title = Title
 task-slot-web-filter = Web filter
 task-slot-vision = Vision
 task-slot-recap = Recap
+# The /models row for /review: the model that reads the current diff.
+task-slot-review = Review
 # The /models row for the summary `/compact` and the automatic rung write.
 task-slot-compaction = Compaction
 task-slot-default = Default

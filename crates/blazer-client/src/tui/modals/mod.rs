@@ -1158,6 +1158,7 @@ pub fn task_slot_key(slot: crate::tui::task_models::TaskSlot) -> &'static str {
         crate::tui::task_models::TaskSlot::WebFilter => "task-slot-web-filter",
         crate::tui::task_models::TaskSlot::Vision => "task-slot-vision",
         crate::tui::task_models::TaskSlot::Recap => "task-slot-recap",
+        crate::tui::task_models::TaskSlot::Review => "task-slot-review",
         crate::tui::task_models::TaskSlot::Compaction => "task-slot-compaction",
         crate::tui::task_models::TaskSlot::Decision => "task-slot-decision",
         crate::tui::task_models::TaskSlot::Default => "task-slot-default",
