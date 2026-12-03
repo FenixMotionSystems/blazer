@@ -42,15 +42,21 @@ impl App {
     /// every answer of a ChatGPT session ended up saved as
     /// `"provider":"local"` (03-12), which then told the next resume that the
     /// session belonged to a model that does not serve it.
+    ///
+    /// Direct mode answers the same way for the same reason: `/provider` there
+    /// is a property of the conversation (`set_direct_session_provider`), so a
+    /// session on ChatGPT with `[connection]` on DeepSeek signed its rows and
+    /// its ledger line with `deepseek`. The global provider is only what a
+    /// session with none of its own inherits.
     pub(super) fn turn_provider_id(&self) -> Option<String> {
         if self.resolved_connection_mode_snapshot() == "server" {
             // The session's own provider, completed with the server's only when
             // the session has none: the same rule the turn's request follows.
             Some(self.session_server_provider_id()).filter(|id| !id.trim().is_empty())
         } else {
-            self.connection_snapshot
-                .provider
-                .clone()
+            let (_, session_provider) = self.session_model_pair();
+            session_provider
+                .or_else(|| self.connection_snapshot.provider.clone())
                 .filter(|id| !id.trim().is_empty())
         }
     }
@@ -472,6 +478,33 @@ mod pair_tests {
             .expect("the session takes the empty pair");
 
         assert_eq!(app.turn_provider_id().as_deref(), Some("local"));
+    }
+
+    /// En modo directo `/provider` también es de la sesión: una conversación en
+    /// ChatGPT con `[connection]` en DeepSeek firmaba sus filas del transcript y
+    /// su asiento del libro con `deepseek`.
+    #[test]
+    fn a_direct_session_signs_with_its_own_provider() {
+        use crate::tui::App;
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("deepseek".into());
+        app.connection_snapshot.model = Some("deepseek-v4.1-flash".into());
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
+            .expect("the session takes the pair");
+
+        assert_eq!(
+            app.turn_provider_id().as_deref(),
+            Some("chatgpt"),
+            "the session's provider, not the installation's"
+        );
+
+        // Y una sesión sin proveedor propio hereda el global, que es el único
+        // dato que hay.
+        let mut inherited = App::default();
+        inherited.connection_snapshot.mode = Some("direct".into());
+        inherited.connection_snapshot.provider = Some("deepseek".into());
+        assert_eq!(inherited.turn_provider_id().as_deref(), Some("deepseek"));
     }
 
     /// El servidor de la 03-12: local con inkling, ChatGPT con gpt-6.2-sol.
