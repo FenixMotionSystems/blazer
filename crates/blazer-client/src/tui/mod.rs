@@ -798,7 +798,6 @@ pub struct App {
     /// instead of posting the same request again.
     remote_take_inflight: std::collections::HashSet<String>,
     /// The "no recap model configured" notice is shown once per run.
-    recap_model_notice_shown: bool,
     /// `/probe`: a probe is running / where it leaves its findings.
     probe_busy: bool,
     /// When the periodic price read next looks at the providers (direct mode).
@@ -1086,7 +1085,6 @@ impl Default for App {
             recap_inbox: std::sync::Arc::default(),
             remote_take_inbox: std::sync::Arc::default(),
             remote_take_inflight: std::collections::HashSet::new(),
-            recap_model_notice_shown: false,
             probe_busy: false,
             price_refresh_next: None,
             price_notice_inbox: std::sync::Arc::default(),

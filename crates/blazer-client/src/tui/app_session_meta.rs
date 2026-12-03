@@ -823,15 +823,10 @@ mod tests {
         );
     }
 
-    /// With no Title model, the title goes to the session's own model even on
-    /// an aggregator: the person chose that model, nothing is picked for them.
-    /// The recap's aggregator refusal does not apply to titles.
+    /// With no Title model, the title goes to the session's own model: the
+    /// person chose that model, nothing is picked for them.
     #[test]
-    fn with_no_title_model_the_title_uses_the_active_model_on_an_aggregator() {
-        assert!(super::super::app_recap::looks_like_aggregator(
-            "https://opencode.ai/zen/go/v1",
-            &[]
-        ));
+    fn with_no_title_model_the_title_uses_the_sessions_own_model() {
         assert_eq!(title_model_choice(false), TitleModel::Active);
     }
 
