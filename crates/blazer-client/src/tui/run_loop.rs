@@ -1204,6 +1204,15 @@ where
         if app.poll_selector_inbox() {
             needs_redraw = true;
         }
+        // Answers to questions a turn asked the server off the drawing thread:
+        // the tool mode of a provider a child agent may be pinned to, and who
+        // is queued for a llama-server slot.
+        if app.poll_server_tool_modes() {
+            needs_redraw = true;
+        }
+        if app.poll_server_slot_queue() {
+            needs_redraw = true;
+        }
         if app.tick_price_refresh() {
             needs_redraw = true;
         }
@@ -1229,9 +1238,7 @@ where
             && last_slot_queue_refresh.elapsed() >= Duration::from_secs(3)
         {
             last_slot_queue_refresh = Instant::now();
-            if app.refresh_server_slot_queue() {
-                needs_redraw = true;
-            }
+            app.refresh_server_slot_queue();
         }
 
         // Periodically retry backend state when disconnected (fixes 16k default context).
