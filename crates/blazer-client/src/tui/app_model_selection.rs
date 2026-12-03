@@ -154,15 +154,21 @@ impl App {
     /// strings when unknown fall back to the generic OpenAI-compatible entry.
     pub(super) fn active_provider_and_model(&self) -> (String, String) {
         if self.resolved_connection_mode_snapshot() == "server" {
-            self.server_backend_state
-                .as_ref()
-                .map(|s| {
-                    (
-                        s.active_provider_id.clone(),
-                        s.active_model.clone().unwrap_or_default(),
-                    )
+            // The session's own pair first: the bar, `/effort` and the pickers
+            // all speak about THIS conversation. Reading the server's active
+            // provider instead (03-12) left a session on «ChatGPT
+            // (suscripción)» showing the server's `$0.00+`: the subscription
+            // never reached the branch that draws its windows.
+            let (model, provider) = self.session_model_pair();
+            let provider = provider.unwrap_or_else(|| self.session_server_provider_id());
+            let model = model
+                .or_else(|| {
+                    self.server_backend_state
+                        .as_ref()
+                        .and_then(|s| s.active_model.clone())
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (provider, model)
         } else {
             (
                 self.connection_snapshot

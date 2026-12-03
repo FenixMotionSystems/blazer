@@ -1080,6 +1080,94 @@ mod narrow_header_tests {
         assert!(!screen.contains("suscripción"), "{screen}");
     }
 
+    /// 03-12, en modo servidor: la sesión estaba en «ChatGPT (suscripción)» y
+    /// la barra seguía enseñando `$0.00+`. El proveedor que la barra miraba era
+    /// el **del servidor** (local), no el de la sesión, así que la suscripción
+    /// nunca llegaba a la rama que pinta ventanas.
+    #[test]
+    fn a_session_on_a_subscription_never_shows_the_servers_price() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:1".into());
+        // El servidor, por su cuenta, está en un modelo local.
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [
+                    {
+                        "id": "local",
+                        "label": "Local",
+                        "provider": "openai",
+                        "baseUrl": "http://local",
+                        "activeModel": "inkling-2-mini",
+                        "models": ["inkling-2-mini"],
+                        "contextSize": 350000
+                    },
+                    {
+                        "id": "chatgpt",
+                        "label": "ChatGPT (suscripción)",
+                        "provider": "openai",
+                        "baseUrl": "https://chatgpt.com/backend-api/codex",
+                        "activeModel": "gpt-6.2-sol",
+                        "models": ["gpt-6.2-sol"],
+                        "contextSize": 400000
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+        // Y esta sesión va por la suscripción, que es lo que la barra tiene que
+        // contar: sus ventanas.
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
+            .expect("the session takes the pair");
+        app.set_session_spend_for_tests(SessionSpend {
+            usd: 0.0,
+            calls: 3,
+            unpriced: 3,
+            ..Default::default()
+        });
+        app.project_label = "~/proyectos/blazer".to_string();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &Theme::default()))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!screen.contains("$0.00"), "no price on a plan: {screen}");
+        assert!(screen.contains("suscripción"), "{screen}");
+
+        // Y un 429 con la ventana llena la pinta: la cuenta la dice el servidor
+        // en la misma respuesta que la rechaza.
+        app.usage_windows = vec![blazer_common::usage::UsageWindow {
+            label: "5h".to_string(),
+            used_percent: 100.0,
+            window_minutes: 300,
+            resets_at_unix: None,
+        }];
+        let mut terminal = Terminal::new(TestBackend::new(120, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &Theme::default()))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!screen.contains("$0.00"), "{screen}");
+        assert!(screen.contains("5h 0%"), "a hundred spent, nothing left: {screen}");
+    }
+
     /// A metered provider keeps its price: two instruments, two currencies.
     #[test]
     fn a_metered_provider_still_shows_its_price() {
