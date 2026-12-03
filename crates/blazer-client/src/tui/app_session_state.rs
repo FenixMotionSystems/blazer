@@ -1395,7 +1395,31 @@ impl App {
         self.save_history();
     }
 
+    /// Esc on the slash menu: close it and keep the line.
+    ///
+    /// The line is what Esc used to throw away, arguments included
+    /// (`/model effort` vanished with one press). Closing is remembered
+    /// against the exact text, so the redraw does not reopen the menu a
+    /// moment later, and typing anything at all asks for suggestions again.
+    pub(super) fn close_command_menu(&mut self) {
+        self.command_menu_selected = None;
+        self.command_menu_dismissed = self.active_session().map(|s| s.input.clone());
+    }
+
     pub(super) fn refresh_command_menu(&mut self) {
+        let current_input = self
+            .active_session()
+            .map(|s| s.input.clone())
+            .unwrap_or_default();
+        // A dismissal belongs to the text it was made on. Anything typed
+        // since then is a new question for the menu.
+        if self.command_menu_dismissed.as_deref() != Some(current_input.as_str()) {
+            self.command_menu_dismissed = None;
+        }
+        if self.command_menu_dismissed.is_some() {
+            self.command_menu_selected = None;
+            return;
+        }
         let menu_open = self.active_session().is_some_and(|s| {
             slash_menu_query(&s.input).is_some()
                 || crate::tui::command_families::family_being_typed(&s.input).is_some()

@@ -611,6 +611,11 @@ pub struct App {
 
     // Command menu (open with /, selected index)
     command_menu_selected: Option<usize>,
+    /// The line Esc closed the slash menu with. While the input still reads
+    /// exactly like this, the menu stays closed: `refresh_command_menu` runs
+    /// on every edit and would otherwise reopen it at once, which is what made
+    /// «Esc closes the menu» impossible without wiping the text.
+    command_menu_dismissed: Option<String>,
 
     // @ mentions popup
     mention_popup_selected: Option<usize>,
@@ -1012,6 +1017,7 @@ impl Default for App {
             task_picker_row: None,
             task_picker_provider: None,
             command_menu_selected: None,
+            command_menu_dismissed: None,
             mention_popup_selected: None,
             file_index: vec![],
             file_index_root: None,

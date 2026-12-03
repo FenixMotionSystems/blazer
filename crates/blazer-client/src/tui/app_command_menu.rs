@@ -243,6 +243,45 @@ mod family_menu_tests {
         assert_eq!(app.command_menu_selected, Some(0), "the subcommands are offered");
     }
 
+    /// 03-12: Esc with the slash menu open wiped the whole line, arguments
+    /// included — «/model effort» was gone with one press. Esc closes the menu;
+    /// what is written stays, and the menu stays closed until the text changes
+    /// (typing again is asking for suggestions again).
+    #[test]
+    fn escape_closes_the_menu_and_keeps_the_line() {
+        let mut app = App::default();
+        app.active_session_mut().unwrap().input = "/model effort".to_string();
+        app.active_session_mut().unwrap().input_cursor = "/model effort".len();
+        app.refresh_command_menu();
+        assert!(
+            app.command_menu_selected.is_some(),
+            "the menu is open over the line"
+        );
+
+        app.close_command_menu();
+
+        assert_eq!(app.command_menu_selected, None, "the menu is closed");
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "/model effort",
+            "Esc must keep the line, arguments included"
+        );
+        assert_eq!(app.active_session().unwrap().input_cursor, 13);
+
+        app.refresh_command_menu();
+        assert_eq!(
+            app.command_menu_selected, None,
+            "and it stays closed while the text is the same"
+        );
+
+        app.active_session_mut().unwrap().input = "/model effor".to_string();
+        app.refresh_command_menu();
+        assert!(
+            app.command_menu_selected.is_some(),
+            "typing again asks for suggestions again"
+        );
+    }
+
     /// Outside a family nothing changes: `/ne` still completes to `/new`.
     #[test]
     fn the_menu_still_filters_rows_by_prefix() {
