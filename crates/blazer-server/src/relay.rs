@@ -498,10 +498,15 @@ pub async fn relay_chat_completions(
     .await
     {
         Ok(resolved) => resolved,
+        // A request that named no route is the CALLER's mistake, not a broken
+        // backend: it gets 400 and a sentence saying what is missing.
+        Err(error) if error.names_a_missing_pair => {
+            return (StatusCode::BAD_REQUEST, error.message).into_response()
+        }
         Err(error) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("backend unavailable: {error}"),
+                format!("backend unavailable: {}", error.message),
             )
                 .into_response();
         }
@@ -625,11 +630,37 @@ pub async fn relay_chat_completions(
         })
 }
 
+/// What the relay says when a request names no route at all.
+///
+/// Two languages in one string, like the rest of what the server writes to a
+/// screen: the TUI shows the relay's own words, and this sentence is the whole
+/// answer to "why did this not run".
+pub(crate) const NO_PAIR_NOTICE: &str = "la petición no nombra proveedor ni modelo: este servidor es un relay y no elige por ti. Manda el proveedor y el modelo de la sesión. / the request names neither a provider nor a model: this server is a relay and does not choose for you. Send the session's provider and model.";
+
+/// Why a relay request could not be routed, and whose fault that is.
+struct RelayResolveError {
+    message: String,
+    /// The caller named something that does not exist — or named nothing at
+    /// all — so the answer is a 400 and a sentence, not a 500.
+    names_a_missing_pair: bool,
+}
+
+impl RelayResolveError {
+    fn no_pair() -> Self {
+        Self {
+            message: NO_PAIR_NOTICE.to_string(),
+            names_a_missing_pair: true,
+        }
+    }
+}
+
 /// Resolve the upstream client for a relay request. `provider_id` and `model`
 /// are taken as the pair they are: an explicit provider wins, a bare model is
 /// resolved against the providers' lists, and a named pair that does not
-/// resolve is an error. Only a request that names neither falls back to the
-/// active provider.
+/// resolve is an error. A request that names NEITHER is an error too: falling
+/// back to the active provider made the server pick whatever the last session
+/// left behind (03-12: turns and titles answered by the local model while the
+/// caller's bar said `gpt-6.2-sol`).
 ///
 /// Also returns the resolved provider's lowered TOML `request_options`, so
 /// the caller can lay them UNDER the request's explicit params (precedence:
@@ -795,7 +826,9 @@ fn parent_session(request: &OpenAiChatRequest) -> Option<String> {
 /// provider, and treating `Some("")` as a route would send the request to the
 /// provider called "" — or, worse, quietly to the active one.
 fn names_a_pair(provider_id: Option<&str>, model: Option<&str>) -> bool {
-    let named = |value: Option<&str>| value.map(str::trim).filter(|v| !v.is_empty());
+    let named = |value: Option<&str>| -> Option<&str> {
+        value.map(str::trim).filter(|v| !v.is_empty())
+    };
     named(provider_id).is_some() || named(model).is_some()
 }
 
