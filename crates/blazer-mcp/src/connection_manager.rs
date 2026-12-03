@@ -117,6 +117,13 @@ struct Inner {
     /// Held only for quick reads and writes, never across an await, so a query
     /// always gets the truth instead of guessing because the lock was busy.
     servers: Mutex<HashMap<String, ServerState>>,
+    /// Whether a connector that lives on the network may be called at all.
+    ///
+    /// A server with its outbound switch off is closed: nothing of it goes out
+    /// (decided 03-12, question 11). The connectors never went through that
+    /// switch. A TUI's own manager never turns this off — it is not a server,
+    /// and the connectors of the person's machine are theirs.
+    outbound_allowed: std::sync::atomic::AtomicBool,
     recoveries: Mutex<HashMap<String, JoinHandle<()>>>,
     events: broadcast::Sender<McpEvent>,
     limits: McpLimits,
@@ -127,6 +134,15 @@ struct Inner {
     /// Where those yeses are kept. `None` is the person's own file; a test
     /// points it somewhere of its own.
     acceptance_path: Mutex<Option<std::path::PathBuf>>,
+}
+
+/// Whether this server reaches out over the network: it has a URL, or it says
+/// `http`/`sse`. A `stdio` server runs on this machine and reaches nothing by
+/// itself, which is the distinction the backend's closed mode turns on
+/// (decided 03-12).
+pub fn config_reaches_outside(config: &McpServerConfig) -> bool {
+    config.url.as_deref().is_some_and(|url| !url.trim().is_empty())
+        || matches!(config.server_type.as_str(), "http" | "sse")
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -466,6 +482,7 @@ impl McpConnectionManager {
                         .unwrap_or_default(),
                 ),
                 acceptance_path: Mutex::new(None),
+                outbound_allowed: std::sync::atomic::AtomicBool::new(true),
             }),
         }
     }
@@ -778,6 +795,27 @@ impl McpConnectionManager {
             .and_then(|server| server.client.clone())
     }
 
+    /// Whether this manager may call connectors that live on the network.
+    ///
+    /// A backend with `allow_outbound_api = false` is closed and sets this to
+    /// `false` on its own managers; everything else leaves it alone. It is not
+    /// a per-connector setting: it is the backend's, applied here because this
+    /// is the one door every surface calls a connector through — the web chat,
+    /// a coder job and a TUI in server mode (lote 46).
+    pub fn set_outbound_allowed(&self, allowed: bool) {
+        self.inner
+            .outbound_allowed
+            .store(allowed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the named connector reaches out over the network, or `None`
+    /// when this manager has no server by that name.
+    pub fn reaches_outside(&self, name: &str) -> Option<bool> {
+        lock(&self.inner.servers)
+            .get(name)
+            .map(|server| config_reaches_outside(&server.config))
+    }
+
     fn not_available(&self, name: &str) -> anyhow::Error {
         match self.server_status(name) {
             None => {
@@ -809,6 +847,19 @@ impl McpToolExecutor for McpConnectionManager {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> anyhow::Result<String> {
+        // A closed backend does not reach a connector that lives on the
+        // network; one that runs on this machine is inside the fence already
+        // (decided 03-12, question 11).
+        if self.reaches_outside(server_name) == Some(true)
+            && !self
+                .inner
+                .outbound_allowed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(anyhow::anyhow!(
+                "Connector '{server_name}' is reached over the network and this backend is closed (backend.allow_outbound_api is false): nothing of it goes out. A connector that runs on this machine (stdio) still works."
+            ));
+        }
         let Some(client) = self.client(server_name) else {
             return Err(self.not_available(server_name));
         };
@@ -995,6 +1046,83 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    // Decision of 03-12: the backend's closed mode (allow_outbound_api off)
+    // has to reach the connectors too, so the server has to know which of them
+    // leave this machine and which do not.
+    #[test]
+    fn a_server_says_whether_it_reaches_outside() {
+        let mut configs = make_configs(&["local"]);
+        let remote = McpServerConfig {
+            name: "remoto".to_string(),
+            command: None,
+            url: Some("https://mcp.example/sse".to_string()),
+            server_type: "http".to_string(),
+            ..configs.get("local").cloned().unwrap()
+        };
+        configs.insert("remoto".to_string(), remote);
+        // `sse` is the name older configs carry for the same remote server.
+        let older = McpServerConfig {
+            name: "viejo".to_string(),
+            command: None,
+            url: Some("https://mcp.example/sse".to_string()),
+            server_type: "sse".to_string(),
+            ..configs.get("local").cloned().unwrap()
+        };
+        configs.insert("viejo".to_string(), older);
+        let mgr = McpConnectionManager::new(configs);
+
+        assert_eq!(mgr.reaches_outside("local"), Some(false), "stdio stays here");
+        assert_eq!(mgr.reaches_outside("remoto"), Some(true));
+        assert_eq!(mgr.reaches_outside("viejo"), Some(true));
+        assert_eq!(mgr.reaches_outside("nadie"), None, "an unknown name is not a connector");
+    }
+
+    // Decision of 03-12, question 11: the backend's closed mode is the
+    // manager's too. It refuses before it even looks for a connection, because
+    // the point is not to try.
+    #[tokio::test]
+    async fn a_closed_manager_does_not_call_a_remote_connector() {
+        let mut configs = make_configs(&["local"]);
+        configs.insert(
+            "remoto".to_string(),
+            McpServerConfig {
+                name: "remoto".to_string(),
+                command: None,
+                url: Some("https://mcp.example/mcp".to_string()),
+                server_type: "http".to_string(),
+                ..configs.get("local").cloned().unwrap()
+            },
+        );
+        let mgr = McpConnectionManager::new(configs);
+        mgr.set_outbound_allowed(false);
+
+        let refused = mgr
+            .call_mcp_tool("remoto", "leer", serde_json::json!({}))
+            .await
+            .expect_err("a closed backend does not reach a remote connector")
+            .to_string();
+        assert!(refused.contains("allow_outbound_api"), "{refused}");
+        assert!(refused.contains("stdio"), "it says what still works: {refused}");
+
+        // The local one is not refused for being closed: it fails because it
+        // was never connected, which is a different sentence.
+        let local = mgr
+            .call_mcp_tool("local", "leer", serde_json::json!({}))
+            .await
+            .expect_err("it was never connected")
+            .to_string();
+        assert!(!local.contains("allow_outbound_api"), "{local}");
+
+        // And an open manager does try the remote one.
+        mgr.set_outbound_allowed(true);
+        let open = mgr
+            .call_mcp_tool("remoto", "leer", serde_json::json!({}))
+            .await
+            .expect_err("it was never connected")
+            .to_string();
+        assert!(!open.contains("allow_outbound_api"), "{open}");
     }
 
     #[test]

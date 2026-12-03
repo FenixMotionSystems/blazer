@@ -1449,6 +1449,17 @@ async fn mcp_call_to_a_connector_of_ours(
             "'{server_name}' is not one of this server's connectors (it has: {configured})."
         ));
     }
+    // Closed mode reaches the connectors too (decided 03-12, question 11): a
+    // backend that may not go out does not call one that lives on the network.
+    // A stdio connector runs in this machine's own process and reaches nothing
+    // by itself, so it stays. Unknown names fall on the refusing side.
+    if let Some(refusal) = crate::mcp_handlers::outbound_refusal(
+        state.config.backend.allow_outbound_api,
+        &server_name,
+        manager.reaches_outside(&server_name).unwrap_or(true),
+    ) {
+        return refused(refusal);
+    }
     match manager
         .call_mcp_tool(&server_name, &tool_name, arguments)
         .await
@@ -2196,6 +2207,25 @@ const OCR_USER_PROMPT: &str = "Transcribe all text in this image exactly as it a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gate has to be in the one path the server calls a connector by: a
+    /// source check, like the others that pin wiring with no cheap seam. The
+    /// rule it applies is `outbound_refusal`, tested on its own next door.
+    #[test]
+    fn the_closed_mode_is_checked_before_a_connector_is_called() {
+        let source = include_str!("ocr_handlers.rs");
+        let start = source
+            .find("async fn mcp_call_to_a_connector_of_ours")
+            .expect("the connector path is in this file");
+        let body = &source[start..];
+        let call = body
+            .find("call_mcp_tool(")
+            .expect("the path calls the connector");
+        let gate = body
+            .find("outbound_refusal(")
+            .expect("closed mode is not checked in the connector path");
+        assert!(gate < call, "the gate has to come before the call");
+    }
 
     #[test]
     fn render_command_paths_are_workspace_root_relative() {

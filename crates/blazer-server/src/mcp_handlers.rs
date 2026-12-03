@@ -130,12 +130,18 @@ pub(crate) fn build_pending_mcp_server_view(name: &str, server_type: &str) -> Mc
 pub(crate) async fn active_mcp_manager(
     state: &AppState,
 ) -> Option<Arc<blazer_mcp::McpConnectionManager>> {
-    state
+    let manager = state
         .mcp_manager
         .read()
         .await
         .clone()
-        .filter(|manager| !manager.server_names().is_empty())
+        .filter(|manager| !manager.server_names().is_empty());
+    if let Some(manager) = &manager {
+        // Said on every read, so a config edited while the server runs cannot
+        // leave the switch behind (03-12).
+        manager.set_outbound_allowed(state.config.backend.allow_outbound_api);
+    }
+    manager
 }
 
 /// Applies the config on disk to the one manager. Agents keep the manager they
@@ -157,7 +163,50 @@ pub(crate) async fn reload_mcp_manager_from_disk(
         }
     };
     manager.reconfigure(configs).await;
+    // The backend's closed mode is the manager's too (03-12): this manager is
+    // the server's, so nothing it calls goes out when the switch is off.
+    manager.set_outbound_allowed(state.config.backend.allow_outbound_api);
     Ok((!manager.server_names().is_empty()).then_some(manager))
+}
+
+/// What a closed backend answers when it is asked to call a connector that
+/// lives on the network, or `None` when the call may go ahead.
+///
+/// `backend.allow_outbound_api = false` already stops every server-side tool
+/// that reaches the internet. The connectors never went through it — not from
+/// the web, not from a coder job, not from a TUI in server mode (lote 46) — so
+/// a closed server could still talk to Linear (decided 03-12, question 11).
+///
+/// Only the remote ones: a connector on stdio runs here, in this machine's own
+/// process, and reaches nothing by itself. Refusing it would be closing a door
+/// that has no street behind it.
+pub(crate) fn outbound_refusal(
+    allow_outbound_api: bool,
+    server: &str,
+    reaches_outside: bool,
+) -> Option<String> {
+    if allow_outbound_api || !reaches_outside {
+        return None;
+    }
+    Some(format!(
+        "Connector '{server}' is reached over the network and backend.allow_outbound_api is false: this backend is closed and nothing of it goes out. A connector that runs on this machine (stdio) still works; the switch is in the server's own configuration file."
+    ))
+}
+
+/// Whether this backend may use any connector at all: with the outbound switch
+/// off, only the ones that run on this machine are left (03-12). `None` is a
+/// server with no manager, which has nothing to offer either way.
+pub(crate) fn connectors_this_backend_may_use(
+    allow_outbound_api: bool,
+    manager: Option<&blazer_mcp::McpConnectionManager>,
+) -> bool {
+    let Some(manager) = manager else {
+        return false;
+    };
+    manager
+        .server_names()
+        .iter()
+        .any(|name| allow_outbound_api || manager.reaches_outside(name) == Some(false))
 }
 
 pub(crate) fn mcp_config_path_string() -> Option<String> {
@@ -1403,5 +1452,63 @@ mod oauth_tests {
         // panicking on a callback nobody can answer.
         let (status, _) = body_of(answer_oauth_callback(None, &query).await).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    // Decision of 03-12, question 11: closed means closed for the connectors
+    // too, and only for the ones that go out.
+    #[test]
+    fn a_closed_backend_refuses_a_remote_connector_and_lets_a_local_one_be() {
+        let refused = outbound_refusal(false, "linear", true)
+            .expect("a closed backend does not reach a remote connector");
+        assert!(refused.contains("linear"), "{refused}");
+        assert!(refused.contains("allow_outbound_api"), "{refused}");
+        assert!(
+            refused.contains("stdio"),
+            "it says what still works: {refused}"
+        );
+
+        // A connector on this machine reaches nothing by itself.
+        assert_eq!(outbound_refusal(false, "local", false), None);
+        // And an open backend may reach both.
+        assert_eq!(outbound_refusal(true, "linear", true), None);
+    }
+
+    #[test]
+    fn a_closed_backend_offers_no_connector_when_every_one_of_them_goes_out() {
+        use blazer_mcp::{McpConnectionManager, McpServerConfig};
+        use std::collections::HashMap;
+
+        let base = |name: &str, server_type: &str| McpServerConfig {
+            name: name.to_string(),
+            server_type: server_type.to_string(),
+            url: None,
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            bearer_token_env: None,
+            tool_timeout_secs: None,
+            trust_read_only_hints: false,
+            oauth: None,
+        };
+        let remote = McpServerConfig {
+            url: Some("https://mcp.linear.app/sse".to_string()),
+            ..base("linear", "http")
+        };
+        let local = McpServerConfig {
+            command: Some("echo".to_string()),
+            ..base("local", "stdio")
+        };
+        let mut configs = HashMap::new();
+        configs.insert(remote.name.clone(), remote);
+        let only_remote = McpConnectionManager::new(configs);
+        configs = HashMap::new();
+        configs.insert(local.name.clone(), local);
+        let only_local = McpConnectionManager::new(configs);
+
+        assert!(!connectors_this_backend_may_use(false, Some(&only_remote)));
+        assert!(connectors_this_backend_may_use(false, Some(&only_local)));
+        assert!(connectors_this_backend_may_use(true, Some(&only_remote)));
+        assert!(!connectors_this_backend_may_use(true, None));
     }
 }
