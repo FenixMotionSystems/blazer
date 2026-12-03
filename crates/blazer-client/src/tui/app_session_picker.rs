@@ -971,8 +971,7 @@ mod rename_tests {
         }
     }
 
-    fn app_with_picker(rows: &[(&str, &str)]) -> App {
-        let mut app = App::default();
+    fn picker(app: &mut App, rows: &[(&str, &str)]) {
         let entries: Vec<_> = rows.iter().map(|(id, title)| entry(id, title)).collect();
         app.modal = Some(AppModal::SessionPicker(SessionPickerModal {
             title: String::new(),
@@ -987,6 +986,11 @@ mod rename_tests {
             held_elsewhere: Default::default(),
             renaming: None,
         }));
+    }
+
+    fn app_with_picker(rows: &[(&str, &str)]) -> App {
+        let mut app = App::default();
+        picker(&mut app, rows);
         app
     }
 
@@ -1188,6 +1192,121 @@ mod rename_tests {
             Some("Renombrada"),
             "the panel's header reads the session title, so it follows at once"
         );
+    }
+
+    /// The session on screen is renamed from the picker like any other row:
+    /// Ctrl+R on it, Enter, and the conversation being read carries the new
+    /// title. `/rename` is gone, so this is the way to rename the one you are
+    /// in (03-12).
+    #[test]
+    fn the_session_on_screen_is_renamed_from_the_picker() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_picker(&[("s1", "viejo")]);
+        let mut state = TuiSessionState::new("s1".into());
+        state.session = Some(entry("s1", "viejo"));
+        app.sessions.insert("s1".into(), state);
+        app.active_session_id = Some("s1".into());
+
+        assert!(app.session_picker_start_rename().is_none());
+        match app.modal.as_mut() {
+            Some(AppModal::SessionPicker(modal)) => modal.renaming = Some(SessionRename {
+                session_id: "s1".into(),
+                input: "La de ahora".into(),
+            }),
+            _ => unreachable!(),
+        }
+
+        let (kind, message) = app
+            .session_picker_confirm_rename_in(sessions.path())
+            .expect("Enter answers");
+        assert_eq!(kind, ToastKind::Success, "{message}");
+        assert_eq!(
+            app.active_session()
+                .and_then(|state| state.session.as_ref())
+                .and_then(|session| session.title.clone()),
+            Some("La de ahora".to_string()),
+            "the conversation on screen reads the new title"
+        );
+        assert_eq!(row_title(&app, "s1").as_deref(), Some("La de ahora"));
+    }
+
+    /// The row is renamed by the id the session lives under on disk, never by
+    /// the panel key: `/new` keeps the key on the conversation before, so
+    /// keying this write by the key renamed a session that was not on screen
+    /// (11-11). The picker carries the entry's id, and that is what it writes.
+    #[test]
+    fn the_picker_renames_by_the_disk_id_and_not_by_the_panel_key() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_picker(&[("disco-1", "viejo")]);
+        let mut state = TuiSessionState::new("panel-1".into());
+        state.session = Some(entry("disco-1", "viejo"));
+        app.sessions.insert("panel-1".into(), state);
+        app.active_session_id = Some("panel-1".into());
+
+        assert!(app.session_picker_start_rename().is_none());
+        match app.modal.as_mut() {
+            Some(AppModal::SessionPicker(modal)) => modal.renaming = Some(SessionRename {
+                session_id: "disco-1".into(),
+                input: "Nuevo titulo".into(),
+            }),
+            _ => unreachable!(),
+        }
+
+        app.session_picker_confirm_rename_in(sessions.path());
+        assert!(
+            blazer_core::session_has_locked_title(sessions.path(), "disco-1"),
+            "the title is in the transcript of the disk id"
+        );
+        assert!(
+            !blazer_core::session_has_locked_title(sessions.path(), "panel-1"),
+            "nothing is written under the panel key"
+        );
+        assert_eq!(
+            app.sessions["panel-1"]
+                .session
+                .as_ref()
+                .and_then(|session| session.title.as_deref()),
+            Some("Nuevo titulo"),
+            "the header shows the new title"
+        );
+    }
+
+    /// The picker's footer is where the key is learnt: `Ctrl+R renombrar`, in
+    /// the language the interface is in, and said once — the catalogue entry
+    /// carried the key inside the label as well.
+    #[test]
+    fn the_picker_footer_names_the_rename_key() {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        for (lang, word) in [
+            (crate::tui::i18n::lang_es(), "renombrar"),
+            (crate::tui::i18n::lang_en(), "rename"),
+        ] {
+            let mut app = app_with_picker(&[("s1", "viejo")]);
+            app.lang = lang;
+            let theme = crate::tui::theme::Theme::default();
+            let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    crate::tui::modals::render_session_picker_modal(frame, &mut app, &theme)
+                })
+                .unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                screen.contains(&format!("Ctrl+R {word}")),
+                "the footer does not offer renaming in {word}:\n{screen}"
+            );
+            assert!(
+                !screen.contains("Ctrl+R Ctrl+R"),
+                "the key is said twice:\n{screen}"
+            );
+        }
     }
 
     /// The row is drawn as a field, and the key line swaps to the two keys

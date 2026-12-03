@@ -23,7 +23,7 @@ impl App {
         };
 
         // A copy of another computer's session is brought here first: the same
-        // picker row, one download, and it opens read-only until `/conv take`.
+        // picker row, one download, and it opens read-only until `/take`.
         if let Some(row) = self
             .remote_copies
             .iter()

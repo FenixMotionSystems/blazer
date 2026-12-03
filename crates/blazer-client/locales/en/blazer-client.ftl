@@ -205,7 +205,7 @@ session-owner-failed = Could not lock this session: { $error }
 status-session-elsewhere = In another window
 status-session-on-machine = On { $machine }
 session-delete-nothing = No session is selected.
-session-rename-hint = Ctrl+R rename
+session-rename-hint = rename
 session-rename-save-hint = Enter save
 session-rename-cancel-hint = Esc cancel
 session-rename-nothing = No session is selected.
@@ -939,7 +939,7 @@ cmd-lang-current = Current language: { $lang }. Usage: /lang en | /lang es
 
 # ── Remote control (/remote) ─────────────────────────────────────────────────
 cmddesc-remote = Remote control from the web: /remote live | off | all | all off
-cmddesc-take = Take this session over for this window or this computer (/conv take)
+cmddesc-take = Take this session over for this window or this computer (/take)
 cmd-remote-status-off = Remote: off. «/remote live» offers this session; «/remote all» offers every one.
 cmd-remote-status-live = Remote: this session is live.
 cmd-remote-status-kept = Remote: with a copy. This session is saved to the server at the end of every turn.
@@ -960,12 +960,12 @@ cmd-remote-not-owner = Another window owns this session: here you can only watch
 cmd-remote-now-kept = Remote: with a copy. The session is on the web, and its copy is saved at the end of every turn.
 cmd-remote-copy-refused = Copy not uploaded: { $reason }. This session stops being uploaded.
 cmd-remote-usage = Usage: /remote [live | keep | off | all | all off | folder | archive | delete]
-remote-take-usage = Usage: /conv take  (the yes that confirms is /conv take yes)
+remote-take-usage = Usage: /take  (the yes that confirms is /take yes)
 remote-released = Another computer has taken this session. It is read-only here now; what there was is uploaded.
-remote-lost-ownership = { $machine } has this session now: you can only read it here. What never made it to the server is still on this PC: `/conv fork` saves it as a new session, never mixed with the other one.
-remote-copy-opened = Copy of { $machine } brought here (last upload: { $uploaded }). Open read-only: `/conv take` to continue here.
-remote-copy-opened-no-date = Copy of { $machine } brought here. Open read-only: `/conv take` to continue here.
-remote-copy-local-kept = There was already a copy of this session on this PC: it opens read-only and the one from { $machine } is not downloaded, so what never uploaded is not overwritten. `/conv fork` saves what is here as a new session; after that, `/conv take` brings the server's.
+remote-lost-ownership = { $machine } has this session now: you can only read it here. What never made it to the server is still on this PC: `/fork` saves it as a new session, never mixed with the other one.
+remote-copy-opened = Copy of { $machine } brought here (last upload: { $uploaded }). Open read-only: `/take` to continue here.
+remote-copy-opened-no-date = Copy of { $machine } brought here. Open read-only: `/take` to continue here.
+remote-copy-local-kept = There was already a copy of this session on this PC: it opens read-only and the one from { $machine } is not downloaded, so what never uploaded is not overwritten. `/fork` saves what is here as a new session; after that, `/take` brings the server's.
 remote-copy-download-failed = Could not bring the copy from { $machine }: { $error }
 remote-copy-ask-folder = The folder { $folder } does not exist on this computer. Which one do we continue in? `/remote folder <path>` with a folder that exists. None is created on its own.
 remote-copy-ask-folder-proposed = The folder { $folder } does not exist on this computer. The proposal is { $proposed } (`/remote folder` uses it); or name another with `/remote folder <path>`. None is created on its own.
@@ -973,19 +973,19 @@ remote-copy-folder-missing = That folder does not exist on this computer: { $fol
 remote-copy-nothing-pending = No copy is waiting for a folder.
 remote-copy-open-failed = Could not open the copy: { $error }
 remote-take-taken = Session taken: it continues here under owner number { $epoch }.
-remote-take-away = { $machine } is not connected. The last thing it uploaded is from { $uploaded }. If it had work it never uploaded, it will stay there, apart. To continue here: `/conv take yes`.
-remote-take-away-no-date = { $machine } is not connected, and there is no record of when it last uploaded. To continue here: `/conv take yes`.
+remote-take-away = { $machine } is not connected. The last thing it uploaded is from { $uploaded }. If it had work it never uploaded, it will stay there, apart. To continue here: `/take yes`.
+remote-take-away-no-date = { $machine } is not connected, and there is no record of when it last uploaded. To continue here: `/take yes`.
 remote-take-no-answer = { $machine } did not let go in time. If it is working, wait for it to finish and ask again.
 remote-take-busy = Another computer is already asking for this session.
 remote-take-waiting = Taking the session from { $machine }… waiting for the server.
 remote-take-inflight = This session is already being taken; wait for the server to answer.
 remote-take-not-a-copy = This session is not a copy from another computer: there is nothing to take.
-remote-take-not-open = Open the copy from the picker first: `/conv sessions`.
+remote-take-not-open = Open the copy from the picker first: `/sessions`.
 remote-take-nothing = There is no session to take here.
 remote-take-failed = Could not ask for the session: { $error }
 remote-prompt-take-title = Take the session
 remote-prompt-take-question = The other computer is not there to let go. If it had work it never uploaded, that stays there on its own.
-remote-prompt-take-yes = Yes, bring it here (`/conv take yes`)
+remote-prompt-take-yes = Yes, bring it here (`/take yes`)
 remote-prompt-take-no = No, leave it where it is
 remote-prompt-take-left = Nothing moved: the session stays on { $machine }.
 remote-prompt-folder-title = Which folder do we continue in?
@@ -993,7 +993,7 @@ remote-prompt-folder-question = The folder { $folder } is not on this PC. Pick o
 remote-prompt-folder-here = Continue in { $folder }
 remote-prompt-folder-manual = Another folder, typed (`/remote folder <path>`)
 remote-prompt-keys = ↑↓ choose · Enter confirm · Esc close. The orders still work.
-remote-prompt-closed = Nothing changed. The same answer, typed: `/conv take yes` or `/remote folder <path>`.
+remote-prompt-closed = Nothing changed. The same answer, typed: `/take yes` or `/remote folder <path>`.
 
 local-take-waiting = Asking the other window for the session… waiting for it to let go.
 local-take-taken = Session taken: this window continues it, reading from disk what was already done.
@@ -1021,7 +1021,6 @@ cmd-theme-list-title = Available themes:
 cmd-theme-active = (active)
 theme-picker-title = Theme picker
 theme-picker-subtitle = ↑/↓ previews live · Enter keeps · Esc restores
-cmd-rename-usage = Usage: /rename <new title>
 cmd-rename-set = Title set: { $title }
 cmd-rename-save-failed = Could not save the title: { $error }
 cmd-rename-open-failed = Could not open the session: { $error }
@@ -1224,10 +1223,8 @@ server-routes-unavailable = The server does not expose routes (old version) — 
 # ==============================================================================
 cmddesc-clear = Clear the chat
 cmddesc-new = Create a new session
-cmddesc-conv = Rename, fork or hand off this session
 cmddesc-skills-family = Skills orders: the proposals and the switch
 cmddesc-sessions = Open the saved-sessions picker
-cmddesc-rename = Give this session a title that auto-titling won't overwrite
 cmddesc-compact = Compact this session: summarize the old part and carry on
 cmddesc-mcp = View and manage the server's MCPs
 cmddesc-mode = Change the session's permission mode
@@ -1365,31 +1362,11 @@ help-cmd-new-detail = Starts a fresh session. If the current session has message
 
 help-cmd-sessions-title = /sessions, /ls, /resume
 help-cmd-sessions-summary = Open the saved sessions picker.
-help-cmd-sessions-detail = Opens a filterable list of all saved sessions. Select one to resume that conversation.
-
-help-cmd-conv-title = /conv
-help-cmd-conv-summary = The session orders in one: what to do with this conversation.
-help-cmd-conv-detail =
-    `/conv` gathers the orders that touch the conversation. They are written
-    with their own name underneath, and each one still works on its own as
-    before: `/conv new` (also `/new`) starts a new conversation;
-    `/conv sessions` (also `/sessions`) opens the saved list;
-    `/conv rename <title>` (also `/rename`) fixes the title;
-    `/conv compact` (also `/compact`) summarizes the old part in this same
-    session; `/conv clear` (also `/clear`) clears the screen without touching
-    the context; `/conv rewind` (also `/rewind`, `/revert` and `/rv`) goes
-    back to a message: it cuts the conversation there and, if you want, puts the
-    files back too; `/conv fork [name]` (also `/fork`) copies the session
-    into a new one and leaves this one intact; `/conv take [yes]` (also
-    `/take`) takes this session over for this window or this computer: between
-    two windows of the same PC it asks the other one to let go, and from another
-    computer's copy it brings what was uploaded. `/conv take yes` is the
-    answer when the other computer is not connected and nobody can reply. A bare
-    `/conv` shows this list and sends nothing to the model.
+help-cmd-sessions-detail = Opens a filterable list of all saved sessions. Select one to resume that conversation, or press Ctrl+R to rename the highlighted row (the session you are in, too): the title stays fixed and the auto-namer will not overwrite it.
 
 help-cmd-compact-title = /compact, /cmp
 help-cmd-compact-summary = Compact this session's history without leaving it.
-help-cmd-compact-detail = Summarizes older messages to free up context space and leaves the summary as a marker in this same session, which carries on from there. Automatic compaction does the same when the window fills; /compact forces it when you want.\n`/compact` is an order of its own, not a corner of `/conv`, and its subcommands hang from it: `/compact undo` undoes the last emergency compaction without deleting anything from the file. `/conv compact` keeps doing the same, with no notice.
+help-cmd-compact-detail = Summarizes older messages to free up context space and leaves the summary as a marker in this same session, which carries on from there. Automatic compaction does the same when the window fills; /compact forces it when you want.\n`/compact` is an order of its own and its subcommands hang from it: `/compact undo` undoes the last emergency compaction without deleting anything from the file.
 
 help-cmd-mcp-title = /mcp
 help-cmd-mcp-summary = MCP hub with picker, registry, and server actions.
@@ -1475,9 +1452,9 @@ help-cmd-fork-title = /fork
 help-cmd-fork-summary = Copy this session into a new one, leaving this one intact.
 help-cmd-fork-detail = Creates a new session with a new id, copies the history, title and settings (model, provider, mode, thinking) of the one you are looking at into it, and opens it. The original stays as it is, in the session list. With `/fork <name>` the copy is born with that title, locked so auto-titling cannot overwrite it. It is not `/rewind`: the starting point is where things are now, not an earlier message.
 
-help-cmd-take-title = /conv take, /take
+help-cmd-take-title = /take
 help-cmd-take-summary = Take this session over for this window or this computer.
-help-cmd-take-detail = Handing a session over is the session's business, not remote control's: it is asked for with `/conv take` (or `/take`). Between two windows of the same PC, the other one lets go and this one writes the session from then on; between two computers, the server asks the owner to let go and upload what it had, and this one brings that copy. When the owner is not connected there is nobody to ask: the first `/conv take` says who holds it and since when, and `/conv take yes` takes it with the last thing uploaded (work it never uploaded stays there, apart). Only the owner can offer a session remotely; asking for the hand-over is for whoever is looking at the copy.
+help-cmd-take-detail = Handing a session over is the session's business, not remote control's: it is asked for with `/take`. Between two windows of the same PC, the other one lets go and this one writes the session from then on; between two computers, the server asks the owner to let go and upload what it had, and this one brings that copy. When the owner is not connected there is nobody to ask: the first `/take` says who holds it and since when, and `/take yes` takes it with the last thing uploaded (work it never uploaded stays there, apart). Only the owner can offer a session remotely; asking for the hand-over is for whoever is looking at the copy.
 
 help-cmd-tools-title = /tools
 help-cmd-tools-summary = The tool switches, in one panel.
@@ -1519,7 +1496,7 @@ help-cmd-lang-summary = Switch language between English and Spanish.
 help-cmd-lang-detail = Changes the UI language. Use /lang en for English or /lang es for Spanish.
 help-cmd-remote-title = /remote, /rem
 help-cmd-remote-summary = Follow this session from the web, without moving the work off the PC.
-help-cmd-remote-detail = /remote (or /remote live) offers this session while the TUI is open: the web sees it, and from there you can type, approve permissions, answer and stop. /remote off stops offering it. /remote all offers every session and every one you open, and is saved to the config; /remote all off clears it. «/remote keep» does the same and also saves a copy of the session to the server at the end of every turn, next to the other sessions; when the TUI closes it stays there, greyed out, and can be read. /remote folder, /remote archive and /remote delete place, archive or delete this computer's copies. Taking a session over (the owner hand-over) is the session's business: `/conv take`, or its shortcut `/take`.
+help-cmd-remote-detail = /remote (or /remote live) offers this session while the TUI is open: the web sees it, and from there you can type, approve permissions, answer and stop. /remote off stops offering it. /remote all offers every session and every one you open, and is saved to the config; /remote all off clears it. «/remote keep» does the same and also saves a copy of the session to the server at the end of every turn, next to the other sessions; when the TUI closes it stays there, greyed out, and can be read. /remote folder, /remote archive and /remote delete place, archive or delete this computer's copies. Taking a session over (the owner hand-over) is the session's business: `/take`, or its shortcut `/take`.
 help-cmd-deck-title = /deck, /dk
 help-cmd-deck-summary = Publish this TUI's sessions for the Fenix Deck.
 help-cmd-deck-detail = /deck on announces this TUI's sessions to the agent host, so the Deck can see them and approve, deny, stop and steer them. /deck off stops announcing them and is saved to the config ([deck] enabled). With no argument it says where it stands.
@@ -1533,10 +1510,6 @@ help-cmd-help-detail =
     does, how it is written and what it touches. Enter runs nothing. To run the
     order the sheet describes, Ctrl+E; Esc goes back to the list, and Esc again
     closes the modal.
-
-help-cmd-rename-title = /rename, /rn
-help-cmd-rename-summary = Rename the current session (fixed, not overwritten).
-help-cmd-rename-detail = Sets a permanent title for the current session. The title is stored and not overwritten by auto-generated titles.
 
 help-cmd-sk-title = /sk
 help-cmd-sk-summary = Turn the agent's skills on or off (only /sk; no argument: current state).
