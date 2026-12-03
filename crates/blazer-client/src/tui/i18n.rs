@@ -626,4 +626,82 @@ mod tests {
             );
         }
     }
+
+    /// The `/effort` selector and the notices around it, each in one language
+    /// (lote 70, 03-12). In Spanish it read «Default · usa el valor del
+    /// provider/modelo» and «none · desactiva reasoning cuando el provider lo
+    /// permite». The rung values (`none`, `low`, `high`…) are what goes on the
+    /// wire and stay as they are; an order (`/effort`) is a name, not a word.
+    #[test]
+    fn the_effort_selector_speaks_one_language_at_a_time() {
+        const KEYS: &[&str] = &[
+            "effort-picker-title",
+            "effort-option-default",
+            "effort-detail-default",
+            "effort-detail-default-model",
+            "effort-detail-none",
+            "effort-detail-minimal",
+            "effort-detail-low",
+            "effort-detail-medium",
+            "effort-detail-high",
+            "effort-detail-xhigh",
+            "effort-detail-max",
+            "effort-unknown-value",
+            "effort-status-server",
+            "effort-picker-pair",
+            "effort-picker-no-provider",
+            "effort-status-direct",
+            "effort-status-read-failed",
+            "effort-set-server",
+            "effort-set-direct",
+            "effort-save-failed",
+            "effort-none-match-filter",
+            "effort-dropped-for-model",
+            "model-active-server",
+            "model-no-active-provider",
+        ];
+        // Words of the other language that had leaked in, whole words only.
+        let foreign_in_es = ["provider", "reasoning", "default", "effort", "efforts", "server"];
+        let foreign_in_en = [
+            "proveedor",
+            "modelo",
+            "razonamiento",
+            "esfuerzo",
+            "servidor",
+            "predeterminado",
+        ];
+        let args: &[(&str, &dyn std::fmt::Display)] = &[
+            ("effort", &"E"),
+            ("provider", &"P"),
+            ("model", &"M"),
+            ("path", &"F"),
+            ("error", &"X"),
+            ("value", &"V"),
+            ("valid", &"W"),
+        ];
+        let mut leaks = Vec::new();
+        for (lang, foreign) in [
+            (lang_es(), &foreign_in_es[..]),
+            (lang_en(), &foreign_in_en[..]),
+        ] {
+            for key in KEYS {
+                let text = t(&lang, key, args).to_string();
+                assert!(!text.starts_with("{missing"), "{key} missing for {lang:?}");
+                let leaked: Vec<String> = text
+                    .split_whitespace()
+                    .filter(|word| !word.starts_with('/'))
+                    .flat_map(|word| {
+                        word.split(|c: char| !c.is_alphanumeric())
+                            .map(str::to_lowercase)
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|word| foreign.contains(&word.as_str()))
+                    .collect();
+                if !leaked.is_empty() {
+                    leaks.push(format!("{lang}/{key}: {leaked:?} in «{text}»"));
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "mixed languages:\n{}", leaks.join("\n"));
+    }
 }

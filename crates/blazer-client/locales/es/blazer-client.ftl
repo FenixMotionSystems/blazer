@@ -1096,38 +1096,39 @@ mcp-template-no-command = El registry no trae un comando instalable para '{ $nam
 # ==============================================================================
 effort-not-valid = ⚠ '{ $effort }' podría no ser válido para { $provider } — valores recomendados: { $valid }
 model-usage = Usa /model <model-id>
-model-active-server = Modelo activo en server: { $model }  ·  provider: { $provider }
+model-active-server = Modelo activo en el servidor: { $model }  ·  proveedor: { $provider }
 model-change-server-failed = No se pudo cambiar el modelo en el server: { $error }
-model-no-active-provider = No se pudo resolver el provider activo del server.
+model-no-active-provider = No se pudo saber qué proveedor tiene activo el servidor.
 model-active-saved = Modelo activo: { $model }  —  guardado en { $path }
 model-active-session = Modelo de esta sesión: { $model }
 provider-active-session = Proveedor de esta sesión: { $provider }  ·  modelo: { $model }
 session-model-defaulted = Esta sesión no guardaba modelo; se usará { $model }. Puedes cambiarlo con /model.
-effort-dropped-for-model = Reasoning effort quitado: { $model } no acepta '{ $effort }'. Vuelve a elegirlo con /effort.
+effort-dropped-for-model = Esfuerzo de razonamiento quitado: { $model } no acepta '{ $effort }'. Vuelve a elegirlo con /effort.
 # El selector de /effort y los avisos de la orden (app_model_selection.rs). Los
 # nombres de los escalones (none, low, high…) son los que viajan a la API: no se
-# traducen. «Default» es el centinela nuestro, y cada escalón lleva su frase.
+# traducen. «Predeterminado» es el centinela nuestro, y cada escalón lleva su
+# frase, toda en español (lote 70: «desactiva reasoning cuando el provider…»).
 effort-picker-title = Esfuerzo de razonamiento
 effort-picker-opened = Selector de effort abierto. Usa ↑↓ y Enter para elegir, escribe para filtrar.
-effort-option-default = Default
-effort-detail-default = usa el valor del provider/modelo
+effort-option-default = Predeterminado
+effort-detail-default = usa el valor del proveedor y el modelo
 effort-detail-default-model = el que tiene configurado este modelo: { $effort }
-effort-detail-none = desactiva reasoning cuando el provider lo permite
-effort-detail-minimal = OpenAI compatible
+effort-detail-none = sin razonamiento cuando el proveedor lo permite
+effort-detail-minimal = lo mínimo; propio de los modelos de OpenAI
 effort-detail-low = rápido, ampliamente soportado
 effort-detail-medium = equilibrado
 effort-detail-high = más razonamiento
 effort-detail-xhigh = un escalón por encima de high
 effort-detail-max = el escalón más alto
-effort-unknown-value = Effort '{ $value }' desconocido. Valores posibles: auto | none | minimal | low | medium | high | max | xhigh
-effort-status-server = Reasoning effort actual: { $effort }  ·  provider: { $provider }  ·  modelo: { $model }
-effort-picker-pair = provider: { $provider }  ·  modelo: { $model }  ·  esfuerzo actual: { $effort }
+effort-unknown-value = Esfuerzo '{ $value }' desconocido. Valores posibles: auto | none | minimal | low | medium | high | max | xhigh
+effort-status-server = Esfuerzo de razonamiento actual: { $effort }  ·  proveedor: { $provider }  ·  modelo: { $model }
+effort-picker-pair = proveedor: { $provider }  ·  modelo: { $model }  ·  esfuerzo actual: { $effort }
 effort-picker-no-provider = sin proveedor
-effort-status-direct = Reasoning effort actual: { $effort }
-effort-status-read-failed = No se pudo leer el effort del server: { $error }
-effort-set-server = Reasoning effort activo: { $effort }  —  se manda con cada petición; guardado en { $path }
-effort-set-direct = Reasoning effort activo: { $effort }  —  guardado en { $path }
-effort-save-failed = No se pudo guardar el reasoning effort: { $error }
+effort-status-direct = Esfuerzo de razonamiento actual: { $effort }
+effort-status-read-failed = No se pudo leer el esfuerzo del servidor: { $error }
+effort-set-server = Esfuerzo de razonamiento: { $effort }  —  va en cada petición; guardado en { $path }
+effort-set-direct = Esfuerzo de razonamiento: { $effort }  —  guardado en { $path }
+effort-save-failed = No se pudo guardar el esfuerzo de razonamiento: { $error }
 model-save-failed = No se pudo guardar el modelo: { $error }
 model-context-unknown = { $msg }\n\nEl contexto de '{ $model }' es desconocido. Decláralo con: /context <tokens>
 context-command-usage = Uso: /context <tokens>  |  /context clear
@@ -1149,7 +1150,7 @@ maxoutput-set-ok = Max output de '{ $model }' = { $tokens } tokens.
 maxoutput-save-failed = No se pudo guardar el max output: { $error }
 maxoutput-cleared = Max output de '{ $model }' borrado (vuelve a auto).
 maxoutput-clear-failed = No se pudo borrar el max output: { $error }
-effort-none-match-filter = No hay efforts que coincidan con el filtro actual.
+effort-none-match-filter = Ningún nivel de esfuerzo coincide con el filtro.
 mode-changed-to = Modo cambiado a: { $mode }
 goal-activated = 🎯 Goal activado: { $objective }
 goal-finished-met = Objetivo cumplido: { $objective } — { $reason }
@@ -1394,7 +1395,7 @@ help-cmd-model-detail = Abre un selector filtrable de modelos para cambiar el mo
 
 help-cmd-effort-title = /effort, /e
 help-cmd-effort-summary = Ver/cambiar nivel de esfuerzo de razonamiento.
-help-cmd-effort-detail = Controla la profundidad del razonamiento. El selector enseña solo los niveles que admite el modelo de esta sesión (la escala completa es none, minimal, low, medium, high, xhigh, max; «Default» deja el del proveedor). Mayor esfuerzo usa más tokens y tarda más, pero razona mejor.
+help-cmd-effort-detail = Controla la profundidad del razonamiento. El selector enseña solo los niveles que admite el modelo de esta sesión (la escala completa es none, minimal, low, medium, high, xhigh, max; «Predeterminado» deja el del proveedor). Mayor esfuerzo usa más tokens y tarda más, pero razona mejor.
 
 help-cmd-generation-title = /generation, /gen
 help-cmd-generation-summary = Niveles de generación de imagen y vídeo (Ember, Bolt, Blaze).
