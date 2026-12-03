@@ -373,6 +373,91 @@ pub fn advice(kind: ProviderErrorKind, message: &str) -> Option<String> {
     }
 }
 
+/// When a spent subscription comes back, and how long its window is.
+///
+/// Three facts, from three places, because no provider says all of them in
+/// one: the body may carry `resets_in_seconds` (ChatGPT's `usage_limit_reached`
+/// does) or an absolute `resets_at`; the response's own window headers —
+/// `x-codex-primary-reset-at`, `x-codex-primary-window-minutes` — carry the
+/// same answer for a body that stays silent, and `responses.rs` writes them
+/// into the refusal as Blazer's `[reset_at=… window=…]` marker.
+///
+/// All of them optional: a refusal that says none of it still says the window
+/// is spent, which is the part that stops the retries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubscriptionWindow {
+    /// The instant it comes back, as an epoch.
+    pub resets_at: Option<i64>,
+    /// The same thing counted from now, which is what a body usually says.
+    pub resets_in_seconds: Option<u64>,
+    /// How long the window is, in minutes (300 for the 5 h one, 10080 weekly).
+    pub minutes: Option<u32>,
+}
+
+/// Read the window out of an error text.
+///
+/// `resets_in_seconds` first: a provider that says both means the relative
+/// figure, and it is the one a clock cannot get wrong. Then Blazer's own
+/// marker, then the provider's JSON field.
+pub fn subscription_window(message: &str) -> SubscriptionWindow {
+    let lower = message.to_ascii_lowercase();
+    SubscriptionWindow {
+        resets_in_seconds: number_after(&lower, "resets_in_seconds")
+            .filter(|seconds| *seconds >= 0)
+            .map(|seconds| seconds as u64),
+        resets_at: number_after(&lower, "reset_at=").or_else(|| number_after(&lower, "resets_at")),
+        minutes: number_after(&lower, "window=")
+            .filter(|minutes| *minutes > 0)
+            .map(|minutes| minutes as u32),
+    }
+}
+
+/// The same window, read off an error object's own fields.
+///
+/// This is the relay's shape (`{"error": {"type": "usage_limit_reached",
+/// "resets_at": …, "resets_in_seconds": …, "window_minutes": …}}`), typed so a
+/// client does not have to parse the prose that travels beside it — the prose
+/// being a provider's JSON body with no stable shape (03-12). `None` when the
+/// object names none of the three: a document that says nothing must not read
+/// as "the window is zero".
+pub fn subscription_window_from_object(object: &serde_json::Value) -> Option<SubscriptionWindow> {
+    let field = |name: &str| object.get(name).filter(|value| !value.is_null());
+    let window = SubscriptionWindow {
+        resets_at: field("resets_at").and_then(serde_json::Value::as_i64),
+        resets_in_seconds: field("resets_in_seconds").and_then(serde_json::Value::as_u64),
+        minutes: field("window_minutes")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|minutes| *minutes > 0)
+            .map(|minutes| minutes as u32),
+    };
+    (window != SubscriptionWindow::default()).then_some(window)
+}
+
+/// [`subscription_window`] in the form every reader of a message already
+/// understands: `[resets_in_seconds=… reset_at=… window=…]`, only the parts
+/// that are known.
+///
+/// The same markers `responses.rs` writes and [`subscription_limit_notice_at`]
+/// reads. A client that gets the window as fields (from a Blazer relay) says it
+/// this way, so there is one reader and not two.
+pub fn subscription_marker(window: &SubscriptionWindow) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(seconds) = window.resets_in_seconds {
+        parts.push(format!("resets_in_seconds={seconds}"));
+    }
+    if let Some(at) = window.resets_at {
+        parts.push(format!("reset_at={at}"));
+    }
+    if let Some(minutes) = window.minutes {
+        parts.push(format!("window={minutes}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join(" "))
+    }
+}
+
 /// The whole message a spent subscription deserves, in place of the provider's
 /// JSON: what happened and the hour it comes back.
 ///
@@ -394,13 +479,13 @@ pub fn subscription_limit_notice_at(
     if kind != ProviderErrorKind::SubscriptionLimit {
         return None;
     }
-    let lower = message.to_ascii_lowercase();
-    let window_minutes = number_after(&lower, "window=").map(|value| value as u32);
-    let resets_at = match number_after(&lower, "resets_in_seconds") {
-        Some(secs) => now.timestamp().checked_add(secs),
+    let window = subscription_window(message);
+    let window_minutes = window.minutes;
+    let resets_at = match window.resets_in_seconds {
+        Some(secs) => now.timestamp().checked_add(secs as i64),
         // The frame the provider sends on the same response
         // (`x-codex-primary-reset-at`), left in the text by the client.
-        None => number_after(&lower, "reset_at="),
+        None => window.resets_at,
     };
     let (es_window, en_window) = window_words(window_minutes);
     let es = match resets_at.and_then(|at| chrono::Local.timestamp_opt(at, 0).single()) {

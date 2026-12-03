@@ -126,7 +126,7 @@ fn exit_warning_is_armed(armed_until: Option<Instant>, now: Instant) -> bool {
 
 #[cfg(test)]
 mod key_repeat_tests {
-    use super::{exit_warning_is_armed, repeat_keeps_acting};
+    use super::{catching_a_broken_frame, exit_warning_is_armed, repeat_keeps_acting};
     use std::time::{Duration, Instant};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -134,6 +134,17 @@ mod key_repeat_tests {
         let mut key = KeyEvent::new(code, modifiers);
         key.kind = KeyEventKind::Repeat;
         key
+    }
+
+    /// A frame that panics is a frame lost, not a session lost: `run_app` draws
+    /// it inside this, and the terminal is left one `End` short of a hang if the
+    /// unwinding got past it (duda 5 of lote 55).
+    #[test]
+    fn a_panicking_frame_is_dropped_and_the_loop_lives() {
+        let drawn = catching_a_broken_frame(|| -> u8 { panic!("the frame blew up") });
+        assert!(drawn.is_none(), "the frame did not happen");
+        // And it did not take the caller with it: this line runs.
+        assert_eq!(catching_a_broken_frame(|| 7u8), Some(7));
     }
 
     /// The warning promises «(Esc para cancelar)» while it counts down. Esc has
@@ -871,6 +882,17 @@ pub(super) async fn handle_modal_enter(&mut self, key: crossterm::event::KeyEven
     }
 }
 
+/// Draw one frame with the frame's own panics contained.
+///
+/// A panic while drawing used to end the session: the hook keeps its text off
+/// the screen (lote 55, `panic_guard`) but the unwinding took the loop with it,
+/// leaving the terminal mid-frame. A frame is droppable — the next one is drawn
+/// from the same state — so the panic is caught, logged with the rest of them,
+/// and the loop goes on to draw again. `None` means "this frame did not happen".
+fn catching_a_broken_frame<T>(draw: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw)).ok()
+}
+
 pub async fn run_app<B: Backend + std::io::Write>(
     terminal: &mut Terminal<B>,
     resume_session_id: Option<String>,
@@ -1401,7 +1423,12 @@ where
                     terminal.backend_mut(),
                     crossterm::terminal::BeginSynchronizedUpdate
                 );
-                let drawn = terminal.draw(|f| render::ui(f, &mut app)).map(|_| ());
+                // The frame is the only part of the loop a panic may eat:
+                // the End below still goes out, so the terminal is not left
+                // waiting, and the next frame draws from the same state.
+                let drawn =
+                    catching_a_broken_frame(|| terminal.draw(|f| render::ui(f, &mut app)).map(|_| ()))
+                        .unwrap_or(Ok(()));
                 let _ = crossterm::execute!(
                     terminal.backend_mut(),
                     crossterm::terminal::EndSynchronizedUpdate

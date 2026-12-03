@@ -715,6 +715,51 @@ fn cut_arguments(args: &serde_json::Value) -> anyhow::Error {
     )
 }
 
+/// What a panic said, as one line for a log and for the model.
+///
+/// `panic!` carries either a `&str` or a `String`; anything else is a payload
+/// nobody can read, and a tool error still has to say SOMETHING.
+fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "sin mensaje / no message".to_string()
+    }
+}
+
+/// A tool that panics on purpose, in the calling thread's test only.
+///
+/// The only way to pin what a panic in a tool does to the turn: the executor's
+/// match on `ToolType` is exhaustive, so a fake tool has no way in. Thread-local
+/// because the tests share a process and must not arm each other's tools.
+#[cfg(test)]
+pub(crate) fn panic_on_the_next_call_to(tool: &'static str) {
+    PANICKING_TOOL.with(|cell| cell.set(Some(tool)));
+}
+
+#[cfg(test)]
+thread_local! {
+    static PANICKING_TOOL: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Fire the armed panic, once, if this is the tool it was armed for.
+#[cfg(test)]
+fn panic_on_purpose(tool: &ToolType) {
+    let armed = PANICKING_TOOL.with(|cell| {
+        let armed = cell.get() == Some(tool.name());
+        if armed {
+            cell.set(None);
+        }
+        armed
+    });
+    if armed {
+        panic!("the tool blew up on purpose (test hook)");
+    }
+}
+
 /// Resolve the relative paths in a local runtime's arguments against `root`,
 /// the agent's folder. Absolute paths are left alone; so is every argument
 /// when the runtime knows no folder at all.
@@ -1606,12 +1651,62 @@ impl ToolExecutor {
     /// Same as [`ToolExecutor::execute`], with the turn's cancellation token:
     /// a command that is still running when the person stops the turn is
     /// stopped with everything it started.
-    pub async fn execute_with_cancel(
+    ///
+    /// Every tool call goes through here, which is why the panics are caught
+    /// here. A tool that panics unwinds the task that awaited it — the agent
+    /// loop's and, with a remote surface, the task that owes the server a
+    /// `ToolResult` — and nothing ever answers the call: the transcript keeps
+    /// «glob (running)» and the turn stays in «Generando…» for ever (03-12,
+    /// Javiju). A tool's failure is the model's business, not the process's, so
+    /// the panic comes back as an ordinary failed result and the agent reads it
+    /// and goes on. The detail — the message, where it blew up, and a backtrace
+    /// — is written to the log, which is `~/.blazer/tui.log` in the TUI.
+    /// Boxed on purpose. The guard leaves the tool's own state machine — the
+    /// size of the whole `ToolType` match, in a debug build — off the caller's
+    /// frame; inlined, it pushed a 2 MB tokio worker over the edge and
+    /// `host::tests::only_the_agent_that_was_asked_signs_as_co_author`
+    /// overflowed its stack. On the heap the frame stays small and the guard
+    /// costs one allocation per call.
+    pub fn execute_with_cancel<'a>(
+        &'a self,
+        tool: ToolType,
+        args: serde_json::Value,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<ToolExecutionResult>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let name = tool.name().to_string();
+            let run = std::panic::AssertUnwindSafe(self.execute_unprotected(tool, args, cancel));
+            match futures::FutureExt::catch_unwind(run).await {
+                Ok(result) => result,
+                Err(payload) => {
+                    let detail = panic_text(&payload);
+                    tracing::error!(
+                        tool = %name,
+                        "the tool panicked; it goes back to the model as a failed result: {detail}"
+                    );
+                    Err(anyhow::anyhow!(
+                        "la herramienta falló internamente: {detail}. / the tool failed \
+                         internally: {detail}. Nothing was left half-done that a retry cannot \
+                         finish; say what you were doing and try another way."
+                    ))
+                }
+            }
+        })
+    }
+
+    /// The tool call itself, with nothing between it and a panic. Only
+    /// [`ToolExecutor::execute_with_cancel`] calls this.
+    async fn execute_unprotected(
         &self,
         tool: ToolType,
         args: serde_json::Value,
         cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> anyhow::Result<ToolExecutionResult> {
+        // The tool a test asked to blow up, if any.
+        #[cfg(test)]
+        panic_on_purpose(&tool);
         let start = std::time::Instant::now();
         // One snapshot for the whole call: a workspace switch lands between
         // calls, never halfway through one.

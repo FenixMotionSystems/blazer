@@ -4122,6 +4122,19 @@ impl LlmProvider for OpenAiCompatClient {
                         {
                             body["blazer_session_parent"] = serde_json::json!(parent);
                         }
+                        // What the call is FOR, and the relay's answer differs:
+                        // a conversation's turn may replace the conversation's
+                        // previous answer, a one-shot (a title, a recap) may
+                        // not. It used to travel only in the client's
+                        // `extra_body`, where every request of a relay client
+                        // said "session" — so a title arriving while the person
+                        // waited cancelled the turn, and a turn cancelled the
+                        // title (03-12). The request's own kind wins, exactly
+                        // like its conversation.
+                        body["blazer_call_kind"] = serde_json::json!(match input.slot_call_kind {
+                            CallKind::Session => "session",
+                            CallKind::Aux => "aux",
+                        });
                     }
                     Ok(body)
                 };
@@ -9279,6 +9292,65 @@ mod native_tool_tests {
         assert!(
             body.get("blazer_session_parent").is_none(),
             "a top-level call has no parent to name: {body}"
+        );
+    }
+
+    /// A title, a recap, the web filter: one-shots that name the conversation
+    /// they belong to (the slot's cache is worth it) but are not a second
+    /// answer to it. They have to SAY so, or `RelayTurns` reads them as the
+    /// conversation's next turn and cancels the one the person is waiting for.
+    ///
+    /// The kind travels with the request for the same reason the conversation
+    /// does: the client that carries it was built once, and says "session" in
+    /// its `extra_body` because that is what it mostly does.
+    #[tokio::test]
+    async fn an_auxiliary_call_says_it_is_one_to_the_relay() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let client = OpenAiCompatClient::new(relay_config_naming_parent(base_url));
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            session_id: Some("conv-1".into()),
+            slot_call_kind: CallKind::Aux,
+            ..Default::default()
+        };
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(
+            body["blazer_call_kind"], "aux",
+            "a one-shot is not the conversation's next turn: {body}"
+        );
+        assert_eq!(
+            body["blazer_session_id"], "conv-1",
+            "and it still says which conversation it serves: {body}"
+        );
+    }
+
+    /// The other way round: a real turn says "session", even when it borrows a
+    /// client whose `extra_body` was written for something else.
+    #[tokio::test]
+    async fn a_turn_still_says_it_is_a_turn() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let mut config = relay_config_naming_parent(base_url);
+        config.extra_body = Some(serde_json::json!({
+            "provider_id": "local",
+            "blazer_session_id": "parent-1",
+            "blazer_call_kind": "aux",
+        }));
+        let client = OpenAiCompatClient::new(config);
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            session_id: Some("conv-1".into()),
+            ..Default::default()
+        };
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(
+            body["blazer_call_kind"], "session",
+            "a conversation's turn is a turn, whatever the client was built for: {body}"
         );
     }
 
