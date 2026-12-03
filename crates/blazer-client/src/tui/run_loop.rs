@@ -2692,6 +2692,15 @@ where
                                     app.push_undo();
                                     app.refresh_command_menu();
                                 }
+                                // The cursor keys belong to the field being
+                                // typed in. The prompt has had them forever;
+                                // the forms in front of it had none, so a typo
+                                // in the middle of a description could only be
+                                // fixed by retyping everything after it
+                                // (2026-12-03). Answered before any picker
+                                // move below, and only for a field that takes
+                                // text, so a selector keeps its arrows.
+                                _ if app.agent_new_cursor_key(key.code, key.modifiers) => {}
                                 (KeyCode::Left, modifiers)
                                     if app.modal.is_none()
                                         && app.deny_input.is_some()
