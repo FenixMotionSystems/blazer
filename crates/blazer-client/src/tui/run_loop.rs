@@ -1747,6 +1747,12 @@ where
                             {
                                 continue;
                             }
+                            // The ChatGPT tab's four letters, routed here for the
+                            // same reason: what the legend announces has to be
+                            // answered before the composer takes the character.
+                            if app.chatgpt_takes_the_key(key) {
+                                continue;
+                            }
                             let is_copy_shortcut = is_ctrl_c_key(&key);
                             if !is_copy_shortcut && app.selection_anchor.is_some() {
                                 app.clear_selection();
