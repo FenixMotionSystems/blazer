@@ -1598,6 +1598,9 @@ help-mode-plan-summary = Read-only and planning mode.
 help-mode-plan-detail = The agent can only read files and plan. No modifications are allowed. Useful for analysis and architecture discussions.
 
 # Shortcuts
+footer-keys-cancel = Esc cancel
+footer-keys-subagents = Shift+Tab sub-agents
+
 help-key-enter-title = Enter
 help-key-ctrl-d-title = Ctrl+D
 help-key-ctrl-d-summary = In the session picker: delete the highlighted session.
