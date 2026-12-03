@@ -1448,51 +1448,75 @@ pub fn render_rewind_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .iter()
             .filter(|candidate| candidate.index >= entry.index)
             .count();
-        let mut lines = vec![
-            Line::from(Span::styled(
-                summarize_rewind_entry(entry),
-                Style::default()
-                    .fg(theme.primary)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(""),
-            Line::from(Span::raw(
-                tr!(app, "rewind-scope-summary", count = removed).to_string(),
-            )),
-            Line::from(""),
-        ];
-        for (index, key) in [
+        // The question is three rows and a list of three answers: the list is
+        // the second chunk, so it says where its rows landed and the pointer
+        // answers there like everywhere else.
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(3), // the message and what will go
+                Constraint::Length(crate::tui::app_rewind_picker::RewindScope::ALL.len() as u16),
+                Constraint::Min(0), // the hint
+            ])
+            .split(inner);
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    summarize_rewind_entry(entry),
+                    Style::default()
+                        .fg(theme.primary)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::raw(
+                    tr!(app, "rewind-scope-summary", count = removed).to_string(),
+                )),
+            ])
+            .alignment(Alignment::Left)
+            .wrap(Wrap { trim: false }),
+            chunks[0],
+        );
+
+        let items: Vec<ListItem> = [
             "rewind-scope-conversation",
             "rewind-scope-conversation-and-files",
             "rewind-scope-files-only",
         ]
         .iter()
         .enumerate()
-        {
+        .map(|(index, key)| {
             let selected = index == modal.scope;
-            lines.push(Line::from(Span::styled(
+            let style = if selected {
+                Style::default().bg(theme.primary).fg(theme.bg)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            ListItem::new(Line::from(Span::styled(
                 format!(
                     " {} {}",
                     if selected { "●" } else { "○" },
                     i18n::t_simple(&app.lang, key)
                 ),
-                if selected {
-                    Style::default().bg(theme.primary).fg(theme.bg)
-                } else {
-                    Style::default().fg(theme.fg)
-                },
-            )));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            tr!(app, "rewind-scope-hint").to_string(),
-            Style::default().fg(theme.fg_dim),
-        )));
+                style,
+            )))
+            .style(style)
+        })
+        .collect();
+
+        app.modal_list = Some(crate::tui::list_view::draw(
+            f,
+            chunks[1],
+            items,
+            1,
+            modal.scope,
+            &mut app.modal_scroll,
+            &mut app.modal_list_seen,
+        ));
+
         f.render_widget(
-            Paragraph::new(lines)
-                .alignment(Alignment::Left)
-                .wrap(Wrap { trim: false }),
-            inner,
+            Paragraph::new(tr!(app, "rewind-scope-hint").to_string())
+                .style(Style::default().fg(theme.fg_dim)),
+            chunks[2],
         );
         return;
     }
@@ -1553,8 +1577,17 @@ pub fn render_rewind_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         })
         .collect();
 
-    let mut state = ListState::default().with_selected(Some(modal.selected));
-    f.render_stateful_widget(List::new(items), chunks[1], &mut state);
+    // Through the shared list, so the pointer answers on the row it is over
+    // and a click chooses that message, as Enter does (lote 73).
+    app.modal_list = Some(crate::tui::list_view::draw(
+        f,
+        chunks[1],
+        items,
+        1,
+        modal.selected,
+        &mut app.modal_scroll,
+        &mut app.modal_list_seen,
+    ));
 
     f.render_widget(
         Paragraph::new(tr!(app, "rewind-nav-hint").to_string())
@@ -1649,8 +1682,17 @@ pub fn render_tools_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         })
         .collect();
 
-    let mut state = ListState::default().with_selected(Some(selected));
-    f.render_stateful_widget(List::new(items), chunks[1], &mut state);
+    // The shared list: the pointer marks a switch and a click flips it, as
+    // Enter does (lote 73).
+    app.modal_list = Some(crate::tui::list_view::draw(
+        f,
+        chunks[1],
+        items,
+        1,
+        selected,
+        &mut app.modal_scroll,
+        &mut app.modal_list_seen,
+    ));
 
     f.render_widget(
         Paragraph::new(tr!(app, "tools-nav-hint").to_string())
@@ -5157,11 +5199,22 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         })
         .collect();
 
+    // The highlight is a PROFILE; the rows are what the filter let through. The
+    // shared list takes the visual row, scrolls the window and says where each
+    // row landed, so the pointer answers on the profile under it (lote 73).
     let highlight = visible
         .iter()
-        .position(|index| *index == modal.selected);
-    let mut state = ListState::default().with_selected(highlight);
-    f.render_stateful_widget(List::new(items), chunks[2], &mut state);
+        .position(|index| *index == modal.selected)
+        .unwrap_or(0);
+    app.modal_list = Some(crate::tui::list_view::draw(
+        f,
+        chunks[2],
+        items,
+        1,
+        highlight,
+        &mut app.modal_scroll,
+        &mut app.modal_list_seen,
+    ));
 
     let status_text = modal.status.clone().unwrap_or_default();
     f.render_widget(
@@ -5666,6 +5719,28 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             Paragraph::new(err).style(Style::default().fg(theme.error)),
             chunks[error_chunk],
         );
+    }
+
+    // Geometry for the pointer: a `/models` row is its three lines, and the
+    // rows are drawn straight into their chunks instead of a `List` because a
+    // row carries two columns and the marker (they used to be one paragraph
+    // each). Recording where they landed is what hover and a click need
+    // (lote 73), and it comes from this same layout — so the row under the
+    // pointer is the row the click acts on.
+    if let Some(first) = chunks.get(2) {
+        let visible = chunks
+            .iter()
+            .skip(2)
+            .take(rows_len)
+            .take_while(|chunk| chunk.height > 0)
+            .count();
+        app.modal_list = Some(crate::tui::list_view::ListGeometry {
+            top: first.y,
+            item_height: 3,
+            offset: 0,
+            len: rows_len,
+            visible,
+        });
     }
 }
 

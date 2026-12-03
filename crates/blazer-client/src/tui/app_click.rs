@@ -566,6 +566,11 @@ impl App {
                     | AppModal::ThemePicker(_)
                     | AppModal::McpActionPicker(_)
                     | AppModal::McpRegistryPicker(_)
+                    // Lote 73: the last four that painted rows of their own.
+                    | AppModal::RewindPicker(_)
+                    | AppModal::Tools(_)
+                    | AppModal::AgentsList(_)
+                    | AppModal::TaskModels(_)
             )
         ) {
             return self

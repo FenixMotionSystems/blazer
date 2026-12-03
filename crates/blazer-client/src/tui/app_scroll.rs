@@ -421,6 +421,13 @@ impl App {
         // The list as it was last drawn: a list that fits whole has no window
         // to scroll, and there the notch steps the highlight (`wheel_list`).
         let drawn = self.modal_list;
+        // `/tools` builds its rows live (and from disk), so its length is
+        // asked for before the modal is borrowed — and only for that panel.
+        let switches = if matches!(self.modal, Some(AppModal::Tools(_))) {
+            self.tools_switches().len()
+        } else {
+            0
+        };
         match self.modal.as_mut() {
             Some(AppModal::ModelPicker(m)) => {
                 let len = m.filtered_indices.len();
@@ -456,6 +463,33 @@ impl App {
             Some(AppModal::McpRegistryPicker(m)) => {
                 let len = m.filtered_indices.len();
                 wheel_list(&mut m.scroll, &mut m.selected, drawn, len, delta.signum())
+            }
+            // `/rewind`: whichever of its two lists is drawn owns the wheel.
+            Some(AppModal::RewindPicker(m)) => {
+                let (selected, len) = match m.confirming {
+                    Some(_) => (&mut m.scope, crate::tui::app_rewind_picker::RewindScope::ALL.len()),
+                    None => (&mut m.selected, m.entries.len()),
+                };
+                wheel_list(&mut self.modal_scroll, selected, drawn, len, delta)
+            }
+            // `/tools`: the switches, read live.
+            Some(AppModal::Tools(m)) => {
+                wheel_list(&mut self.modal_scroll, &mut m.selected, drawn, switches, delta)
+            }
+            // `/agents`: the highlight is a profile, and the filter decides
+            // which profile each row is. The wheel walks the rows.
+            Some(AppModal::AgentsList(m)) => {
+                let visible = m.visible();
+                let len = visible.len();
+                let mut row = visible.iter().position(|index| *index == m.selected).unwrap_or(0);
+                wheel_list(&mut self.modal_scroll, &mut row, drawn, len, delta);
+                if let Some(profile) = visible.get(row) {
+                    m.selected = *profile;
+                }
+            }
+            // `/models`: seven rows of three lines, never scrolled.
+            Some(AppModal::TaskModels(m)) => {
+                wheel_list(&mut self.modal_scroll, &mut m.selected, drawn, m.rows.len(), delta)
             }
             _ => return false,
         }
