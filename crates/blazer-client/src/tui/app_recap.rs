@@ -13,11 +13,9 @@
 //! always there by hand.
 
 use super::*;
-use blazer_common::cost::cost_in_entry;
-use blazer_common::llm::DirectProviderCatalogEntry;
 use blazer_core::recap::{
-    recap_card, recap_prompt, recap_visible_messages, RECAP_BUDGET_ON_ACTIVE, RECAP_KIND,
-    RECAP_MAX_TOKENS, RECAP_MIN_VISIBLE, RECAP_SYSTEM, RECAP_TRANSCRIPT_BUDGET,
+    recap_card, recap_prompt, recap_visible_messages, RECAP_KIND, RECAP_MAX_TOKENS,
+    RECAP_MIN_VISIBLE, RECAP_SYSTEM, RECAP_TRANSCRIPT_BUDGET,
 };
 use chrono::{Duration, Utc};
 
@@ -27,85 +25,38 @@ pub(super) const RECAP_PENDING_KIND: &str = "recap-pending";
 /// about what "away" means.
 const RECAP_IDLE_MINUTES: i64 = 10;
 
-/// Providers list embedding, speech and image models next to the chat ones, and
-/// those are usually the cheapest of all — useless for writing a summary.
-fn looks_like_a_chat_model(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    ![
-        "embed",
-        "rerank",
-        "whisper",
-        "tts",
-        "transcribe",
-        "dall-e",
-        "image",
-        "moderation",
-        "realtime",
-        "audio",
-        "babbage",
-        "davinci",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-}
-
-/// The model with the lowest `input + output` price per million among
-/// `models`. Unpriced models do not compete; if none is priced the caller keeps
-/// the provider's own model. Ties keep the first (the provider's own order).
-pub(super) fn cheapest_model_in(
-    entry: &DirectProviderCatalogEntry,
-    models: &[String],
-) -> Option<String> {
-    let mut best: Option<(f64, &String)> = None;
-    for model in models.iter().filter(|m| looks_like_a_chat_model(m)) {
-        let Some(cost) = cost_in_entry(entry, model) else {
-            continue;
-        };
-        let price = cost.input + cost.output;
-        // A zero price is a free tier: rate-limited, often a weaker model, and
-        // never what anybody meant by "cheap". The person can still choose one
-        // on purpose in /models.
-        if price <= 0.0 {
-            continue;
-        }
-        if best.is_none_or(|(current, _)| price < current) {
-            best = Some((price, model));
-        }
-    }
-    best.map(|(_, model)| model.clone())
-}
-
-/// Providers that resell many labs' models, free tiers included. "The cheapest
-/// model" there is a junk drawer, so the recap does not pick one for the person.
-pub(super) fn looks_like_aggregator(base_url: &str, models: &[String]) -> bool {
-    let url = base_url.to_lowercase();
-    if ["openrouter.ai", "opencode.ai"]
-        .iter()
-        .any(|host| url.contains(host))
-    {
-        return true;
-    }
-    // Or by what it lists: many different `org/` prefixes.
-    let orgs: std::collections::HashSet<&str> = models
-        .iter()
-        .filter_map(|model| model.split_once('/').map(|(org, _)| org))
-        .collect();
-    orgs.len() >= 6
-}
-
-/// How a recap gets its model. A background task never quietly spends the
-/// person's main model on itself: it uses what they configured, a safe cheap
-/// default, or it does not run.
+/// How a recap gets its model.
+///
+/// Two sources, and neither of them is the server's own route: the pair must
+/// be one the person can see in the bar while the card is being written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RecapRoute {
-    /// The "Recap" slot of `/models`. `server_model` names it for the server.
+    /// The "Recap" slot of `/models`: the person pinned a model for this, so
+    /// that is what answers even when it is not the session's. `server_model`
+    /// names it for the server.
     Slot { server_model: Option<String> },
-    /// The cheapest priced, non-free chat model of a single-vendor provider.
-    Cheapest(String),
-    /// Nothing better is known: the active model, on a short transcript.
-    Active,
-    /// An aggregator with no model configured: ask the person, do not guess.
-    NeedsModel { provider: String },
+    /// Nothing pinned: the pair this session is on, provider included.
+    ///
+    /// A recap is part of the conversation it describes, so it answers with
+    /// the conversation's own model. Asking the server's active route instead
+    /// is how a ChatGPT session came back recapped by the local Inkling while
+    /// the person believed they were in ChatGPT (03-12); a cheaper model for
+    /// recaps is a choice the person makes in `/models`, never one made for
+    /// them underneath.
+    Session {
+        provider: Option<String>,
+        model: Option<String>,
+    },
+}
+
+impl RecapRoute {
+    /// The model a card being written belongs to, for the notice that says so.
+    fn model(&self) -> Option<&str> {
+        match self {
+            RecapRoute::Slot { server_model } => server_model.as_deref(),
+            RecapRoute::Session { model, .. } => model.as_deref(),
+        }
+    }
 }
 
 /// What to do with a session that was just loaded from disk, i.e. the TUI had
@@ -211,11 +162,6 @@ impl App {
             return;
         }
         let route = self.recap_route(&self.connection_snapshot.clone());
-        if let RecapRoute::NeedsModel { provider } = &route {
-            let message = i18n::t(&self.lang, "recap-needs-model", &[("provider", provider)]);
-            self.push_system_message(message.into_owned());
-            return;
-        }
         self.launch_recap(session_id, RecapOrigin::Typed, &visible, None, None, route);
     }
 
@@ -252,25 +198,17 @@ impl App {
                     return;
                 }
                 let route = self.recap_route(&self.connection_snapshot.clone());
-                if let RecapRoute::NeedsModel { provider } = &route {
-                    // No model to call. Show what we have — the last recap, or
-                    // the mechanical summary — and say once why there is no new one.
-                    match stored {
-                        Some(stored) => self.push_card(&session_id, Some(RECAP_KIND), stored.text),
-                        None => self.inject_away_summary_if_needed(),
-                    }
-                    if !self.recap_model_notice_shown {
-                        self.recap_model_notice_shown = true;
-                        let message =
-                            i18n::t(&self.lang, "recap-needs-model", &[("provider", provider)]);
-                        self.push_system_message(message.into_owned());
-                    }
-                    return;
-                }
+                // The notice names the model writing it: the bar and the card
+                // then say the same thing, which is the whole point.
                 self.push_card(
                     &session_id,
                     Some(RECAP_PENDING_KIND),
-                    tr!(self, "recap-generating").to_string(),
+                    tr!(
+                        self,
+                        "recap-generating",
+                        model = route.model().unwrap_or("—")
+                    )
+                    .to_string(),
                 );
                 let fallback = stored.map(|r| r.text);
                 self.launch_recap(
@@ -296,55 +234,30 @@ impl App {
     ) {
         self.recap_inflight.insert(session_id.clone());
         let count = visible.len();
-        let budget = if route == RecapRoute::Active {
-            RECAP_BUDGET_ON_ACTIVE
-        } else {
-            RECAP_TRANSCRIPT_BUDGET
-        };
-        let prompt = recap_prompt(visible, away, budget);
-        // What the active model is allowed to see if the cheap pick fails.
-        let short_prompt = recap_prompt(visible, away, RECAP_BUDGET_ON_ACTIVE);
+        let prompt = recap_prompt(visible, away, RECAP_TRANSCRIPT_BUDGET);
         let store_to = recap_sidecar_path(&session_id);
-        let connection = self.connection_snapshot.clone();
-        let (slot, requested) = match &route {
-            RecapRoute::Slot { server_model } => (Some(TaskSlot::Recap), server_model.clone()),
-            RecapRoute::Cheapest(model) => (None, Some(model.clone())),
-            RecapRoute::Active | RecapRoute::NeedsModel { .. } => (None, None),
+        // The session's own provider rides along in direct mode too: the
+        // process default is another provider entirely.
+        let connection = self.session_connection_snapshot();
+        let (slot, provider, model) = match &route {
+            RecapRoute::Slot { server_model } => {
+                (Some(TaskSlot::Recap), None, server_model.clone())
+            }
+            RecapRoute::Session { provider, model } => (None, provider.clone(), model.clone()),
         };
-        let may_retry_on_active = matches!(route, RecapRoute::Cheapest(_));
         let inbox = self.recap_inbox.clone();
         tokio::spawn(async move {
-            let mut result = Self::backend_complete_for(
+            let result = Self::backend_complete_for(
                 &connection,
                 slot,
                 RECAP_SYSTEM.to_string(),
                 prompt,
                 RECAP_MAX_TOKENS,
-                // The recap's provider is the recap's own business: lote 68
-                // makes it name the session's pair. This branch names a model,
-                // and a model alone still resolves on the server.
-                None,
-                requested,
+                provider,
+                model,
                 Some(session_id.clone()),
             )
             .await;
-            // The cheap pick is a guess from a price table; if it is not
-            // actually callable, the active model still can be — on a short
-            // transcript. A model the person CHOSE is never swapped behind
-            // their back.
-            if result.is_err() && may_retry_on_active {
-                result = Self::backend_complete_for(
-                    &connection,
-                    None,
-                    RECAP_SYSTEM.to_string(),
-                    short_prompt,
-                    RECAP_MAX_TOKENS,
-                    None,
-                    None,
-                    Some(session_id.clone()),
-                )
-                .await;
-            }
             let outcome = RecapOutcome {
                 card: result.and_then(|raw| recap_card(&raw)),
                 session_id,
@@ -361,66 +274,16 @@ impl App {
 
     /// Decide where the recap's model comes from (see [`RecapRoute`]).
     fn recap_route(&self, connection: &BlazerClientTomlConnection) -> RecapRoute {
-        self.background_route(connection, TaskSlot::Recap)
-    }
-
-    /// Where a background task's model comes from: the slot the person set, else
-    /// the cheapest paid model of a single-vendor provider, else (nothing better
-    /// known) the active one, else — an aggregator with nothing configured — no
-    /// call at all. The person's main model is never decided here.
-    pub(super) fn background_route(
-        &self,
-        connection: &BlazerClientTomlConnection,
-        slot: TaskSlot,
-    ) -> RecapRoute {
-        let server = Self::resolved_connection_mode_for(connection) == "server";
-        if let Some(binding) = Self::task_binding(connection, slot) {
+        if let Some(binding) = Self::task_binding(connection, TaskSlot::Recap) {
+            let server = Self::resolved_connection_mode_for(connection) == "server";
             return RecapRoute::Slot {
                 server_model: server.then(|| binding.model().to_string()),
             };
         }
-        let anchor = std::env::current_dir().ok();
-        let anchor = anchor.as_deref();
-        let (label, base_url, models, entry) = if server {
-            let Some(state) = self.server_backend_state.as_ref() else {
-                return RecapRoute::Active;
-            };
-            let Some(provider) = state
-                .providers
-                .iter()
-                .find(|p| p.id == state.active_provider_id)
-            else {
-                return RecapRoute::Active;
-            };
-            let entry =
-                blazer_common::llm::resolve_direct_provider(anchor, &provider.id).or_else(|| {
-                    blazer_common::llm::resolve_direct_provider(anchor, &provider.provider)
-                });
-            (
-                provider.id.clone(),
-                provider.base_url.clone(),
-                provider.models.clone(),
-                entry,
-            )
-        } else {
-            let Some(id) = Self::current_client_direct_provider_id_for(connection) else {
-                return RecapRoute::Active;
-            };
-            let entry = blazer_common::llm::resolve_direct_provider(anchor, &id);
-            let base_url = entry
-                .as_ref()
-                .map(|e| e.base_url.clone())
-                .unwrap_or_default();
-            let models = entry.as_ref().map(|e| e.models.clone()).unwrap_or_default();
-            (id, base_url, models, entry)
-        };
-        if looks_like_aggregator(&base_url, &models) {
-            return RecapRoute::NeedsModel { provider: label };
-        }
-        match entry.and_then(|e| cheapest_model_in(&e, &models)) {
-            Some(model) => RecapRoute::Cheapest(model),
-            None => RecapRoute::Active,
-        }
+        // No slot: the session's own pair, the same one the bar shows and the
+        // next turn would use.
+        let (model, provider) = self.active_turn_model_pair();
+        RecapRoute::Session { provider, model }
     }
 
     /// Drains finished recaps into the chat. Returns whether anything changed
@@ -549,118 +412,6 @@ mod blank_card_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blazer_common::cost::ModelCost;
-
-    fn priced(input: f64, output: f64) -> ModelCost {
-        ModelCost {
-            input,
-            output,
-            cache_read: None,
-            cache_write: None,
-        }
-    }
-
-    // ---- which model ----------------------------------------------------
-
-    fn entry_with(costs: &[(&str, ModelCost)]) -> DirectProviderCatalogEntry {
-        let mut entry = DirectProviderCatalogEntry::default();
-        for (name, cost) in costs {
-            entry.model_costs.insert((*name).to_string(), *cost);
-        }
-        entry
-    }
-
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn the_cheapest_counts_input_plus_output() {
-        // `flash` has the cheaper input but the dearer output: 0.14+4.0 > 0.5+0.5.
-        let entry = entry_with(&[
-            ("pro", priced(0.435, 0.87)),
-            ("flash", priced(0.14, 4.0)),
-            ("lite", priced(0.5, 0.5)),
-        ]);
-        assert_eq!(
-            cheapest_model_in(&entry, &names(&["pro", "flash", "lite"])).as_deref(),
-            Some("lite")
-        );
-    }
-
-    #[test]
-    fn unpriced_models_do_not_compete() {
-        let entry = entry_with(&[("pro", priced(0.435, 0.87))]);
-        assert_eq!(
-            cheapest_model_in(&entry, &names(&["mystery-free", "pro"])).as_deref(),
-            Some("pro")
-        );
-    }
-
-    #[test]
-    fn embedding_and_speech_models_are_never_picked_for_a_summary() {
-        let entry = entry_with(&[
-            ("text-embedding-3-small", priced(0.02, 0.0)),
-            ("whisper-1", priced(0.006, 0.0)),
-            ("chat-mini", priced(0.15, 0.6)),
-        ]);
-        assert_eq!(
-            cheapest_model_in(
-                &entry,
-                &names(&["text-embedding-3-small", "whisper-1", "chat-mini"])
-            )
-            .as_deref(),
-            Some("chat-mini")
-        );
-    }
-
-    #[test]
-    fn a_free_model_is_never_picked_as_the_cheap_one() {
-        let entry = entry_with(&[
-            ("some-lab/model:free", priced(0.0, 0.0)),
-            ("paid-mini", priced(0.15, 0.6)),
-        ]);
-        assert_eq!(
-            cheapest_model_in(&entry, &names(&["some-lab/model:free", "paid-mini"])).as_deref(),
-            Some("paid-mini")
-        );
-        let only_free = entry_with(&[("x:free", priced(0.0, 0.0))]);
-        assert_eq!(cheapest_model_in(&only_free, &names(&["x:free"])), None);
-    }
-
-    #[test]
-    fn aggregators_are_recognised_by_address_and_by_variety() {
-        assert!(looks_like_aggregator("https://openrouter.ai/api/v1", &[]));
-        assert!(looks_like_aggregator("https://opencode.ai/zen/v1", &[]));
-        let many: Vec<String> = ["a", "b", "c", "d", "e", "f"]
-            .iter()
-            .map(|o| format!("{o}/model"))
-            .collect();
-        assert!(looks_like_aggregator(
-            "https://new-reseller.example/v1",
-            &many
-        ));
-        // One vendor, however many models, is not an aggregator.
-        let one: Vec<String> = (0..40).map(|i| format!("primalabs-ai/model-{i}")).collect();
-        assert!(!looks_like_aggregator("https://api.primalabs.ai/v1", &one));
-        assert!(!looks_like_aggregator("http://localhost:8081", &[]));
-    }
-
-    #[test]
-    fn nobody_priced_means_no_pick() {
-        let entry = entry_with(&[]);
-        assert_eq!(cheapest_model_in(&entry, &names(&["a", "b"])), None);
-        assert_eq!(cheapest_model_in(&entry, &[]), None);
-    }
-
-    #[test]
-    fn ties_keep_the_first() {
-        let entry = entry_with(&[("a", priced(1.0, 1.0)), ("b", priced(1.0, 1.0))]);
-        assert_eq!(
-            cheapest_model_in(&entry, &names(&["b", "a"])).as_deref(),
-            Some("b")
-        );
-    }
 
     // ---- when the TUI comes back --------------------------------------------
 
@@ -873,5 +624,169 @@ mod tests {
             messages(&app).pop().unwrap().role,
             MessageRole::System
         ));
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    //! Which model a recap asks. Live, 03-12: a ChatGPT session reopened in
+    //! server mode was recapped by the server's own provider (Inkling, heard on
+    //! aura's GPU) while the person believed they were in ChatGPT.
+    use super::*;
+    use crate::tui::models::BlazerClientTomlConnection;
+    use std::sync::{Arc, Mutex};
+
+    /// A server-mode app whose session is on `provider`/`model` and whose
+    /// server sits on a different pair, as it did that night (server: local /
+    /// inkling, session: chatgpt / gpt-6-astra).
+    fn server_app_on(url: &str, provider: &str, model: &str) -> App {
+        let mut app = App::default();
+        app.connection_snapshot = BlazerClientTomlConnection {
+            mode: Some("server".into()),
+            server_url: Some(url.into()),
+            ..Default::default()
+        };
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [
+                    {"id": "local", "label": "Local", "provider": "openai",
+                     "baseUrl": "http://server:8181", "activeModel": "inkling-2-mini",
+                     "models": ["inkling-2-mini"]},
+                    {"id": "chatgpt", "label": "ChatGPT", "provider": "openai",
+                     "baseUrl": "https://chatgpt.com/backend-api/codex",
+                     "activeModel": "gpt-6.2-sol",
+                     "models": ["gpt-6.2-sol", "gpt-6-astra"]}
+                ]
+            }))
+            .unwrap(),
+        );
+        app.active_session_mut().unwrap().provider_id = Some(provider.to_string());
+        app.active_session_mut().unwrap().model = Some(model.to_string());
+        let id = app.active_session_id.clone().unwrap();
+        let updated = (chrono::Utc::now() - chrono::Duration::hours(5)).to_rfc3339();
+        app.active_session_mut().unwrap().session = Some(blazer_core::SessionIndexEntry {
+            id: id.clone(),
+            title: Some("Sesión de ChatGPT".into()),
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            model: Some(model.to_string()),
+            provider_id: Some(provider.to_string()),
+            parent_session_id: None,
+            origin: None,
+            created_at: updated.clone(),
+            last_updated: updated,
+        });
+        app.push_user_message("arregla el login");
+        app.active_session_mut()
+            .unwrap()
+            .messages
+            .push(ChatMessage {
+                id: "m2".into(),
+                role: MessageRole::Assistant,
+                content: "Voy a revisar el módulo".into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Utc::now(),
+            });
+        app
+    }
+
+    /// A `/api/backend/complete` that answers a recap JSON and keeps every body
+    /// it was asked with.
+    fn recording_server() -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                sink.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).to_string());
+                let answer = serde_json::json!({
+                    "content": "{\"summary\":\"Vas por el login.\"}",
+                    "providerId": "chatgpt",
+                    "model": "gpt-6-astra",
+                })
+                .to_string();
+                let mut stream = stream;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (url, seen)
+    }
+
+    async fn finish_recap(app: &mut App) {
+        for _ in 0..200 {
+            if app.poll_recap_inbox() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("the recap never came back");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_recap_asks_the_sessions_own_provider_and_model() {
+        let (url, seen) = recording_server();
+        let mut app = server_app_on(&url, "chatgpt", "gpt-6-astra");
+        app.start_recap();
+        finish_recap(&mut app).await;
+
+        let bodies = seen.lock().unwrap().clone();
+        let body: serde_json::Value =
+            serde_json::from_str(bodies.first().expect("one call")).unwrap();
+        assert_eq!(body["providerId"], "chatgpt", "{body}");
+        assert_eq!(body["model"], "gpt-6-astra", "{body}");
+    }
+
+    /// The card names the model that is writing it, so the person is never
+    /// told «Generating…» about a model they cannot see.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_generating_card_names_the_model_doing_the_recap() {
+        let (url, _seen) = recording_server();
+        let mut app = server_app_on(&url, "chatgpt", "gpt-6-astra");
+        app.begin_resume_recap();
+        let pending = app
+            .active_session()
+            .unwrap()
+            .messages
+            .iter()
+            .find(|m| m.kind.as_deref() == Some(RECAP_PENDING_KIND))
+            .expect("the generating card is there");
+        assert!(
+            pending.content.contains("gpt-6-astra"),
+            "{}",
+            pending.content
+        );
+        finish_recap(&mut app).await;
     }
 }
