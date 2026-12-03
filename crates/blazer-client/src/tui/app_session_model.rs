@@ -363,7 +363,14 @@ pub(super) fn complete_session_pair(
             let serving = state.and_then(|state| {
                 let by_id = |id: &str| state.providers.iter().find(|p| p.id == id);
                 let stored = by_id(&provider)?;
-                if stored.models.iter().any(|m| m.trim() == model) {
+                // A provider that has not said what it serves cannot be
+                // corrected on the strength of a list it does not have: the
+                // comment below promises this, and an empty list used to fall
+                // through to "it does not serve the model" and hand a good
+                // session to another provider (03-12).
+                if stored.models.is_empty()
+                    || stored.models.iter().any(|m| m.trim() == model)
+                {
                     return None;
                 }
                 let mut candidates = state
@@ -526,6 +533,37 @@ mod pair_tests {
 
     fn pair(model: &str, provider: &str) -> (Option<String>, Option<String>) {
         (Some(model.to_string()), Some(provider.to_string()))
+    }
+
+    /// The comment promised that «a provider with no list keeps what was
+    /// recorded», and the code did not check it: an empty list fell through to
+    /// «does not serve the model», so a session stored correctly moved to the
+    /// one other provider that advertised the model (03-12).
+    #[test]
+    fn a_provider_with_no_model_list_keeps_what_was_recorded() {
+        let state: ServerBackendStateView = serde_json::from_value(serde_json::json!({
+            "activeProviderId": "agregador",
+            "activeProviderLabel": "Agregador",
+            "activeModel": "modelo-x",
+            "providers": [
+                {"id": "agregador", "label": "Agregador", "provider": "openai", "baseUrl": "u",
+                 "activeModel": "modelo-x", "models": ["modelo-x"]},
+                {"id": "local", "label": "Local", "provider": "openai", "baseUrl": "u",
+                 "activeModel": null, "models": []}
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(
+            complete_session_pair(
+                Some("modelo-x"),
+                Some("local"),
+                Some(&state),
+                pair("modelo-x", "agregador")
+            ),
+            pair("modelo-x", "local"),
+            "a provider that has not refreshed its list is not a wrong provider"
+        );
     }
 
     #[test]
