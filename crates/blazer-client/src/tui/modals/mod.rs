@@ -5179,21 +5179,33 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             } else {
                 Style::default().fg(theme.fg)
             };
-            let provider = p
-                .provider
-                .as_deref()
-                .map(|s| format!("provider={}", s))
-                .unwrap_or_else(|| "provider=(inherit)".into());
+            // The row's columns are screen text, so they are written in the
+            // interface language: an English session read «proveedor=local»
+            // (lote 73).
+            let provider = match p.provider.as_deref() {
+                Some(provider) => {
+                    i18n::t(&lang, "agent-form-list-provider", &[("provider", &provider)])
+                        .to_string()
+                }
+                None => t("agent-form-list-provider-inherited"),
+            };
+            let base = format!("{:<10}", p.base);
             let mut spans = vec![
                 Span::styled(
                     format!("{:<24}", p.display()),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(format!(" base={:<10} ", p.base)),
+                Span::raw(format!(
+                    " {} ",
+                    i18n::t(&lang, "agent-form-list-base", &[("base", &base)])
+                )),
                 Span::raw(provider),
             ];
             if let Some(model) = p.model.as_deref() {
-                spans.push(Span::raw(format!(" model={}", model)));
+                spans.push(Span::raw(format!(
+                    " {}",
+                    i18n::t(&lang, "agent-form-list-model", &[("model", &model)])
+                )));
             }
             ListItem::new(Line::from(spans)).style(row_style)
         })
@@ -5668,6 +5680,7 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .max()
         .unwrap_or(12)
         .max(12);
+    let inherited = i18n::t_simple(&lang, "task-models-inherited").to_string();
 
     for (i, slot) in modal.rows.iter().enumerate() {
         let selected = i == modal.selected;
@@ -5684,10 +5697,25 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .get(i)
             .and_then(|options| options.get(modal.provider_index[i]))
             .cloned()
-            .unwrap_or_else(|| "(heredado)".to_string());
+            .unwrap_or_else(|| inherited.clone());
+        // «(heredado)» is the value the file stores; what a row shows is the
+        // word of the interface it is being read in (lote 73).
+        let provider = if provider == crate::tui::task_models::INHERITED {
+            inherited.clone()
+        } else {
+            provider
+        };
         let model = modal.model_cell(i);
+        let model = if model == crate::tui::task_models::INHERITED {
+            inherited.clone()
+        } else {
+            model
+        };
         let model = if *slot == crate::tui::task_models::TaskSlot::Default && modal.is_server {
-            format!("{model} · preparado, aún sin escribir en el servidor")
+            format!(
+                "{model} · {}",
+                i18n::t_simple(&lang, "task-models-prepared-not-written")
+            )
         } else {
             model
         };
@@ -5704,11 +5732,16 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     // The header and footnote are the only mode-dependent strings: server mode
     // asks Aura, direct mode edits what this TUI dials itself.
-    let footnote = if modal.is_server {
-        "(heredado) = lo que decida Aura"
-    } else {
-        "(heredado) = el modelo principal"
-    };
+    let footnote = i18n::t(
+        &lang,
+        if modal.is_server {
+            "task-models-footnote-server"
+        } else {
+            "task-models-footnote-direct"
+        },
+        &[("inherit", &inherited)],
+    )
+    .to_string();
     f.render_widget(
         Paragraph::new(footnote).style(Style::default().fg(theme.fg_dim)),
         chunks[footnote_chunk],

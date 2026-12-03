@@ -1576,6 +1576,17 @@ task-models-header-direct = configuración local de esta TUI
 task-models-picker-provider = Proveedor · { $row }
 task-models-picker-model = Modelo · { $row }
 task-models-saved = Modelos por tarea guardados en { $path }
+# La fila que hereda, y la nota de la fila «Por defecto» en modo servidor: el
+# valor guardado sigue siendo «(heredado)» en el fichero, esto es lo que se ve.
+task-models-inherited = (hereda)
+task-models-prepared-not-written = preparado, aún sin escribir en el servidor
+task-models-footnote-server = { $inherit } = lo que decida Aura
+task-models-footnote-direct = { $inherit } = el modelo principal
+# Las columnas de una fila de la lista de perfiles de agente.
+agent-form-list-provider = proveedor={ $provider }
+agent-form-list-provider-inherited = proveedor=(hereda)
+agent-form-list-base = base={ $base }
+agent-form-list-model = modelo={ $model }
 # La ranura de compactación solo vale si puede con la conversación: una ventana
 # más pequeña se ignora y se dice una vez, donde arranca el turno.
 compact-slot-ignored = Ranura de compactación ignorada: { $model } tiene { $window } tokens de ventana y el modelo de esta sesión tiene { $session }. Compacta el de la sesión.
