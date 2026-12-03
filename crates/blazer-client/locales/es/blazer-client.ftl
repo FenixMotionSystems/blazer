@@ -413,6 +413,7 @@ provider-custom-added-activated = Proveedor '{ $id }' añadido y activado: { $ur
 provider-custom-added-no-model = Proveedor '{ $id }' añadido sin modelo: { $url }. Elige uno con /provider y /model.
 provider-custom-save-error = No se pudo guardar: { $error }
 provider-no-model = sin modelo
+provider-none = sin proveedor
 provider-custom-description = Configurar endpoint, modelo y autenticacion
 provider-server-subtitle = Server { $url }
 provider-server-backend-read-error = No se pudo leer el backend del server: { $error }

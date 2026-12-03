@@ -1100,7 +1100,13 @@ impl App {
         match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
                 let server_url = self.resolved_server_url_snapshot();
-                match self.refresh_server_backend_state() {
+                // Ask with what this process already knows when the server is
+                // not answering: choosing a provider must not depend on a
+                // round trip, least of all at the first send.
+                let state = self
+                    .refresh_server_backend_state()
+                    .or_else(|error| self.server_backend_state.clone().ok_or(error));
+                match state {
                     Ok(state) => {
                         // [ACTIVO] is the provider THIS session is on, not the
                         // server's default: after a session picked another one
