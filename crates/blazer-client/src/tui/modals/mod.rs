@@ -1725,6 +1725,11 @@ pub struct HelpModal {
     pub selected: usize,
     pub scroll: usize,
     pub detail_open: bool,
+    /// The order that asked before running, and is waiting for the second
+    /// Ctrl+R. `None` unless an order that throws something away is armed: the
+    /// help of 03-12 runs only on request, and something irreversible asks
+    /// twice.
+    pub pending_run: Option<String>,
 }
 
 pub fn help_entries() -> Vec<HelpEntry> {
@@ -3464,15 +3469,26 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .and_then(|&idx| modal.all.get(idx))
         .map(|entry| crate::tui::app_help::help_entry_command(entry, &resolve).is_some())
         .unwrap_or(false);
+    // The legend tells the truth about the row highlighted RIGHT NOW: Enter
+    // reads its ficha, Ctrl+R runs it, and only the rows that hold an order
+    // say so (Javiju, 03-12).
+    let move_label = resolve("help-hint-move");
+    let detail_label = resolve("help-hint-detail");
+    let run_label = resolve("help-hint-run");
+    let close_label = resolve("help-hint-close");
     let legend: &[hints::Hint] = if launchable {
         &[
-            ("↑↓", "mover"),
-            ("Enter", "lanzar"),
-            ("Tab", "detalle"),
-            ("Esc", "cerrar"),
+            ("↑↓", move_label.as_str()),
+            ("Enter", detail_label.as_str()),
+            ("Ctrl+R", run_label.as_str()),
+            ("Esc", close_label.as_str()),
         ]
     } else {
-        &[("↑↓", "mover"), ("Enter", "detalle"), ("Esc", "cerrar")]
+        &[
+            ("↑↓", move_label.as_str()),
+            ("Enter", detail_label.as_str()),
+            ("Esc", close_label.as_str()),
+        ]
     };
     let list_height = area.height.saturating_sub(2) as usize;
     let len = rows.len();
