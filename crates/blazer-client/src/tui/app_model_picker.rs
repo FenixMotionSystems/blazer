@@ -373,19 +373,16 @@ impl App {
         // new model rejects is not cosmetic (DeepSeek 400s on an explicit
         // "none"; MiniMax cannot disable thinking at all).
         //
-        // Server mode still waits for the backend to confirm the switch, because
-        // there the effort is resolved server-side per (provider, model); direct
-        // mode resolves locally and has nothing to wait for.
-        let ready = if self.resolved_connection_mode_snapshot() == "server" {
-            self.server_backend_state
-                .as_ref()
-                .and_then(|state| state.active_model.as_deref())
-                .is_some_and(|active| active == model)
-        } else {
-            true
-        };
-        if ready {
-            let hint = self.open_effort_picker();
+        // In server mode this waited for the server's own active model to become
+        // the chosen one. `/model` no longer moves it — it writes the SESSION's
+        // pair — so the wait only ever ended when the two happened to agree, and
+        // every other switch landed back on the chat with no effort prompt
+        // (2026-12-03). The pair is written and persisted above, so there is
+        // nothing to wait for; a refused change never reaches here with the model
+        // in place, and is skipped below.
+        let (provider_id, active_model) = self.active_provider_and_model();
+        if active_model == model {
+            let hint = self.open_effort_picker_for(&provider_id, &model);
             self.push_system_message(hint);
         }
         true
