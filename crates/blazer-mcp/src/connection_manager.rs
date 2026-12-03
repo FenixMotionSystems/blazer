@@ -106,6 +106,11 @@ struct ServerState {
     config: McpServerConfig,
     status: McpServerStatus,
     client: Option<Arc<McpClient>>,
+    /// The last call this connector failed, as `tool: reason`. Kept next to the
+    /// status because it is the same question a person asks the screen —
+    /// "why does this one not work?" — and because a call can fail while the
+    /// connection is perfectly well (decided 03-12).
+    last_error: Option<String>,
     /// The connector's card, as the last handshake carried it. Kept here, and
     /// not only inside the client, because that is where the rest of the
     /// server's state is read from: a screen asking "what does this connector
@@ -117,6 +122,13 @@ struct Inner {
     /// Held only for quick reads and writes, never across an await, so a query
     /// always gets the truth instead of guessing because the lock was busy.
     servers: Mutex<HashMap<String, ServerState>>,
+    /// Whether a connector that lives on the network may be called at all.
+    ///
+    /// A server with its outbound switch off is closed: nothing of it goes out
+    /// (decided 03-12, question 11). The connectors never went through that
+    /// switch. A TUI's own manager never turns this off — it is not a server,
+    /// and the connectors of the person's machine are theirs.
+    outbound_allowed: std::sync::atomic::AtomicBool,
     recoveries: Mutex<HashMap<String, JoinHandle<()>>>,
     events: broadcast::Sender<McpEvent>,
     limits: McpLimits,
@@ -136,6 +148,15 @@ struct Inner {
     origins: Mutex<HashMap<String, McpOrigin>>,
 }
 
+/// Whether this server reaches out over the network: it has a URL, or it says
+/// `http`/`sse`. A `stdio` server runs on this machine and reaches nothing by
+/// itself, which is the distinction the backend's closed mode turns on
+/// (decided 03-12).
+pub fn config_reaches_outside(config: &McpServerConfig) -> bool {
+    config.url.as_deref().is_some_and(|url| !url.trim().is_empty())
+        || matches!(config.server_type.as_str(), "http" | "sse")
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -150,6 +171,14 @@ impl Inner {
     fn set_status(&self, name: &str, status: McpServerStatus) {
         if let Some(server) = lock(&self.servers).get_mut(name) {
             server.status = status;
+        }
+    }
+
+    /// The last call this connector failed, kept for the screens that show it
+    /// next to the connector's state.
+    fn remember_error(&self, name: &str, tool: &str, reason: &str) {
+        if let Some(server) = lock(&self.servers).get_mut(name) {
+            server.last_error = Some(format!("{tool}: {reason}"));
         }
     }
 
@@ -485,6 +514,7 @@ impl McpConnectionManager {
                 acceptance_path: Mutex::new(None),
                 connectors_path: Mutex::new(None),
                 origins: Mutex::new(origins),
+                outbound_allowed: std::sync::atomic::AtomicBool::new(true),
             }),
         }
     }
@@ -494,6 +524,7 @@ impl McpConnectionManager {
             config,
             status: McpServerStatus::Disconnected { last_error: None },
             client: None,
+            last_error: None,
             card: None,
         }
     }
@@ -862,6 +893,47 @@ impl McpConnectionManager {
             .and_then(|server| server.client.clone())
     }
 
+    /// A failed call, as the model reads it and as the screens keep it.
+    ///
+    /// Two things happen here and nowhere else: the reason is wrapped in the
+    /// error block — the twin of `<untrusted_mcp_content>`, so the model can
+    /// tell "the connector failed" from "Blazer refused" and tell the person
+    /// why — and the connector's last error is remembered, which is what
+    /// `/extras` and the web's Connectors screen show beside its state.
+    fn failed(&self, server: &str, tool: &str, reason: String) -> anyhow::Error {
+        self.inner.remember_error(server, tool, &reason);
+        anyhow::anyhow!(crate::wrap_untrusted_mcp_error(server, tool, &reason))
+    }
+
+    /// The last call this connector failed, as `tool: reason`, or `None` when
+    /// it has not failed since this process started.
+    pub fn last_error(&self, name: &str) -> Option<String> {
+        lock(&self.inner.servers)
+            .get(name)
+            .and_then(|server| server.last_error.clone())
+    }
+
+    /// Whether this manager may call connectors that live on the network.
+    ///
+    /// A backend with `allow_outbound_api = false` is closed and sets this to
+    /// `false` on its own managers; everything else leaves it alone. It is not
+    /// a per-connector setting: it is the backend's, applied here because this
+    /// is the one door every surface calls a connector through — the web chat,
+    /// a coder job and a TUI in server mode (lote 46).
+    pub fn set_outbound_allowed(&self, allowed: bool) {
+        self.inner
+            .outbound_allowed
+            .store(allowed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the named connector reaches out over the network, or `None`
+    /// when this manager has no server by that name.
+    pub fn reaches_outside(&self, name: &str) -> Option<bool> {
+        lock(&self.inner.servers)
+            .get(name)
+            .map(|server| config_reaches_outside(&server.config))
+    }
+
     fn not_available(&self, name: &str) -> anyhow::Error {
         match self.server_status(name) {
             None => {
@@ -893,8 +965,25 @@ impl McpToolExecutor for McpConnectionManager {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> anyhow::Result<String> {
+        // A closed backend does not reach a connector that lives on the
+        // network; one that runs on this machine is inside the fence already
+        // (decided 03-12, question 11).
+        if self.reaches_outside(server_name) == Some(true)
+            && !self
+                .inner
+                .outbound_allowed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // Marked like every other failure of a call (lote 52, task 5):
+            // one shape for what the model has to tell the person.
+            return Err(self.failed(
+                server_name,
+                tool_name,
+                "Connector is reached over the network and this backend is closed (backend.allow_outbound_api is false): nothing of it goes out. A connector that runs on this machine (stdio) still works.".to_string(),
+            ));
+        }
         let Some(client) = self.client(server_name) else {
-            return Err(self.not_available(server_name));
+            return Err(self.failed(server_name, tool_name, self.not_available(server_name).to_string()));
         };
         // Off is off: a connector nobody switched on is not called, and the
         // answer says where the switch is instead of pretending it is broken.
@@ -909,9 +998,13 @@ impl McpToolExecutor for McpConnectionManager {
         let increases = self.increases_of(server_name);
         if !increases.is_empty() {
             let asking: Vec<String> = increases.iter().map(Demand::describe_en).collect();
-            return Err(anyhow::anyhow!(
-                "MCP server '{server_name}' now asks for more than you accepted: {}. Say yes again with `/extras {server_name} on`, or in the web's Connectors screen, and this call works.",
-                asking.join("; ")
+            return Err(self.failed(
+                server_name,
+                tool_name,
+                format!(
+                    "MCP server '{server_name}' now asks for more than you accepted: {}. Say yes again with `/extras {server_name} on`, or in the web's Connectors screen, and this call works.",
+                    asking.join("; ")
+                ),
             ));
         }
         let limit = lock(&self.inner.servers)
@@ -925,24 +1018,29 @@ impl McpToolExecutor for McpConnectionManager {
             Err(_) => {
                 let why = format!("'{tool_name}' got no answer in {} s", limit.as_secs());
                 self.inner.check_health(server_name, client, why.clone());
-                Err(anyhow::anyhow!(
-                    "MCP server '{server_name}': {why}. A longer limit goes in toolTimeoutSecs in mcp.json."
+                Err(self.failed(
+                    server_name,
+                    tool_name,
+                    format!(
+                        "MCP server '{server_name}': {why}. A longer limit goes in toolTimeoutSecs in mcp.json."
+                    ),
                 ))
             }
             Ok(Err(e)) => {
                 // The server may have refused this call and be perfectly fine.
                 self.inner.check_health(server_name, client, e.to_string());
-                Err(e)
+                Err(self.failed(server_name, tool_name, e.to_string()))
             }
             Ok(Ok(res)) if res.is_error => {
                 // Keep what the tool said: a CAD validate → repair loop
                 // needs the error text, not just that it failed.
                 let detail = mcp_result_to_string(&res);
-                if detail.trim().is_empty() {
-                    Err(anyhow::anyhow!("Tool returned an error."))
+                let why = if detail.trim().is_empty() {
+                    "Tool returned an error.".to_string()
                 } else {
-                    Err(anyhow::anyhow!("Tool returned an error: {detail}"))
-                }
+                    format!("Tool returned an error: {detail}")
+                };
+                Err(self.failed(server_name, tool_name, why))
             }
             Ok(Ok(res)) => {
                 let text = mcp_result_to_string(&res);
@@ -1050,6 +1148,7 @@ impl McpToolExecutor for McpConnectionManager {
             .filter(|(name, _)| switches.is_mcp_enabled(name))
             .map(|(name, server)| McpServerSnapshot {
                 name: name.clone(),
+                last_error: server.last_error.clone(),
                 state: match &server.status {
                     McpServerStatus::Connected { tool_count } => McpServerState::Up {
                         tools: *tool_count,
@@ -1098,6 +1197,83 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    // Decision of 03-12: the backend's closed mode (allow_outbound_api off)
+    // has to reach the connectors too, so the server has to know which of them
+    // leave this machine and which do not.
+    #[test]
+    fn a_server_says_whether_it_reaches_outside() {
+        let mut configs = make_configs(&["local"]);
+        let remote = McpServerConfig {
+            name: "remoto".to_string(),
+            command: None,
+            url: Some("https://mcp.example/sse".to_string()),
+            server_type: "http".to_string(),
+            ..configs.get("local").cloned().unwrap()
+        };
+        configs.insert("remoto".to_string(), remote);
+        // `sse` is the name older configs carry for the same remote server.
+        let older = McpServerConfig {
+            name: "viejo".to_string(),
+            command: None,
+            url: Some("https://mcp.example/sse".to_string()),
+            server_type: "sse".to_string(),
+            ..configs.get("local").cloned().unwrap()
+        };
+        configs.insert("viejo".to_string(), older);
+        let mgr = McpConnectionManager::new(configs);
+
+        assert_eq!(mgr.reaches_outside("local"), Some(false), "stdio stays here");
+        assert_eq!(mgr.reaches_outside("remoto"), Some(true));
+        assert_eq!(mgr.reaches_outside("viejo"), Some(true));
+        assert_eq!(mgr.reaches_outside("nadie"), None, "an unknown name is not a connector");
+    }
+
+    // Decision of 03-12, question 11: the backend's closed mode is the
+    // manager's too. It refuses before it even looks for a connection, because
+    // the point is not to try.
+    #[tokio::test]
+    async fn a_closed_manager_does_not_call_a_remote_connector() {
+        let mut configs = make_configs(&["local"]);
+        configs.insert(
+            "remoto".to_string(),
+            McpServerConfig {
+                name: "remoto".to_string(),
+                command: None,
+                url: Some("https://mcp.example/mcp".to_string()),
+                server_type: "http".to_string(),
+                ..configs.get("local").cloned().unwrap()
+            },
+        );
+        let mgr = McpConnectionManager::new(configs);
+        mgr.set_outbound_allowed(false);
+
+        let refused = mgr
+            .call_mcp_tool("remoto", "leer", serde_json::json!({}))
+            .await
+            .expect_err("a closed backend does not reach a remote connector")
+            .to_string();
+        assert!(refused.contains("allow_outbound_api"), "{refused}");
+        assert!(refused.contains("stdio"), "it says what still works: {refused}");
+
+        // The local one is not refused for being closed: it fails because it
+        // was never connected, which is a different sentence.
+        let local = mgr
+            .call_mcp_tool("local", "leer", serde_json::json!({}))
+            .await
+            .expect_err("it was never connected")
+            .to_string();
+        assert!(!local.contains("allow_outbound_api"), "{local}");
+
+        // And an open manager does try the remote one.
+        mgr.set_outbound_allowed(true);
+        let open = mgr
+            .call_mcp_tool("remoto", "leer", serde_json::json!({}))
+            .await
+            .expect_err("it was never connected")
+            .to_string();
+        assert!(!open.contains("allow_outbound_api"), "{open}");
     }
 
     #[test]

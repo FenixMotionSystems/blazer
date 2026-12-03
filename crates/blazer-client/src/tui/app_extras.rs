@@ -37,6 +37,9 @@ pub(super) struct McpConnectorView {
     /// The server's own connectors are switched in the web: their switch is on
     /// the other machine, and this screen says so instead of pretending.
     pub switchable: bool,
+    /// The last call it failed, as `tool: reason`. A connector can be on and
+    /// still fail every call, and this is the line that says why (03-12).
+    pub last_error: Option<String>,
 }
 
 impl McpConnectorView {
@@ -117,6 +120,7 @@ fn mcp_views(manager: &McpConnectionManager) -> Vec<McpConnectorView> {
                 switch_on: manager.is_switched_on(&name),
                 tools: manager.tool_names_of(&name),
                 switchable: true,
+                last_error: manager.last_error(&name),
                 name,
             }
         })
@@ -145,6 +149,7 @@ fn server_views(catalog: Option<&crate::server_mcp::ServerMcpCatalog>) -> Vec<Mc
                         .map(|tool| tool.tool_name.clone())
                         .collect(),
                     switchable: false,
+                    last_error: None,
                     name: connector.name,
                 })
                 .collect()
@@ -375,6 +380,11 @@ fn mcp_rows(lang: &LanguageIdentifier, mcp: &[McpConnectorView]) -> Vec<String> 
                 lines.push(i18n::t(lang, "extras-mcp-untrusted", &[("tools", &tools)]).into_owned());
             }
         }
+        if let Some(reason) = &view.last_error {
+            lines.push(
+                i18n::t(lang, "extras-mcp-last-error", &[("reason", reason)]).into_owned(),
+            );
+        }
         for demand in &view.increases {
             lines.push(
                 i18n::t(
@@ -529,6 +539,7 @@ mod tests {
             switch_on: false,
             tools: vec!["leer".to_string(), "escribir".to_string()],
             switchable: true,
+            last_error: None,
         }
     }
 
@@ -616,6 +627,35 @@ mod tests {
         );
         // Decision of 02-12: no jail in v1, said where the person says yes.
         assert!(text.contains("corre sin jaula"), "{text}");
+    }
+
+    // Decision of 03-12: the last error of a connector sits beside its state,
+    // because the connector that fails every call is the one the person opens
+    // this screen for.
+    #[test]
+    fn the_mcp_section_shows_the_last_error_beside_the_state() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("connectors.json");
+        let mut broken = view(
+            "correo",
+            "0.3.0",
+            blazer_mcp::card::ConnectorScope::Server,
+            &[],
+            &[],
+            Vec::new(),
+        );
+        broken.last_error = Some("mail_read: the inbox is not reachable".to_string());
+        let views = vec![broken];
+        let es = extras_command_on(&es(), &path, &views, "").unwrap();
+        assert!(
+            es.contains("Último error: mail_read: the inbox is not reachable"),
+            "{es}"
+        );
+        let en = extras_command_on(&"en".parse().unwrap(), &path, &views, "").unwrap();
+        assert!(
+            en.contains("Last error: mail_read: the inbox is not reachable"),
+            "{en}"
+        );
     }
 
     #[test]

@@ -47,6 +47,10 @@ pub struct ServerConnector {
     /// Its handshake's guide, when it wrote one.
     #[serde(default)]
     pub instructions: Option<String>,
+    /// The last call this connector failed on the server, as `tool: reason`:
+    /// what `/extras` shows beside its state (decided 03-12).
+    #[serde(default)]
+    pub last_error: Option<String>,
     #[serde(default)]
     pub tools: Vec<McpToolEntry>,
 }
@@ -233,6 +237,7 @@ impl McpToolExecutor for ServerMcpCatalog {
                         ConnectorState::Down => McpServerState::Down,
                     },
                     instructions: connector.instructions,
+                    last_error: connector.last_error,
                 })
                 .collect(),
         )

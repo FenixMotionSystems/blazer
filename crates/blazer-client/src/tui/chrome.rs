@@ -78,6 +78,24 @@ fn fit_path_tail(path: &str, max: usize) -> String {
     format!("…{tail}")
 }
 
+/// What the bar says about money, or `None` when it says nothing.
+///
+/// A subscription is not a meter: the turn costs nothing extra, so `$0.00+`
+/// was the truth and also a lie — the person is spending a share of a window,
+/// and the windows are what the bar shows beside this (decided 03-12). When the
+/// provider announces none, the bar says what the plan is instead of a price.
+fn spend_text_for_the_bar(app: &App) -> Option<String> {
+    let (provider, _model) = app.active_provider_and_model();
+    if blazer_common::usage::is_subscription_provider(&provider) {
+        return if app.usage_windows.is_empty() {
+            Some(crate::tr!(app, "bar-subscription").to_string())
+        } else {
+            None
+        };
+    }
+    app.session_spend().header_text()
+}
+
 pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &Theme) {
     let session_name: String = app
         .visible_session_title()
@@ -295,9 +313,7 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
         ));
         usage_spans.push(Span::styled(" · ", Style::default().fg(theme.fg_dim)));
     }
-    let spend_spans: Vec<Span> = app
-        .session_spend()
-        .header_text()
+    let spend_spans: Vec<Span> = spend_text_for_the_bar(app)
         .map(|spent| {
             vec![
                 Span::styled(
@@ -1008,6 +1024,85 @@ mod narrow_header_tests {
             assert!(screen.contains("$0.0086"), "{width} columns: {screen}");
             assert!(screen.contains("BLAZER"), "{width} columns: {screen}");
         }
+    }
+
+    // Decision of 03-12: `$0.00+` on a plan is a price that does not exist.
+    // The bar shows the plan's own windows when the provider announces them,
+    // and the word when it does not.
+    #[test]
+    fn a_subscription_shows_its_use_and_never_a_price() {
+        let mut app = App::default();
+        app.connection_snapshot.provider = Some("chatgpt".to_string());
+        app.set_session_spend_for_tests(SessionSpend {
+            usd: 0.0,
+            calls: 3,
+            unpriced: 3,
+            ..Default::default()
+        });
+        app.project_label = "~/proyectos/blazer".to_string();
+        let theme = Theme::default();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!screen.contains("$0.00"), "no price on a plan: {screen}");
+        assert!(screen.contains("suscripción"), "{screen}");
+
+        // With the windows the provider sends, those are the figure: the word
+        // steps aside.
+        app.usage_windows = vec![blazer_common::usage::UsageWindow {
+            label: "5h".to_string(),
+            used_percent: 12.0,
+            window_minutes: 300,
+            resets_at_unix: None,
+        }];
+        let mut terminal = Terminal::new(TestBackend::new(120, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!screen.contains("$0.00"), "{screen}");
+        assert!(screen.contains("5h 88%"), "{screen}");
+        assert!(!screen.contains("suscripción"), "{screen}");
+    }
+
+    /// A metered provider keeps its price: two instruments, two currencies.
+    #[test]
+    fn a_metered_provider_still_shows_its_price() {
+        let mut app = App::default();
+        app.connection_snapshot.provider = Some("mistral".to_string());
+        app.set_session_spend_for_tests(SessionSpend {
+            usd: 0.0086,
+            calls: 2,
+            ..Default::default()
+        });
+        let mut terminal = Terminal::new(TestBackend::new(120, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &Theme::default()))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("$0.0086"), "{screen}");
+        assert!(!screen.contains("suscripción"), "{screen}");
     }
 
     #[test]

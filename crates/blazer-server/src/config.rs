@@ -3127,7 +3127,8 @@ active_provider = "main"
 /// drifted entirely still deserialises — into silence. Parsing therefore
 /// proves nothing on its own, and these assertions read values back out.
 /// The file is a promise to anyone cloning the repo: copy it, edit it, it
-/// works. Written for the OSS release; see docs/PENDING_FIXES.md.
+/// works. Written for the OSS release, and it is kept honest by the
+/// assertions below.
 #[cfg(test)]
 mod shipped_server_example {
     use super::Config;

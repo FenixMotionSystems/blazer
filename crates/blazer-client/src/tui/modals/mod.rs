@@ -4039,7 +4039,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             }
             if let Some((machine, connected)) = remote_rows.get(&entry.id) {
                 // Which computer has it, and whether it is there right now:
-                // the two things that decide whether `/remote take` can ask it
+                // the two things that decide whether `/session take` can ask it
                 // to let go.
                 let label = if *connected {
                     format!(" {machine}")
@@ -5216,7 +5216,7 @@ pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &T
     );
 }
 
-/// The remote control's two questions, as a list: `/remote take`'s yes and
+/// The remote control's two questions, as a list: the hand-over's yes and
 /// `/remote folder`'s folder. Arrows walk it, Enter runs the order the row
 /// stands for, Esc leaves it — the shape every other picker here has.
 pub fn render_remote_prompt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {

@@ -232,6 +232,7 @@ mod tests {
                             tools: tools.len(),
                         },
                         instructions: guide.clone(),
+                        last_error: None,
                     })
                     .collect(),
             )

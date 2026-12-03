@@ -641,9 +641,14 @@ pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
     let image_analysis_available =
         vision_supported && (dedicated_vision || !agent_has_native_vision);
     let allow_outbound_api = state.backend.allow_outbound_api();
+    // A closed backend keeps `mcp_call` for the connectors that run on this
+    // machine; the remote ones are neither offered nor callable (03-12).
     let has_mcp = active_mcp_manager(state)
         .await
-        .map(|manager| !manager.server_names().is_empty())
+        .map(|manager| crate::mcp_handlers::connectors_this_backend_may_use(
+            state.config.backend.allow_outbound_api,
+            Some(&manager),
+        ))
         .unwrap_or(false);
 
     [

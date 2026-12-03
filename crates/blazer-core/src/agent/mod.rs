@@ -493,7 +493,7 @@ impl ResolvedMcpCall {
 /// permission mode / surface) is unit-testable without constructing a full `Agent`.
 /// Tools that ask a human in EVERY mode (bypass/YOLO and the web blanket-allow
 /// included). Money-spending calls, and changes to the skills that steer every
-/// future session (PENDING_FIXES 30). A subagent cannot ask anyone, so for it
+/// future session. A subagent cannot ask anyone, so for it
 /// these are refused (see `run_loop`).
 pub fn always_requires_approval(tool_type: &ToolType) -> bool {
     matches!(
@@ -11179,8 +11179,8 @@ mod approval_gating_tests {
 
     #[test]
     fn skill_changes_ask_a_human_on_every_surface_and_mode() {
-        // PENDING_FIXES 30: creating or refining a skill steers every future
-        // session, so it asks even under the web blanket-allow and in bypass.
+        // Creating or refining a skill steers every future session, so it
+        // asks even under the web blanket-allow and in bypass.
         for tool in [ToolType::SkillWrite, ToolType::SkillRefine] {
             for mode in [
                 PermissionMode::Default,

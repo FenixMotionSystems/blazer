@@ -118,6 +118,18 @@ pub fn windows_for_status_bar(windows: &[UsageWindow]) -> Vec<&UsageWindow> {
     shown
 }
 
+/// Providers that bill a plan rather than a meter, by the id the catalogue
+/// gives them.
+///
+/// On one of these a price is fiction — the turn costs nothing extra — so the
+/// status bar shows the plan's own windows instead of money, and the word when
+/// the provider announces none (decided 03-12). `chatgpt` is the subscription
+/// this code talks to (the Responses API of a ChatGPT account); an API key
+/// under the same name is a different thing and is priced as one.
+pub fn is_subscription_provider(provider_id: &str) -> bool {
+    matches!(provider_id.trim().to_ascii_lowercase().as_str(), "chatgpt")
+}
+
 /// Above this a window is worth flagging.
 pub const WARN_PERCENT: f32 = 75.0;
 /// Above this it is nearly spent.
@@ -226,6 +238,17 @@ mod tests {
             ("x-codex-secondary-window-minutes", "10080"),
             ("x-codex-secondary-reset-at", "1789483583"),
         ])
+    }
+
+    // Decision of 03-12: with a subscription the bar shows the plan's use, not
+    // a price. The list is small and explicit on purpose.
+    #[test]
+    fn the_subscription_providers_are_named_one_by_one() {
+        assert!(is_subscription_provider("chatgpt"));
+        assert!(is_subscription_provider(" ChatGPT "));
+        assert!(!is_subscription_provider("openai"));
+        assert!(!is_subscription_provider("mistral"));
+        assert!(!is_subscription_provider(""));
     }
 
     #[test]

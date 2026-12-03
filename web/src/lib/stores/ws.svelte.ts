@@ -35,6 +35,7 @@ import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnec
 import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
 import { artifactDisplayName } from '$lib/artifactLinks';
+import { maskKeyShapes } from '$lib/configDesigner';
 import { coderAnswer, coderSteer, coderStop } from '$lib/coderControl';
 import { placeTurnArtifactsAtEnd } from '$lib/chat/reloadedTurns';
 import { ReloadGate } from '$lib/chat/reloadGate';
@@ -2982,10 +2983,15 @@ export function sendConfigChatMessage(content: string): void {
   _needsAssistantRollover = false;
 
   const messageId = crypto.randomUUID();
+  // The person's own message is painted with any key-shaped text taken out,
+  // by the same shapes the server uses before the model reads it: what reaches
+  // the screen and what reaches the model agree (decided 03-12). The server
+  // gets the words as typed and does its own filtering; a list that drifts is
+  // caught by `configDesigner.test.ts`.
   ws.configMessages.push({
     id: messageId,
     role: 'user',
-    content,
+    content: maskKeyShapes(content).text,
     timestamp: now(),
   });
 

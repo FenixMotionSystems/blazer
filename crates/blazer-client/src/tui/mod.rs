@@ -762,10 +762,10 @@ pub struct App {
     recap_inflight: std::collections::HashSet<String>,
     /// Where the background call leaves its result for the loop.
     recap_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_recap::RecapOutcome>>>,
-    /// `/remote take` answers: the request runs on the runtime (it used to
+    /// `/session take` answers: the request runs on the runtime (it used to
     /// freeze the TUI for up to 20 s) and leaves its answer here for the loop.
     remote_take_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_remote::RemoteTakeOutcome>>>,
-    /// Sessions with a `/remote take` in flight, so a second order says so
+    /// Sessions with a `/session take` in flight, so a second order says so
     /// instead of posting the same request again.
     remote_take_inflight: std::collections::HashSet<String>,
     /// The "no recap model configured" notice is shown once per run.
@@ -857,13 +857,13 @@ pub struct App {
     pub(crate) deck: deck::DeckState,
     /// Copies of sessions that belong to another computer, as the server last
     /// listed them. The picker shows them next to the local ones, and opening
-    /// one brings it here read-only until `/remote take` says otherwise.
+    /// one brings it here read-only until `/session take` says otherwise.
     pub(crate) remote_copies: Vec<app_remote::RemoteCopyRow>,
     /// A copy waiting for the person to say in which folder to continue, when
     /// the one the session worked in does not exist here. Never created on its
     /// own: `is_dir` is checked before anything is unpacked.
     pub(crate) pending_remote_copy: Option<app_remote::PendingRemoteCopy>,
-    /// A `/remote take` of a session whose owner is away, waiting for the yes
+    /// A `/session take` of a session whose owner is away, waiting for the yes
     /// that moves it. Nothing happens without it.
     pub(crate) pending_take: Option<app_remote::PendingTake>,
     /// `/take` between two windows of this machine (D2): the request this

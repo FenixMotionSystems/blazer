@@ -6421,8 +6421,7 @@ pub enum PermissionResult {
 /// These files are a promise to anyone cloning the repo: copy this, edit the
 /// values, it works. Nothing enforced that promise, and a config example that
 /// silently stopped matching its struct is the first thing an outsider hits
-/// and the last thing anyone here would notice. Written for the OSS release —
-/// see the checklist in docs/PENDING_FIXES.md.
+/// and the last thing anyone here would notice. Written for the OSS release.
 #[cfg(test)]
 mod shipped_example_configs {
     use std::path::PathBuf;

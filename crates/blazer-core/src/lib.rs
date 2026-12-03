@@ -48,6 +48,8 @@ pub mod wire;
 pub mod worktree;
 
 #[cfg(test)]
+pub(crate) mod repo_docs;
+#[cfg(test)]
 pub(crate) mod test_support;
 
 #[cfg(feature = "mock")]
