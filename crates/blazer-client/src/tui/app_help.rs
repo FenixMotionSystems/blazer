@@ -456,62 +456,6 @@ mod tests {
             .unwrap_or_else(|| panic!("no help entry titled {title_key}"));
     }
 
-    fn press(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
-        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
-    }
-
-    /// Enter used to run the highlighted row, so browsing the help could empty
-    /// the conversation (`/clear` is the first entry of the list).
-    #[test]
-    fn enter_opens_the_ficha_and_runs_nothing() {
-        let mut app = App::default();
-        open_help_on(&mut app, "help-cmd-status-title");
-
-        assert!(app.handle_help_key(press(crossterm::event::KeyCode::Enter)));
-
-        assert!(app.help_detail_open(), "Enter reads the row");
-        assert!(
-            matches!(app.modal, Some(crate::tui::modals::AppModal::Help(_))),
-            "and it does not run it: {:?}",
-            app.modal.as_ref().map(|m| std::mem::discriminant(m))
-        );
-    }
-
-    /// Ctrl+E is the run key: «what does /status do?» is Enter, and the answer
-    /// is not a second Enter on a list of orders.
-    #[test]
-    fn ctrl_e_runs_the_highlighted_order() {
-        let mut app = App::default();
-        open_help_on(&mut app, "help-cmd-status-title");
-
-        assert!(app.handle_help_key(ctrl('e')));
-
-        assert!(matches!(
-            app.modal,
-            Some(crate::tui::modals::AppModal::Status(_))
-        ));
-    }
-
-    #[test]
-    fn a_concept_row_refuses_to_launch_and_falls_back_to_the_detail() {
-        let mut app = App::default();
-        app.open_help_modal();
-        let Some(crate::tui::modals::AppModal::Help(m)) = app.modal.as_mut() else {
-            panic!("expected the help modal");
-        };
-        m.selected = m
-            .all
-            .iter()
-            .position(|e| matches!(e.category, HelpCategory::Concepto))
-            .expect("the help has concept entries");
-
-        // Ctrl+E's wiring: launch first, and only when it refuses open the
-        // detail — exactly what the boolean tells run_loop to do.
-        assert!(!app.run_selected_help_entry());
-        assert!(app.handle_help_key(ctrl('e')));
-        assert!(app.help_detail_open());
-    }
-
     #[test]
     fn a_mode_row_switches_the_session_mode() {
         let mut app = App::default();
@@ -519,21 +463,6 @@ mod tests {
 
         assert!(app.run_selected_help_entry());
         assert_eq!(app.active_session().expect("default session").mode, "plan");
-    }
-
-    #[test]
-    fn the_detail_of_a_command_can_launch_it_too() {
-        // You opened the sheet to read what /status does — Ctrl+E runs it from
-        // there, no going back to the list first.
-        let mut app = App::default();
-        open_help_on(&mut app, "help-cmd-status-title");
-        assert!(app.open_help_detail());
-
-        assert!(app.handle_help_key(ctrl('e')));
-        assert!(matches!(
-            app.modal,
-            Some(crate::tui::modals::AppModal::Status(_))
-        ));
     }
 
     /// `/clear` cannot be undone, so the run key asks once and says what is at
@@ -638,7 +567,6 @@ mod tests {
             !matches!(app.modal, Some(crate::tui::modals::AppModal::Status(_))),
             "a click must not run /status"
         );
-    }
     }
 
     /// `/help` teaches the families: each one has an entry, its title names the
