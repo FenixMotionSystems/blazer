@@ -826,9 +826,9 @@ fn parent_session(request: &OpenAiChatRequest) -> Option<String> {
 /// provider, and treating `Some("")` as a route would send the request to the
 /// provider called "" — or, worse, quietly to the active one.
 fn names_a_pair(provider_id: Option<&str>, model: Option<&str>) -> bool {
-    let named = |value: Option<&str>| -> Option<&str> {
+    fn named(value: Option<&str>) -> Option<&str> {
         value.map(str::trim).filter(|v| !v.is_empty())
-    };
+    }
     named(provider_id).is_some() || named(model).is_some()
 }
 
@@ -1827,7 +1827,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         let turns = Arc::new(RelayTurns::new());
         let turn = turns.begin(Some("conv-1"), CallKind::Session);
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
 
         // The next answer for the same conversation takes its place.
         let replacement = turns.begin(Some("conv-1"), CallKind::Session);
@@ -1849,7 +1849,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         let turns = Arc::new(RelayTurns::new());
         let turn = turns.begin(Some("conv-1"), CallKind::Session);
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
         tx.send(StreamEvent::Token { content: "Blur Cam y".into() })
             .await
             .unwrap();
@@ -1952,7 +1952,7 @@ mod tests {
             turn.cancel_token(),
         )
         .await;
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
 
         sse.next().await.expect("the first frame arrives");
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1992,12 +1992,12 @@ mod tests {
         let (turn_tx, turn_rx) = mpsc::channel(4);
         let session = turns.begin(Some("conv-1"), CallKind::Session);
         let session_token = session.cancel_token();
-        let mut turn_frames = Box::pin(sse_stream(turn_rx, session));
+        let mut turn_frames = Box::pin(sse_stream(turn_rx, session, blazer_common::llm::TurnState::new()));
 
         let (aux_tx, aux_rx) = mpsc::channel(4);
         let aux = turns.begin(Some("conv-1"), CallKind::Aux);
         let aux_token = aux.cancel_token();
-        let mut aux_frames = Box::pin(sse_stream(aux_rx, aux));
+        let mut aux_frames = Box::pin(sse_stream(aux_rx, aux, blazer_common::llm::TurnState::new()));
 
         assert!(
             !session_token.is_cancelled(),
@@ -3791,7 +3791,7 @@ mod tests {
             turn.cancel_token(),
         )
         .await;
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
         let mut frames = String::new();
         while let Some(Ok(bytes)) = sse.next().await {
             frames.push_str(&String::from_utf8_lossy(&bytes));
@@ -3883,7 +3883,7 @@ mod tests {
             turn.cancel_token(),
         )
         .await;
-        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut sse = Box::pin(sse_stream(rx, turn, blazer_common::llm::TurnState::new()));
         let mut frames = String::new();
         while let Some(Ok(bytes)) = sse.next().await {
             frames.push_str(&String::from_utf8_lossy(&bytes));
