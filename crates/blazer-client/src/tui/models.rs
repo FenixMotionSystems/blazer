@@ -235,9 +235,25 @@ pub struct BlazerClientTomlConnection {
     /// static endpoint pointed at one model at a time, so a single override is
     /// still the right shape here. Per-model catalog efforts (for the direct
     /// provider catalog, which DOES list many models) are looked up separately
-    /// in `llm_config_from_client_toml` and only fall back to this flat field
-    /// when unset.
+    /// in `llm_config_from_client_toml`, and this flat field wins when it speaks
+    /// for the model in force.
+    ///
+    /// One value, but not one for every turn: the two fields below say which
+    /// model it is for. Without them it was a property of the whole connection,
+    /// so the `high` written next to `deepseek-v4.1-flash` also ran every
+    /// ChatGPT turn at `high` (audit finding 5, 2026-12-03). `/effort` writes
+    /// the pair with the level; a config written before that names it through
+    /// its own `provider`/`model` (or `server_provider`/`server_model`), which
+    /// is what the resolver falls back to.
     pub reasoning_effort: Option<String>,
+    /// The provider `reasoning_effort` was chosen for. Absent means "nobody
+    /// recorded one": the resolver then reads the pair the connection itself
+    /// names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_provider: Option<String>,
+    /// The model `reasoning_effort` was chosen for. Same rule as above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort_model: Option<String>,
     /// Remote session-sync slug this project is linked to (the "git remote" for
     /// sessions). Set with `/link <slug>`; used by `/sync` to push/pull.
     pub sync_slug: Option<String>,

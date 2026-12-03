@@ -832,6 +832,10 @@ impl App {
 
     /// The model and effort the next turn will use, through the same path the
     /// `/model` and `/effort` orders take.
+    ///
+    /// The pair is applied before the effort: an effort is recorded against the
+    /// model it was chosen for (`connection_effort_for_pair`), so writing it
+    /// first would attribute it to the model this command is replacing.
     fn deck_set_model(
         &mut self,
         session_id: &str,
@@ -845,12 +849,14 @@ impl App {
             if let Err(error) = Self::normalize_reasoning_effort_arg(effort, &self.lang) {
                 return DeckAnswer::plain(error);
             }
-            self.set_reasoning_effort_for_current_connection(Some(effort));
         }
         if let Some(model) = model {
             if let Err(error) = self.set_session_pair_in(session_id, None, Some(model)) {
                 return DeckAnswer::plain(error);
             }
+        }
+        if let Some(effort) = reasoning_effort.as_deref() {
+            self.set_reasoning_effort_for_current_connection(Some(effort));
         }
         DeckAnswer::ok()
     }
@@ -1506,5 +1512,42 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), publisher).await;
         shutdown.cancel();
         let _ = server.await;
+    }
+
+    /// El Deck aplica la pareja ANTES del esfuerzo.
+    ///
+    /// Un esfuerzo se guarda con el modelo para el que se elige. Al revés, el
+    /// comando grabaría el nivel con el modelo que está sustituyendo, y el
+    /// modelo nuevo no lo recibiría.
+    #[test]
+    fn a_deck_set_model_records_the_effort_for_the_model_it_just_named() {
+        let (mut app, _parent_rx, _child_rx) = app_with_two_sessions();
+        let dir = tempfile::TempDir::new().unwrap();
+        let _path = crate::tui::config_paths::test_override::override_client_config_path(
+            dir.path().join("blazer-client.toml"),
+        );
+        app.connection_snapshot.mode = Some("direct".into());
+        app.connection_snapshot.provider = Some("chatgpt".into());
+        app.sessions.get_mut("child").unwrap().provider_id = Some("chatgpt".into());
+
+        app.deck_apply_order(DeckOrder::SetModel {
+            session_id: "child".into(),
+            model: Some("gpt-6-luna".into()),
+            reasoning_effort: Some("low".into()),
+        });
+
+        assert_eq!(
+            app.connection_snapshot.reasoning_effort.as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            app.connection_snapshot.reasoning_effort_model.as_deref(),
+            Some("gpt-6-luna"),
+            "the level belongs to the model this command named"
+        );
+        assert_eq!(
+            app.connection_snapshot.reasoning_effort_provider.as_deref(),
+            Some("chatgpt")
+        );
     }
 }

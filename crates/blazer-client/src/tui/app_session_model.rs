@@ -101,7 +101,36 @@ impl App {
 
     /// Pure core of [`session_connection_snapshot`], so tests and detached
     /// callers can build the same connection without an `App`.
+    ///
+    /// The flat `[connection].reasoning_effort` comes out of here already
+    /// scoped to the pair it was written for: this is the function that decides
+    /// WHICH pair the next request carries, so it is the one that can tell
+    /// whether that effort is still about it. A session that moved to another
+    /// provider's model does not inherit it (audit finding 5, 2026-12-03); the
+    /// model's own configuration answers instead.
     pub(super) fn connection_for_pair(
+        connection: &BlazerClientTomlConnection,
+        provider_id: Option<&str>,
+        model: Option<&str>,
+    ) -> BlazerClientTomlConnection {
+        let mut effective = Self::pair_endpoint_for(connection, provider_id, model);
+        let turn_model = effective
+            .model
+            .as_deref()
+            .or(effective.model_name.as_deref())
+            .unwrap_or_default();
+        effective.reasoning_effort = Self::connection_effort_for_pair(
+            connection,
+            effective.provider.as_deref(),
+            turn_model,
+        );
+        effective
+    }
+
+    /// The endpoint, provider and model `connection` resolves to for a session
+    /// on `(provider_id, model)` — everything except the effort, which
+    /// [`Self::connection_for_pair`] settles once the pair is final.
+    fn pair_endpoint_for(
         connection: &BlazerClientTomlConnection,
         provider_id: Option<&str>,
         model: Option<&str>,
@@ -753,6 +782,49 @@ mod tests {
             created_at: "2026-07-01T00:00:00Z".into(),
             last_updated: "2026-07-01T00:00:00Z".into(),
         }
+    }
+
+    /// El esfuerzo llano de `[connection]` es de la pareja junto a la que se
+    /// escribió, y solo de ella.
+    ///
+    /// En modo directo la conexión ES una pareja (`provider`/`model`), así que
+    /// su `reasoning_effort` no dice nada de otro modelo. Esto no cambiaba
+    /// nada mientras la única pareja posible fuera esa; cambia en cuanto una
+    /// sesión se mueve a otro proveedor, porque `connection_for_pair` reescribe
+    /// la pareja y el valor la seguía (hallazgo 5 de la auditoría, 03-12).
+    #[test]
+    fn a_session_on_another_pair_does_not_inherit_the_connections_effort() {
+        let connection = BlazerClientTomlConnection {
+            mode: Some("direct".into()),
+            provider: Some("opencode-go".into()),
+            base_url: Some("http://localhost:1234/v1".into()),
+            model: Some("deepseek-v4.1-flash".into()),
+            reasoning_effort: Some("high".into()),
+            ..BlazerClientTomlConnection::default()
+        };
+
+        let same = App::connection_for_pair(
+            &connection,
+            Some("opencode-go"),
+            Some("deepseek-v4.1-flash"),
+        );
+        assert_eq!(
+            same.reasoning_effort.as_deref(),
+            Some("high"),
+            "la pareja para la que se escribió lo conserva"
+        );
+
+        let other =
+            App::connection_for_pair(&connection, Some("chatgpt"), Some("gpt-6.2-sol"));
+        assert_eq!(
+            other.reasoning_effort, None,
+            "otro proveedor no hereda el esfuerzo de deepseek"
+        );
+        assert_eq!(
+            connection.reasoning_effort.as_deref(),
+            Some("high"),
+            "y la conexión guardada no se toca"
+        );
     }
 
     #[test]

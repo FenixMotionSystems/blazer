@@ -219,6 +219,58 @@ pub fn is_openai_reasoning_family(model: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-']))
 }
 
+/// The effort each ChatGPT subscription model reasons at when nobody chose one.
+///
+/// Transcribed from Codex's own model catalogue
+/// (`codex-rs/models-manager/models.json`, `default_reasoning_level`), which is
+/// the only first-party statement about how hard these models are meant to
+/// think. Codex applies it per model (`core/src/client.rs:1240-1242`,
+/// `effort.or_else(|| model_info.default_reasoning_level)`).
+///
+/// Blazer had one effort per CONNECTION, so a level written next to another
+/// provider's model (`high`, next to `deepseek-v4.1-flash`) ran every ChatGPT
+/// turn at `high`: slower, and the five-hour window went several times faster
+/// for work that comes out the same (audit finding 5, 2026-12-03).
+///
+/// The table lives here, and only here, so the answer cannot drift between the
+/// request builder and the screens. A model it does not know gets NO default:
+/// inventing one would hand it another provider's effort, which is the bug.
+pub const CHATGPT_DEFAULT_EFFORTS: &[(&str, &str)] = &[
+    // Codex's `list` visibility.
+    ("gpt-6.2-sol", "low"),
+    ("gpt-6.2-astra", "low"),
+    ("gpt-6-astra", "low"),
+    ("gpt-6.1-sol", "low"),
+    ("gpt-6.1-terra", "low"),
+    ("gpt-6-sol", "medium"),
+    ("gpt-6-luna", "medium"),
+    ("gpt-5.6-sol", "low"),
+    ("gpt-5.6-terra", "medium"),
+    ("gpt-5.6-luna", "medium"),
+    ("gpt-5.5", "medium"),
+    // The `hide` entries are served by the same account, and a request that
+    // names one deserves the level Codex gives it rather than none.
+    ("gpt-daybreak-blue-latest", "low"),
+    ("gpt-daybreak-red-latest", "medium"),
+    ("codex-auto-review", "medium"),
+];
+
+/// Codex's default effort for a ChatGPT subscription model, if it has one.
+///
+/// Exact match on the id, trimmed and case-insensitive: a model the table does
+/// not know answers `None`, and `None` means "send no level", never "send some
+/// other model's".
+pub fn chatgpt_default_effort(model: &str) -> Option<&'static str> {
+    let id = model.trim().to_ascii_lowercase();
+    // A route may be provider-qualified (`chatgpt/gpt-6.2-sol`); the model is
+    // the last segment, as everywhere else in this file.
+    let seg = id.rsplit('/').next().unwrap_or(&id);
+    CHATGPT_DEFAULT_EFFORTS
+        .iter()
+        .find(|(known, _)| *known == seg)
+        .map(|(_, effort)| *effort)
+}
+
 /// The strongest reasoning tier an OpenAI model actually accepts. GPT-5.2 added
 /// `xhigh`; GPT-5.6 added a literal `max`; older/unknown models top out at
 /// `high`. Used to land Blazer's abstract `max` on the model's real ceiling.
@@ -816,6 +868,58 @@ mod tests {
         assert!(is_openai_reasoning_family("gpt-6.2-sol"));
         assert!(!is_openai_reasoning_family("gpt-4o"));
         assert!(openai_off_is_known("gpt-6.2-sol"));
+    }
+
+    /// The subscription's per-model defaults are a transcription, so they are
+    /// pinned by value: `low` for the sol/terra/astra line, `medium` for the
+    /// luna one — Codex's `default_reasoning_level` (`models-manager/models.json`).
+    #[test]
+    fn the_subscriptions_models_carry_codex_own_default_level() {
+        for model in [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6-astra",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-5.6-sol",
+        ] {
+            assert_eq!(chatgpt_default_effort(model), Some("low"), "{model}");
+        }
+        for model in ["gpt-6-sol", "gpt-6-luna", "gpt-5.6-terra", "gpt-5.6-luna"] {
+            assert_eq!(chatgpt_default_effort(model), Some("medium"), "{model}");
+        }
+
+        // The id as it arrives: padded, in another case, or provider-qualified.
+        assert_eq!(chatgpt_default_effort("  GPT-6.2-SOL "), Some("low"));
+        assert_eq!(chatgpt_default_effort("chatgpt/gpt-6-luna"), Some("medium"));
+
+        // Nobody described these, and `None` must stay `None`: a guessed level
+        // is another provider's effort, which is the bug this table fixes.
+        assert_eq!(chatgpt_default_effort("gpt-7-sol"), None);
+        assert_eq!(chatgpt_default_effort("gpt-6.2"), None);
+        assert_eq!(chatgpt_default_effort("gpt-5.6"), None);
+        assert_eq!(chatgpt_default_effort(""), None);
+    }
+
+    /// The table is the one place these live: two rows for the same id would
+    /// make the answer depend on the order they happen to be written in.
+    #[test]
+    fn no_model_is_listed_twice() {
+        let mut seen: Vec<&str> = CHATGPT_DEFAULT_EFFORTS
+            .iter()
+            .map(|(model, _)| *model)
+            .collect();
+        let total = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), total, "{:?}", CHATGPT_DEFAULT_EFFORTS);
+        // And every level is a rung this ladder really has.
+        for (model, effort) in CHATGPT_DEFAULT_EFFORTS {
+            assert!(
+                OPENAI_EFFORTS.contains(effort),
+                "{model} runs at an unknown level {effort}"
+            );
+        }
     }
 
     /// The host turns a local provider's slots into its agent ceiling (lote 30),
