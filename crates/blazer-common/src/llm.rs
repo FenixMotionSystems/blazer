@@ -4766,7 +4766,7 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
     // OpenRouter passes reasoning.effort to upstream providers. For a known
     // GPT-5 route, let the model-specific capability block below expose its
     // fuller ladder (including GPT-5.6 `max`) instead of clamping it here.
-    if pid == "openrouter" && !crate::reasoning::is_gpt5_family(&mid) {
+    if pid == "openrouter" && !crate::reasoning::is_openai_reasoning_family(&mid) {
         return (&["low", "medium", "high"], "OpenRouter");
     }
     // MiniMax exposes no reasoning knob at all: the m2 line is thinking-only, so
@@ -4797,11 +4797,14 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
     // replaced GPT-5's `minimal` with `none`; 5.2 added `xhigh`; 5.6 added a
     // literal `max` rung. Keep this model-specific: sending max to a pre-5.6
     // API can produce a 400.
-    if crate::reasoning::is_gpt5_family(&mid) {
-        return match crate::reasoning::gpt5_version(&mid) {
+    if crate::reasoning::is_openai_reasoning_family(&mid) {
+        return match crate::reasoning::openai_family_version(&mid) {
+            // 5.6 and every GPT-6 id: the full ladder, `max` included. The
+            // label stays the family's, because which generation an id is
+            // names no user-facing concept.
             Some(v) if v >= 6 => (
                 &["none", "low", "medium", "high", "xhigh", "max"],
-                "OpenAI GPT-5.6+",
+                "OpenAI",
             ),
             Some(1) => (&["none", "low", "medium", "high"], "OpenAI GPT-5.1"),
             Some(_) => (
@@ -4819,6 +4822,27 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
 #[cfg(test)]
 mod openai_compat_tests {
     use super::*;
+
+    /// 2026-12-03: the ChatGPT subscription's `gpt-6.2-sol` was offered
+    /// `low|medium|high|max` — the generic OpenAI-compatible ladder — because
+    /// the catalogue this build carries predates it and the family test only
+    /// knew `gpt-5`. It takes the 5.6+ ladder, `max` included.
+    #[test]
+    fn a_gpt6_model_gets_the_openai_ladder_not_the_generic_one() {
+        assert_eq!(
+            valid_efforts_for_provider("chatgpt", "gpt-6.2-sol").0,
+            &["none", "low", "medium", "high", "xhigh", "max"]
+        );
+        // The older shape is untouched.
+        assert_eq!(
+            valid_efforts_for_provider("chatgpt", "gpt-6.1-sol").0,
+            &["none", "low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            valid_efforts_for_provider("openai", "gpt-5.2").0,
+            &["none", "low", "medium", "high", "xhigh"]
+        );
+    }
 
     /// HOME and the explicit-catalog env vars are process-global. A test that
     /// redirects them must not overlap with one that inspects the catalog

@@ -184,6 +184,41 @@ pub fn is_gpt5_family(model: &str) -> bool {
     rest.is_empty() || rest.starts_with(['.', '-'])
 }
 
+/// The generation of an OpenAI reasoning model id, GPT-5 and GPT-6 alike, on
+/// the scale [`openai_top_effort`] reads: `gpt-5.6-sol` → 6, `gpt-6.2-sol` → 6,
+/// `gpt-6` → 6, `gpt-5-codex` → `None`.
+///
+/// GPT-6 arrived after the models.dev snapshot this build carries: on
+/// 2026-12-03 `gpt-6.2-sol` was in nobody's catalogue, so every lookup by
+/// catalogue entry missed it and the effort picker offered the generic ladder
+/// with no `max` to a model that takes it. The id is the only thing left to
+/// read, and the family is legible in it.
+pub fn openai_family_version(model: &str) -> Option<u32> {
+    if let Some(version) = gpt5_version(model) {
+        return Some(version);
+    }
+    let id = model.to_ascii_lowercase();
+    let seg = id.rsplit('/').next()?;
+    let rest = seg.strip_prefix("gpt-6")?;
+    // 6.0, 6.1, 6.2 … all take the 5.6+ ladder, `max` included.
+    (rest.is_empty() || rest.starts_with(['.', '-'])).then_some(6)
+}
+
+/// True when `model` is a GPT-5 or a GPT-6 id, versioned or not: the models
+/// whose reasoning effort is a rung of OpenAI's ladder rather than a
+/// vendor's own word.
+pub fn is_openai_reasoning_family(model: &str) -> bool {
+    if is_gpt5_family(model) {
+        return true;
+    }
+    let id = model.to_ascii_lowercase();
+    let Some(seg) = id.rsplit('/').next() else {
+        return false;
+    };
+    seg.strip_prefix("gpt-6")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-']))
+}
+
 /// The strongest reasoning tier an OpenAI model actually accepts. GPT-5.2 added
 /// `xhigh`; GPT-5.6 added a literal `max`; older/unknown models top out at
 /// `high`. Used to land Blazer's abstract `max` on the model's real ceiling.
@@ -191,7 +226,7 @@ pub fn is_gpt5_family(model: &str) -> bool {
 /// Canonical capability source:
 /// https://developers.openai.com/api/docs/guides/latest-model
 pub fn openai_top_effort(model: &str) -> &'static str {
-    match gpt5_version(model) {
+    match openai_family_version(model) {
         Some(v) if v >= 6 => "max",
         Some(v) if v >= 2 => "xhigh",
         _ => "high",
@@ -359,7 +394,9 @@ pub fn plain_replay_allowed(
 }
 
 fn gpt5_accepts_none(model: &str) -> bool {
-    is_gpt5_family(model) && gpt5_version(model).is_some_and(|version| version >= 1)
+    // GPT-5.1 replaced `minimal` with `none`, and every GPT-6 id we have seen
+    // takes it too; the versioned ids before 5.1 never did.
+    is_openai_reasoning_family(model) && openai_family_version(model).is_some()
 }
 
 /// Do we know how to turn reasoning off on this model over the OpenAI wire,
@@ -763,6 +800,23 @@ pub fn style_for_openai_compat(caps: &ReasoningCaps) -> ReasoningStyle {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// 2026-12-03: `gpt-6.2-sol` on the ChatGPT subscription got the generic
+    /// ladder — no `max`, `minimal` offered — because the version parser only
+    /// knew `gpt-5`. GPT-6 is on the same scale.
+    #[test]
+    fn a_gpt6_id_reads_as_the_generation_it_is() {
+        assert_eq!(openai_family_version("gpt-6.2-sol"), Some(6));
+        assert_eq!(openai_family_version("gpt-6"), Some(6));
+        assert_eq!(openai_family_version("openai/gpt-6.1-terra"), Some(6));
+        assert_eq!(openai_family_version("gpt-5.2"), Some(2));
+        assert_eq!(openai_family_version("gpt-5-codex"), None);
+        assert_eq!(openai_family_version("gpt-60"), None);
+        assert_eq!(openai_top_effort("gpt-6.2-sol"), "max");
+        assert!(is_openai_reasoning_family("gpt-6.2-sol"));
+        assert!(!is_openai_reasoning_family("gpt-4o"));
+        assert!(openai_off_is_known("gpt-6.2-sol"));
+    }
 
     /// The host turns a local provider's slots into its agent ceiling (lote 30),
     /// so the number has to come from `total_slots` and from nowhere else.
