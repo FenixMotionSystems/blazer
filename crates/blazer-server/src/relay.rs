@@ -442,13 +442,18 @@ fn sse_stream(
             }
 
             let payload = loop {
-                // Read before the event is drawn: a turn that was cancelled
-                // while it streamed still has to say so in its terminal frame.
+                // The event first, the flag second: a turn cancelled *while*
+                // this stream was blocked waiting for the provider is the case
+                // that matters — the provider answers a cancelled call with a
+                // bare `Done` — and reading the flag before the wait drew that
+                // `Done` with the old `false` and left a finished-looking `stop`
+                // on the wire (03-12).
+                let event = rx.recv().await;
                 state.cancelled = turn.cancel_token().is_cancelled();
                 // `Skip` means "this event puts nothing on the wire": draw the
                 // next one rather than emitting an empty frame or ending the
                 // stream, either of which the client would notice.
-                match sse_payload_for_event(rx.recv().await, &mut state) {
+                match sse_payload_for_event(event, &mut state) {
                     SsePayload::Skip => continue,
                     SsePayload::Chunk(chunk) => break chunk,
                     SsePayload::Terminal(chunk) => {
@@ -1761,6 +1766,57 @@ mod tests {
             other => panic!("expected one terminal frame, got {other:?}"),
         };
         assert!(payload.contains("cancelled"), "{payload}");
+        drop(replacement);
+    }
+
+    /// A cancellation that lands *while* the stream is waiting for the provider
+    /// is still a cancellation. Until now the flag was read before the wait, so
+    /// a `Done` that arrived after the replacement had already begun was drawn
+    /// with the stale `cancelled = false` and handed over as a finished `stop`.
+    #[tokio::test]
+    async fn a_turn_cancelled_while_waiting_for_the_next_event_is_not_a_stop() {
+        use std::task::{Context, Poll, Waker};
+
+        let (tx, rx) = mpsc::channel(4);
+        let turns = Arc::new(RelayTurns::new());
+        let turn = turns.begin(Some("conv-1"), CallKind::Session);
+        let mut sse = Box::pin(sse_stream(rx, turn));
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Half an answer is already out when the replacement starts.
+        tx.send(StreamEvent::Token {
+            content: "Voy a revisar el módulo y".into(),
+        })
+        .await
+        .unwrap();
+        let first = match sse.as_mut().poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(bytes))) => String::from_utf8_lossy(&bytes).to_string(),
+            other => panic!("expected the first chunk, got {other:?}"),
+        };
+        assert!(first.contains("Voy a revisar"), "{first}");
+
+        // The stream parks in `rx.recv().await`, which is where a call spends
+        // its time, and only then does the replacement take the conversation.
+        assert!(
+            matches!(sse.as_mut().poll_next(&mut cx), Poll::Pending),
+            "the stream should be waiting for the provider"
+        );
+        let replacement = turns.begin(Some("conv-1"), CallKind::Session);
+        // What the cancelled provider answers with: a `Done` and nothing else.
+        tx.send(done_with(None)).await.unwrap();
+
+        let payload = match sse.as_mut().poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(bytes))) => String::from_utf8_lossy(&bytes).to_string(),
+            other => panic!("expected one terminal frame, got {other:?}"),
+        };
+        assert!(payload.contains("\"error\""), "{payload}");
+        assert!(payload.contains("cancelled"), "{payload}");
+        assert!(
+            !payload.contains("\"finish_reason\":\"stop\""),
+            "a cancelled turn must not end as a finished answer: {payload}"
+        );
         drop(replacement);
     }
 
