@@ -45,6 +45,7 @@ impl App {
         }
         self.server_link = Some(ServerLink::start(&url));
         self.server_hold_announced = false;
+        self.server_outage_cost_something = false;
     }
 
     /// How long until the next try, when the server is restarting — `None`
@@ -87,6 +88,9 @@ impl App {
                     return false;
                 }
                 self.abandon_active_turn();
+                // The turn is gone: when the server comes back, saying so is
+                // the other half of this sentence.
+                self.server_outage_cost_something = true;
                 let secs = retry_in.as_secs().max(1).to_string();
                 self.push_system_message(
                     i18n::t(&self.lang, "server-turn-cut", &[("secs", &secs)]).to_string(),
@@ -95,12 +99,18 @@ impl App {
             }
             LinkEvent::Up { down_for } => {
                 self.server_hold_announced = false;
+                let cost_something = std::mem::take(&mut self.server_outage_cost_something);
                 // What lived only in the server's memory died with the process:
                 // its provider list, the model it resolved for this session's
                 // pair, its tool protocol, its llama-server slots. Ask again
                 // instead of working from a cache that describes a process that
                 // no longer exists.
                 let _ = self.refresh_server_backend_state();
+                // Nothing lost, nothing to say: the bar already went back to
+                // normal on its own.
+                if !cost_something {
+                    return false;
+                }
                 let secs = down_for.as_secs().max(1).to_string();
                 self.push_system_message(
                     i18n::t(&self.lang, "server-back", &[("secs", &secs)]).to_string(),
@@ -130,6 +140,9 @@ impl App {
             return;
         }
         self.server_hold_announced = true;
+        // A message that could not go out is something the outage took: when
+        // the server is back, the person is told the queue is moving.
+        self.server_outage_cost_something = true;
         let secs = retry_in.as_secs().max(1).to_string();
         self.push_system_message(
             i18n::t(&self.lang, "server-restarting-hold", &[("secs", &secs)]).to_string(),
@@ -148,6 +161,7 @@ mod tests {
         max_retry: Duration::from_millis(60),
         up_probe: Duration::from_millis(20),
         probe_timeout: Duration::from_millis(200),
+        misses_before_down: 2,
     };
 
     fn server_mode_app() -> App {
@@ -305,6 +319,80 @@ mod tests {
         }));
         assert_eq!(app.status, AppStatus::Generating);
         assert!(app.server_restart_wait().is_none());
+    }
+
+    /// 03-12: tres «El servidor ha vuelto tras 1 s / 5 s / 9 s» en pocos
+    /// minutos. Una caída que no cortó ningún turno ni dejó nada esperando en la
+    /// cola no le costó nada a nadie: al volver, no hay nada que anunciar.
+    #[tokio::test]
+    async fn an_outage_that_lost_nothing_says_nothing_when_the_server_returns() {
+        let mut app = server_mode_app();
+        app.status = AppStatus::Ready;
+        app.server_link = Some(waiting_link().await);
+
+        assert!(!app.apply_link_event(LinkEvent::Down {
+            retry_in: Duration::from_secs(2),
+        }));
+        assert!(
+            !app.apply_link_event(LinkEvent::Up {
+                down_for: Duration::from_secs(1),
+            }),
+            "and nothing is announced when it comes back either"
+        );
+
+        assert!(
+            !transcript(&app).contains("ha vuelto"),
+            "a blip nobody felt is not news: {}",
+            transcript(&app)
+        );
+    }
+
+    /// Cuando sí se perdió un turno, el aviso de vuelta es la otra mitad de la
+    /// frase que ya se dijo al cortarlo.
+    #[tokio::test]
+    async fn an_outage_that_cut_a_turn_says_when_the_server_is_back() {
+        let mut app = server_mode_app();
+        app.server_link = Some(waiting_link().await);
+        app.status = AppStatus::Generating;
+        if let Some(session) = app.active_session_mut() {
+            session.is_agent_running = true;
+        }
+
+        assert!(app.apply_link_event(LinkEvent::Down {
+            retry_in: Duration::from_secs(2),
+        }));
+        assert!(app.apply_link_event(LinkEvent::Up {
+            down_for: Duration::from_secs(5),
+        }));
+
+        assert!(
+            transcript(&app).contains("ha vuelto tras 5 s"),
+            "{}",
+            transcript(&app)
+        );
+    }
+
+    /// Un mensaje que se quedó esperando en la cola también es algo perdido: el
+    /// aviso de vuelta dice que ya puede salir.
+    #[tokio::test]
+    async fn a_message_held_through_the_outage_earns_the_notice() {
+        let mut app = server_mode_app();
+        app.status = AppStatus::Ready;
+        app.server_link = Some(waiting_link().await);
+        app.apply_link_event(LinkEvent::Down {
+            retry_in: Duration::from_secs(2),
+        });
+        app.hold_turn_for_server_restart("hola".into(), Vec::new(), Duration::from_secs(2));
+
+        app.apply_link_event(LinkEvent::Up {
+            down_for: Duration::from_secs(9),
+        });
+
+        assert!(
+            transcript(&app).contains("ha vuelto tras 9 s"),
+            "{}",
+            transcript(&app)
+        );
     }
 
     /// The bar and the transcript speak both languages, and both carry the

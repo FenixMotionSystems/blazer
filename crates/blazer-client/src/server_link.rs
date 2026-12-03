@@ -50,6 +50,14 @@ pub struct LinkTiming {
     /// How long one probe may take before it counts as no answer. Above a LAN
     /// round trip by a wide margin, below "I would have noticed".
     pub probe_timeout: Duration,
+    /// How many unanswered probes in a row it takes to call the server away.
+    ///
+    /// One is not enough: a server busy compiling aura, or a probe that lost
+    /// its five seconds behind a loaded machine, answers the next one and lost
+    /// nobody anything. Declaring the outage on the first miss painted a
+    /// «reiniciándose» bar and, worse, cut turns that would have finished
+    /// (03-12: three notices in three minutes).
+    pub misses_before_down: u32,
 }
 
 impl Default for LinkTiming {
@@ -59,6 +67,7 @@ impl Default for LinkTiming {
             max_retry: Duration::from_secs(30),
             up_probe: Duration::from_secs(10),
             probe_timeout: Duration::from_secs(5),
+            misses_before_down: 2,
         }
     }
 }
@@ -185,6 +194,7 @@ async fn run_watch(
 ) {
     let client = crate::server_agent::http_client(None);
     let mut attempt: u32 = 0;
+    let mut misses: u32 = 0;
     let mut missing_since: Option<Instant> = None;
     loop {
         if probe(&client, &url, timing.probe_timeout).await {
@@ -195,7 +205,19 @@ async fn run_watch(
                 });
             }
             attempt = 0;
+            misses = 0;
             tokio::time::sleep(timing.up_probe).await;
+            continue;
+        }
+        misses = misses.saturating_add(1);
+        // A miss on its own is not an outage (03-12): a server busy compiling
+        // aura, or a probe that lost its five seconds, answers the next one and
+        // nobody lost anything. Ask again soon — the wait still grows, so a
+        // genuinely dead server costs one extra round trip, not one per probe.
+        if misses < timing.misses_before_down.max(1) {
+            let retry_in = retry_delay(attempt, &timing);
+            attempt = attempt.saturating_add(1);
+            tokio::time::sleep(retry_in).await;
             continue;
         }
         // Down: say so on every attempt (the bar counts down), with a wait
@@ -237,6 +259,7 @@ mod tests {
         max_retry: Duration::from_millis(120),
         up_probe: Duration::from_millis(40),
         probe_timeout: Duration::from_millis(300),
+        misses_before_down: 2,
     };
 
     /// A stand-in for `blazer-server`: answers `status` to anything, until it is
@@ -385,6 +408,78 @@ mod tests {
             other => panic!("a 401 is the server answering: {other:?}"),
         }
         server.stop().await;
+    }
+
+    /// Un servidor con hipo: los primeros sondeos contestan el estado que diga
+    /// la lista, y a partir de ahí un 200. Sirve para el caso de la 03-12 —aura
+    /// compilando, un sondeo perdido— sin inventar una caída.
+    async fn serve_script(port: u16, statuses: Vec<u16>) -> FakeServer {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("bind the fake server");
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut statuses = statuses.into_iter();
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => return,
+                    accepted = listener.accept() => {
+                        let Ok((mut socket, _)) = accepted else { return };
+                        let status = statuses.next().unwrap_or(200);
+                        tokio::spawn(async move {
+                            let mut head = [0u8; 4096];
+                            let _ = socket.read(&mut head).await;
+                            let body = "{}";
+                            let response = format!(
+                                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = socket.write_all(response.as_bytes()).await;
+                            let _ = socket.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+        FakeServer {
+            stop: Some(stop),
+            task,
+        }
+    }
+
+    /// 03-12: tres «El servidor ha vuelto tras 1 s / 5 s / 9 s» en pocos
+    /// minutos, con un despliegue de aura de por medio. Un solo sondeo perdido
+    /// con el servidor cargado no es una caída: el siguiente contesta y nadie
+    /// perdió nada. Dos seguidos sí.
+    #[tokio::test]
+    async fn one_failed_probe_is_not_an_outage() {
+        let port = free_port();
+        let _server = serve_script(port, vec![503, 200]).await;
+        let mut link = ServerLink::start_with(&format!("http://127.0.0.1:{port}"), FAST);
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(
+            !link.state().is_down(),
+            "a single miss with the server loaded is not a dead server"
+        );
+        assert_eq!(link.retry_in(), None);
+        assert!(
+            link.poll().is_none(),
+            "and nothing was announced to the screens"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_failed_probes_in_a_row_are_an_outage() {
+        let port = free_port();
+        let _server = serve_script(port, vec![503, 503, 200]).await;
+        let mut link = ServerLink::start_with(&format!("http://127.0.0.1:{port}"), FAST);
+
+        match next_event(&mut link).await {
+            LinkEvent::Down { .. } => {}
+            other => panic!("two misses are the server missing: {other:?}"),
+        }
     }
 
     /// The watch asks the auth-bootstrap route of the base it was given, never
