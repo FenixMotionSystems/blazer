@@ -59,8 +59,8 @@ pub(crate) struct OpenAiChatRequest {
     /// The provider's contract is a token per turn: it hands one out on the
     /// turn's first answer and every later request of that same turn replays
     /// it. A relayed turn spans two machines, so the token has to travel — in,
-    /// as this field, and back, in the terminal chunk of the answer stream
-    /// (Blazer's own field, like the conversation and its kind).
+    /// as this field (`blazer_turn_state`, like `blazer_session_id` and
+    /// friends), and back, in the terminal chunk of the answer stream.
     #[serde(default)]
     blazer_turn_state: Option<String>,
     /// OpenAI tool definitions: [{"type":"function","function":{…}}]
@@ -1765,7 +1765,7 @@ mod tests {
     fn a_relayed_request_reads_the_callers_routing_token() {
         let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": "hola"}],
-            "blazerTurnState": "route-12"
+            "blazer_turn_state": "route-12"
         }))
         .expect("the request parses");
         assert_eq!(
