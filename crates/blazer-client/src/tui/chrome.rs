@@ -87,7 +87,7 @@ fn fit_path_tail(path: &str, max: usize) -> String {
 fn spend_text_for_the_bar(app: &App) -> Option<String> {
     let (provider, _model) = app.active_provider_and_model();
     if blazer_common::usage::is_subscription_provider(&provider) {
-        return if app.usage_windows.is_empty() {
+        return if app.usage_windows_of_this_pair().is_empty() {
             Some(crate::tr!(app, "bar-subscription").to_string())
         } else {
             None
@@ -138,7 +138,8 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
         // those columns from the title and the folder and cut them for a figure
         // nobody was going to see (03-12).
         let spend = spend_text_for_the_bar(app).map_or(0, |text| display_width(&text) + 3);
-        let windows: usize = blazer_common::usage::windows_for_status_bar(&app.usage_windows)
+        let windows: usize =
+            blazer_common::usage::windows_for_status_bar(app.usage_windows_of_this_pair())
             .iter()
             .map(|w| display_width(&format!("{} {:.0}%", w.label, w.remaining_percent())) + 3)
             .sum();
@@ -300,7 +301,7 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
     // Subscription windows go LEFT of the context meter, and they are what
     // gets coloured: the context refills every conversation, the allowance
     // does not. Shows what is LEFT, because that is the question being asked.
-    let windows = blazer_common::usage::windows_for_status_bar(&app.usage_windows);
+    let windows = blazer_common::usage::windows_for_status_bar(app.usage_windows_of_this_pair());
     let mut usage_spans: Vec<Span> = Vec::new();
     for window in &windows {
         let color = match blazer_common::usage::pressure_of(window.used_percent) {
@@ -1244,6 +1245,120 @@ mod narrow_header_tests {
             header_with_price(9_999.99),
             "a price the bar does not paint cannot take room from the title"
         );
+    }
+
+    /// The bar describes the session on screen, not the server: a ChatGPT
+    /// session on a server that runs the local model is still a subscription,
+    /// and `$0.00+` is a price that does not exist (03-12).
+    #[test]
+    fn a_subscription_session_shows_no_price_even_when_the_server_is_local() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [{
+                    "id": "local", "label": "Local", "provider": "openai",
+                    "baseUrl": "http://server:8181", "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini"]
+                }]
+            }))
+            .unwrap(),
+        );
+        app.active_session_mut().unwrap().provider_id = Some("chatgpt".into());
+        app.active_session_mut().unwrap().model = Some("gpt-6-astra".into());
+        app.set_session_spend_for_tests(SessionSpend {
+            usd: 0.0,
+            calls: 3,
+            unpriced: 3,
+            ..Default::default()
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &Theme::default()))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(!screen.contains("$0.00"), "no price on a plan: {screen}");
+        assert!(screen.contains("suscripción"), "the plan, not a price: {screen}");
+        assert!(screen.contains("gpt-6-astra"), "the session's model: {screen}");
+        assert!(!screen.contains("inkling"), "not the server's: {screen}");
+    }
+
+    /// The windows belong to the account that announced them. Carried from a
+    /// ChatGPT session to a metered one they read as that provider's allowance
+    /// (03-12: `5h 100%` beside another provider's price).
+    #[test]
+    fn the_windows_of_one_provider_do_not_follow_the_person_to_another() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("direct".into());
+        app.active_session_mut().unwrap().provider_id = Some("chatgpt".into());
+        app.active_session_mut().unwrap().model = Some("gpt-6-astra".into());
+        let id = app.active_session_id.clone().unwrap();
+        app.handle_session_agent_message(
+            &id,
+            blazer_core::AgentMessage::UsageWindows(vec![blazer_common::usage::UsageWindow {
+                label: "5h".to_string(),
+                used_percent: 100.0,
+                window_minutes: 300,
+                resets_at_unix: None,
+            }]),
+        );
+
+        // The same window, on the provider that announced it: it is the
+        // figure, and the plan has no price.
+        app.set_session_spend_for_tests(SessionSpend {
+            usd: 0.0,
+            calls: 3,
+            unpriced: 3,
+            ..Default::default()
+        });
+        let mut terminal = Terminal::new(TestBackend::new(140, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &Theme::default()))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("5h 0%"), "what is left, on its own provider: {screen}");
+
+        // Now the session moves to a metered provider: its own price, and no
+        // left-over window from the other account.
+        app.active_session_mut().unwrap().provider_id = Some("mistral".into());
+        app.active_session_mut().unwrap().model = Some("mistral-large".into());
+        app.set_session_spend_for_tests(SessionSpend {
+            usd: 0.0086,
+            calls: 2,
+            ..Default::default()
+        });
+        let mut terminal = Terminal::new(TestBackend::new(140, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &Theme::default()))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("$0.0086"), "{screen}");
+        assert!(!screen.contains("5h"), "another account's window: {screen}");
     }
 
     /// A metered provider keeps its price: two instruments, two currencies.

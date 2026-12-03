@@ -9,6 +9,27 @@ use super::*;
 use blazer_common::usage::{pressure_of, UsagePressure, UsageWindow};
 
 impl App {
+    /// The subscription windows that belong to the pair on screen.
+    ///
+    /// A window is a share of an account, and an account is one provider's.
+    /// Painted beside another provider's price it reads as that provider's own
+    /// allowance (03-12: `5h 100%` carried over from a ChatGPT session). Windows
+    /// that came with no provider named are shown as before — nothing claims
+    /// them, and hiding them would lose the only figure a subscription has.
+    pub(super) fn usage_windows_of_this_pair(&self) -> &[UsageWindow] {
+        match self.usage_windows_provider.as_deref() {
+            None => &self.usage_windows,
+            Some(announced) => {
+                let (_, provider) = self.active_turn_model_pair();
+                if provider.as_deref() == Some(announced) {
+                    &self.usage_windows
+                } else {
+                    &[]
+                }
+            }
+        }
+    }
+
     /// The body of `/usage`.
     pub(super) fn usage_report(&self) -> String {
         // Snapshot-backed: `/usage` must name THIS process's provider/model,
@@ -33,13 +54,14 @@ impl App {
         .to_string();
         out.push('\n');
 
-        if self.usage_windows.is_empty() {
+        let announced = self.usage_windows_of_this_pair();
+        if announced.is_empty() {
             out.push('\n');
             out.push_str(&tr!(self, "usage-no-windows"));
             out.push('\n');
         } else {
             let now = chrono::Utc::now().timestamp();
-            let mut windows: Vec<&UsageWindow> = self.usage_windows.iter().collect();
+            let mut windows: Vec<&UsageWindow> = announced.iter().collect();
             windows.sort_by_key(|window| window.window_minutes);
             for window in windows {
                 out.push('\n');
