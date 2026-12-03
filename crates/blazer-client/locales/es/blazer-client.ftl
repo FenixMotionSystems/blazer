@@ -1601,6 +1601,9 @@ help-mode-plan-summary = Modo de solo lectura y planificación.
 help-mode-plan-detail = El agente solo puede leer archivos y planificar. No se permiten modificaciones. Útil para análisis y discusiones de arquitectura.
 
 # Shortcuts
+footer-keys-cancel = Esc cancelar
+footer-keys-subagents = Shift+Tab sub-agentes
+
 help-key-enter-title = Enter
 help-key-ctrl-d-title = Ctrl+D
 help-key-ctrl-d-summary = En el selector de sesiones: borrar la sesion resaltada.

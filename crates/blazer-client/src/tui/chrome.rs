@@ -809,7 +809,19 @@ fn shortcut_text(app: &App, _width: u16) -> String {
             hint
         )
     } else {
-        "/help".to_string()
+        // The keys that work in the state you are in, most useful first: the
+        // footer used to say `/help` whatever was happening, which teaches
+        // nobody that Esc stops a turn or that Shift+Tab walks the sub-agents
+        // here instead of changing the permission mode (03-12).
+        let mut keys: Vec<String> = Vec::new();
+        if matches!(app.status, AppStatus::Generating) {
+            keys.push(tr!(app, "footer-keys-cancel").to_string());
+        }
+        if app.has_subagents() {
+            keys.push(tr!(app, "footer-keys-subagents").to_string());
+        }
+        keys.push("/help".to_string());
+        keys.join(" · ")
     }
 }
 
@@ -1305,5 +1317,86 @@ mod narrow_header_tests {
             .iter()
             .map(|c| c.symbol())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod context_keys_tests {
+    use super::*;
+
+    /// The bar used to say `/help` whatever was happening. Codex and Vibe paint
+    /// the two or three keys that apply to the state you are in; a fixed
+    /// `/help` teaches nobody that Esc stops a turn.
+    fn bar(app: &App) -> String {
+        shortcut_text_for_tests(app)
+    }
+
+    fn working() -> App {
+        let mut app = App::default();
+        app.status = AppStatus::Generating;
+        app
+    }
+
+    fn with_a_subagent() -> App {
+        let mut app = App::default();
+        app.status = AppStatus::Ready;
+        let parent = app.active_session_id.clone().expect("a session");
+        let mut child = crate::tui::session_state::TuiSessionState::new("child-1".into());
+        child.is_subagent = true;
+        child.parent_session_id = Some(parent);
+        app.sessions.insert("child-1".into(), child);
+        app
+    }
+
+    #[test]
+    fn an_idle_bar_still_offers_the_help() {
+        let mut app = App::default();
+        app.status = AppStatus::Ready;
+        assert_eq!(bar(&app), "/help");
+    }
+
+    #[test]
+    fn a_working_bar_says_esc_stops_it() {
+        let app = working();
+        let hint = bar(&app);
+        assert!(hint.contains("Esc"), "{hint:?}");
+        assert!(hint.to_lowercase().contains("cancel"), "{hint:?}");
+    }
+
+    /// Javiju asked for this one by name (audit #28): Shift+Tab does not change
+    /// the permission mode here, it walks the sub-agents — the bar has to say
+    /// so when there are any.
+    #[test]
+    fn a_bar_with_subagents_names_shift_tab() {
+        let app = with_a_subagent();
+        let hint = bar(&app);
+        assert!(hint.contains("Shift+Tab"), "{hint:?}");
+        assert!(hint.contains("sub"), "{hint:?}");
+    }
+
+    #[test]
+    fn the_keys_of_the_state_speak_both_languages() {
+        let mut english = working();
+        english.lang = crate::tui::i18n::lang_en();
+        let spanish = bar(&working());
+        let hint = bar(&english);
+        assert_ne!(spanish, hint, "the bar reads the same in both languages");
+        assert!(hint.contains("Esc cancel"), "{hint:?}");
+        assert!(!hint.contains("{missing"), "{hint:?}");
+
+        let mut english = with_a_subagent();
+        english.lang = crate::tui::i18n::lang_en();
+        let hint = bar(&english);
+        assert!(hint.contains("sub-agents"), "{hint:?}");
+        assert!(!hint.contains("{missing"), "{hint:?}");
+    }
+
+    /// The state that already has a longer line keeps it: a question needs its
+    /// keys more than the bar needs to advertise Esc.
+    #[test]
+    fn a_question_in_front_keeps_its_own_line() {
+        let mut app = with_a_subagent();
+        app.status = AppStatus::WaitingUserInput;
+        assert_eq!(bar(&app), tr!(&app, "user-input-hint").to_string());
     }
 }
