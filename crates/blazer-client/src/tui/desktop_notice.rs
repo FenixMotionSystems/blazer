@@ -8,8 +8,26 @@
 //!
 //! The handler only queues a notice; the run loop delivers it between frames,
 //! so nothing here writes to the terminal in the middle of a draw.
+//!
+//! And a notice already out there is taken back the moment it stops being
+//! true (03-12). «Blazer · Espera tu permiso para bash» sat in the
+//! notification centre the whole afternoon of a permission answered in the
+//! first minute. Now a permission or a question that was answered — from the
+//! TUI, from the web or from the remote control —, a turn that went on, and
+//! the window coming back to the session the notice was about, all take it
+//! back; and a notice that went stale while it waited for its frame is never
+//! shown at all.
+//!
+//! Taking one back needs the desktop's receipt, a [`NoticeHandle`]. Linux has
+//! `org.freedesktop.Notifications` (`Notify` answers with an id,
+//! `CloseNotification` takes it back); Windows has a toast with a tag and a
+//! group, and `History.Remove` for the Action Center's copy; macOS's
+//! `osascript` gives nothing back, so a notice shown there is never taken back
+//! (see `MacNotifier`).
 
 use std::io::Write;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 /// What happened, in the words the notice shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +36,122 @@ pub(crate) struct DesktopNotice {
     pub body: String,
     /// Waiting on the person (a permission or a question), not just news.
     pub urgent: bool,
+}
+
+/// What a notice is about, in a form that lets us tell when it stops being
+/// true. The words in the notice cannot answer that question; the session's
+/// state can.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    /// A tool waits for the person's yes. The tool's name pins WHICH ask this
+    /// is: a second ask is not the first one.
+    Permission { tool_name: String },
+    /// The agent asked something with options.
+    Question,
+    /// The turn finished its answer.
+    TurnDone,
+    /// The turn stopped with an error.
+    Error,
+}
+
+impl NoticeKind {
+    /// Which family of news this is. A session holds one live notice per
+    /// family: a second ask replaces the first instead of stacking, because a
+    /// tray with five «Espera tu permiso» for one session says nothing.
+    fn family(&self) -> &'static str {
+        match self {
+            NoticeKind::Permission { .. } => "permission",
+            NoticeKind::Question => "question",
+            NoticeKind::TurnDone => "turn-done",
+            NoticeKind::Error => "error",
+        }
+    }
+
+    fn same_family(&self, other: &NoticeKind) -> bool {
+        self.family() == other.family()
+    }
+}
+
+/// Where a notification server's answer lands once the child that asked for
+/// it has printed the id. `0` means «not yet»: ids start at 1.
+pub(crate) type IdSlot = Arc<AtomicU32>;
+
+/// The desktop's receipt for a notice, and the way to hand it back.
+///
+/// One arm per desktop: only the one this build targets is ever built, which
+/// is why the unused arm is allowed to be dead here.
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) enum NoticeHandle {
+    /// `org.freedesktop.Notifications`: the id `Notify` answered with, shared
+    /// with the thread that collects it.
+    NotificationId(IdSlot),
+    /// A Windows toast's tag. Its group and app id are this app's constants.
+    ToastTag(String),
+}
+
+impl std::fmt::Display for NoticeHandle {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoticeHandle::NotificationId(id) => write!(out, "d-bus {}", id.load(Ordering::SeqCst)),
+            NoticeHandle::ToastTag(tag) => write!(out, "toast {tag}"),
+        }
+    }
+}
+
+/// A notice waiting for the next frame, and what it is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueuedNotice {
+    pub session_id: String,
+    pub kind: NoticeKind,
+    pub notice: DesktopNotice,
+}
+
+/// A notice the desktop is holding, and how to take it back.
+#[derive(Clone, Debug)]
+pub(crate) struct PublishedNotice {
+    pub session_id: String,
+    pub kind: NoticeKind,
+    pub handle: NoticeHandle,
+}
+
+/// The desktop's notifier, as far as the TUI needs it: show something, and be
+/// able to take it back later.
+///
+/// It is a trait so the suite can hold a fake one and see exactly when a
+/// notice is shown and when it is withdrawn, without a desktop anywhere near
+/// the test (the real ones are `#[cfg]`-ed per platform, below).
+pub(crate) trait DesktopNotifier: Send {
+    /// Show it. `None` when the desktop kept nothing that can be taken back —
+    /// macOS's `osascript`, or a door closed by the machine barrier — and then
+    /// there is nothing to register.
+    fn show(&mut self, notice: &DesktopNotice) -> Option<NoticeHandle>;
+
+    /// Take it back. Called once per handle; a no-op for a desktop that cannot
+    /// be told (see `MacNotifier`).
+    fn close(&mut self, handle: &NoticeHandle);
+}
+
+/// The desktop's own notifier for this build. One definition per platform, so
+/// exactly one of them is compiled.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn system_notifier() -> Box<dyn DesktopNotifier> {
+    Box::new(LinuxNotifier)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn system_notifier() -> Box<dyn DesktopNotifier> {
+    Box::new(MacNotifier)
+}
+
+#[cfg(windows)]
+pub(crate) fn system_notifier() -> Box<dyn DesktopNotifier> {
+    Box::new(WindowsNotifier)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn system_notifier() -> Box<dyn DesktopNotifier> {
+    Box::new(SilentNotifier)
 }
 
 /// `BLAZER_NOTIFY=off` (or `0`, `no`, `false`) turns notices off.
@@ -74,16 +208,25 @@ fn in_kitty() -> bool {
         || std::env::var("TERM").is_ok_and(|term| term.contains("kitty"))
 }
 
-/// Show the notice. Best effort: a notice that cannot be shown is not an
-/// error worth interrupting anyone for.
-pub(crate) fn deliver(notice: &DesktopNotice) {
-    if in_kitty() {
-        let mut out = std::io::stdout();
-        let _ = out.write_all(kitty_sequence(notice).as_bytes());
-        let _ = out.flush();
-        return;
+/// Whether the terminal itself shows the notices. kitty draws them and, with
+/// `d=0`, drops them on its own: there is no tray copy to take back, so
+/// nothing is registered for them. A test build never writes terminal escapes
+/// either — its notices go through the (fake) notifier.
+fn terminal_shows_notices() -> bool {
+    in_kitty() && !crate::tui::machine_guard::barred()
+}
+
+/// Close the door a test build must not walk through, and record that
+/// something asked for it. See `crate::tui::machine_guard`.
+fn barred(notice: &DesktopNotice) -> bool {
+    if crate::tui::machine_guard::barred() {
+        crate::tui::machine_guard::stopped(crate::tui::machine_guard::MachineExit::Notice {
+            title: notice.title.clone(),
+            body: notice.body.clone(),
+        });
+        return true;
     }
-    deliver_native(notice);
+    false
 }
 
 /// The same notice, through the desktop's own notifier only — never through
@@ -92,16 +235,13 @@ pub(crate) fn deliver(notice: &DesktopNotice) {
 /// The host (MCP, `blazer agents`) owns its stdout: it carries JSON-RPC lines
 /// or a report. Writing an OSC sequence there would put terminal escapes in
 /// the middle of the protocol, so a child agent's notice goes to notify-send
-/// (or osascript) and nowhere else.
+/// (or osascript) and nowhere else. This host's notices are not withdrawn:
+/// the child that asked for one is gone by the time it stops being true.
 pub(crate) fn deliver_native(notice: &DesktopNotice) {
     // A test build never rings the person's desktop notifier. The suite once
     // put real notices on the screen (01-12); the door records the request and
     // stops. See `crate::tui::machine_guard`.
-    if crate::tui::machine_guard::barred() {
-        crate::tui::machine_guard::stopped(crate::tui::machine_guard::MachineExit::Notice {
-            title: notice.title.clone(),
-            body: notice.body.clone(),
-        });
+    if barred(notice) {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -134,6 +274,344 @@ pub(crate) fn deliver_native(notice: &DesktopNotice) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Linux: the desktop's notification server, over D-Bus
+// ---------------------------------------------------------------------------
+
+/// Linux (and any other unix): `org.freedesktop.Notifications`.
+///
+/// `Notify` answers with the id that `CloseNotification` needs, and the answer
+/// comes from a child process. It is collected on a thread of its own and
+/// dropped in a slot (03-12): a desktop that takes half a second to answer must
+/// not stall a frame, and the TUI must not read a child's output while it is
+/// drawing. A `close` that arrives before the id does waits for it on another
+/// thread and closes then, so an already-stale notice cannot survive.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) struct LinuxNotifier;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+impl DesktopNotifier for LinuxNotifier {
+    fn show(&mut self, notice: &DesktopNotice) -> Option<NoticeHandle> {
+        if barred(notice) {
+            return None;
+        }
+        let slot: IdSlot = Arc::new(AtomicU32::new(0));
+        let mut child = spawn_show(notice)?;
+        let landed = slot.clone();
+        std::thread::spawn(move || {
+            if let Some(id) = read_printed_id(&mut child) {
+                landed.store(id, Ordering::SeqCst);
+            }
+            let _ = child.wait();
+        });
+        Some(NoticeHandle::NotificationId(slot))
+    }
+
+    fn close(&mut self, handle: &NoticeHandle) {
+        let NoticeHandle::NotificationId(slot) = handle else {
+            return;
+        };
+        let slot = slot.clone();
+        let known = slot.load(Ordering::SeqCst);
+        if known != 0 {
+            spawn_close(known);
+            return;
+        }
+        std::thread::spawn(move || {
+            // ~3 s, then give up: a notice with no id was never shown.
+            for _ in 0..150 {
+                let id = slot.load(Ordering::SeqCst);
+                if id != 0 {
+                    spawn_close(id);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+    }
+}
+
+/// Whether a program is on `PATH`. Cheaper and quieter than asking a child.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            let candidate = dir.join(program);
+            candidate.is_file()
+        })
+    })
+}
+
+/// Start the notice. `gdbus` when it is there (the answer is the id), and the
+/// old `notify-send` otherwise, now asking it to print the id (`-p`).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn spawn_show(notice: &DesktopNotice) -> Option<std::process::Child> {
+    let mut command = if on_path("gdbus") {
+        let urgency = if notice.urgent { 2 } else { 1 };
+        let hints = format!("{{'urgency': <byte {urgency}>}}");
+        let mut command = std::process::Command::new("gdbus");
+        command.args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+            "--object-path",
+            "/org/freedesktop/Notifications",
+            "--method",
+            "org.freedesktop.Notifications.Notify",
+            "Blazer",
+            "0",
+            "",
+            notice.title.as_str(),
+            notice.body.as_str(),
+            "[]",
+            hints.as_str(),
+            "-1",
+        ]);
+        command
+    } else {
+        let mut command = std::process::Command::new("notify-send");
+        command.args([
+            "-a",
+            "Blazer",
+            "-p",
+            "-u",
+            if notice.urgent { "critical" } else { "normal" },
+            notice.title.as_str(),
+            notice.body.as_str(),
+        ]);
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// The first run of digits the child printed: `(uint32 12,)` from `gdbus`,
+/// `12` from `notify-send -p`. Nothing printed — an old `notify-send`, a
+/// desktop that will not answer — means no id, and then the notice cannot be
+/// taken back.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_printed_id(child: &mut std::process::Child) -> Option<u32> {
+    use std::io::Read;
+    let mut printed = String::new();
+    child.stdout.take()?.read_to_string(&mut printed).ok()?;
+    let digits: String = printed
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok().filter(|id| *id != 0)
+}
+
+/// Ask the notification server to drop notice `id`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn spawn_close(id: u32) {
+    let id_arg = id.to_string();
+    let mut command = if on_path("gdbus") {
+        let mut command = std::process::Command::new("gdbus");
+        command.args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+            "--object-path",
+            "/org/freedesktop/Notifications",
+            "--method",
+            "org.freedesktop.Notifications.CloseNotification",
+            id_arg.as_str(),
+        ]);
+        command
+    } else if on_path("dbus-send") {
+        let mut command = std::process::Command::new("dbus-send");
+        let id_arg = format!("uint32:{id_arg}");
+        command.args([
+            "--session",
+            "--type=method_call",
+            "--dest=org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications.CloseNotification",
+            id_arg.as_str(),
+        ]);
+        command
+    } else {
+        return;
+    };
+    if let Ok(mut child) = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        // Reaped off the loop: leaving it running is fine, leaving a zombie
+        // behind in a TUI that lives all day is not.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windows: a toast with a tag and a group, and the Action Center's history
+// ---------------------------------------------------------------------------
+
+/// Windows: a toast in the Action Center.
+///
+/// The toast carries a tag and a group, which is what `History.Remove` needs to
+/// take it out of the Action Center by name (03-12) — a bare toast has no such
+/// handle and would stay for ever, which is the bug this file is about. WinRT
+/// has no dependency-free entry point in this tree, so the toast is asked for
+/// through the PowerShell that ships with Windows: the script is fixed and the
+/// words travel in the environment, so no quote in a permission can rewrite it.
+///
+/// **None of this can be compiled or run on Linux** (this worktree's machine):
+/// the WinRT activation, the AppUserModelID (`Blazer.TUI`) an unpackaged
+/// program needs before Windows will show its toasts, and the removal from the
+/// history are all still to be tried on a Windows desktop. See the report.
+#[cfg(windows)]
+pub(crate) struct WindowsNotifier;
+
+#[cfg(windows)]
+const TOAST_GROUP: &str = "blazer-tui";
+#[cfg(windows)]
+const TOAST_APP_ID: &str = "Blazer.TUI";
+
+#[cfg(windows)]
+impl DesktopNotifier for WindowsNotifier {
+    fn show(&mut self, notice: &DesktopNotice) -> Option<NoticeHandle> {
+        if barred(notice) {
+            return None;
+        }
+        let tag = toast_tag();
+        let script = format!(
+            "$ErrorActionPreference='Stop';\
+             [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]>$null;\
+             [Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom,ContentType=WindowsRuntime]>$null;\
+             $x=New-Object Windows.Data.Xml.Dom.XmlDocument;\
+             $x.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$($env:BLAZER_TOAST_TITLE)</text><text>$($env:BLAZER_TOAST_BODY)</text></binding></visual></toast>\");\
+             $t=[Windows.UI.Notifications.ToastNotification]::new($x);\
+             $t.Tag=$env:BLAZER_TOAST_TAG;$t.Group='{TOAST_GROUP}';\
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{TOAST_APP_ID}').Show($t)"
+        );
+        spawn_powershell(
+            &script,
+            &[
+                ("BLAZER_TOAST_TITLE", &notice.title),
+                ("BLAZER_TOAST_BODY", &notice.body),
+                ("BLAZER_TOAST_TAG", &tag),
+            ],
+        );
+        Some(NoticeHandle::ToastTag(tag))
+    }
+
+    fn close(&mut self, handle: &NoticeHandle) {
+        let NoticeHandle::ToastTag(tag) = handle else {
+            return;
+        };
+        let script = format!(
+            "$ErrorActionPreference='Stop';\
+             [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]>$null;\
+             [Windows.UI.Notifications.ToastNotificationManager]::History.Remove($env:BLAZER_TOAST_TAG,'{TOAST_GROUP}','{TOAST_APP_ID}')"
+        );
+        spawn_powershell(&script, &[("BLAZER_TOAST_TAG", tag)]);
+    }
+}
+
+/// A tag of its own per notice, so two asks of one session cannot be mistaken
+/// for each other when the old one is taken out of the history.
+#[cfg(windows)]
+fn toast_tag() -> String {
+    use std::sync::atomic::AtomicU64;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("blazer-{}-{sequence}", std::process::id())
+}
+
+#[cfg(windows)]
+fn spawn_powershell(script: &str, environment: &[(&str, &str)]) {
+    let mut command = std::process::Command::new("powershell");
+    command
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+    if let Ok(mut child) = command.spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS: osascript, which keeps nothing to take back
+// ---------------------------------------------------------------------------
+
+/// macOS: `osascript`'s `display notification`.
+///
+/// It has no id and no history API behind it, so there is nothing to take
+/// back: a notice shown here stays in Notification Center until the person
+/// clears it (03-12). That is a limit of the tool, not of the rules above, and
+/// it is why `show` returns no handle.
+#[cfg(target_os = "macos")]
+pub(crate) struct MacNotifier;
+
+#[cfg(target_os = "macos")]
+impl DesktopNotifier for MacNotifier {
+    fn show(&mut self, notice: &DesktopNotice) -> Option<NoticeHandle> {
+        if barred(notice) {
+            return None;
+        }
+        let script = format!(
+            "display notification {:?} with title {:?}",
+            escape_safe(&notice.body),
+            escape_safe(&notice.title)
+        );
+        if let Ok(mut child) = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        None
+    }
+
+    fn close(&mut self, _handle: &NoticeHandle) {}
+}
+
+/// Any other desktop: nothing to show, nothing to take back.
+#[cfg(not(any(unix, windows)))]
+pub(crate) struct SilentNotifier;
+
+#[cfg(not(any(unix, windows)))]
+impl DesktopNotifier for SilentNotifier {
+    fn show(&mut self, notice: &DesktopNotice) -> Option<NoticeHandle> {
+        if barred(notice) {
+            return None;
+        }
+        None
+    }
+
+    fn close(&mut self, _handle: &NoticeHandle) {}
+}
+
 impl crate::tui::App {
     /// Queue a notice about `session_id` if the person is not looking at that
     /// session. `body` says what happened; the title names the swarm member
@@ -143,7 +621,13 @@ impl crate::tui::App {
     /// focus but shows a different session: a background session's turn end
     /// would otherwise sit unseen until the person switches back. Only the
     /// session that is both on screen and focused stays silent.
-    pub(super) fn queue_desktop_notice(&mut self, session_id: &str, body: String, urgent: bool) {
+    pub(super) fn queue_desktop_notice(
+        &mut self,
+        session_id: &str,
+        kind: NoticeKind,
+        body: String,
+        urgent: bool,
+    ) {
         if !enabled() {
             return;
         }
@@ -162,14 +646,105 @@ impl crate::tui::App {
             ),
             None => "Blazer".to_string(),
         };
-        self.pending_desktop_notices.push(DesktopNotice { title, body, urgent });
+        self.pending_desktop_notices.push(QueuedNotice {
+            session_id: session_id.to_string(),
+            kind,
+            notice: DesktopNotice { title, body, urgent },
+        });
     }
 
-    /// Show what was queued. Called by the run loop between frames.
+    /// Show what was queued, and skip what stopped being true while it waited
+    /// for a frame: «if the window is back in front, it is not shown».
     pub(super) fn deliver_desktop_notices(&mut self) {
-        for notice in std::mem::take(&mut self.pending_desktop_notices) {
-            deliver(&notice);
+        for queued in std::mem::take(&mut self.pending_desktop_notices) {
+            if !self.desktop_notice_still_applies(&queued.session_id, &queued.kind) {
+                continue;
+            }
+            // One notice per family and session: the older one goes first, so
+            // nothing piles up in the tray.
+            self.withdraw_desktop_notices(&queued.session_id, &queued.kind);
+            if terminal_shows_notices() {
+                // kitty draws it and drops it by itself (`d=0`): no tray copy,
+                // so there is no handle to keep.
+                let mut out = std::io::stdout();
+                let _ = out.write_all(kitty_sequence(&queued.notice).as_bytes());
+                let _ = out.flush();
+                continue;
+            }
+            let Some(handle) = self.desktop_notifier.show(&queued.notice) else {
+                continue;
+            };
+            self.published_desktop_notices.push(PublishedNotice {
+                session_id: queued.session_id,
+                kind: queued.kind,
+                handle,
+            });
         }
+    }
+
+    /// Take back every notice that has stopped being true. Idempotent: it runs
+    /// on every frame, and a notice leaves the registry when it is closed, so
+    /// nothing is closed twice.
+    pub(super) fn reconcile_desktop_notices(&mut self) {
+        if self.published_desktop_notices.is_empty() {
+            return;
+        }
+        let mut keep = Vec::with_capacity(self.published_desktop_notices.len());
+        let mut withdraw = Vec::new();
+        for published in std::mem::take(&mut self.published_desktop_notices) {
+            if self.desktop_notice_still_applies(&published.session_id, &published.kind) {
+                keep.push(published);
+            } else {
+                withdraw.push(published.handle);
+            }
+        }
+        self.published_desktop_notices = keep;
+        for handle in withdraw {
+            self.desktop_notifier.close(&handle);
+        }
+    }
+
+    /// Between frames: take back what is no longer true, then show what is new.
+    pub(super) fn sync_desktop_notices(&mut self) {
+        self.reconcile_desktop_notices();
+        self.deliver_desktop_notices();
+    }
+
+    /// Take back the live notices of `kind`'s family for `session_id`.
+    fn withdraw_desktop_notices(&mut self, session_id: &str, kind: &NoticeKind) {
+        if self.published_desktop_notices.is_empty() {
+            return;
+        }
+        let mut keep = Vec::with_capacity(self.published_desktop_notices.len());
+        let mut withdraw = Vec::new();
+        for published in std::mem::take(&mut self.published_desktop_notices) {
+            if published.session_id == session_id && published.kind.same_family(kind) {
+                withdraw.push(published.handle);
+            } else {
+                keep.push(published);
+            }
+        }
+        self.published_desktop_notices = keep;
+        for handle in withdraw {
+            self.desktop_notifier.close(&handle);
+        }
+    }
+
+    /// Whether the notice still says something true; `false` means take it back
+    /// (or never show it).
+    ///
+    /// The rules are read from the session's own state, so an answer given in
+    /// the TUI, in the web chat or through the remote control all take the
+    /// notice back without any of those paths knowing a notice exists.
+    pub(super) fn desktop_notice_still_applies(
+        &self,
+        session_id: &str,
+        kind: &NoticeKind,
+    ) -> bool {
+        let _ = (session_id, kind);
+        // Every notice is still true for now: the withdrawal rules are the
+        // next commit, and these are the seams its tests drive.
+        true
     }
 }
 
@@ -178,6 +753,7 @@ mod tests {
     use super::*;
     use crate::tui::App;
     use blazer_core::AgentMessage;
+    use std::sync::Mutex;
 
     fn unfocused_app() -> (App, String) {
         let mut app = App::default();
@@ -199,13 +775,68 @@ mod tests {
         );
     }
 
+    /// A notifier that remembers what it was asked and what it was told to
+    /// take back. Nothing real may run: a fake `show` never touches a desktop.
+    #[derive(Clone, Default)]
+    struct FakeNotifier {
+        shown: Arc<Mutex<Vec<DesktopNotice>>>,
+        closed: Arc<Mutex<Vec<String>>>,
+        next_id: Arc<AtomicU32>,
+    }
+
+    impl FakeNotifier {
+        fn shown(&self) -> Vec<DesktopNotice> {
+            self.shown.lock().unwrap().clone()
+        }
+
+        fn closed(&self) -> Vec<String> {
+            self.closed.lock().unwrap().clone()
+        }
+    }
+
+    impl DesktopNotifier for FakeNotifier {
+        fn show(&mut self, notice: &DesktopNotice) -> Option<NoticeHandle> {
+            self.shown.lock().unwrap().push(notice.clone());
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(NoticeHandle::NotificationId(Arc::new(AtomicU32::new(
+                id,
+            ))))
+        }
+
+        fn close(&mut self, handle: &NoticeHandle) {
+            self.closed.lock().unwrap().push(handle.to_string());
+        }
+    }
+
+    /// An app whose window is in the background, holding a fake notifier.
+    fn harness() -> (App, FakeNotifier, String) {
+        let (mut app, sid) = unfocused_app();
+        let fake = FakeNotifier::default();
+        app.desktop_notifier = Box::new(fake.clone());
+        (app, fake, sid)
+    }
+
+    fn pending_approvals(app: &mut App, sid: &str) -> usize {
+        app.sessions
+            .get(sid)
+            .map(|session| session.pending_approvals.len())
+            .unwrap_or(0)
+    }
+
     #[test]
     fn a_permission_while_away_queues_an_urgent_notice() {
         let (mut app, sid) = unfocused_app();
         permission_request(&mut app, &sid);
-        let notice = app.pending_desktop_notices.first().expect("a notice");
-        assert!(notice.urgent);
-        assert!(notice.body.contains("bash"), "{notice:?}");
+        let queued = app.pending_desktop_notices.first().expect("a notice");
+        assert!(queued.notice.urgent);
+        assert!(queued.notice.body.contains("bash"), "{queued:?}");
+        assert_eq!(queued.session_id, sid);
+        assert_eq!(
+            queued.kind,
+            NoticeKind::Permission {
+                tool_name: "bash".into()
+            }
+        );
     }
 
     #[test]
@@ -234,16 +865,17 @@ mod tests {
     fn a_background_sessions_turn_end_queues_a_notice_even_when_the_window_has_focus() {
         let (mut app, _active, background) = app_with_background_session();
         app.handle_session_agent_message(&background, turn_complete());
-        let notice = app.pending_desktop_notices.last().expect("a notice");
-        assert!(!notice.urgent);
+        let queued = app.pending_desktop_notices.last().expect("a notice");
+        assert!(!queued.notice.urgent);
+        assert_eq!(queued.kind, NoticeKind::TurnDone);
     }
 
     #[test]
     fn a_background_sessions_permission_queues_a_notice_even_when_the_window_has_focus() {
         let (mut app, _active, background) = app_with_background_session();
         permission_request(&mut app, &background);
-        let notice = app.pending_desktop_notices.first().expect("a notice");
-        assert!(notice.urgent);
+        let queued = app.pending_desktop_notices.first().expect("a notice");
+        assert!(queued.notice.urgent);
     }
 
     #[test]
@@ -260,17 +892,25 @@ mod tests {
     #[test]
     fn a_question_while_away_queues_an_urgent_notice() {
         let (mut app, sid) = unfocused_app();
+        ask_question(&mut app, &sid);
+        let queued = app.pending_desktop_notices.first().expect("a notice");
+        assert!(queued.notice.urgent);
+        assert!(
+            queued.notice.body.contains("¿Borro la rama vieja?"),
+            "{queued:?}"
+        );
+        assert_eq!(queued.kind, NoticeKind::Question);
+    }
+
+    fn ask_question(app: &mut App, sid: &str) {
         app.handle_session_agent_message(
-            &sid,
+            sid,
             AgentMessage::AskUserQuestion {
                 question: "¿Borro la rama vieja?".into(),
                 options: vec!["sí".into(), "no".into()],
                 allow_freeform: false,
             },
         );
-        let notice = app.pending_desktop_notices.first().expect("a notice");
-        assert!(notice.urgent);
-        assert!(notice.body.contains("¿Borro la rama vieja?"), "{notice:?}");
     }
 
     fn turn_complete() -> AgentMessage {
@@ -293,11 +933,17 @@ mod tests {
     #[test]
     fn the_end_of_a_turn_while_away_queues_a_notice_with_its_answer() {
         let (mut app, sid) = unfocused_app();
-        app.handle_session_agent_message(&sid, AgentMessage::ResponseChunk("Listo: tests en verde.\nDetalles…".into()));
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ResponseChunk("Listo: tests en verde.\nDetalles…".into()),
+        );
         app.handle_session_agent_message(&sid, turn_complete());
-        let notice = app.pending_desktop_notices.last().expect("a notice");
-        assert!(!notice.urgent);
-        assert!(notice.body.contains("Listo: tests en verde."), "{notice:?}");
+        let queued = app.pending_desktop_notices.last().expect("a notice");
+        assert!(!queued.notice.urgent);
+        assert!(
+            queued.notice.body.contains("Listo: tests en verde."),
+            "{queued:?}"
+        );
     }
 
     #[test]
@@ -305,9 +951,16 @@ mod tests {
         let (mut app, sid) = unfocused_app();
         app.sessions.get_mut(&sid).unwrap().is_subagent = true;
         app.handle_session_agent_message(&sid, turn_complete());
-        assert!(app.pending_desktop_notices.is_empty(), "a member finishing is noise");
+        assert!(
+            app.pending_desktop_notices.is_empty(),
+            "a member finishing is noise"
+        );
         permission_request(&mut app, &sid);
-        assert_eq!(app.pending_desktop_notices.len(), 1, "a member waiting blocks work");
+        assert_eq!(
+            app.pending_desktop_notices.len(),
+            1,
+            "a member waiting blocks work"
+        );
     }
 
     #[test]
@@ -359,5 +1012,218 @@ mod tests {
     fn a_summary_is_the_first_real_line_cut_short() {
         assert_eq!(summary_line("\n  hola mundo  \nmás", 50), "hola mundo");
         assert_eq!(summary_line("abcdefghij", 4), "abcd…");
+    }
+
+    // -----------------------------------------------------------------
+    // 03-12: a notice that stopped being true is taken back
+    // -----------------------------------------------------------------
+
+    /// A permission shown while away and answered — from the TUI, the web or
+    /// the remote control: the ask leaves `pending_approvals`, and the notice
+    /// goes with it.
+    #[test]
+    fn an_answered_permission_withdraws_its_notice() {
+        let (mut app, fake, sid) = harness();
+        permission_request(&mut app, &sid);
+        app.sync_desktop_notices();
+        assert_eq!(fake.shown().len(), 1, "the ask was shown");
+
+        // Answered, wherever it was answered: the card is gone.
+        app.sessions
+            .get_mut(&sid)
+            .unwrap()
+            .pending_approvals
+            .clear();
+        app.sync_desktop_notices();
+
+        assert_eq!(fake.closed(), vec!["d-bus 1".to_string()], "taken back");
+        assert!(app.published_desktop_notices.is_empty());
+    }
+
+    /// Cancelling the turn empties the asks too; same state, same withdrawal.
+    #[test]
+    fn a_cancelled_permission_withdraws_its_notice() {
+        let (mut app, fake, sid) = harness();
+        permission_request(&mut app, &sid);
+        app.sync_desktop_notices();
+        assert_eq!(fake.shown().len(), 1);
+
+        {
+            let session = app.sessions.get_mut(&sid).unwrap();
+            session.pending_approvals.clear();
+            session.is_agent_running = false;
+        }
+        app.sync_desktop_notices();
+
+        assert_eq!(fake.closed().len(), 1);
+    }
+
+    #[test]
+    fn an_answered_question_withdraws_its_notice() {
+        let (mut app, fake, sid) = harness();
+        ask_question(&mut app, &sid);
+        app.sync_desktop_notices();
+        assert_eq!(fake.shown().len(), 1);
+
+        app.sessions.get_mut(&sid).unwrap().pending_user_question = None;
+        app.sync_desktop_notices();
+
+        assert_eq!(fake.closed().len(), 1, "the question is gone");
+        assert!(app.published_desktop_notices.is_empty());
+    }
+
+    /// The turn ended, the person came back to work elsewhere, and a new turn
+    /// started (or a queued message woke the agent): «Ha terminado» is old news.
+    #[test]
+    fn a_turn_that_goes_on_withdraws_the_turn_end_notice() {
+        let (mut app, fake, sid) = harness();
+        app.handle_session_agent_message(&sid, AgentMessage::ResponseChunk("Listo.".into()));
+        app.handle_session_agent_message(&sid, turn_complete());
+        app.sync_desktop_notices();
+        assert_eq!(fake.shown().len(), 1);
+        assert!(!fake.shown()[0].urgent);
+
+        app.sessions.get_mut(&sid).unwrap().is_agent_running = true;
+        app.sync_desktop_notices();
+
+        assert_eq!(fake.closed().len(), 1, "the turn goes on");
+    }
+
+    /// A chunk arriving after the turn ended is the same thing seen from the
+    /// other side: the session is writing again.
+    #[test]
+    fn a_chunk_after_the_turn_end_withdraws_the_turn_end_notice() {
+        let (mut app, fake, sid) = harness();
+        app.handle_session_agent_message(&sid, AgentMessage::ResponseChunk("Listo.".into()));
+        app.handle_session_agent_message(&sid, turn_complete());
+        app.sync_desktop_notices();
+        assert_eq!(fake.shown().len(), 1);
+
+        app.handle_session_agent_message(&sid, AgentMessage::ResponseChunk("Otra cosa.".into()));
+        app.sync_desktop_notices();
+
+        assert_eq!(fake.closed().len(), 1, "the turn goes on");
+    }
+
+    /// The window comes back to the session the notice was about, so what it
+    /// announced is on screen. Only that session's notices go.
+    #[test]
+    fn focus_withdraws_the_notices_of_the_session_in_front_and_no_other() {
+        let (mut app, fake, active) = harness();
+        let background = "bg-1".to_string();
+        app.sessions.insert(
+            background.clone(),
+            crate::tui::session_state::TuiSessionState::new(background.clone()),
+        );
+        permission_request(&mut app, &background);
+        permission_request(&mut app, &active);
+        app.sync_desktop_notices();
+        assert_eq!(fake.shown().len(), 2, "one ask each");
+
+        // FocusGained: the window is back, showing `active`.
+        app.terminal_focused = true;
+        app.active_session_id = Some(active);
+        app.sync_desktop_notices();
+
+        assert_eq!(fake.closed().len(), 1, "only the one in front");
+        assert_eq!(app.published_desktop_notices.len(), 1);
+        assert_eq!(app.published_desktop_notices[0].session_id, background);
+    }
+
+    /// Queued for a frame, answered before it: it is not shown at all.
+    #[test]
+    fn a_queued_notice_that_no_longer_applies_is_never_shown() {
+        let (mut app, fake, sid) = harness();
+        permission_request(&mut app, &sid);
+        assert_eq!(app.pending_desktop_notices.len(), 1, "queued");
+
+        app.sessions
+            .get_mut(&sid)
+            .unwrap()
+            .pending_approvals
+            .clear();
+        app.sync_desktop_notices();
+
+        assert!(fake.shown().is_empty(), "a stale notice is not shown");
+        assert!(fake.closed().is_empty(), "and nothing had to be closed");
+    }
+
+    /// The same reason to go quiet: the window is back in front before the
+    /// queued notice got its frame.
+    #[test]
+    fn a_queued_notice_the_window_came_back_for_is_never_shown() {
+        let (mut app, fake, sid) = harness();
+        permission_request(&mut app, &sid);
+        app.terminal_focused = true;
+        app.sync_desktop_notices();
+
+        assert!(fake.shown().is_empty());
+        assert!(app.pending_desktop_notices.is_empty(), "the queue is spent");
+    }
+
+    /// Two asks from one session: one live notice, never a pile.
+    #[test]
+    fn two_permissions_of_one_session_do_not_leave_two_notices() {
+        let (mut app, fake, sid) = harness();
+        permission_request(&mut app, &sid);
+        app.sync_desktop_notices();
+        assert_eq!(fake.shown().len(), 1);
+
+        permission_request(&mut app, &sid);
+        app.sync_desktop_notices();
+
+        assert_eq!(fake.shown().len(), 2, "the second ask was shown");
+        assert_eq!(fake.closed(), vec!["d-bus 1".to_string()], "the first went");
+        assert_eq!(app.published_desktop_notices.len(), 1);
+    }
+
+    /// Two asks answered one after the other: the second notice is one ask
+    /// behind, so it goes too, and nothing is left behind in the tray.
+    #[test]
+    fn the_second_permission_of_a_session_is_withdrawn_when_it_is_answered() {
+        let (mut app, fake, sid) = harness();
+        permission_request(&mut app, &sid);
+        app.sync_desktop_notices();
+        permission_request(&mut app, &sid);
+        app.sync_desktop_notices();
+        assert_eq!(pending_approvals(&mut app, &sid), 2);
+
+        app.sessions.get_mut(&sid).unwrap().pending_approvals.clear();
+        app.sync_desktop_notices();
+
+        assert_eq!(fake.closed().len(), 2);
+        assert!(app.published_desktop_notices.is_empty());
+    }
+
+    /// Running the reconciliation twice closes a notice once.
+    #[test]
+    fn reconciling_twice_takes_a_notice_back_once() {
+        let (mut app, fake, sid) = harness();
+        permission_request(&mut app, &sid);
+        app.sync_desktop_notices();
+        app.sessions
+            .get_mut(&sid)
+            .unwrap()
+            .pending_approvals
+            .clear();
+
+        app.reconcile_desktop_notices();
+        app.reconcile_desktop_notices();
+
+        assert_eq!(fake.closed().len(), 1);
+    }
+
+    /// A session that went away takes its notices with it.
+    #[test]
+    fn a_notice_for_a_session_that_is_gone_is_withdrawn() {
+        let (mut app, fake, sid) = harness();
+        permission_request(&mut app, &sid);
+        app.sync_desktop_notices();
+        assert_eq!(fake.shown().len(), 1);
+
+        app.sessions.remove(&sid);
+        app.sync_desktop_notices();
+
+        assert_eq!(fake.closed().len(), 1);
     }
 }
