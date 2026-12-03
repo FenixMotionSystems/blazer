@@ -413,17 +413,49 @@ impl App {
     /// highlight stays on its row (the arrows and the pointer move that). `false`
     /// for a modal that is not a list, which the caller then scrolls as text.
     pub(crate) fn wheel_modal_list(&mut self, delta: isize) -> bool {
-        use crate::tui::list_view::wheel;
+        use crate::tui::list_view::{wheel, wheel_list};
         use crate::tui::modals::AppModal;
         // A notch is three one-line rows or two two-line items: about the same
         // distance on screen either way.
         let two_line = delta.signum() * 2;
+        // The list as it was last drawn: a list that fits whole has no window
+        // to scroll, and there the notch steps the highlight (`wheel_list`).
+        let drawn = self.modal_list;
         match self.modal.as_mut() {
-            Some(AppModal::ModelPicker(m)) => wheel(&mut m.scroll, delta),
-            Some(AppModal::SessionPicker(m)) => wheel(&mut m.scroll, two_line),
-            Some(AppModal::Help(m)) if !m.detail_open => wheel(&mut m.scroll, delta),
+            Some(AppModal::ModelPicker(m)) => {
+                let len = m.filtered_indices.len();
+                wheel_list(&mut m.scroll, &mut m.selected, drawn, len, delta)
+            }
+            Some(AppModal::SessionPicker(m)) => {
+                let len = m.filtered_indices.len();
+                wheel_list(&mut m.scroll, &mut m.selected, drawn, len, two_line)
+            }
+            Some(AppModal::Help(m)) if !m.detail_open => {
+                let len = m.filtered_indices.len();
+                wheel_list(&mut m.scroll, &mut m.selected, drawn, len, delta)
+            }
             Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_none() => {
                 wheel(&mut m.scroll, two_line)
+            }
+            // `/effort` and the orders that borrow it, and `/theme`: their
+            // window is the app-wide `modal_scroll` (see their renderers).
+            Some(AppModal::EffortPicker(m)) => {
+                let len = m.filtered_indices.len();
+                wheel_list(&mut self.modal_scroll, &mut m.selected, drawn, len, delta)
+            }
+            Some(AppModal::ThemePicker(m)) => {
+                let len = m.filtered_indices.len();
+                wheel_list(&mut self.modal_scroll, &mut m.selected, drawn, len, delta);
+                // A highlight the wheel moved previews its theme, as the arrows do.
+                self.preview_theme_picker_selection();
+            }
+            Some(AppModal::McpActionPicker(m)) => {
+                let len = m.filtered_indices.len();
+                wheel_list(&mut m.scroll, &mut m.selected, drawn, len, two_line)
+            }
+            Some(AppModal::McpRegistryPicker(m)) => {
+                let len = m.filtered_indices.len();
+                wheel_list(&mut m.scroll, &mut m.selected, drawn, len, delta.signum())
             }
             _ => return false,
         }

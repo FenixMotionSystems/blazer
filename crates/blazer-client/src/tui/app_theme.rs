@@ -104,7 +104,7 @@ impl App {
     }
 
     /// Live-preview the theme under the cursor (no persistence).
-    fn preview_theme_picker_selection(&mut self) {
+    pub(super) fn preview_theme_picker_selection(&mut self) {
         if let Some(name) = self.theme_picker_selected_name() {
             self.apply_theme(&name);
         }

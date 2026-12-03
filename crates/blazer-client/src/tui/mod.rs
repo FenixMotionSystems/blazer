@@ -151,6 +151,7 @@ pub(crate) mod test_env {
 mod app_mcp_client;
 mod app_mcp_local;
 mod app_mcp_picker;
+mod app_list_picker;
 mod app_mcp_server_side;
 mod app_message_state;
 mod app_model_picker;

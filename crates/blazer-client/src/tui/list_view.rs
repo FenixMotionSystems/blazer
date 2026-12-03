@@ -79,6 +79,71 @@ pub fn wheel(scroll: &mut usize, delta: isize) {
     };
 }
 
+/// The wheel over a list picker. A list longer than its window scrolls the
+/// window and leaves the highlight on its row (the rule above). A list that
+/// fits whole has no window to move, and a wheel that did nothing there read as
+/// a picker deaf to the mouse (the `/effort` selector, 03-12): one notch moves
+/// the highlight one row instead.
+///
+/// `geometry` is the list as it was last drawn; before the first frame the
+/// list is taken to fit.
+pub fn wheel_list(
+    scroll: &mut usize,
+    selected: &mut usize,
+    geometry: Option<ListGeometry>,
+    len: usize,
+    delta: isize,
+) {
+    let overflows = geometry.is_some_and(|g| g.len > g.visible);
+    if overflows {
+        wheel(scroll, delta);
+        return;
+    }
+    if len == 0 {
+        return;
+    }
+    *selected = if delta < 0 {
+        selected.saturating_sub(1)
+    } else {
+        (*selected + 1).min(len - 1)
+    };
+}
+
+/// Draw a picker's rows from its persistent `scroll` and return where they
+/// landed, so hover, click and wheel answer for the row drawn under the
+/// pointer. Every list picker draws through here: one place decides how a
+/// list scrolls, and a new picker gets the mouse by drawing with it.
+///
+/// `items` are the whole filtered list, already styled (the highlight is
+/// painted by the caller, the same as before); `item_height` is the rows each
+/// item takes.
+pub fn draw(
+    f: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    items: Vec<ratatui::widgets::ListItem<'_>>,
+    item_height: u16,
+    selected: usize,
+    scroll: &mut usize,
+    seen: &mut Option<(usize, usize)>,
+) -> ListGeometry {
+    use ratatui::widgets::{List, ListState};
+    let item_height = item_height.max(1);
+    let visible = ((area.height / item_height) as usize).max(1);
+    let len = items.len();
+    let offset = settle(scroll, seen, selected, len, visible);
+    let shown: Vec<_> = items.into_iter().skip(offset).take(visible).collect();
+    let mut state =
+        ListState::default().with_selected(selected.checked_sub(offset).filter(|row| *row < visible));
+    f.render_stateful_widget(List::new(shown), area, &mut state);
+    ListGeometry {
+        top: area.y,
+        item_height,
+        offset,
+        len,
+        visible,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +234,31 @@ mod tests {
             visible: 10,
         };
         assert_eq!(short.index_at(5), None, "past the end of a short list");
+    }
+
+    #[test]
+    fn the_wheel_over_a_list_that_fits_moves_the_highlight() {
+        let fits = Some(ListGeometry {
+            top: 0,
+            item_height: 1,
+            offset: 0,
+            len: 5,
+            visible: 10,
+        });
+        let (mut scroll, mut selected) = (0, 2);
+        wheel_list(&mut scroll, &mut selected, fits, 5, 3);
+        assert_eq!((scroll, selected), (0, 3), "one notch, one row");
+        wheel_list(&mut scroll, &mut selected, fits, 5, 3);
+        wheel_list(&mut scroll, &mut selected, fits, 5, 3);
+        assert_eq!(selected, 4, "stops at the last row");
+        wheel_list(&mut scroll, &mut selected, fits, 5, -3);
+        assert_eq!(selected, 3);
+
+        let overflows = Some(ListGeometry {
+            len: 50,
+            ..fits.unwrap()
+        });
+        wheel_list(&mut scroll, &mut selected, overflows, 50, 3);
+        assert_eq!((scroll, selected), (3, 3), "a long list scrolls its window");
     }
 }

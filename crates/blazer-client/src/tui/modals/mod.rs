@@ -3516,8 +3516,16 @@ pub fn render_theme_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         })
         .collect();
 
-    let mut state = ListState::default().with_selected(Some(modal.selected));
-    f.render_stateful_widget(List::new(items), chunks[2], &mut state);
+    // The shared list; `modal_scroll` is this picker's window, as for `/effort`.
+    app.modal_list = Some(crate::tui::list_view::draw(
+        f,
+        chunks[2],
+        items,
+        1,
+        modal.selected,
+        &mut app.modal_scroll,
+        &mut app.modal_list_seen,
+    ));
 }
 
 pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
@@ -3784,8 +3792,19 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         })
         .collect();
 
-    let mut state = ListState::default().with_selected(Some(modal.selected));
-    f.render_stateful_widget(List::new(items), chunks[2], &mut state);
+    // Through the shared list, so the pointer and the wheel answer here as in
+    // every other picker. This modal has no scroll field of its own; the
+    // app-wide `modal_scroll` is it (its openers reset it, and the arrows never
+    // read it for this modal).
+    app.modal_list = Some(crate::tui::list_view::draw(
+        f,
+        chunks[2],
+        items,
+        1,
+        modal.selected,
+        &mut app.modal_scroll,
+        &mut app.modal_list_seen,
+    ));
 }
 
 pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
@@ -4667,8 +4686,16 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
         })
         .collect();
 
-    let mut state = ListState::default().with_selected(Some(modal.selected));
-    f.render_stateful_widget(List::new(items), chunks[1], &mut state);
+    // The shared list: two rows per action (name and what it does).
+    app.modal_list = Some(crate::tui::list_view::draw(
+        f,
+        chunks[1],
+        items,
+        2,
+        modal.selected,
+        &mut modal.scroll,
+        &mut app.modal_list_seen,
+    ));
 }
 
 pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
@@ -4785,8 +4812,16 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
         })
         .collect();
 
-    let mut state = ListState::default().with_selected(Some(modal.selected));
-    f.render_stateful_widget(List::new(items), chunks[2], &mut state);
+    // The shared list: three rows per entry (name, description, homepage).
+    app.modal_list = Some(crate::tui::list_view::draw(
+        f,
+        chunks[2],
+        items,
+        3,
+        modal.selected,
+        &mut modal.scroll,
+        &mut app.modal_list_seen,
+    ));
 }
 
 /// The lines of a generation result worth keeping under its picture: the
