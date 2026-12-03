@@ -275,6 +275,100 @@ fn cut_finish_reason(reason: &str) -> String {
     }
 }
 
+/// Eight hex digits of a SHA-256: enough to tell two heads apart in a log line,
+/// short enough to read. Not a security boundary.
+fn short_hash(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The head of a Responses request reduced to what the provider's cache reads
+/// first: the cache key, `instructions`, `tools`, and how many input items
+/// there are, each as a short hash of its exact JSON.
+///
+/// Logged on every call (`blazer::cache`), on the machine that really talks to
+/// the provider — in server mode that is the relay, whose body nobody else
+/// sees. Two consecutive calls of one conversation must print the same
+/// `instructions=` and `tools=`; if they do not, the head changed on OUR side
+/// and the provider is not to blame. `first_items` hashes the leading input
+/// items, so a history that stopped being append-only shows up as a different
+/// `first_items=` while `items=` still grows.
+pub(crate) fn request_head_fingerprint(body: &Value) -> String {
+    let hash_of = |key: &str| {
+        body.get(key)
+            .map(|value| short_hash(&value.to_string()))
+            .unwrap_or_else(|| "none".to_string())
+    };
+    let items = body.get("input").and_then(Value::as_array);
+    let count = items.map_or(0, Vec::len);
+    // The first 4 items: the part of the history that is supposed never to
+    // move. (Only meaningful once there are at least 4; a shorter history
+    // prints the hash of what it has.)
+    let first_items = items
+        .map(|items| {
+            short_hash(
+                &items
+                    .iter()
+                    .take(4)
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "key={} instructions={} tools={} items={} first_items={}",
+        body.get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .unwrap_or("none"),
+        hash_of("instructions"),
+        hash_of("tools"),
+        count,
+        first_items
+    )
+}
+
+/// The first value found under `key`, at any depth.
+fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|inner| find_key(inner, key))),
+        Value::Array(items) => items.iter().find_map(|inner| find_key(inner, key)),
+        _ => None,
+    }
+}
+
+/// What the provider itself says about the cache of one finished call.
+///
+/// GPT-5.6 and later answer with a `prompt_cache_diagnostics` object (`type`,
+/// `reason`, `comparison_reusable_tokens`, `cache_missed_tokens`) and count
+/// writes apart from reads in `input_tokens_details`. Both are the provider's
+/// own account of a miss — `tools_changed`, say — which is worth more than
+/// anything inferred from our side of the wire. Searched at any depth because
+/// the subscription endpoint is a restricted variant of the API and has not
+/// always put things where the documentation does. `None` when the response
+/// says nothing about either.
+pub(crate) fn provider_cache_account(event: &Value) -> Option<String> {
+    let diagnostics = find_key(event, "prompt_cache_diagnostics").filter(|value| !value.is_null());
+    let written = find_key(event, "cache_write_tokens").filter(|value| !value.is_null());
+    if diagnostics.is_none() && written.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Some(diagnostics) = diagnostics {
+        parts.push(format!("diagnostics={diagnostics}"));
+    }
+    if let Some(written) = written {
+        parts.push(format!("cache_write_tokens={written}"));
+    }
+    Some(parts.join(" "))
+}
+
 /// What goes in `prompt_cache_key`: the key the provider uses to find the
 /// prefix it cached for the previous call of this same conversation.
 ///
@@ -734,6 +828,12 @@ impl LlmProvider for OpenAiResponsesClient {
                     &body.to_string(),
                 );
             }
+
+            // The head as the provider will read it, hashed. Always on (one
+            // short line per call): the relay is the only machine that sees
+            // this body in server mode, and it is the body the cache answers to.
+            let head = request_head_fingerprint(&body);
+            tracing::info!(target: "blazer::cache", model = %model, "request head: {head}");
 
             let mut request = http.post(&url).json(&body);
             if !api_key.trim().is_empty() {
@@ -1317,6 +1417,15 @@ impl LlmProvider for OpenAiResponsesClient {
                             }
                             if calls.is_empty() {
                                 salvage_final_calls(&event, &mut calls);
+                            }
+                            // The provider's own account of the cache, when it
+                            // gives one: the reason for a miss is its to name.
+                            if let Some(account) = provider_cache_account(&event) {
+                                tracing::info!(
+                                    target: "blazer::cache",
+                                    model = %model,
+                                    "provider cache account: {account}; {head}"
+                                );
                             }
                             if let Some(usage) = event
                                 .get("response")

@@ -107,10 +107,18 @@ impl Agent {
             .filter(|_| input_tokens > 0)
             .map(|c| c.min(input_tokens) as f64 / input_tokens as f64);
 
-        let story = note
-            .as_ref()
-            .map(cache_diag::describe)
-            .unwrap_or_else(|| "first call of the session".to_string());
+        // The head hashes ride on every line: the comparison above already
+        // names a changed `tools`/`system`, but only against the previous call
+        // of THIS agent, and a line that says "prefix intact" next to two
+        // different `tools=` values across a run is how a head that moves
+        // between turns (a fresh agent per turn, a reopened session) is seen.
+        let story = format!(
+            "{} [{}]",
+            note.as_ref()
+                .map(cache_diag::describe)
+                .unwrap_or_else(|| "first call of the session".to_string()),
+            fingerprint.head_label()
+        );
         let hit_text = hit
             .map(|h| format!("{:.0}%", h * 100.0))
             .unwrap_or_else(|| "not reported".to_string());
