@@ -78,6 +78,10 @@ pub struct McpServerSnapshot {
     pub state: McpServerState,
     /// Its handshake's `instructions`, when it is up and wrote any.
     pub instructions: Option<String>,
+    /// The last call it failed, as `tool: reason`. A connector can answer the
+    /// handshake and still fail every call, and that is what a person asks the
+    /// screen about (decided 03-12).
+    pub last_error: Option<String>,
 }
 
 /// Whether an MCP server can answer, and how much it offers.

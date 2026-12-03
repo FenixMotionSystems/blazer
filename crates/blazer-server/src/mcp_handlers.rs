@@ -79,6 +79,11 @@ pub(crate) fn build_mcp_server_view(
     resources.sort();
     prompts.sort();
 
+    // A healthy connection that fails every call still has something to say:
+    // the last error of the connector, which is what the screen shows beside
+    // its state (03-12).
+    let last_error = last_error.or_else(|| manager.last_error(name));
+
     McpServerView {
         name: name.to_string(),
         status: status_name,
@@ -189,6 +194,11 @@ pub(crate) struct McpConnectorView {
     pub(crate) state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) instructions: Option<String>,
+    /// The last call this connector failed, as `tool: reason`, so a TUI in
+    /// server mode shows the same line the web's Connectors screen does
+    /// (decided 03-12).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_error: Option<String>,
     pub(crate) tools: Vec<blazer_core::tools::McpToolEntry>,
 }
 
@@ -223,6 +233,7 @@ pub(crate) async fn mcp_tools_handler(State(state): State<Arc<AppState>>) -> imp
             }
             .to_string(),
             instructions: server.instructions,
+            last_error: server.last_error,
             name: server.name,
         })
         .collect();

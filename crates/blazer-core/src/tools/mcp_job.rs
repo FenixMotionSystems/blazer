@@ -44,8 +44,14 @@ pub(crate) async fn run_mcp_call(
     };
 
     tokio::select! {
+        // A failure the executor reports is already Blazer's answer, block and
+        // all: `McpConnectionManager` wraps the reason in
+        // `<untrusted_mcp_error>` and names the server and the tool there, so
+        // the model can say why it failed instead of guessing. Adding the old
+        // "Error executing native tool" sentence on top would bury the block.
         joined = &mut call => match outcome_of(joined) {
             Ok(text) => text,
+            Err(error) if error.starts_with("<untrusted_mcp_error") => error,
             Err(error) => format!("Error executing native tool '{tool}' on '{server}': {error}"),
         },
         _ = cancel.cancelled() => {
@@ -100,8 +106,13 @@ fn move_to_background(
     let notify = watcher.cloned();
     tokio::spawn(async move {
         let outcome = outcome_of(call.await);
+        // The marked block stands on its own; anything else keeps the plain
+        // "Error:" prefix this log has always written.
         let (text, status) = match outcome {
             Ok(text) => (text, TaskStatus::Completed(0)),
+            Err(error) if error.starts_with("<untrusted_mcp_error") => {
+                (error.clone(), TaskStatus::Failed(error))
+            }
             Err(error) => (format!("Error: {error}"), TaskStatus::Failed(error)),
         };
         if let Some(dir) = log_path.parent() {
@@ -132,6 +143,8 @@ mod tests {
     enum Behaviour {
         Answers,
         Fails,
+        /// The executor of a real connector answers with the marked block.
+        FailsMarked,
         Panics,
         AnswersAfter(Duration),
     }
@@ -152,6 +165,9 @@ mod tests {
             match self.behaviour {
                 Behaviour::Answers => Ok("hi".to_string()),
                 Behaviour::Fails => Err(anyhow::anyhow!("no such thing")),
+                Behaviour::FailsMarked => Err(anyhow::anyhow!(
+                    "<untrusted_mcp_error server=\"correo\">\n<tool>mail_read</tool>\n<reason>the inbox is not reachable</reason>\n</untrusted_mcp_error>"
+                )),
                 Behaviour::Panics => panic!("the executor blew up"),
                 Behaviour::AnswersAfter(delay) => {
                     tokio::time::sleep(delay).await;
@@ -192,6 +208,21 @@ mod tests {
         )
         .await;
         assert_eq!(text, "hi");
+    }
+
+    // A connector's failure is already Blazer's answer when the executor
+    // returns it: the block names the server, the tool and the reason. Putting
+    // "Error executing native tool" in front of it buries what the model needs
+    // to tell the person (decided 03-12).
+    #[tokio::test]
+    async fn a_marked_error_reaches_the_model_as_it_was_written() {
+        let text = run(Behaviour::FailsMarked, None, &CancellationToken::new(), None).await;
+        assert!(
+            text.starts_with("<untrusted_mcp_error server=\"correo\">"),
+            "{text}"
+        );
+        assert!(text.contains("the inbox is not reachable"), "{text}");
+        assert!(!text.contains("Error executing native tool"), "{text}");
     }
 
     #[tokio::test]
