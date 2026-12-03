@@ -283,6 +283,10 @@ pub struct Agent {
     /// replaces it, so cancelling one turn never poisons the next. Provider
     /// calls use a child of this token (Task 8).
     turn_token: CancellationToken,
+    /// The sticky-routing token of the turn in flight, shared by every request
+    /// it makes. Replaced at the start of each turn, so a finished turn's token
+    /// never travels (see `blazer_common::llm::TurnState`).
+    turn_state: Arc<blazer_common::llm::TurnState>,
     /// Cancelled when the host steers, cancels or pauses WHILE a tool runs.
     /// Tools that wait (a coordinator question) select on it, so a wait can be
     /// cut; `None` between tools.
@@ -4369,6 +4373,7 @@ impl Agent {
                 .is_subagent
                 .then(|| self.coordinator_session_id.clone())
                 .flatten(),
+            turn_state: Some(self.turn_state.clone()),
         }
     }
 
@@ -4572,11 +4577,17 @@ impl Agent {
                     "{summary_budget_tokens}",
                     &summary_budget_tokens.to_string(),
                 );
+                // Cloned out of `self`: the builder outlives a `&mut self`
+                // call below, and the cell is shared by both attempts anyway.
+                let turn_state = self.turn_state.clone();
                 let request = |max_tokens| ChatInput {
                     system: instructions.clone(),
                     messages: vec![ChatMessage::text("user", prompt.clone())],
                     max_tokens,
                     session_id: Some(session_id.clone()),
+                    // The summary is a request of the turn it belongs to, so it
+                    // keeps the turn on the route the turn was pinned to.
+                    turn_state: Some(turn_state.clone()),
                     ..Default::default()
                 };
                 let first = request(max_tokens);

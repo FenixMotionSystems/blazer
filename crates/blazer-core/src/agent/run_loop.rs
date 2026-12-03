@@ -460,6 +460,10 @@ impl Agent {
         // the next turn starts with a new one. The lifetime token (`cancel`)
         // stays for close/shutdown.
         self.turn_token = CancellationToken::new();
+        // A fresh cell for the new turn's sticky-routing token: the endpoint's
+        // contract is that a token is replayed within its turn and never
+        // carried into the next one (see `blazer_common::llm::TurnState`).
+        self.turn_state = blazer_common::llm::TurnState::new();
         self.turn_pause_reason = None;
         self.turn_aborted_by_lifetime = false;
 
@@ -921,6 +925,9 @@ impl Agent {
                         .is_subagent
                         .then(|| self.coordinator_session_id.clone())
                         .flatten(),
+                    // The turn's routing token: shared by every call this turn
+                    // makes, replaced when the next turn starts.
+                    turn_state: Some(self.turn_state.clone()),
                 };
                 last_image_report = input.apply_image_request_limits();
                 let text_bytes: u64 = input.system.len() as u64

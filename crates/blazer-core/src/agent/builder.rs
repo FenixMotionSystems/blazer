@@ -1537,6 +1537,7 @@ impl AgentBuilder {
             pending_approval_payload: None,
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),
             turn_token: CancellationToken::new(),
+            turn_state: blazer_common::llm::TurnState::new(),
             current_tool_cancel: None,
             turn_pause_reason: None,
             turn_aborted_by_lifetime: false,

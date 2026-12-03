@@ -54,6 +54,15 @@ pub(crate) struct OpenAiChatRequest {
     /// all. Blazer's own field: removed before anything goes upstream.
     #[serde(default)]
     blazer_session_parent: Option<String>,
+    /// The sticky-routing token the caller's turn is pinned to, if it has one.
+    ///
+    /// The provider's contract is a token per turn: it hands one out on the
+    /// turn's first answer and every later request of that same turn replays
+    /// it. A relayed turn spans two machines, so the token has to travel — in,
+    /// as this field, and back, in the terminal chunk of the answer stream
+    /// (Blazer's own field, like the conversation and its kind).
+    #[serde(default)]
+    blazer_turn_state: Option<String>,
     /// OpenAI tool definitions: [{"type":"function","function":{…}}]
     /// (the flat {name,description,parameters} shape is tolerated too).
     #[serde(default)]
@@ -433,9 +442,14 @@ impl Drop for RelayTurn {
 fn sse_stream(
     rx: mpsc::Receiver<StreamEvent>,
     turn: RelayTurn,
+    turn_state: Arc<blazer_common::llm::TurnState>,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> {
+    let state = SseState {
+        turn_state: Some(turn_state),
+        ..SseState::default()
+    };
     stream::unfold(
-        (rx, false, SseState::default(), turn),
+        (rx, false, state, turn),
         |(mut rx, mut finished, mut state, turn)| async move {
             if finished {
                 return None;
@@ -484,6 +498,9 @@ pub async fn relay_chat_completions(
     // takes `request` apart: `messages`, `chat_template_kwargs` and `extra` are
     // moved out of it, so borrowing the whole struct later does not compile.
     let session_parent = parent_session(&request);
+    // The turn's routing token, seeded with whatever the caller already knows:
+    // the cell is what the provider layer reads the token from.
+    let turn_state = turn_state_cell(&request);
     let tool_choice = request.tool_choice;
     let (system, messages) = split_messages(request.messages);
     if system.trim().is_empty() && messages.is_empty() {
@@ -535,6 +552,7 @@ pub async fn relay_chat_completions(
         // conversation to the endpoint and re-read the whole prefix.
         session_parent,
         slot_call_kind: slot_kind,
+        turn_state: Some(turn_state.clone()),
         ..Default::default()
     };
     // TOML `request_options` form the BASE layer under the request params:
@@ -607,8 +625,9 @@ pub async fn relay_chat_completions(
     }
 
     // What the stream has said that only the terminal chunk can repeat: whether
-    // a native tool call was emitted, and the cache split of the prompt.
-    let sse = sse_stream(rx, turn);
+    // a native tool call was emitted, the cache split of the prompt, and the
+    // turn's routing token.
+    let sse = sse_stream(rx, turn, turn_state);
 
     Response::builder()
         .status(StatusCode::OK)
@@ -778,6 +797,24 @@ fn parent_session(request: &OpenAiChatRequest) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The cell a relayed request reads and writes the turn's routing token in.
+///
+/// Seeded with the caller's token when it sent one — a turn that started on a
+/// direct connection and continues through the relay keeps its route — and left
+/// empty otherwise, so the provider's answer can set it.
+fn turn_state_cell(request: &OpenAiChatRequest) -> Arc<blazer_common::llm::TurnState> {
+    let cell = blazer_common::llm::TurnState::new();
+    if let Some(token) = request
+        .blazer_turn_state
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        cell.remember(token);
+    }
+    cell
+}
+
 fn blazer_slot_fields(request: &OpenAiChatRequest) -> (Option<String>, CallKind) {
     let session = request
         .blazer_session_id
@@ -936,7 +973,7 @@ enum SsePayload {
 /// prompt came from cache (it rides the terminal chunk's `usage`, because
 /// OpenAI's shape puts the cache inside `prompt_tokens_details` and the client
 /// reads it only there).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct SseState {
     had_tool_calls: bool,
     /// Whether any text reached the client. An answer that never started is
@@ -948,6 +985,10 @@ struct SseState {
     cancelled: bool,
     cached_tokens: Option<u64>,
     cache_written_tokens: Option<u64>,
+    /// The turn's routing token, read from the provider's own answer once it
+    /// gave one. Shared with the request, so the answer can hand it back to the
+    /// caller: the terminal chunk is the only place left once the stream began.
+    turn_state: Option<Arc<blazer_common::llm::TurnState>>,
 }
 
 impl SseState {
@@ -1224,7 +1265,7 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
             if let Some(details) = state.prompt_tokens_details() {
                 usage["prompt_tokens_details"] = details;
             }
-            let chunk = serde_json::json!({
+            let mut chunk = serde_json::json!({
                 "object": "chat.completion.chunk",
                 "choices": [{
                     "index": 0,
@@ -1233,6 +1274,13 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
                 }],
                 "usage": usage
             });
+            // The turn's routing token, for the caller's next request of the
+            // same turn. It cannot ride a response header — the head went out
+            // with the first token — so it rides the terminal chunk, where the
+            // subscription windows already go.
+            if let Some(token) = state.turn_state.as_deref().and_then(|cell| cell.token()) {
+                chunk["blazer_turn_state"] = serde_json::json!(token);
+            }
             SsePayload::Terminal(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
         }
         Some(StreamEvent::Error { message }) => SsePayload::Terminal(error_terminal(&message)),
@@ -1681,6 +1729,55 @@ mod tests {
         );
         assert!(frame.contains("nothing"), "{frame}");
         assert!(frame.ends_with("data: [DONE]\n\n"), "{frame}");
+    }
+
+    /// The turn's routing token has to travel back: the response head went out
+    /// with the first token, so the terminal chunk is the only place left — the
+    /// same reason the subscription windows ride a frame of their own.
+    #[test]
+    fn the_terminal_chunk_hands_back_the_turns_routing_token() {
+        let cell = blazer_common::llm::TurnState::new();
+        cell.remember("route-77");
+        let mut state = SseState {
+            turn_state: Some(cell),
+            answer_emitted: true,
+            ..SseState::default()
+        };
+        let frame = terminal_of(Some(done_with(Some("stop"))), &mut state);
+        assert!(
+            frame.contains("\"blazer_turn_state\":\"route-77\""),
+            "the caller cannot replay a token it never received: {frame}"
+        );
+
+        // A turn the endpoint never pinned says nothing rather than an empty key.
+        let mut unpinned = SseState {
+            answer_emitted: true,
+            ..SseState::default()
+        };
+        let frame = terminal_of(Some(done_with(Some("stop"))), &mut unpinned);
+        assert!(!frame.contains("blazer_turn_state"), "{frame}");
+    }
+
+    /// A relayed request seeds the cell with the token its caller brought: a
+    /// turn that started on a direct connection and continues through the relay
+    /// must stay on the backend it was pinned to.
+    #[test]
+    fn a_relayed_request_reads_the_callers_routing_token() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hola"}],
+            "blazerTurnState": "route-12"
+        }))
+        .expect("the request parses");
+        assert_eq!(
+            turn_state_cell(&request).token().as_deref(),
+            Some("route-12")
+        );
+
+        let plain: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hola"}]
+        }))
+        .expect("the request parses");
+        assert_eq!(turn_state_cell(&plain).token(), None);
     }
 
     #[test]
