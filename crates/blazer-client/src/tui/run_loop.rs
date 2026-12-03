@@ -115,15 +115,45 @@ fn repeat_keeps_acting(key: &KeyEvent) -> bool {
     }
 }
 
+/// Whether the «Ctrl+C again to exit» warning is on screen and counting down.
+///
+/// The status bar paints «(Esc para cancelar)» next to it, so Esc has to be
+/// what cancels it: the warning used to clear only with the clock, and the
+/// parenthesis promised something the key did not do.
+fn exit_warning_is_armed(armed_until: Option<Instant>, now: Instant) -> bool {
+    armed_until.is_some_and(|until| now < until)
+}
+
 #[cfg(test)]
 mod key_repeat_tests {
-    use super::repeat_keeps_acting;
+    use super::{exit_warning_is_armed, repeat_keeps_acting};
+    use std::time::{Duration, Instant};
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     fn held(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         let mut key = KeyEvent::new(code, modifiers);
         key.kind = KeyEventKind::Repeat;
         key
+    }
+
+    /// The warning promises «(Esc para cancelar)» while it counts down. Esc has
+    /// nine other meanings here, but for those two seconds this is the one the
+    /// screen is reading out loud.
+    #[test]
+    fn esc_cancels_the_warning_the_status_bar_promises() {
+        let now = Instant::now();
+        assert!(
+            exit_warning_is_armed(Some(now + Duration::from_secs(1)), now),
+            "armed a second ago: Esc cancels it"
+        );
+        assert!(
+            !exit_warning_is_armed(Some(now - Duration::from_millis(1)), now),
+            "the countdown is over: Esc is free for its other meanings"
+        );
+        assert!(
+            !exit_warning_is_armed(None, now),
+            "no warning on screen, nothing to cancel"
+        );
     }
 
     #[test]
@@ -1968,6 +1998,18 @@ where
                                         } else {
                                             app.close_modal();
                                         }
+                                        continue;
+                                    }
+
+                                    // The warning is the only thing on
+                                    // screen that says what Esc does («Esc
+                                    // para cancelar»), so Esc is exactly that
+                                    // while it counts down. It only exists for
+                                    // two seconds after Ctrl+C, so its other
+                                    // meanings wait no longer than that.
+                                    if exit_warning_is_armed(app.exit_prompt_until, Instant::now())
+                                    {
+                                        app.exit_prompt_until = None;
                                         continue;
                                     }
 
