@@ -5365,6 +5365,179 @@ impl Agent {
         }
     }
 
+    /// The `provider`, `model` and `reasoning_effort` one spawn call named,
+    /// ready to be the last word in the child's resolution. `None` when the
+    /// call named none of them, so the profile and the parent keep deciding
+    /// exactly as before.
+    fn spawn_override_from_args(
+        &self,
+        args: &serde_json::Value,
+    ) -> Result<Option<crate::AgentRuntimeOverride>, String> {
+        let text = |key: &str| {
+            args.get(key)
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        // «auto», «default» and an empty string all mean «whatever the model
+        // does on its own»: that is the request with nothing in it.
+        let effort = match text("reasoning_effort") {
+            Some(raw)
+                if matches!(
+                    raw.to_lowercase().as_str(),
+                    "auto" | "default" | "clear" | "off"
+                ) =>
+            {
+                None
+            }
+            Some(raw) => Some(raw.to_lowercase()),
+            None => None,
+        };
+        let provider = text("provider");
+        let model = text("model");
+        if provider.is_none() && model.is_none() && effort.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(crate::AgentRuntimeOverride {
+            provider_id: provider,
+            model,
+            generation: crate::GenerationConfig {
+                reasoning_effort: effort,
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+    }
+
+    /// Every model this machine could run on `provider_id`: the one its config
+    /// names, whatever a profile pins on it, and the ones its catalogue entry
+    /// lists. Sorted and de-duplicated, so one refusal reads like the next.
+    fn served_models(&self, provider_id: &str) -> Vec<String> {
+        let mut models: Vec<String> = Vec::new();
+        if let Some(model) = self
+            .provider_catalog
+            .get(provider_id)
+            .and_then(|config| config.model_name.as_deref())
+        {
+            models.push(model.trim().to_string());
+        }
+        for profile in self.user_generation.profiles.values() {
+            let pinned_on = profile.provider.as_deref().unwrap_or(provider_id);
+            if pinned_on == provider_id {
+                if let Some(model) = profile.model.as_deref() {
+                    models.push(model.trim().to_string());
+                }
+            }
+        }
+        // The catalogue is the only place that knows a provider serves more
+        // than the model it is configured with. Looked up by id first and by
+        // endpoint second, the same rule every surface uses.
+        let base_url = self
+            .provider_catalog
+            .get(provider_id)
+            .map(|config| config.base_url.as_str())
+            .unwrap_or_default();
+        let catalog =
+            blazer_common::llm::load_direct_provider_catalog(self.workspace_dir.as_deref());
+        if let Some(entry) = blazer_common::models_dev::catalog_entry_for_provider(
+            provider_id,
+            base_url,
+            &catalog,
+        ) {
+            models.extend(entry.models.iter().cloned());
+        }
+        models.retain(|model| !model.trim().is_empty());
+        models.sort_by_key(|model| model.to_lowercase());
+        models.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        models
+    }
+
+    /// What one spawn call named, judged against what this machine has. A name
+    /// that does not exist is refused with the list of what does: falling back
+    /// to the parent's own model would do the work on a model nobody asked for,
+    /// which is the failure this check exists to end.
+    ///
+    /// Only what the CALLER wrote is checked. A profile's provider, model and
+    /// effort are configuration the person already saved and that works today,
+    /// so they are never second-guessed here.
+    fn check_spawn_target(
+        &self,
+        provider_id: &str,
+        named_model: Option<&str>,
+        named_effort: Option<&str>,
+        resolved_model: &str,
+    ) -> Result<(), String> {
+        if let Some(model) = named_model {
+            let served = self.served_models(provider_id);
+            if !served.is_empty()
+                && !served
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(model))
+            {
+                let mut message = format!(
+                    "el proveedor «{provider_id}» no sirve el modelo «{model}»; sirve: {}",
+                    served.join(", ")
+                );
+                // Naming the provider that does serve it turns a dead end into
+                // one more call: almost always the `provider` was left out.
+                let elsewhere: Vec<&str> = self
+                    .provider_catalog
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|other| *other != provider_id)
+                    .filter(|other| {
+                        self.served_models(other)
+                            .iter()
+                            .any(|known| known.eq_ignore_ascii_case(model))
+                    })
+                    .collect();
+                if !elsewhere.is_empty() {
+                    message.push_str(&format!(
+                        "; «{model}» lo sirve {}, pásalo en `provider`",
+                        elsewhere.join(", ")
+                    ));
+                }
+                return Err(message);
+            }
+        }
+        if let Some(effort) = named_effort {
+            let vocabulary = blazer_common::reasoning::OPENAI_EFFORTS;
+            if !vocabulary.contains(&effort) {
+                return Err(format!(
+                    "«{effort}» no es un esfuerzo que Blazer hable; usa uno de: {}",
+                    vocabulary.join(", ")
+                ));
+            }
+            // What this exact model takes, as far as this machine knows: the
+            // catalogue first, and the hand-written table for the models it
+            // does not describe (the same order the `/effort` picker uses).
+            let ladder: Vec<String> =
+                blazer_common::llm::catalog_effort_ladder(provider_id, resolved_model)
+                    .unwrap_or_else(|| {
+                        blazer_common::llm::valid_efforts_for_provider(provider_id, resolved_model)
+                            .0
+                            .iter()
+                            .map(|level| level.to_string())
+                            .collect()
+                    });
+            if ladder.is_empty() {
+                return Err(format!(
+                    "el modelo «{resolved_model}» de «{provider_id}» no tiene niveles de esfuerzo; \
+                     no mandes `reasoning_effort`"
+                ));
+            }
+            if !ladder.iter().any(|level| level == effort) {
+                return Err(format!(
+                    "el modelo «{resolved_model}» de «{provider_id}» no admite el esfuerzo \
+                     «{effort}»; admite: {}",
+                    ladder.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_subagent_call(&self, args: &serde_json::Value) -> String {
         let profile_name = args.get("profile").and_then(|v| v.as_str());
         let agent_type_str = if let Some(pname) = profile_name {
@@ -5379,10 +5552,25 @@ impl Agent {
                 .to_string()
         };
         let agent_type = agent_type_str.as_str();
-        let runtime = match self.resolve_child_runtime(profile_name, agent_type, None) {
+        let overrides = match self.spawn_override_from_args(args) {
+            Ok(overrides) => overrides,
+            Err(error) => return format!("sub_agent: {error}"),
+        };
+        let runtime = match self.resolve_child_runtime(profile_name, agent_type, overrides.as_ref())
+        {
             Ok(runtime) => runtime,
             Err(error) => return format!("sub_agent: {error}"),
         };
+        if let Err(error) = self.check_spawn_target(
+            &runtime.provider_id,
+            overrides.as_ref().and_then(|named| named.model.as_deref()),
+            overrides
+                .as_ref()
+                .and_then(|named| named.generation.reasoning_effort.as_deref()),
+            &runtime.model,
+        ) {
+            return format!("sub_agent: {error}");
+        }
         let (child_provider, child_provider_config) = match self.provider_for_runtime(&runtime) {
             Ok(provider) => provider,
             Err(error) => return format!("sub_agent: {error}"),
@@ -13952,5 +14140,206 @@ mod control_token_tests {
             .record_tool_outcome(&mut block, "read_file", &read, None)
             .await;
         assert_eq!(block, format!("[Tool: read_file]\n{read}\n\n"));
+    }
+}
+
+#[cfg(test)]
+mod spawn_model_tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+    use crate::test_support::blazer_home_guard;
+
+    /// This machine: the parent runs on `openai`, a second provider models.dev
+    /// describes (`deepseek`) and a third it does not (`primo`, an endpoint
+    /// whose only known model is the one its config names).
+    fn catalog() -> std::collections::HashMap<String, blazer_common::llm::ProviderConfig> {
+        use blazer_common::llm::{ProviderConfig, ProviderKind};
+        let mut catalog = std::collections::HashMap::new();
+        for (id, model) in [
+            ("openai", "gpt-5.6-sol"),
+            ("deepseek", "deepseek-flash"),
+            ("primo", "inkling-2-mini"),
+        ] {
+            catalog.insert(
+                id.to_string(),
+                ProviderConfig {
+                    provider: ProviderKind::OpenAiCompat,
+                    base_url: format!("http://127.0.0.1:1/{id}/v1"),
+                    model_name: Some(model.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        catalog
+    }
+
+    fn agent_on(sessions: &std::path::Path) -> Agent {
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(sessions.to_path_buf())
+            .session_id(uuid::Uuid::new_v4().to_string())
+            .workspace_dir(sessions.to_path_buf())
+            .provider_id("openai".into())
+            .model_name("gpt-5.6-sol".into())
+            .provider_catalog(catalog())
+            .build(event_tx)
+            .expect("agent builds")
+    }
+
+    /// The sidecar the spawn wrote: the launch the child actually runs with.
+    fn launch_of(session_id: &str) -> crate::swarm_store::AgentLaunchSpec {
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
+        read_subagent_launch_sidecar(&subagent_dir, session_id)
+            .expect("the spawn wrote its launch sidecar")
+    }
+
+    /// Asked for 2026-12-03: the coordinator chooses the model of its workers,
+    /// as it already chooses the model of a whole agent through the MCP.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sub_agent_takes_the_provider_model_and_effort_it_was_told() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _home = blazer_home_guard();
+        let agent = agent_on(sessions.path());
+
+        let answer = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "una tarea",
+                "mode": "async",
+                "provider": "deepseek",
+                "model": "deepseek-v4-pro",
+                "reasoning_effort": "High",
+            }))
+            .await;
+        let session_id = serde_json::from_str::<serde_json::Value>(&answer)
+            .expect("the spawn answers json")
+            .get("session_id")
+            .and_then(|id| id.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("no session_id in {answer}"));
+
+        let launch = launch_of(&session_id);
+        assert_eq!(
+            launch.provider_id, "deepseek",
+            "the child must run on the provider it was told, not the parent's"
+        );
+        assert_eq!(launch.model, "deepseek-v4-pro");
+        assert_eq!(
+            launch.generation.reasoning_effort.as_deref(),
+            Some("high"),
+            "the effort travels with the launch, normalised to the wire word"
+        );
+        agent.running_subagents.close(&session_id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unknown_provider_is_refused_with_the_ones_this_machine_has() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _home = blazer_home_guard();
+        let agent = agent_on(sessions.path());
+
+        let answer = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "una tarea",
+                "mode": "async",
+                "provider": "fantasma",
+                "model": "deepseek-v4-pro",
+            }))
+            .await;
+        assert!(answer.starts_with("sub_agent: "), "{answer}");
+        assert!(answer.contains("fantasma"), "{answer}");
+        for known in ["openai", "deepseek", "primo"] {
+            assert!(
+                answer.contains(known),
+                "the refusal must list {known}, it says: {answer}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unknown_model_is_refused_with_the_ones_the_provider_serves() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _home = blazer_home_guard();
+        let agent = agent_on(sessions.path());
+
+        let answer = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "una tarea",
+                "mode": "async",
+                "provider": "primo",
+                "model": "no-existe-9000",
+            }))
+            .await;
+        assert!(answer.starts_with("sub_agent: "), "{answer}");
+        assert!(answer.contains("no-existe-9000"), "{answer}");
+        assert!(
+            answer.contains("inkling-2-mini"),
+            "the refusal must list what the provider does serve: {answer}"
+        );
+
+        // A model of another provider is named along with the provider that
+        // has it, so the coordinator can fix its call in one guess.
+        let answer = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "una tarea",
+                "mode": "async",
+                "provider": "primo",
+                "model": "deepseek-v4-pro",
+            }))
+            .await;
+        assert!(
+            answer.contains("deepseek") && answer.contains("provider"),
+            "a model another provider serves must say so: {answer}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_effort_the_model_does_not_take_is_refused_with_its_ladder() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _home = blazer_home_guard();
+        let agent = agent_on(sessions.path());
+
+        // The catalogue lists low|high|max for deepseek-v4-pro.
+        let answer = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "una tarea",
+                "mode": "async",
+                "provider": "deepseek",
+                "model": "deepseek-v4-pro",
+                "reasoning_effort": "medium",
+            }))
+            .await;
+        assert!(answer.starts_with("sub_agent: "), "{answer}");
+        assert!(answer.contains("medium"), "{answer}");
+        for level in ["low", "high", "max"] {
+            assert!(
+                answer.contains(level),
+                "the refusal must say {level} is what it takes: {answer}"
+            );
+        }
+
+        // A word outside the vocabulary Blazer speaks is refused the same way,
+        // before it can reach a request body.
+        let answer = agent
+            .handle_subagent_call(&serde_json::json!({
+                "type": "execute",
+                "task": "una tarea",
+                "mode": "async",
+                "provider": "deepseek",
+                "model": "deepseek-v4-pro",
+                "reasoning_effort": "máximo",
+            }))
+            .await;
+        assert!(answer.starts_with("sub_agent: "), "{answer}");
+        assert!(answer.contains("máximo"), "{answer}");
     }
 }

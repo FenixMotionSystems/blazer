@@ -540,6 +540,48 @@ pub(super) fn build_profile_listing(
     lines.join("\n")
 }
 
+/// Where a worker can be put, in one line: each provider this machine has and
+/// the model it runs when nobody names another.
+///
+/// The coordinator can already name a `profile`; without this it could not
+/// name a provider and model it was never told about, and `agent_models` — the
+/// MCP's answer — does not exist inside a TUI turn. The whole catalogue is
+/// hundreds of ids on every request, so the models stay out: the refusal does
+/// list them (see `check_spawn_target`), which is the cheap way to ask.
+pub(super) fn build_spawn_provider_listing(
+    providers: &std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
+) -> String {
+    if providers.is_empty() {
+        return String::new();
+    }
+    // Sorted, because this rides the head of the prompt and is cached: the
+    // same config must render the same bytes.
+    let mut ids: Vec<&String> = providers.keys().collect();
+    ids.sort();
+    let lines: Vec<String> = ids
+        .into_iter()
+        .map(|id| {
+            let model = providers[id]
+                .model_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty());
+            match model {
+                Some(model) => format!("{id} → {model}"),
+                None => id.to_string(),
+            }
+        })
+        .collect();
+    format!(
+        "\n\n---\nWhere a worker can run (provider → its default model): {}.\n\
+         Pass `provider` and `model` to sub_agent to put a worker on another model — one of these, \
+         or any other model that provider serves, by id — plus `reasoning_effort` when that model \
+         takes one. A name this machine does not have is refused with the list of what it does: \
+         the refusal is the cheap way to ask.",
+        lines.join(", ")
+    )
+}
+
 // =============================================================================
 // Injection parsing helpers
 // =============================================================================
