@@ -34,6 +34,8 @@ mod panic_guard;
 mod session_handler;
 #[cfg(test)]
 mod command_modal_guards;
+#[cfg(test)]
+mod composer_clearing_tests;
 mod swarm_message_card;
 mod swarm_supervisor;
 

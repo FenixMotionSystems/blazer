@@ -1419,6 +1419,18 @@ impl App {
     }
 
     pub(super) fn execute_or_queue_command(&mut self, cmd: String) {
+        // The composer is for what is being written, never for what has already
+        // been asked: running (or queueing) an order empties it here, at the one
+        // door every order from the box comes through, instead of leaving it to
+        // each caller — `/new` and friends stayed written in the box when one of
+        // them forgot (reported 03-12). Pictures pasted beside the line go with
+        // it: an order never sends them.
+        if let Some(session) = self.active_session_mut() {
+            session.input.clear();
+            session.input_cursor = 0;
+            session.pending_images.clear();
+            session.input_draft.clear();
+        }
         // The family spelling is normalised BEFORE routing: `/session compact`
         // has to wait for the turn like `/compact`, and the queue must hold
         // the row's spelling.
