@@ -196,12 +196,19 @@ impl TerminalFamily {
                 alt_v: Delivery::Key,
                 image_paste: ImagePaste::ClipboardShortcut,
             },
-            // VS Code keeps both paste chords for the workbench. An image
-            // pasted on Windows is written to a temporary file and its path
-            // arrives as text, which the attachment code understands.
+            // VS Code keeps the paste chords for the workbench, but only on
+            // Windows is Ctrl+V one of them: on Linux the terminal paste is
+            // Ctrl+Shift+V and Ctrl+V reaches the application as 0x16, and on
+            // macOS the paste is Cmd+V (review of lot 61, A3). An image pasted
+            // on Windows is written to a temporary file and its path arrives
+            // as text, which the attachment code understands.
             Self::VsCode => TerminalKeys {
                 shift_enter: Delivery::SameAsEnter,
-                ctrl_v: Delivery::Paste,
+                ctrl_v: if os == HostOs::Windows {
+                    Delivery::Paste
+                } else {
+                    Delivery::Key
+                },
                 ctrl_shift_v: Delivery::Paste,
                 alt_v: Delivery::Key,
                 image_paste: ImagePaste::FilePath,
@@ -427,8 +434,11 @@ impl TerminalProfile {
         }
         // xterm.js running a WSL shell can hide TERM_PROGRAM from the Linux
         // process, and pushing CSI-u there breaks dead-key composition. The
-        // same conservative choice codex makes.
-        if self.family == TerminalFamily::VsCode && self.wsl {
+        // family is unknown in exactly that case, so the veto cannot wait for
+        // `family == VsCode` (review of lot 61, A5): an unidentified WSL
+        // profile is refused the same way. The same conservative choice codex
+        // makes.
+        if self.wsl && matches!(self.family, TerminalFamily::VsCode | TerminalFamily::Unknown) {
             return false;
         }
         probe
@@ -661,6 +671,25 @@ mod tests {
         }
     }
 
+    /// Review of lot 61 (A3): VS Code's workbench binds Ctrl+V on Windows
+    /// only. On Linux the terminal paste is Ctrl+Shift+V and Ctrl+V arrives as
+    /// 0x16; on macOS it is Cmd+V. The table said "Paste" for all three, so
+    /// the notice blamed VS Code for a chord it never took.
+    #[test]
+    fn vs_code_pastes_with_ctrl_v_on_windows_and_nowhere_else() {
+        assert_eq!(
+            TerminalFamily::VsCode.keys(HostOs::Windows).ctrl_v,
+            Delivery::Paste
+        );
+        for os in [HostOs::Linux, HostOs::MacOs] {
+            assert_eq!(
+                TerminalFamily::VsCode.keys(os).ctrl_v,
+                Delivery::Key,
+                "{os:?}: Ctrl+V is not the workbench's paste there"
+            );
+        }
+    }
+
     #[test]
     fn warp_on_a_mac_pastes_with_cmd_v_not_with_ctrl_shift_v() {
         assert_eq!(
@@ -714,13 +743,32 @@ mod tests {
 
     #[test]
     fn vs_code_inside_wsl_never_gets_the_enhanced_protocol() {
-        // xterm.js running a WSL shell hides TERM_PROGRAM from the Linux
-        // process; enabling CSI-u there breaks dead-key composition.
-        let profile = TerminalProfile::detect_from(
+        // Review of lot 61 (A5): xterm.js running a WSL shell can hide
+        // TERM_PROGRAM from the Linux process, and that is the case the veto
+        // exists for: the family is unknown then, so testing `family == VsCode`
+        // never fired. The test used to set TERM_PROGRAM=vscode, the case
+        // where the family is known and the veto already worked.
+        let hidden = TerminalProfile::detect_from(
+            &env(&[("WSL_DISTRO_NAME", "Ubuntu")]),
+            HostOs::Linux,
+        );
+        assert_eq!(
+            hidden.family,
+            TerminalFamily::Unknown,
+            "TERM_PROGRAM is hidden, as xterm.js can hide it"
+        );
+        assert!(
+            !hidden.should_enable_keyboard_enhancement(true),
+            "an unidentified WSL profile must not get CSI-u"
+        );
+
+        // Recognised anyway (TERM_PROGRAM or VSCODE_INJECTION): same answer.
+        let named = TerminalProfile::detect_from(
             &env(&[("WSL_DISTRO_NAME", "Ubuntu"), ("TERM_PROGRAM", "vscode")]),
             HostOs::Linux,
         );
-        assert!(!profile.should_enable_keyboard_enhancement(true));
+        assert_eq!(named.family, TerminalFamily::VsCode);
+        assert!(!named.should_enable_keyboard_enhancement(true));
     }
 
     #[test]

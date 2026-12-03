@@ -8,9 +8,9 @@ modal sees a key. This page is the prose version of the table that layer uses.
 
 Two things are worth saying before the table:
 
-- **A chord that never arrives cannot be fixed in the app.** Windows Terminal and VS Code
-  answer Ctrl+V themselves; GNOME Terminal answers Ctrl+Shift+V. Blazer cannot read a key
-  the terminal did not send, so the table says what arrives and the TUI names the way out
+- **A chord that never arrives cannot be fixed in the app.** Windows Terminal and VS Code (on
+  Windows) answer Ctrl+V themselves; GNOME Terminal answers Ctrl+Shift+V. Blazer cannot read a
+  key the terminal did not send, so the table says what arrives and the TUI names the way out
   when a paste brings nothing.
 - **Image paste is mostly Blazer's job.** Almost no terminal turns a clipboard image into
   anything the app can read. Alt+V makes Blazer read the operating system clipboard
@@ -29,7 +29,7 @@ delivers as `Event::Paste` because Blazer enables bracketed paste at startup.
 | WezTerm (`wezterm`) | kitty CSI-u, opt-in (`enable_kitty_keyboard`) | `CSI 13;2u` when on, `0x0d` otherwise | `CSI 118;5u` when on, `0x16` otherwise | WezTerm's paste | `ESC v` | Bracketed | Nothing; Alt+V reads the clipboard |
 | Windows Terminal (`windows-terminal`) | Win32 input records; kitty CSI-u from 1.25 | `Enter+SHIFT` (console record); `CSI 13;2u` from 1.25 | Windows Terminal's paste | Windows Terminal's paste | `ESC v`; `CSI 86;47;118;1;2;1_` under win32 input mode | Bracketed | Nothing; Alt+V reads the clipboard |
 | conhost (`conhost`) | Legacy VT; Win32 input records on recent builds | `Enter+SHIFT` (console record) | Console paste | Console paste | `ESC v` | Bracketed (keystrokes on very old builds) | Nothing; Alt+V reads the clipboard |
-| VS Code (`vscode`) | Legacy by default; kitty opt-in from 1.109 (`terminal.integrated.enableKittyKeyboardProtocol`); Win32 input opt-in on Windows | `0x0d`, same as a plain send, unless the kitty setting is on | Workbench paste | Workbench paste (paste-selection on some Linux builds) | `ESC v` (macOS needs Option as Meta) | Bracketed | Image path as text (right-click; Ctrl+V image in recent builds) |
+| VS Code (`vscode`) | Legacy by default; kitty opt-in from 1.109 (`terminal.integrated.enableKittyKeyboardProtocol`); Win32 input opt-in on Windows | `0x0d`, same as a plain send, unless the kitty setting is on | Workbench paste on Windows; `0x16` on Linux and macOS (their paste is Ctrl+Shift+V and Cmd+V) | Workbench paste (paste-selection on some Linux builds) | `ESC v` (macOS needs Option as Meta) | Bracketed | Image path as text (right-click; Ctrl+V image in recent builds) |
 | Warp (`warp`) | kitty CSI-u since early 2026 | `CSI 13;2u` | `0x16` | Warp's paste on Linux and Windows | `ESC v` | Bracketed | Nothing; Alt+V reads the clipboard |
 | GNOME Terminal / VTE (`vte`) | Legacy (no kitty protocol) | `0x0d`, same as a plain send | `0x16` | VTE's paste | `ESC v` (with Alt as Meta) | Bracketed | Nothing; Alt+V reads the clipboard |
 | Alacritty (`alacritty`) | kitty CSI-u from 0.13 | `CSI 13;2u` | `0x16`, or `CSI 118;5u` with the protocol | Alacritty's paste (`Ctrl+Shift+V`) | `ESC v` | Bracketed | Nothing; Alt+V reads the clipboard |
@@ -51,13 +51,14 @@ delivers as `Event::Paste` because Blazer enables bracketed paste at startup.
 
 ### Terminals that keep Ctrl+V
 
-Windows Terminal, conhost and VS Code answer Ctrl+V with their own paste and never send
-`0x16`. That is fine for text (the paste arrives as a bracketed paste) and invisible for an
-image-only clipboard (nothing arrives at all). The first time a paste brings no text and no
-image, the TUI says once which terminal is keeping the chord and offers the three ways that
-do work: Alt+V, dragging the image file into the window (the terminal pastes its path) and
-`/attach <path>`. Over SSH the notice changes, because Alt+V reads the remote machine's
-clipboard: only dragging or `/attach` can cross.
+Windows Terminal and conhost answer Ctrl+V with their own paste and never send `0x16`. VS Code
+does the same on Windows only: on Linux the terminal paste is Ctrl+Shift+V and on macOS it is
+Cmd+V, so Ctrl+V reaches the application there. That is fine for text (the paste arrives as a
+bracketed paste) and invisible for an image-only clipboard (nothing arrives at all). The first
+time a paste brings no text and no image, the TUI says once which terminal is keeping the chord
+and offers the three ways that do work: Alt+V, dragging the image file into the window (the
+terminal pastes its path) and `/attach <path>`. Over SSH the notice changes, because Alt+V reads
+the remote machine's clipboard: only dragging or `/attach` can cross.
 
 ### Terminals that cannot tell Shift+Enter from Enter
 

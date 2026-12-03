@@ -95,6 +95,10 @@ impl super::App {
         action: InputAction,
         clipboard: &mut dyn Clipboard,
     ) -> bool {
+        // A paste or a line break is a keystroke like any other: the guard has
+        // to see it, or a prompt that appears right after one is born armed
+        // and the next Enter answers it instead of the message.
+        self.note_key_for_prompt_guard(std::time::Instant::now());
         match action {
             InputAction::PasteText(text) => {
                 if !self.startup_complete {
@@ -123,16 +127,25 @@ impl super::App {
                 match self.paste_clipboard_image(clipboard) {
                     Ok(_) => true,
                     Err(error) => {
-                        // Once per run: a terminal that keeps Ctrl+V gets
-                        // the way out named; anywhere else the error is the
-                        // whole story.
-                        if !self.note_image_paste_unavailable() {
-                            self.toasts.push(
-                                crate::tui::toast::ToastKind::Warning,
-                                "Blazer",
-                                error,
-                            );
+                        // Alt+V failed: say why, always. The notice about a
+                        // terminal that keeps Ctrl+V belongs to the empty
+                        // paste such a terminal leaves behind (see
+                        // `paste_text_with`); here it answered "use Alt+V" to
+                        // somebody who had just pressed it and hid the
+                        // actionable error — an empty clipboard, a Wayland
+                        // session without `wl-clipboard`, an image too big.
+                        //
+                        // Over SSH the one thing worth adding is why no
+                        // shortcut can reach the picture: Alt+V reads the
+                        // remote machine's clipboard.
+                        if self.terminal_profile.ssh {
+                            self.note_image_paste_unavailable();
                         }
+                        self.toasts.push(
+                            crate::tui::toast::ToastKind::Warning,
+                            "Blazer",
+                            error,
+                        );
                         true
                     }
                 }
@@ -483,13 +496,38 @@ mod apply_tests {
             .collect()
     }
 
+    /// Review of lot 61 (A2): Alt+V used to answer with the notice about a
+    /// terminal that keeps Ctrl+V — "usa Alt+V para la imagen" — to somebody
+    /// who had just pressed Alt+V, and the clipboard's own error (no image,
+    /// Wayland without `wl-clipboard`, an image too big) was hidden.
     #[test]
-    fn a_terminal_that_keeps_ctrl_v_names_the_way_out_once() {
+    fn alt_v_with_no_image_says_the_error_and_never_the_way_out() {
         let mut app = app_in(crate::tui::terminal::TerminalFamily::VsCode);
         let mut clipboard = FakeClipboard::empty();
 
         app.apply_input_action(InputAction::PasteImage, &mut clipboard);
+
+        let bodies: Vec<String> = app.toasts.iter().map(|toast| toast.body.clone()).collect();
+        assert_eq!(
+            bodies,
+            vec!["no image".to_string()],
+            "the clipboard's error is the whole story: {bodies:?}"
+        );
+
+        // An error is not a notice said once: the next try says it again.
         app.apply_input_action(InputAction::PasteImage, &mut clipboard);
+        assert_eq!(app.toasts.iter().count(), 2, "the error is not swallowed");
+    }
+
+    #[test]
+    fn an_empty_paste_is_what_names_the_terminal_and_the_way_out_once() {
+        let mut app = app_in(crate::tui::terminal::TerminalFamily::VsCode);
+        let mut clipboard = FakeClipboard::empty();
+
+        // An empty paste from the terminal (a Ctrl+V it kept for itself, an
+        // image-only clipboard) is the one case where the notice is true.
+        app.apply_input_action(InputAction::PasteText(String::new()), &mut clipboard);
+        app.apply_input_action(InputAction::PasteText(String::new()), &mut clipboard);
 
         let hints = hint_bodies(&app);
         assert_eq!(hints.len(), 1, "the notice is said once, not on every try");
@@ -557,6 +595,12 @@ mod apply_tests {
             "Alt+V reads the remote clipboard too; promising it would be a lie: {}",
             hints[0]
         );
+        assert!(
+            app.toasts
+                .iter()
+                .any(|toast| toast.body == "no image"),
+            "the hint explains the SSH case, the error still says what failed"
+        );
     }
 
     #[test]
@@ -584,17 +628,60 @@ mod apply_tests {
             assert!(ssh.contains("/attach"));
         }
     }
+
+    /// Review of lot 61 (A1): a paste is a keystroke. It used to leave the
+    /// guard's clock at the last typed character, so a permission born right
+    /// after the paste was armed and the next Enter approved a tool.
+    #[test]
+    fn a_paste_right_before_a_permission_does_not_arm_it() {
+        use std::time::{Duration, Instant};
+
+        let mut app = app_ready();
+        let mut clipboard = FakeClipboard::empty();
+        // The person typed this line five seconds ago and has been reading
+        // it since; the paste is the only thing that happened now.
+        app.prompt_guard
+            .take_key(Instant::now() - Duration::from_secs(5));
+
+        app.apply_input_action(InputAction::PasteText("dos\nlineas".into()), &mut clipboard);
+
+        app.active_session_mut().unwrap().pending_approvals =
+            vec![crate::tui::models::PendingApproval {
+                id: "tool-1".into(),
+                tool_name: "run_command".into(),
+                args: serde_json::json!({ "command": "cargo test" }),
+                risk_warning: None,
+            }];
+        let prompt = app.pending_prompt_id();
+        app.prompt_guard
+            .observe(prompt.as_deref(), Instant::now() + Duration::from_millis(300));
+
+        assert!(
+            !app.prompt_has_keyboard(),
+            "the paste was 300 ms ago: Enter was meant for the message, not the permission"
+        );
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "dos\nlineas",
+            "the paste landed in the composer like any other paste"
+        );
+    }
 }
 
 #[cfg(test)]
-mod terminal_sequences_tests {
+mod terminal_table_tests {
     use super::*;
     use crate::tui::terminal::{Delivery, HostOs, TerminalFamily};
 
-    /// The bytes in each test's comment are what that terminal sends, taken
-    /// from its own documentation (see `docs/terminal-keyboard-support.md`).
-    /// crossterm turns them into the `KeyEvent` the test builds; what this
-    /// module pins is the meaning the layer gives that event.
+    /// One test per terminal, for the two halves of the table.
+    ///
+    /// These tests do not parse bytes. crossterm's byte parser is private, so
+    /// the `KeyEvent` a sequence becomes is built directly here; what is
+    /// pinned is the meaning the layer gives that event, and the six answers
+    /// `terminal.rs` gives for the family. The byte column lives in
+    /// `docs/terminal-keyboard-support.md`, where it records each terminal's
+    /// own contract (review of lot 61, A4: the module used to be called
+    /// `terminal_sequences_tests` and claimed to feed the real sequences).
     fn key(code: KeyCode, modifiers: KeyModifiers) -> InputAction {
         translate_key(KeyEvent::new(code, modifiers))
     }
@@ -706,7 +793,7 @@ mod terminal_sequences_tests {
     }
 
     #[test]
-    fn vs_code_keeps_the_paste_chords_and_needs_ctrl_j_for_a_newline() {
+    fn vs_code_keeps_ctrl_shift_v_and_needs_ctrl_j_for_a_newline() {
         let keys = caps(TerminalFamily::VsCode, HostOs::Linux);
         // Shift+Enter: 0x0d, indistinguishable from a plain send unless the
         // kitty setting is on; the layer still understands the CSI-u shape.
@@ -716,9 +803,16 @@ mod terminal_sequences_tests {
             key(KeyCode::Enter, KeyModifiers::SHIFT),
             InputAction::Newline
         );
-        // Ctrl+V and Ctrl+Shift+V: the workbench pastes, ESC[200~ ... ESC[201~
-        assert_eq!(keys.ctrl_v, Delivery::Paste);
+        // Ctrl+V: 0x16 on Linux; the workbench's paste is Ctrl+Shift+V there
+        // and Ctrl+V only on Windows (review of lot 61, A3).
+        assert_eq!(keys.ctrl_v, Delivery::Key);
+        // Ctrl+Shift+V: the workbench pastes, ESC[200~ ... ESC[201~
         assert_eq!(keys.ctrl_shift_v, Delivery::Paste);
+        assert_eq!(
+            caps(TerminalFamily::VsCode, HostOs::Windows).ctrl_v,
+            Delivery::Paste,
+            "on Windows Ctrl+V is the workbench's paste"
+        );
         // Alt+V: ESC v (macOS needs Option as Meta)
         assert_eq!(
             key(KeyCode::Char('v'), KeyModifiers::ALT),
@@ -861,27 +955,36 @@ mod terminal_sequences_tests {
 
     /// The prose table and the typed one are the same table: a family that
     /// gains a row here without a row in the document fails the suite.
+    ///
+    /// Review of lot 61 (A4): this used to look for the family's name anywhere
+    /// in the page, so any paragraph mentioning "kitty" passed, and it passed
+    /// red only against an empty stub. It now reads the Markdown table: the
+    /// header row must name the six inputs, and every family needs a row of
+    /// its own whose first cell ends with its label in parentheses.
     #[test]
-    fn the_documentation_has_a_row_and_a_heading_per_input() {
+    fn the_documentation_table_has_the_header_and_a_row_per_terminal() {
         const DOC: &str = include_str!("../../../../docs/terminal-keyboard-support.md");
+        let rows: Vec<&str> = DOC
+            .lines()
+            .filter(|line| line.trim_start().starts_with('|'))
+            .collect();
+        let header = "| Terminal (`label`) | Keyboard protocol | Shift+Enter | Ctrl+V \
+                      | Ctrl+Shift+V | Alt+V | Text paste | Image paste |";
+        assert!(
+            rows.iter().any(|row| row.trim() == header),
+            "the table must declare its six inputs; rows found: {rows:#?}"
+        );
         for family in TerminalFamily::ALL {
+            let marker = format!("(`{}`)", family.label());
+            let has_row = rows.iter().any(|row| {
+                row.split('|')
+                    .nth(1)
+                    .is_some_and(|cell| cell.trim().ends_with(&marker))
+            });
             assert!(
-                DOC.contains(family.label()),
-                "{} is missing from docs/terminal-keyboard-support.md",
+                has_row,
+                "{} has no row of its own in docs/terminal-keyboard-support.md",
                 family.label()
-            );
-        }
-        for heading in [
-            "Shift+Enter",
-            "Ctrl+V",
-            "Ctrl+Shift+V",
-            "Alt+V",
-            "Text paste",
-            "Image paste",
-        ] {
-            assert!(
-                DOC.contains(heading),
-                "the table must say what {heading} does"
             );
         }
     }
