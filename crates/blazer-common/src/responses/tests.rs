@@ -1312,3 +1312,237 @@ mod stream_limits {
         assert!(message.contains("closed with nothing"), "{message}");
     }
 }
+
+// ── The frames as a subscription really sends them ──────────────────────────
+//
+// Everything here is a fake provider on a socket, so nothing touches the
+// network. What is being pinned is the set of shapes the real endpoint uses and
+// that the translator used to answer with nothing:
+//
+// - an event whose payload is spread over several `data:` lines (SSE joins them
+//   with a newline; reading line by line threw the whole event away);
+// - the text that only ever arrives whole, on `response.output_text.done` or on
+//   the finished `message` item (codex reads `output_item.done`, not the
+//   deltas, for this);
+// - the summary that only arrives whole, on `response.reasoning_summary_text.done`;
+// - a function call whose arguments arrive complete on `…function_call_arguments.done`
+//   or on the finished item, after the deltas stopped in the middle;
+// - and a stream that ends in the middle of a sentence, which must not look
+//   like a finished answer.
+
+mod real_frames {
+    use super::*;
+    use crate::stream_guard::test_server::{spawn, Step};
+
+    async fn events_of(steps: Vec<Step>) -> Vec<StreamEvent> {
+        let url = spawn(steps).await;
+        let mut rx = OpenAiResponsesClient::new(config(&url))
+            .stream_completion(chat_input(), CancellationToken::new());
+        let mut events = Vec::new();
+        while let Some(event) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the client hung")
+        {
+            let terminal = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+        events
+    }
+
+    fn text_of(events: &[StreamEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Token { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn calls_of(events: &[StreamEvent]) -> Vec<NativeToolCall> {
+        events
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::ToolCalls(calls) => Some(calls.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn error_of(events: &[StreamEvent]) -> String {
+        match events.last() {
+            Some(StreamEvent::Error { message }) => message.clone(),
+            other => panic!("expected a terminal Error, got {other:?} in {events:?}"),
+        }
+    }
+
+    /// SSE allows one event to arrive as several `data:` lines, and the reader
+    /// joins them with a newline. Parsing each line on its own made both halves
+    /// unparseable JSON, so the event — and the text in it — was skipped.
+    #[tokio::test]
+    async fn a_frame_split_across_two_data_lines_is_still_one_event() {
+        let events = events_of(vec![
+            Step::Head,
+            Step::Write("data: {\"type\":\"response.output_text.delta\",\n"),
+            Step::Write("data: \"delta\":\"hola\"}\n\n"),
+            Step::Write("data: {\"type\":\"response.completed\",\"response\":{}}\n\n"),
+        ])
+        .await;
+
+        assert_eq!(text_of(&events), "hola", "{events:?}");
+    }
+
+    /// The whole answer, in the event that exists to carry it whole. A provider
+    /// that sends no deltas at all still answered.
+    #[tokio::test]
+    async fn the_whole_answer_arrives_on_output_text_done() {
+        let events = events_of(vec![
+            Step::Head,
+            Step::Write("data: {\"type\":\"response.output_text.done\",\"text\":\"hola entero\"}\n\n"),
+            Step::Write("data: {\"type\":\"response.completed\",\"response\":{}}\n\n"),
+        ])
+        .await;
+
+        assert_eq!(text_of(&events), "hola entero", "{events:?}");
+    }
+
+    /// The same, on the finished `message` item — the shape codex reads its
+    /// answer from. Ignoring it lost a message that had already arrived.
+    #[tokio::test]
+    async fn a_message_item_that_only_arrives_finished_is_not_lost() {
+        let events = events_of(vec![
+            Step::Head,
+            Step::Write(
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\
+                 \"id\":\"m1\",\"content\":[{\"type\":\"output_text\",\"text\":\"hola entero\"}]}}\n\n",
+            ),
+            Step::Write("data: {\"type\":\"response.completed\",\"response\":{}}\n\n"),
+        ])
+        .await;
+
+        assert_eq!(text_of(&events), "hola entero", "{events:?}");
+    }
+
+    /// A summary that never streamed, only delivered whole at the end.
+    #[tokio::test]
+    async fn a_summary_that_only_arrives_finished_is_not_lost() {
+        let events = events_of(vec![
+            Step::Head,
+            Step::Write(
+                "data: {\"type\":\"response.output_item.added\",\"item\":\
+                 {\"type\":\"reasoning\",\"id\":\"r1\",\"summary\":[]}}\n\n",
+            ),
+            Step::Write(
+                "data: {\"type\":\"response.reasoning_summary_text.done\",\"item_id\":\"r1\",\
+                 \"summary_index\":0,\"text\":\"pensando\"}\n\n",
+            ),
+            Step::Write("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hola\"}\n\n"),
+            Step::Write("data: {\"type\":\"response.completed\",\"response\":{}}\n\n"),
+        ])
+        .await;
+
+        assert_eq!(text_of(&events), " thinkingpensando</think>hola", "{events:?}");
+    }
+
+    /// The arguments, whole, in the event that says they are finished. The
+    /// deltas stopped mid-string — which is what the live capture shows
+    /// ("EOF while parsing a string at line 1 column 45") — and the complete
+    /// copy was in the very next frame, ignored.
+    #[tokio::test]
+    async fn arguments_that_only_arrive_whole_are_not_cut() {
+        let events = events_of(vec![
+            Step::Head,
+            Step::Write(
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":\
+                 {\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\"}}\n\n",
+            ),
+            Step::Write(
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\
+                 \"delta\":\"{\\\"command\\\":\\\"ls\"}\n\n",
+            ),
+            Step::Write(
+                "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":1,\
+                 \"arguments\":\"{\\\"command\\\":\\\"ls -la\\\"}\"}\n\n",
+            ),
+            Step::Write("data: {\"type\":\"response.completed\",\"response\":{}}\n\n"),
+        ])
+        .await;
+
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({"command": "ls -la"}),
+            "the whole arguments win over the cut ones: {events:?}"
+        );
+    }
+
+    /// A call that was only ever announced finished. Codex takes its calls from
+    /// `output_item.done`; here the finished item was read only for reasoning,
+    /// so a provider that skips `output_item.added` lost the call altogether.
+    #[tokio::test]
+    async fn a_finished_function_call_item_is_a_call_even_without_added() {
+        let events = events_of(vec![
+            Step::Head,
+            Step::Write(
+                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":\
+                 {\"type\":\"function_call\",\"call_id\":\"c9\",\"name\":\"bash\",\
+                 \"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n",
+            ),
+            Step::Write("data: {\"type\":\"response.completed\",\"response\":{}}\n\n"),
+        ])
+        .await;
+
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(calls[0].id, "c9");
+        assert_eq!(calls[0].arguments, serde_json::json!({"command": "ls"}));
+    }
+
+    /// The half-answer of the live report: "…Blur Cam y", and the socket
+    /// closes. The Responses API always ends with a terminal event, so a stream
+    /// that ends without one was cut — and it used to be handed back as a
+    /// finished answer (`Done { finish_reason: None }`), which the relay
+    /// translates as `finish_reason: "stop"`. Nothing said the answer was half
+    /// written.
+    #[tokio::test]
+    async fn a_stream_that_stops_mid_sentence_is_not_a_finished_answer() {
+        let events = events_of(vec![
+            Step::Head,
+            Step::Write("data: {\"type\":\"response.output_text.delta\",\"delta\":\"Blur Cam y\"}\n\n"),
+            Step::Close,
+        ])
+        .await;
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Token { content } if content == "Blur Cam y")),
+            "the text that did arrive is kept: {events:?}"
+        );
+        let message = error_of(&events);
+        assert!(message.contains("cut"), "{message}");
+    }
+
+    /// The sentinel is a deliberate end: a provider that says `[DONE]` ended
+    /// the stream on purpose and must not be reported as cut.
+    #[tokio::test]
+    async fn the_done_sentinel_is_a_deliberate_end() {
+        let events = events_of(vec![
+            Step::Head,
+            Step::Write("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hola\"}\n\n"),
+            Step::Write("data: [DONE]\n\n"),
+            Step::Close,
+        ])
+        .await;
+
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Done { .. })),
+            "{events:?}"
+        );
+    }
+}

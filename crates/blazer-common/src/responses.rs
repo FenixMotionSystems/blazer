@@ -53,6 +53,71 @@ pub struct OpenAiResponsesClient {
     http: reqwest::Client,
 }
 
+/// One SSE frame, ready to be interpreted: the `event:` line that announced it
+/// (when it had one) and its `data:` lines joined the way SSE says.
+struct SseFrame {
+    event: Option<String>,
+    data: String,
+}
+
+/// The frame being assembled across reads.
+///
+/// SSE ends a frame with a blank line, and a single event may carry several
+/// `data:` lines — the reader joins them with a newline. This client parsed each
+/// `data:` line on its own, so an event split in two arrived as two unparseable
+/// halves and was dropped without a word: `response.output_text.delta` split
+/// after its `type` is a whole delta lost.
+///
+/// A provider that forgets the blank line is still read: a `data:` line that
+/// follows a payload which already parses as a complete JSON document closes
+/// the frame before starting the next one.
+#[derive(Default)]
+struct SseFraming {
+    data: Vec<String>,
+    event: Option<String>,
+}
+
+impl SseFraming {
+    /// Every complete frame in `buf`, leaving the unfinished tail behind.
+    fn take(&mut self, buf: &mut String) -> Vec<SseFrame> {
+        let mut frames = Vec::new();
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim_end_matches('\r').to_string();
+            buf.drain(..=nl);
+            if line.is_empty() {
+                if let Some(frame) = self.close() {
+                    frames.push(frame);
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("data:") {
+                // One optional space after the colon is framing, not payload.
+                let value = rest.strip_prefix(' ').unwrap_or(rest);
+                if !self.data.is_empty()
+                    && serde_json::from_str::<Value>(&self.data.join("\n")).is_ok()
+                {
+                    if let Some(frame) = self.close() {
+                        frames.push(frame);
+                    }
+                }
+                self.data.push(value.to_string());
+                continue;
+            }
+            if let Some(name) = line.strip_prefix("event:") {
+                self.event = Some(name.trim().to_string());
+            }
+            // `: keep-alive` comments and fields we do not use are skipped.
+        }
+        frames
+    }
+
+    fn close(&mut self) -> Option<SseFrame> {
+        let data = std::mem::take(&mut self.data).join("\n");
+        let event = self.event.take();
+        (!data.is_empty()).then_some(SseFrame { event, data })
+    }
+}
+
 /// A `function_call` output item being assembled across frames. The name and
 /// call id arrive with `response.output_item.added`; the arguments stream in
 /// afterwards as deltas keyed by the item's output index.
@@ -63,6 +128,54 @@ struct PendingCall {
     arguments: String,
 }
 
+impl PendingCall {
+    /// Fold one finished `function_call` item in.
+    ///
+    /// The finished item is where the arguments are COMPLETE, and it is what
+    /// codex reads them from. Here they were only ever assembled from
+    /// `…function_call_arguments.delta`, so a stream whose deltas stopped
+    /// mid-string handed the model half an object — the live capture
+    /// (`arguments are not valid JSON (EOF while parsing a string at line 1
+    /// column 45)`) — while the whole copy, one frame later, was thrown away.
+    fn from_item(item: &Value) -> Self {
+        Self {
+            id: item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            name: item
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            arguments: item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        }
+    }
+}
+
+/// The assistant text inside one output item's `content` array.
+///
+/// `output_text` is the assistant's own text. Refusals carry their reason on a
+/// different type and are deliberately not swept up here: presenting one as the
+/// answer would misreport what happened. Returns `None` rather than `Some("")`
+/// so an item with no text is not mistaken for an empty answer.
+fn item_output_text(item: &Value) -> Option<String> {
+    let text: String = item
+        .get("content")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect();
+
+    (!text.is_empty()).then_some(text)
+}
+
 /// The assistant text inside a terminal `response.completed` / `.incomplete`
 /// event, concatenated across items.
 ///
@@ -71,20 +184,14 @@ struct PendingCall {
 /// caught. Returns `None` rather than `Some("")` so the caller can tell "no
 /// text in this response" from "empty string", and never emits an empty token.
 fn final_output_text(event: &Value) -> Option<String> {
-    let text = event
+    let text: String = event
         .get("response")
         .and_then(|response| response.get("output"))
         .and_then(Value::as_array)?
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
-        .filter_map(|item| item.get("content").and_then(Value::as_array))
-        .flatten()
-        // `output_text` is the assistant's own text. Refusals carry their
-        // reason on a different type and are deliberately not swept up here:
-        // presenting one as the answer would misreport what happened.
-        .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
-        .filter_map(|part| part.get("text").and_then(Value::as_str))
-        .collect::<String>();
+        .filter_map(item_output_text)
+        .collect();
 
     (!text.is_empty()).then_some(text)
 }
@@ -651,386 +758,527 @@ impl LlmProvider for OpenAiResponsesClient {
             // stream and others only deliver whole on `output_item.done`.
             let mut emitted_reasoning = false;
             // How much reasoning text came through, for the empty-stream
-            // diagnosis, and the `event:` line announcing the next frame.
+            // diagnosis.
             let mut reasoning_chars: usize = 0;
-            let mut pending_event: Option<String> = None;
+            // The frame being assembled: an SSE event may span several `data:`
+            // lines, and those are ONE payload joined by newlines, not one
+            // payload each. Reading line by line made both halves unparseable
+            // and dropped the event — the whole answer, if that was the event.
+            let mut framing = SseFraming::default();
+            // Whether the provider ended the stream on purpose with `[DONE]`.
+            let mut saw_done_sentinel = false;
+            // Whether the connection is over, so the tail of the buffer is a
+            // frame too.
+            let mut ended = false;
 
             'outer: loop {
-                tokio::select! {
+                // One turn of the read loop: bytes, the end of the stream, or
+                // the ending the clock or the surface asked for.
+                enum Read {
+                    Bytes(Vec<u8>),
+                    Failed(String),
+                    End,
+                }
+                let read = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
                         debug!("responses: cancelled");
                         break;
                     }
                     item = tokio::time::timeout_at(clock.deadline(), stream.next()) => match item {
-                        Err(_) => {
-                            let _ = tx.send(StreamEvent::Error { message: clock.stall_message() }).await;
+                        Err(_) => Read::Failed(clock.stall_message()),
+                        Ok(Some(Ok(bytes))) => Read::Bytes(bytes.to_vec()),
+                        Ok(Some(Err(e))) => Read::Failed(format!("responses stream error: {e}")),
+                        Ok(None) => Read::End,
+                    },
+                };
+                match read {
+                    Read::Bytes(bytes) => {
+                        // Anything at all — a keep-alive comment, a summary
+                        // delta, an argument fragment — proves the provider is
+                        // alive.
+                        clock.touch();
+                        push_utf8_streaming(&mut byte_carry, &bytes, &mut buf);
+                    }
+                    Read::Failed(message) => {
+                        let _ = tx.send(StreamEvent::Error { message }).await;
+                        return;
+                    }
+                    Read::End => {
+                        // A stream that dies between a `data:` line and the
+                        // blank line that would have closed the frame still
+                        // carries a whole event: close what is open instead of
+                        // leaving it in the buffer.
+                        ended = true;
+                        buf.push_str("\n\n");
+                    }
+                }
+                for frame in framing.take(&mut buf) {
+                    let event_name = frame.event;
+                    let data = frame.data.as_str();
+                    if data.is_empty() || data == "[DONE]" {
+                        saw_done_sentinel |= data == "[DONE]";
+                        continue;
+                    }
+                    // Capture the frame before anything interprets it.
+                    //
+                    // `BLAZER_WIRE_LOG` covered the chat-completions
+                    // path only, so the Responses API — the one
+                    // ChatGPT subscriptions speak, and the one whose
+                    // reasoning arrives in a shape nobody documents
+                    // — was the single path you could not observe.
+                    // That is backwards: it is the path where the
+                    // surprises live.
+                    if crate::wire_log::enabled() {
+                        crate::wire_log::record(
+                            crate::wire_log::Wire::Frame,
+                            &url,
+                            &model,
+                            data,
+                        );
+                    }
+                    let announced_error = event_name
+                        .as_deref()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("error"));
+                    let Ok(event) = serde_json::from_str::<Value>(data) else {
+                        if announced_error {
+                            let _ = tx
+                                .send(StreamEvent::Error {
+                                    message: crate::stream_guard::stream_error_message(
+                                        &data.chars().take(500).collect::<String>(),
+                                    ),
+                                })
+                                .await;
                             return;
                         }
-                        Ok(Some(Ok(bytes))) => {
-                            // Anything at all — a keep-alive comment, a summary
-                            // delta, an argument fragment — proves the provider
-                            // is alive.
-                            clock.touch();
-                            push_utf8_streaming(&mut byte_carry, &bytes, &mut buf);
-                            while let Some(nl) = buf.find('\n') {
-                                let line = buf[..nl].trim_end_matches('\r').to_string();
-                                buf = buf[nl + 1..].to_string();
-                                if !line.starts_with("data:") {
-                                    if let Some(name) = line.strip_prefix("event:") {
-                                        pending_event = Some(name.trim().to_string());
-                                    }
-                                    continue;
+                        continue;
+                    };
+                    // An error can arrive inside a 200 — the status
+                    // line was sent before the provider failed —
+                    // as `{"error":..}`, `{"type":"error",..}`,
+                    // `event: error`, or a `response.failed`.
+                    if let Some(detail) =
+                        crate::stream_guard::stream_error_in_frame(event_name.as_deref(), &event)
+                            .or_else(|| {
+                                (event.get("type").and_then(Value::as_str)
+                                    == Some("response.failed"))
+                                .then(|| event.get("response"))
+                                .flatten()
+                                .and_then(|r| crate::stream_guard::stream_error_in_frame(None, r))
+                            })
+                    {
+                        let _ = tx
+                            .send(StreamEvent::Error {
+                                message: crate::stream_guard::stream_error_message(&detail),
+                            })
+                            .await;
+                        return;
+                    }
+                    let Some(kind) = event.get("type").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    match kind {
+                        "response.output_text.delta" => {
+                            if reasoning_open {
+                                let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                                reasoning_open = false;
+                            }
+                            if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                emitted_text = true;
+                                if tx.send(StreamEvent::Token { content: delta.to_string() }).await.is_err() {
+                                    break 'outer;
                                 }
-                                let event_name = pending_event.take();
-                                let data = line["data:".len()..].trim();
-                                if data.is_empty() || data == "[DONE]" {
-                                    continue;
-                                }
-                                // Capture the frame before anything interprets it.
+                            }
+                        }
+                        // The same text, whole. A provider that streams no
+                        // deltas still answers, and this was the event that
+                        // said so — ignored, so the turn came out empty while
+                        // its own token counter said otherwise.
+                        "response.output_text.done" => {
+                            if emitted_text {
+                                continue;
+                            }
+                            let Some(text) = event
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.is_empty())
+                            else {
+                                continue;
+                            };
+                            if reasoning_open {
+                                let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                                reasoning_open = false;
+                            }
+                            emitted_text = true;
+                            if tx.send(StreamEvent::Token { content: text.to_string() }).await.is_err() {
+                                break 'outer;
+                            }
+                        }
+                        // The whole summary, in the event that exists to carry
+                        // it whole (`reasoning_summary_text.done`). Only the
+                        // streaming variant was read before, so a provider that
+                        // sends the summary finished — and it is a provider this
+                        // very endpoint has — produced "thinking 0" on a turn
+                        // that had reasoned.
+                        "response.reasoning_summary_text.done" => {
+                            if emitted_reasoning || emitted_text {
+                                continue;
+                            }
+                            let Some(text) = event
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                            else {
+                                continue;
+                            };
+                            emitted_reasoning = true;
+                            reasoning_chars += text.chars().count();
+                            let _ = tx
+                                .send(StreamEvent::Token {
+                                    content: format!(" thinking{text}</think>"),
+                                })
+                                .await;
+                        }
+                        // Where one summary part ends and the next
+                        // begins — the PROVIDER's boundary, not a
+                        // guess at one.
+                        //
+                        // Each `…summary_text.delta` carries a whole
+                        // part ("**Planning swarm-based repo
+                        // analysis**"), never a character, so
+                        // appending them raw ran `**A**` into `**B**`
+                        // as `**A****B**` — which markdown reads as
+                        // one unterminated bold run, mangling
+                        // everything after it.
+                        //
+                        // The first attempt at this sniffed for a
+                        // delta starting with `**`. A capture of the
+                        // real traffic (BLAZER_WIRE_LOG, 2026-09-12)
+                        // showed the API already announces each part
+                        // with its own `summary_index`, so there is
+                        // no need to guess: 20 deltas came with 20 of
+                        // these.
+                        "response.reasoning_summary_part.added" => {
+                            if reasoning_open && emitted_reasoning && !emitted_text {
+                                let _ = tx
+                                    .send(StreamEvent::Token {
+                                        content: "\n\n".into(),
+                                    })
+                                    .await;
+                            }
+                        }
+                        // Only the summary is ever returned; the raw
+                        // chain of thought stays server-side.
+                        "response.reasoning_summary_text.delta" => {
+                            if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                // The guards below were written for
+                                // `output_item.done` and never reached
+                                // here, which is why the answer kept
+                                // coming out with markup in it: ChatGPT
+                                // does NOT send its summary in one
+                                // item, it sends these deltas, and this
+                                // arm had neither of them.
                                 //
-                                // `BLAZER_WIRE_LOG` covered the chat-completions
-                                // path only, so the Responses API — the one
-                                // ChatGPT subscriptions speak, and the one whose
-                                // reasoning arrives in a shape nobody documents
-                                // — was the single path you could not observe.
-                                // That is backwards: it is the path where the
-                                // surprises live.
-                                if crate::wire_log::enabled() {
-                                    crate::wire_log::record(
-                                        crate::wire_log::Wire::Frame,
-                                        &url,
-                                        &model,
-                                        data,
-                                    );
+                                // Reasoning after the answer has begun
+                                // opens a `<think>` the renderer's
+                                // block is already past, so the tags
+                                // land in the reply as text. These
+                                // models reason, speak, and reason
+                                // again — so this is the common case
+                                // here, not an edge.
+                                if emitted_text {
+                                    continue;
                                 }
-                                let announced_error = event_name
-                                    .as_deref()
-                                    .is_some_and(|n| n.eq_ignore_ascii_case("error"));
-                                let Ok(event) = serde_json::from_str::<Value>(data) else {
-                                    if announced_error {
+                                if !reasoning_open {
+                                    let _ = tx.send(StreamEvent::Token { content: "<think>".into() }).await;
+                                    reasoning_open = true;
+                                }
+                                emitted_reasoning = true;
+                                reasoning_chars += delta.chars().count();
+                                let _ = tx.send(StreamEvent::Token { content: delta.to_string() }).await;
+                            }
+                        }
+                        "response.output_item.added" => {
+                            let item = event.get("item");
+                            let is_call = item
+                                .and_then(|i| i.get("type"))
+                                .and_then(Value::as_str)
+                                == Some("function_call");
+                            if is_call {
+                                let index = event
+                                    .get("output_index")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let entry = calls.entry(index).or_default();
+                                if let Some(item) = item {
+                                    if let Some(id) = item.get("call_id").and_then(Value::as_str) {
+                                        entry.id = id.to_string();
+                                    }
+                                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                                        entry.name = name.to_string();
+                                    }
+                                }
+                            }
+                            // Reasoning items are captured whole for
+                            // replay, never read into a typed shape.
+                            //
+                            // On `added` the item is a shell: id,
+                            // status, an empty summary and NO
+                            // `encrypted_content` — the blob only
+                            // exists on `done` below. Kept anyway so
+                            // a stream cut short still replays the
+                            // item's identity; `done` supersedes it.
+                            if item
+                                .and_then(|i| i.get("type"))
+                                .and_then(Value::as_str)
+                                == Some("reasoning")
+                            {
+                                if let Some(item) = item.cloned() {
+                                    upsert_reasoning_item(&mut encrypted_items, item);
+                                }
+                            }
+                        }
+                        // Where the reasoning actually arrives.
+                        //
+                        // Measured against OpenCode Zen's Muse on
+                        // 2026-09-11: `added` carries 0 bytes of
+                        // `encrypted_content` and `done` carries
+                        // 5522. Listening only to `added` meant
+                        // every replayed reasoning item was an
+                        // empty shell — the round-trip this whole
+                        // mechanism exists for was sending nothing
+                        // back, on every multi-turn conversation.
+                        "response.output_item.done" => {
+                            let Some(item) = event.get("item") else {
+                                continue;
+                            };
+                            if item.get("type").and_then(Value::as_str)
+                                == Some("reasoning")
+                            {
+                                // The visible half of the same item.
+                                //
+                                // Modern reasoning models keep the
+                                // real chain of thought server-side
+                                // and return only a summary, and
+                                // this provider delivers that
+                                // summary WHOLE, here, rather than
+                                // as `reasoning_summary_text.delta`
+                                // events. Listening only for the
+                                // deltas meant the summary was
+                                // asked for, billed, and then
+                                // silently dropped — "thinking 0"
+                                // on a turn that had reasoned for
+                                // 458 tokens.
+                                //
+                                // One block per entry: `summary` is
+                                // an array because the model may
+                                // reason in separate passes, and
+                                // running them together would read
+                                // as one confused thought.
+                                // `!emitted_text` is the other half,
+                                // and it is not an optimisation.
+                                // A turn with tool calls reasons
+                                // AGAIN after the answer has begun,
+                                // and a `<think>` opened at that
+                                // point reaches a renderer whose
+                                // thinking block is already closed
+                                // — so the tags land in the reply
+                                // as literal text. Losing a late
+                                // summary beats printing markup
+                                // into the answer.
+                                if !emitted_reasoning && !emitted_text {
+                                    let summaries = summary_texts(item);
+                                    if !summaries.is_empty() {
+                                        reasoning_chars += summaries
+                                            .iter()
+                                            .map(|s| s.chars().count())
+                                            .sum::<usize>();
+                                        // One block, entries
+                                        // separated by a blank
+                                        // line. Emitting a tag pair
+                                        // per entry ran `**A**` and
+                                        // `**B**` together into
+                                        // `**A****B**`, which
+                                        // markdown reads as one
+                                        // unterminated run.
                                         let _ = tx
-                                            .send(StreamEvent::Error {
-                                                message: crate::stream_guard::stream_error_message(
-                                                    &data.chars().take(500).collect::<String>(),
+                                            .send(StreamEvent::Token {
+                                                content: format!(
+                                                    "<think>{}</think>",
+                                                    summaries.join("\n\n")
                                                 ),
                                             })
                                             .await;
-                                        return;
                                     }
-                                    continue;
-                                };
-                                // An error can arrive inside a 200 — the status
-                                // line was sent before the provider failed —
-                                // as `{"error":..}`, `{"type":"error",..}`,
-                                // `event: error`, or a `response.failed`.
-                                if let Some(detail) =
-                                    crate::stream_guard::stream_error_in_frame(event_name.as_deref(), &event)
-                                        .or_else(|| {
-                                            (event.get("type").and_then(Value::as_str)
-                                                == Some("response.failed"))
-                                            .then(|| event.get("response"))
-                                            .flatten()
-                                            .and_then(|r| crate::stream_guard::stream_error_in_frame(None, r))
-                                        })
-                                {
-                                    let _ = tx
-                                        .send(StreamEvent::Error {
-                                            message: crate::stream_guard::stream_error_message(&detail),
-                                        })
-                                        .await;
-                                    return;
                                 }
-                                let Some(kind) = event.get("type").and_then(Value::as_str) else {
-                                    continue;
-                                };
-                                match kind {
-                                    "response.output_text.delta" => {
-                                        if reasoning_open {
-                                            let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
-                                            reasoning_open = false;
-                                        }
-                                        if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                                            emitted_text = true;
-                                            if tx.send(StreamEvent::Token { content: delta.to_string() }).await.is_err() {
-                                                break 'outer;
-                                            }
-                                        }
-                                    }
-                                    // Where one summary part ends and the next
-                                    // begins — the PROVIDER's boundary, not a
-                                    // guess at one.
-                                    //
-                                    // Each `…summary_text.delta` carries a whole
-                                    // part ("**Planning swarm-based repo
-                                    // analysis**"), never a character, so
-                                    // appending them raw ran `**A**` into `**B**`
-                                    // as `**A****B**` — which markdown reads as
-                                    // one unterminated bold run, mangling
-                                    // everything after it.
-                                    //
-                                    // The first attempt at this sniffed for a
-                                    // delta starting with `**`. A capture of the
-                                    // real traffic (BLAZER_WIRE_LOG, 2026-09-12)
-                                    // showed the API already announces each part
-                                    // with its own `summary_index`, so there is
-                                    // no need to guess: 20 deltas came with 20 of
-                                    // these.
-                                    "response.reasoning_summary_part.added" => {
-                                        if reasoning_open && emitted_reasoning && !emitted_text {
-                                            let _ = tx
-                                                .send(StreamEvent::Token {
-                                                    content: "\n\n".into(),
-                                                })
-                                                .await;
-                                        }
-                                    }
-                                    // Only the summary is ever returned; the raw
-                                    // chain of thought stays server-side.
-                                    "response.reasoning_summary_text.delta" => {
-                                        if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                                            // The guards below were written for
-                                            // `output_item.done` and never reached
-                                            // here, which is why the answer kept
-                                            // coming out with markup in it: ChatGPT
-                                            // does NOT send its summary in one
-                                            // item, it sends these deltas, and this
-                                            // arm had neither of them.
-                                            //
-                                            // Reasoning after the answer has begun
-                                            // opens a `<think>` the renderer's
-                                            // block is already past, so the tags
-                                            // land in the reply as text. These
-                                            // models reason, speak, and reason
-                                            // again — so this is the common case
-                                            // here, not an edge.
-                                            if emitted_text {
-                                                continue;
-                                            }
-                                            if !reasoning_open {
-                                                let _ = tx.send(StreamEvent::Token { content: "<think>".into() }).await;
-                                                reasoning_open = true;
-                                            }
-                                            emitted_reasoning = true;
-                                            reasoning_chars += delta.chars().count();
-                                            let _ = tx.send(StreamEvent::Token { content: delta.to_string() }).await;
-                                        }
-                                    }
-                                    "response.output_item.added" => {
-                                        let item = event.get("item");
-                                        let is_call = item
-                                            .and_then(|i| i.get("type"))
-                                            .and_then(Value::as_str)
-                                            == Some("function_call");
-                                        if is_call {
-                                            let index = event
-                                                .get("output_index")
-                                                .and_then(Value::as_u64)
-                                                .unwrap_or(0);
-                                            let entry = calls.entry(index).or_default();
-                                            if let Some(item) = item {
-                                                if let Some(id) = item.get("call_id").and_then(Value::as_str) {
-                                                    entry.id = id.to_string();
-                                                }
-                                                if let Some(name) = item.get("name").and_then(Value::as_str) {
-                                                    entry.name = name.to_string();
-                                                }
-                                            }
-                                        }
-                                        // Reasoning items are captured whole for
-                                        // replay, never read into a typed shape.
-                                        //
-                                        // On `added` the item is a shell: id,
-                                        // status, an empty summary and NO
-                                        // `encrypted_content` — the blob only
-                                        // exists on `done` below. Kept anyway so
-                                        // a stream cut short still replays the
-                                        // item's identity; `done` supersedes it.
-                                        if item
-                                            .and_then(|i| i.get("type"))
-                                            .and_then(Value::as_str)
-                                            == Some("reasoning")
-                                        {
-                                            if let Some(item) = item.cloned() {
-                                                upsert_reasoning_item(&mut encrypted_items, item);
-                                            }
-                                        }
-                                    }
-                                    // Where the reasoning actually arrives.
-                                    //
-                                    // Measured against OpenCode Zen's Muse on
-                                    // 2026-09-11: `added` carries 0 bytes of
-                                    // `encrypted_content` and `done` carries
-                                    // 5522. Listening only to `added` meant
-                                    // every replayed reasoning item was an
-                                    // empty shell — the round-trip this whole
-                                    // mechanism exists for was sending nothing
-                                    // back, on every multi-turn conversation.
-                                    "response.output_item.done" => {
-                                        let Some(item) = event.get("item") else {
-                                            continue;
-                                        };
-                                        if item.get("type").and_then(Value::as_str)
-                                            == Some("reasoning")
-                                        {
-                                            // The visible half of the same item.
-                                            //
-                                            // Modern reasoning models keep the
-                                            // real chain of thought server-side
-                                            // and return only a summary, and
-                                            // this provider delivers that
-                                            // summary WHOLE, here, rather than
-                                            // as `reasoning_summary_text.delta`
-                                            // events. Listening only for the
-                                            // deltas meant the summary was
-                                            // asked for, billed, and then
-                                            // silently dropped — "thinking 0"
-                                            // on a turn that had reasoned for
-                                            // 458 tokens.
-                                            //
-                                            // One block per entry: `summary` is
-                                            // an array because the model may
-                                            // reason in separate passes, and
-                                            // running them together would read
-                                            // as one confused thought.
-                                            // `!emitted_text` is the other half,
-                                            // and it is not an optimisation.
-                                            // A turn with tool calls reasons
-                                            // AGAIN after the answer has begun,
-                                            // and a `<think>` opened at that
-                                            // point reaches a renderer whose
-                                            // thinking block is already closed
-                                            // — so the tags land in the reply
-                                            // as literal text. Losing a late
-                                            // summary beats printing markup
-                                            // into the answer.
-                                            if !emitted_reasoning && !emitted_text {
-                                                let summaries = summary_texts(item);
-                                                if !summaries.is_empty() {
-                                                    reasoning_chars += summaries
-                                                        .iter()
-                                                        .map(|s| s.chars().count())
-                                                        .sum::<usize>();
-                                                    // One block, entries
-                                                    // separated by a blank
-                                                    // line. Emitting a tag pair
-                                                    // per entry ran `**A**` and
-                                                    // `**B**` together into
-                                                    // `**A****B**`, which
-                                                    // markdown reads as one
-                                                    // unterminated run.
-                                                    let _ = tx
-                                                        .send(StreamEvent::Token {
-                                                            content: format!(
-                                                                "<think>{}</think>",
-                                                                summaries.join("\n\n")
-                                                            ),
-                                                        })
-                                                        .await;
-                                                }
-                                            }
-                                            upsert_reasoning_item(
-                                                &mut encrypted_items,
-                                                item.clone(),
-                                            );
-                                        }
-                                    }
-                                    "response.function_call_arguments.delta" => {
-                                        let index = event
-                                            .get("output_index")
-                                            .and_then(Value::as_u64)
-                                            .unwrap_or(0);
-                                        if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                                            calls.entry(index).or_default().arguments.push_str(delta);
-                                        }
-                                    }
-                                    "response.completed" | "response.incomplete" => {
-                                        // The terminal event carries the whole
-                                        // response, not just the usage — and
-                                        // when no delta arrived, it is the only
-                                        // place the text exists.
-                                        //
-                                        // That happens: a provider may send the
-                                        // message as a single `output_item.done`
-                                        // instead of deltas, or name its text
-                                        // event something this match does not
-                                        // list. Reading usage and discarding
-                                        // `response.output` produced the worst
-                                        // possible symptom — "el modelo no
-                                        // devolvió texto" over a turn whose own
-                                        // token counter said out: 127. The
-                                        // answer had arrived and we dropped it.
-                                        //
-                                        // Only a fallback: when deltas did
-                                        // arrive, replaying this would print
-                                        // the response twice.
-                                        if !emitted_text {
-                                            if let Some(text) = final_output_text(&event) {
-                                                if reasoning_open {
-                                                    let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
-                                                    reasoning_open = false;
-                                                }
-                                                emitted_text = true;
-                                                let _ = tx.send(StreamEvent::Token { content: text }).await;
-                                            }
-                                        }
-                                        if calls.is_empty() {
-                                            salvage_final_calls(&event, &mut calls);
-                                        }
-                                        if let Some(usage) = event
-                                            .get("response")
-                                            .and_then(|r| r.get("usage"))
-                                        {
-                                            if let Some(input_tokens) = usage.get("input_tokens").and_then(Value::as_u64) {
-                                                tok_eval = input_tokens as usize;
-                                                // Same blob, same source: the
-                                                // slice only means anything next
-                                                // to the total it belongs to.
-                                                tok_cached = usage
-                                                    .get("input_tokens_details")
-                                                    .and_then(|d| d.get("cached_tokens"))
-                                                    .and_then(Value::as_u64);
-                                            }
-                                            if let Some(output_tokens) = usage.get("output_tokens").and_then(Value::as_u64) {
-                                                tok_pred = output_tokens as usize;
-                                            }
-                                        }
-                                        if kind == "response.incomplete" {
-                                            finish_reason = event
-                                                .get("response")
-                                                .and_then(|r| r.get("incomplete_details"))
-                                                .and_then(|d| d.get("reason"))
-                                                .and_then(Value::as_str)
-                                                .map(str::to_string)
-                                                .or(Some("incomplete".into()));
-                                        }
-                                        done = true;
-                                        break;
-                                    }
-                                    "response.failed" | "error" => {
-                                        let message = event
-                                            .get("response")
-                                            .and_then(|r| r.get("error"))
-                                            .and_then(|e| e.get("message"))
-                                            .or_else(|| event.get("message"))
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("responses stream failed");
-                                        let _ = tx.send(StreamEvent::Error { message: message.to_string() }).await;
-                                        return;
-                                    }
-                                    _ => {}
+                                upsert_reasoning_item(
+                                    &mut encrypted_items,
+                                    item.clone(),
+                                );
+                            }
+                            // The finished call. Its `arguments` are the
+                            // COMPLETE ones — codex takes its calls from here,
+                            // not from the deltas — so it is both the way a
+                            // provider that never sends `output_item.added`
+                            // still produces a call, and the repair of
+                            // arguments whose deltas stopped mid-string.
+                            if item.get("type").and_then(Value::as_str)
+                                == Some("function_call")
+                            {
+                                let index = event
+                                    .get("output_index")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                let finished = PendingCall::from_item(item);
+                                let entry = calls.entry(index).or_default();
+                                if !finished.id.is_empty() {
+                                    entry.id = finished.id;
+                                }
+                                if !finished.name.is_empty() {
+                                    entry.name = finished.name;
+                                }
+                                if !finished.arguments.is_empty() {
+                                    entry.arguments = finished.arguments;
                                 }
                             }
-                            if done {
-                                break;
+                            // The finished message: the answer, whole. A
+                            // provider that sends no deltas — or whose deltas
+                            // were cut — still said everything here, and this
+                            // arm used to read the item only for reasoning.
+                            if item.get("type").and_then(Value::as_str) == Some("message")
+                                && !emitted_text
+                            {
+                                if let Some(text) = item_output_text(item) {
+                                    if reasoning_open {
+                                        let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                                        reasoning_open = false;
+                                    }
+                                    emitted_text = true;
+                                    if tx
+                                        .send(StreamEvent::Token { content: text })
+                                        .await
+                                        .is_err()
+                                    {
+                                        break 'outer;
+                                    }
+                                }
                             }
                         }
-                        Ok(Some(Err(e))) => {
-                            let _ = tx.send(StreamEvent::Error { message: format!("responses stream error: {e}") }).await;
+                        "response.function_call_arguments.delta" => {
+                            let index = event
+                                .get("output_index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                calls.entry(index).or_default().arguments.push_str(delta);
+                            }
+                        }
+                        // The arguments, whole, in the event that says they
+                        // are finished: what the deltas were assembling,
+                        // complete. Taking the deltas as the only source is
+                        // how a call went to the model with half an object.
+                        "response.function_call_arguments.done" => {
+                            let index = event
+                                .get("output_index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let entry = calls.entry(index).or_default();
+                            if let Some(id) = event.get("item_id").and_then(Value::as_str) {
+                                if entry.id.is_empty() {
+                                    entry.id = id.to_string();
+                                }
+                            }
+                            if let Some(arguments) =
+                                event.get("arguments").and_then(Value::as_str)
+                            {
+                                if !arguments.is_empty() {
+                                    entry.arguments = arguments.to_string();
+                                }
+                            }
+                        }
+                        "response.completed" | "response.incomplete" => {
+                            // The terminal event carries the whole
+                            // response, not just the usage — and
+                            // when no delta arrived, it is the only
+                            // place the text exists.
+                            //
+                            // That happens: a provider may send the
+                            // message as a single `output_item.done`
+                            // instead of deltas, or name its text
+                            // event something this match does not
+                            // list. Reading usage and discarding
+                            // `response.output` produced the worst
+                            // possible symptom — "el modelo no
+                            // devolvió texto" over a turn whose own
+                            // token counter said out: 127. The
+                            // answer had arrived and we dropped it.
+                            //
+                            // Only a fallback: when deltas did
+                            // arrive, replaying this would print
+                            // the response twice.
+                            if !emitted_text {
+                                if let Some(text) = final_output_text(&event) {
+                                    if reasoning_open {
+                                        let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                                        reasoning_open = false;
+                                    }
+                                    emitted_text = true;
+                                    let _ = tx.send(StreamEvent::Token { content: text }).await;
+                                }
+                            }
+                            if calls.is_empty() {
+                                salvage_final_calls(&event, &mut calls);
+                            }
+                            if let Some(usage) = event
+                                .get("response")
+                                .and_then(|r| r.get("usage"))
+                            {
+                                if let Some(input_tokens) = usage.get("input_tokens").and_then(Value::as_u64) {
+                                    tok_eval = input_tokens as usize;
+                                    // Same blob, same source: the
+                                    // slice only means anything next
+                                    // to the total it belongs to.
+                                    tok_cached = usage
+                                        .get("input_tokens_details")
+                                        .and_then(|d| d.get("cached_tokens"))
+                                        .and_then(Value::as_u64);
+                                }
+                                if let Some(output_tokens) = usage.get("output_tokens").and_then(Value::as_u64) {
+                                    tok_pred = output_tokens as usize;
+                                }
+                            }
+                            if kind == "response.incomplete" {
+                                finish_reason = event
+                                    .get("response")
+                                    .and_then(|r| r.get("incomplete_details"))
+                                    .and_then(|d| d.get("reason"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .or(Some("incomplete".into()));
+                            }
+                            done = true;
+                            break;
+                        }
+                        "response.failed" | "error" => {
+                            let message = event
+                                .get("response")
+                                .and_then(|r| r.get("error"))
+                                .and_then(|e| e.get("message"))
+                                .or_else(|| event.get("message"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("responses stream failed");
+                            let _ = tx.send(StreamEvent::Error { message: message.to_string() }).await;
                             return;
                         }
-                        Ok(None) => break,
+                        _ => {}
                     }
+                }
+                if done {
+                    break;
+                }
+                if ended {
+                    break;
                 }
             }
 
@@ -1040,6 +1288,30 @@ impl LlmProvider for OpenAiResponsesClient {
                         content: "</think>".into(),
                     })
                     .await;
+            }
+
+            // A stream that ends without its terminal event was cut.
+            //
+            // The Responses API always closes with `response.completed`,
+            // `.incomplete` or `.failed`, so a connection that just ends took
+            // the answer with it. This used to fall through to `Done`, which
+            // reads to every caller above as a finished answer — the relay
+            // turns it into `finish_reason: "stop"` — and that is how a message
+            // cut mid-sentence ("…Blur Cam y") was presented as the model's
+            // whole reply.
+            if !done
+                && !saw_done_sentinel
+                && !cancel.is_cancelled()
+                && (emitted_text || calls.values().any(|call| !call.name.is_empty()))
+            {
+                let _ = tx
+                    .send(StreamEvent::Error {
+                        message: "the stream ended before response.completed: the answer was cut \
+                                  here, not finished. Ask again, or lower the reasoning effort"
+                            .to_string(),
+                    })
+                    .await;
+                return;
             }
 
             // No text and no tool call: say why instead of returning an empty
