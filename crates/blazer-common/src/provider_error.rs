@@ -97,6 +97,11 @@ const RATE_LIMIT_PATTERNS: &[&str] = &[
     "quota_exceeded",
     "insufficient_quota",
     "throttled",
+    // The code ChatGPT puts in a `response.failed` / `event: error` when it
+    // wants the client to back off. Codex reads it as a rate limit too
+    // (`codex-api/src/sse/responses_error.rs:76-83`) and honours the delay the
+    // message names.
+    "slow_down",
 ];
 
 /// A connection that dropped mid-answer, wherever the drop happened: between
@@ -125,6 +130,38 @@ const CONNECTION_DROP_PATTERNS: &[&str] = &[
 /// `usage_limit_reached`). Both mean "this account may not spend more of this
 /// window right now", which retrying cannot change.
 const SUBSCRIPTION_LIMIT_PATTERNS: &[&str] = &["usage_limit_reached", "usage_not_included"];
+
+/// Machine codes that name the request itself as wrong, checked before the
+/// transient words below.
+///
+/// A `response.failed` carries its reason in `error.code`, and the prose
+/// beside a terminal code is sometimes OpenAI's generic 500 sentence ("An
+/// error occurred while processing your request"). Reading that as transient
+/// spends five backoffs on a payload that will never fit or never parse.
+/// Codex decides on the code, never on the sentence
+/// (`codex-api/src/error.rs:97-208`).
+const TERMINAL_CODE_PATTERNS: &[&str] = &[
+    "invalid_request_error",
+    "invalid_prompt",
+    "invalid_value",
+    "missing_required_parameter",
+    "unsupported_value",
+    "model_not_found",
+];
+
+/// Codes for a provider-side failure that asking again fixes.
+///
+/// ChatGPT sends these inside a 200 as `response.failed`, so no HTTP status is
+/// there to classify them by; before this, none of them matched a pattern and
+/// the turn died on an overload that clears in seconds. Codex marks every
+/// non-terminal `response.failed` retryable
+/// (`codex-api/src/sse/responses_error.rs:55-93`).
+const TRANSIENT_SERVER_PATTERNS: &[&str] = &["server_error", "server_is_overloaded"];
+
+/// The same class worded as prose, with no code beside it. Checked later than
+/// the terminal codes and after the 400/422 branch, because it is the least
+/// specific thing a provider can say.
+const TRANSIENT_SERVER_PROSE: &[&str] = &["an error occurred while processing your request"];
 
 const AUTH_PATTERNS: &[&str] = &[
     "invalid api key",
@@ -199,6 +236,13 @@ pub fn classify_with_attachments(
     if crate::stream_guard::is_first_byte_stall(message) {
         return ProviderErrorKind::FirstByteStall;
     }
+    // Same channel, same reason: a stream that started answering and went
+    // quiet is cut by the guard, and asking again is what Codex does with it
+    // (`model-provider-info/src/lib.rs:74-75`). It is a server-side failure of
+    // the connection, not the payload.
+    if crate::stream_guard::is_mid_stream_silence(message) {
+        return ProviderErrorKind::ServerError;
+    }
     // The agent loop classifies from the error text alone: the status code does
     // not travel with `StreamEvent::Error`. Every client writes it into the text
     // ("HTTP 503 (…): …"), so read it back. Without this a 502/503/504 matched
@@ -227,10 +271,19 @@ pub fn classify_with_attachments(
     if matches_any(&lower, SUBSCRIPTION_LIMIT_PATTERNS) {
         return ProviderErrorKind::SubscriptionLimit;
     }
+    // A code that names the request as wrong outranks the transient words
+    // below: a `response.failed` with a terminal code may carry OpenAI's
+    // generic 500 sentence as its message, and reading that as transient would
+    // spend the backoff budget on a payload no retry can fix.
+    if matches_any(&lower, TERMINAL_CODE_PATTERNS) {
+        return ProviderErrorKind::Other;
+    }
     if matches_any(&lower, RATE_LIMIT_PATTERNS) {
         return ProviderErrorKind::RateLimit;
     }
-    if matches_any(&lower, CONNECTION_DROP_PATTERNS) {
+    if matches_any(&lower, CONNECTION_DROP_PATTERNS)
+        || matches_any(&lower, TRANSIENT_SERVER_PATTERNS)
+    {
         return ProviderErrorKind::ServerError;
     }
 
@@ -269,6 +322,13 @@ pub fn classify_with_attachments(
 
     if matches_any(&lower, AUTH_PATTERNS) {
         return ProviderErrorKind::Auth;
+    }
+
+    // The generic 500 sentence, with no code beside it: last of the text
+    // checks, so no specific class above loses to it and a 400/422 body never
+    // reaches it.
+    if matches_any(&lower, TRANSIENT_SERVER_PROSE) {
+        return ProviderErrorKind::ServerError;
     }
 
     match http_status {
@@ -547,6 +607,10 @@ fn number_after(haystack: &str, needle: &str) -> Option<i64> {
 /// that says nothing a person can act on: a spent subscription is replaced
 /// whole, in both languages, with the hour it comes back.
 pub fn message_for_the_person(kind: ProviderErrorKind, message: &str) -> String {
+    // Blazer's own marks exist for the classifier (a stream the guard cut), so
+    // they never travel to the screen: the person reads the sentence they
+    // introduce, not the mark.
+    let message = crate::stream_guard::without_stall_mark(message);
     if let Some(notice) = subscription_limit_notice(kind, message) {
         return notice;
     }
@@ -568,6 +632,8 @@ pub fn message_for_the_person(kind: ProviderErrorKind, message: &str) -> String 
 /// A first-byte stall has its own budget and its own short wait in the agent
 /// loop (two more tries, `MAX_FIRST_BYTE_RETRIES` in `run_loop`): it is
 /// deliberately not here, so the growing backoff and the relay do not spend it.
+/// A stream that went silent after its first event IS here, as a server error:
+/// the connection died mid-answer and asking again is what Codex does with it.
 pub fn is_retryable(kind: ProviderErrorKind) -> bool {
     matches!(
         kind,
@@ -1072,6 +1138,89 @@ mod tests {
         assert!(notice.contains(&expected), "{notice}");
         assert!(notice.contains("5 h"), "the window it was: {notice}");
         assert!(notice.contains("5-hour"), "{notice}");
+    }
+
+    /// 03-12: a `response.failed` inside the stream reaches the loop as text
+    /// with its code in parentheses, and no pattern matched the codes ChatGPT
+    /// actually sends — `server_error`, `server_is_overloaded`, `slow_down` —
+    /// so the turn died on a failure that asking again fixes. Codex marks every
+    /// non-terminal `response.failed` retryable
+    /// (`codex-api/src/sse/responses_error.rs:55-93`).
+    #[test]
+    fn the_transient_codes_chatgpt_sends_are_retryable() {
+        for code in [
+            "server_error",
+            "server_is_overloaded",
+            "slow_down",
+            "rate_limit_exceeded",
+        ] {
+            let text = format!(
+                "the provider sent an error inside the stream: The server had an error \
+                 while processing your request ({code})"
+            );
+            let kind = classify(None, &text);
+            assert!(is_retryable(kind), "{code} is transient: {kind:?}");
+        }
+
+        // The wording OpenAI puts in a 500 body, with no code beside it.
+        let generic = "the provider sent an error inside the stream: An error occurred while \
+                       processing your request. Please try again later";
+        assert!(is_retryable(classify(None, generic)), "{generic}");
+
+        // A `slow_down` says how long to wait in its own prose, and that is
+        // the wait the loop must spend.
+        let slow = "the provider sent an error inside the stream: Slow down. Try again in 20 \
+                    seconds (slow_down)";
+        assert_eq!(
+            crate::retry::parse_retry_after_in_body(slow),
+            Some(std::time::Duration::from_secs(20)),
+            "the delay the provider named is the one the loop waits"
+        );
+    }
+
+    /// The other half: a code that says the payload is wrong is not asked
+    /// again. The same list Codex calls terminal
+    /// (`codex-api/src/error.rs:97-208`).
+    #[test]
+    fn the_terminal_codes_are_not_retried() {
+        let responses = [
+            (
+                "context_length_exceeded",
+                ProviderErrorKind::ContextOverflow,
+            ),
+            (
+                "usage_limit_reached",
+                ProviderErrorKind::SubscriptionLimit,
+            ),
+            ("invalid_request_error", ProviderErrorKind::Other),
+        ];
+        for (code, expected) in responses {
+            let text = format!(
+                "the provider sent an error inside the stream: Your input exceeds the \
+                 limit ({code})"
+            );
+            let kind = classify(None, &text);
+            assert_eq!(kind, expected, "{code}");
+            assert!(!is_retryable(kind), "{code} is terminal: {kind:?}");
+        }
+    }
+
+    /// An in-stream `response.failed` carries a machine code, and the person
+    /// must never read Blazer's own marks: they exist for the classifier.
+    #[test]
+    fn a_marked_stream_cut_is_classified_and_the_mark_never_shown() {
+        let marked = format!(
+            "{}the provider went silent: nothing arrived for 3 min in the middle of the answer",
+            crate::stream_guard::MID_STREAM_SILENCE_MARK
+        );
+        let kind = classify(None, &marked);
+        assert!(is_retryable(kind), "a silent stream is asked again: {kind:?}");
+        let shown = message_for_the_person(kind, &marked);
+        assert!(
+            !shown.contains("[blazer:"),
+            "the mark is not for people: {shown}"
+        );
+        assert!(shown.contains("went silent"), "{shown}");
     }
 
     /// Un 429 corriente sigue siendo un límite pasajero y conserva el consejo

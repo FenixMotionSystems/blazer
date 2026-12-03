@@ -1884,6 +1884,82 @@ mod a_cut_answer {
     }
 }
 
+/// 03-12: ChatGPT fails inside a 200 with `response.failed`, and its `code` is
+/// the machine word that says whether asking again can work. The client handed
+/// the loop the prose alone (or the generic `type` riding beside the code), no
+/// classifier pattern matched, and the turn died on an overload that Codex
+/// retries (`codex-api/src/sse/responses_error.rs:55-93`).
+mod failed_response_retry {
+    use super::*;
+    use crate::provider_error::{classify, is_retryable, ProviderErrorKind};
+    use crate::stream_guard::test_server::{spawn, Step};
+    use std::time::Duration;
+
+    async fn error_of(frame: &'static str) -> String {
+        let url = spawn(vec![Step::Head, Step::Write(frame)]).await;
+        let mut rx = OpenAiResponsesClient::new(config(&url))
+            .stream_completion(chat_input(), CancellationToken::new());
+        loop {
+            let event = match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(event)) => event,
+                Ok(None) => panic!("the stream closed without saying why"),
+                Err(_) => panic!("the stream hung"),
+            };
+            if let StreamEvent::Error { message } = event {
+                return message;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_overloaded_response_failed_is_retryable() {
+        let message = error_of(concat!(
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",",
+            "\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",",
+            "\"message\":\"Our servers are currently overloaded. Please try again later.\"}}}\n\n",
+        ))
+        .await;
+        assert!(
+            message.contains("server_is_overloaded"),
+            "the code has to reach the loop: {message}"
+        );
+        assert_eq!(
+            classify(None, &message),
+            ProviderErrorKind::ServerError,
+            "{message}"
+        );
+        assert!(is_retryable(classify(None, &message)), "{message}");
+    }
+
+    /// The code wins over `type`: `type` is often only the category of the
+    /// object (`upstream_error`), while `code` is the machine word that says
+    /// whether this is worth another request.
+    #[tokio::test]
+    async fn the_code_decides_even_when_a_type_rides_beside_it() {
+        let message = error_of(concat!(
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+            "\"error\":{\"type\":\"upstream_error\",\"code\":\"server_error\",",
+            "\"message\":\"An error occurred while processing your request.\"}}}\n\n",
+        ))
+        .await;
+        assert!(message.contains("server_error"), "{message}");
+        assert!(is_retryable(classify(None, &message)), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_failure_naming_the_context_is_terminal() {
+        let message = error_of(concat!(
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+            "\"error\":{\"code\":\"context_length_exceeded\",",
+            "\"message\":\"Your input exceeds the context window of this model.\"}}}\n\n",
+        ))
+        .await;
+        let kind = classify(None, &message);
+        assert_eq!(kind, ProviderErrorKind::ContextOverflow, "{message}");
+        assert!(!is_retryable(kind), "{message}");
+    }
+}
+
 /// 03-12: el 429 de la suscripción traía `usage_limit_reached` y el bucle lo
 /// leyó como un límite pasajero. Con el tipo en el texto, la clase ya es la
 /// suya; y cuando el cuerpo no dice cuándo vuelve, la hora va en el marco de

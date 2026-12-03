@@ -5219,6 +5219,220 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// 03-12: ChatGPT answers 200 and then fails inside the stream with
+    /// `response.failed` / `server_is_overloaded`, an overload that clears in
+    /// seconds. The client writes the code into the message and the classifier
+    /// reads it now, so the turn asks again instead of ending red.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failure_inside_the_stream_with_a_transient_code_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let overloaded = blazer_common::stream_guard::stream_error_message(
+            "Our servers are currently overloaded. Please try again later. \
+             Retry in 1s. (server_is_overloaded)",
+        );
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::Error {
+                message: overloaded,
+            }],
+            vec![
+                StreamEvent::Token {
+                    content: "listo".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("transient-in-stream".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent.run_with_images("go".into(), vec![]).await.unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "the request was sent again"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|m| matches!(m, AgentMessage::Error { .. })),
+            "the turn ends on the answer: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|m| matches!(m, AgentMessage::ResponseChunk(text) if text.contains("listo"))),
+            "the retry's answer is what the person reads: {seen:?}"
+        );
+    }
+
+    /// The other half, and why the transient patterns cannot be loose: a code
+    /// that names the request as wrong is not asked again, even when its
+    /// message is OpenAI's generic 500 sentence. Codex decides on the code
+    /// (`codex-api/src/error.rs:97-208`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failure_naming_the_request_as_invalid_is_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = blazer_common::stream_guard::stream_error_message(
+            "An error occurred while processing your request. (invalid_request_error)",
+        );
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::Error { message: invalid }],
+            vec![
+                StreamEvent::Token {
+                    content: "no debería llegar".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("terminal-in-stream".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent.run_with_images("go".into(), vec![]).await.unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "a request the provider calls invalid is not sent again: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(
+                |m| matches!(m, AgentMessage::Error { message } if !message.contains("[blazer:"))
+            ),
+            "the person reads the refusal, with no internal mark: {seen:?}"
+        );
+    }
+
+    /// A stream that starts answering and then goes quiet, cut by the same
+    /// guard the real clients use. Codex asks again after an idle stream
+    /// (`model-provider-info/src/lib.rs:74-75`); so does Blazer now, because the
+    /// mark on the cut says it is worth another request.
+    struct SilentOnceProvider {
+        inputs: Mutex<Vec<ChatInput>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LlmProvider for SilentOnceProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.inputs.lock().unwrap().push(input);
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(8);
+            if call == 0 {
+                let (silent_tx, silent_rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = silent_tx
+                        .send(StreamEvent::Token {
+                            content: "a medias".into(),
+                        })
+                        .await;
+                    // The sender stays alive: a connection that never speaks
+                    // again, not one that ended.
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    drop(silent_tx);
+                });
+                return blazer_common::stream_guard::guard_events(
+                    silent_rx,
+                    blazer_common::stream_guard::StreamLimits {
+                        first_byte: Duration::from_secs(5),
+                        silence: Duration::from_millis(60),
+                    },
+                );
+            }
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(StreamEvent::Token {
+                        content: "entera".into(),
+                    })
+                    .await;
+                let _ = tx.send(done()).await;
+            });
+            rx
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_that_goes_silent_after_its_first_event_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(SilentOnceProvider {
+            inputs: Mutex::new(Vec::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("silent-once".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent.run_with_images("go".into(), vec![]).await.unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "a silent stream is asked again"
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|m| matches!(m, AgentMessage::Error { .. })),
+            "the second attempt answers: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|m| matches!(m, AgentMessage::ResponseChunk(text) if text.contains("entera"))),
+            "the answer that arrives is the one kept: {seen:?}"
+        );
+    }
+
     /// 03-12, la madrugada de ChatGPT: la ventana de la suscripción se gastó a
     /// mitad de turno. El 429 se reintentó cinco veces («El proveedor pidió
     /// esperar 2 s…») y al final la persona leyó el JSON crudo, en inglés, en el
