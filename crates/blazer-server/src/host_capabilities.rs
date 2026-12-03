@@ -141,18 +141,27 @@ fn mcp_section(
     }
 }
 
-fn configured_mcp_servers() -> (Option<String>, Vec<String>) {
+/// The connectors in `mcp.json`: where the file is, their names, and whether
+/// any of them runs on this machine (the only ones a closed backend may use).
+fn configured_mcp_servers() -> (Option<String>, Vec<String>, bool) {
     let config_path = mcp_config::McpConfig::default_path()
         .ok()
         .map(|path| path.display().to_string());
 
+    let mut stays_here = false;
     let mut servers = match mcp_config::McpConfig::load_default() {
-        Ok(Some(config)) => config.mcp_servers.keys().cloned().collect::<Vec<_>>(),
+        Ok(Some(config)) => {
+            stays_here = config
+                .mcp_servers
+                .values()
+                .any(|server| !blazer_mcp::config_reaches_outside(server));
+            config.mcp_servers.keys().cloned().collect::<Vec<_>>()
+        }
         _ => Vec::new(),
     };
     servers.sort();
 
-    (config_path, servers)
+    (config_path, servers, stays_here)
 }
 
 fn project_memory_dir(storage_root: &std::path::Path, slug: &str) -> PathBuf {
@@ -554,8 +563,11 @@ pub fn build_host_capabilities_manifest(
     let oracle_backend = &routes.oracle;
     let cwd = std::env::current_dir().ok();
     let workspace_id = current_workspace_id();
-    let (mcp_config_path, mcp_servers) = configured_mcp_servers();
-    let has_mcp = !mcp_servers.is_empty();
+    let (mcp_config_path, mcp_servers, connector_stays_here) = configured_mcp_servers();
+    // A closed backend keeps `mcp_call` only for the connectors that run on
+    // this machine; the ones that go out are not offered (decided 03-12).
+    let has_mcp =
+        !mcp_servers.is_empty() && (config.backend.allow_outbound_api || connector_stays_here);
     let mcp_doc_path = mcp_autoconfig_doc_path(cwd.as_ref());
     let storage_root_raw = PathBuf::from(&config.storage.worktrees_dir);
     let storage_root = if storage_root_raw.is_absolute() {
