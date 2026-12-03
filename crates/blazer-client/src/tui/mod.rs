@@ -29,7 +29,18 @@ mod commands;
 pub(crate) mod rehome;
 pub(crate) mod desktop_notice;
 mod input_trace;
+mod keymap;
 mod run_loop;
+mod terminal;
+
+/// Whether the kitty keyboard enhancement flags should be pushed at startup.
+///
+/// `probe` is crossterm's own answer to `CSI ? u`. The terminal profile can
+/// refuse it where the protocol is known to break the terminal (xterm.js in a
+/// WSL shell loses dead keys), and `BLAZER_KEYBOARD_PROTOCOL` overrides both.
+pub(crate) fn should_enable_keyboard_enhancement(probe: bool) -> bool {
+    terminal::TerminalProfile::detect().should_enable_keyboard_enhancement(probe)
+}
 mod panic_guard;
 mod session_handler;
 #[cfg(test)]

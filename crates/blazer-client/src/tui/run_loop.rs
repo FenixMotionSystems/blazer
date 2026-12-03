@@ -902,6 +902,20 @@ where
     // One-time, idempotent: move legacy ~/.blazer/memory/skills → ~/.blazer/skills.
     migrate_legacy_global_skills();
 
+    // Which terminal this is decides what its chords can deliver and what
+    // the TUI should say when one of them cannot arrive. Detected once, from
+    // the environment, before any key is read.
+    let terminal_profile = terminal::TerminalProfile::detect();
+    tracing::info!(
+        target: "blazer::keys",
+        terminal = terminal_profile.family.label(),
+        protocol = ?terminal_profile.keyboard_protocol(),
+        multiplexer = ?terminal_profile.multiplexer,
+        wsl = terminal_profile.wsl,
+        ssh = terminal_profile.ssh,
+        "terminal profile"
+    );
+
     let mut app = App::new();
     let mut paste_burst = PasteBurst::default();
 
@@ -1711,6 +1725,17 @@ where
                             // Judged by when the key was read, never by the clock of
                             // this iteration: under load the loop lags the terminal.
                             let key = paste_burst.classify(key, arrived_at);
+                            // One door before any modal: what the terminal
+                            // sent becomes a Blazer action. Paste and newline
+                            // are applied here and never reach a modal; the
+                            // rest is a canonical key the dispatcher below
+                            // already knows.
+                            let action = keymap::translate_key(key);
+                            let Some(key) = action.as_key() else {
+                                let mut clipboard = paste::SystemClipboard;
+                                app.apply_input_action(action, &mut clipboard);
+                                continue;
+                            };
                             {
                                 let now = Instant::now();
                                 // The prompt may have appeared since the last
@@ -1833,38 +1858,6 @@ where
                                             let _ = try_copy_to_clipboard(&sel);
                                             app.push_undo();
                                             app.delete_input_selection();
-                                        }
-                                    }
-                                }
-                                (KeyCode::Char('v'), modifiers)
-                                    if modifiers.contains(KeyModifiers::CONTROL)
-                                        && !modifiers.contains(KeyModifiers::SHIFT) =>
-                                {
-                                    // The terminal may keep this chord for itself
-                                    // (Windows Terminal, VS Code): Alt+V below is
-                                    // the one that always arrives.
-                                    let text = try_paste_from_clipboard().unwrap_or_default();
-                                    app.paste_text_key(&text);
-                                }
-                                (KeyCode::Char('v' | 'V'), modifiers)
-                                    if modifiers.contains(KeyModifiers::ALT) =>
-                                {
-                                    // Alt+V: attach the clipboard's image even
-                                    // when the clipboard also holds text, and
-                                    // even when the terminal never sent a paste.
-                                    let mut clipboard = crate::tui::paste::SystemClipboard;
-                                    if app.modal.is_none() {
-                                        if let Err(error) =
-                                            app.paste_clipboard_image(&mut clipboard)
-                                        {
-                                            app.toasts.push(
-                                                crate::tui::toast::ToastKind::Warning,
-                                                "Blazer",
-                                                error,
-                                            );
-                                            needs_redraw = true;
-                                        } else {
-                                            needs_redraw = true;
                                         }
                                     }
                                 }
@@ -2184,14 +2177,6 @@ where
                                     if let Some(s) = app.active_session_mut() {
                                         s.input.clear();
                                         s.input_cursor = 0;
-                                    }
-                                }
-                                (KeyCode::Enter, KeyModifiers::SHIFT) => {
-                                    if app.modal.is_none() && app.startup_complete {
-                                        if let Some(s) = app.active_session_mut() {
-                                            s.input.insert(s.input_cursor, '\n');
-                                            s.input_cursor += 1;
-                                        }
                                     }
                                 }
                                 (KeyCode::Enter, KeyModifiers::NONE) => {
@@ -3345,15 +3330,13 @@ where
                             }
                         }
                         Event::Paste(text) => {
-                            if app.startup_complete {
-                                if app.generation_approval_paste(&text)
-                                    || app.key_entry_paste(&text)
-                                    || app.modal_text_paste(&text)
-                                {
-                                    continue;
-                                }
-                                app.paste_text_key(&text);
-                            }
+                            // A paste is an action, not a key: it reaches the
+                            // same door as Ctrl+V and never a modal directly.
+                            let mut clipboard = paste::SystemClipboard;
+                            app.apply_input_action(
+                                keymap::InputAction::PasteText(text),
+                                &mut clipboard,
+                            );
                         }
                         Event::Mouse(mouse) => match mouse.kind {
                             MouseEventKind::ScrollUp => {

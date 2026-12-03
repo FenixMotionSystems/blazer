@@ -13,15 +13,18 @@
 //!    paste. It now reads the clipboard through `arboard` (see `attach_image`
 //!    in `tui::mod`).
 //!
-//! The clipboard is behind `ClipboardImage` so the tests never read the
-//! machine's clipboard: a screenshot left there used to turn a text paste into
+//! The clipboard is behind `Clipboard` so the tests never read the machine's
+//! clipboard: a screenshot left there used to turn a text paste into
 //! "[Image 1]" and made the suite depend on what the person had last copied.
 
 use super::*;
 
-/// Where an image for the composer comes from: the real platform clipboard,
-/// or a fake in a test.
-pub(super) trait ClipboardImage {
+/// What a paste can take from the machine's clipboard: the text, the image,
+/// or both. One trait, so a test proves the text was read without ever
+/// touching the real clipboard.
+pub(super) trait Clipboard {
+    /// The clipboard's text, if it has any.
+    fn text(&mut self) -> Option<String>;
     /// Put the clipboard's image somewhere and return its path.
     fn image(&mut self) -> Result<String, String>;
 }
@@ -29,7 +32,11 @@ pub(super) trait ClipboardImage {
 /// The machine's clipboard, as the rest of the TUI sees it.
 pub(super) struct SystemClipboard;
 
-impl ClipboardImage for SystemClipboard {
+impl Clipboard for SystemClipboard {
+    fn text(&mut self) -> Option<String> {
+        try_paste_from_clipboard()
+    }
+
     fn image(&mut self) -> Result<String, String> {
         attach_image(None)
     }
@@ -100,7 +107,7 @@ impl App {
     /// The paste brought nothing at all. On Windows that is what a terminal
     /// that keeps Ctrl+V leaves behind when the clipboard holds only an image,
     /// so the notice names the shortcut that reaches the app.
-    fn raise_paste_hint(&mut self) {
+    pub(super) fn raise_paste_hint(&mut self) {
         self.toasts.push(
             crate::tui::toast::ToastKind::Warning,
             "Blazer",
@@ -122,7 +129,7 @@ impl App {
     pub(super) fn paste_with(
         &mut self,
         text: &str,
-        clipboard: &mut dyn ClipboardImage,
+        clipboard: &mut dyn Clipboard,
     ) -> PasteOutcome {
         if !text.is_empty() {
             if let Some(paths) = pasted_image_paths(text) {
@@ -155,7 +162,7 @@ impl App {
     /// send nothing at all, so no paste event ever reaches the TUI.
     pub(super) fn paste_clipboard_image(
         &mut self,
-        clipboard: &mut dyn ClipboardImage,
+        clipboard: &mut dyn Clipboard,
     ) -> Result<PasteOutcome, String> {
         match clipboard.image() {
             Ok(path) => {
@@ -214,7 +221,13 @@ mod paste_tests {
         }
     }
 
-    impl ClipboardImage for FakeClipboard {
+    impl Clipboard for FakeClipboard {
+        fn text(&mut self) -> Option<String> {
+            // This fake is about the image: `paste_with` is handed its text
+            // directly, so the text clipboard is never the question here.
+            None
+        }
+
         fn image(&mut self) -> Result<String, String> {
             self.reads += 1;
             self.path.clone().ok_or_else(|| "no image".to_string())
