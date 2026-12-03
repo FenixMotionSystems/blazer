@@ -35,6 +35,8 @@ mod session_handler;
 #[cfg(test)]
 mod command_modal_guards;
 #[cfg(test)]
+mod paste_per_modal_tests;
+#[cfg(test)]
 mod composer_clearing_tests;
 mod swarm_message_card;
 mod swarm_supervisor;
