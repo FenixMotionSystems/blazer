@@ -1943,6 +1943,9 @@ mod project_scope_tests {
         // folder is derived from the project root — and it is the same folder
         // the TUI advertises as `workspace`.
         let root = Path::new("/home/u/code/thing");
+        // Both sides read `BLAZER_HOME`; another test may move it between the
+        // two reads unless the globals are held (intermittent red, 03-12).
+        let _globals = crate::test_support::hold_the_globals();
         let manifest = serde_json::json!({
             "memory": { "dirs": { "project_root": root.display().to_string() } }
         })
