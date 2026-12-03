@@ -1545,22 +1545,38 @@ impl BackendManager {
         model_override: Option<&str>,
     ) -> Result<BackendProviderHandle> {
         self.ensure_chatgpt_credential_fresh().await;
-        let mut handle = {
+        let (mut handle, announced_elsewhere) = {
             let providers = self.providers.read().await;
-            Self::provider_handle_from_map(&providers, provider_id)?
+            let handle = Self::provider_handle_from_map(&providers, provider_id)?;
+            // Who else claims this model. The check below is about a pair whose
+            // two halves point at different providers, so it only has something
+            // to say when the model is somebody else's.
+            let elsewhere = model_override
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .is_some_and(|model| {
+                    providers.iter().any(|(id, runtime)| {
+                        id != provider_id
+                            && (runtime.config.models.iter().any(|m| m.trim() == model)
+                                || runtime.config.model_name.as_deref() == Some(model))
+                    })
+                });
+            (handle, elsewhere)
         };
         let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty()) else {
             return Ok(handle);
         };
-        // The pair has to be a real one: a model the provider does not serve is
-        // a mistake, not a hint. `local` + `gpt-6.2-sol` used to be accepted —
-        // llama-server takes any name — and the local model answered a ChatGPT
-        // turn as if it were sol (03-12). A provider that announces no models
-        // has said nothing to check against, so it is accepted.
+        // The pair has to be a real one: a model this provider does not serve
+        // AND that another one claims is a pair whose halves do not belong
+        // together. `local` + `gpt-6.2-sol` used to be accepted — llama-server
+        // takes any name — and the local model answered a ChatGPT turn as if it
+        // were sol (03-12). A provider that announces no models has said nothing
+        // to check against, and a model nobody announces may simply be new, so
+        // both are accepted.
         let announced = &handle.config.models;
         let serves_it = handle.config.model_name.as_deref() == Some(model)
             || announced.iter().any(|m| m.trim() == model);
-        if !announced.is_empty() && !serves_it {
+        if !announced.is_empty() && !serves_it && announced_elsewhere {
             return Err(anyhow!(
                 "el proveedor '{provider_id}' no sirve el modelo '{model}': no lo anuncia. / \
                  provider '{provider_id}' does not serve model '{model}': it does not announce it"
@@ -6387,6 +6403,11 @@ pub(crate) mod tests {
         config
             .providers
             .insert("local".into(), local_provider("Local", "inkling-2-mini"));
+        // The provider that really serves it, and the reason the pair is
+        // incoherent: the model is somebody else's.
+        config
+            .providers
+            .insert("chatgpt".into(), local_provider("ChatGPT", "gpt-6.2-sol"));
         // A provider that announces nothing: some local endpoints take any
         // model name, and nothing can be checked against silence.
         let mut silent = local_provider("Silent", "whatever");
@@ -6417,6 +6438,12 @@ pub(crate) mod tests {
             .is_ok());
         assert!(manager
             .provider_handle_for_request(Some("silent"), Some("gpt-6.2-sol"))
+            .await
+            .is_ok());
+        // A model NOBODY announces is not incoherent: it may simply be new, and
+        // asking a provider for one is how a new model gets used.
+        assert!(manager
+            .provider_handle_for_request(Some("local"), Some("modelo-recien-salido"))
             .await
             .is_ok());
 
