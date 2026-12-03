@@ -172,6 +172,24 @@ pub struct TuiSessionState {
     /// Authoritative lifecycle projection for swarm UI labels.
     pub swarm_lifecycle: Option<blazer_core::AgentLifecycleStatus>,
     pub swarm_lifecycle_reason: Option<String>,
+    /// Pastes too long to keep in the composer, by the chip that stands for
+    /// each one. The text itself waits here until the message is sent (or the
+    /// same text is pasted again), so a 400-line log fills one row instead of
+    /// the whole box.
+    pub collapsed_pastes: Vec<CollapsedPaste>,
+}
+
+/// One long paste, as the composer shows it and as the model gets it.
+///
+/// The chip is what sits in the input text; `text` is what replaces it when the
+/// message goes out. Two pastes with the same number of lines get the same chip,
+/// so the records are consumed left to right, in the order they were pasted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollapsedPaste {
+    /// The chip, exactly as it reads in the composer (already translated).
+    pub label: String,
+    /// What the chip stands for.
+    pub text: String,
 }
 
 impl TuiSessionState {
@@ -247,6 +265,7 @@ impl TuiSessionState {
             shell_states_shown: HashMap::new(),
             swarm_lifecycle: None,
             swarm_lifecycle_reason: None,
+            collapsed_pastes: Vec::new(),
         }
     }
 
