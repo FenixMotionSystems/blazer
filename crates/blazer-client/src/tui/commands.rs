@@ -1385,6 +1385,9 @@ impl App {
             SyncCommand::Recap => {
                 self.start_recap();
             }
+            SyncCommand::Review => {
+                self.start_review();
+            }
             SyncCommand::Key => {
                 self.start_key_entry(&parts[1..]);
             }

@@ -2060,6 +2060,13 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Comando,
+            title_key: "help-cmd-review-title",
+            summary_key: "help-cmd-review-summary",
+            detail_key: "help-cmd-review-detail",
+            command: Some("/review"),
+        },
+        HelpEntry {
+            category: HelpCategory::Comando,
             title_key: "help-cmd-key-title",
             summary_key: "help-cmd-key-summary",
             detail_key: "help-cmd-key-detail",

@@ -528,6 +528,11 @@ recap-label = Recap
 recap-generating = Writing the recap with { $model }…
 recap-too-short = Not enough conversation to recap yet.
 recap-error = Could not generate the recap: { $error }
+# `/review` (app_review.rs): the notice while the model reads the diff, and the
+# failure when it could not. The answer itself arrives as a normal assistant
+# message, with no card.
+review-start = Reviewing the repository's diff with { $model }…
+review-error = Could not review the diff: { $error }
 cost-title-month = Spend for { $month }
 cost-total = Total: { $cost } over { $calls } calls · input { $input } (cache { $hit }) · output { $output }
 # The two table lines of /cost (app_spend.rs). The columns are padded in code
@@ -1261,6 +1266,7 @@ cmddesc-context = View/declare the active model's context (tokens)
 cmddesc-usage = Subscription usage and context for the active provider
 cmddesc-status = Session detail: context, windows and cache
 cmddesc-recap = Recap of where you left off, with this session's model
+cmddesc-review = Review the current diff: the uncommitted work, or the last commit
 cmddesc-cost = Spending screen: per model, day, period and account
 cmddesc-probe = Ask the provider its prices and measure a call
 cmddesc-maxoutput = View/declare the active model's max output (tokens)
@@ -1551,6 +1557,9 @@ help-cmd-status-detail = Opens a modal with the current session's portrait: mode
 help-cmd-recap-title = /recap, /rc
 help-cmd-recap-summary = Recap of where you left off.
 help-cmd-recap-detail = Drops a short card into the chat with the conversation's goal, what has been done, what is stuck and the next step. A separate call writes it with this session's model — the same provider-and-model pair the bar shows — so it spends none of the agent's context and never shows up in what the main model reads. If you want a different model for it, set one on purpose in /models (the "Recap" slot), and then the card says which model is writing it. It appears by itself when you reopen a session after closing the TUI (with a notice that names that model while it arrives, reusing the last saved one if the conversation has not moved); with the TUI open it never fires on its own.
+help-cmd-review-title = /review
+help-cmd-review-summary = Review the repository's current diff.
+help-cmd-review-detail = Asks a model to review what the repository carries right now: the uncommitted changes (staged, unstaged and the list of new files) and, when there are none, the last commit. It reads the diff in a separate call and the answer lands in the chat as an ordinary assistant message, so the next turn can talk about it ("fix the second finding"): it does not run the agent loop and does not block the screen. The model is this session's unless you pin another in /models (the "Review" row).
 help-cmd-cost-title = /cost, /spend
 help-cmd-cost-summary = The spending screen.
 help-cmd-cost-detail = Opens a screen over the spending ledger, where every model reply, image and video is recorded with its tokens, cache share, latency and cost. Across the top choose the period (today, week, month, quarter, year, all: ←→ or 1-6); Tab changes the view: per model, per day, per kind (language/image/video), per provider, this conversation call by call (it says whether a lost cache was our change or the provider's), and accounts, which asks the providers that publish a balance (OpenRouter, DeepSeek) what is left. In server mode the server's calls are added. `e` exports the period to CSV, `r` reloads. `/cost csv [all] [path]` still exports without opening the screen. A cost with "~" is a maximum and "+?" means some call has no known price: it is never shown as 0.

@@ -80,6 +80,7 @@ pub enum SyncCommand {
     Usage,
     Status,
     Recap,
+    Review,
     Key,
     Probe,
     Todo,
@@ -548,6 +549,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         needs_server: false,
         next_turn: false,
         handler: CommandHandler::Sync(SyncCommand::Recap),
+    },
+    CommandSpec {
+        // Reviewing what is uncommitted is what Codex and opencode spell
+        // `/review`, and the name they use is the name it takes here. It is a
+        // loose order — it fits as a subcommand of nothing — and a side call,
+        // so a turn in flight is no reason to make the person wait (03-12,
+        // block A). Javiju asked for this one and explicitly NOT for `/init`.
+        name: "review",
+        short: "review",
+        aliases: &[],
+        desc: "cmddesc-review",
+        when_busy: CommandWhenBusy::Immediate,
+        needs_server: false,
+        next_turn: false,
+        handler: CommandHandler::Sync(SyncCommand::Review),
     },
     CommandSpec {
         name: "cost",
@@ -1862,6 +1878,7 @@ mod command_wiring_tests {
                             | SyncCommand::Usage
                             | SyncCommand::Status
                             | SyncCommand::Recap
+                            | SyncCommand::Review
                             | SyncCommand::Key
                             | SyncCommand::Probe
                             | SyncCommand::Todo
@@ -1898,6 +1915,30 @@ mod command_wiring_tests {
                 }
             }
         }
+    }
+
+    /// `/review` is the order Codex and opencode carry: a second pair of eyes
+    /// on the current diff. It is a loose order with a real handler, and it
+    /// runs at once — it is a side call, so a turn in flight is no reason to
+    /// make the person wait for it (03-12, block A).
+    #[test]
+    fn review_is_a_row_with_its_own_handler() {
+        let spec = resolve_command_spec("/review").expect("/review is a row");
+        assert_eq!(spec.name, "review");
+        assert_eq!(spec.handler, CommandHandler::Sync(SyncCommand::Review));
+        assert_eq!(
+            spec.when_busy,
+            CommandWhenBusy::Immediate,
+            "a side call does not wait for the turn"
+        );
+        assert!(
+            crate::tui::command_families::family_of("/review").is_none(),
+            "no family: it is an order of its own"
+        );
+        assert!(
+            !spec.next_turn && !spec.needs_server,
+            "it changes nothing the running turn depends on, and it needs no server"
+        );
     }
 
     /// `/skill` used to queue while `/skills` did not, because the lists

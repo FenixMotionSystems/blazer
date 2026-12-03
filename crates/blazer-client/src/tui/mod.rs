@@ -177,6 +177,7 @@ mod app_permissions;
 mod app_probe;
 mod app_provider_picker;
 mod app_recap;
+mod app_review;
 mod app_remote;
 mod app_remote_files;
 mod app_rewind_picker;
@@ -819,6 +820,10 @@ pub struct App {
     recap_inflight: std::collections::HashSet<String>,
     /// Where the background call leaves its result for the loop.
     recap_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_recap::RecapOutcome>>>,
+    /// `/review` (see `app_review`): sessions with a review in flight, and
+    /// where the background call leaves its answer for the loop.
+    review_inflight: std::collections::HashSet<String>,
+    review_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_review::ReviewOutcome>>>,
     /// `/conv take` answers: the request runs on the runtime (it used to
     /// freeze the TUI for up to 20 s) and leaves its answer here for the loop.
     remote_take_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_remote::RemoteTakeOutcome>>>,
@@ -1114,6 +1119,8 @@ impl Default for App {
             session_title_attempts: std::collections::HashMap::new(),
             recap_inflight: std::collections::HashSet::new(),
             recap_inbox: std::sync::Arc::default(),
+            review_inflight: std::collections::HashSet::new(),
+            review_inbox: std::sync::Arc::default(),
             remote_take_inbox: std::sync::Arc::default(),
             remote_take_inflight: std::collections::HashSet::new(),
             probe_busy: false,
