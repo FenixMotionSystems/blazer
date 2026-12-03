@@ -87,3 +87,41 @@ reasoning_effort = "high"
 
 Provider credentials remain host-local and are never persisted in the swarm
 catalog, session JSONL, tool output or logs.
+
+## Putting a member on a named model
+
+A coordinator does not need a profile to put one worker on another model. Every
+spawn accepts the pair directly:
+
+```json
+{"members": [{"objective": "…", "provider": "opencode-go",
+              "model": "deepseek-v4.1-flash", "effort": "high",
+              "description": "on the flash model"}]}
+```
+
+- With no `provider`/`model` the member runs on the coordinator's model, as
+  before.
+- With `profile` it runs on that profile's provider and model, as before.
+- `effort` (or `reasoning_effort`) must be one the model takes; a ladder it does
+  not take is refused with the levels it does.
+- A pair the host cannot serve is refused with the list of what it can, and,
+  when another provider serves that model, the refusal names it. Nothing falls
+  back to the active model: the model a coordinator named is the model, or the
+  call is an error — the same rule the server's relay follows.
+
+To find the pair in the first place the coordinator has `list_models`. It takes
+what the person said — `query: "deepseek v4.1 flash opencode go"` — and answers
+the few best matches, one line each, with the `provider` and `model` to name,
+the context window, whether a subscription plan covers it, and where it lives:
+
+| origin | what it means |
+|---|---|
+| `server` | a provider of the Blazer server this TUI is connected to; its keys and its relay. |
+| `tui` | a provider configured on this machine only — a Mistral the server has never heard of. A member on one runs **here**, with these keys, not through the relay. |
+| `local` | direct mode: no server involved, everything is this machine's. |
+
+When both sides carry the same provider id, this machine's one is named with a
+prefix (`tui:mistral`) and the server's keeps the bare id (`mistral`), so the
+two are never confused. A member on a `tui:` provider is built by the TUI like
+any other member: same parent, same session, same mailbox — only the model call
+goes straight to the provider instead of through the server.
