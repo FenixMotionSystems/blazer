@@ -16,6 +16,11 @@ use blazer_common::workload::WorkloadBinding;
 /// needs a context window at least as large as the main model's. The
 /// decision that day keeps the slot and that requirement, as a check
 /// (`compaction_slot_that_fits`) instead of a missing row.
+/// The value both the provider and the model lists carry for «inherit» — what
+/// the file stores and what the pickers compare against. A row does not SHOW
+/// it: it shows the word of the interface language (`task-models-inherited`).
+pub const INHERITED: &str = "(heredado)";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskSlot {
     Title,

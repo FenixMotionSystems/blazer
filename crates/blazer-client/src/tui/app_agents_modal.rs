@@ -83,6 +83,7 @@ impl App {
             }
         };
         self.modal = Some(AppModal::AgentsList(AgentsListModal::new(profiles)));
+        // The shared list's window and the pointer start at the top.
         self.modal_scroll = 0;
     }
 
