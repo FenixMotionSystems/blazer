@@ -134,16 +134,26 @@ impl super::App {
                 match self.paste_clipboard_image(clipboard) {
                     Ok(_) => true,
                     Err(error) => {
-                        // Once per run: a terminal that keeps Ctrl+V gets
-                        // the way out named; anywhere else the error is the
-                        // whole story.
-                        if !self.note_image_paste_unavailable() {
-                            self.toasts.push(
-                                crate::tui::toast::ToastKind::Warning,
-                                "Blazer",
-                                error,
-                            );
+                        // Alt+V failed: say why, always. The notice about a
+                        // terminal that keeps Ctrl+V belongs to the empty
+                        // paste such a terminal leaves behind (see
+                        // `paste_what_the_clipboard_has`); here it answered
+                        // "use Alt+V" to somebody who had just pressed it and
+                        // hid the actionable error — an empty clipboard, a
+                        // Wayland session without `wl-clipboard`, an image
+                        // too big.
+                        //
+                        // Over SSH the one thing worth adding is why no
+                        // shortcut can reach the picture: Alt+V reads the
+                        // remote machine's clipboard.
+                        if self.terminal_profile.ssh {
+                            self.note_image_paste_unavailable();
                         }
+                        self.toasts.push(
+                            crate::tui::toast::ToastKind::Warning,
+                            "Blazer",
+                            error,
+                        );
                         true
                     }
                 }
@@ -505,13 +515,38 @@ mod apply_tests {
             .collect()
     }
 
+    /// Review of lot 61 (A2): Alt+V used to answer with the notice about a
+    /// terminal that keeps Ctrl+V — "usa Alt+V para la imagen" — to somebody
+    /// who had just pressed Alt+V, and the clipboard's own error (no image,
+    /// Wayland without `wl-clipboard`, an image too big) was hidden.
     #[test]
-    fn a_terminal_that_keeps_ctrl_v_names_the_way_out_once() {
+    fn alt_v_with_no_image_says_the_error_and_never_the_way_out() {
         let mut app = app_in(crate::tui::terminal::TerminalFamily::VsCode);
         let mut clipboard = FakeClipboard::empty();
 
         app.apply_input_action(InputAction::PasteImage, &mut clipboard);
+
+        let bodies: Vec<String> = app.toasts.iter().map(|toast| toast.body.clone()).collect();
+        assert_eq!(
+            bodies,
+            vec!["no image".to_string()],
+            "the clipboard's error is the whole story: {bodies:?}"
+        );
+
+        // An error is not a notice said once: the next try says it again.
         app.apply_input_action(InputAction::PasteImage, &mut clipboard);
+        assert_eq!(app.toasts.iter().count(), 2, "the error is not swallowed");
+    }
+
+    #[test]
+    fn an_empty_paste_is_what_names_the_terminal_and_the_way_out_once() {
+        let mut app = app_in(crate::tui::terminal::TerminalFamily::VsCode);
+        let mut clipboard = FakeClipboard::empty();
+
+        // An empty paste from the terminal (a Ctrl+V it kept for itself, an
+        // image-only clipboard) is the one case where the notice is true.
+        app.apply_input_action(InputAction::PasteText(String::new()), &mut clipboard);
+        app.apply_input_action(InputAction::PasteText(String::new()), &mut clipboard);
 
         let hints = hint_bodies(&app);
         assert_eq!(hints.len(), 1, "the notice is said once, not on every try");
@@ -578,6 +613,12 @@ mod apply_tests {
             !hints[0].contains("Alt+V"),
             "Alt+V reads the remote clipboard too; promising it would be a lie: {}",
             hints[0]
+        );
+        assert!(
+            app.toasts
+                .iter()
+                .any(|toast| toast.body == "no image"),
+            "the hint explains the SSH case, the error still says what failed"
         );
     }
 
