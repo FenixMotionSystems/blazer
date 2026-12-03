@@ -769,9 +769,9 @@ pub enum ClickAction {
     SelectModelEntry(usize),
     SelectSessionEntry(usize),
     /// A click on a `/help` row (visual index into the filtered list).
-    /// Answers exactly like Enter: launch the entry, or open its detail
-    /// when the entry only explains (diseno/2026-10-02-help-como-lanzador.md).
-    LaunchHelpEntry(usize),
+    /// Answers exactly like Enter: it opens the row's sheet, and runs nothing —
+    /// an order is run from there with `Ctrl+E`.
+    OpenHelpEntry(usize),
     // Sync modal (Target screen: pick a target row; Sessions screen: toggle
     // a diff row's checkbox; both screens also expose Push/Pull/Confirm as
     // real buttons per spec).

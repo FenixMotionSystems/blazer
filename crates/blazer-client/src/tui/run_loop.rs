@@ -796,17 +796,6 @@ pub(super) async fn handle_modal_enter(&mut self, key: crossterm::event::KeyEven
         if self.confirm_model_picker().await {
             return true;
         }
-        if matches!(self.modal.as_ref(), Some(AppModal::Help(_))) {
-            // The help as a launcher: Enter
-            // runs the highlighted command or
-            // mode; anything that only
-            // explains falls back to its
-            // detail (as before).
-            if !self.launch_selected_help_entry() {
-                self.open_help_detail();
-            }
-            return true;
-        }
         if self.confirm_effort_picker() {
             return true;
         }
@@ -1745,6 +1734,12 @@ where
                             if matches!(app.modal.as_ref(), Some(AppModal::Cost(_)))
                                 && app.handle_cost_modal_key(key)
                             {
+                                continue;
+                            }
+                            // The help answers Enter (read the sheet) and Ctrl+E
+                            // (run the order it describes) before the composer,
+                            // which would otherwise take Ctrl+E as its own.
+                            if app.handle_help_key(key) {
                                 continue;
                             }
                             let is_copy_shortcut = is_ctrl_c_key(&key);

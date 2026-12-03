@@ -1,33 +1,16 @@
 use super::*;
 use crate::tui::modals::{HelpCategory, HelpEntry, HelpModal};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use regex::RegexBuilder;
 
 /// The command a help entry launches, or `None` if it only explains.
 ///
-/// Only Comando and Modo entries are executable (diseno doc: shortcuts and
-/// concepts describe, they cannot run). The command is derived from what the
-/// entry IS, never from a translated string: `/mode` from the title key
-/// (`help-mode-plan-title` → `plan`, validated against `canonical_mode`),
-/// and the slash from the command's own title, which is an identifier in
-/// every locale.
-pub(super) fn help_entry_command(
-    entry: &HelpEntry,
-    resolve: impl Fn(&str) -> String,
-) -> Option<String> {
-    match entry.category {
-        HelpCategory::Comando => resolve(entry.title_key)
-            .split_whitespace()
-            .find(|token| token.starts_with('/'))
-            .map(|token| token.trim_end_matches(',').to_string()),
-        HelpCategory::Modo => {
-            let name = entry
-                .title_key
-                .strip_prefix("help-mode-")?
-                .strip_suffix("-title")?;
-            crate::tui::session_mode::canonical_mode(name).map(|m| format!("/mode {m}"))
-        }
-        _ => None,
-    }
+/// The order is a field of the entry, never a token fished out of a translated
+/// title: `/session take, /take` is two orders in one line, and reading the
+/// first slash found ran the wrong one. Only `Comando` and `Modo` entries carry
+/// a command at all (shortcuts and concepts describe, they cannot run).
+pub(super) fn help_entry_command(entry: &HelpEntry) -> Option<String> {
+    entry.command.map(str::to_string)
 }
 
 impl App {
@@ -135,10 +118,7 @@ impl App {
                 .filtered_indices
                 .get(m.selected)
                 .and_then(|&idx| m.all.get(idx))
-                .and_then(|entry| {
-                    let lang = self.lang.clone();
-                    help_entry_command(entry, |k| crate::tui::i18n::t_simple(&lang, k).to_string())
-                }),
+                .and_then(help_entry_command),
             _ => None,
         };
         let Some(command) = command else {
@@ -147,6 +127,35 @@ impl App {
         self.modal = None;
         self.execute_or_queue_command(command);
         true
+    }
+
+    /// The help modal's own keys, answered before the composer ever sees them.
+    ///
+    /// Two keys, one job each: Enter reads the sheet (the long description of
+    /// the highlighted order, and of nothing else), and `Ctrl+E` runs the order
+    /// the sheet describes. Running an order from the list of orders was one
+    /// keypress away from reading it, and the wrong row one arrow away from
+    /// that, which is how the `/take` row ended up launching `/session`.
+    ///
+    /// `false` = not the help modal, or a key it does not answer.
+    pub(super) fn handle_help_key(&mut self, key: KeyEvent) -> bool {
+        if !matches!(self.modal.as_ref(), Some(crate::tui::modals::AppModal::Help(_))) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Enter => {
+                self.open_help_detail();
+                true
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                // Nothing to run: read it instead of swallowing the key.
+                if !self.launch_selected_help_entry() {
+                    self.open_help_detail();
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn move_help_selection(&mut self, delta: isize) -> bool {
@@ -204,7 +213,20 @@ mod tests {
             title_key: title,
             summary_key: "s",
             detail_key: "d",
+            command: None,
         }
+    }
+
+    /// The real entry behind a title key, out of the real catalogue.
+    fn real(title_key: &'static str) -> HelpEntry {
+        crate::tui::modals::help_entries()
+            .into_iter()
+            .find(|e| e.title_key == title_key)
+            .unwrap_or_else(|| panic!("no help entry titled {title_key}"))
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
     }
 
     fn echo(k: &str) -> String {
@@ -373,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_command_row_launches_the_command() {
+    fn launching_a_command_row_lands_where_typing_it_does() {
         let mut app = App::default();
         open_help_on(&mut app, "help-cmd-status-title");
 
@@ -415,7 +437,7 @@ mod tests {
 
     #[test]
     fn the_detail_of_a_command_can_launch_it_too() {
-        // You pressed Tab to read what /status does — Enter runs it from
+        // You opened the sheet to read what /status does — Ctrl+E runs it from
         // there, no going back to the list first.
         let mut app = App::default();
         open_help_on(&mut app, "help-cmd-status-title");
@@ -429,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_command_row_launches_it() {
+    fn clicking_a_command_row_reads_it_instead_of_running_it() {
         use ratatui::layout::Rect;
 
         let mut app = App::default();
@@ -444,10 +466,11 @@ mod tests {
 
         app.handle_click(3, 1 + status_row);
 
-        assert!(matches!(
-            app.modal,
-            Some(crate::tui::modals::AppModal::Status(_))
-        ));
+        assert!(app.help_detail_open(), "a click reads the sheet");
+        assert!(
+            !matches!(app.modal, Some(crate::tui::modals::AppModal::Status(_))),
+            "a click must not run /status"
+        );
     }
 
     #[test]
@@ -466,10 +489,14 @@ mod tests {
 
         app.handle_click(3, 1);
 
-        assert!(matches!(
-            app.modal,
-            Some(crate::tui::modals::AppModal::Status(_))
-        ));
+        assert!(
+            app.help_detail_open(),
+            "the row under the cursor opens its sheet, whatever row that is"
+        );
+        assert!(
+            !matches!(app.modal, Some(crate::tui::modals::AppModal::Status(_))),
+            "a click must not run /status"
+        );
     }
 
     /// `/help` teaches the families: each one has an entry, its title names the
@@ -522,5 +549,190 @@ mod tests {
         app.handle_click(3, 1 + concept_row);
 
         assert!(app.help_detail_open(), "click answers the same as Enter");
+    }
+    /// The `/take` row ran `/session`.
+    ///
+    /// The order used to be guessed from the translated title — «/session take,
+    /// /take» — and the first slash token won. An entry now carries the order
+    /// it launches, and the title is only what you read.
+    #[test]
+    fn the_take_row_runs_take_and_not_the_first_slash_in_its_title() {
+        let take = real("help-cmd-take-title");
+
+        // What the old derivation did, on the title as it still reads today.
+        let title = crate::tui::i18n::t_simple(&es(), take.title_key).to_string();
+        let derived = title
+            .split_whitespace()
+            .find(|token| token.starts_with('/'))
+            .map(|token| token.trim_end_matches(',').to_string());
+        assert_eq!(
+            derived.as_deref(),
+            Some("/session"),
+            "the title still names the family first; that is the trap"
+        );
+
+        assert_eq!(
+            help_entry_command(&take).as_deref(),
+            Some("/take"),
+            "the /take row must run /take"
+        );
+    }
+
+    /// A row that only explains has no order, even when its title is written
+    /// with slashes in it.
+    #[test]
+    fn a_concept_whose_title_looks_like_an_order_has_none() {
+        let concept = real("help-concept-mode-vs-goal-title");
+        let title = crate::tui::i18n::t_simple(&es(), concept.title_key).to_string();
+        assert!(title.contains('/'), "the trap needs a slash in the title");
+        assert_eq!(help_entry_command(&concept), None);
+    }
+
+    /// Every order the table holds is in the help, and the command it runs is
+    /// one the table answers. The help is a launcher: a row that names an order
+    /// nobody handles, or an order with no row, is the drift this catches.
+    #[test]
+    fn every_order_has_a_row_and_every_row_names_a_real_order() {
+        use crate::tui::utils::COMMANDS;
+
+        let known: Vec<String> = COMMANDS
+            .iter()
+            .flat_map(|c| {
+                let mut names = vec![format!("/{}", c.name)];
+                if !c.short.is_empty() {
+                    names.push(format!("/{}", c.short));
+                }
+                names.extend(c.aliases.iter().map(|a| format!("/{a}")));
+                names
+            })
+            .collect();
+
+        let entries = crate::tui::modals::help_entries();
+        let mut launchable = Vec::new();
+        for entry in &entries {
+            let Some(command) = help_entry_command(entry) else {
+                continue;
+            };
+            launchable.push(command.clone());
+            let head = command
+                .split_whitespace()
+                .next()
+                .expect("a command with no token");
+            assert!(
+                known.iter().any(|k| k == head),
+                "{} names {head}, which the command table does not answer",
+                entry.title_key
+            );
+            if command.starts_with("/mode ") {
+                let mode = command.trim_start_matches("/mode ").trim();
+                assert!(
+                    crate::tui::session_mode::canonical_mode(mode).is_some(),
+                    "{} names /mode {mode}, which is not a mode",
+                    entry.title_key
+                );
+            }
+        }
+
+        for spec in COMMANDS {
+            let spelled = format!("/{}", spec.name);
+            assert!(
+                launchable
+                    .iter()
+                    .any(|c| c == &spelled || c.starts_with(&format!("{spelled} "))),
+                "{} has no row in the help",
+                spelled
+            );
+        }
+    }
+
+    /// `yolo` was a mode the picker offers and the help never mentioned.
+    #[test]
+    fn every_mode_the_picker_offers_is_in_the_help() {
+        let entries = crate::tui::modals::help_entries();
+        for mode in crate::tui::session_mode::PICKER_MODES {
+            let wanted = format!("/mode {mode}");
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| help_entry_command(e).as_deref() == Some(wanted.as_str())),
+                "no help row launches {wanted}"
+            );
+        }
+    }
+
+    /// Enter reads; `Ctrl+E` runs. Javiju's decision (03-12): the sheet first,
+    /// the order only when asked for by name.
+    #[test]
+    fn enter_on_a_command_row_reads_the_sheet_instead_of_running_it() {
+        let mut app = App::default();
+        open_help_on(&mut app, "help-cmd-status-title");
+
+        assert!(app.handle_help_key(KeyEvent::from(KeyCode::Enter)));
+
+        assert!(app.help_detail_open(), "Enter opens the sheet");
+        assert!(
+            !matches!(app.modal, Some(crate::tui::modals::AppModal::Status(_))),
+            "Enter must not run /status"
+        );
+    }
+
+    #[test]
+    fn ctrl_e_runs_the_highlighted_order() {
+        let mut app = App::default();
+        open_help_on(&mut app, "help-cmd-status-title");
+
+        assert!(app.handle_help_key(ctrl('e')));
+
+        assert!(
+            matches!(app.modal, Some(crate::tui::modals::AppModal::Status(_))),
+            "Ctrl+E runs the order the row names"
+        );
+    }
+
+    #[test]
+    fn ctrl_e_runs_it_from_the_sheet_too() {
+        let mut app = App::default();
+        open_help_on(&mut app, "help-cmd-status-title");
+        assert!(app.open_help_detail());
+
+        assert!(app.handle_help_key(ctrl('e')));
+
+        assert!(matches!(
+            app.modal,
+            Some(crate::tui::modals::AppModal::Status(_))
+        ));
+    }
+
+    #[test]
+    fn ctrl_e_on_a_row_that_only_explains_reads_it_instead() {
+        let mut app = App::default();
+        app.open_help_modal();
+        let Some(crate::tui::modals::AppModal::Help(m)) = app.modal.as_mut() else {
+            panic!("expected the help modal");
+        };
+        let concept = m
+            .all
+            .iter()
+            .position(|e| matches!(e.category, HelpCategory::Concepto))
+            .expect("the help has concept entries");
+        m.selected = concept;
+
+        assert!(app.handle_help_key(ctrl('e')));
+
+        assert!(app.help_detail_open(), "nothing to run: read it instead");
+    }
+
+    #[test]
+    fn the_help_keys_leave_everything_else_alone() {
+        let mut app = App::default();
+        app.open_help_modal();
+        assert!(!app.handle_help_key(KeyEvent::from(KeyCode::Char('a'))));
+        assert!(!app.handle_help_key(ctrl('z')));
+
+        app.modal = None;
+        assert!(
+            !app.handle_help_key(KeyEvent::from(KeyCode::Enter)),
+            "no help modal, no help keys"
+        );
     }
 }
