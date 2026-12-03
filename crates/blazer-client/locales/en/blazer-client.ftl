@@ -560,7 +560,6 @@ input-title-steer = Steer
 queue-empty = queue empty
 in-queue = In queue:
 queue-edit-hint = · Ctrl+T edit · Ctrl+Shift+T recover
-queue-waiting-elsewhere = waiting for its own chat
 images-title = Attachments
 esc-remove-last = Esc removes last
 commands-title = Commands

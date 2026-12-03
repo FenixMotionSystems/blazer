@@ -1178,9 +1178,9 @@ where
         }
 
         app.process_next_targeted_wake().await;
-        let queue_len_before = app.command_queue.len();
+        let queue_len_before = app.command_queue().len();
         app.process_next_queued_command().await;
-        if app.command_queue.len() != queue_len_before {
+        if app.command_queue().len() != queue_len_before {
             needs_redraw = true;
         }
         if app.poll_recap_inbox() {
@@ -1868,7 +1868,7 @@ where
                                 {
                                     // Always answer: a silent no-op on an empty
                                     // queue read as "the shortcut is broken".
-                                    if app.command_queue.is_empty() {
+                                    if app.command_queue().is_empty() {
                                         app.push_system_message(tr!(app, "queue-already-empty"));
                                     } else {
                                         let recovered = app.recover_queued_user_messages();
@@ -2207,7 +2207,7 @@ where
                                                 app.deny_input_cursor = 0;
                                                 app.deny_pending_tool().await;
                                                 if !reason.is_empty() {
-                                                    app.command_queue.push(
+                                                    app.command_queue().push(
                                                         QueuedCommand::UserMessage(
                                                             i18n::t(&app.lang, "tool-rejected", &[("reason", &reason)]).to_string(),
                                                         ),

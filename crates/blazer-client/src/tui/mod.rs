@@ -647,9 +647,6 @@ pub struct App {
     /// per turn.
     server_tool_modes_warmed_at: Option<Instant>,
 
-    // Shared command queue for deferred user messages and slash commands.
-    command_queue: CommandQueue,
-
     // Last usage reported by the backend/model for the completed response.
     last_response_tokens_used: usize,
     // Real token counts from the last LLM call (from API usage field).
@@ -1013,7 +1010,6 @@ impl Default for App {
             server_slot_queue_inbox: Default::default(),
             server_slot_queue_inflight: false,
             server_tool_modes_warmed_at: None,
-            command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,
             last_input_tokens: 0,
             last_output_tokens: 0,
@@ -1240,6 +1236,25 @@ impl App {
         self.active_session_id
             .as_deref()
             .and_then(|id| self.sessions.get_mut(id))
+    }
+
+    /// The orders and messages waiting for the session in front.
+    ///
+    /// The queue is the session's, not the app's: a message left waiting while
+    /// one agent works belongs to that agent, and it must not show up in
+    /// another panel's composer nor be handed to another agent ("si dejo
+    /// encolado algo, se viene conmigo", 03-12). Every caller reads the queue
+    /// of the session on screen through here, so nothing has to know which
+    /// panel it was typed in.
+    ///
+    /// `CommandQueue` is a handle over shared state, so the clone points at the
+    /// very same queue — that keeps every call site free of a borrow of the
+    /// whole `App` while it also touches the session. With no panel in front
+    /// there is nothing to wait for, and an empty queue is returned.
+    pub(crate) fn command_queue(&self) -> CommandQueue {
+        self.active_session()
+            .map(|session| session.command_queue.clone())
+            .unwrap_or_default()
     }
 
     /// The focused session's id **on disk** (`TuiSessionState.session.id`).
@@ -1644,13 +1659,12 @@ impl App {
         // were pasted beside it. Queuing the text alone sent the `[Image N]`
         // markers without the images (the same bug class `UserTurn` was added
         // for on the normal path).
-        self.command_queue.push_from(
+        self.command_queue().push(
             QueuedCommand::UserTurn {
                 text: steer_msg,
                 images,
             },
             CommandPriority::Interrupt,
-            self.active_session_id.as_deref(),
         );
     }
 
@@ -1887,15 +1901,14 @@ impl App {
         // idle, and that must not re-queue an auto-wake into a loop that only
         // the user's next keystroke could break.
         if self.active_input_should_wait() {
-            // The panel is remembered: the queue is shared by the whole app,
-            // and Alt+W can move the focus before this drains (2026-11-11).
-            self.command_queue.push_from(
+            // The panel's own queue: it is this session's message, and it waits
+            // here until this session's agent is free again.
+            self.command_queue().push(
                 QueuedCommand::UserTurn {
                     text: user_input,
                     images: pending_images,
                 },
                 CommandPriority::Normal,
-                self.active_session_id.as_deref(),
             );
             return;
         }
@@ -3278,7 +3291,7 @@ mod abandon_turn_tests {
 
         app.interrupt_and_queue_steer("nueva dirección".into(), Vec::new());
 
-        assert_eq!(app.command_queue.len(), 1);
+        assert_eq!(app.command_queue().len(), 1);
         assert!(
             !app.active_input_should_wait(),
             "queued but unsendable is the whole defect"
@@ -3379,7 +3392,7 @@ mod is_agent_busy_tests {
         let mut app = App::default();
         app.status = AppStatus::Generating;
         // Something already waiting at High priority must NOT come out before the steer.
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("earlier".into()),
             CommandPriority::High,
         );
@@ -3390,7 +3403,7 @@ mod is_agent_busy_tests {
         // even a High-priority item → it went in at Interrupt.
         assert_eq!(app.status, AppStatus::Ready);
         assert_eq!(
-            app.command_queue.pop(),
+            app.command_queue().pop(),
             Some(QueuedCommand::UserTurn {
                 text: "STEERED".into(),
                 images: vec![],
@@ -3408,7 +3421,7 @@ mod is_agent_busy_tests {
         let image = blazer_common::llm::ImageAttachment::from_path("/tmp/mira.png");
         app.interrupt_and_queue_steer("mira esto [Image 1]".into(), vec![image.clone()]);
         assert_eq!(
-            app.command_queue.pop(),
+            app.command_queue().pop(),
             Some(QueuedCommand::UserTurn {
                 text: "mira esto [Image 1]".into(),
                 images: vec![image],
@@ -3416,23 +3429,31 @@ mod is_agent_busy_tests {
         );
     }
 
-    /// Characterization: the global command queue stores only a command
-    /// payload. A wake queued while another session is focused carries no
-    /// target session id, so a later consumer must infer where it belongs.
+    /// The queue belongs to the session it was queued in: reading another
+    /// session's queue says nothing about it, and switching back finds it
+    /// waiting (03-12, the old app-wide queue that «se venía conmigo» is gone).
     #[test]
-    fn queued_command_is_not_session_addressed() {
-        let app = App::default();
-        let focused_session = app.active_session_id.clone();
+    fn the_queue_belongs_to_the_session_it_was_queued_in() {
+        let mut app = App::default();
+        let coordinator = app.active_session_id.clone().expect("a session");
+        let other = "otra-sesion".to_string();
+        app.sessions.insert(
+            other.clone(),
+            crate::tui::session_state::TuiSessionState::new(other.clone()),
+        );
         let queued = QueuedCommand::UserMessage("member completion wake".into());
 
-        app.command_queue
-            .push(queued.clone(), CommandPriority::Normal);
+        app.command_queue().push(queued.clone(), CommandPriority::Normal);
 
-        assert_eq!(app.command_queue.pop(), Some(queued));
+        app.active_session_id = Some(other.clone());
         assert!(
-            focused_session.is_some(),
-            "the app has a focused session, but the queued command did not retain it"
+            app.command_queue().is_empty(),
+            "looking at another session shows none of it"
         );
+        assert!(app.sessions[&coordinator].command_queue.len() == 1);
+
+        app.active_session_id = Some(coordinator.clone());
+        assert_eq!(app.command_queue().pop(), Some(queued));
     }
 }
 

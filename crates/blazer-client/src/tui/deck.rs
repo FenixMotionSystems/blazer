@@ -631,14 +631,19 @@ impl App {
                         i18n::t_simple(&self.lang, "session-read-only-send").to_string(),
                     );
                 }
-                // The same queue a typed message joins, with the panel it was
-                // meant for: it goes out when that panel is in front, exactly
-                // as a message typed there would.
-                self.command_queue.push_from(
-                    QueuedCommand::UserMessage(message),
-                    CommandPriority::Normal,
-                    Some(&session_id),
-                );
+                // The same queue a typed message joins — that session's own —
+                // as the person's words (`UserTurn`, no picture): it goes out
+                // when that panel is in front, exactly as a message typed there
+                // would, and it can be recalled from there with Ctrl+T.
+                if let Some(target) = self.sessions.get_mut(&session_id) {
+                    target.command_queue.push(
+                        QueuedCommand::UserTurn {
+                            text: message,
+                            images: Vec::new(),
+                        },
+                        CommandPriority::Normal,
+                    );
+                }
                 self.deck_note(&session_id, DeckNotice::Message);
                 DeckAnswer::ok()
             }

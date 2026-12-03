@@ -43,7 +43,7 @@ async fn enter_never_sends_new_as_text(app: &mut App, name: &str) {
 }
 
 fn assert_new_never_became_model_text(app: &App, name: &str) {
-    for command in app.command_queue.peek_up_to(64) {
+    for command in app.command_queue().peek_up_to(64) {
         let text = match command {
             QueuedCommand::UserTurn { text, .. } | QueuedCommand::UserMessage(text) => text,
             // A queued slash command is the ORDER waiting for its turn —

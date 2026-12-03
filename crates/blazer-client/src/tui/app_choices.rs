@@ -305,7 +305,7 @@ impl App {
                 let Some(value) = value else { return true };
                 // Its handler is async (and posts to the server in server mode),
                 // so the order the person would have typed is what gets run.
-                self.command_queue.push(
+                self.command_queue().push(
                     QueuedCommand::SlashCommand(format!("/toolmode {value}")),
                     CommandPriority::High,
                 );

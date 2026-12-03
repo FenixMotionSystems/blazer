@@ -3028,7 +3028,14 @@ impl App {
     /// as the ordinary user message they are, after whatever the agent had
     /// written so far.
     fn deliver_queued_reminder(&mut self, session_id: &str, id: &str, is_active: bool) {
-        let Some((text, images)) = self.command_queue.take_reminder(id) else {
+        // The queue is the session's: the reminder is looked up in the queue of
+        // the session the agent reported it from, never in whichever panel is
+        // in front (03-12).
+        let Some((text, images)) = self
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.command_queue.take_reminder(id))
+        else {
             return;
         };
         let follow_bottom = is_active && self.is_scrolled_to_bottom();

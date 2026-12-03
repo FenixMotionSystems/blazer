@@ -7,6 +7,7 @@ use blazer_common::ChatMessage;
 use blazer_core::protocol::HostMessage;
 
 use super::models::{PendingApproval, PendingUserQuestion, StreamingResponse, ToolStub};
+use blazer_core::command_queue::CommandQueue;
 
 /// All state that belongs to one running (or paused) agent session in the TUI.
 pub struct TuiSessionState {
@@ -104,6 +105,12 @@ pub struct TuiSessionState {
     /// the agent takes it at the next pause between calls and reports each
     /// delivery by id, which is when the TUI paints it in the chat.
     pub injection_box: std::sync::Arc<blazer_core::injection_box::InjectionBox>,
+    /// The orders and messages waiting for THIS session's agent, in delivery
+    /// order. The queue is the session's, not the app's: a message left while
+    /// one agent works is that agent's, and it must not show up in another
+    /// panel's composer nor be handed to another agent ("si dejo encolado algo,
+    /// se viene conmigo", 03-12).
+    pub command_queue: CommandQueue,
     pub is_agent_running: bool,
     pub suppress_next_empty_stream_warning: bool,
 
@@ -206,6 +213,7 @@ impl TuiSessionState {
             session_approved: HashSet::new(),
             pending_images: vec![],
             injection_box: std::sync::Arc::new(blazer_core::injection_box::InjectionBox::default()),
+            command_queue: CommandQueue::new(),
             is_agent_running: false,
             suppress_next_empty_stream_warning: false,
             is_subagent: false,
