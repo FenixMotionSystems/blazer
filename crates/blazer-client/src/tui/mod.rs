@@ -2289,17 +2289,7 @@ impl App {
             // provider "unknown" (9 rows 2026-10-21, unpriced and ungroupable)
             // — while the server-side state it already holds names the active
             // provider exactly.
-            .provider_id_opt(if connection_mode == "server" {
-                self.server_backend_state
-                    .as_ref()
-                    .map(|state| state.active_provider_id.clone())
-                    .filter(|id| !id.trim().is_empty())
-            } else {
-                self.connection_snapshot
-                    .provider
-                    .clone()
-                    .filter(|id| !id.trim().is_empty())
-            })
+            .provider_id_opt(self.turn_provider_id())
             .provider_catalog(if connection_mode == "server" {
                 // The server's providers, each as a relay client that names
                 // its own provider_id. A child pinned to another provider can
