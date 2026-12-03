@@ -14,7 +14,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::paste::Clipboard;
+use super::paste::{paste_shortcut, Clipboard, PasteShortcut};
 
 /// What a key means to Blazer, once the terminal's shape is set aside.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,17 +69,16 @@ pub(super) fn translate_key(key: KeyEvent) -> InputAction {
         // Ctrl+J is 0x0A, which raw mode keeps for us: the one line break
         // every terminal can send, protocol or not.
         KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => InputAction::Newline,
-        // Ctrl+V, Ctrl+Shift+V and Ctrl+Alt+V are the paste shortcut in the
-        // terminals that forward it. Windows Terminal, VS Code and Warp keep
-        // it for their own paste; those never get here and send a paste event.
-        KeyCode::Char('v' | 'V') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            InputAction::PasteClipboard
-        }
-        // Alt+V is ESC v in every terminal, so the image shortcut always
-        // arrives even where Ctrl+V cannot.
-        KeyCode::Char('v' | 'V') if key.modifiers.contains(KeyModifiers::ALT) => {
-            InputAction::PasteImage
-        }
+        // The paste chords keep one table, lot 58's `paste_shortcut`: Ctrl
+        // anywhere is text (Ctrl+V, Ctrl+Shift+V, Ctrl+Alt+V — the last two
+        // are what the terminals that keep Ctrl+V leave us), Alt without
+        // Ctrl is the image alone. Windows Terminal, VS Code and Warp keep
+        // Ctrl+V for their own paste; those never get here.
+        KeyCode::Char('v' | 'V') => match paste_shortcut(key.modifiers) {
+            Some(PasteShortcut::Text) => InputAction::PasteClipboard,
+            Some(PasteShortcut::Image) => InputAction::PasteImage,
+            None => InputAction::Key(key),
+        },
         _ => InputAction::Key(key),
     }
 }
