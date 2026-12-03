@@ -1682,7 +1682,7 @@ help-key-ctrl-y-detail = Reapplies the edit that Ctrl+Z just undid in the input.
 
 help-key-ctrl-v-title = Ctrl+V
 help-key-ctrl-v-summary = Paste: text wins; with no text, the clipboard image.
-help-key-ctrl-v-detail = With text on the clipboard, pastes it at the cursor. If the text is one or more image paths that exist (quoted or not, one per line), it attaches them instead of typing them. With no text, it attaches the clipboard image. Note: Windows Terminal and VS Code's terminal keep Ctrl+V for themselves; paste the image with Ctrl+Alt+V (or Alt+V) there. In the provider picker it also pastes into the key field and into the custom provider form.
+help-key-ctrl-v-detail = With text on the clipboard, pastes it at the cursor: in the composer and in the text field of any open modal (the selectors' filters, the forms, the provider key, a session title). Ctrl+Shift+V pastes the same: it is the paste chord of nearly every Linux terminal. If the text is one or more image paths that exist (quoted or not, one per line), it attaches them instead of typing them. With no text, it attaches the clipboard image. Note: Windows Terminal and VS Code's terminal keep Ctrl+V for themselves; there Ctrl+Shift+V arrives as the terminal's own paste, and Ctrl+Alt+V or Alt+V work too (the last one, the image).
 
 help-key-alt-v-title = Alt+V
 help-key-alt-v-summary = Attach the clipboard image, without depending on Ctrl+V.

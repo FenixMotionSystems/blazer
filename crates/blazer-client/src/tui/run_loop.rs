@@ -1806,36 +1806,41 @@ where
                                         }
                                     }
                                 }
-                                (KeyCode::Char('v'), modifiers)
-                                    if modifiers.contains(KeyModifiers::CONTROL)
-                                        && !modifiers.contains(KeyModifiers::SHIFT) =>
-                                {
-                                    // The terminal may keep this chord for itself
-                                    // (Windows Terminal, VS Code): Alt+V below is
-                                    // the one that always arrives.
-                                    let text = try_paste_from_clipboard().unwrap_or_default();
-                                    app.paste_text_key(&text);
-                                }
                                 (KeyCode::Char('v' | 'V'), modifiers)
-                                    if modifiers.contains(KeyModifiers::ALT) =>
+                                    if crate::tui::paste::paste_shortcut(modifiers).is_some() =>
                                 {
-                                    // Alt+V: attach the clipboard's image even
-                                    // when the clipboard also holds text, and
-                                    // even when the terminal never sent a paste.
-                                    let mut clipboard = crate::tui::paste::SystemClipboard;
-                                    if app.modal.is_none() {
-                                        if let Err(error) =
-                                            app.paste_clipboard_image(&mut clipboard)
-                                        {
-                                            app.toasts.push(
-                                                crate::tui::toast::ToastKind::Warning,
-                                                "Blazer",
-                                                error,
-                                            );
-                                            needs_redraw = true;
-                                        } else {
-                                            needs_redraw = true;
+                                    match crate::tui::paste::paste_shortcut(modifiers) {
+                                        // Ctrl+V, Ctrl+Shift+V and Ctrl+Alt+V. The
+                                        // terminal may keep the first for itself
+                                        // (Windows Terminal, VS Code), which is
+                                        // what the other two are for.
+                                        Some(crate::tui::paste::PasteShortcut::Text) => {
+                                            let text =
+                                                try_paste_from_clipboard().unwrap_or_default();
+                                            app.paste_text_key(&text);
                                         }
+                                        // Alt+V: attach the clipboard's image even
+                                        // when the clipboard also holds text, and
+                                        // even when the terminal never sent a paste.
+                                        Some(crate::tui::paste::PasteShortcut::Image) => {
+                                            let mut clipboard =
+                                                crate::tui::paste::SystemClipboard;
+                                            if app.modal.is_none() {
+                                                if let Err(error) =
+                                                    app.paste_clipboard_image(&mut clipboard)
+                                                {
+                                                    app.toasts.push(
+                                                        crate::tui::toast::ToastKind::Warning,
+                                                        "Blazer",
+                                                        error,
+                                                    );
+                                                    needs_redraw = true;
+                                                } else {
+                                                    needs_redraw = true;
+                                                }
+                                            }
+                                        }
+                                        None => {}
                                     }
                                 }
                                 (KeyCode::Char('z'), modifiers)

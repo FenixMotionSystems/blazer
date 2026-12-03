@@ -1681,7 +1681,7 @@ help-key-ctrl-y-detail = Vuelve a aplicar la edición que Ctrl+Z acaba de deshac
 
 help-key-ctrl-v-title = Ctrl+V
 help-key-ctrl-v-summary = Pegar: el texto manda; sin texto, la imagen del portapapeles.
-help-key-ctrl-v-detail = Con texto en el portapapeles, lo pega en la posición del cursor. Si el texto es una o varias rutas de imágenes que existen (con o sin comillas, una por línea), las adjunta en vez de escribirlas. Sin texto, adjunta la imagen del portapapeles. Ojo: Windows Terminal y la terminal de VS Code se quedan Ctrl+V; ahí pega la imagen con Ctrl+Alt+V (o Alt+V). En el selector de providers pega también en el campo de la clave y en el formulario de proveedor personalizado.
+help-key-ctrl-v-detail = Con texto en el portapapeles, lo pega en la posición del cursor: en el compositor y en el campo de texto de cualquier modal abierto (los filtros de los selectores, los formularios, la clave del proveedor, el título de una sesión). Ctrl+Shift+V pega lo mismo: es el atajo de pegado de casi todas las terminales de Linux. Si el texto es una o varias rutas de imágenes que existen (con o sin comillas, una por línea), las adjunta en vez de escribirlas. Sin texto, adjunta la imagen del portapapeles. Ojo: Windows Terminal y la terminal de VS Code se quedan Ctrl+V para ellas; ahí llega Ctrl+Shift+V con el pegado de la terminal, y Ctrl+Alt+V o Alt+V también (el último, la imagen).
 
 help-key-alt-v-title = Alt+V
 help-key-alt-v-summary = Adjuntar la imagen del portapapeles, sin depender de Ctrl+V.
