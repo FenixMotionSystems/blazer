@@ -782,15 +782,26 @@ fn migrate_sessions_base_dir(
     Ok(migrated)
 }
 
+/// One-shot completion on the pair the CALLER names.
+///
+/// The server is a relay: an auxiliary call (a title, a session's metadata) that
+/// names nothing is answered by whatever provider is active here, which is only
+/// what some other session touched last. On 03-12 that is how a session whose
+/// bar said `gpt-6.2-sol` was titled by the local model.
 async fn complete_with_backend(
     state: Arc<AppState>,
     system: String,
     prompt: String,
     max_tokens: u32,
     temperature: f32,
+    provider: Option<&str>,
+    model: Option<&str>,
 ) -> Result<String> {
-    let active = state.backend.active_provider_handle().await?;
-    complete_with_handle(active, system, prompt, max_tokens, temperature).await
+    let handle = state
+        .backend
+        .provider_handle_for_request(provider, model)
+        .await?;
+    complete_with_handle(handle, system, prompt, max_tokens, temperature).await
 }
 
 pub(crate) async fn complete_with_handle(
@@ -1195,10 +1206,21 @@ async fn ensure_session_metadata(
         return Ok(());
     }
 
+    // The pair this session runs on — its own record, recovered from the
+    // transcript when an old one never wrote it (see
+    // `blazer_core::session::session_model_pair_from_entries`). Never the
+    // server's active provider: that is only the last one anyone used.
+    let pair = blazer_core::load_session_model_pair_in_dir(&dir, &session_id);
+
     // Preferred path: the dedicated title route (separate, parallel endpoint).
-    let mut title = generate_title(state.clone(), representative_user, None, None)
-        .await
-        .map(|generated| generated.title);
+    let mut title = generate_title(
+        state.clone(),
+        representative_user,
+        pair.provider_id.as_deref(),
+        pair.model.as_deref(),
+    )
+    .await
+    .map(|generated| generated.title);
     // The title model emits no summary; use a heuristic preview on the happy path.
     let mut preview = title.as_ref().map(|_| truncate_inline(last_assistant, 90));
 
@@ -1211,7 +1233,16 @@ async fn ensure_session_metadata(
             truncate_inline(representative_user, 500),
             truncate_inline(last_assistant, 700),
         );
-        let raw = complete_with_backend(state.clone(), system, prompt, 512, 0.2).await?;
+        let raw = complete_with_backend(
+            state.clone(),
+            system,
+            prompt,
+            512,
+            0.2,
+            pair.provider_id.as_deref(),
+            pair.model.as_deref(),
+        )
+        .await?;
         title = Some(
             extract_meta_tag(&raw, "TITLE")
                 .or_else(|| extract_labeled_line(&raw, "title"))

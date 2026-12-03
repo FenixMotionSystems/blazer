@@ -1,5 +1,5 @@
 use super::app_session_meta::{title_model_choice, TitleModel};
-use super::task_models::{title_request_body, TaskSlot};
+use super::task_models::{name_the_pair, title_request_body, TaskSlot};
 use super::*;
 
 /// Title-generation prompt for direct mode — the server-side route has its own
@@ -53,6 +53,7 @@ impl App {
         system: String,
         prompt: String,
         max_tokens: u32,
+        requested_provider: Option<String>,
         requested_model: Option<String>,
         session_id: Option<String>,
     ) -> std::result::Result<String, String> {
@@ -62,6 +63,7 @@ impl App {
             system,
             prompt,
             max_tokens,
+            requested_provider,
             requested_model,
             session_id,
         )
@@ -79,6 +81,7 @@ impl App {
         system: String,
         prompt: String,
         max_tokens: u32,
+        requested_provider: Option<String>,
         requested_model: Option<String>,
         session_id: Option<String>,
     ) -> std::result::Result<String, String> {
@@ -98,11 +101,15 @@ impl App {
                     "maxTokens": max_tokens,
                     "temperature": 0.2,
                 });
-                // Only the metadata call names a model — compaction passes
-                // `None` and stays on the server's active route (spec §8).
-                if let Some(model) = requested_model {
-                    body["model"] = serde_json::Value::String(model);
-                }
+                // The pair this call belongs to. It used to be the model alone,
+                // and a model the server could not place ended on whichever
+                // provider was active there — the one a sibling session left
+                // behind. See `name_the_pair`.
+                name_the_pair(
+                    &mut body,
+                    requested_provider.as_deref(),
+                    requested_model.as_deref(),
+                );
                 // A one-shot never resumes, so it must not take a conversation's
                 // llama-server slot: it goes to the aux one, or nowhere.
                 body["blazerCallKind"] = serde_json::Value::String("aux".into());
@@ -183,6 +190,8 @@ impl App {
         connection: &BlazerClientTomlConnection,
         message: String,
         session_id: Option<String>,
+        session_provider: Option<String>,
+        session_model: Option<String>,
     ) -> std::result::Result<String, String> {
         let binding = Self::task_binding(connection, TaskSlot::Title);
         match Self::resolved_connection_mode_for(connection).as_str() {
@@ -193,6 +202,14 @@ impl App {
                     .build()
                     .map_err(|error| error.to_string())?;
                 let mut body = title_request_body(&message, binding.as_ref());
+                // A Title slot names its own pair; with no slot the session's
+                // pair names it, because the server is a relay and a request
+                // that names neither is answered by whatever is active there.
+                name_the_pair(
+                    &mut body,
+                    session_provider.as_deref(),
+                    session_model.as_deref(),
+                );
                 // Titles are the stray requests that flattened a 43k cache on
                 // 27-11: they are loose work and say so.
                 body["blazerCallKind"] = serde_json::Value::String("aux".into());

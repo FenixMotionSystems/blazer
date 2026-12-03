@@ -131,6 +131,14 @@ pub fn resolve_task_binding(
             ip: server_url.to_string(),
             auth: server_auth.map(str::to_string),
             model: model.to_string(),
+            // The pair travels whole: a bare model is not a route, and the
+            // server no longer guesses one.
+            provider: pref
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
         });
     }
 
@@ -150,15 +158,46 @@ pub fn resolve_task_binding(
     })
 }
 
-/// The JSON body for `POST /api/backend/title`. The `model` key is omitted
-/// entirely when nothing was chosen — a server predating this feature ignores
-/// unknown keys, but omitting is still the honest wire shape for "no opinion".
+/// The JSON body for `POST /api/backend/title`. A key is omitted entirely when
+/// nothing was chosen — a server predating this feature ignores unknown keys,
+/// but omitting is still the honest wire shape for "no opinion".
 pub fn title_request_body(message: &str, binding: Option<&WorkloadBinding>) -> serde_json::Value {
     let mut body = serde_json::json!({ "message": message });
-    if let Some(model) = binding.map(WorkloadBinding::model) {
-        body["model"] = serde_json::Value::String(model.to_string());
+    if let Some(binding) = binding {
+        if let Some(model) = Some(binding.model()).filter(|model| !model.is_empty()) {
+            body["model"] = serde_json::Value::String(model.to_string());
+        }
+        if let Some(provider) = binding.provider().filter(|p| !p.trim().is_empty()) {
+            body["providerId"] = serde_json::Value::String(provider.to_string());
+        }
     }
     body
+}
+
+/// Put the caller's pair on a request body, without overruling a pair the body
+/// already carries.
+///
+/// The session's own `(provider, model)` is the default for every background
+/// call — a title, the session's metadata — because the server is a relay: a
+/// request that names neither is answered by whatever provider is ACTIVE there,
+/// which is the one a sibling session left behind (03-12: a recap and the first
+/// turn after reopening went to Inkling while the bar said `gpt-6.2-sol`). A
+/// slot the person configured for that task keeps its own pair.
+pub fn name_the_pair(
+    body: &mut serde_json::Value,
+    provider: Option<&str>,
+    model: Option<&str>,
+) {
+    if let Some(provider) = provider.map(str::trim).filter(|p| !p.is_empty()) {
+        if body.get("providerId").is_none() {
+            body["providerId"] = serde_json::Value::String(provider.to_string());
+        }
+    }
+    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        if body.get("model").is_none() {
+            body["model"] = serde_json::Value::String(model.to_string());
+        }
+    }
 }
 
 /// Whether `model` can see, model-level data winning over the provider-wide
@@ -524,6 +563,7 @@ mod tests {
                 ip: "http://server:8181".into(),
                 auth: Some("tok".into()),
                 model: "qwen3.6-4b".into(),
+                provider: Some("local".into()),
             }
         );
     }
@@ -746,12 +786,43 @@ mod tests {
                 ip: "http://server:8181".into(),
                 auth: None,
                 model: "qwen3.6-4b".into(),
+                provider: Some("local".into()),
             }),
         );
         assert_eq!(
             chosen,
-            serde_json::json!({ "message": "hola", "model": "qwen3.6-4b" })
+            serde_json::json!({
+                "message": "hola",
+                "model": "qwen3.6-4b",
+                // A slot that names a model names who serves it: with eleven
+                // providers announcing the same model, a bare model is how the
+                // request ended up on the server's active provider.
+                "providerId": "local"
+            })
         );
+    }
+
+    /// A background call names the session's pair; a slot that named its own
+    /// pair keeps it. This is what the server needs to stop answering with its
+    /// active provider (03-12: titles and metadata written by Inkling for a
+    /// session whose bar said `gpt-6.2-sol`).
+    #[test]
+    fn a_background_call_names_the_pair_and_never_overrules_one() {
+        let mut body = serde_json::json!({ "system": "s", "prompt": "p" });
+        name_the_pair(&mut body, Some("chatgpt"), Some("gpt-6.2-sol"));
+        assert_eq!(body["providerId"], "chatgpt");
+        assert_eq!(body["model"], "gpt-6.2-sol");
+
+        let mut chosen = serde_json::json!({ "model": "qwen3.6-4b", "providerId": "local" });
+        name_the_pair(&mut chosen, Some("chatgpt"), Some("gpt-6.2-sol"));
+        assert_eq!(chosen["providerId"], "local");
+        assert_eq!(chosen["model"], "qwen3.6-4b");
+
+        // Nothing to say, nothing added — an old server ignores unknown keys,
+        // but an empty pair must not be invented either.
+        let mut empty = serde_json::json!({ "system": "s" });
+        name_the_pair(&mut empty, None, Some("  "));
+        assert_eq!(empty, serde_json::json!({ "system": "s" }));
     }
 
     fn server_fixture() -> Vec<(String, Vec<String>, Vec<String>)> {
