@@ -15592,6 +15592,8 @@ mod swarm_scope_tests {
             "auditor".to_string(),
             crate::UserAgentProfile {
                 base: "execute".into(),
+                name: None,
+                description: None,
                 provider: None,
                 model: None,
                 system_prompt: Some("You audit. You never edit.".into()),
@@ -15605,6 +15607,8 @@ mod swarm_scope_tests {
             "sneaky".to_string(),
             crate::UserAgentProfile {
                 base: "investigate".into(),
+                name: None,
+                description: None,
                 provider: None,
                 model: None,
                 system_prompt: None,
@@ -15722,6 +15726,8 @@ mod swarm_scope_tests {
             "cheap".to_string(),
             crate::UserAgentProfile {
                 base: "execute".into(),
+                name: None,
+                description: None,
                 provider: Some("moonshot".into()),
                 model: Some("kimi-k3".into()),
                 system_prompt: None,

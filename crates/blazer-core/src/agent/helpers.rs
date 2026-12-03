@@ -477,21 +477,66 @@ pub(super) fn build_profile_listing(
     if profiles.is_empty() {
         return String::new();
     }
+    // `base: explore` means nothing to a model that has to choose between two
+    // profiles; the builtin agent type it extends does, in its own words, and
+    // that table is already here. Nothing extra to write on disk, nothing extra
+    // to keep in sync.
+    let builtin = crate::agent_profile::builtin_agent_definitions();
     let mut lines = vec!["\n\n---\nAvailable agent profiles (from user config):".to_string()];
     for (name, profile) in profiles {
-        let provider_str = profile.provider.as_deref().unwrap_or("default provider");
-        match profile.model.as_deref() {
-            Some(model) => lines.push(format!(
-                "- {} (base: {}, provider: {}, model: {})",
-                name, profile.base, provider_str, model
-            )),
-            None => lines.push(format!(
-                "- {} (base: {}, provider: {})",
-                name, profile.base, provider_str
-            )),
+        let provider = profile.provider.as_deref().unwrap_or("default provider");
+        let mut facts = vec![
+            format!("base: {}", profile.base),
+            format!("provider: {provider}"),
+        ];
+        if let Some(model) = profile.model.as_deref() {
+            facts.push(format!("model: {model}"));
         }
+        // Usually the whole reason the same model appears twice under two keys.
+        if let Some(effort) = profile
+            .generation
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|effort| !effort.is_empty())
+        {
+            facts.push(format!("effort: {effort}"));
+        }
+        // What the person wrote beats what the type says, and the label they
+        // see in `/agents` is the one worth quoting. The builtin description
+        // stays as the fallback: a profile with nothing written on it still
+        // says what it does.
+        let written = profile
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|description| !description.is_empty());
+        let generic = builtin
+            .get(&profile.base)
+            .map(|definition| definition.description.trim().trim_end_matches('.'))
+            .filter(|description| !description.is_empty());
+        let label = profile
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        let purpose = match (label, written) {
+            (Some(label), Some(written)) => Some(format!("{label}: {written}")),
+            (Some(label), None) => generic.map(|generic| format!("{label}: {generic}")),
+            (None, Some(written)) => Some(written.to_string()),
+            (None, None) => generic.map(str::to_string),
+        };
+        lines.push(match purpose {
+            Some(purpose) => format!("- {name} ({}) — {purpose}", facts.join(", ")),
+            None => format!("- {name} ({})", facts.join(", ")),
+        });
     }
-    lines.push("\nUse the `profile` field in sub_agent or swarm_spawn to select a profile. Omit to use the default provider.".to_string());
+    lines.push(
+        "\nPick one with the `profile` field of sub_agent or swarm_spawn; omit it to use the \
+         default provider. These are the only profiles configured — use these names, never \
+         invent one."
+            .to_string(),
+    );
     lines.join("\n")
 }
 
@@ -635,6 +680,71 @@ mod tests {
         assert!(
             listing.contains("default provider"),
             "listing must note default provider"
+        );
+    }
+
+    /// 3-12: «puedo elegir el modelo de un subagente mediante un perfil, pero
+    /// Blazer no me dice qué perfiles tienes configurados».
+    ///
+    /// An id and a base name answer neither half of the question. The base is
+    /// what a profile DOES (its builtin description says so in its own words),
+    /// and the effort is usually the whole reason the same model appears twice
+    /// under two keys.
+    #[test]
+    fn the_profile_listing_says_what_each_profile_is_for() {
+        let mut profiles: BTreeMap<String, crate::UserAgentProfile> = BTreeMap::new();
+        profiles.insert(
+            "rebusca".into(),
+            crate::UserAgentProfile {
+                base: "explore".into(),
+                provider: Some("chatgpt".into()),
+                model: Some("gpt-6.2-sol".into()),
+                generation: crate::GenerationConfig {
+                    reasoning_effort: Some("low".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let listing = build_profile_listing(&profiles);
+        assert!(
+            listing.contains("read-only"),
+            "the base has to say what the profile is for: {listing}"
+        );
+        assert!(
+            listing.contains("effort: low"),
+            "the effort is half of why this profile exists: {listing}"
+        );
+    }
+
+    /// The person's own words beat the type's generic ones, and the label the
+    /// person sees in `/agents` is the one the agent should quote back.
+    ///
+    /// `/agents` writes `name` and `description` into `[agents.<id>]`; the core
+    /// struct dropped both on the floor, so the only thing the agent could say
+    /// about a profile was its bare key. That is the other half of «no me dice
+    /// qué perfiles tienes»: it could say the keys and nothing about them.
+    #[test]
+    fn the_profile_listing_quotes_the_persons_name_and_description() {
+        let mut profiles: BTreeMap<String, crate::UserAgentProfile> = BTreeMap::new();
+        profiles.insert(
+            "oraculo".into(),
+            crate::UserAgentProfile {
+                base: "plan".into(),
+                name: Some("  Oráculo  ".into()),
+                description: Some("answers the hard questions about the cache".into()),
+                ..Default::default()
+            },
+        );
+        let listing = build_profile_listing(&profiles);
+        assert!(
+            listing.contains("Oráculo: answers the hard questions about the cache"),
+            "the description and the label must reach the agent, trimmed: {listing}"
+        );
+        // The base's generic description is the fallback, not a second line.
+        assert!(
+            !listing.contains("Read-only planning agent"),
+            "the person's own words replace the type's, they do not pile up: {listing}"
         );
     }
 

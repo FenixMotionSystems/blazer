@@ -956,6 +956,43 @@ impl App {
     }
 }
 
+#[cfg(test)]
+mod profile_label_tests {
+    use super::*;
+
+    /// The profile editor has always written `name` and `description` into
+    /// `[agents.<id>]`; the core struct dropped both, so the listing the agent
+    /// reads could only show a bare key. 3-12: «Blazer no me dice qué perfiles
+    /// tienes».
+    #[test]
+    fn a_profiles_name_and_description_survive_the_read() {
+        let home = crate::tui::test_env::HomeGuard::new();
+        let blazer = home.path().join(".blazer");
+        std::fs::create_dir_all(&blazer).unwrap();
+        let client = blazer.join("client.toml");
+        std::fs::write(&client, "[connection]\nmode = \"direct\"\n").unwrap();
+        let saved = blazer.join("config.toml");
+        std::fs::write(
+            &saved,
+            "[agents.oraculo]\nbase = \"plan\"\nname = \"Oráculo\"\n\
+             description = \"answers the hard questions about the cache\"\n",
+        )
+        .unwrap();
+
+        let generation = App::generation_config_with_profiles(Some(&client), &saved);
+        let profile = generation
+            .profiles
+            .get("oraculo")
+            .expect("the saved profile is read");
+
+        assert_eq!(profile.name.as_deref(), Some("Oráculo"));
+        assert_eq!(
+            profile.description.as_deref(),
+            Some("answers the hard questions about the cache")
+        );
+    }
+}
+
 /// The wire format a config's `api_format` names.
 ///
 /// Pure so it can be tested without a `client.toml` on disk: the resolver that

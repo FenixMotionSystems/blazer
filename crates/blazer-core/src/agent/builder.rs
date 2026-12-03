@@ -1737,6 +1737,44 @@ mod tests {
         );
     }
 
+    /// The listing is only worth writing if the coordinator's own prompt
+    /// carries it: `/agents` and the config file are the person's side, this is
+    /// the agent's. Before this test nobody checked the seam at all.
+    #[test]
+    fn the_coordinators_prompt_lists_the_profiles_with_what_they_are_for() {
+        let store = tempfile::TempDir::new().unwrap();
+        let mut generation = UserAgentGenerationConfig::default();
+        generation.profiles.insert(
+            "oraculo".into(),
+            crate::UserAgentProfile {
+                base: "plan".into(),
+                name: Some("Oráculo".into()),
+                description: Some("answers the hard questions about the cache".into()),
+                provider: Some("chatgpt".into()),
+                ..Default::default()
+            },
+        );
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store.path().to_path_buf())
+            .session_id("profile-listing".into())
+            .user_generation(generation)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let prompt = agent.combined_system_prompt();
+        assert!(
+            prompt.contains(
+                "- oraculo (base: plan, provider: chatgpt) — Oráculo: answers the hard \
+                 questions about the cache"
+            ),
+            "the coordinator must be able to name the profile and say what it is for: {prompt}"
+        );
+    }
+
     #[test]
     fn a_session_keeps_the_skills_listing_it_started_with() {
         let dir = tempfile::TempDir::new().unwrap();

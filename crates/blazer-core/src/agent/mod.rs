@@ -12892,10 +12892,7 @@ mod child_provider_tests {
             base: "execute".into(),
             provider: provider.map(str::to_string),
             model: model.map(str::to_string),
-            system_prompt: None,
-            max_iterations: None,
-            permission_mode: None,
-            generation: Default::default(),
+            ..Default::default()
         }
     }
 
