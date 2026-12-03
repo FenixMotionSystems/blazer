@@ -465,7 +465,9 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
         &[
             ("↑↓", "nivel"),
             ("←→", "cambiar"),
-            ("Enter", "modelo/esfuerzo"),
+            // Tab changes the column as well, and the box the «+» opens has
+            // keys of its own — neither was written down (2026-12-03).
+            ("Enter/Tab", "modelo/esfuerzo"),
             ("escribir", "otro modelo"),
             ("+", "añadir de fal"),
             ("⌫", "por defecto"),
@@ -590,8 +592,9 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
             i18n::t(&app.lang, "generation-add-downloading", &[("id", id)]).to_string()
         }
         (Some(id), false) => format!(
-            "{} {id}▏",
-            i18n::t_simple(&app.lang, "generation-add-prompt")
+            "{} {id}▏  {}",
+            i18n::t_simple(&app.lang, "generation-add-prompt"),
+            i18n::t_simple(&app.lang, "generation-add-keys")
         ),
         (None, _) => i18n::t_simple(&app.lang, "generation-add-hint").to_string(),
     };
@@ -648,6 +651,44 @@ mod tests {
             price: None,
             price_by_quality: Default::default(),
         }
+    }
+
+    fn screen_of(app: &mut App, width: u16, height: u16) -> String {
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| render_generation_tiers_modal(f, app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    // Tab changes the column as well as Enter, and the box the «+» opens has
+    // keys of its own (Enter imports the id, Esc closes the box). Neither was
+    // written down anywhere (2026-12-03).
+    #[test]
+    fn the_legend_names_tab_and_the_keys_of_the_add_box() {
+        let mut app = App::default();
+        app.open_generation_tiers_modal();
+        let screen = screen_of(&mut app, 150, 44);
+        assert!(
+            screen.contains("Enter/Tab") && screen.contains("modelo/esfuerzo"),
+            "the legend says Enter and Tab do the same:\n{screen}"
+        );
+
+        app.generation_tiers_type_char('+');
+        app.generation_tiers_type_char('f');
+        let screen = screen_of(&mut app, 150, 44);
+        assert!(
+            screen.contains("[Enter] importar") && screen.contains("[Esc] cancelar"),
+            "the fal id box says what Enter and Esc do there:\n{screen}"
+        );
     }
 
     // `+` opens the box; everything after it is the fal id, not the tier's

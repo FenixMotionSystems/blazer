@@ -296,6 +296,12 @@ pub struct LaunchSpec {
     /// `direct` or `server`, already validated. `None` follows the `mode` in
     /// `client.toml`.
     pub connection: Option<String>,
+    /// How hard the model thinks, normalized to one of
+    /// [`AGENT_EFFORT_LEVELS`] or to the words that ask for nothing (`auto`,
+    /// `default`). `None` is «nobody said»: the profile, then the connection,
+    /// decide. Kept as written — `Some("auto")` is an instruction that beats a
+    /// profile — so [`effective_effort`] can tell it from silence.
+    pub effort: Option<String>,
     pub name: Option<String>,
     pub max_cost: Option<f64>,
     pub max_steps: Option<usize>,
@@ -308,6 +314,80 @@ pub struct LaunchSpec {
     pub coauthor: bool,
 }
 
+/// The reasoning-effort levels an agent can be launched with: the vocabulary
+/// `/effort` takes (`GENERIC_EFFORT_LEVELS` in the TUI), so the MCP, the TUI
+/// and the host cannot drift into different names for the same rung.
+pub const AGENT_EFFORT_LEVELS: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Whether this level is an instruction to send nothing and let the provider's
+/// own default stand: the words `/effort` clears itself with, and nothing at
+/// all. Every other word — including a llama.cpp template's own rungs — is a
+/// level someone down the line understands.
+fn effort_sends_nothing(value: &str) -> bool {
+    matches!(
+        value.trim().to_lowercase().as_str(),
+        "" | "auto" | "default" | "clear" | "off"
+    )
+}
+
+/// A level a start order carries, normalized: trimmed, lowercased, and empty
+/// for «nobody said» (which is not the same as `auto` — that one is an
+/// instruction). A word nobody knows is refused here; later it would be the
+/// provider's own 400, hours from the typo.
+fn normalize_effort(value: &str) -> Result<Option<String>> {
+    let lowered = value.trim().to_lowercase();
+    if lowered.is_empty() {
+        return Ok(None);
+    }
+    if AGENT_EFFORT_LEVELS.contains(&lowered.as_str())
+        || matches!(lowered.as_str(), "auto" | "default" | "clear" | "off")
+    {
+        return Ok(Some(lowered));
+    }
+    Err(anyhow!(
+        "esfuerzo inválido «{}»: usa {} (o «auto» para no mandar nada)",
+        value.trim(),
+        AGENT_EFFORT_LEVELS.join(", ")
+    ))
+}
+
+/// How hard this launch thinks, decided in the order the rest of the start
+/// follows: what the launcher asked for, then the profile's
+/// `reasoning_effort`, then `[connection] reasoning_effort`. `None` sends
+/// nothing and leaves the provider's own default in charge.
+///
+/// A level from the person's own config travels as it is written — a llama.cpp
+/// template names its own tiers, and the TUI writes them into profiles — so
+/// only the words that mean «nothing» are dropped there.
+fn effective_effort(
+    spec: &LaunchSpec,
+    profile: Option<&ProfileSettings>,
+    connection: Option<&ConnectionToml>,
+) -> Option<String> {
+    if let Some(explicit) = spec
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        // An explicit level wins even when it wins by sending nothing.
+        if effort_sends_nothing(explicit) {
+            return None;
+        }
+        return Some(explicit.to_string());
+    }
+    [
+        profile.and_then(|profile| profile.reasoning_effort.as_deref()),
+        connection.and_then(|connection| connection.reasoning_effort.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|value| !effort_sends_nothing(value))
+    .map(str::to_string)
+}
+
 impl LaunchSpec {
     pub fn from_request(req: &Request) -> Result<Self> {
         let Request::Start {
@@ -318,6 +398,7 @@ impl LaunchSpec {
             mode,
             profile,
             connection,
+            effort,
             name,
             max_cost,
             max_steps,
@@ -373,6 +454,12 @@ impl LaunchSpec {
             mode: mode.clone().unwrap_or_else(|| "auto".into()),
             profile: profile.clone(),
             connection,
+            // The words `/effort` knows, checked here so a typo is answered
+            // now instead of being a provider's 400 later.
+            effort: match effort.as_deref() {
+                Some(value) => normalize_effort(value)?,
+                None => None,
+            },
             name: name.clone(),
             max_cost: *max_cost,
             max_steps: *max_steps,
@@ -613,6 +700,9 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         .or_else(|| connection.as_ref().and_then(|c| c.model_name.clone()))
         .or_else(|| connection.as_ref().and_then(|c| c.model.clone()))
         .unwrap_or_default();
+    // How hard it thinks, decided once for both routes: the launcher's level,
+    // then the profile's, then the connection's (`effective_effort`).
+    let effort = effective_effort(&spec, profile.as_ref(), connection.as_ref());
 
     if mode == "server" {
         // No fallback address: `http://localhost:8080` is this machine, and
@@ -660,8 +750,13 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             &model,
             &mut lookup,
         );
-        let config = server_agent::relay_client(&server_url, Some(&token), Some(&provider_id), &model)
-            .map_err(|error| anyhow!("{error}"))?;
+        let mut config =
+            server_agent::relay_client(&server_url, Some(&token), Some(&provider_id), &model)
+                .map_err(|error| anyhow!("{error}"))?;
+        // The relay reads `reasoning_effort` off the body and hands it upstream:
+        // this side has no endpoint to translate against, so it must not decide
+        // what the level means (21-11, and the TUI's own turns ride this way).
+        config.reasoning_effort = effort.clone();
         let catalog = server_agent::child_catalog(&state, &server_url, Some(&token), &mut lookup);
         let context_window = server_agent::provider(&state, &provider_id)
             .and_then(|provider| server_agent::context_window(provider, &model));
@@ -734,7 +829,7 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
             base_url,
             api_key: connection.as_ref().and_then(|c| c.api_key.clone()),
             model_name: Some(model.clone()),
-            reasoning_effort: connection.as_ref().and_then(|c| c.reasoning_effort.clone()),
+            reasoning_effort: effort.clone(),
             ..ProviderConfig::default()
         };
         let mut catalog = HashMap::new();
@@ -811,7 +906,8 @@ fn resolved_provider(spec: &LaunchSpec) -> Result<ResolvedProvider> {
         );
     }
     let mut config = llm::provider_config_for_entry(entry, Some(&model), key);
-    if let Some(effort) = connection.as_ref().and_then(|c| c.reasoning_effort.clone()) {
+    // The model's own catalogue default stays when nobody asked for a level.
+    if let Some(effort) = effort.clone() {
         config.reasoning_effort = Some(effort);
     }
     catalog.insert(entry.id.clone(), config.clone());
@@ -1092,6 +1188,59 @@ fn user_generation_for(cwd: &Path, mode: &str) -> blazer_core::UserAgentGenerati
 /// choose from and `more` says how many were left out.
 const MODELS_PER_PROVIDER: usize = 40;
 
+/// The reasoning-effort levels one model admits, where somebody actually knows
+/// them: what the server announced for it, then models.dev's per-model ladder
+/// (the catalogue entry the report already holds — [`llm::effort_ladder_of`],
+/// the same rule `/effort` reads), then the hand-written table for the families
+/// it names.
+///
+/// `None` when nobody knows. `valid_efforts_for_provider` answers
+/// «OpenAI-compatible» for everything it does not recognise, and that generic
+/// row is a guess: repeating it here would have a caller send a level the model
+/// may reject, in the provider's own 400, hours from the guess.
+fn efforts_for_model(
+    announced: Option<&[String]>,
+    entry: Option<&blazer_common::llm::DirectProviderCatalogEntry>,
+    provider_id: &str,
+    model: &str,
+) -> Option<Vec<String>> {
+    // The server describes the models it alone carries; when it says nothing
+    // (an older build), the catalogue on this side keeps deciding.
+    if let Some(values) = announced.filter(|values| !values.is_empty()) {
+        return Some(values.to_vec());
+    }
+    if let Some(values) = entry.and_then(|entry| llm::effort_ladder_of(entry, model)) {
+        return Some(values);
+    }
+    let (valid, family) = llm::valid_efforts_for_provider(provider_id, model);
+    if valid.is_empty() || family == "OpenAI-compatible" {
+        return None;
+    }
+    Some(valid.iter().map(|value| value.to_string()).collect())
+}
+
+/// The `efforts` object of one provider: the levels of each of the models this
+/// answer lists, keyed by model id, and only for the ones somebody describes.
+/// `None` when that is none of them — the caller reads «nobody said», which is
+/// not the same as «no levels».
+fn efforts_field<'a>(
+    provider_id: &str,
+    models: impl Iterator<Item = &'a str>,
+    announced: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+    entry: Option<&blazer_common::llm::DirectProviderCatalogEntry>,
+) -> Option<Value> {
+    let mut levels = serde_json::Map::new();
+    for model in models {
+        let announced = announced
+            .and_then(|values| values.get(model))
+            .map(Vec::as_slice);
+        if let Some(values) = efforts_for_model(announced, entry, provider_id, model) {
+            levels.insert(model.to_string(), json!(values));
+        }
+    }
+    (!levels.is_empty()).then_some(Value::Object(levels))
+}
+
 /// What this machine can run: the active connection, the `[agents.*]`
 /// profiles, the configured direct providers with their models, and — when a
 /// server is configured — what that server has.
@@ -1138,6 +1287,10 @@ pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
         })
         .collect();
 
+    // The whole catalogue, shared and cached: the server's providers are not
+    // necessarily configured here, and their models' ladders are still a fact
+    // this side knows. Cloning it per call would be megabytes.
+    let catalog = blazer_common::llm::load_direct_provider_catalog_shared(Some(&root));
     let wanted = provider
         .map(str::trim)
         .filter(|id| !id.is_empty())
@@ -1166,7 +1319,7 @@ pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
                 None => MODELS_PER_PROVIDER,
             };
             let models: Vec<&String> = entry.models.iter().take(limit).collect();
-            json!({
+            let mut block = json!({
                 "id": entry.id,
                 "label": entry.label.clone().unwrap_or_else(|| entry.id.clone()),
                 "default_model": entry
@@ -1175,7 +1328,17 @@ pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
                     .or_else(|| entry.models.first().cloned()),
                 "models": models,
                 "more": entry.models.len().saturating_sub(models.len()),
-            })
+            });
+            // How hard each of those models can think, where anyone knows.
+            if let Some(efforts) = efforts_field(
+                &entry.id,
+                models.iter().map(|model| model.as_str()),
+                None,
+                Some(entry),
+            ) {
+                block["efforts"] = efforts;
+            }
+            block
         })
         .collect();
 
@@ -1222,12 +1385,29 @@ pub fn models_report(cwd: Option<&Path>, provider: Option<&str>) -> Value {
                                 };
                                 let models: Vec<&String> =
                                     provider.models.iter().take(limit).collect();
-                                json!({
+                                let mut block = json!({
                                     "id": provider.id,
                                     "active_model": server_agent::model_for(provider),
                                     "models": models,
                                     "more": provider.models.len().saturating_sub(models.len()),
-                                })
+                                });
+                                // The server's own answer first: it is the one
+                                // that knows the models only it carries.
+                                let entry = catalog.iter().find(|entry| {
+                                    blazer_common::models_dev::normalize_provider_id(&entry.id)
+                                        == blazer_common::models_dev::normalize_provider_id(
+                                            &provider.id,
+                                        )
+                                });
+                                if let Some(efforts) = efforts_field(
+                                    &provider.id,
+                                    models.iter().map(|model| model.as_str()),
+                                    Some(&provider.model_effort_values),
+                                    entry,
+                                ) {
+                                    block["efforts"] = efforts;
+                                }
+                                block
                             })
                             .collect();
                         let block = json!({"url": base, "providers": providers});
@@ -1361,6 +1541,11 @@ struct PersistedAgent {
     /// written before the field existed: that one follows `client.toml`.
     #[serde(default)]
     connection: Option<String>,
+    /// The level it was launched with, kept for the same reason: resuming
+    /// re-resolves the provider, and an agent that thought at `xhigh` must not
+    /// come back at the connection's default. Absent means nobody said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     origin: String,
     started_at: String,
     updated_at: String,
@@ -1421,6 +1606,7 @@ fn persist_record(state_dir: &Path, slot: &AgentSlot) -> Result<()> {
         mode: slot.summary.mode.clone(),
         profile: slot.spec.profile.clone(),
         connection: slot.summary.connection.clone(),
+        effort: slot.spec.effort.clone(),
         origin: slot.summary.origin.clone(),
         started_at: slot.summary.started_at.clone(),
         updated_at: slot.summary.updated_at.clone(),
@@ -1480,6 +1666,7 @@ impl PersistedAgent {
             mode: self.mode.clone(),
             profile: self.profile.clone(),
             connection: self.connection.clone(),
+            effort: self.effort.clone(),
             name: Some(self.name.clone()),
             max_cost: self.max_cost,
             max_steps: self.max_steps,
@@ -6213,6 +6400,7 @@ mod tests {
             mode: "chat".into(),
             profile: None,
             connection: None,
+            effort: None,
             name: None,
             max_cost: None,
             max_steps: None,
@@ -6668,6 +6856,7 @@ mod tests {
             mode: "auto".into(),
             profile: None,
             connection: None,
+            effort: None,
             name: None,
             max_cost: None,
             max_steps: None,
@@ -7030,6 +7219,7 @@ mod tests {
             mode: None,
             profile: None,
             connection: connection.map(str::to_string),
+            effort: None,
             name: None,
             max_cost: None,
             max_steps: None,
@@ -7331,6 +7521,335 @@ mod tests {
         assert_eq!(report["active"]["connection"], "server");
     }
 
+    // ------------------------------------------------------------------
+    // How hard to think (`effort`), 54-2
+    // ------------------------------------------------------------------
+
+    /// A start order written the way the MCP writes it — as JSON — so a field
+    /// the practice drops fails here as a missing level, not as a compile
+    /// error that hides which half broke.
+    fn start_in(dir: &Path, extra: &str) -> Request {
+        let json = format!(
+            r#"{{"type":"start","prompt":"x","cwd":"{}","origin":"mcp"{extra}}}"#,
+            dir.display()
+        );
+        serde_json::from_str(&json).expect("a start order")
+    }
+
+    /// The provider and model a fixture has, the effort a start resolves to.
+    fn resolved_effort(dir: &Path, extra: &str) -> Option<String> {
+        let spec = LaunchSpec::from_request(&start_in(dir, extra)).expect("a start");
+        resolved_provider(&spec)
+            .expect("the direct provider resolves")
+            .catalog["prueba"]
+            .reasoning_effort
+            .clone()
+    }
+
+    /// `effort` reaches the model. In direct mode that is the provider config's
+    /// `reasoning_effort`, which every request of the agent carries.
+    #[test]
+    fn the_effort_a_start_asks_for_reaches_the_direct_provider() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        write_models_fixture(
+            dir.path(),
+            &["m1".to_string()],
+            "[connection]\nmode = \"direct\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\n",
+        );
+
+        assert_eq!(
+            resolved_effort(dir.path(), r#","effort":"max""#).as_deref(),
+            Some("max"),
+            "the level the caller asked for is the one the agent runs on"
+        );
+        assert_eq!(
+            resolved_effort(dir.path(), r#","effort":"  XHIGH  ""#).as_deref(),
+            Some("xhigh"),
+            "the words are the TUI's, whatever the case and the spaces"
+        );
+    }
+
+    /// Who decides: what the launcher asked for, then the profile, then
+    /// `[connection] reasoning_effort`. A profile already says how hard its
+    /// agent should think; an explicit level is the caller overruling it for
+    /// this one agent, and it must win.
+    #[test]
+    fn the_explicit_effort_beats_the_profile_and_the_profile_the_connection() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        write_models_fixture(
+            dir.path(),
+            &["m1".to_string()],
+            "[connection]\nmode = \"direct\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\nreasoning_effort = \"low\"\n",
+        );
+        std::fs::write(
+            dir.path().join("blazer-config.toml"),
+            "[agents.rapido]\nprovider = \"prueba\"\nmodel = \"m1\"\nreasoning_effort = \"high\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolved_effort(dir.path(), r#","profile":"rapido","effort":"max""#).as_deref(),
+            Some("max"),
+            "the caller's level beats the profile's"
+        );
+        assert_eq!(
+            resolved_effort(dir.path(), r#","profile":"rapido""#).as_deref(),
+            Some("high"),
+            "the profile beats the connection's"
+        );
+        assert_eq!(
+            resolved_effort(dir.path(), "").as_deref(),
+            Some("low"),
+            "with neither, the connection decides, as it always did"
+        );
+    }
+
+    /// «auto» and «default» are instructions too: send nothing and let the
+    /// model's own default stand, even when the profile or the file would have
+    /// said otherwise. An empty level is not an instruction at all.
+    #[test]
+    fn an_effort_of_auto_sends_nothing_and_clears_the_profiles() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        write_models_fixture(
+            dir.path(),
+            &["m1".to_string()],
+            "[connection]\nmode = \"direct\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\nreasoning_effort = \"low\"\n",
+        );
+        std::fs::write(
+            dir.path().join("blazer-config.toml"),
+            "[agents.rapido]\nprovider = \"prueba\"\nmodel = \"m1\"\nreasoning_effort = \"high\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolved_effort(dir.path(), r#","profile":"rapido","effort":"auto""#),
+            None,
+            "«auto» means the provider decides, not «inherit the profile»"
+        );
+        assert_eq!(
+            resolved_effort(dir.path(), r#","profile":"rapido","effort":"default""#),
+            None,
+            "«default» is the same word for it"
+        );
+        assert_eq!(
+            resolved_effort(dir.path(), r#","profile":"rapido","effort":"""#).as_deref(),
+            Some("high"),
+            "a level left empty says nothing, so the profile still decides"
+        );
+    }
+
+    /// A level nobody accepts is refused where it is written: hours later it
+    /// would be the provider's own 400, nowhere near the caller's typo, and
+    /// the answer says which words exist.
+    #[test]
+    fn an_effort_nobody_accepts_is_refused_by_name() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        write_models_fixture(
+            dir.path(),
+            &["m1".to_string()],
+            "[connection]\nmode = \"direct\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\n",
+        );
+
+        let message = format!(
+            "{:#}",
+            LaunchSpec::from_request(&start_in(dir.path(), r#","effort":"turbo""#))
+                .err()
+                .expect("«turbo» is not a level")
+        );
+        assert!(message.contains("turbo"), "it names what was written: {message}");
+        assert!(
+            message.contains("xhigh"),
+            "and the levels that exist: {message}"
+        );
+    }
+
+    /// In server mode the level has to travel in the relay's body: the relay is
+    /// the side that knows the endpoint, so it is the one that translates it
+    /// (the TUI's own turns already ride this way).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_relay_hears_the_effort_a_server_agent_was_started_with() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("token-del-esfuerzo", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+        store_server_token("token-del-esfuerzo");
+
+        let host = host_with(dir.path());
+        let asked = LaunchSpec::from_request(&start_in(
+            dir.path(),
+            r#","connection":"server","effort":"xhigh""#,
+        ))
+        .expect("a server start");
+        let (name, _, _) = host.start(asked).expect("the server-mode agent starts");
+        host.wait_stop(&[name], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+
+        let body = relay
+            .chat_calls()
+            .first()
+            .expect("the agent called the relay")
+            .body
+            .clone();
+        assert_eq!(
+            body["reasoning_effort"], "xhigh",
+            "the relay has to hear the level untranslated: {body}"
+        );
+
+        // Without one, nothing is asked for: the relay's own model-wide value
+        // stays in charge, as it does for a person who never ran `/effort`.
+        let plain = LaunchSpec::from_request(&start_in(dir.path(), r#","connection":"server""#))
+            .expect("a server start");
+        let (name, _, _) = host.start(plain).expect("the agent starts");
+        host.wait_stop(&[name], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+        let body = relay
+            .chat_calls()
+            .last()
+            .expect("the agent called the relay")
+            .body
+            .clone();
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "no level is not the same as «auto»: {body}"
+        );
+    }
+
+    /// `agent_models` is how a caller decides what to put in `effort`, so it
+    /// says the levels each model admits **where somebody knows them**, and
+    /// says nothing where nobody does: a made-up list is a 400 in the
+    /// provider's own words, far from whoever wrote the guess.
+    #[test]
+    fn the_models_report_says_which_efforts_a_model_admits() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        // models.dev publishes the ladder per model; this is where it lands in
+        // the catalogue. `m2` has none, and it must not make one up.
+        std::fs::write(
+            dir.path().join("blazer-providers.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "providers": [{
+                    "id": "prueba",
+                    "label": "Prueba",
+                    "baseUrl": "http://127.0.0.1:9/v1",
+                    "apiKey": "clave-que-no-sale",
+                    "defaultModel": "m1",
+                    "models": ["m1", "m2"],
+                    "modelEffortValues": {"m1": ["low", "high"]},
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("blazer-client.toml"),
+            "[connection]\nmode = \"direct\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\n",
+        )
+        .unwrap();
+
+        let report = models_report(Some(dir.path()), None);
+        let prueba = report["direct"]
+            .as_array()
+            .expect("a list of providers")
+            .iter()
+            .find(|entry| entry["id"] == "prueba")
+            .expect("the configured provider is listed");
+
+        assert_eq!(
+            prueba["efforts"]["m1"],
+            serde_json::json!(["low", "high"]),
+            "the ladder models.dev publishes for that exact model: {report}"
+        );
+        assert!(
+            prueba["efforts"].get("m2").is_none(),
+            "nobody describes m2, so nothing is claimed about it: {report}"
+        );
+        assert_eq!(
+            prueba["models"],
+            serde_json::json!(["m1", "m2"]),
+            "the model list keeps its shape: the levels are a second answer"
+        );
+    }
+
+    /// A provider nobody describes gets no `efforts` key at all. The
+    /// hand-written table answers «OpenAI-compatible» for anything it does not
+    /// recognise, and repeating that here would have a caller send a level the
+    /// model may reject.
+    #[test]
+    fn the_models_report_says_nothing_about_efforts_it_does_not_know() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        write_models_fixture(
+            dir.path(),
+            &["m1".to_string(), "m2".to_string()],
+            "[connection]\nmode = \"direct\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\n",
+        );
+
+        let report = models_report(Some(dir.path()), None);
+        let prueba = report["direct"]
+            .as_array()
+            .expect("a list of providers")
+            .iter()
+            .find(|entry| entry["id"] == "prueba")
+            .expect("the configured provider is listed");
+        assert!(
+            prueba.get("efforts").is_none(),
+            "nobody knows this model's ladder, so the report says nothing: {report}"
+        );
+    }
+
+    /// The server is the one that knows the models only it carries, so its own
+    /// ladders answer first for its models (`modelEffortValues` in
+    /// `/api/backend`). A model it says nothing about is not given a ladder it
+    /// never announced.
+    #[test]
+    fn the_models_report_says_the_efforts_the_server_announces() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let state = SERVER_STATE_TEXT.replace(
+            "\"modelOutputTokens\": {\"qwen4-max-preview\": 32768},",
+            "\"modelOutputTokens\": {\"qwen4-max-preview\": 32768},\n                \
+             \"modelEffortValues\": {\"qwen4-max-preview\": [\"low\", \"high\"]},",
+        );
+        assert!(
+            state.contains("modelEffortValues"),
+            "the fixture grew the field"
+        );
+        let relay = FakeRelay::start("token-del-esfuerzo", state, |_| "hecho".into());
+        write_models_fixture(
+            dir.path(),
+            &["m1".to_string()],
+            &format!(
+                "[connection]\nmode = \"server\"\nserver_url = \"{}\"\nprovider = \"prueba\"\nmodel_name = \"m1\"\n",
+                relay.url
+            ),
+        );
+        store_server_token("token-del-esfuerzo");
+
+        let report = models_report(Some(dir.path()), None);
+        let qwen = report["server"]["providers"]
+            .as_array()
+            .expect("the server's providers")
+            .iter()
+            .find(|provider| provider["id"] == "qwencloud")
+            .expect("the active provider is listed");
+        assert_eq!(
+            qwen["efforts"]["qwen4-max-preview"],
+            serde_json::json!(["low", "high"]),
+            "the levels the server announced for its model: {report}"
+        );
+        assert_eq!(
+            qwen["efforts"].as_object().map(serde_json::Map::len),
+            Some(1),
+            "and only for the model it described: {report}"
+        );
+    }
+
     /// The connection a launch resolved is part of the agent's identity, so it
     /// survives a restart exactly like its profile does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7412,6 +7931,7 @@ mod tests {
             mode: None,
             profile: None,
             connection: None,
+            effort: None,
             name: None,
             max_cost: None,
             max_steps: None,
@@ -9056,6 +9576,7 @@ mod tests {
             mode: None,
             profile: None,
             connection: None,
+            effort: None,
             name: None,
             max_cost: None,
             max_steps: None,
@@ -11097,6 +11618,7 @@ mod tests {
             mode: "auto".into(),
             profile: None,
             connection: None,
+            effort: None,
             name: Some("fix-build".into()),
             max_cost: None,
             max_steps: None,

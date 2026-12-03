@@ -283,6 +283,31 @@ async fn new_with_the_agent_new_form_open_is_never_sent_as_text() {
     enter_never_sends_new_as_text(&mut app, "AgentNew").await;
 }
 
+/// Enter in the profile form takes the option the filter left, and does not
+/// save on the way out: the four selectors answer Enter before the form does.
+#[tokio::test(flavor = "multi_thread")]
+async fn enter_takes_the_provider_the_filter_left_instead_of_saving() {
+    let mut app = App::default();
+    let mut modal = AgentNewModal::new(
+        vec!["plan".into()],
+        vec!["openai".into(), "zhipu".into()],
+        Vec::new(),
+    );
+    // Name → Base → Provider, as Tab walks it.
+    modal.focus_next();
+    modal.focus_next();
+    modal.type_char('z');
+    app.modal = Some(AppModal::AgentNew(modal));
+
+    assert!(app.handle_modal_enter(enter_key()).await);
+
+    let Some(AppModal::AgentNew(modal)) = app.modal.as_ref() else {
+        panic!("Enter saved the form instead of taking the provider");
+    };
+    assert_eq!(modal.selected_provider(), Some("zhipu"));
+    assert_eq!(modal.filter, "", "and the filter is done with");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn new_with_the_agent_delete_confirm_open_is_never_sent_as_text() {
     let mut app = app_with_composer_new();

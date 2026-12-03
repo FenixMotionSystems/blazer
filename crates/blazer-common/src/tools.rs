@@ -895,7 +895,15 @@ impl ToolType {
                  (`path` — render a PDF page, a chart or a screenshot to PNG and look at your own \
                  work before handing it over)"
             }
-            Self::SubAgent => "DELEGATION — spawn ONE worker for a focused task, to keep it out of your own context. It works alone and reports only to you; it has no teammates. Several independent tasks means several sub_agent calls, one each. Use swarm_spawn instead only when the workers must talk to each other while they work",
+            Self::SubAgent => {
+                "DELEGATION — spawn ONE worker for a focused task, to keep it out of your own context. \
+                 It works alone and reports only to you; it has no teammates. Several independent \
+                 tasks means several sub_agent calls, one each. Use swarm_spawn instead only when the \
+                 workers must talk to each other while they work. Its model is the profile's, or \
+                 `provider` + `model` from the list in your instructions, plus `reasoning_effort` \
+                 when that model takes one; a name this machine does not have is refused with the \
+                 list of what there is, never silently replaced by your own model"
+            }
             Self::SubAgentInject => "DELEGATION — send a message to a sub-agent YOU spawned (use swarm_message for a member of your swarm)",
             Self::SubAgentResume => {
                 "DELEGATION — relaunch a closed worker with its prior context, which beats spawning one from zero when its saved work already covers the task. Choose explicitly whether it comes back standalone or joins a swarm, and use takeover only for a stale owner"
@@ -2393,6 +2401,19 @@ impl ToolType {
                     "profile": {
                         "type": "string",
                         "description": "Optional user-defined profile name from config (e.g. 'fast-explore'). If set, overrides the `type` field and applies that profile's provider and generation settings."
+                    },
+                    "provider": {
+                        "type": "string",
+                        "description": "Optional provider id from the «Where a worker can run» list in your instructions (e.g. 'chatgpt', 'primo'). The worker runs on it; with no `model`, on that provider's own default model. A provider this machine does not have is refused with the list of the ones it does."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional model id to run this worker on, instead of the provider's default. A model that provider does not serve is refused with the ones it serves, and names the provider that has it when another one does."
+                    },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+                        "description": "Optional how hard this worker's model thinks. Only the levels that exact model accepts: an effort it does not take is refused with its own ladder. Leave it out to keep the model's own default."
                     }
                 },
                 "required": ["type", "task", "mode"]
@@ -4459,7 +4480,7 @@ impl ToolType {
             Self::MailRead => "action?: accounts|list|search|read|thread, account?: str, folder?: str, query?: str, id?: str, unread_only?: bool",
             Self::MailWrite => "action: draft|send|reply|archive|mark_read, to?: [str], subject?: str, body?: str, id?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str (your own image, in the workspace)",
-           Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str, name?: str",
+           Self::SubAgent => "type: str, task: str, mode: str, profile?: str, provider?: str, model?: str, reasoning_effort?: str, context?: str, name?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str, task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int",
@@ -4596,7 +4617,7 @@ impl ToolType {
             Self::MailRead => "action?: accounts|list|search|read|thread, account?: str, folder?: str, query?: str, id?: str, unread_only?: bool",
             Self::MailWrite => "action: draft|send|reply|archive|mark_read, to?: [str], subject?: str, body?: str, id?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str, image_path?: str",
-          Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str, name?: str",
+          Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, provider?: str, model?: str, reasoning_effort?: none|minimal|low|medium|high|xhigh|max, context?: str, name?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
@@ -5690,6 +5711,36 @@ mod tests {
         assert!(
             props.contains_key("profile"),
             "sub_agent schema must have 'profile' field"
+        );
+    }
+
+    /// A coordinator picks the model of its workers the way the person picks
+    /// its own: `provider` + `model`, and the reasoning effort that model
+    /// takes. Before this, `profile` was the only door, so a machine with one
+    /// profile could not hand an exploration to a cheaper model at all.
+    #[test]
+    fn sub_agent_schema_takes_provider_model_and_effort() {
+        let schema = ToolType::SubAgent.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        for key in ["provider", "model", "reasoning_effort"] {
+            assert!(
+                props.contains_key(key),
+                "sub_agent schema must have '{key}' field"
+            );
+        }
+        assert_eq!(props["reasoning_effort"]["type"], "string");
+        // The model-facing shorthand has to advertise them too, or a
+        // text-protocol model never learns they exist.
+        let shorthand = ToolType::SubAgent.prompt_description();
+        for word in ["provider", "model", "reasoning_effort"] {
+            assert!(
+                shorthand.contains(word),
+                "the sub_agent description must mention {word}: {shorthand}"
+            );
+        }
+        assert!(
+            shorthand.contains("refused") || shorthand.contains("lists"),
+            "and say an unknown name is refused with the list: {shorthand}"
         );
     }
 

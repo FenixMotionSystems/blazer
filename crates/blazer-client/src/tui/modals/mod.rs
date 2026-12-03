@@ -331,6 +331,11 @@ pub struct AgentNewModal {
     /// in server mode, `DirectProviderCatalogEntry.models` in direct mode).
     /// Used to build the Model dropdown for whichever provider is selected.
     pub models_by_provider: Vec<(String, Vec<String>)>,
+    /// Provider id -> the label the Proveedores screen shows for it. The form
+    /// names a provider the way that screen does, «Etiqueta (id)», and the
+    /// filter finds it by either — a list of thirty ids was neither readable
+    /// nor searchable (2026-12-03).
+    pub provider_labels: Vec<(String, String)>,
     /// The provider the session is on. With «Provider: (inherit)» selected,
     /// the Model field offers this provider's models: an inherited profile
     /// runs on the same provider, so listing nothing forced the person to
@@ -370,6 +375,14 @@ pub struct AgentNewModal {
     /// name field is read-only in this mode — renaming would mean moving a
     /// TOML section, which the editor doesn't expose.
     pub editing: Option<String>,
+    /// What has been typed while a selector has the focus. It narrows that
+    /// selector instead of writing into the value: Base, Provider, Model and
+    /// Effort are lists, and a list of thirty providers could only be walked
+    /// one arrow at a time (2026-12-03).
+    pub filter: String,
+    /// Index into `filtered_selector_options(focused_field)` — the option the
+    /// highlight sits on, which is the one Enter takes.
+    pub highlight: usize,
 }
 
 impl AgentNewModal {
@@ -392,6 +405,7 @@ impl AgentNewModal {
             provider_options: providers,
             runtime_provider_options,
             models_by_provider,
+            provider_labels: Vec::new(),
             inherited_provider: None,
             model_index: 0,
             model_text: String::new(),
@@ -405,6 +419,8 @@ impl AgentNewModal {
             cursor: crate::tui::text_utils::FieldCursor::default(),
             error: None,
             editing: None,
+            filter: String::new(),
+            highlight: 0,
         }
     }
 
@@ -512,6 +528,227 @@ impl AgentNewModal {
         self
     }
 
+    /// The labels the Proveedores screen shows for each provider, so the
+    /// selector can name a provider the same way and the filter find it by
+    /// either the name or the id. Re-resolved by value, like the other
+    /// `with_*` builders: what is selected stays selected.
+    pub fn with_provider_labels(mut self, provider_labels: Vec<(String, String)>) -> Self {
+        self.provider_labels = provider_labels;
+        self.park_highlight();
+        self
+    }
+
+    /// The options of `field` when it is one of the four selectors, `None` when
+    /// it is a field that takes typed text (or the read-only name of an
+    /// existing profile).
+    pub fn selector_options(&self, field: AgentFormField) -> Option<Vec<String>> {
+        match field {
+            AgentFormField::Base => Some(self.current_base_options()),
+            AgentFormField::Provider => Some(self.provider_options.clone()),
+            AgentFormField::Model if self.model_is_dropdown_mode() => {
+                Some(self.current_model_options())
+            }
+            AgentFormField::ReasoningEffort => Some(self.current_effort_options()),
+            _ => None,
+        }
+    }
+
+    /// True when the field with the focus is a list rather than a box to type
+    /// in: what is typed narrows it and the arrows walk it.
+    pub fn focused_is_selector(&self) -> bool {
+        self.selector_options(self.focused_field).is_some()
+    }
+
+    /// The label of a provider, when the catalogue gave it one that says more
+    /// than the id does.
+    pub fn provider_label(&self, provider: &str) -> Option<&str> {
+        self.provider_labels
+            .iter()
+            .find(|(id, _)| id == provider)
+            .map(|(_, label)| label.trim())
+            .filter(|label| !label.is_empty() && !label.eq_ignore_ascii_case(provider))
+    }
+
+    /// `selector_options(field)` narrowed by what has been typed. Every
+    /// space-separated word has to appear in the option — its value or, for a
+    /// provider, its label — the same rule the other pickers follow.
+    pub fn filtered_selector_options(&self, field: AgentFormField) -> Vec<String> {
+        let Some(options) = self.selector_options(field) else {
+            return Vec::new();
+        };
+        let fragments: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        if fragments.is_empty() {
+            return options;
+        }
+        options
+            .into_iter()
+            .filter(|value| {
+                let mut haystack = value.to_lowercase();
+                if field == AgentFormField::Provider {
+                    if let Some(label) = self.provider_label(value) {
+                        haystack.push(' ');
+                        haystack.push_str(&label.to_lowercase());
+                    }
+                }
+                fragments.iter().all(|fragment| haystack.contains(fragment))
+            })
+            .collect()
+    }
+
+    /// How one option of a selector reads on screen: a provider shows its
+    /// label and, in brackets, the id the profile saves; the «(inherit)»
+    /// sentinel keeps the word the locale file gives it.
+    pub fn selector_display(&self, field: AgentFormField, value: &str, inherit: &str) -> String {
+        if value == "(inherit)" {
+            return inherit.to_string();
+        }
+        if field == AgentFormField::Provider {
+            if let Some(label) = self.provider_label(value) {
+                return format!("{label} ({value})");
+            }
+        }
+        value.to_string()
+    }
+
+    /// Where the value of `field` sits in its own option list. It is the index
+    /// every selector keeps, so it is also where the highlight parks.
+    fn selector_index(&self, field: AgentFormField) -> Option<usize> {
+        match field {
+            AgentFormField::Base => Some(self.base_index),
+            AgentFormField::Provider => Some(self.provider_index),
+            AgentFormField::Model if self.model_is_dropdown_mode() => Some(self.model_index),
+            AgentFormField::ReasoningEffort => Some(self.effort_index),
+            _ => None,
+        }
+    }
+
+    /// Put the value of the focused selector where `index` says. The model and
+    /// the effort belong to the provider and the model, so changing either
+    /// starts them over — the same reset ←/→ does.
+    fn set_selector_index(&mut self, field: AgentFormField, index: usize) {
+        match field {
+            AgentFormField::Base => self.base_index = index,
+            AgentFormField::Provider => {
+                if index != self.provider_index {
+                    self.provider_index = index;
+                    self.model_index = 0;
+                    self.model_extra = None;
+                    self.effort_index = 0;
+                }
+            }
+            AgentFormField::Model => {
+                if index != self.model_index {
+                    self.model_index = index;
+                    self.effort_index = 0;
+                }
+            }
+            AgentFormField::ReasoningEffort => self.effort_index = index,
+            _ => {}
+        }
+    }
+
+    /// Put the highlight on the option the field holds, so the arrows start
+    /// from where the person is instead of from the top of the list.
+    fn park_highlight(&mut self) {
+        let len = self.filtered_selector_options(self.focused_field).len();
+        let index = self.selector_index(self.focused_field).unwrap_or(0);
+        self.highlight = index.min(len.saturating_sub(1));
+    }
+
+    /// ↑/↓ in a selector. With something typed they walk what the filter left
+    /// — Enter takes the one under the highlight. With nothing typed they do
+    /// what ←/→ does, because a highlight nobody can see is a cursor nobody
+    /// can follow. Returns whether the focused field is a selector at all, so
+    /// a text field keeps its arrows.
+    pub fn move_highlight(&mut self, delta: isize) -> bool {
+        if !self.focused_is_selector() {
+            return false;
+        }
+        if self.filter.is_empty() {
+            return self.cycle_dropdown(delta);
+        }
+        let len = self.filtered_selector_options(self.focused_field).len();
+        if len == 0 {
+            self.highlight = 0;
+            return true;
+        }
+        let last = (len - 1) as isize;
+        self.highlight = (self.highlight as isize + delta).clamp(0, last) as usize;
+        true
+    }
+
+    /// Enter in a selector: take the highlighted match and drop the filter.
+    /// False when nothing is being filtered — then there is nothing pending
+    /// and Enter goes on to save the form, as the footer promises.
+    pub fn commit_highlight(&mut self) -> bool {
+        if self.filter.is_empty() {
+            return false;
+        }
+        let field = self.focused_field;
+        let Some(options) = self.selector_options(field) else {
+            return false;
+        };
+        let filtered = self.filtered_selector_options(field);
+        let Some(value) = filtered.get(self.highlight) else {
+            // Everything the filter left behind matches nothing: Enter has
+            // nothing to take, and must not save a form the person is still
+            // narrowing down.
+            return true;
+        };
+        let Some(index) = options.iter().position(|option| option == value) else {
+            return false;
+        };
+        self.set_selector_index(field, index);
+        self.filter.clear();
+        self.park_highlight();
+        true
+    }
+
+    /// Esc with something typed: unwind the filter and keep the form open.
+    /// True when there was a filter to drop, so the key does not also close
+    /// the form.
+    pub fn clear_filter(&mut self) -> bool {
+        if self.filter.is_empty() {
+            return false;
+        }
+        self.filter.clear();
+        self.park_highlight();
+        true
+    }
+
+    /// What one selector draws in its single line: `< etiqueta >` while
+    /// nothing is being filtered, and `filtro▏ · etiqueta (i/n)` while it is —
+    /// the filter, the option the highlight is on and how many are left.
+    pub fn selector_line(&self, field: AgentFormField, inherit: &str) -> String {
+        let Some(options) = self.selector_options(field) else {
+            return String::new();
+        };
+        if self.filter.is_empty() {
+            let held = self
+                .selector_index(field)
+                .and_then(|index| options.get(index));
+            return match held.or_else(|| options.first()) {
+                Some(value) => format!("< {} >", self.selector_display(field, value, inherit)),
+                None => format!("< {inherit} >"),
+            };
+        }
+        let filtered = self.filtered_selector_options(field);
+        match filtered.get(self.highlight) {
+            Some(value) => format!(
+                "{}▏ · {} ({}/{})",
+                self.filter,
+                self.selector_display(field, value, inherit),
+                self.highlight + 1,
+                filtered.len()
+            ),
+            None => format!("{}▏ · (0/0)", self.filter),
+        }
+    }
+
     /// Point the Model field at `model`: a listed option, the saved value as
     /// an extra option when the provider has a list that does not include it,
     /// or free text when the provider has no list at all.
@@ -603,6 +840,9 @@ impl AgentNewModal {
             .max_iterations
             .map(|n| n.to_string())
             .unwrap_or_default();
+        // The form opens on Base, so the highlight — what Enter would take and
+        // ↑/↓ walk — starts on the base the profile already has.
+        m.park_highlight();
         m
     }
 
@@ -611,6 +851,10 @@ impl AgentNewModal {
         if self.editing.is_some() && self.focused_field == AgentFormField::Name {
             self.focused_field = self.focused_field.next();
         }
+        // The filter belongs to the field it was typed in: carrying it over
+        // would hide most of the next list for a word nobody typed there.
+        self.filter.clear();
+        self.park_highlight();
         self.park_cursor();
     }
 
@@ -619,10 +863,23 @@ impl AgentNewModal {
         if self.editing.is_some() && self.focused_field == AgentFormField::Name {
             self.focused_field = self.focused_field.prev();
         }
+        self.filter.clear();
+        self.park_highlight();
         self.park_cursor();
     }
 
     pub fn cycle_dropdown(&mut self, delta: isize) -> bool {
+        // ←/→ still change the value (the field titles say so), and a pick
+        // made that way has nothing left to filter.
+        self.filter.clear();
+        let handled = self.cycle_dropdown_value(delta);
+        if handled {
+            self.park_highlight();
+        }
+        handled
+    }
+
+    fn cycle_dropdown_value(&mut self, delta: isize) -> bool {
         match self.focused_field {
             AgentFormField::Base => {
                 let options = self.current_base_options();
@@ -675,6 +932,13 @@ impl AgentNewModal {
     }
 
     pub fn type_char(&mut self, c: char) {
+        // A selector is narrowed by what is typed, never written into: the
+        // four lists used to ignore the keyboard entirely.
+        if self.focused_is_selector() {
+            self.filter.push(c);
+            self.highlight = 0;
+            return;
+        }
         if self.focused_field == AgentFormField::MaxIterations && !c.is_ascii_digit() {
             return;
         }
@@ -685,14 +949,30 @@ impl AgentNewModal {
         let _ = self.with_cursor(move |cursor, text| cursor.insert(text, c));
     }
 
-    /// Ctrl+Backspace: the word before the cursor in the focused text field.
+    /// Ctrl+Backspace: the word before the cursor in the focused text field —
+    /// or, in a selector, the last word of what is being filtered.
     pub fn delete_word(&mut self) {
+        if self.focused_is_selector() {
+            if crate::tui::list_filter::edit_filter(
+                &mut self.filter,
+                crate::tui::list_filter::FilterEdit::DeleteWord,
+            ) {
+                self.highlight = 0;
+            }
+            return;
+        }
         let _ = self.with_cursor(|cursor, text| {
             cursor.delete_word(text);
         });
     }
 
     pub fn backspace(&mut self) {
+        if self.focused_is_selector() {
+            if self.filter.pop().is_some() {
+                self.highlight = 0;
+            }
+            return;
+        }
         let _ = self.with_cursor(|cursor, text| {
             cursor.backspace(text);
         });
@@ -4568,6 +4848,7 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             Constraint::Min(0),
             Constraint::Length(1),
             Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .split(inner);
 
@@ -4654,6 +4935,13 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         Paragraph::new(t("agent-form-list-footer")).style(Style::default().fg(theme.fg_dim)),
         chunks[4],
     );
+    // The second line, because the first one already ran past a narrow box:
+    // typing filters the list — the box above says so, the footer says what
+    // the keys do.
+    f.render_widget(
+        Paragraph::new(t("agent-form-list-footer-filter")).style(Style::default().fg(theme.fg_dim)),
+        chunks[5],
+    );
 }
 
 /// How tall a field's box is. Only the system prompt gets room to breathe.
@@ -4699,9 +4987,10 @@ fn agent_field_rows(field: AgentFormField) -> u16 {
 
 /// The rows the form spends on everything that is not a field: the help line
 /// for the focused field (two rows, so a narrow terminal still shows it whole),
-/// the error (when there is one) and the keys footer.
+/// the error (when there is one) and the keys footer — three lines, because
+/// saying `Shift+Tab` and the selector keys in one did not fit the box.
 fn agent_form_chrome_rows(has_error: bool) -> u16 {
-    2 + 1 + if has_error { 2 } else { 0 }
+    2 + 3 + if has_error { 2 } else { 0 }
 }
 
 /// The first field to draw so the focused one is on screen, moving whole
@@ -4739,7 +5028,6 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     };
     let t = |key: &str| i18n::t_simple(&lang, key).to_string();
     let inherit = t("agent-form-inherit");
-    let none = t("agent-form-none");
 
     f.render_widget(Clear, area);
 
@@ -4766,7 +5054,7 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     if has_error {
         constraints.push(Constraint::Length(2));
     }
-    constraints.push(Constraint::Length(1)); // footer
+    constraints.push(Constraint::Length(3)); // footer: moving, picking, saving
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
@@ -4843,10 +5131,7 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 );
             }
             AgentFormField::Base => {
-                let text = modal
-                    .selected_base()
-                    .map(|s| format!("< {} >", s))
-                    .unwrap_or_else(|| format!("< {} >", none));
+                let text = modal.selector_line(AgentFormField::Base, &inherit);
                 let title = t("agent-form-base");
                 f.render_widget(
                     Paragraph::new(text)
@@ -4856,20 +5141,10 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 );
             }
             AgentFormField::Provider => {
-                let shown = modal
-                    .provider_options
-                    .get(modal.provider_index)
-                    .map(|value| {
-                        if value == "(inherit)" {
-                            inherit.clone()
-                        } else {
-                            value.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| none.clone());
+                let shown = modal.selector_line(AgentFormField::Provider, &inherit);
                 let title = t("agent-form-provider");
                 f.render_widget(
-                    Paragraph::new(format!("< {} >", shown))
+                    Paragraph::new(shown)
                         .block(field_block(&title, focused, theme))
                         .style(Style::default().fg(theme.fg)),
                     *rect,
@@ -4880,18 +5155,10 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             // whose models nobody knows.
             AgentFormField::Model => {
                 let (title, text) = if modal.model_is_dropdown_mode() {
-                    let options = modal.current_model_options();
-                    let shown = options
-                        .get(modal.model_index)
-                        .map(|value| {
-                            if value == "(inherit)" {
-                                inherit.clone()
-                            } else {
-                                value.clone()
-                            }
-                        })
-                        .unwrap_or_else(|| inherit.clone());
-                    (t("agent-form-model"), format!("< {} >", shown))
+                    (
+                        t("agent-form-model"),
+                        modal.selector_line(AgentFormField::Model, &inherit),
+                    )
                 } else {
                     (t("agent-form-model-free"), modal.model_text.clone())
                 };
@@ -4942,22 +5209,12 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 );
             }
             // Effort — a selector: the levels the chosen model declares, or
-            // the generic ones. Typing here never did anything useful.
+            // the generic ones. Typing here narrows it, like the others.
             AgentFormField::ReasoningEffort => {
-                let options = modal.current_effort_options();
-                let shown = options
-                    .get(modal.effort_index)
-                    .map(|value| {
-                        if value == "(inherit)" {
-                            inherit.clone()
-                        } else {
-                            value.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| inherit.clone());
+                let shown = modal.selector_line(AgentFormField::ReasoningEffort, &inherit);
                 let title = t("agent-form-reasoning-effort");
                 f.render_widget(
-                    Paragraph::new(format!("< {} >", shown))
+                    Paragraph::new(shown)
                         .block(field_block(&title, focused, theme))
                         .style(Style::default().fg(theme.fg)),
                     *rect,
@@ -5008,7 +5265,13 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         }
     }
 
-    let footer = t("agent-form-footer");
+    // Three lines, one job each: moving between the fields (Shift+Tab works
+    // and was never written down), picking from a selector, and saving.
+    let footer = vec![
+        Line::from(t("agent-form-footer-nav")),
+        Line::from(t("agent-form-footer-pick")),
+        Line::from(t("agent-form-footer-save")),
+    ];
     f.render_widget(
         Paragraph::new(footer).style(Style::default().fg(theme.fg_dim)),
         chunks[footer_chunk],

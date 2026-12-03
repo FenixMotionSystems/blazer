@@ -236,9 +236,15 @@ pub fn render_key_entry_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     f.render_widget(Clear, area);
     let save = tr!(app, "key-hint-save").to_string();
     let cancel = tr!(app, "key-hint-cancel").to_string();
+    let clear = tr!(app, "key-hint-clear").to_string();
     let block = hints::picker_block(
         i18n::t(&app.lang, "key-title", &[("id", &modal.provider)]).to_string(),
-        &[("Enter", save.as_str()), ("Esc", cancel.as_str())],
+        &[
+            ("Enter", save.as_str()),
+            ("Esc", cancel.as_str()),
+            // Ctrl+U emptied the field all along and the legend never said so.
+            ("Ctrl+U", clear.as_str()),
+        ],
         area.width,
         theme,
     );
@@ -334,5 +340,45 @@ mod tests {
         assert!(!valid_provider_id(""));
         assert!(!valid_provider_id("../etc"));
         assert!(!valid_provider_id("a b"));
+    }
+
+    /// Ctrl+U emptied the field from the first day and the legend only named
+    /// Enter and Esc. A key that works and is not written down is a key nobody
+    /// uses.
+    #[test]
+    fn the_legend_names_ctrl_u() {
+        for (lang, expected) in [
+            (crate::tui::i18n::lang_es(), "borrar todo"),
+            (crate::tui::i18n::lang_en(), "erase all"),
+        ] {
+            let mut app = open("fal");
+            app.lang = lang.clone();
+            let theme = Theme::default();
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal
+                .draw(|f| render_key_entry_modal(f, &mut app, &theme))
+                .unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                screen.contains("Ctrl+U") && screen.contains(expected),
+                "{lang}: the key field legend must name Ctrl+U {expected:?}:\n{screen}"
+            );
+        }
+    }
+
+    /// And the key really does empty it, cursor included.
+    #[test]
+    fn ctrl_u_clears_what_was_typed() {
+        let mut app = open("fal");
+        type_text(&mut app, "sk-abc");
+        app.handle_key_entry_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(modal(&app).input, "");
+        assert_eq!(modal(&app).cursor, 0);
     }
 }

@@ -152,26 +152,17 @@ impl App {
     /// Resolves (provider_id, model) for reasoning-effort capability lookups
     /// (`valid_efforts_for_provider`), covering both connection modes. Empty
     /// strings when unknown fall back to the generic OpenAI-compatible entry.
+    ///
+    /// The pair is the one the SESSION is on, not the one the server happens to
+    /// have active: `/model` writes the session's pair (`set_focused_session_pair`)
+    /// and leaves the server's alone, so reading the server's state named the
+    /// previous model — the header of the effort picker said `inkling-2-mini`
+    /// right after `gpt-6.2-sol` was chosen (2026-12-03) — and offered that
+    /// other model's ladder. `provider_model_identity` is the same resolution
+    /// `/status` and the relay request use, so the three cannot disagree.
     pub(super) fn active_provider_and_model(&self) -> (String, String) {
-        if self.resolved_connection_mode_snapshot() == "server" {
-            self.server_backend_state
-                .as_ref()
-                .map(|s| {
-                    (
-                        s.active_provider_id.clone(),
-                        s.active_model.clone().unwrap_or_default(),
-                    )
-                })
-                .unwrap_or_default()
-        } else {
-            (
-                self.connection_snapshot
-                    .provider
-                    .clone()
-                    .unwrap_or_default(),
-                self.connection_snapshot.model.clone().unwrap_or_default(),
-            )
-        }
+        let (_, provider, model) = super::commands::provider_model_identity(self);
+        (provider.unwrap_or_default(), model.unwrap_or_default())
     }
 
     pub(super) fn set_reasoning_effort_for_current_connection(
@@ -478,7 +469,20 @@ impl App {
 
     pub(super) fn open_effort_picker(&mut self) -> String {
         let (provider_id, model) = self.active_provider_and_model();
-        let options = match self.effort_values_for(&provider_id, &model) {
+        self.open_effort_picker_for(&provider_id, &model)
+    }
+
+    /// The selector for ONE `(provider, model)` pair: the one the session is
+    /// on, or the one `/model` has just chosen. Everything it shows comes from
+    /// that pair — the header, the ladder, the row under the cursor — so a
+    /// stale `App`-wide answer cannot leak into it.
+    ///
+    /// `selected` starts on the effort in force, not on «Default»: the picker
+    /// is opened right after choosing a model, and Enter must keep the effort
+    /// instead of turning it off. Esc still leaves everything as it was.
+    pub(super) fn open_effort_picker_for(&mut self, provider_id: &str, model: &str) -> String {
+        let in_force = self.effort_in_force_for(provider_id, model);
+        let mut options = match self.effort_values_for(provider_id, model) {
             Some(values) => Self::filter_effort_options_to_values(
                 Self::all_effort_picker_options(&self.lang),
                 &values,
@@ -487,22 +491,119 @@ impl App {
             // resort, exactly as before.
             None => Self::filter_effort_options_for_provider(
                 Self::all_effort_picker_options(&self.lang),
-                &provider_id,
-                &model,
+                provider_id,
+                model,
             ),
         };
+        // «Default» said «usa el valor del provider/modelo», which answers
+        // nothing. When the configuration names the effort this exact model
+        // runs, the row says which one it is.
+        if let Some(configured) = self.model_configured_effort(provider_id, model) {
+            for option in options.iter_mut().filter(|option| option.value.is_none()) {
+                option.detail = i18n::t(
+                    &self.lang,
+                    "effort-detail-default-model",
+                    &[("effort", &configured)],
+                )
+                .to_string();
+            }
+        }
+        let selected = in_force
+            .as_deref()
+            .and_then(|effort| {
+                options
+                    .iter()
+                    .position(|option| option.value.as_deref() == Some(effort))
+            })
+            .unwrap_or(0);
+        let label = self.effort_picker_provider_label(provider_id);
+        let in_force_label = in_force.clone().unwrap_or_else(|| "auto".to_string());
+        let subtitle = i18n::t(
+            &self.lang,
+            "effort-picker-pair",
+            &[
+                ("provider", &label),
+                ("model", &model),
+                ("effort", &in_force_label),
+            ],
+        )
+        .to_string();
 
         self.modal = Some(AppModal::EffortPicker(EffortPickerModal {
             title: i18n::t_simple(&self.lang, "effort-picker-title").to_string(),
-            subtitle: self.current_reasoning_effort_status(),
+            subtitle,
             filtered_indices: (0..options.len()).collect(),
             options,
             filter: String::new(),
-            selected: 0,
+            selected,
             kind: EffortPickerKind::Effort,
         }));
         self.modal_scroll = 0;
         i18n::t_simple(&self.lang, "effort-picker-opened").to_string()
+    }
+
+    /// The effort that would ride the next request for this pair: this
+    /// client's own when the pair is the one the session is on (it travels in
+    /// every request, in both modes), else whatever the configuration names for
+    /// that exact model.
+    fn effort_in_force_for(&self, provider_id: &str, model: &str) -> Option<String> {
+        let (active_provider, active_model) = self.active_provider_and_model();
+        if active_provider == provider_id && active_model == model {
+            let current = self.current_reasoning_effort_value();
+            if current != "auto" {
+                return Some(current);
+            }
+        }
+        self.model_configured_effort(provider_id, model)
+    }
+
+    /// The effort the configuration names for this model, when it names one:
+    /// the server's per-model map in server mode (`model_reasoning_efforts`),
+    /// and nothing in direct mode, where `[connection]` carries a single flat
+    /// value for the endpoint rather than one per model.
+    fn model_configured_effort(&self, provider_id: &str, model: &str) -> Option<String> {
+        let state = self.server_backend_state.as_ref()?;
+        let provider = state
+            .providers
+            .iter()
+            .find(|provider| provider.id == provider_id)?;
+        crate::tui::models::lookup_model_value(&provider.model_reasoning_efforts, model)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// The provider's human name for the picker's header: the label the
+    /// server lists it under («ChatGPT (suscripción)», «PrimaLabs»), else the
+    /// id, never the wire kind — «OpenAI-compatible» names no provider and
+    /// reads as if the model had moved to another one.
+    fn effort_picker_provider_label(&self, provider_id: &str) -> String {
+        let label = self
+            .server_backend_state
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == provider_id)
+                    .map(|provider| provider.label.clone())
+            })
+            .or_else(|| {
+                let cwd = std::env::current_dir().ok();
+                blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+                    .into_iter()
+                    .find(|entry| entry.id == provider_id)
+                    .and_then(|entry| entry.label)
+            })
+            .map(|label| label.trim().to_string())
+            .filter(|label| !label.is_empty());
+        match label {
+            Some(label) if label != provider_id => format!("{label} ({provider_id})"),
+            Some(label) => label,
+            None if provider_id.is_empty() => {
+                i18n::t_simple(&self.lang, "effort-picker-no-provider").to_string()
+            }
+            None => provider_id.to_string(),
+        }
     }
 
     pub(super) fn update_effort_picker_filter(
@@ -905,6 +1006,186 @@ mod effort_picker_filter_tests {
             vec![None, Some("none"), Some("high"), Some("max")],
             "deepseek-v4-flash's own ladder, from the catalogue this machine has"
         );
+    }
+
+    /// 2026-12-03, seen live: after choosing `gpt-6.2-sol` on «ChatGPT
+    /// (suscripción)», the effort picker said «provider: OpenAI-compatible ·
+    /// modelo: inkling-2-mini» — the pair of the server's own last turn, not the
+    /// one this session is on — and offered the generic ladder instead of the
+    /// levels that model takes. `/model` writes the session's pair, so the
+    /// picker has to read the session's pair.
+    #[test]
+    fn the_effort_picker_reads_the_pair_the_session_is_on() {
+        let mut app = chatgpt_session_app();
+        app.open_effort_picker();
+
+        let Some(AppModal::EffortPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker opens");
+        };
+        assert!(
+            modal.subtitle.contains("gpt-6.2-sol"),
+            "the header must name the model that was just chosen: {}",
+            modal.subtitle
+        );
+        assert!(
+            !modal.subtitle.contains("inkling-2-mini"),
+            "and never the previous one: {}",
+            modal.subtitle
+        );
+        assert!(
+            modal.subtitle.contains("ChatGPT"),
+            "the provider goes by its label: {}",
+            modal.subtitle
+        );
+        let values: Vec<Option<&str>> = modal.options.iter().map(|o| o.value.as_deref()).collect();
+        assert_eq!(
+            values,
+            vec![
+                None,
+                Some("low"),
+                Some("medium"),
+                Some("high"),
+                Some("xhigh"),
+                Some("max")
+            ],
+            "the ladder of the model the session is on, not the generic one"
+        );
+    }
+
+    /// The picker opens with the effort in force already highlighted, so Enter
+    /// keeps it and one key changes it. Before, it always started on
+    /// «Default», which quietly meant «go back to what the model does».
+    #[test]
+    fn the_effort_picker_marks_the_effort_in_force() {
+        let mut app = chatgpt_session_app();
+        app.connection_snapshot.reasoning_effort = Some("xhigh".into());
+        app.open_effort_picker();
+
+        let Some(AppModal::EffortPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker opens");
+        };
+        let highlighted = modal
+            .filtered_indices
+            .get(modal.selected)
+            .and_then(|index| modal.options.get(*index))
+            .and_then(|option| option.value.clone());
+        assert_eq!(
+            highlighted.as_deref(),
+            Some("xhigh"),
+            "the effort this session already sends is the one under the cursor"
+        );
+
+        // And with nothing set, «Default» is what is under the cursor.
+        let mut fresh = chatgpt_session_app();
+        fresh.connection_snapshot.reasoning_effort = None;
+        fresh.open_effort_picker();
+        let Some(AppModal::EffortPicker(modal)) = fresh.modal.as_ref() else {
+            panic!("the picker opens");
+        };
+        let highlighted = modal
+            .filtered_indices
+            .get(modal.selected)
+            .and_then(|index| modal.options.get(*index))
+            .and_then(|option| option.value.clone());
+        assert_eq!(highlighted, None, "no effort set means «Default»");
+    }
+
+    /// «Default» used to say «usa el valor del provider/modelo», which answers
+    /// nothing. When the configuration names the effort this exact model runs,
+    /// the row says it.
+    #[test]
+    fn the_default_row_names_the_effort_this_model_would_use() {
+        let mut app = chatgpt_session_app();
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [
+                    {
+                        "id": "local",
+                        "label": "Local",
+                        "provider": "openai",
+                        "baseUrl": "http://local",
+                        "activeModel": "inkling-2-mini",
+                        "models": ["inkling-2-mini"]
+                    },
+                    {
+                        "id": "chatgpt",
+                        "label": "ChatGPT (suscripción)",
+                        "provider": "openai",
+                        "baseUrl": "https://chatgpt.com/backend-api/codex",
+                        "activeModel": "gpt-6.2-sol",
+                        "models": ["gpt-6.2-sol"],
+                        "modelEffortValues": {
+                            "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max"]
+                        },
+                        "modelReasoningEfforts": {"gpt-6.2-sol": "medium"}
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+        app.open_effort_picker();
+
+        let Some(AppModal::EffortPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker opens");
+        };
+        let default_row = modal
+            .options
+            .iter()
+            .find(|option| option.value.is_none())
+            .expect("there is always a «Default» row");
+        assert!(
+            default_row.detail.contains("medium"),
+            "the row says which effort the model would use: {}",
+            default_row.detail
+        );
+    }
+
+    /// A TUI in server mode whose session is on `chatgpt` / `gpt-6.2-sol`, while
+/// the server's own state still names the previous pair (`local` /
+/// `inkling-2-mini`) — the situation the 2026-12-03 report describes.
+fn chatgpt_session_app() -> App {
+    let mut app = App::default();
+    app.lang = crate::tui::i18n::lang_es();
+    app.connection_snapshot.mode = Some("server".into());
+    app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+    app.server_backend_state = Some(
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local",
+            "activeModel": "inkling-2-mini",
+            "providers": [
+                {
+                    "id": "local",
+                    "label": "Local",
+                    "provider": "openai",
+                    "baseUrl": "http://local",
+                    "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini"],
+                    "modelEffortValues": {
+                        "inkling-2-mini": ["minimal", "low", "medium", "high"]
+                    }
+                },
+                {
+                    "id": "chatgpt",
+                    "label": "ChatGPT (suscripción)",
+                    "provider": "openai",
+                    "baseUrl": "https://chatgpt.com/backend-api/codex",
+                    "activeModel": "gpt-6.2-sol",
+                    "models": ["gpt-6.2-sol"],
+                    "modelEffortValues": {
+                        "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max"]
+                    }
+                }
+            ]
+        }))
+        .unwrap(),
+    );
+    app.active_session_mut().expect("a session").provider_id = Some("chatgpt".into());
+    app.active_session_mut().expect("a session").model = Some("gpt-6.2-sol".into());
+    app
     }
 }
 

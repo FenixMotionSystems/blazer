@@ -825,6 +825,12 @@ pub(super) async fn handle_modal_enter(&mut self, key: crossterm::event::KeyEven
             return true;
         }
         if matches!(self.modal.as_ref(), Some(AppModal::AgentNew(_))) {
+            // Enter takes what the selectors are showing when there is
+            // something to take (a filter typed, or the arrows moved the
+            // highlight); otherwise it saves, as it always did.
+            if self.agent_new_commit_highlight() {
+                return true;
+            }
             self.agent_new_save();
             return true;
         }
@@ -1944,6 +1950,10 @@ where
                                         } else if app.return_to_task_models_from_picker() {
                                             // Esc on a picker borrowed by /models:
                                             // one step back, choosing nothing.
+                                        } else if app.agent_new_clear_filter() {
+                                            // Esc with something typed in a
+                                            // profile selector: the filter
+                                            // goes, the form stays.
                                         } else if app.handle_task_models_key(key) {
                                             // TaskModels Esc: save and close.
                                         } else {
@@ -3072,6 +3082,12 @@ where
                                     app.scroll_down_by(1);
                                 }
                                 (KeyCode::Up, _) => {
+                                    // The profile form's selectors answer the
+                                    // arrows before anything below: a filter
+                                    // narrows a list, and ↑/↓ walk it.
+                                    if app.agent_new_move_highlight(-1) {
+                                        continue;
+                                    }
                                     if app.handle_task_models_key(key) {
                                         continue;
                                     }
@@ -3180,6 +3196,9 @@ where
                                     }
                                 }
                                 (KeyCode::Down, _) => {
+                                    if app.agent_new_move_highlight(1) {
+                                        continue;
+                                    }
                                     if app.handle_task_models_key(key) {
                                         continue;
                                     }

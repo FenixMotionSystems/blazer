@@ -21,7 +21,7 @@ use crate::tools::ToolExecutor;
 use crate::tools::ToolType;
 use crate::{AgentDefinition, GenerationConfig, UserAgentGenerationConfig};
 
-use super::helpers::build_profile_listing;
+use super::helpers::{build_profile_listing, build_spawn_provider_listing};
 use super::todo_reminder::TodoReminder;
 use super::types::*;
 use super::{Agent, BackgroundAgentEvent};
@@ -1125,15 +1125,19 @@ impl AgentBuilder {
 
         // Inject profile listing into coordinator system prompt (not for sub-agents)
         let system_prompt = if !is_subagent {
-            if let Some(ref ucfg) = user_generation {
-                if !ucfg.profiles.is_empty() {
+            let with_profiles = match user_generation.as_ref() {
+                Some(ucfg) if !ucfg.profiles.is_empty() => {
                     format!("{}{}", system_prompt, build_profile_listing(&ucfg.profiles))
-                } else {
-                    system_prompt
                 }
-            } else {
-                system_prompt
-            }
+                _ => system_prompt,
+            };
+            // The providers a worker can be put on, always: a coordinator told
+            // it may name `provider` + `model` needs the names it may write.
+            format!(
+                "{}{}",
+                with_profiles,
+                build_spawn_provider_listing(&provider_catalog)
+            )
         } else {
             system_prompt
         };
@@ -1772,6 +1776,48 @@ mod tests {
                  questions about the cache"
             ),
             "the coordinator must be able to name the profile and say what it is for: {prompt}"
+        );
+    }
+
+    /// A coordinator that can be told `provider` + `model` needs to know what
+    /// this machine has, or it invents names and learns from a refusal. One
+    /// line per provider, its default model beside it: the whole catalogue
+    /// would be hundreds of ids on every request.
+    #[test]
+    fn the_coordinators_prompt_says_which_providers_a_worker_can_run_on() {
+        use blazer_common::llm::{ProviderConfig, ProviderKind};
+        let store = tempfile::TempDir::new().unwrap();
+        let mut catalog = std::collections::HashMap::new();
+        for (id, model) in [("chatgpt", "gpt-6.2-sol"), ("primo", "inkling-2-mini")] {
+            catalog.insert(
+                id.to_string(),
+                ProviderConfig {
+                    provider: ProviderKind::OpenAiCompat,
+                    base_url: format!("http://127.0.0.1:1/{id}/v1"),
+                    model_name: Some(model.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store.path().to_path_buf())
+            .session_id("provider-listing".into())
+            .provider_catalog(catalog)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let prompt = agent.combined_system_prompt();
+        assert!(
+            prompt.contains("chatgpt → gpt-6.2-sol") && prompt.contains("primo → inkling-2-mini"),
+            "the coordinator must know which providers it can hand work to: {prompt}"
+        );
+        assert!(
+            prompt.contains("provider"),
+            "and what to pass to say so: {prompt}"
         );
     }
 

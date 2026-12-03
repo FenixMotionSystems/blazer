@@ -178,6 +178,15 @@ pub enum Request {
         /// `client.toml` says. Absent follows the file.
         #[serde(default)]
         connection: Option<String>,
+        /// How hard the model should think: `none|minimal|low|medium|high|
+        /// xhigh|max`, the levels `/effort` takes. Absent follows the profile,
+        /// then the connection; the words that mean «send nothing» (`auto`,
+        /// `default`, or nothing at all) are for the host to read.
+        ///
+        /// Left out of the JSON when there is none, so an order written before
+        /// the field existed is byte for byte the same line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
@@ -723,6 +732,41 @@ mod tests {
         }
     }
 
+    /// How hard to think travels in the start order like the connection does.
+    /// An order written before the field existed means «nobody said», so the
+    /// profile and the connection keep deciding, exactly as they always did —
+    /// and that order re-encodes to the same line it came from.
+    #[test]
+    fn a_start_request_carries_the_effort_it_was_given() {
+        let with: Request = serde_json::from_str(
+            r#"{"type":"start","prompt":"hola","cwd":"/tmp","origin":"cli","effort":"xhigh"}"#,
+        )
+        .unwrap();
+        match &with {
+            Request::Start { effort, .. } => assert_eq!(effort.as_deref(), Some("xhigh")),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(
+            serde_json::to_string(&with)
+                .unwrap()
+                .contains(r#""effort":"xhigh""#),
+            "the level has to survive the encoder: {with:?}"
+        );
+
+        let without: Request = serde_json::from_str(
+            r#"{"type":"start","prompt":"hola","cwd":"/tmp","origin":"cli"}"#,
+        )
+        .unwrap();
+        match &without {
+            Request::Start { effort, .. } => assert_eq!(effort, &None),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(
+            !serde_json::to_string(&without).unwrap().contains("effort"),
+            "a level nobody gave is left out, not written as null"
+        );
+    }
+
     /// The fields the Deck needed are additive on both sides: an old client
     /// reads an answer from this host, and this host reads an old request.
     #[test]
@@ -810,6 +854,7 @@ mod tests {
                     mode: Some("auto".into()),
                     profile: Some("barato".into()),
                     connection: Some("direct".into()),
+                    effort: None,
                     name: Some("revision".into()),
                     max_cost: Some(2.5),
                     max_steps: Some(40),

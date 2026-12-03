@@ -18,7 +18,7 @@ use crate::host::{self, RuntimePaths};
 const INSTRUCTIONS: &str = r#"Blazer runs coding agents headless on this machine. Each one works alone in one folder, with its own model, its own context window and its own budget, and stops with a report. Use one the way you would use a subagent of your own, when the work is bounded and long: implement a change with its tests, chase a bug through a module, refactor, write a document from the code. It costs you none of your own context or quota and can run for hours. Do not use one for a two-minute job, or for work that needs a decision only you or the person can make halfway through.
 
 HOW IT GOES
-1. agent_models first when you do not know what this machine has: it lists the providers, models and profiles you can pick, and whether the person's server is reachable. Then agent_start with `prompt` and an absolute `cwd`. Pick the model with `profile` (a named profile from the person's Blazer config) or with `provider` + `model`; with neither, the person's active connection is used. `connection` chooses `direct` (the provider's own API from this machine) or `server` (through the person's Blazer server, which also gives the agent the server's tools: web search, GitHub, mail); leave it out to follow the person's own setting. A `profile` that does not exist is an error, not a silent fallback. Set `max_cost` (USD). It answers with the agent's real `name`: use that one, because a name already taken by a finished agent gets a suffix (`fix-2`).
+1. agent_models first when you do not know what this machine has: it lists the providers, models and profiles you can pick, and whether the person's server is reachable. Then agent_start with `prompt` and an absolute `cwd`. Pick the model with `profile` (a named profile from the person's Blazer config) or with `provider` + `model`; with neither, the person's active connection is used. `connection` chooses `direct` (the provider's own API from this machine) or `server` (through the person's Blazer server, which also gives the agent the server's tools: web search, GitHub, mail); leave it out to follow the person's own setting. A `profile` that does not exist is an error, not a silent fallback. `effort` says how hard it should think (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); `agent_models` lists the levels a model admits, leaving it out or saying `auto` sends nothing, and a level you pass beats the profile's. Set `max_cost` (USD). It answers with the agent's real `name`: use that one, because a name already taken by a finished agent gets a suffix (`fix-2`).
 2. Be told when it stops: right after agent_start, call agent_wait with `names: [<name>]` and without `timeout_ms`. It returns when the agent stops, however long that takes. Claude Code moves a tool call that runs past two minutes to the background: you go on working, and its result reaches you as a task notification when the agent stops. Nothing to poll and nothing to remember. While it waits it reports, once a minute, what the agent is doing (shown in /tasks). After you act on a stop, call agent_wait again the same way for the next one. No wait lasts longer than 55 minutes (25 when your harness cannot take progress reports), so a session waiting on a long agent wakes before its one-hour prompt cache goes cold. That answer is {"timed_out": true, "agent_stopped": false, …}: nothing failed, the agent is still working, and you just call agent_wait again the same way. A harness that never backgrounds a tool call can instead run `blazer agents watch <name> --once --jsonl` as a background shell command, which prints the next stop and exits; never pipe a watch into `head`, the pipe only ends when the watch dies. Use one way per agent, not both: each stop reaches whichever asks first, once. Stops come one at a time, oldest first, and none is lost; a permission you already answered does not come back. A permission or question left unanswered keeps the agent parked, doing nothing, until you reply.
 3. Act on the stop (below). 4. Review the result yourself: read the diff and run the tests. Its report says what it believes it did, not proof.
 
@@ -357,6 +357,7 @@ async fn call_tool(
                 mode: optional(&args, "mode"),
                 profile: optional(&args, "profile"),
                 connection: optional(&args, "connection"),
+                effort: optional(&args, "effort"),
                 name: optional(&args, "name"),
                 max_cost: args.get("max_cost").and_then(Value::as_f64),
                 max_steps: args
@@ -573,6 +574,7 @@ fn tool_definitions() -> Vec<Value> {
                     "mode": {"type": "string", "enum": ["ask", "edit", "auto", "yolo", "plan"], "description": "Permission mode; default auto (approves all but the always-denied). plan changes nothing."},
                     "profile": {"type": "string", "description": "A named agent profile from the person's Blazer config ([agents.<name>]): its base agent, provider and model. `agent_models` lists the ones that exist."},
                     "connection": {"type": "string", "enum": ["direct", "server"], "description": "How the agent reaches its model: `direct` (the provider's own API from this machine) or `server` (through the person's Blazer server, which also gives the agent the server's tools: web search, GitHub, mail). Omit to use whatever the person's connection is set to."},
+                    "effort": {"type": "string", "enum": crate::host::AGENT_EFFORT_LEVELS, "description": "How hard the model thinks. `agent_models` says which of these levels each model admits; where it says nothing, nobody knows and any of these may be refused by the provider. Omit it, or pass `auto`, to send nothing and let the provider's own default stand; a profile's level is used when this is absent, and this one overrules it."},
                     "name": {"type": "string", "description": "Short name to follow it by. Optional."},
                     "max_cost": {"type": "number", "description": "Spending cap in USD for the agent's whole life; it stops with `budget` when reached."},
                     "max_steps": {"type": "integer", "description": "Cap on model steps; it stops with `budget` when reached."},
@@ -583,7 +585,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "agent_models",
-            "description": "What this machine can run, before you start anything: the active connection, the named profiles, the direct providers with their models, and — when the person has a server configured — the providers and models that server has. `models` is capped at 40 per provider and `more` says how many were left out; name a `provider` to get its whole list. No key and no token is in this answer.",
+            "description": "What this machine can run, before you start anything: the active connection, the named profiles, the direct providers with their models, and — when the person has a server configured — the providers and models that server has. A provider's `efforts`, when present, maps a model to the reasoning levels it admits (the words `agent_start`'s `effort` takes); it is absent where nobody knows, so do not guess a level from it. `models` is capped at 40 per provider and `more` says how many were left out; name a `provider` to get its whole list. No key and no token is in this answer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1304,6 +1306,37 @@ mod tests {
         assert_eq!(forward.next_since, Some(30));
     }
 
+    /// `agent_start` can say how hard to think, in the words `/effort` uses,
+    /// and points at `agent_models` for the levels a model admits. A closed
+    /// list, never a free-text box: a level the provider does not know is its
+    /// own 400, hours from whoever typed it.
+    #[test]
+    fn agent_start_carries_the_effort_and_says_where_to_learn_the_levels() {
+        let tools = tool_definitions();
+        let start = tools
+            .iter()
+            .find(|tool| tool["name"] == "agent_start")
+            .expect("agent_start is one of the tools");
+        let effort = &start["inputSchema"]["properties"]["effort"];
+        assert_eq!(effort["type"], "string");
+        assert_eq!(
+            effort["enum"],
+            json!(["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+            "the levels the TUI knows and nothing else"
+        );
+        let description = effort["description"]
+            .as_str()
+            .expect("the schema explains the field");
+        assert!(
+            description.contains("agent_models"),
+            "it says where the levels each model admits are: {description}"
+        );
+        assert!(
+            description.contains("auto"),
+            "and that leaving it out, or saying auto, sends nothing: {description}"
+        );
+    }
+
     #[test]
     fn the_mcp_exposes_the_nine_tools_the_design_names() {
         let tools = tool_definitions();
@@ -1401,6 +1434,9 @@ mod tests {
         // What this machine has comes first, and the connection is a choice.
         assert!(instructions.contains("agent_models"));
         assert!(instructions.contains("`connection` chooses"));
+        // How hard it thinks is a choice too, and the levels a model admits
+        // are in `agent_models`.
+        assert!(instructions.contains("`effort`"));
         assert!(instructions.contains("web search"));
         assert!(instructions.contains("without `timeout_ms`"));
         assert!(instructions.contains("background"));
