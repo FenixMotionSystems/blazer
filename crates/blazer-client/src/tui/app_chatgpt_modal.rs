@@ -283,8 +283,8 @@ impl App {
 
     /// Whether this tab claims the key before the composer does.
     ///
-    /// Its keys are the ones its legend announces (`chatgpt-keys`): Enter, Esc
-    /// and the four letters. Before this, they reached the modal only through
+    /// Its keys are the ones the line under the card announces («d desvincular ·
+    /// r refrescar · esc cerrar»): Enter, Esc and the four letters. Before this, they reached the modal only through
     /// Enter's chain, so as characters they fell into the chat behind it and
     /// the letter was typed while nothing happened here (audit of 03-12).
     pub(super) fn chatgpt_takes_the_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
