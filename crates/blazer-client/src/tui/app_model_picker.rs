@@ -730,4 +730,56 @@ mod tests {
         let values: Vec<Option<&str>> = modal.options.iter().map(|o| o.value.as_deref()).collect();
         assert_eq!(values, vec![None, Some("low"), Some("max")]);
     }
+
+    /// The effort prompt follows the model in server mode too, on the
+    /// subscription that Javiju saw it fail on (audit of 03-12).
+    ///
+    /// 22-09 (223b1dff) `/model` still moved the server's active model, so the
+    /// gate — «the server confirmed the switch» — was true one line later and
+    /// the effort picker opened. Since 8492a4fb (15-11) `/model` writes the
+    /// SESSION's pair instead and never touches the server's, so the wait only
+    /// ended when the two happened to agree.
+    #[tokio::test]
+    async fn picking_a_chatgpt_model_in_server_mode_asks_for_the_effort_next() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "chatgpt",
+                "activeProviderLabel": "ChatGPT (suscripción)",
+                "activeModel": "gpt-6-luna",
+                "providers": [{
+                    "id": "chatgpt",
+                    "label": "ChatGPT (suscripción)",
+                    "provider": "chatgpt",
+                    "baseUrl": "https://chatgpt.com/backend-api/codex/responses",
+                    "activeModel": "gpt-6-luna",
+                    "models": ["gpt-6-luna", "gpt-6.2-sol"]
+                }]
+            }))
+            .unwrap(),
+        );
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6-luna".into()))
+            .expect("the session's pair");
+        app.open_model_picker_modal(
+            "Modelos",
+            "chatgpt",
+            vec!["gpt-6-luna".into(), "gpt-6.2-sol".into()],
+            Some("gpt-6-luna".into()),
+        );
+        assert!(
+            app.move_model_picker_selection(1),
+            "the second model is the one being picked"
+        );
+
+        app.confirm_model_picker().await;
+
+        assert!(
+            matches!(app.modal.as_ref(), Some(AppModal::EffortPicker(_))),
+            "picking a model must ask for its effort next, not drop the person back in the chat"
+        );
+    }
 }

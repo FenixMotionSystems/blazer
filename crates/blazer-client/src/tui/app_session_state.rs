@@ -3593,6 +3593,38 @@ mod session_switch_tests {
         let _ = std::fs::remove_dir_all(&other_workspace);
     }
 
+    /// In server mode the pair never reaches the transcript.
+    ///
+    /// `persist_focused_session_pair_in_dir` returns at its first line for
+    /// server sessions, and the comment promises the pair "will travel with
+    /// the request and be persisted through the session API (later step)".
+    /// That step does not exist: nothing in `blazer-server` appends a model
+    /// pair, so the session reopens with the server's default — the
+    /// «no guardaba modelo; se usará inkling-2-mini» of 03-12, which is how a
+    /// ChatGPT conversation came back on another provider.
+    #[test]
+    fn a_server_session_keeps_its_pair_in_its_own_transcript() {
+        let _home = HomeGuard::new();
+        let (other_workspace, entry) = a_session_from_another_folder("sesion-server-pareja");
+        let other_sessions = App::sessions_dir_for_workspace(&other_workspace);
+
+        let mut app = app_with_open_session(&entry, &other_sessions);
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
+            .expect("the pair on the focused session");
+        app.persist_focused_session_pair();
+
+        let there = blazer_core::session_file_path(&other_sessions, &entry.id);
+        let text = std::fs::read_to_string(&there).expect("the session's own file");
+        assert!(
+            text.contains("gpt-6.2-sol") && text.contains("chatgpt"),
+            "a server session's pair never reached its transcript: {text}"
+        );
+
+        let _ = std::fs::remove_dir_all(&other_workspace);
+    }
+
     /// `/compact undo` undoes the compaction of the conversation it is in, in
     /// the file that holds it. Named after the launch folder it found no
     /// emergency rung at all and said there was nothing to undo.

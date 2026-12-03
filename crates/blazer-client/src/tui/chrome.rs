@@ -1209,4 +1209,87 @@ mod narrow_header_tests {
             "{screen}"
         );
     }
+
+    /// The bar reads the pair the SESSION is on, not the server's default.
+    ///
+    /// Audited 03-12 against 223b1dff (22-09): there the windows were painted
+    /// whenever the TUI knew them, whatever the provider was. Since 41e46a95
+    /// the bar only shows them when the provider is a subscription, and the
+    /// checker is fed `active_provider_and_model()`, which in server mode is
+    /// the server's active pair. A session left on ChatGPT, with a server
+    /// whose default is the local model, keeps reading `$0.00+` — the 03-12
+    /// report — without one line of `/status` disagreeing with it, because
+    /// `/status` does read the session's pair.
+    #[test]
+    fn a_subscription_session_never_shows_a_price_though_the_server_default_is_another_provider() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [{
+                    "id": "local",
+                    "label": "Local",
+                    "provider": "openai",
+                    "baseUrl": "http://local",
+                    "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini"]
+                }]
+            }))
+            .unwrap(),
+        );
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
+            .expect("the session keeps its own pair");
+        app.set_session_spend_for_tests(SessionSpend {
+            usd: 0.0,
+            calls: 3,
+            unpriced: 3,
+            ..Default::default()
+        });
+
+        // With the windows the provider announced, those are the figures.
+        app.usage_windows = vec![blazer_common::usage::UsageWindow {
+            label: "5h".to_string(),
+            used_percent: 12.0,
+            window_minutes: 300,
+            resets_at_unix: None,
+        }];
+        let screen = top_bar(&mut app);
+        assert!(
+            !screen.contains("$0.00"),
+            "a subscription is not a price, whatever the server's default is: {screen}"
+        );
+        assert!(
+            screen.contains("5h 88%"),
+            "the windows the subscription announced must be the figure: {screen}"
+        );
+
+        // Without them, the word — not a figure the plan never charged.
+        app.usage_windows.clear();
+        let screen = top_bar(&mut app);
+        assert!(
+            !screen.contains("$0.00"),
+            "no windows is still not a price: {screen}"
+        );
+        assert!(screen.contains("suscripción"), "{screen}");
+    }
+
+    fn top_bar(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), app, &Theme::default()))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
 }

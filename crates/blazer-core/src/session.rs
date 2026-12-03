@@ -5010,6 +5010,33 @@ mod session_model_pair_tests {
         assert_eq!(pair.provider_id, None);
     }
 
+    // A ChatGPT conversation written by a build that never recorded the pair
+    // in its `session_meta` still names the model on every answer. 03-12 it
+    // came back as the server's default («Esta sesión no guardaba modelo; se
+    // usará inkling-2-mini»), so the last answer is the only witness left and
+    // it is worth more than the install's default.
+    #[test]
+    fn a_transcript_without_a_pair_in_its_meta_is_read_from_its_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw_entries(
+            dir.path(),
+            "sin-pareja",
+            &[
+                r#"{"type":"session_meta","title":"Vieja","ts":"2026-09-22T16:29:19Z"}"#,
+                r#"{"type":"user","content":"hola","ts":"2026-09-22T16:29:20Z"}"#,
+                r#"{"type":"assistant","content":"buenas","ts":"2026-09-22T16:29:26Z","model":"gpt-6.2-sol","provider":"chatgpt"}"#,
+            ],
+        );
+
+        let pair = load_session_model_pair_in_dir(dir.path(), "sin-pareja");
+        assert_eq!(
+            pair.model.as_deref(),
+            Some("gpt-6.2-sol"),
+            "the last answer names the model the session was on"
+        );
+        assert_eq!(pair.provider_id.as_deref(), Some("chatgpt"));
+    }
+
     #[test]
     fn a_session_keeps_the_last_model_and_provider() {
         let dir = tempfile::tempdir().unwrap();

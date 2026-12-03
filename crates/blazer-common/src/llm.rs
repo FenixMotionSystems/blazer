@@ -5084,6 +5084,30 @@ mod openai_compat_tests {
         );
     }
 
+    /// The subscription's GPT-6 models keep the ladder the reference had.
+    ///
+    /// Audited 03-12 against 223b1dff (22-09, the last tree in which ChatGPT
+    /// was used daily): then `gpt-6.2-sol` fell through to the generic row,
+    /// which offered `none`, `max` and no `xhigh`. Today it still falls
+    /// through, but that row lost `none`, so «do not think» stopped being an
+    /// option for the subscription's own models. `gpt-6*` is an OpenAI
+    /// reasoning family and this table is the only place it is not read as
+    /// one; the rung `xhigh` is missing too, which the model does take.
+    #[test]
+    fn a_gpt6_subscription_model_keeps_the_ladder_it_had() {
+        for model in ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-astra"] {
+            let (efforts, label) = valid_efforts_for_provider("chatgpt", model);
+            assert!(
+                efforts.contains(&"none"),
+                "{model} lost `none` (label: {label}): {efforts:?}"
+            );
+            assert!(
+                efforts.contains(&"max"),
+                "{model} lost `max` (label: {label}): {efforts:?}"
+            );
+        }
+    }
+
     #[test]
     fn props_url_drops_the_openai_compat_v1_suffix() {
         // Providers are configured with the `/v1` base, but `/props` is served
