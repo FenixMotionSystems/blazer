@@ -772,6 +772,10 @@ pub enum ClickAction {
     /// Answers exactly like Enter: it opens the row's sheet, and runs nothing —
     /// an order is run from there with `Ctrl+E`.
     OpenHelpEntry(usize),
+    /// A row of a list picker that answers like Enter (`/effort` and the orders
+    /// that borrow it, `/theme`, the MCP pickers): the visual index in its
+    /// filtered list. A click chooses it; the pointer only highlights it.
+    PickListRow(usize),
     // Sync modal (Target screen: pick a target row; Sessions screen: toggle
     // a diff row's checkbox; both screens also expose Push/Pull/Confirm as
     // real buttons per spec).

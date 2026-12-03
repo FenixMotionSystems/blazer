@@ -85,6 +85,11 @@ impl App {
                                 idx.min(modal.filtered_indices.len().saturating_sub(1));
                         }
                     }
+                    ClickAction::PickListRow(idx) => {
+                        // Highlight the row now; Enter's own handler answers
+                        // it between frames (`answer_pending_modal_click`).
+                        self.select_list_row(idx);
+                    }
                     ClickAction::OpenHelpEntry(idx) => {
                         // The row under the cursor becomes the selection, then
                         // the click answers exactly like Enter would: it reads
@@ -401,6 +406,7 @@ impl App {
                     | ClickAction::SelectModelEntry(_)
                     | ClickAction::SelectSessionEntry(_)
                     | ClickAction::OpenHelpEntry(_)
+                    | ClickAction::PickListRow(_)
                     | ClickAction::SyncSelectTarget(_)
                     | ClickAction::SyncToggleSession(_)
                     | ClickAction::SyncToggleMemory(_)
@@ -506,6 +512,7 @@ impl App {
                     }
                 }
             }
+            ClickAction::PickListRow(idx) => return self.select_list_row(idx),
             ClickAction::OpenHelpEntry(idx) => {
                 if let Some(AppModal::Help(modal)) = self.modal.as_mut() {
                     if idx < modal.filtered_indices.len() && modal.selected != idx {
@@ -547,6 +554,24 @@ impl App {
             let visual_idx = modal.scroll + y.saturating_sub(area.y + 1) as usize;
             return (visual_idx < modal.filtered_indices.len())
                 .then_some(ClickAction::OpenHelpEntry(visual_idx));
+        }
+
+        // The pickers that answer like Enter: hit-tested against the list as
+        // it was drawn by `list_view::draw`, whatever sits above it (the MCP
+        // actions have no filter box, so the `+4` below would miss their rows).
+        if matches!(
+            self.modal.as_ref(),
+            Some(
+                AppModal::EffortPicker(_)
+                    | AppModal::ThemePicker(_)
+                    | AppModal::McpActionPicker(_)
+                    | AppModal::McpRegistryPicker(_)
+            )
+        ) {
+            return self
+                .modal_list
+                .and_then(|geometry| geometry.index_at(y))
+                .map(ClickAction::PickListRow);
         }
 
         let inner = area.inner(ratatui::layout::Margin {

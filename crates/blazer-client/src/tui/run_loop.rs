@@ -1203,29 +1203,7 @@ where
             }
         }
 
-        if let Some(action) = app.pending_modal_click.take() {
-            match action {
-                ClickAction::SelectModelEntry(_) => {
-                    let _ = app.confirm_model_picker().await;
-                }
-                ClickAction::SelectProviderEntry(_) => {
-                    let _ = app.confirm_provider_picker().await;
-                }
-                ClickAction::SelectSessionEntry(_) => {
-                    let _ = app.confirm_session_picker().await;
-                }
-                ClickAction::SyncSetPush => {
-                    app.sync_set_action(crate::tui::app_sync_modal::SyncAction::Push);
-                }
-                ClickAction::SyncSetPull => {
-                    app.sync_set_action(crate::tui::app_sync_modal::SyncAction::Pull);
-                }
-                ClickAction::SyncConfirm => {
-                    app.sync_modal_advance_or_confirm().await;
-                }
-                _ => {}
-            }
-        }
+        app.answer_pending_modal_click().await;
 
         app.process_next_targeted_wake().await;
         let queue_len_before = app.command_queue().len();
