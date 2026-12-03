@@ -48,6 +48,21 @@ pub(super) enum PasteOutcome {
     Empty,
 }
 
+/// A paste with more lines than this is folded into a chip.
+///
+/// Ten lines is Vibe's bar rather than opencode's three: this is a coding
+/// agent, and a three-line snippet or a 150-character stack frame pasted into a
+/// sentence is an ordinary thing to do. What hurts is the page-long log.
+pub(super) const MAX_INLINE_LINES: usize = 10;
+/// A paste with more characters than this is folded too, however few lines it
+/// has: one endless minified line also fills the box.
+pub(super) const MAX_INLINE_CHARS: usize = 1000;
+
+/// Too long to keep in the composer.
+pub(super) fn is_long_paste(text: &str) -> bool {
+    text.chars().count() > MAX_INLINE_CHARS || text.lines().count() > MAX_INLINE_LINES
+}
+
 /// Split pasted text into path candidates.
 ///
 /// Explorer's "Copy as path" quotes the path (`"C:\Users\me\shot.png"`), which
@@ -77,24 +92,105 @@ fn split_pasted_paths(text: &str) -> Vec<String> {
     tokens
 }
 
-impl App {
-    /// A paste that arrived as text, routed to wherever the keyboard is: the
-    /// provider API-key field, the custom-provider form, or the composer.
-    pub(super) fn paste_text_key(&mut self, text: &str) {
-        if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
-            if let Some(step) = modal.api_key_step.as_mut() {
-                step.input.insert_str(step.cursor, text);
-                step.cursor += text.len();
-                return;
-            }
+/// One line out of a paste, for a field that is one line.
+///
+/// Tabs and line breaks become a single space — a pasted table still reads as
+/// its words — and control characters go, because a field cannot show them and
+/// they would still travel with the message. Empty when nothing printable is
+/// left, which is what tells a field there is nothing to take.
+pub(super) fn paste_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if ch == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
         }
-        if matches!(self.modal, Some(AppModal::ProviderCustom(_))) {
-            self.provider_custom_paste_text(text);
+        out.push(ch);
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+
+/// What a `v` chord means, or `None` when it is not a paste at all.
+///
+/// Which chord arrives is up to the terminal, and almost every one of them
+/// keeps some form of it: Windows Terminal and VS Code keep Ctrl+V for
+/// themselves, so Ctrl+Alt+V and Alt+V exist for them; nearly every Linux
+/// terminal pastes on Ctrl+Shift+V. Two arms of the key match used to decide
+/// this, and the Ctrl+Shift+V one simply was not there — the key vanished. One
+/// table instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PasteShortcut {
+    /// The clipboard's text, and its image only when there is no text.
+    Text,
+    /// The clipboard's image, whatever else the clipboard carries.
+    Image,
+}
+
+/// Which paste `modifiers` asks for, if any. Ctrl anywhere means text (Ctrl+V,
+/// Ctrl+Shift+V, Ctrl+Alt+V — the last two are what the terminals that keep
+/// Ctrl+V leave us); Alt without Ctrl means the image alone.
+pub(super) fn paste_shortcut(modifiers: KeyModifiers) -> Option<PasteShortcut> {
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        return Some(PasteShortcut::Text);
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        return Some(PasteShortcut::Image);
+    }
+    None
+}
+
+impl App {
+    /// One paste, routed by one table.
+    ///
+    /// The keyboard has a single owner at a time: whatever modal is open owns
+    /// it, and the composer gets the paste only when no modal is. This used to
+    /// be a chain of two special cases — the provider API-key field and the
+    /// custom-provider form — and the composer, so a paste aimed at any other
+    /// modal (a filter, the profile form, the sync slug) was dropped without a
+    /// word (audit 03-12, #14).
+    ///
+    /// The empty-paste notice belongs to the composer alone: a paste a modal
+    /// took is not a paste that failed, and one a modal with no field swallowed
+    /// has nowhere else to go.
+    pub(super) fn paste_text(&mut self, text: &str) {
+        let mut clipboard = SystemClipboard;
+        self.paste_text_with(text, &mut clipboard);
+    }
+
+    /// [`App::paste_text`] with the clipboard handed in, so a test can deliver
+    /// an empty paste without reading — or attaching — what the machine has
+    /// copied.
+    pub(super) fn paste_text_with(&mut self, text: &str, clipboard: &mut dyn ClipboardImage) {
+        if self.modal_paste_text(text) || self.modal.is_some() {
             return;
         }
-        if self.modal.is_none() && self.paste_into_input_box(text) == PasteOutcome::Empty {
+        if self.paste_with(text, clipboard) == PasteOutcome::Empty {
             self.raise_paste_hint();
         }
+    }
+
+    /// Every modal with a text field, and where its paste goes. Each one
+    /// answers for its own field and returns false when it is not the open
+    /// modal; `AppModal`'s order is kept only so the table reads like the enum.
+    fn modal_paste_text(&mut self, text: &str) -> bool {
+        self.model_picker_paste_text(text)
+            || self.effort_picker_paste_text(text)
+            || self.provider_picker_paste_text(text)
+            || self.provider_custom_paste_text(text)
+            || self.session_picker_paste_text(text)
+            || self.mcp_picker_paste_text(text)
+            || self.agents_list_paste_text(text)
+            || self.agent_new_paste_text(text)
+            || self.sync_modal_paste_text(text)
+            || self.help_paste_text(text)
+            || self.theme_picker_paste_text(text)
+            || self.key_entry_paste(text)
+            || self.generation_approval_paste(text)
+            || self.modal_text_paste(text)
     }
 
     /// The paste brought nothing at all. On Windows that is what a terminal
@@ -133,8 +229,17 @@ impl App {
                 }
                 return PasteOutcome::Images(count);
             }
+            // The same text again, right after the chip it became: it wanted
+            // to see it, not to paste it twice.
+            if self.expand_chip_at_cursor(text) {
+                return PasteOutcome::Text;
+            }
             self.push_undo();
-            self.insert_text_at_cursor(text);
+            if is_long_paste(text) {
+                self.insert_long_paste_chip(text);
+            } else {
+                self.insert_text_at_cursor(text);
+            }
             return PasteOutcome::Text;
         }
 
@@ -166,6 +271,112 @@ impl App {
             Err(error) => Err(error),
         }
     }
+
+    /// What the chip for a long paste reads, in the session's language.
+    fn long_paste_label(&self, text: &str) -> String {
+        let lines = text.lines().count();
+        if lines > MAX_INLINE_LINES {
+            crate::tui::i18n::t(&self.lang, "paste-chip-lines", &[("lines", &lines)]).to_string()
+        } else {
+            let chars = text.chars().count();
+            crate::tui::i18n::t(&self.lang, "paste-chip-chars", &[("chars", &chars)]).to_string()
+        }
+    }
+
+    /// Put the chip in the box and keep the text beside it.
+    fn insert_long_paste_chip(&mut self, text: &str) {
+        let label = self.long_paste_label(text);
+        self.insert_text_at_cursor(&label);
+        if let Some(session) = self.active_session_mut() {
+            session.collapsed_pastes.push(super::session_state::CollapsedPaste {
+                label,
+                text: text.to_string(),
+            });
+        }
+        // Said once, where the person is looking: a chip nobody can unfold is
+        // a lost message.
+        self.toasts.push(
+            crate::tui::toast::ToastKind::Info,
+            "Blazer",
+            crate::tui::i18n::t_simple(&self.lang, "paste-chip-hint"),
+        );
+    }
+
+    /// The same text pasted again with the cursor right after its chip: the
+    /// chip turns back into the text, which is how a paste is read in full.
+    fn expand_chip_at_cursor(&mut self, text: &str) -> bool {
+        let Some(session) = self.active_session_mut() else {
+            return false;
+        };
+        let cursor = session.input_cursor.min(session.input.len());
+        if !session.input.is_char_boundary(cursor) {
+            return false;
+        }
+        let found = session.collapsed_pastes.iter().position(|paste| {
+            paste.text == text
+                && cursor >= paste.label.len()
+                && session.input[..cursor].ends_with(paste.label.as_str())
+        });
+        let Some(index) = found else {
+            return false;
+        };
+        let paste = session.collapsed_pastes.remove(index);
+        let start = cursor - paste.label.len();
+        session.input.replace_range(start..cursor, &paste.text);
+        session.input_cursor = start + paste.text.len();
+        self.refresh_command_menu();
+        true
+    }
+
+    /// Every chip still in the box becomes the text it stands for.
+    ///
+    /// Called where the composer's text becomes a message: the model reads the
+    /// paste, never the chip. Two chips with the same label (two pastes of the
+    /// same size) are expanded left to right, in the order they were pasted,
+    /// and a record whose chip is no longer in the box — deleted, or undone —
+    /// is dropped with it.
+    pub(super) fn expand_collapsed_pastes(&mut self) {
+        let Some(session) = self.active_session_mut() else {
+            return;
+        };
+        if session.collapsed_pastes.is_empty() {
+            return;
+        }
+        let records = std::mem::take(&mut session.collapsed_pastes);
+        let mut input = std::mem::take(&mut session.input);
+        let mut cursor = session.input_cursor.min(input.len());
+        // Newest first, keeping no more records per label than the box shows.
+        let mut kept: Vec<super::session_state::CollapsedPaste> =
+            Vec::with_capacity(records.len());
+        for record in records.into_iter().rev() {
+            let occurrences = input.matches(record.label.as_str()).count();
+            let already = kept
+                .iter()
+                .filter(|paste| paste.label == record.label)
+                .count();
+            if already < occurrences {
+                kept.push(record);
+            }
+        }
+        kept.reverse();
+        for record in kept {
+            let Some(at) = input.find(record.label.as_str()) else {
+                continue;
+            };
+            let end = at + record.label.len();
+            input.replace_range(at..end, &record.text);
+            if end <= cursor {
+                cursor = cursor - record.label.len() + record.text.len();
+            } else if at < cursor {
+                // The cursor was inside the chip: it ends up at the end of the
+                // text the chip stood for, never in the middle of a byte.
+                cursor = at + record.text.len();
+            }
+        }
+        session.input_cursor = cursor.min(input.len());
+        session.input = input;
+        self.refresh_command_menu();
+    }
 }
 
 /// The paths in `text` when EVERY token is an image (or an audio/video file)
@@ -193,20 +404,20 @@ mod paste_tests {
 
     /// A clipboard that hands over `path` (or nothing) and counts reads, so a
     /// test can prove the image was never asked for when text came.
-    struct FakeClipboard {
+    pub(super) struct FakeClipboard {
         path: Option<String>,
         reads: usize,
     }
 
     impl FakeClipboard {
-        fn with(path: &str) -> Self {
+        pub(super) fn with(path: &str) -> Self {
             Self {
                 path: Some(path.to_string()),
                 reads: 0,
             }
         }
 
-        fn empty() -> Self {
+        pub(super) fn empty() -> Self {
             Self {
                 path: None,
                 reads: 0,
@@ -385,5 +596,401 @@ mod paste_tests {
         assert_eq!(split_pasted_paths("  'x y.png'  "), vec!["x y.png"]);
         assert_eq!(split_pasted_paths("--file=\"a b.png\""), vec!["--file=a b.png"]);
         assert!(split_pasted_paths("   \n\t ").is_empty());
+    }
+}
+
+/// A paste too long to sit in the composer becomes one chip, and the text it
+/// stands for waits beside it (audit 03-12, #15: a long paste filled the box
+/// with lines and there was no way to fold it away).
+#[cfg(test)]
+mod long_paste_tests {
+    use super::paste_tests::FakeClipboard;
+    use super::*;
+    use crate::tui::i18n;
+
+    fn twenty_lines() -> String {
+        (1..=20)
+            .map(|n| format!("línea {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn chip(app: &App, lines: isize) -> String {
+        i18n::t(&app.lang, "paste-chip-lines", &[("lines", &lines)]).to_string()
+    }
+
+    #[test]
+    fn a_paste_of_more_than_ten_lines_becomes_a_chip() {
+        let text = twenty_lines();
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+
+        let outcome = app.paste_with(&text, &mut clipboard);
+
+        assert_eq!(outcome, PasteOutcome::Text);
+        let expected = chip(&app, 20);
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, expected);
+        assert_eq!(session.collapsed_pastes.len(), 1);
+        assert_eq!(
+            session.collapsed_pastes[0].text, text,
+            "the text the chip stands for is kept whole"
+        );
+    }
+
+    #[test]
+    fn a_paste_of_more_than_a_thousand_characters_becomes_a_chip() {
+        let text = "x".repeat(1001);
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+
+        app.paste_with(&text, &mut clipboard);
+
+        let expected = i18n::t(&app.lang, "paste-chip-chars", &[("chars", &1001isize)]).to_string();
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, expected);
+        assert_eq!(session.collapsed_pastes.len(), 1);
+    }
+
+    #[test]
+    fn a_short_paste_keeps_every_line_in_the_box() {
+        let text = (1..=10)
+            .map(|n| format!("línea {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+
+        app.paste_with(&text, &mut clipboard);
+
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, text, "ten lines still fit in the box");
+        assert!(session.collapsed_pastes.is_empty());
+    }
+
+    #[test]
+    fn pasting_the_same_text_again_right_after_the_chip_shows_it_in_full() {
+        let text = twenty_lines();
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+        app.paste_with(&text, &mut clipboard);
+
+        // The cursor sits right after the chip the first paste left.
+        app.paste_with(&text, &mut clipboard);
+
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, text, "the chip became the text it stood for");
+        assert!(
+            session.collapsed_pastes.is_empty(),
+            "and the text is no longer waiting beside it"
+        );
+    }
+}
+
+/// What happens to the chip after the box: the model must never read a chip,
+/// and re-pasting must be able to unfold one.
+#[cfg(test)]
+mod long_paste_flow_tests {
+    use super::paste_tests::FakeClipboard;
+    use super::*;
+
+    fn lines(prefix: &str, count: usize) -> String {
+        (1..=count)
+            .map(|n| format!("{prefix} {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A session that is mid-turn, so a submit queues instead of running a
+    /// turn: the queued text is what the model would have been given.
+    fn busy_app() -> App {
+        let mut app = App::default();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.active_session_mut().unwrap().agent_host_tx = Some(tx);
+        std::mem::forget(rx);
+        app
+    }
+
+    #[tokio::test]
+    async fn the_message_that_leaves_the_box_carries_the_text_and_not_the_chip() {
+        let text = lines("línea", 20);
+        let mut app = busy_app();
+        let mut clipboard = FakeClipboard::empty();
+        app.paste_with(&text, &mut clipboard);
+
+        app.handle_submit().await;
+
+        let queued: Vec<String> = app
+            .command_queue()
+            .peek_up_to(8)
+            .iter()
+            .filter_map(|command| match command {
+                blazer_core::command_queue::QueuedCommand::UserTurn { text, .. } => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            queued,
+            vec![text],
+            "the model gets the paste, never the chip that stood for it"
+        );
+    }
+
+    #[test]
+    fn two_chips_are_expanded_in_the_order_they_were_pasted() {
+        let first = lines("una", 20);
+        let second = lines("otra", 20);
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+        app.paste_with(&first, &mut clipboard);
+        app.paste_with(" y además ", &mut clipboard);
+        app.paste_with(&second, &mut clipboard);
+
+        app.expand_collapsed_pastes();
+
+        assert_eq!(
+            app.active_session().unwrap().input,
+            format!("{first} y además {second}"),
+            "left to right, each chip by the text it stood for"
+        );
+    }
+
+    #[test]
+    fn a_chip_that_was_undone_does_not_haunt_the_next_one() {
+        let first = lines("vieja", 20);
+        let second = lines("nueva", 20);
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+        app.paste_with(&first, &mut clipboard);
+        app.undo_input();
+        app.paste_with(&second, &mut clipboard);
+
+        app.expand_collapsed_pastes();
+
+        assert_eq!(
+            app.active_session().unwrap().input,
+            second,
+            "the chip that was undone took its text with it"
+        );
+    }
+
+    #[test]
+    fn the_cursor_ends_after_the_text_a_chip_stood_for() {
+        let text = lines("línea", 20);
+        let mut app = App::default();
+        let mut clipboard = FakeClipboard::empty();
+        app.paste_with(&text, &mut clipboard);
+        app.paste_with(" delante", &mut clipboard);
+
+        app.expand_collapsed_pastes();
+
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, format!("{text} delante"));
+        assert_eq!(session.input_cursor, session.input.len());
+    }
+}
+
+/// Where one paste goes, modal by modal.
+///
+/// The chain this replaced knew exactly two modals — the provider API-key step
+/// and the custom-provider form — and the composer. A paste aimed at anything
+/// else (a filter, the profile form) was dropped in silence: the person saw the
+/// clipboard do nothing at all (audit 03-12, #14).
+#[cfg(test)]
+mod paste_routing_tests {
+    use super::*;
+    use crate::tui::app_tools::ToolsModal;
+
+    fn model_picker(models: &[&str]) -> AppModal {
+        AppModal::ModelPicker(ModelPickerModal {
+            title: String::new(),
+            subtitle: String::new(),
+            all_models: models.iter().map(|m| m.to_string()).collect(),
+            model_labels: vec![None; models.len()],
+            filtered_indices: (0..models.len()).collect(),
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            target: PickerTarget::Active,
+        })
+    }
+
+    #[test]
+    fn a_paste_with_the_model_picker_open_narrows_its_filter() {
+        let mut app = App::default();
+        app.modal = Some(model_picker(&["claude-sonnet-4", "gpt-5.1"]));
+
+        app.paste_text("gpt");
+
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("the paste closed the picker");
+        };
+        assert_eq!(modal.filter, "gpt");
+        assert_eq!(
+            modal.filtered_indices,
+            vec![1],
+            "the filter is re-run after the paste, not after the next key"
+        );
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "",
+            "the composer behind the modal took the paste"
+        );
+    }
+
+    #[test]
+    fn a_paste_with_the_profile_form_open_lands_in_the_focused_field() {
+        let mut app = App::default();
+        let mut form = AgentNewModal::new(Vec::new(), Vec::new(), Vec::new());
+        form.focused_field = AgentFormField::Description;
+        form.name = "sin tocar".into();
+        app.modal = Some(AppModal::AgentNew(form));
+
+        app.paste_text("revisa\nlos parches");
+
+        let Some(AppModal::AgentNew(form)) = app.modal.as_ref() else {
+            panic!("the paste closed the form");
+        };
+        assert_eq!(
+            form.description, "revisa los parches",
+            "a one-line field takes one line, and not the line break"
+        );
+        assert_eq!(form.name, "sin tocar", "the paste went to the wrong field");
+        assert_eq!(app.active_session().unwrap().input, "");
+    }
+
+    #[test]
+    fn a_paste_with_help_open_narrows_its_filter() {
+        let mut app = App::default();
+        app.modal = Some(AppModal::Help(HelpModal {
+            all: Vec::new(),
+            filtered_indices: Vec::new(),
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            detail_open: false,
+        }));
+
+        app.paste_text("copiar");
+
+        let Some(AppModal::Help(modal)) = app.modal.as_ref() else {
+            panic!("the paste closed help");
+        };
+        assert_eq!(modal.filter, "copiar");
+        assert_eq!(app.active_session().unwrap().input, "");
+    }
+
+    #[test]
+    fn a_paste_with_a_modal_that_has_no_field_never_reaches_the_composer() {
+        let mut app = App::default();
+        app.modal = Some(AppModal::Tools(ToolsModal { selected: 0 }));
+
+        app.paste_text("texto que nadie pidio");
+
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "",
+            "a modal without a field must swallow the paste, not leak it behind itself"
+        );
+        assert!(
+            app.toasts.is_empty(),
+            "the empty-paste notice is the composer's, not a modal's"
+        );
+    }
+
+    #[test]
+    fn a_paste_that_a_modal_takes_raises_no_empty_paste_notice() {
+        let mut app = App::default();
+        app.modal = Some(model_picker(&["gpt-5.1"]));
+
+        // An empty paste is what a terminal that keeps Ctrl+V leaves behind
+        // when the clipboard holds only an image.
+        app.paste_text("");
+
+        assert!(
+            app.toasts.is_empty(),
+            "the paste went to a modal: there is nothing to tell the composer about"
+        );
+    }
+}
+
+/// The chords that paste, and what each one pastes.
+///
+/// Reported from a Linux terminal: Ctrl+Shift+V — the paste chord of most
+/// terminals — did nothing, because the key match took Ctrl+V only without
+/// Shift (audit 03-12, #14 and the lot's `paste-shortcuts`).
+#[cfg(test)]
+mod paste_shortcut_tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('v'), modifiers)
+    }
+
+    #[test]
+    fn ctrl_shift_v_pastes_text() {
+        let v = key(KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert_eq!(
+            paste_shortcut(v.modifiers),
+            Some(PasteShortcut::Text),
+            "Ctrl+Shift+V is how most Linux terminals paste"
+        );
+    }
+
+    #[test]
+    fn the_chords_the_terminals_leave_us_keep_their_meaning() {
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ] {
+            assert_eq!(
+                paste_shortcut(modifiers),
+                Some(PasteShortcut::Text),
+                "{modifiers:?}: a Ctrl chord pastes text"
+            );
+        }
+        for modifiers in [KeyModifiers::ALT, KeyModifiers::ALT | KeyModifiers::SHIFT] {
+            assert_eq!(
+                paste_shortcut(modifiers),
+                Some(PasteShortcut::Image),
+                "{modifiers:?}: Alt+V is the image one"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_v_is_not_a_paste() {
+        assert_eq!(paste_shortcut(KeyModifiers::NONE), None);
+        assert_eq!(paste_shortcut(KeyModifiers::SHIFT), None);
+    }
+
+    #[test]
+    fn the_help_names_every_chord_that_pastes() {
+        for lang_tag in ["es", "en"] {
+            let lang: unic_langid::LanguageIdentifier = lang_tag.parse().expect("valid tag");
+            let entries = crate::tui::modals::help_entries();
+            let ctrl_v = entries
+                .iter()
+                .find(|entry| {
+                    crate::tui::i18n::t_simple(&lang, entry.title_key).to_string() == "Ctrl+V"
+                })
+                .unwrap_or_else(|| panic!("{lang_tag}: no Ctrl+V help entry"));
+            let detail = crate::tui::i18n::t_simple(&lang, ctrl_v.detail_key).to_string();
+            assert!(detail.contains("Ctrl+Shift+V"), "{lang_tag}: {detail}");
+            assert!(detail.contains("Ctrl+Alt+V"), "{lang_tag}: {detail}");
+            let alt_v = entries
+                .iter()
+                .find(|entry| {
+                    crate::tui::i18n::t_simple(&lang, entry.title_key).to_string() == "Alt+V"
+                })
+                .unwrap_or_else(|| panic!("{lang_tag}: no Alt+V help entry"));
+            let detail = crate::tui::i18n::t_simple(&lang, alt_v.detail_key).to_string();
+            assert!(detail.contains("Alt+V"), "{lang_tag}: {detail}");
+        }
     }
 }

@@ -698,6 +698,9 @@ attach-clipboard-no-image-windows = No hay imagen en el portapapeles.
 attach-clipboard-error = No se pudo leer el portapapeles: { $error }
 attach-save-error = No se pudo guardar la imagen pegada: { $error }
 paste-empty-hint = El pegado llegó vacío. Para adjuntar la imagen del portapapeles usa Alt+V (Windows Terminal y VS Code se quedan Ctrl+V).
+paste-chip-lines = [Pegado { $lines } líneas]
+paste-chip-chars = [Pegado { $chars } caracteres]
+paste-chip-hint = Pegado largo resumido en un chip: pega el mismo texto otra vez para verlo entero.
 attach-not-supported = /attach no está soportado en este sistema operativo.
 attach-not-an-image = /attach no admite { $path }. Acepta imágenes (png, jpg, jpeg, webp, gif), audio (mp3, wav, ogg, flac, m4a) y vídeo (mp4, mov, webm, avi, wmv, mkv). Para otros ficheros, escribe su ruta con @ y el agente la leerá.
 attach-too-big = { $path } ocupa { $size } MB y /attach admite hasta { $max } MB: el fichero viaja entero dentro de la petición al modelo.
@@ -1689,7 +1692,7 @@ help-key-ctrl-y-detail = Vuelve a aplicar la edición que Ctrl+Z acaba de deshac
 
 help-key-ctrl-v-title = Ctrl+V
 help-key-ctrl-v-summary = Pegar: el texto manda; sin texto, la imagen del portapapeles.
-help-key-ctrl-v-detail = Con texto en el portapapeles, lo pega en la posición del cursor. Si el texto es una o varias rutas de imágenes que existen (con o sin comillas, una por línea), las adjunta en vez de escribirlas. Sin texto, adjunta la imagen del portapapeles. Ojo: Windows Terminal y la terminal de VS Code se quedan Ctrl+V; ahí pega la imagen con Ctrl+Alt+V (o Alt+V). En el selector de providers pega también en el campo de la clave y en el formulario de proveedor personalizado.
+help-key-ctrl-v-detail = Con texto en el portapapeles, lo pega en la posición del cursor: en el compositor y en el campo de texto de cualquier modal abierto (los filtros de los selectores, los formularios, la clave del proveedor, el título de una sesión). Ctrl+Shift+V pega lo mismo: es el atajo de pegado de casi todas las terminales de Linux. Si el texto es una o varias rutas de imágenes que existen (con o sin comillas, una por línea), las adjunta en vez de escribirlas. Sin texto, adjunta la imagen del portapapeles. Ojo: Windows Terminal y la terminal de VS Code se quedan Ctrl+V para ellas; ahí llega Ctrl+Shift+V con el pegado de la terminal, y Ctrl+Alt+V o Alt+V también (el último, la imagen).
 
 help-key-alt-v-title = Alt+V
 help-key-alt-v-summary = Adjuntar la imagen del portapapeles, sin depender de Ctrl+V.

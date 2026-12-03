@@ -698,6 +698,9 @@ attach-clipboard-no-image-windows = No image in the clipboard.
 attach-clipboard-error = Could not read the clipboard: { $error }
 attach-save-error = Could not save the pasted image: { $error }
 paste-empty-hint = The paste arrived empty. To attach the clipboard image use Alt+V (Windows Terminal and VS Code keep Ctrl+V for themselves).
+paste-chip-lines = [Pasted { $lines } lines]
+paste-chip-chars = [Pasted { $chars } characters]
+paste-chip-hint = Long paste folded into a chip: paste the same text again to see it in full.
 attach-not-supported = /attach is not supported on this operating system.
 attach-not-an-image = /attach does not take { $path }. It takes images (png, jpg, jpeg, webp, gif), audio (mp3, wav, ogg, flac, m4a) and video (mp4, mov, webm, avi, wmv, mkv). For other files, write the path with @ and the agent will read it.
 attach-too-big = { $path } is { $size } MB and /attach takes up to { $max } MB: the file travels whole inside the request to the model.
@@ -1690,7 +1693,7 @@ help-key-ctrl-y-detail = Reapplies the edit that Ctrl+Z just undid in the input.
 
 help-key-ctrl-v-title = Ctrl+V
 help-key-ctrl-v-summary = Paste: text wins; with no text, the clipboard image.
-help-key-ctrl-v-detail = With text on the clipboard, pastes it at the cursor. If the text is one or more image paths that exist (quoted or not, one per line), it attaches them instead of typing them. With no text, it attaches the clipboard image. Note: Windows Terminal and VS Code's terminal keep Ctrl+V for themselves; paste the image with Ctrl+Alt+V (or Alt+V) there. In the provider picker it also pastes into the key field and into the custom provider form.
+help-key-ctrl-v-detail = With text on the clipboard, pastes it at the cursor: in the composer and in the text field of any open modal (the selectors' filters, the forms, the provider key, a session title). Ctrl+Shift+V pastes the same: it is the paste chord of nearly every Linux terminal. If the text is one or more image paths that exist (quoted or not, one per line), it attaches them instead of typing them. With no text, it attaches the clipboard image. Note: Windows Terminal and VS Code's terminal keep Ctrl+V for themselves; there Ctrl+Shift+V arrives as the terminal's own paste, and Ctrl+Alt+V or Alt+V work too (the last one, the image).
 
 help-key-alt-v-title = Alt+V
 help-key-alt-v-summary = Attach the clipboard image, without depending on Ctrl+V.

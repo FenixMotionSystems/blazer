@@ -950,6 +950,15 @@ impl AgentNewModal {
         let _ = self.with_cursor(move |cursor, text| cursor.insert(text, c));
     }
 
+    /// Text pasted into the focused field, or into the focused selector's
+    /// filter. One line, and only what the field takes: exactly as if each
+    /// character had been typed, guards included.
+    pub fn paste_text(&mut self, text: &str) {
+        for c in crate::tui::paste::paste_line(text).chars() {
+            self.type_char(c);
+        }
+    }
+
     /// Ctrl+Backspace: the word before the cursor in the focused text field —
     /// or, in a selector, the last word of what is being filtered.
     pub fn delete_word(&mut self) {

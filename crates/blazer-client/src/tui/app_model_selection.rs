@@ -70,6 +70,21 @@ impl App {
         true
     }
 
+    /// Text pasted while the model picker is open: the filter, as one line.
+    pub(super) fn model_picker_paste_text(&mut self, text: &str) -> bool {
+        let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let text = crate::tui::paste::paste_line(text);
+        if text.is_empty() {
+            return false;
+        }
+        modal.filter.push_str(&text);
+        Self::refilter_model_picker(modal);
+        show_first_match(&mut modal.selected, &mut modal.scroll);
+        true
+    }
+
     pub(super) fn current_model_picker_model(&self) -> Option<String> {
         let Some(AppModal::ModelPicker(modal)) = self.modal.as_ref() else {
             return None;
@@ -604,6 +619,22 @@ impl App {
             }
             None => provider_id.to_string(),
         }
+    }
+
+    /// Text pasted while the effort picker is open: the filter, as one line.
+    pub(super) fn effort_picker_paste_text(&mut self, text: &str) -> bool {
+        let Some(AppModal::EffortPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let text = crate::tui::paste::paste_line(text);
+        if text.is_empty() {
+            return false;
+        }
+        modal.filter.push_str(&text);
+        modal.selected = 0;
+        // The same re-filter the last typed character runs, with no edit: the
+        // filter is already what the paste left there.
+        self.update_effort_picker_filter(None, false)
     }
 
     pub(super) fn update_effort_picker_filter(

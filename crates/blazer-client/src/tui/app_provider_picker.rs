@@ -218,6 +218,27 @@ impl App {
         true
     }
 
+    /// Text pasted while the provider picker is open: the API-key field when it
+    /// is up, otherwise the filter.
+    pub(super) fn provider_picker_paste_text(&mut self, text: &str) -> bool {
+        let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let text = crate::tui::paste::paste_line(text);
+        if text.is_empty() {
+            return false;
+        }
+        if let Some(step) = modal.api_key_step.as_mut() {
+            step.input.insert_str(step.cursor, &text);
+            step.cursor += text.len();
+            return true;
+        }
+        modal.filter.push_str(&text);
+        Self::refilter_provider_picker(modal);
+        show_first_match(&mut modal.selected, &mut modal.scroll);
+        true
+    }
+
     pub(super) fn toggle_api_key_visibility(&mut self) -> bool {
         match self.modal.as_mut() {
             Some(AppModal::ProviderPicker(modal)) => {

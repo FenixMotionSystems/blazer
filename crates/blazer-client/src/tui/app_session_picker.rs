@@ -402,6 +402,29 @@ impl App {
         true
     }
 
+    /// Text pasted while the session picker is open: the title being typed,
+    /// when one is, and otherwise the filter.
+    pub(super) fn session_picker_paste_text(&mut self, text: &str) -> bool {
+        let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        let text = crate::tui::paste::paste_line(text);
+        if text.is_empty() {
+            return false;
+        }
+        if let Some(rename) = modal.renaming.as_mut() {
+            rename.input.push_str(&text);
+            return true;
+        }
+        modal.filter.push_str(&text);
+        // Typing is not confirming: a filter change cancels a pending delete,
+        // exactly as a typed character does.
+        modal.pending_delete = None;
+        Self::refilter_session_picker(modal);
+        show_first_match(&mut modal.selected, &mut modal.scroll);
+        true
+    }
+
     pub(super) fn update_session_picker_filter_word(&mut self, backspace: bool) -> bool {
         if self.session_picker_rename_edit(None, backspace) {
             return true;

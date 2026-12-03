@@ -1846,36 +1846,41 @@ where
                                         }
                                     }
                                 }
-                                (KeyCode::Char('v'), modifiers)
-                                    if modifiers.contains(KeyModifiers::CONTROL)
-                                        && !modifiers.contains(KeyModifiers::SHIFT) =>
-                                {
-                                    // The terminal may keep this chord for itself
-                                    // (Windows Terminal, VS Code): Alt+V below is
-                                    // the one that always arrives.
-                                    let text = try_paste_from_clipboard().unwrap_or_default();
-                                    app.paste_text_key(&text);
-                                }
                                 (KeyCode::Char('v' | 'V'), modifiers)
-                                    if modifiers.contains(KeyModifiers::ALT) =>
+                                    if crate::tui::paste::paste_shortcut(modifiers).is_some() =>
                                 {
-                                    // Alt+V: attach the clipboard's image even
-                                    // when the clipboard also holds text, and
-                                    // even when the terminal never sent a paste.
-                                    let mut clipboard = crate::tui::paste::SystemClipboard;
-                                    if app.modal.is_none() {
-                                        if let Err(error) =
-                                            app.paste_clipboard_image(&mut clipboard)
-                                        {
-                                            app.toasts.push(
-                                                crate::tui::toast::ToastKind::Warning,
-                                                "Blazer",
-                                                error,
-                                            );
-                                            needs_redraw = true;
-                                        } else {
-                                            needs_redraw = true;
+                                    match crate::tui::paste::paste_shortcut(modifiers) {
+                                        // Ctrl+V, Ctrl+Shift+V and Ctrl+Alt+V. The
+                                        // terminal may keep the first for itself
+                                        // (Windows Terminal, VS Code), which is
+                                        // what the other two are for.
+                                        Some(crate::tui::paste::PasteShortcut::Text) => {
+                                            let text =
+                                                try_paste_from_clipboard().unwrap_or_default();
+                                            app.paste_text(&text);
                                         }
+                                        // Alt+V: attach the clipboard's image even
+                                        // when the clipboard also holds text, and
+                                        // even when the terminal never sent a paste.
+                                        Some(crate::tui::paste::PasteShortcut::Image) => {
+                                            let mut clipboard =
+                                                crate::tui::paste::SystemClipboard;
+                                            if app.modal.is_none() {
+                                                if let Err(error) =
+                                                    app.paste_clipboard_image(&mut clipboard)
+                                                {
+                                                    app.toasts.push(
+                                                        crate::tui::toast::ToastKind::Warning,
+                                                        "Blazer",
+                                                        error,
+                                                    );
+                                                    needs_redraw = true;
+                                                } else {
+                                                    needs_redraw = true;
+                                                }
+                                            }
+                                        }
+                                        None => {}
                                     }
                                 }
                                 (KeyCode::Char('z'), modifiers)
@@ -2073,6 +2078,9 @@ where
                                         && app.modal.is_none()
                                         && app.startup_complete =>
                                 {
+                                    // The reminder is text of its own, so any
+                                    // chip in the box becomes the paste first.
+                                    app.expand_collapsed_pastes();
                                     let text = app
                                         .active_session()
                                         .map(|session| session.input.trim().to_string())
@@ -2109,6 +2117,9 @@ where
                                         && app.modal.is_none()
                                         && app.startup_complete =>
                                 {
+                                    // Same as the reminder above: the steer
+                                    // carries the paste, never its chip.
+                                    app.expand_collapsed_pastes();
                                     let text = app
                                         .active_session()
                                         .map(|s| s.input.trim().to_string())
@@ -3335,13 +3346,11 @@ where
                         }
                         Event::Paste(text) => {
                             if app.startup_complete {
-                                if app.generation_approval_paste(&text)
-                                    || app.key_entry_paste(&text)
-                                    || app.modal_text_paste(&text)
-                                {
-                                    continue;
-                                }
-                                app.paste_text_key(&text);
+                                // One table decides where a paste goes, modal
+                                // fields and filters included. A modal that no
+                                // handler names swallows it: the composer
+                                // behind the modal never takes it.
+                                app.paste_text(&text);
                             }
                         }
                         Event::Mouse(mouse) => match mouse.kind {
