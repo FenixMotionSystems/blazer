@@ -1024,7 +1024,7 @@ impl LlmProvider for OpenAiResponsesClient {
                             reasoning_chars += text.chars().count();
                             let _ = tx
                                 .send(StreamEvent::Token {
-                                    content: format!(" thinking{text}</think>"),
+                                    content: format!("<think>{text}</think>"),
                                 })
                                 .await;
                         }

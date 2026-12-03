@@ -1521,7 +1521,9 @@ mod real_frames {
         ])
         .await;
 
-        assert_eq!(text_of(&events), " thinkingpensando</think>hola", "{events:?}");
+        // The opening tag is what makes the renderer read all of this as a
+        // reasoning block; without it "thinking" lands in the answer itself.
+        assert_eq!(text_of(&events), "<think>pensando</think>hola", "{events:?}");
     }
 
     /// The arguments, whole, in the event that says they are finished. The
