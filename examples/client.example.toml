@@ -89,6 +89,17 @@ theme = "default"
 # provider = "p100-local"
 # model = "qwen3-vl-8b"
 
+# ─── the recap when you come back to a session ──────────────────────────────
+# OFF unless you say otherwise, and never written for you: a recap is a model
+# call nobody asked for, and no provider's safety or quota is knowable from
+# here. `/models` → the Recap row writes this same table (choosing a model turns
+# it on, «Off» turns it off). Omit `model`/`provider` and the session's own pair
+# writes the card. See `docs/configuration.md`.
+# [recap]
+# enabled = true
+# model = "deepseek-v4-flash"
+# provider = "opencode-go"
+
 # ─── agents on this machine ─────────────────────────────────────────────────
 # How many agents of ONE provider may run at the same time; the rest wait in
 # the queue, never a refusal. Absent means no ceiling, which is what the host
