@@ -30,6 +30,18 @@ pub(super) fn help_entry_command(
     }
 }
 
+/// Orders that throw something away, so `/help` asks before running one.
+///
+/// The list is short on purpose: `/clear` empties the conversation, and
+/// `/rewind` (with its aliases) puts it back to an earlier point. Everything
+/// else the help can launch is repeatable.
+fn help_order_throws_something_away(command: &str) -> bool {
+    matches!(
+        command.split_whitespace().next().unwrap_or_default(),
+        "/clear" | "/c" | "/rewind" | "/revert" | "/rv"
+    )
+}
+
 impl App {
     pub(super) fn refilter_help(modal: &mut HelpModal, resolve: impl Fn(&str) -> String) {
         let filter = modal.filter.trim();
@@ -86,6 +98,7 @@ impl App {
             selected: 0,
             scroll: 0,
             detail_open: false,
+            pending_run: None,
         };
         let lang = self.lang.clone();
         Self::refilter_help(&mut modal, |k| {
@@ -127,9 +140,8 @@ impl App {
     /// while the agent is busy and the rest queue up behind it.
     ///
     /// The help modal closes FIRST — a queued command refuses to drain while
-    /// any modal is open. `false` = the entry only explains (the caller, Enter
-    /// or a click, opens its detail instead).
-    pub(super) fn launch_selected_help_entry(&mut self) -> bool {
+    /// any modal is open. `false` = the entry only explains (nothing to run).
+    pub(super) fn run_selected_help_entry(&mut self) -> bool {
         let command = match &self.modal {
             Some(crate::tui::modals::AppModal::Help(m)) => m
                 .filtered_indices
@@ -144,6 +156,30 @@ impl App {
         let Some(command) = command else {
             return false;
         };
+        // Something that cannot be undone asks once, in a toast over the modal,
+        // and the second press does it. Looking at another row disarms it
+        // (`move_help_selection`, `update_help_filter`).
+        if help_order_throws_something_away(&command) {
+            let armed = matches!(&self.modal, Some(crate::tui::modals::AppModal::Help(m))
+                if m.pending_run.as_deref() == Some(command.as_str()));
+            if !armed {
+                if let Some(crate::tui::modals::AppModal::Help(m)) = self.modal.as_mut() {
+                    m.pending_run = Some(command.clone());
+                }
+                let body = i18n::t(
+                    &self.lang,
+                    "help-run-asks-again",
+                    &[("command", &command)],
+                )
+                .to_string();
+                self.toasts.push(
+                    crate::tui::toast::ToastKind::Warning,
+                    crate::tr!(self, "help-run-confirm-title").to_string(),
+                    body,
+                );
+                return true;
+            }
+        }
         self.modal = None;
         self.execute_or_queue_command(command);
         true
@@ -154,6 +190,9 @@ impl App {
             if m.detail_open || m.filtered_indices.is_empty() {
                 return false;
             }
+            // Another row means another order: the question is no longer the
+            // one being answered.
+            m.pending_run = None;
             let len = m.filtered_indices.len() as isize;
             let next = (m.selected as isize + delta).clamp(0, len - 1);
             m.selected = next as usize;
@@ -168,6 +207,7 @@ impl App {
             if m.detail_open {
                 return false;
             }
+            m.pending_run = None;
             if backspace {
                 m.filter.pop();
             } else if let Some(c) = ch {
@@ -195,6 +235,7 @@ mod tests {
             selected: 0,
             scroll: 0,
             detail_open: false,
+            pending_run: None,
         }
     }
 
@@ -292,6 +333,7 @@ mod tests {
             selected: 0,
             scroll: 0,
             detail_open: false,
+            pending_run: None,
             regex_error: None,
         };
         let resolve = |k: &str| crate::tui::i18n::t_simple(&es(), k).to_string();
@@ -345,6 +387,7 @@ mod tests {
             selected: 0,
             scroll: 0,
             detail_open: false,
+            pending_run: None,
             regex_error: None,
         };
         App::refilter_help(&mut m, |k: &str| {
@@ -354,9 +397,9 @@ mod tests {
         assert!(m.filtered_indices.is_empty());
     }
 
-    // The help as a launcher (diseno/2026-10-02-help-como-lanzador.md):
-    // Enter on a highlighted entry doesn't just describe it — it RUNS it,
-    // through the exact same path a typed slash takes.
+    // `/help` reads; it does not run (Javiju, 03-12). Enter opens the ficha of
+    // the highlighted row, Ctrl+R runs it, and an order that throws something
+    // away asks for a second press first.
 
     /// Open the help with `title_key`'s row selected (empty filter ⇒ the
     /// filtered indices are the identity, so the position IS the selection).
@@ -372,56 +415,34 @@ mod tests {
             .unwrap_or_else(|| panic!("no help entry titled {title_key}"));
     }
 
-    #[test]
-    fn enter_on_a_command_row_launches_the_command() {
+    fn press(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    /// Enter used to run the highlighted row, so browsing the help could empty
+    /// the conversation (`/clear` is the first entry of the list).
+    #[tokio::test]
+    async fn enter_opens_the_ficha_and_runs_nothing() {
         let mut app = App::default();
         open_help_on(&mut app, "help-cmd-status-title");
 
-        assert!(app.launch_selected_help_entry());
+        assert!(app.handle_modal_enter(press(crossterm::event::KeyCode::Enter)).await);
+
+        assert!(app.help_detail_open(), "Enter reads the row");
         assert!(
-            matches!(app.modal, Some(crate::tui::modals::AppModal::Status(_))),
-            "launching /status must land in the status modal, same as typing it"
+            matches!(app.modal, Some(crate::tui::modals::AppModal::Help(_))),
+            "and it does not run it: {:?}",
+            app.modal.as_ref().map(|m| std::mem::discriminant(m))
         );
     }
 
     #[test]
-    fn a_concept_row_refuses_to_launch_and_falls_back_to_the_detail() {
-        let mut app = App::default();
-        app.open_help_modal();
-        let Some(crate::tui::modals::AppModal::Help(m)) = app.modal.as_mut() else {
-            panic!("expected the help modal");
-        };
-        m.selected = m
-            .all
-            .iter()
-            .position(|e| matches!(e.category, HelpCategory::Concepto))
-            .expect("the help has concept entries");
-
-        // Enter's wiring: launch first, and only when it refuses open the
-        // detail — exactly what run_loop does with the boolean.
-        assert!(!app.launch_selected_help_entry());
-        assert!(app.open_help_detail());
-        assert!(app.help_detail_open());
-    }
-
-    #[test]
-    fn a_mode_row_switches_the_session_mode() {
-        let mut app = App::default();
-        open_help_on(&mut app, "help-mode-plan-title");
-
-        assert!(app.launch_selected_help_entry());
-        assert_eq!(app.active_session().expect("default session").mode, "plan");
-    }
-
-    #[test]
-    fn the_detail_of_a_command_can_launch_it_too() {
-        // You pressed Tab to read what /status does — Enter runs it from
-        // there, no going back to the list first.
+    fn ctrl_r_runs_the_highlighted_order() {
         let mut app = App::default();
         open_help_on(&mut app, "help-cmd-status-title");
-        assert!(app.open_help_detail());
 
-        assert!(app.launch_selected_help_entry());
+        assert!(app.run_selected_help_entry());
+
         assert!(matches!(
             app.modal,
             Some(crate::tui::modals::AppModal::Status(_))
@@ -429,7 +450,72 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_command_row_launches_it() {
+    fn ctrl_r_on_a_mode_row_switches_the_mode() {
+        let mut app = App::default();
+        open_help_on(&mut app, "help-mode-plan-title");
+
+        assert!(app.run_selected_help_entry());
+
+        assert_eq!(app.active_session().expect("default session").mode, "plan");
+    }
+
+    /// `/clear` cannot be undone, so the run key asks once and says what is at
+    /// stake: the first press arms, the second one clears.
+    #[test]
+    fn an_order_that_throws_something_away_asks_a_second_time() {
+        let mut app = App::default();
+        app.push_system_message("algo que se perdería");
+        let before = app.active_session().unwrap().messages.len();
+        open_help_on(&mut app, "help-cmd-clear-title");
+
+        assert!(app.run_selected_help_entry());
+        assert!(
+            matches!(app.modal, Some(crate::tui::modals::AppModal::Help(_))),
+            "the first press only asks"
+        );
+        assert_eq!(
+            app.active_session().unwrap().messages.len(),
+            before,
+            "nothing was cleared"
+        );
+        assert!(!app.toasts.is_empty(), "and the ask says why");
+
+        assert!(app.run_selected_help_entry());
+        assert!(
+            !matches!(app.modal, Some(crate::tui::modals::AppModal::Help(_))),
+            "the second press runs it"
+        );
+        assert!(
+            !app.active_session()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| m.content == "algo que se perdería"),
+            "the conversation was cleared"
+        );
+    }
+
+    /// Looking at another row means the person is not answering the question
+    /// any more: the arming goes with it.
+    #[test]
+    fn moving_the_highlight_disarms_the_second_press() {
+        let mut app = App::default();
+        app.push_system_message("algo que se perdería");
+        open_help_on(&mut app, "help-cmd-clear-title");
+
+        assert!(app.run_selected_help_entry());
+        app.move_help_selection(1);
+        app.move_help_selection(-1);
+        assert!(app.run_selected_help_entry());
+
+        assert!(
+            matches!(app.modal, Some(crate::tui::modals::AppModal::Help(_))),
+            "it asks again instead of running"
+        );
+    }
+
+    #[test]
+    fn clicking_a_command_row_opens_its_detail() {
         use ratatui::layout::Rect;
 
         let mut app = App::default();
@@ -444,10 +530,7 @@ mod tests {
 
         app.handle_click(3, 1 + status_row);
 
-        assert!(matches!(
-            app.modal,
-            Some(crate::tui::modals::AppModal::Status(_))
-        ));
+        assert!(app.help_detail_open(), "a click reads, it does not run");
     }
 
     #[test]
@@ -466,10 +549,7 @@ mod tests {
 
         app.handle_click(3, 1);
 
-        assert!(matches!(
-            app.modal,
-            Some(crate::tui::modals::AppModal::Status(_))
-        ));
+        assert!(app.help_detail_open(), "the click found the row under it");
     }
 
     /// `/help` teaches the families: each one has an entry, its title names the

@@ -797,14 +797,11 @@ pub(super) async fn handle_modal_enter(&mut self, key: crossterm::event::KeyEven
             return true;
         }
         if matches!(self.modal.as_ref(), Some(AppModal::Help(_))) {
-            // The help as a launcher: Enter
-            // runs the highlighted command or
-            // mode; anything that only
-            // explains falls back to its
-            // detail (as before).
-            if !self.launch_selected_help_entry() {
-                self.open_help_detail();
-            }
+            // Enter reads the row: its ficha, every time. Running is Ctrl+R
+            // (`run_selected_help_entry`), so browsing the help cannot empty a
+            // conversation — `/clear` is the first entry of the list (Javiju,
+            // 03-12).
+            self.open_help_detail();
             return true;
         }
         if self.confirm_effort_picker() {
@@ -1802,6 +1799,13 @@ where
                                 continue;
                             }
                             match (key.code, key.modifiers) {
+                                // Ctrl+R runs the order the help is showing.
+                                (KeyCode::Char('r'), KeyModifiers::CONTROL)
+                                    if matches!(app.modal, Some(AppModal::Help(_))) =>
+                                {
+                                    app.run_selected_help_entry();
+                                    continue;
+                                }
                                 // Ctrl+R renames the row under the cursor and
                                 // Ctrl+D (twice, on the same row) deletes it.
                                 // Both have to be modifiers: the picker filters

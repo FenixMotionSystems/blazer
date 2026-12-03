@@ -1387,6 +1387,12 @@ help-cmd-provider-summary = Abrir el selector de providers; el que elijas es el 
 help-cmd-provider-detail = Gestiona providers LLM. Subcomandos: models (listar), api-key (establecer/limpiar), disconnect, oracle. Sin argumentos abre el selector de providers. Para uno que no está en la lista (PrimaLabs, un llama.cpp local, cualquier endpoint compatible con OpenAI), elige «Proveedor personalizado…» al final del selector y rellena id, URL base (p. ej. https://api.primalabs.ai/v1), modelo y clave. En modo directo se guarda en ~/.blazer/providers.json y la clave aparte, en el almacén de credenciales; en modo server se añade al server.\n`/provider` es además la familia: `/provider apiformat`, `/provider key`, `/provider search`, `/provider exa` y `/provider probe` hacen lo mismo que sus atajos.
 
 help-filter-hint = escribe para filtrar (regex)
+help-hint-move = mover
+help-hint-detail = ficha
+help-hint-run = ejecutar
+help-hint-close = cerrar
+help-run-confirm-title = ¿Ejecutar?
+help-run-asks-again = { $command } no se puede deshacer. Ctrl+R otra vez para ejecutarlo.
 
 help-cmd-server-title = /server, /srv
 help-cmd-server-summary = Cambiar entre modo server y modo directo.
