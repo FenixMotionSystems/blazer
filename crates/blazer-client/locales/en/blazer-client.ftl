@@ -502,6 +502,7 @@ model-picker-no-matching-models = No models match the current filter.
 # Input area
 # ==============================================================================
 input-title = Message
+input-title-search = history: { $query }
 input-title-answer = Answer to the question
 input-title-reminder = Reminder
 reminder-label = Reminder

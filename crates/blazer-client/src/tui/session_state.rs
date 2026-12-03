@@ -53,6 +53,9 @@ pub struct TuiSessionState {
     pub input_history: Vec<String>,
     pub input_history_index: Option<usize>,
     pub input_draft: String,
+    /// Ctrl+R: the incremental search over `input_history`, while it is open.
+    /// `None` = the composer is a composer.
+    pub history_search: Option<crate::tui::app_input::HistorySearch>,
     /// Undo/redo for THIS session's composer, as (text, cursor). Per session so
     /// Ctrl+Z in one session can never bring back text typed in another.
     pub undo_stack: Vec<(String, usize)>,
@@ -196,6 +199,7 @@ impl TuiSessionState {
             input_history: vec![],
             input_history_index: None,
             input_draft: String::new(),
+            history_search: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_input_tokens: 0,
