@@ -11,7 +11,7 @@ use axum::{
     Json,
 };
 use blazer_common::llm::{CallKind, ChatInput, ChatMessage, ImageAttachment, StreamEvent};
-use blazer_common::provider_error::{classify, is_retryable};
+use blazer_common::provider_error::{classify, is_retryable, ProviderErrorKind};
 use blazer_common::retry::{backoff_delay, RetryConfig};
 use blazer_common::stream_guard::{guard_events, StreamLimits};
 use futures::{stream, Stream};
@@ -965,9 +965,52 @@ fn relay_finish_reason(provider: Option<String>, had_tool_calls: bool) -> String
     }
 }
 
+/// The error object the relay hands back when the provider refused.
+///
+/// Until now it was `{"error": {"message": "<prose>"}}` and nothing else, so a
+/// client had to recognise the class from the text, and the hour a spent
+/// subscription comes back only survived because `responses.rs` had written it
+/// into that text (`lote 64` read it back out of the prose). Both facts travel
+/// as fields now: `type: "usage_limit_reached"`, then `resets_at`,
+/// `resets_in_seconds` and `window_minutes`, read from the message the provider
+/// client built — its own JSON body plus Blazer's `[reset_at=… window=…]`
+/// marker.
+///
+/// Nothing is invented. A field the refusal did not name is absent here, and
+/// every other class keeps the plain `message` it always had: a
+/// `rate_limit_exceeded` is a wait, not a window, and marking it as one would
+/// stop the retry that fixes it.
+fn relay_error_object(message: &str) -> serde_json::Value {
+    let mut error = serde_json::Map::new();
+    error.insert("message".into(), serde_json::json!(message));
+    if classify(None, message) != ProviderErrorKind::SubscriptionLimit {
+        return serde_json::Value::Object(error);
+    }
+    let window = blazer_common::provider_error::subscription_window(message);
+    error.insert("type".into(), serde_json::json!("usage_limit_reached"));
+    // The absolute instant, from either wording: the provider's own epoch, else
+    // "in N seconds" against this call's clock. The relative figure travels
+    // too, because that is the one a clock cannot get wrong between two hosts.
+    let resets_at = window.resets_at.or_else(|| {
+        window
+            .resets_in_seconds
+            .map(|seconds| chrono::Utc::now().timestamp() + seconds as i64)
+    });
+    if let Some(at) = resets_at {
+        error.insert("resets_at".into(), serde_json::json!(at));
+    }
+    if let Some(seconds) = window.resets_in_seconds {
+        error.insert("resets_in_seconds".into(), serde_json::json!(seconds));
+    }
+    if let Some(minutes) = window.minutes {
+        error.insert("window_minutes".into(), serde_json::json!(minutes));
+    }
+    serde_json::Value::Object(error)
+}
+
 /// The terminal frame for a stream that ends without an answer to hand over.
 fn error_terminal(message: &str) -> String {
-    let chunk = serde_json::json!({ "error": { "message": message } });
+    let chunk = serde_json::json!({ "error": relay_error_object(message) });
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
@@ -1226,7 +1269,7 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
             StreamEvent::Error { message } => {
                 return (
                     StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({ "error": { "message": message } })),
+                    Json(serde_json::json!({ "error": relay_error_object(&message) })),
                 )
                     .into_response();
             }
@@ -3423,4 +3466,246 @@ mod tests {
         assert_eq!(request.provider_id.as_deref(), Some("p"));
         assert!(!request.extra.contains_key("provider_id"));
     }
+
+    // ── A spent subscription, as a class and an hour ─────────────────────────
+    //
+    // 03-12: relay.rs forwarded the provider's 429 as `{"error":{"message":…}}`
+    // and nothing else. The TUI had to recognise the class from the prose, and
+    // the hour only survived because `responses.rs` wrote it into the text as
+    // `[reset_at=… window=…]` for it to read back (lote 64). Both facts now
+    // travel as fields: `type: "usage_limit_reached"`, `resets_at` /
+    // `resets_in_seconds`, and the window.
+
+    /// A one-shot upstream that answers a POST with `status` and `body`, and
+    /// counts the POSTs it received: a retried call is a second one.
+    async fn spawn_refusing_upstream(
+        status: &'static str,
+        headers: String,
+        body: &'static str,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let counted = posts.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length: usize = text
+                            .lines()
+                            .find_map(|line| {
+                                let line = line.to_ascii_lowercase();
+                                line.strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                if String::from_utf8_lossy(&raw).starts_with("POST") {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), posts, handle)
+    }
+
+    fn subscription_provider(base_url: String) -> Arc<dyn blazer_common::llm::LlmProvider> {
+        blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+            provider: blazer_common::llm::ProviderKind::OpenAiResponses,
+            base_url,
+            model_name: Some("gpt-6.2-sol".into()),
+            ..Default::default()
+        })
+    }
+
+    /// The hour, as the person reads it: the local `HH:MM` of an epoch.
+    fn hour_of(at: i64) -> String {
+        use chrono::TimeZone as _;
+        chrono::Local
+            .timestamp_opt(at, 0)
+            .single()
+            .expect("a real instant")
+            .format("%H:%M")
+            .to_string()
+    }
+
+    /// A 429 `usage_limit_reached` from a fake ChatGPT upstream, through the
+    /// relay's own retry loop and its SSE writer, read back the way the TUI
+    /// reads a frame (`stream_guard::stream_error_in_frame`). The class and the
+    /// hour have to arrive as fields, the call must not be retried, and the
+    /// notice the person sees must name the hour and the window.
+    #[tokio::test]
+    async fn a_spent_subscription_reaches_the_client_with_its_class_and_its_hour() {
+        use futures::StreamExt;
+
+        // The body without `resets_in_seconds`: what the Responses client can
+        // only say from the response's own window headers, which it appends to
+        // the refusal as Blazer's `[reset_at=… window=…]` marker.
+        const BODY: &str = r#"{"error":{"type":"usage_limit_reached","message":"You have hit your ChatGPT usage limit","plan_type":"plus"}}"#;
+        const RESET_AT: i64 = 1_764_000_000;
+        let (base, posts, upstream) = spawn_refusing_upstream(
+            "429 Too Many Requests",
+            format!(concat!(
+                "x-codex-primary-used-percent: 100\r\n",
+                "x-codex-primary-window-minutes: 300\r\n",
+                "x-codex-primary-reset-at: {}\r\n",
+            ), RESET_AT),
+            BODY,
+        )
+        .await;
+
+        let turns = Arc::new(RelayTurns::new());
+        let turn = turns.begin(Some("conv-1"));
+        let rx = stream_with_retry(
+            subscription_provider(base),
+            ChatInput {
+                messages: vec![ChatMessage::text("user", "hola")],
+                ..Default::default()
+            },
+            relay_limits(),
+            turn.cancel_token(),
+        )
+        .await;
+        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut frames = String::new();
+        while let Some(Ok(bytes)) = sse.next().await {
+            frames.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        upstream.abort();
+
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            1,
+            "a spent window is not a passing rate limit: no second POST\n{frames}"
+        );
+
+        // What the TUI reads: the error frame, with the class and the hour on
+        // the object rather than guessed from the prose.
+        let data = frames
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .find(|payload| payload.contains("\"error\""))
+            .unwrap_or_else(|| panic!("no error frame: {frames}"));
+        let frame: serde_json::Value = serde_json::from_str(data).expect("the frame is JSON");
+        let error = &frame["error"];
+        assert_eq!(error["type"], "usage_limit_reached", "{frame}");
+        assert_eq!(error["resets_at"], RESET_AT, "{frame}");
+        assert_eq!(error["window_minutes"], 300, "{frame}");
+
+        let detail = blazer_common::stream_guard::stream_error_in_frame(None, &frame)
+            .expect("the frame is an error");
+        let kind = blazer_common::provider_error::classify(None, &detail);
+        assert_eq!(
+            kind,
+            blazer_common::provider_error::ProviderErrorKind::SubscriptionLimit,
+            "the wire said which class it is: {detail}"
+        );
+        assert!(
+            !blazer_common::provider_error::is_retryable(kind),
+            "waiting does not refill a window: {detail}"
+        );
+        let notice = blazer_common::provider_error::subscription_limit_notice(kind, &detail)
+            .unwrap_or_else(|| panic!("a spent subscription has a notice: {detail}"));
+        assert!(
+            notice.contains(&hour_of(RESET_AT)),
+            "the notice names the hour it comes back: {notice}"
+        );
+        assert!(
+            notice.contains("5 h") && notice.contains("5-hour"),
+            "and the window it belongs to: {notice}"
+        );
+    }
+
+    /// Every other class keeps the shapeless error it always had. A rate limit
+    /// is a wait, and dressing it as a spent window would stop the retry that
+    /// fixes it.
+    #[test]
+    fn an_ordinary_rate_limit_is_not_dressed_as_a_spent_window() {
+        let message = "HTTP 429 (rate limit / quota): slow down";
+        let object = relay_error_object(message);
+        assert_eq!(object["message"], message);
+        assert!(
+            object.get("type").is_none(),
+            "no class is invented for a plain 429: {object}"
+        );
+        assert!(object.get("resets_at").is_none(), "{object}");
+        assert_eq!(
+            object.as_object().map(|map| map.len()),
+            Some(1),
+            "only the message travels: {object}"
+        );
+    }
+
+    /// The other wording: the body says `resets_in_seconds`, which is what the
+    /// notice reads first. Same shape on the wire, no window headers needed.
+    #[tokio::test]
+    async fn a_spent_subscription_that_says_its_seconds_still_carries_the_hour() {
+        use futures::StreamExt;
+
+        const BODY: &str = r#"{"error":{"type":"usage_limit_reached","message":"You have hit your ChatGPT usage limit","resets_in_seconds":1800}}"#;
+        let (base, posts, upstream) =
+            spawn_refusing_upstream("429 Too Many Requests", String::new(), BODY).await;
+
+        let turns = Arc::new(RelayTurns::new());
+        let turn = turns.begin(Some("conv-2"));
+        let rx = stream_with_retry(
+            subscription_provider(base),
+            ChatInput {
+                messages: vec![ChatMessage::text("user", "hola")],
+                ..Default::default()
+            },
+            relay_limits(),
+            turn.cancel_token(),
+        )
+        .await;
+        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut frames = String::new();
+        while let Some(Ok(bytes)) = sse.next().await {
+            frames.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        upstream.abort();
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "{frames}");
+
+        let data = frames
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .find(|payload| payload.contains("\"error\""))
+            .unwrap_or_else(|| panic!("no error frame: {frames}"));
+        let frame: serde_json::Value = serde_json::from_str(data).expect("the frame is JSON");
+        assert_eq!(frame["error"]["type"], "usage_limit_reached", "{frame}");
+        assert_eq!(frame["error"]["resets_in_seconds"], 1800, "{frame}");
+
+        let detail = blazer_common::stream_guard::stream_error_in_frame(None, &frame)
+            .expect("the frame is an error");
+        let kind = blazer_common::provider_error::classify(None, &detail);
+        // The clock is the test's, so the hour is checkable.
+        let now = chrono::Local::now();
+        let notice = blazer_common::provider_error::subscription_limit_notice_at(kind, &detail, now)
+            .unwrap_or_else(|| panic!("a spent subscription has a notice: {detail}"));
+        let at = hour_of(now.timestamp() + 1800);
+        assert!(notice.contains(&at), "the hour the body gave: {notice}");
+    }
+
 }
