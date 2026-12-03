@@ -1128,7 +1128,10 @@ where
             }
             // Here, between frames, and never inside a draw: in kitty a
             // notice is an escape sequence written to this same terminal.
-            app.deliver_desktop_notices();
+            // First take back what stopped being true (an answered ask, a
+            // turn that went on, this session back in front), then show what
+            // was queued.
+            app.sync_desktop_notices();
         }
 
         // Process approval option clicked via mouse

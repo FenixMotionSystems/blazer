@@ -527,7 +527,14 @@ pub struct App {
     terminal_focused: bool,
     /// System notices waiting for the run loop to show them between frames
     /// (only queued while the window is not in front: `desktop_notice`).
-    pending_desktop_notices: Vec<desktop_notice::DesktopNotice>,
+    pending_desktop_notices: Vec<desktop_notice::QueuedNotice>,
+    /// The notices the desktop is holding for this TUI, each with the handle
+    /// that takes it back. A notice leaves this list the moment its news stops
+    /// being true (03-12): see `desktop_notice::reconcile_desktop_notices`.
+    published_desktop_notices: Vec<desktop_notice::PublishedNotice>,
+    /// The desktop's own notifier. A fake one in the suite, so no test ever
+    /// rings a real desktop.
+    desktop_notifier: Box<dyn desktop_notice::DesktopNotifier>,
     startup_complete: bool,
     startup_frame: usize,
 
@@ -977,6 +984,8 @@ impl Default for App {
             brand_badge_rect: None,
             terminal_focused: true,
             pending_desktop_notices: Vec::new(),
+            published_desktop_notices: Vec::new(),
+            desktop_notifier: desktop_notice::system_notifier(),
             startup_complete: false,
             startup_frame: 0,
             project_label: compute_project_label(),

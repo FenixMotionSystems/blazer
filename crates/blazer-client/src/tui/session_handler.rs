@@ -347,7 +347,14 @@ impl App {
                         what = what
                     )
                     .into_owned();
-                    self.queue_desktop_notice(session_id, notice, true);
+                    self.queue_desktop_notice(
+                        session_id,
+                        super::desktop_notice::NoticeKind::Permission {
+                            tool_name: tool_name.clone(),
+                        },
+                        notice,
+                        true,
+                    );
                 }
 
                 let should_roll = self
@@ -929,7 +936,12 @@ impl App {
             } => {
                 let asked = super::desktop_notice::summary_line(&question, 160);
                 let notice = tr!(self, "notice-question", question = asked).into_owned();
-                self.queue_desktop_notice(session_id, notice, true);
+                self.queue_desktop_notice(
+                    session_id,
+                    super::desktop_notice::NoticeKind::Question,
+                    notice,
+                    true,
+                );
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     let max_pred = if allow_freeform { 7 } else { 8 };
                     let options: Vec<String> = options.into_iter().take(max_pred).collect();
@@ -1002,7 +1014,12 @@ impl App {
                         Some(line) => tr!(self, "notice-turn-done", answer = line).into_owned(),
                         None => tr!(self, "notice-turn-done-bare").into_owned(),
                     };
-                    self.queue_desktop_notice(session_id, body, false);
+                    self.queue_desktop_notice(
+                        session_id,
+                        super::desktop_notice::NoticeKind::TurnDone,
+                        body,
+                        false,
+                    );
                 }
                 // Same source as the core's own decision — never recomputed
                 // locally (compaction redesign point 3, 2026-09-28).
@@ -1173,7 +1190,12 @@ impl App {
                         error = super::desktop_notice::summary_line(&message, 160)
                     )
                     .into_owned();
-                    self.queue_desktop_notice(session_id, notice, true);
+                    self.queue_desktop_notice(
+                        session_id,
+                        super::desktop_notice::NoticeKind::Error,
+                        notice,
+                        true,
+                    );
                 }
                 let missing_credentials_provider = if Self::resolved_connection_mode() != "server" {
                     let status = http_status_from_provider_error(&message).unwrap_or(200);
