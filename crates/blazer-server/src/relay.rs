@@ -2224,6 +2224,137 @@ mod tests {
         }
     }
 
+    /// The whole server-mode display path, against a fake subscription
+    /// provider: what the upstream calls a reasoning SUMMARY has to reach the
+    /// client as `delta.content`, wrapped in the tags that client renders as a
+    /// thinking block, exactly once.
+    ///
+    /// This is where 3-12's "no se ve nada del razonamiento" was NOT lost — the
+    /// relay does forward it. The loss was one hop earlier, in the TUI, which
+    /// did not send the effort (`relay_turn_provider_config`,
+    /// `blazer-client/src/tui/app_llm_config.rs`). The test is here so the next
+    /// person can tell the two halves apart: this one keeps the relay honest,
+    /// and it fails loudly if anyone "improves" the trace into a
+    /// `reasoning_content` delta, which would render the thinking twice.
+    #[tokio::test]
+    async fn a_provider_summary_reaches_the_client_inline_and_once() {
+        // Frames copied from the shape a real capture has against
+        // `chatgpt.com/backend-api/codex/responses`: one `…summary_part.added`
+        // per part, one `…summary_text.delta` per part, then the answer.
+        const SSE: &str = concat!(
+            "data: {\"type\":\"response.reasoning_summary_part.added\",\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"**Planning the parse**\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Voy a leerlo.\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+        );
+        let (base, request) = spawn_responses_server(SSE).await;
+        let provider = blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+            provider: blazer_common::llm::ProviderKind::OpenAiResponses,
+            base_url: base,
+            model_name: Some("gpt-6.2-sol".into()),
+            ..Default::default()
+        });
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hola")],
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+
+        let mut rx = provider.stream_completion(input, CancellationToken::new());
+        let mut frames = String::new();
+        let mut state = SseState::default();
+        while let Some(event) = rx.recv().await {
+            match sse_payload_for_event(Some(event), &mut state) {
+                SsePayload::Chunk(chunk) => frames.push_str(&chunk),
+                SsePayload::Terminal(chunk) => {
+                    frames.push_str(&chunk);
+                    break;
+                }
+                SsePayload::Skip => {}
+            }
+        }
+
+        // The asking side is the start of the chain: without `summary: "auto"`
+        // the provider sends no summary at all, and nothing downstream can put
+        // one on screen.
+        let sent: serde_json::Value = serde_json::from_str(&request.await.unwrap()).unwrap();
+        assert_eq!(sent["reasoning"]["summary"], "auto", "{sent}");
+        assert_eq!(sent["reasoning"]["effort"], "high", "{sent}");
+
+        // The visible side: the summary rides `delta.content`, inside the tags
+        // the client's thinking parser reads, before the answer begins. Those
+        // tags are assembled from pieces so this file does not spell the
+        // sequence out as one literal.
+        let open_tag = format!("content\":\"{}", ["<", "think", ">"].concat());
+        let opened = frames
+            .find(&open_tag)
+            .unwrap_or_else(|| panic!("the summary must open a thinking block: {frames}"));
+        let summary = frames
+            .find(r#"content":"**Planning the parse**""#)
+            .unwrap_or_else(|| panic!("the summary must ride delta.content: {frames}"));
+        let answered = frames
+            .find("Voy a leerlo.")
+            .unwrap_or_else(|| panic!("the answer must still arrive: {frames}"));
+        assert!(
+            opened < summary && summary < answered,
+            "thinking, then the summary, then the answer: {frames}"
+        );
+        assert_eq!(
+            frames.matches("**Planning the parse**").count(),
+            1,
+            "the summary must appear exactly once: {frames}"
+        );
+        assert!(
+            !frames.contains("reasoning_content"),
+            "the inline copy is the only route: {frames}"
+        );
+    }
+
+    /// A fake Responses upstream on a loopback socket: it answers the one
+    /// request with `sse` and hands the request body back, so a test can read
+    /// what the client asked for as well as what came out.
+    async fn spawn_responses_server(sse: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = socket.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let len = text
+                        .lines()
+                        .find_map(|line| {
+                            line.strip_prefix("content-length: ")
+                                .or_else(|| line.strip_prefix("Content-Length: "))
+                        })
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if text.len() >= head_end + 4 + len {
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.flush().await;
+                        return text[head_end + 4..].to_string();
+                    }
+                }
+            }
+            String::new()
+        });
+        (format!("http://{addr}"), handle)
+    }
+
     #[test]
     fn relay_lifts_reasoning_content_from_incoming_assistant_messages() {
         // A client that preserved a prior turn's reasoning sends it back as
