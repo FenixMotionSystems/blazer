@@ -6489,6 +6489,14 @@ pub(crate) mod native_loop_tests {
             vec![Some(crate::session::INJECTED_KIND.to_string())],
             "a note the runtime wrote must say so on disk"
         );
+        // And in front of the model, too: only the runtime's notes wear the
+        // marker now that the person's own words go bare (03-12).
+        let last = agent.history.last().expect("the note reached the model");
+        assert!(
+            last.content.starts_with("[Injected mid-session]"),
+            "a runtime note must not read as the person: {}",
+            last.content
+        );
     }
 
     /// The same drain also carries what the human typed while the agent was
@@ -6527,6 +6535,10 @@ pub(crate) mod native_loop_tests {
             vec![None],
             "the human's own mid-turn message must not be marked as the runtime's"
         );
+        // What the model reads is their sentence and nothing else (03-12): the
+        // marker in front of it read as a note from the runtime.
+        let last = agent.history.last().expect("the message reached the model");
+        assert_eq!(last.content, "mejor busca también en inglés");
     }
 
     /// Native mode sends the turn in flight from `native_turn_tail`, so a
@@ -6667,6 +6679,42 @@ pub(crate) mod native_loop_tests {
             other => panic!("expected a delivery report, got {other:?}"),
         }
         assert!(!inbox.is_empty(), "the edited one is still waiting");
+    }
+
+    /// Design of 2026-12-03 (B), decided by Javiju: a «ya» carries no
+    /// explanation for the model. It is read at the next safe step, beside the
+    /// tool result, as the person's own message — the `[Injected mid-session]`
+    /// marker in front of it made it read like a note from the runtime.
+    #[tokio::test]
+    async fn a_now_message_reaches_the_model_as_the_persons_own_words() {
+        use crate::injection_box::{InjectionBox, PendingInjection};
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingProvider::new("live"));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let inbox = Arc::new(InjectionBox::default());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("now-no-wrapper".into())
+            .injection_box(Arc::clone(&inbox))
+            .build(event_tx)
+            .expect("agent builds");
+
+        inbox.push(PendingInjection {
+            id: "ya".into(),
+            text: "mira también el log de ayer".into(),
+            note: None,
+            images: Vec::new(),
+            images_stored: false,
+            locked: false,
+        });
+        assert!(agent.wait_for_background_injection(false).await);
+
+        let delivered = agent.history.last().expect("delivered");
+        assert_eq!(
+            delivered.content, "mira también el log de ayer",
+            "a «ya» is the person talking, with nothing wrapped around it"
+        );
     }
 
     /// A client that has only a path on disk (the TUI's pasted file) hands its
