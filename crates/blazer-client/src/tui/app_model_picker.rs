@@ -34,6 +34,56 @@ impl App {
             .collect()
     }
 
+    /// Open the model list of one server provider from the state already in
+    /// hand.
+    ///
+    /// The provider picker fetched this state to draw its own rows, so the
+    /// list needs no second round trip: choosing a provider goes straight to
+    /// choosing its model. `None` when the state carries no list to show — the
+    /// caller then asks `/model`, which refreshes it.
+    pub(super) fn open_server_model_picker_from_state(
+        &mut self,
+        state: &ServerBackendStateView,
+        provider_id: &str,
+    ) -> Option<String> {
+        let provider = state
+            .providers
+            .iter()
+            .find(|provider| provider.id == provider_id)?;
+        if provider.models.is_empty() {
+            return None;
+        }
+        let kind = super::utils::provider_kind_label(&provider.provider).to_string();
+        let title = i18n::t(
+            &self.lang,
+            "model-picker-server-models-title",
+            &[("provider", &kind)],
+        )
+        .to_string();
+        let subtitle = i18n::t(
+            &self.lang,
+            "model-picker-server-subtitle",
+            &[
+                ("url", &self.resolved_server_url_snapshot()),
+                ("provider", &kind),
+            ],
+        )
+        .to_string();
+        // The session's own model, else the provider's: the list marks what the
+        // next turn will send, not the server's default.
+        let current = self
+            .session_model_pair()
+            .0
+            .or_else(|| provider.active_model.clone())
+            .or_else(|| state.active_model.clone());
+        Some(self.open_model_picker_modal(
+            title,
+            subtitle,
+            provider.models.clone(),
+            current,
+        ))
+    }
+
     /// Write down the context sizes an endpoint declared, filling gaps only.
     ///
     /// A value the user set with `/context` is their decision and outranks
@@ -458,5 +508,57 @@ mod tests {
             ..Default::default()
         };
         assert!(App::model_picker_provider_config_for(&connection, None).is_none());
+    }
+
+    /// Right after picking a model the TUI asks for that model's reasoning
+    /// effort. In server mode that question used to wait until the SERVER's
+    /// active model became the chosen one — and `/model` no longer moves it, so
+    /// the wait ended only when the two happened to agree. Every other switch
+    /// landed back on the chat with no effort prompt (2026-12-03).
+    #[tokio::test]
+    async fn picking_a_model_on_the_server_asks_for_its_effort() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        // The server stays on `server-model`; the session is what moves.
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "server-model",
+                "providers": [{
+                    "id": "local",
+                    "label": "Local",
+                    "provider": "openai",
+                    "baseUrl": "http://local",
+                    "activeModel": "server-model",
+                    "models": ["server-model", "inkling-2-mini"],
+                    "modelEffortValues": {"inkling-2-mini": ["low", "max"]}
+                }]
+            }))
+            .unwrap(),
+        );
+        app.set_focused_session_pair(Some("local".into()), Some("server-model".into()))
+            .unwrap();
+        app.open_model_picker_modal(
+            "Modelos",
+            "local",
+            vec!["server-model".into(), "inkling-2-mini".into()],
+            Some("inkling-2-mini".into()),
+        );
+
+        assert!(app.confirm_model_picker().await);
+
+        assert_eq!(
+            app.session_model_pair().0.as_deref(),
+            Some("inkling-2-mini"),
+            "the session moved and the server did not"
+        );
+        let Some(AppModal::EffortPicker(modal)) = app.modal.as_ref() else {
+            panic!("choosing a model must ask for its effort next");
+        };
+        let values: Vec<Option<&str>> = modal.options.iter().map(|o| o.value.as_deref()).collect();
+        assert_eq!(values, vec![None, Some("low"), Some("max")]);
     }
 }
