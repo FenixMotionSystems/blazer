@@ -225,6 +225,26 @@ fn accepts_max_output_tokens(url: &str) -> bool {
     !url.contains("chatgpt.com")
 }
 
+/// `finish_reason` for an answer the provider cut, in the one vocabulary the
+/// agent loop reads.
+///
+/// The Responses API names the output limit `max_output_tokens` on
+/// `response.incomplete`, and the loop only resumes a turn whose `finish_reason`
+/// is exactly `length` (`doom_loop::should_continue_after_truncation`): any
+/// other word means "finished", so a capped reply was handed to the person as
+/// the whole answer and the model was never asked for the rest. The relay
+/// translates this too (lote 62); the direct path — the TUI talking to the
+/// subscription with no server — does not go through the relay (lote 63).
+///
+/// Everything else keeps its own word: `content_filter` is not a truncation to
+/// continue, and calling it one would loop.
+fn cut_finish_reason(reason: &str) -> String {
+    match reason.trim() {
+        "max_output_tokens" => "length".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// What goes in `prompt_cache_key`: the key the provider uses to find the
 /// prefix it cached for the previous call of this same conversation.
 ///
@@ -1286,12 +1306,15 @@ impl LlmProvider for OpenAiResponsesClient {
                                 }
                             }
                             if kind == "response.incomplete" {
+                                // The reason in the agent loop's own word:
+                                // `max_output_tokens` is a truncation to
+                                // continue, and `length` is what it understands.
                                 finish_reason = event
                                     .get("response")
                                     .and_then(|r| r.get("incomplete_details"))
                                     .and_then(|d| d.get("reason"))
                                     .and_then(Value::as_str)
-                                    .map(str::to_string)
+                                    .map(cut_finish_reason)
                                     .or(Some("incomplete".into()));
                             }
                             done = true;

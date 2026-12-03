@@ -1274,7 +1274,9 @@ mod stream_limits {
         let message = error_of(&run(url).await);
         assert!(message.contains("only produced reasoning"), "{message}");
         assert!(message.contains("7 characters"), "{message}");
-        assert!(message.contains("max_output_tokens"), "{message}");
+        // The provider's `max_output_tokens` reaches the diagnosis in the word
+        // the agent loop reads (see `cut_finish_reason`).
+        assert!(message.contains("finish reason: length"), "{message}");
     }
 
     #[tokio::test]
@@ -1617,6 +1619,86 @@ mod real_frames {
 
         assert!(
             matches!(events.last(), Some(StreamEvent::Done { .. })),
+            "{events:?}"
+        );
+    }
+}
+
+/// What the end of a cut answer says, in direct mode.
+///
+/// The relay translates the subscription's `max_output_tokens` into `length`
+/// (lote 62), but the TUI talking to the subscription without a server never
+/// goes through the relay. The agent loop only resumes an answer whose
+/// `finish_reason` is exactly `length` (`doom_loop::should_continue_after_truncation`),
+/// so a capped reply in direct mode was handed over as a finished one: the
+/// person got the stump, and the model was never asked for the rest.
+mod a_cut_answer {
+    use super::*;
+    use crate::stream_guard::test_server::{spawn, Step};
+    use std::time::Duration;
+
+    async fn events_for(frames: Vec<Step>) -> Vec<StreamEvent> {
+        let url = spawn(frames).await;
+        let mut rx = OpenAiResponsesClient::new(config(&url))
+            .stream_completion(chat_input(), CancellationToken::new());
+        let mut events = Vec::new();
+        loop {
+            let event = match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(_) => panic!("the stream hung; got {events:?}"),
+            };
+            let terminal = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+        events
+    }
+
+    fn finish_reason_of(events: &[StreamEvent]) -> Option<String> {
+        match events.last() {
+            Some(StreamEvent::Done { finish_reason, .. }) => finish_reason.clone(),
+            other => panic!("expected a terminal Done, got {other:?} in {events:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_by_the_output_limit_is_length_not_max_output_tokens() {
+        let events = events_for(vec![
+            Step::Head,
+            Step::Write("data: {\"type\":\"response.output_text.delta\",\"delta\":\"la mitad\"}\n\n"),
+            Step::Write(
+                "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n",
+            ),
+        ])
+        .await;
+
+        assert_eq!(
+            finish_reason_of(&events).as_deref(),
+            Some("length"),
+            "`length` is the only word the agent loop reads as «cut, keep \
+             going»: {events:?}"
+        );
+    }
+
+    /// A cut for any other reason keeps saying what it was: it is not a
+    /// truncation to continue, and dressing it as one would loop.
+    #[tokio::test]
+    async fn a_cut_for_another_reason_keeps_its_own_word() {
+        let events = events_for(vec![
+            Step::Head,
+            Step::Write("data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n"),
+            Step::Write(
+                "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
+            ),
+        ])
+        .await;
+
+        assert_eq!(
+            finish_reason_of(&events).as_deref(),
+            Some("content_filter"),
             "{events:?}"
         );
     }
