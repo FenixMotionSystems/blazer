@@ -358,23 +358,41 @@ pub(super) fn complete_session_pair(
             // the server's active provider instead of the session's, so a
             // ChatGPT session said `local` (03-12). When the named provider
             // does not advertise the model and exactly ONE other does, that is
-            // the provider the model belongs to. Anything less certain (two
-            // candidates, a provider with no list) keeps what was recorded.
-            let serving = state.and_then(|state| {
-                let by_id = |id: &str| state.providers.iter().find(|p| p.id == id);
-                let stored = by_id(&provider)?;
-                if stored.models.iter().any(|m| m.trim() == model) {
-                    return None;
+            // the provider the model belongs to. Anything less certain (a
+            // provider with no list, a model nobody announces) keeps what was
+            // recorded.
+            let candidates: Vec<String> = state
+                .and_then(|state| {
+                    let stored = state.providers.iter().find(|p| p.id == provider)?;
+                    if stored.models.iter().any(|m| m.trim() == model) {
+                        return None;
+                    }
+                    Some(
+                        state
+                            .providers
+                            .iter()
+                            .filter(|p| p.models.iter().any(|m| m.trim() == model))
+                            .map(|p| p.id.clone())
+                            .collect(),
+                    )
+                })
+                .unwrap_or_default();
+            let provider = match candidates.len() {
+                1 => candidates.into_iter().next(),
+                // Eleven providers announce `gpt-6.2-sol` and the pair says
+                // `local`, which answers to any name: keeping it is how the
+                // local model answered a ChatGPT conversation. No provider is
+                // invented — the pair goes to the person's selector instead.
+                2.. => {
+                    if provider == blazer_core::session::MODEL_AGNOSTIC_PROVIDER_ID {
+                        None
+                    } else {
+                        Some(provider)
+                    }
                 }
-                let mut candidates = state
-                    .providers
-                    .iter()
-                    .filter(|p| p.models.iter().any(|m| m.trim() == model));
-                let only = candidates.next()?;
-                candidates.next().is_none().then(|| only.id.clone())
-            });
-            let provider = serving.unwrap_or(provider);
-            (Some(model), Some(provider))
+                _ => Some(provider),
+            };
+            (Some(model), provider)
         }
         (None, None) => (default_model, default_provider),
         (Some(model), None) => {
@@ -519,6 +537,41 @@ mod pair_tests {
                 Some("local"),
                 Some(&state),
                 default.clone()
+            ),
+            pair("modelo-nuevo", "local")
+        );
+    }
+
+    /// Con varios candidatos y `local` guardado, no se inventa proveedor: la
+    /// pareja va al selector. El modelo que nadie anuncia se queda como está.
+    #[test]
+    fn an_ambiguous_broken_pair_goes_to_the_selector_instead_of_the_active_provider() {
+        let mut state = with_chatgpt();
+        state.providers.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "openai", "label": "OpenAI", "provider": "openai", "baseUrl": "u",
+                "activeModel": "gpt-6.2-sol", "models": ["gpt-6.2-sol"]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            complete_session_pair(
+                Some("gpt-6.2-sol"),
+                Some("local"),
+                Some(&state),
+                pair("inkling-2-mini", "local")
+            ),
+            (Some("gpt-6.2-sol".to_string()), None),
+            "once : the provider is dropped, never replaced by the server's active one"
+        );
+        // Un modelo que nadie anuncia conserva su proveedor: la lista puede
+        // ser vieja y adivinar sería peor que no saber.
+        assert_eq!(
+            complete_session_pair(
+                Some("modelo-nuevo"),
+                Some("local"),
+                Some(&state),
+                pair("inkling-2-mini", "local")
             ),
             pair("modelo-nuevo", "local")
         );
