@@ -1079,6 +1079,10 @@ fn non_empty_owned(value: Option<&str>) -> Option<String> {
 /// Only `SessionMeta` lines: this is what `/model` (and the first turn, see
 /// `AgentBuilder`) writes, as opposed to what an answer happens to say.
 pub fn session_meta_pair_from_entries(entries: &[SessionEntry]) -> SessionModelPair {
+    // Both halves from the SAME line. Taking each field's last non-empty value
+    // let a `/model` line that carried only the model keep a provider from a
+    // line written before it, and the pair nobody chose is the pair that got
+    // used. A line that names neither (a title, a mode) still erases nothing.
     let mut pair = SessionModelPair::default();
     for entry in entries {
         if let SessionEntry::SessionMeta {
@@ -1087,11 +1091,15 @@ pub fn session_meta_pair_from_entries(entries: &[SessionEntry]) -> SessionModelP
             ..
         } = entry
         {
-            if let Some(value) = non_empty_owned(model.as_deref()) {
-                pair.model = Some(value);
-            }
-            if let Some(value) = non_empty_owned(provider_id.as_deref()) {
-                pair.provider_id = Some(value);
+            let model = non_empty_owned(model.as_deref());
+            let provider_id = non_empty_owned(provider_id.as_deref());
+            if model.is_some() || provider_id.is_some() {
+                if model.is_some() {
+                    pair.model = model;
+                }
+                if provider_id.is_some() {
+                    pair.provider_id = provider_id;
+                }
             }
         }
     }
@@ -1109,8 +1117,10 @@ pub fn session_meta_pair_from_entries(entries: &[SessionEntry]) -> SessionModelP
 pub fn session_model_pair_from_entries(entries: &[SessionEntry]) -> SessionModelPair {
     let mut pair = session_meta_pair_from_entries(entries);
     if pair.model.is_some() && pair.provider_id.is_some() {
-        return pair;
+        return repaired_pair(entries, pair);
     }
+    // The newest answer that names BOTH halves completes the pair whole: a
+    // model from one row and a provider from another is a pair nobody ran.
     for entry in entries.iter().rev() {
         let SessionEntry::Assistant {
             model, provider, ..
@@ -1118,15 +1128,85 @@ pub fn session_model_pair_from_entries(entries: &[SessionEntry]) -> SessionModel
         else {
             continue;
         };
+        let (Some(model), Some(provider)) = (
+            non_empty_owned(model.as_deref()),
+            non_empty_owned(provider.as_deref()),
+        ) else {
+            continue;
+        };
         if pair.model.is_none() {
-            pair.model = non_empty_owned(model.as_deref());
+            pair.model = Some(model);
         }
         if pair.provider_id.is_none() {
-            pair.provider_id = non_empty_owned(provider.as_deref());
+            pair.provider_id = Some(provider);
         }
         if pair.model.is_some() && pair.provider_id.is_some() {
             break;
         }
+    }
+    // Only an incomplete pair is left to fill half by half, and only from an
+    // answer that carried that half.
+    if pair.model.is_none() || pair.provider_id.is_none() {
+        for entry in entries.iter().rev() {
+            let SessionEntry::Assistant { model, provider, .. } = entry else {
+                continue;
+            };
+            if pair.model.is_none() {
+                pair.model = non_empty_owned(model.as_deref());
+            }
+            if pair.provider_id.is_none() {
+                pair.provider_id = non_empty_owned(provider.as_deref());
+            }
+            if pair.model.is_some() && pair.provider_id.is_some() {
+                break;
+            }
+        }
+    }
+    repaired_pair(entries, pair)
+}
+
+/// The provider that answers to ANY model name, so a pair naming it says
+/// nothing about who ran.
+///
+/// llama-server accepts whatever name a request carries, which is why the pair
+/// (`gpt-6.2-sol`, `local`) was accepted and answered by Inkling (03-12). The id
+/// is the one this installation gives that kind of provider; a transcript that
+/// names another one keeps what it says.
+pub const MODEL_AGNOSTIC_PROVIDER_ID: &str = "local";
+
+/// Repair a pair whose provider provably did not run that model.
+///
+/// The row of an answer carries both halves of the pair that PRODUCED it, so a
+/// transcript that says `(gpt-6.2-sol, chatgpt)` somewhere says who really ran
+/// it — and that is worth more than the pair a broken writer left in the
+/// metadata. Only `local` is treated as broken, and only when the transcript
+/// names another provider for the same model: anything else keeps what was
+/// recorded, because a pair nobody can check is still the pair that was
+/// chosen.
+fn repaired_pair(entries: &[SessionEntry], mut pair: SessionModelPair) -> SessionModelPair {
+    let Some(model) = pair.model.clone() else {
+        return pair;
+    };
+    if pair.provider_id.as_deref() != Some(MODEL_AGNOSTIC_PROVIDER_ID) {
+        return pair;
+    }
+    let repaired = entries.iter().rev().find_map(|entry| {
+        let SessionEntry::Assistant {
+            model: row_model,
+            provider,
+            ..
+        } = entry
+        else {
+            return None;
+        };
+        if non_empty_owned(row_model.as_deref()).as_deref() != Some(model.as_str()) {
+            return None;
+        }
+        non_empty_owned(provider.as_deref())
+            .filter(|provider| provider != MODEL_AGNOSTIC_PROVIDER_ID)
+    });
+    if let Some(provider) = repaired {
+        pair.provider_id = Some(provider);
     }
     pair
 }
@@ -5035,6 +5115,82 @@ mod session_model_pair_tests {
             "the last answer names the model the session was on"
         );
         assert_eq!(pair.provider_id.as_deref(), Some("chatgpt"));
+    }
+
+    /// The real session 937993ab, trimmed: the metadata says `local`, and the
+    /// answers say `chatgpt` until a broken build started stamping the server's
+    /// active provider on every row.
+    ///
+    /// Reopening it sent (`gpt-6.2-sol`, `local`) back, the relay respected the
+    /// pair, and llama-server — which answers to any model name — replied as if
+    /// it were sol. `local` cannot have run `gpt-6.2-sol`, and the transcript
+    /// says who did.
+    #[test]
+    fn a_broken_local_pair_is_repaired_from_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw_entries(
+            dir.path(),
+            "937993ab",
+            &[
+                r#"{"type":"session_meta","title":"Plan de inferencia en servidor","ts":"2026-12-03T10:02:00Z"}"#,
+                r#"{"type":"session_meta","model":"gpt-6.2-sol","provider_id":"local","ts":"2026-12-03T10:02:01Z"}"#,
+                r#"{"type":"user","content":"sigues?","ts":"2026-12-03T11:07:32Z"}"#,
+                r#"{"type":"assistant","content":"claro","ts":"2026-12-03T11:07:40Z","model":"gpt-6.2-sol","provider":"chatgpt"}"#,
+                r#"{"type":"assistant","content":"claro, sigo","ts":"2026-12-03T11:08:10Z","model":"gpt-6.2-sol","provider":"chatgpt"}"#,
+                r#"{"type":"assistant","content":"como sol","ts":"2026-12-03T11:09:01Z","model":"gpt-6.2-sol","provider":"local"}"#,
+            ],
+        );
+
+        let pair = load_session_model_pair_in_dir(dir.path(), "937993ab");
+        assert_eq!(pair.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(
+            pair.provider_id.as_deref(),
+            Some("chatgpt"),
+            "the last provider that really answered with that model, not the one \
+             a broken writer stamped"
+        );
+    }
+
+    /// Nothing in the transcript says who ran it: the pair stays as recorded.
+    /// Guessing here is what the person's selector is for.
+    #[test]
+    fn a_local_pair_with_no_witness_is_left_as_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw_entries(
+            dir.path(),
+            "sin-testigo",
+            &[
+                r#"{"type":"session_meta","model":"gpt-6.2-sol","provider_id":"local","ts":"2026-12-03T10:02:01Z"}"#,
+                r#"{"type":"assistant","content":"hola","ts":"2026-12-03T10:03:00Z","model":"gpt-6.2-sol","provider":"local"}"#,
+            ],
+        );
+        let pair = load_session_model_pair_in_dir(dir.path(), "sin-testigo");
+        assert_eq!(pair.provider_id.as_deref(), Some("local"));
+    }
+
+    /// A pair is recovered whole: a line that names only the model must not be
+    /// completed with a provider from a line written before it.
+    #[test]
+    fn a_pair_is_never_mixed_from_two_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw_entries(
+            dir.path(),
+            "mitades",
+            &[
+                r#"{"type":"session_meta","model":"inkling-2-mini","provider_id":"local","ts":"2026-12-01T10:00:00Z"}"#,
+                r#"{"type":"session_meta","model":"gpt-6.2-sol","ts":"2026-12-02T10:00:00Z"}"#,
+            ],
+        );
+        let pair = load_session_model_pair_in_dir(dir.path(), "mitades");
+        assert_eq!(
+            pair.model.as_deref(),
+            Some("gpt-6.2-sol"),
+            "the last model named wins"
+        );
+        assert_eq!(
+            pair.provider_id, None,
+            "and it does not inherit the provider of a different model: {pair:?}"
+        );
     }
 
     #[test]
