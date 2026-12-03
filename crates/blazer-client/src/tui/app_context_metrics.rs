@@ -128,6 +128,19 @@ impl App {
         if self.resolved_connection_mode_snapshot() == "offline" {
             return "offline".into();
         }
+        // A model with no provider is not a pair: naming the model alone would
+        // hide that nothing has chosen where the turn goes. The old code
+        // borrowed the active provider here, which is exactly the lie this
+        // whole path stopped telling.
+        let (session_model, session_provider) = self.session_model_pair();
+        if let Some(model) = session_model {
+            if session_provider.is_none() {
+                return format!(
+                    "{model} ({})",
+                    i18n::t_simple(&self.lang, "provider-none")
+                );
+            }
+        }
         // One truth with `/status`, the startup badge and the relay request:
         // `active_turn_model_pair` is the pair this turn is actually sent with.
         self.active_turn_model_pair()

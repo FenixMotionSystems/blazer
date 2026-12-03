@@ -7,8 +7,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::RwLock;
 
 use blazer_common::llm::{
-    create_provider, fetch_openai_compat_models, DirectProviderCatalogEntry, LlmProvider,
-    ProviderModelsHttpError, DIRECT_PROVIDER_PRESETS,
+    create_provider, fetch_openai_compat_models, fetch_openai_compat_models_with_context,
+    DirectProviderCatalogEntry, LlmProvider, ProviderModelsHttpError, DIRECT_PROVIDER_PRESETS,
 };
 use blazer_common::{remove_provider_credential, resolve_provider_api_key, store_provider_api_key};
 
@@ -1490,6 +1490,18 @@ impl BackendManager {
                 }
             };
 
+        self.apply_chatgpt_credential(credential.access_token).await
+    }
+
+    /// Put a renewed bearer in the provider and drop every client built with
+    /// the old one.
+    ///
+    /// Split from the store round trip so a test can hand over a token without
+    /// the network. Dropping the provider's own client is not enough: a turn
+    /// that names a model other than the provider's active one is served by
+    /// `model_clients`, one client per (provider, model), each carrying the
+    /// bearer that was current when it was built.
+    async fn apply_chatgpt_credential(&self, access_token: String) -> SubscriptionCredential {
         // Rebuild only when the token actually moved. `subscription_credential`
         // returns the stored one untouched on the common path, and rebuilding a
         // client per turn would throw away connection reuse for nothing.
@@ -1498,7 +1510,7 @@ impl BackendManager {
             let unchanged = providers
                 .get("chatgpt")
                 .and_then(|runtime| runtime.config.api_key.as_deref())
-                == Some(credential.access_token.as_str());
+                == Some(access_token.as_str());
             if unchanged {
                 return SubscriptionCredential::Usable;
             }
@@ -1508,8 +1520,19 @@ impl BackendManager {
         let Some(runtime) = providers.get_mut("chatgpt") else {
             return SubscriptionCredential::NotSubscribed;
         };
-        runtime.config.api_key = Some(credential.access_token);
+        runtime.config.api_key = Some(access_token);
         runtime.forget_client();
+        drop(providers);
+
+        // The per-(provider, model) cache is the other half: every client in it
+        // carries the bearer that was current when it was built, and a turn
+        // naming a model that is not the provider's active one goes through
+        // there. Without this, a renewed token left those clients answering 401
+        // until the process restarted.
+        self.model_clients
+            .write()
+            .await
+            .retain(|(provider_id, _), _| provider_id.as_str() != "chatgpt");
         SubscriptionCredential::Usable
     }
 
@@ -2562,7 +2585,14 @@ impl BackendManager {
         };
 
         let provider_handle = provider_config.to_provider_config_for(&provider_id);
-        let fetched_models = fetch_openai_compat_models(&provider_handle).await?;
+        // The answer says more than the ids: a subscription's `/models`
+        // declares the window THIS account may send (500k for sol/terra, 272k
+        // for astra/luna/5.6). Taking only the ids left the gap fill below to
+        // install models.dev's figure for the PAID OpenAI API (1 050 000), so a
+        // 272k conversation believed it had room, the bar lied by 2-4x and
+        // compaction could not fire before the subscription refused the turn.
+        let (fetched_models, declared_contexts) =
+            fetch_openai_compat_models_with_context(&provider_handle).await?;
         let published = record_published_prices(&provider_id, &provider_handle).await;
 
         let refreshed_config = {
@@ -2573,6 +2603,14 @@ impl BackendManager {
 
             let models = models_after_refresh(&runtime.config, fetched_models);
             runtime.config.models = models;
+            // Before the gap fill, because both passes there only fill holes:
+            // a window the provider declares is the provider's own number and
+            // models.dev must not replace it with another plan's. A value the
+            // person wrote still wins — `apply_model_overrides` runs at the end
+            // of that fill, on purpose.
+            for (model, window) in declared_contexts {
+                runtime.config.model_context_sizes.insert(model, window);
+            }
             fill_metadata_gaps_indexed(&provider_id, &mut runtime.config, &models_dev_candidates());
             apply_published_metadata(&mut runtime.config, &published);
             runtime.config.clone()
@@ -8790,6 +8828,315 @@ pub(crate) mod tests {
                 .count()
                 >= 2,
             "the list and the price book were asked: {headers:?}"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    // ── The subscription's own context window ────────────────────────────────
+    //
+    // 2026-12-03, auditoría hallazgo 1: `/api/backend` said 1 050 000 for every
+    // ChatGPT model. The refresh asked `/models` and threw away the
+    // `context_window` the subscription declares (500 000 for sol/terra,
+    // 272 000 for astra/luna/5.6), so the gap fill filled the hole with
+    // models.dev's figure for the PAID OpenAI API. A 272k conversation then
+    // believed it had room and the automatic compaction (90 % of the window)
+    // could never fire before the subscription refused the turn.
+
+    /// What the subscription's `/codex/models` answers: three of its models,
+    /// with the windows it really serves (Codex's own `models.json` says
+    /// 500 000 for sol/terra and 272 000 for astra/luna/5.6).
+    const CODEX_MODELS_BODY: &str = r#"{"models":[
+        {"slug":"gpt-6.2-sol","context_window":500000,"max_context_window":872000,"visibility":"list","priority":1},
+        {"slug":"gpt-6-astra","context_window":272000,"max_context_window":872000,"visibility":"list","priority":2},
+        {"slug":"gpt-6-luna","context_window":272000,"max_context_window":872000,"visibility":"list","priority":3}
+    ]}"#;
+
+    /// One refresh against a fake subscription endpoint, everything it writes
+    /// in temp files, and the provider as the `/api/backend` snapshot reports
+    /// it afterwards — the view the TUI takes its window from. The second half
+    /// of the pair is that same map after a RESTART and the startup refresh
+    /// (`catalog_entry_from_config` persists the override map, not the
+    /// inherited one, so the windows are re-declared by the endpoint).
+    ///
+    /// The id is not literally `chatgpt`: that one is rewritten to the
+    /// first-party endpoint (`Config::to_provider_config_for`) whenever an
+    /// account is linked, so no local server can stand in for it. The fetch and
+    /// the body are the subscription's own.
+    async fn refreshed_codex_provider() -> (BackendProviderView, BTreeMap<String, u32>) {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-codex-windows.json");
+        let auth_path = unique_temp_path("auth-codex-windows.json");
+        let routes_path = unique_temp_path("routes-codex-windows.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let (base, _seen, upstream) = spawn_models_upstream("200 OK", CODEX_MODELS_BODY).await;
+        let mut config = Config::default();
+        config.backend.active_provider = Some("codex-sub".into());
+        let mut codex = local_provider("ChatGPT (suscripción)", "gpt-6-astra");
+        // The subscription's endpoint, not `/v1`: the model list hangs off the
+        // same root as `/responses`.
+        codex.base_url = format!("{base}/backend-api/codex/responses");
+        codex.api_key = Some("sk-test".into());
+        // A number a person typed has the last word over the endpoint's.
+        codex.model_overrides.insert(
+            "gpt-6-luna".into(),
+            blazer_common::llm::ModelOverride {
+                context_size: Some(400_000),
+                ..Default::default()
+            },
+        );
+        config.providers.insert("codex-sub".into(), codex);
+
+        let manager = BackendManager::new(&config).unwrap();
+        let view = manager
+            .refresh_models(RefreshModelsRequest {
+                provider_id: "codex-sub".into(),
+            })
+            .await
+            .expect("the fake subscription answers");
+
+        let provider = view
+            .providers
+            .iter()
+            .find(|p| p.id == "codex-sub")
+            .expect("the refreshed provider is in the view")
+            .clone();
+
+        // A restart reads providers.json, which carries the override map and
+        // not the inherited one (by design), so the windows have to come back
+        // from the endpoint on the startup refresh — the same refresh every
+        // configured provider gets before anyone asks it for a model.
+        let restarted = BackendManager::new(&config).unwrap();
+        restarted
+            .refresh_all_models(std::time::Duration::from_secs(5))
+            .await;
+        let after_restart = restarted
+            .snapshot()
+            .await
+            .unwrap()
+            .providers
+            .iter()
+            .find(|p| p.id == "codex-sub")
+            .expect("the restarted manager has the provider")
+            .model_context_sizes
+            .clone();
+        upstream.abort();
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+        (provider, after_restart)
+    }
+
+    /// The model list is not the only thing the endpoint says: it also says
+    /// which window THIS account may send, and that survives the models.dev
+    /// gap fill. A hand-written override still beats both.
+    #[tokio::test]
+    async fn a_subscription_refresh_keeps_the_windows_the_endpoint_declares() {
+        let (provider, after_restart) = refreshed_codex_provider().await;
+
+        assert_eq!(
+            provider.model_context_sizes.get("gpt-6.2-sol"),
+            Some(&500_000),
+            "sol is 500k on the subscription, not models.dev's 1 050 000: {:?}",
+            provider.model_context_sizes
+        );
+        assert_eq!(
+            provider.model_context_sizes.get("gpt-6-astra"),
+            Some(&272_000),
+            "astra is 272k on the subscription: {:?}",
+            provider.model_context_sizes
+        );
+        assert_eq!(
+            provider.model_context_sizes.get("gpt-6-luna"),
+            Some(&400_000),
+            "a number the person wrote beats the endpoint's: {:?}",
+            provider.model_context_sizes
+        );
+        // A restart must not go back to 1 050 000 either.
+        assert_eq!(
+            after_restart.get("gpt-6-astra"),
+            Some(&272_000),
+            "the startup refresh declares the window again: {after_restart:?}"
+        );
+    }
+
+    /// What the wrong window costs: the automatic compaction fires at 90 % of
+    /// it (`crates/blazer-core/src/context_metrics.rs`), so 272k compacts at
+    /// ~245k and 1 050 000 would wait for ~945k — past the point the
+    /// subscription already refused the turn.
+    #[tokio::test]
+    async fn the_compaction_threshold_follows_the_window_the_endpoint_declares() {
+        let (provider, _) = refreshed_codex_provider().await;
+
+        // The active model is astra; this is the window every surface reads.
+        assert_eq!(provider.context_size, 272_000);
+        let metrics = blazer_core::context_metrics::compute_context_window_metrics(
+            &[],
+            provider.context_size as usize,
+            None,
+            None,
+            blazer_core::context_metrics::DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+            None,
+        );
+        assert_eq!(
+            metrics.auto_compact_threshold_tokens, 244_800,
+            "90 % of 272k, not the 945 000 a 1.05M window would wait for"
+        );
+    }
+
+    /// A fake `/responses` endpoint: it records the bearer of every request and
+    /// closes with a finished stream. Enough to see which token a client
+    /// carries on the wire, without reaching ChatGPT.
+    async fn spawn_responses_upstream() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = sock.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                    // The whole request, body included: answering after the
+                    // head alone makes the client see its body write fail and
+                    // retry, which files a phantom connection here.
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length: ")
+                                    .or_else(|| line.strip_prefix("Content-Length: "))
+                            })
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if text.len() >= head_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let asked = String::from_utf8_lossy(&raw).to_string();
+                let authorization = asked
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .starts_with("authorization:")
+                            .then(|| line["authorization:".len()..].trim().to_string())
+                    })
+                    .unwrap_or_default();
+                recorded.lock().unwrap().push(authorization);
+                let body =
+                    "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen, handle)
+    }
+
+    /// 03-12, audit finding 6: a renewed subscription bearer must reach the
+    /// clients already built for the provider's OTHER models.
+    ///
+    /// `ensure_chatgpt_credential_fresh` rebuilt the provider's own client, but
+    /// `model_clients` keeps one per (provider, model), each carrying the
+    /// bearer of the moment it was built. A turn naming `gpt-6.2-sol` while the
+    /// provider sat on `gpt-6-astra` therefore used a client built with the
+    /// expired token and answered 401 until the process restarted — once every
+    /// ten days, and hidden by deploys that restart the server anyway.
+    #[tokio::test]
+    async fn a_renewed_subscription_token_reaches_the_clients_built_for_other_models() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-chatgpt-renewed.json");
+        let auth_path = unique_temp_path("auth-chatgpt-renewed.json");
+        let routes_path = unique_temp_path("routes-chatgpt-renewed.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let (base, seen, upstream) = spawn_responses_upstream().await;
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("chatgpt".into());
+        let mut chatgpt = local_provider("ChatGPT (suscripción)", "gpt-6-astra");
+        // The real subscription speaks the Responses wire; with no account in
+        // the store `to_provider_config_for` does not force it, so say it here.
+        chatgpt.provider = "responses".into();
+        chatgpt.base_url = base;
+        chatgpt.api_key = Some("at-old".into());
+        config.providers.insert("chatgpt".into(), chatgpt);
+        let manager = BackendManager::new(&config).unwrap();
+
+        // A model that is not the provider's own: its client lives in the
+        // per-(provider, model) cache, the one renewal used to leave behind.
+        let model = "gpt-6.2-sol-audit";
+        let first = manager
+            .provider_handle_for("chatgpt", Some(model))
+            .await
+            .unwrap();
+        let cached = manager
+            .provider_handle_for("chatgpt", Some(model))
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first.client, &cached.client),
+            "the pair's client is cached, or this test proves nothing"
+        );
+
+        // The renewal, as the store hands it over once the token has moved.
+        assert_eq!(
+            manager.apply_chatgpt_credential("at-new".into()).await,
+            SubscriptionCredential::Usable
+        );
+
+        let renewed = manager
+            .provider_handle_for("chatgpt", Some(model))
+            .await
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&first.client, &renewed.client),
+            "a renewed token must not leave the cached client in place"
+        );
+
+        // What each client actually puts on the wire.
+        for handle in [first, renewed] {
+            let mut rx = handle.client.stream_completion(
+                blazer_common::llm::ChatInput::default(),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+        }
+        upstream.abort();
+
+        let headers = seen.lock().unwrap().clone();
+        assert_eq!(
+            headers,
+            vec!["Bearer at-old".to_string(), "Bearer at-new".to_string()],
+            "the second turn carries the renewed bearer"
         );
 
         let _ = std::fs::remove_file(providers_path);

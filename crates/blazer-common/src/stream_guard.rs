@@ -193,16 +193,16 @@ impl StreamClock {
     /// What to tell the user when the deadline passes. Worded to avoid the
     /// phrases the send-retry and error classifiers key on ("timed out",
     /// "rate limit", "context window"), so the prose alone never triggers a
-    /// retry. A first-byte stall is a case of its own and says so with
-    /// [`FIRST_BYTE_STALL_MARK`]: the provider that never started answering is
-    /// the one worth asking again, and the agent loop must not have to guess it
-    /// from words (18-11).
+    /// retry. Each case carries a mark of Blazer's own instead
+    /// ([`FIRST_BYTE_STALL_MARK`], [`MID_STREAM_SILENCE_MARK`]): the agent loop
+    /// must not have to guess either of them from words.
     pub fn stall_message(&self) -> String {
         if self.started {
             format!(
-                "the provider went silent: nothing arrived for {} in the middle of the answer \
-                 (silence limit). The connection is probably dead; try again, or raise \
-                 `silence_timeout_secs` for this provider if the model is just slow",
+                "{MID_STREAM_SILENCE_MARK}the provider went silent: nothing arrived for {} in \
+                 the middle of the answer (silence limit). The connection is probably dead; try \
+                 again, or raise `silence_timeout_secs` for this provider if the model is just \
+                 slow",
                 describe_duration(self.limits.silence)
             )
         } else {
@@ -225,15 +225,33 @@ impl StreamClock {
 /// no provider prose could ever produce — not another phrase to guess from.
 pub const FIRST_BYTE_STALL_MARK: &str = "[blazer:first-byte-stall] ";
 
+/// The mark a silence in the middle of an answer carries.
+///
+/// Same reason as [`FIRST_BYTE_STALL_MARK`], and a different case: the stream
+/// had started answering and stopped. Codex asks again when a stream goes idle
+/// (`model-provider-info/src/lib.rs:74-75`, five retries of 300 s), and a turn
+/// that died mid-sentence on a dead connection deserves the same. Its own mark
+/// because the guarantee below still holds — no provider prose can trigger a
+/// retry of this case, only the guard that wrote it.
+pub const MID_STREAM_SILENCE_MARK: &str = "[blazer:mid-stream-silence] ";
+
 /// Whether this error is a first-byte stall: the provider accepted the request
 /// and never began answering.
 pub fn is_first_byte_stall(message: &str) -> bool {
     message.starts_with(FIRST_BYTE_STALL_MARK)
 }
 
-/// The message without the stall mark, for anyone who reads it.
+/// Whether this error is a stream that started answering and then went quiet.
+pub fn is_mid_stream_silence(message: &str) -> bool {
+    message.starts_with(MID_STREAM_SILENCE_MARK)
+}
+
+/// The message without Blazer's own marks, for anyone who reads it.
 pub fn without_stall_mark(message: &str) -> &str {
-    message.strip_prefix(FIRST_BYTE_STALL_MARK).unwrap_or(message)
+    message
+        .strip_prefix(FIRST_BYTE_STALL_MARK)
+        .or_else(|| message.strip_prefix(MID_STREAM_SILENCE_MARK))
+        .unwrap_or(message)
 }
 
 // ── Errors delivered inside the stream ──────────────────────────────────────
@@ -262,8 +280,14 @@ pub fn stream_error_in_frame(event_name: Option<&str>, data: &Value) -> Option<S
                 .and_then(Value::as_str)
                 .filter(|m| !m.is_empty());
             let kind = map
-                .get("type")
-                .or_else(|| map.get("code"))
+                // `code` before `type`: `type` is often only the category of
+                // the object (`upstream_error`), while `code` is the word the
+                // provider decides with (`server_is_overloaded`,
+                // `context_length_exceeded`) and the one Codex reads
+                // (`codex-api/src/error.rs:97-208`). A `response.failed` puts
+                // both on the wire, and keeping `type` lost the code.
+                .get("code")
+                .or_else(|| map.get("type"))
                 .and_then(|v| match v {
                     Value::String(s) => Some(s.clone()),
                     Value::Number(n) => Some(n.to_string()),
@@ -642,17 +666,49 @@ mod tests {
                 "would be retried by the send loop"
             );
         }
-        // The silence of a stream that had started is nobody's retry: the
-        // answer was already arriving. The first byte is (see
-        // `a_first_byte_stall_is_marked_and_the_mark_is_not_shown`).
+        // The first byte has its own class and its own budget (see
+        // `a_first_byte_stall_is_marked_and_the_mark_is_not_shown`); a silence
+        // after the stream started is the other case, and it is retryable
+        // (see `a_silence_after_the_first_event_is_retryable`).
         assert_eq!(
             crate::provider_error::classify(None, &first),
             crate::provider_error::ProviderErrorKind::FirstByteStall
         );
         assert_eq!(
             crate::provider_error::classify(None, &mid),
-            crate::provider_error::ProviderErrorKind::Other
+            crate::provider_error::ProviderErrorKind::ServerError
         );
+    }
+
+    /// 03-12: ChatGPT stopped sending in the middle of an answer and the turn
+    /// died on it, while Codex asks again (`model-provider-info/src/lib.rs:74-75`:
+    /// five stream retries, 300 s of idle). The wording of the cut is
+    /// deliberately unlike any provider's, so the case carries Blazer's own
+    /// mark instead of relying on prose the classifier could guess from.
+    #[test]
+    fn a_silence_after_the_first_event_is_retryable() {
+        use crate::provider_error::{classify, is_retryable, ProviderErrorKind};
+
+        let limits = StreamLimits {
+            first_byte: Duration::from_secs(300),
+            silence: Duration::from_secs(180),
+        };
+        let mut clock = StreamClock::start(limits);
+        clock.touch();
+        let message = clock.stall_message();
+        let kind = classify(None, &message);
+        assert_eq!(kind, ProviderErrorKind::ServerError, "{message}");
+        assert!(
+            is_retryable(kind),
+            "a stream that went silent is asked again: {kind:?} — {message}"
+        );
+        assert!(
+            !without_stall_mark(&message).contains("[blazer:"),
+            "the mark must not reach the person: {message}"
+        );
+        // Not the first-byte case: that one never began answering and has a
+        // budget of its own, so the two must not be confused.
+        assert!(!is_first_byte_stall(&message), "{message}");
     }
 
     /// 18-11: OpenCode Go now and then takes more than the 5-minute
@@ -676,11 +732,15 @@ mod tests {
         );
 
         // Silence in the middle of an answer is NOT this case: the stream had
-        // started, so asking again would resend a request that was answering.
+        // started, so it carries its own mark and its own retry (see
+        // `a_silence_after_the_first_event_is_retryable`).
         clock.touch();
         let mid = clock.stall_message();
         assert!(!is_first_byte_stall(&mid), "{mid}");
-        assert_eq!(without_stall_mark(&mid), mid);
+        assert!(
+            !without_stall_mark(&mid).contains("[blazer:"),
+            "its own mark is stripped too: {mid}"
+        );
 
         // Anything a provider writes is left alone.
         assert_eq!(without_stall_mark("HTTP 429: slow down"), "HTTP 429: slow down");
@@ -720,6 +780,20 @@ mod tests {
         assert!(
             stream_error_in_frame(Some("message_start"), &json!({"type": "message_start"}))
                 .is_none()
+        );
+        // The code is the machine word that says whether asking again can
+        // help, so it decides the parenthetical when a generic `type` rides
+        // beside it — the shape a `response.failed` carries.
+        let both = json!({
+            "error": {
+                "message": "An error occurred while processing your request",
+                "type": "upstream_error",
+                "code": "server_is_overloaded",
+            }
+        });
+        assert_eq!(
+            stream_error_in_frame(None, &both).as_deref(),
+            Some("An error occurred while processing your request (server_is_overloaded)")
         );
     }
 

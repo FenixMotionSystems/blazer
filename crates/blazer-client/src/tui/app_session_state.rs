@@ -2229,6 +2229,7 @@ mod rebuilt_transcript_tests {
             SessionEntry::WireTurn {
                 messages: vec![model_copy],
                 ts: "2026-11-18T09:05:00Z".into(),
+                appended: false,
             },
         ];
 

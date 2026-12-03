@@ -85,9 +85,22 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
 /// only one left when a proxy strips headers on the way through.
 pub fn parse_retry_after_in_body(message: &str) -> Option<Duration> {
     let lower = message.to_ascii_lowercase();
+    // Two ways of saying the same thing: "Retry in 12s" (what `retry_hint_prefix`
+    // writes, and what most providers say) and "Try again in 20 seconds" (how
+    // OpenAI words a `slow_down`, which Codex reads with its own regex,
+    // `codex-api/src/sse/responses_error.rs:97-112`). Without the second, the
+    // delay the provider named was replaced by Blazer's backoff.
     let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find("retry in") {
-        let start = search_from + rel + "retry in".len();
+    while let Some((rel, needle)) = ["retry in", "try again in"]
+        .iter()
+        .filter_map(|needle| {
+            lower[search_from..]
+                .find(needle)
+                .map(|rel| (search_from + rel, *needle))
+        })
+        .min()
+    {
+        let start = rel + needle.len();
         search_from = start;
         let rest = lower[start..].trim_start();
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -402,6 +415,27 @@ fn body_retry_hint_minutes_and_ms() {
     );
     assert_eq!(
         parse_retry_after_in_body("retry in 500 ms"),
+        Some(Duration::from_millis(500))
+    );
+}
+
+/// OpenAI's `slow_down` is worded as "Try again in 20 seconds", not as "retry
+/// in". Codex reads that second phrasing too
+/// (`codex-api/src/sse/responses_error.rs:97-112`); without it the delay the
+/// provider named is thrown away and replaced by Blazer's own backoff.
+#[test]
+fn body_retry_hint_reads_the_slow_down_wording() {
+    assert_eq!(
+        parse_retry_after_in_body("Slow down. Try again in 20 seconds (slow_down)"),
+        Some(Duration::from_secs(20))
+    );
+    assert_eq!(
+        parse_retry_after_in_body("try again in 1.5 s"),
+        None,
+        "a fraction has no integer to read; the backoff covers it"
+    );
+    assert_eq!(
+        parse_retry_after_in_body("Try again in 500 ms"),
         Some(Duration::from_millis(500))
     );
 }

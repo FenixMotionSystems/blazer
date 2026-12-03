@@ -63,6 +63,17 @@ pub(crate) struct OpenAiChatRequest {
     /// friends), and back, in the terminal chunk of the answer stream.
     #[serde(default)]
     blazer_turn_state: Option<String>,
+    /// The provider's own reasoning items, handed back by a turn that received
+    /// them from this relay (`event: blazer-reasoning`), keyed by the call id of
+    /// the response that produced them.
+    ///
+    /// Chat Completions has no field for a sealed reasoning blob, so without
+    /// this the model loses everything it thought between two tool calls and
+    /// starts each round blind. Typed for the reason every Blazer field is: an
+    /// undeclared key lands in `extra` and travels upstream as an unknown
+    /// parameter.
+    #[serde(default)]
+    blazer_reasoning_items: Option<HashMap<String, Vec<serde_json::Value>>>,
     /// OpenAI tool definitions: [{"type":"function","function":{…}}]
     /// (the flat {name,description,parameters} shape is tolerated too).
     #[serde(default)]
@@ -507,7 +518,8 @@ pub async fn relay_chat_completions(
     // the cell is what the provider layer reads the token from.
     let turn_state = turn_state_cell(&request);
     let tool_choice = request.tool_choice;
-    let (system, messages) = split_messages(request.messages);
+    let (system, mut messages) = split_messages(request.messages);
+    attach_native_reasoning(&mut messages, request.blazer_reasoning_items);
     if system.trim().is_empty() && messages.is_empty() {
         return (StatusCode::BAD_REQUEST, "no messages").into_response();
     }
@@ -1222,6 +1234,19 @@ fn build_prompt_tokens_details(
     }
 }
 
+/// Whether a reasoning item carries the sealed blob the provider gave it.
+///
+/// The item arrives twice on a Responses stream: a shell on `added` (id, status,
+/// empty summary, no blob) and the real one on `done`. Only the second is
+/// replayable — sending the shell back is the bug `responses.rs` already fixed
+/// for direct mode — so this is the one question both halves of the relay's
+/// round trip ask of an item.
+fn seals_reasoning(item: &serde_json::Value) -> bool {
+    item.get("encrypted_content")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|blob| !blob.is_empty())
+}
+
 /// Map one provider stream event to its SSE chunk. `state.had_tool_calls`
 /// flips the terminal chunk's finish_reason from "stop" to "tool_calls".
 fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> SsePayload {
@@ -1240,7 +1265,7 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
             });
             SsePayload::Chunk(format!("data: {chunk}\n\n"))
         }
-        // No reasoning goes out on this wire, of any variant.
+        // Plain reasoning goes out on this wire exactly once, and not here.
         //
         // Not because it is unwanted, but because it is already there: the
         // upstream client renders plain reasoning into `<think>` tokens as it
@@ -1250,11 +1275,30 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
         // uses this very same OpenAI-compatible client — re-wraps the second
         // copy in `<think>` and renders the thinking twice, nested.
         //
-        // Signed and Encrypted traces stay off for a different reason: they
-        // cannot be expressed as Chat Completions text at all, and flattening
-        // a signature is what invalidates it.
-        // Same for the windows: no field for them in this shape, and the
-        // server's own allowance is not the caller's business.
+        // A signed trace stays off for a different reason: it cannot be
+        // expressed as Chat Completions text at all, and flattening a signature
+        // is what invalidates it.
+        // The windows have no field here either, and the server's own
+        // allowance is not the caller's business.
+        // Encrypted items are the exception, and the reason is not that they
+        // deserve paint: they are not text to read but the artefact the model
+        // has to receive again on its next call. Losing them is losing the
+        // turn's own reasoning between two tool calls — the model reasons its
+        // way back to what it already concluded, rereads what it already read,
+        // and pays for the same thoughts twice. They ride a frame of their own
+        // (`event: blazer-reasoning`, the same instrument as `blazer-usage`),
+        // untouched, and only the ones that carry a sealed blob: an item
+        // without one is a shell the provider would refuse.
+        Some(StreamEvent::Reasoning(blazer_common::llm::ReasoningTrace::Encrypted { items })) => {
+            let sealed: Vec<&serde_json::Value> =
+                items.iter().filter(|item| seals_reasoning(item)).collect();
+            match (sealed.is_empty(), serde_json::to_string(&sealed)) {
+                (false, Ok(body)) => {
+                    SsePayload::Chunk(format!("event: blazer-reasoning\ndata: {body}\n\n"))
+                }
+                _ => SsePayload::Skip,
+            }
+        }
         Some(StreamEvent::Reasoning(_)) => SsePayload::Skip,
         // The subscription's own windows, for a client that wants them. They
         // cannot ride headers: the response started when the first token did,
@@ -1451,14 +1495,21 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
 }
 
 /// Attempt `stream_completion`, retrying the initial request when the provider
-/// emits a retryable error (HTTP 429 / 5xx-like) as its very first event.
+/// emits a retryable error (HTTP 429 / 5xx-like) before it has said anything.
 ///
 /// We can only retry *before* any tokens have been delivered: once the model
 /// starts streaming we have no safe way to resume mid-response. So this peeks
-/// the first event from the channel: if it is `StreamEvent::Error` with a
-/// retryable classification, we drop the receiver, back off, and start over.
-/// Otherwise we splice the peeked event back into a fresh channel that the
+/// the first meaningful event from the channel: if it is `StreamEvent::Error`
+/// with a retryable classification, we drop the receiver, back off, and start
+/// over. Otherwise we splice what was peeked back into a fresh channel that the
 /// caller drains normally.
+///
+/// "Meaningful" because the leading `Usage` events are not: the ChatGPT
+/// subscription emits its window frame (`x-codex-*`) before the provider has
+/// decided anything, so an attempt from ChatGPT ALWAYS opens with `Usage`.
+/// Looking only at the first event meant a 502 behind it was read as "no error"
+/// and handed through — nothing from ChatGPT was ever retried. Those frames are
+/// kept and replayed, so nothing the provider said is lost.
 ///
 /// Note: the underlying `LlmProvider::stream_completion` trait only surfaces
 /// errors as message strings — there are no HTTP headers reachable here, so
@@ -1491,70 +1542,89 @@ async fn stream_with_retry(
             limits,
         );
 
-        // Peek the first event.
-        let first = rx.recv().await;
-        match first {
-            Some(StreamEvent::Error { message }) => {
-                let kind = classify(None, &message);
-                if !is_retryable(kind) {
-                    // Not retryable — splice the error back and return.
-                    return splice_first(StreamEvent::Error { message }, rx);
+        // Peek past the leading `Usage` frames, up to the first event that
+        // says how the attempt is going. `leading` keeps them in order so the
+        // caller reads exactly what the provider sent.
+        let mut leading: Vec<StreamEvent> = Vec::new();
+        let mut first_error: Option<String> = None;
+        loop {
+            match rx.recv().await {
+                Some(StreamEvent::Usage(windows)) => {
+                    leading.push(StreamEvent::Usage(windows));
                 }
-                let is_last = attempt + 1 >= config.max_attempts;
-                if is_last {
-                    warn!(
-                        attempt = attempt + 1,
-                        max = config.max_attempts,
-                        "provider error after final retry: {message}"
-                    );
-                    return splice_first(StreamEvent::Error { message }, rx);
+                Some(StreamEvent::Error { message }) => {
+                    first_error = Some(message);
+                    break;
                 }
-                let delay = backoff_delay(attempt, &config);
+                Some(event) => {
+                    leading.push(event);
+                    break;
+                }
+                // Closed: with nothing but usage frames this is a stream that
+                // said nothing, handled below like any other empty attempt.
+                None => break,
+            }
+        }
+
+        if let Some(message) = first_error {
+            let kind = classify(None, &message);
+            if !is_retryable(kind) {
+                // Not retryable — splice the error back and return.
+                return splice_attempt(leading, Some(StreamEvent::Error { message }), rx);
+            }
+            let is_last = attempt + 1 >= config.max_attempts;
+            if is_last {
                 warn!(
                     attempt = attempt + 1,
                     max = config.max_attempts,
-                    delay_ms = delay.as_millis() as u64,
-                    "retryable provider error, backing off: {message}"
+                    "provider error after final retry: {message}"
                 );
-                last_error = Some(message);
-                // A stop during the wait ends the turn here, not after the
-                // backoff: the person asked for it and the slot should be free.
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = cancel.cancelled() => return empty_receiver(),
-                }
-                continue;
+                return splice_attempt(leading, Some(StreamEvent::Error { message }), rx);
             }
-            Some(event) => {
-                // First event is a normal token / done — splice it back.
-                return splice_first(event, rx);
+            let delay = backoff_delay(attempt, &config);
+            warn!(
+                attempt = attempt + 1,
+                max = config.max_attempts,
+                delay_ms = delay.as_millis() as u64,
+                "retryable provider error, backing off: {message}"
+            );
+            last_error = Some(message);
+            // A stop during the wait ends the turn here, not after the
+            // backoff: the person asked for it and the slot should be free.
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = cancel.cancelled() => return empty_receiver(),
             }
-            None => {
-                // Channel closed with no events. Treat as transient and retry
-                // with backoff, matching the connection-error policy.
-                let is_last = attempt + 1 >= config.max_attempts;
-                if is_last {
-                    let msg = last_error
-                        .clone()
-                        .unwrap_or_else(|| "provider stream closed unexpectedly".to_string());
-                    return error_only_receiver(msg);
-                }
-                let delay = backoff_delay(attempt, &config);
-                warn!(
-                    attempt = attempt + 1,
-                    max = config.max_attempts,
-                    delay_ms = delay.as_millis() as u64,
-                    "provider stream closed with no events, retrying"
-                );
-                last_error = Some("provider stream closed unexpectedly".to_string());
-                // A stop during the wait ends the turn here, not after the
-                // backoff: the person asked for it and the slot should be free.
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = cancel.cancelled() => return empty_receiver(),
-                }
-                continue;
-            }
+            continue;
+        }
+
+        // The first meaningful event is a normal token / done (or there was
+        // none): splice what was peeked back. An attempt that said nothing at
+        // all is transient and retried with backoff, matching the
+        // connection-error policy.
+        if !leading.is_empty() {
+            return splice_attempt(leading, None, rx);
+        }
+        let is_last = attempt + 1 >= config.max_attempts;
+        if is_last {
+            let msg = last_error
+                .clone()
+                .unwrap_or_else(|| "provider stream closed unexpectedly".to_string());
+            return error_only_receiver(msg);
+        }
+        let delay = backoff_delay(attempt, &config);
+        warn!(
+            attempt = attempt + 1,
+            max = config.max_attempts,
+            delay_ms = delay.as_millis() as u64,
+            "provider stream closed with no events, retrying"
+        );
+        last_error = Some("provider stream closed unexpectedly".to_string());
+        // A stop during the wait ends the turn here, not after the
+        // backoff: the person asked for it and the slot should be free.
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = cancel.cancelled() => return empty_receiver(),
         }
     }
 
@@ -1563,15 +1633,25 @@ async fn stream_with_retry(
     )
 }
 
-/// Build a new receiver that yields `first` and then everything from `rest`.
-fn splice_first(
-    first: StreamEvent,
+/// Build a new receiver that yields what was peeked from an attempt (`leading`,
+/// then `extra` when the attempt ended on an error) and then everything left in
+/// `rest`.
+fn splice_attempt(
+    leading: Vec<StreamEvent>,
+    extra: Option<StreamEvent>,
     mut rest: mpsc::Receiver<StreamEvent>,
 ) -> mpsc::Receiver<StreamEvent> {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
-        if tx.send(first).await.is_err() {
-            return;
+        for event in leading {
+            if tx.send(event).await.is_err() {
+                return;
+            }
+        }
+        if let Some(event) = extra {
+            if tx.send(event).await.is_err() {
+                return;
+            }
         }
         while let Some(ev) = rest.recv().await {
             if tx.send(ev).await.is_err() {
@@ -1714,6 +1794,46 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
     }
 
     (system_parts.join("\n\n"), turns)
+}
+
+/// Give each assistant turn back the reasoning items it produced.
+///
+/// The client returns them in `blazer_reasoning_items`, keyed by the call id of
+/// the response they belong to, because Chat Completions has no place for a
+/// sealed blob and the order they came in is part of the contract. Here they
+/// become what `build_input` already replays for a direct turn — the message's
+/// own `Encrypted` trace — so the relayed path reuses the ordering the direct
+/// path has always had instead of a second, parallel one.
+fn attach_native_reasoning(
+    turns: &mut [ChatMessage],
+    groups: Option<HashMap<String, Vec<serde_json::Value>>>,
+) {
+    let Some(groups) = groups.filter(|groups| !groups.is_empty()) else {
+        return;
+    };
+    for turn in turns.iter_mut().filter(|turn| turn.role == "assistant") {
+        let Some(calls) = turn.tool_calls.as_ref().filter(|calls| !calls.is_empty()) else {
+            continue;
+        };
+        // The response's own first call is the key: the items belong to the
+        // whole response, and a call id is the only name for it that both
+        // sides can still spell after a compaction has rewritten the history.
+        let sealed: Vec<serde_json::Value> = calls
+            .iter()
+            .find_map(|call| groups.get(&call.id))
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| seals_reasoning(item))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !sealed.is_empty() {
+            turn.reasoning_trace =
+                Some(blazer_common::llm::ReasoningTrace::Encrypted { items: sealed });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2704,6 +2824,189 @@ mod tests {
         );
     }
 
+    // ── The reasoning a relayed turn must not lose between two tool calls ───
+
+    /// What the relay answers a server-mode turn with after it reasoned and
+    /// called a tool: the item on its own frame, then the call.
+    const RELAY_ANSWER_WITH_AN_ITEM: &str = concat!(
+        "event: blazer-reasoning\ndata: [{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"**Planning**\"}],\"encrypted_content\":\"sealed-blob\"}]\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/a\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    /// A whole Responses answer: one text delta and the provider's end.
+    const RESPONSES_ONE_TEXT_DELTA: &str = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+
+    /// The client a TUI in server mode builds
+    /// (`server_relay_provider_config`): OpenAI-compatible, pointed at a relay,
+    /// which is what allows Blazer's own fields on the wire.
+    fn relay_client(base_url: String) -> blazer_common::llm::OpenAiCompatClient {
+        let mut config = blazer_common::llm::ProviderConfig {
+            base_url,
+            model_name: Some("test-model".into()),
+            ..Default::default()
+        };
+        config.blazer_relay = true;
+        blazer_common::llm::OpenAiCompatClient::new(config)
+    }
+
+    /// The whole round trip of the reasoning, in one test, because the ORDER is
+    /// the contract: an item that arrives out of place is refused upstream, so
+    /// what has to be true is not that the item is there but where.
+    ///
+    /// 1. the relay-compatible client reads the frame and stores the item as
+    ///    the turn's trace;
+    /// 2. the next call hands it back in Blazer's own body field, tied to the
+    ///    call it produced;
+    /// 3. the relay turns that into the native item of the message it belongs
+    ///    to, and `build_input` replays it exactly before that call.
+    #[tokio::test]
+    async fn a_relayed_turns_reasoning_comes_back_before_its_call() {
+        let (relay_base, _first) = spawn_upstream(RELAY_ANSWER_WITH_AN_ITEM).await;
+        let client = relay_client(relay_base);
+        let asking = ChatInput {
+            messages: vec![ChatMessage::text("user", "mira /a")],
+            ..Default::default()
+        };
+        let mut rx = client.stream_completion(asking, CancellationToken::new());
+        let mut trace = None;
+        while let Some(event) = rx.recv().await {
+            match event {
+                StreamEvent::Reasoning(found) => trace = Some(found),
+                StreamEvent::Done { .. } | StreamEvent::Error { .. } => break,
+                _ => {}
+            }
+        }
+        let trace = trace.unwrap_or_else(|| panic!("the item must reach the turn as a trace"));
+
+        // 2. The next call of the same turn, through the same kind of client.
+        let (relay_base, second) = spawn_upstream(UPSTREAM_LENGTH_SSE).await;
+        let client = relay_client(relay_base);
+        let mut assistant = ChatMessage::assistant_tool_calls(
+            "",
+            vec![NativeToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "/a"}),
+            }],
+        );
+        assistant.reasoning_trace = Some(trace);
+        let asking = ChatInput {
+            messages: vec![
+                ChatMessage::text("user", "mira /a"),
+                assistant,
+                ChatMessage::tool_result("call_1", "AAA"),
+            ],
+            ..Default::default()
+        };
+        let mut rx = client.stream_completion(asking, CancellationToken::new());
+        while rx.recv().await.is_some() {}
+        let body: serde_json::Value =
+            serde_json::from_str(&second.await.expect("the fake relay captured the call")).unwrap();
+        assert_eq!(
+            body["blazer_reasoning_items"]["call_1"][0]["encrypted_content"], "sealed-blob",
+            "the item has to travel back, tied to its call: {body}"
+        );
+
+        // 3. What the relay then asks the real provider for.
+        let request: OpenAiChatRequest =
+            serde_json::from_value(body).expect("the request the relay receives parses");
+        let groups = request.blazer_reasoning_items.clone();
+        let (system, mut messages) = split_messages(request.messages);
+        attach_native_reasoning(&mut messages, groups);
+
+        let (upstream_base, upstream) = spawn_upstream(RESPONSES_ONE_TEXT_DELTA).await;
+        let provider = blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+            provider: blazer_common::llm::ProviderKind::OpenAiResponses,
+            base_url: upstream_base,
+            model_name: Some("gpt-6.2-sol".into()),
+            ..Default::default()
+        });
+        let mut rx = provider.stream_completion(
+            ChatInput {
+                system,
+                messages,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        );
+        while rx.recv().await.is_some() {}
+        let sent: serde_json::Value =
+            serde_json::from_str(&upstream.await.expect("the fake provider captured the call"))
+                .unwrap();
+        let items = sent["input"].as_array().expect("input is a list");
+
+        // The COMPLETE sequence, because the provider checks the order.
+        let expected = serde_json::json!([
+            {"role": "user", "content": [{"type": "input_text", "text": "mira /a"}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "**Planning**"}], "encrypted_content": "sealed-blob"},
+            {"type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": "{\"path\":\"/a\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "AAA"},
+        ]);
+        assert_eq!(
+            serde_json::Value::Array(items.clone()),
+            expected,
+            "the reasoning goes back where it came from: {sent}"
+        );
+        // And once: an item replayed twice is a rejected request.
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item["type"] == "reasoning")
+                .count(),
+            1,
+            "{sent}"
+        );
+        // Blazer's own field is a means of transport, not a provider parameter:
+        // what it carried is now the item above, in the provider's own shape.
+        assert!(
+            sent.get("blazer_reasoning_items").is_none(),
+            "the relayed key must not travel upstream: {sent}"
+        );
+    }
+
+    /// The intake guard: an item the provider could not verify is not an item.
+    /// A third-party Chat Completions client can put anything under this key,
+    /// and a blob-less shell in `input` is a refused request.
+    #[test]
+    fn a_group_without_a_sealed_item_is_not_a_trace() {
+        let mut turns = vec![
+            ChatMessage::text("user", "mira /a"),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "/a"}),
+                }],
+            ),
+        ];
+        let mut groups = HashMap::new();
+        groups.insert(
+            "call_1".to_string(),
+            vec![serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": []})],
+        );
+        attach_native_reasoning(&mut turns, Some(groups));
+        assert_eq!(
+            turns[1].reasoning_trace, None,
+            "a shell is not something to replay"
+        );
+
+        // And a group whose call is not in the history is dropped rather than
+        // attached to whatever came last: the provider pairs them by position.
+        let mut orphan = HashMap::new();
+        orphan.insert(
+            "call_9".to_string(),
+            vec![serde_json::json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "x"})],
+        );
+        attach_native_reasoning(&mut turns, Some(orphan));
+        assert_eq!(turns[1].reasoning_trace, None, "no call, no place to go");
+    }
+
     /// Arguments are a JSON *string* on this wire, and the model is free to
     /// emit something that is not JSON. Nothing is dropped: the raw text is
     /// kept, exactly as the way back stringifies it.
@@ -2956,11 +3259,75 @@ mod tests {
         );
     }
 
+    /// An encrypted reasoning item has no Chat Completions field and cannot be
+    /// written as text: flattening a sealed blob into prose is what destroys
+    /// it. It rides a frame of its own — the same instrument as `blazer-usage`
+    /// — so the client can keep it and hand it back on the next call. Without
+    /// it a server-mode turn forgets everything it thought between two tool
+    /// calls, which is the quality hole this frame closes.
+    #[test]
+    fn an_encrypted_reasoning_item_travels_on_a_frame_of_its_own() {
+        let item = serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "**Planning**"}],
+            "encrypted_content": "sealed-blob",
+        });
+        let mut state = SseState::default();
+        let SsePayload::Chunk(frame) = sse_payload_for_event(
+            Some(StreamEvent::Reasoning(
+                blazer_common::llm::ReasoningTrace::Encrypted {
+                    items: vec![item.clone()],
+                },
+            )),
+            &mut state,
+        ) else {
+            panic!("an encrypted item has a route of its own");
+        };
+
+        assert!(
+            frame.starts_with("event: blazer-reasoning\ndata: "),
+            "the client needs an event it can recognise: {frame}"
+        );
+        let data = frame
+            .trim_start_matches("event: blazer-reasoning\ndata: ")
+            .trim_end_matches("\n\n");
+        let sent: Vec<serde_json::Value> = serde_json::from_str(data)
+            .unwrap_or_else(|e| panic!("the frame is JSON ({e}): {frame}"));
+        assert_eq!(
+            sent,
+            vec![item],
+            "the item must arrive exactly as the provider emitted it: {frame}"
+        );
+
+        // A blob-less item is the shell of one, not one: the provider would
+        // refuse it and the client would store something unreplayable.
+        assert!(
+            matches!(
+                sse_payload_for_event(
+                    Some(StreamEvent::Reasoning(
+                        blazer_common::llm::ReasoningTrace::Encrypted {
+                            items: vec![serde_json::json!({
+                                "type": "reasoning",
+                                "id": "rs_2",
+                                "summary": [],
+                            })],
+                        }
+                    )),
+                    &mut SseState::default(),
+                ),
+                SsePayload::Skip
+            ),
+            "only a sealed item is worth a frame"
+        );
+    }
+
     #[test]
     fn non_plain_reasoning_stays_off_the_relay_wire() {
-        // Signed Anthropic blocks and encrypted Responses items cannot be
-        // expressed as Chat Completions text — flattening them is how the
-        // signature gets dropped. They stay silent here.
+        // Signed Anthropic blocks cannot be expressed as Chat Completions text
+        // — flattening them is how the signature gets dropped. They stay
+        // silent here. (An encrypted Responses item is a different case: it
+        // has a frame of its own, see above.)
         let mut state = SseState::default();
         match sse_payload_for_event(
             Some(StreamEvent::Reasoning(
@@ -3062,6 +3429,77 @@ mod tests {
             !frames.contains("reasoning_content"),
             "the inline copy is the only route: {frames}"
         );
+    }
+
+    /// Drain a provider stream into the bytes the relay puts on the wire.
+    async fn relay_frames(mut rx: mpsc::Receiver<StreamEvent>) -> String {
+        let mut frames = String::new();
+        let mut state = SseState::default();
+        while let Some(event) = rx.recv().await {
+            match sse_payload_for_event(Some(event), &mut state) {
+                SsePayload::Chunk(chunk) => frames.push_str(&chunk),
+                SsePayload::Terminal(chunk) => {
+                    frames.push_str(&chunk);
+                    break;
+                }
+                SsePayload::Skip => {}
+            }
+        }
+        frames
+    }
+
+    /// The frame reached from a REAL provider: what ChatGPT calls a reasoning
+    /// item (summary for the person, sealed blob for the next call) comes out
+    /// of the subscription client and has to reach the client whole.
+    ///
+    /// The summary keeps its single inline copy; the blob goes on its own
+    /// frame. One route per reader: a person reads the thinking block, the
+    /// next request reads the item.
+    #[tokio::test]
+    async fn a_provider_encrypted_item_reaches_the_client_on_its_own_frame() {
+        const SSE: &str = concat!(
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"**Planning**\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"**Planning**\"}],\"encrypted_content\":\"sealed-blob\"},\"output_index\":0}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Voy a leerlo.\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+        );
+        let (base, request) = spawn_responses_server(SSE).await;
+        let provider = blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+            provider: blazer_common::llm::ProviderKind::OpenAiResponses,
+            base_url: base,
+            model_name: Some("gpt-6.2-sol".into()),
+            ..Default::default()
+        });
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hola")],
+            ..Default::default()
+        };
+        let frames =
+            relay_frames(provider.stream_completion(input, CancellationToken::new())).await;
+        let _ = request.await;
+
+        let data = frames
+            .split("event: blazer-reasoning\ndata: ")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .unwrap_or_else(|| panic!("the item must ride its own frame: {frames}"));
+        let sent: Vec<serde_json::Value> = serde_json::from_str(data).expect("the frame is JSON");
+        assert_eq!(sent.len(), 1, "{frames}");
+        assert_eq!(sent[0]["id"], "rs_1");
+        assert_eq!(sent[0]["encrypted_content"], "sealed-blob");
+        assert_eq!(
+            frames.matches("event: blazer-reasoning").count(),
+            1,
+            "one frame per response: {frames}"
+        );
+        // And the text route is untouched: the summary is painted once, as
+        // before, and the answer still arrives.
+        assert_eq!(
+            frames.matches("\"content\":\"**Planning**\"").count(),
+            1,
+            "the summary must not be painted twice: {frames}"
+        );
+        assert!(frames.contains("Voy a leerlo."), "{frames}");
     }
 
     /// A fake Responses upstream on a loopback socket: it answers the one
@@ -3604,6 +4042,115 @@ mod tests {
             }
             other => panic!("expected the silence error, got {other:?}"),
         }
+    }
+
+    /// ChatGPT sends the window frame (`x-codex-*`) before the provider has
+    /// decided anything, so a failed attempt's FIRST event is `Usage`. The
+    /// relay only looked at that first event, classified it as no error at
+    /// all, and handed the failure through: nothing from ChatGPT was ever
+    /// retried, not even a 502. Codex retries the stream (up to five attempts,
+    /// `model-provider-info/src/lib.rs:74-75`).
+    struct UsageThenFailingProvider {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl LlmProvider for UsageThenFailingProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            _input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(StreamEvent::Usage(vec![blazer_common::usage::UsageWindow {
+                        label: "5h".into(),
+                        used_percent: 12.0,
+                        window_minutes: 300,
+                        resets_at_unix: None,
+                    }]))
+                    .await;
+                if attempt == 0 {
+                    let _ = tx
+                        .send(StreamEvent::Error {
+                            message: blazer_common::stream_guard::stream_error_message(
+                                "The server had an error while processing your request \
+                                 (server_error)",
+                            ),
+                        })
+                        .await;
+                } else {
+                    let _ = tx
+                        .send(StreamEvent::Token {
+                            content: "hola".into(),
+                        })
+                        .await;
+                    let _ = tx
+                        .send(StreamEvent::Done {
+                            tokens_predicted: 1,
+                            tokens_evaluated: 3,
+                            duration_ms: 1,
+                            finish_reason: Some("stop".into()),
+                        })
+                        .await;
+                }
+            });
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leading_usage_event_does_not_hide_a_transient_failure_from_the_retry() {
+        let provider = Arc::new(UsageThenFailingProvider {
+            attempts: Arc::new(AtomicUsize::new(0)),
+        });
+        let attempts = provider.attempts.clone();
+        let provider: Arc<dyn LlmProvider> = provider;
+        let mut rx = stream_with_retry(
+            provider,
+            ChatInput::default(),
+            relay_limits(),
+            CancellationToken::new(),
+        )
+        .await;
+
+        let mut tokens = String::new();
+        let mut usage_before_the_answer = 0;
+        let mut errored = None;
+        while let Some(event) = next(&mut rx).await {
+            match event {
+                StreamEvent::Usage(windows) => {
+                    assert_eq!(windows.len(), 1, "the window frame still travels");
+                    usage_before_the_answer += 1;
+                }
+                StreamEvent::Token { content } => tokens.push_str(&content),
+                StreamEvent::Error { message } => errored = Some(message),
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "the transient failure behind the usage frame was retried"
+        );
+        assert_eq!(errored, None, "the second attempt answered");
+        assert_eq!(tokens, "hola", "the answer that arrived is the one kept");
+        assert_eq!(
+            usage_before_the_answer, 1,
+            "the usage frame of the failed attempt is not lost"
+        );
     }
 
     #[test]

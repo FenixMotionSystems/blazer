@@ -1450,7 +1450,8 @@ mod cache_affinity {
     async fn capture_with(input: ChatInput, response_headers: &str) -> Captured {
         let sse: &'static str = ONE_COMPLETED;
         let (base, server) = spawn_sse_server_capturing(sse, response_headers).await;
-        let client = OpenAiResponsesClient::new(config(&base));
+        // The subscription's own shape: the headers only exist for it.
+        let client = OpenAiResponsesClient::new(config(&format!("{base}/backend-api/codex")));
         let mut rx = client.stream_completion(input, CancellationToken::new());
         while rx.recv().await.is_some() {}
         server.await.unwrap()
@@ -1565,6 +1566,57 @@ mod cache_affinity {
             "a token from a finished turn must not leak into the next: {}",
             captured.head
         );
+    }
+
+    /// Codex sends these four only to OpenAI. A third-party `/responses` — a
+    /// local runtime, a gateway, another vendor — has no use for our
+    /// conversation id, and it is not its business. Lote 71 sent them to every
+    /// endpoint; this test pins them to the subscription and the OpenAI API.
+    #[tokio::test]
+    async fn another_provider_gets_none_of_the_affinity_headers() {
+        let sse: &'static str = ONE_COMPLETED;
+        let (base, server) = spawn_sse_server_capturing(sse, "").await;
+        let mut input = chat_input();
+        input.session_id = Some("conv-7c19ddf3".into());
+        let turn = TurnState::new();
+        turn.remember("route-77");
+        input.turn_state = Some(turn);
+        // The plain endpoint the helper builds: no Codex backend path, no
+        // OpenAI host.
+        let client = OpenAiResponsesClient::new(config(&base));
+        let mut rx = client.stream_completion(input, CancellationToken::new());
+        while rx.recv().await.is_some() {}
+        let captured = server.await.unwrap();
+        for header in [
+            "session-id",
+            "thread-id",
+            "x-client-request-id",
+            "x-codex-turn-state",
+        ] {
+            assert!(
+                captured.header(header).is_none(),
+                "{header} went to a provider that is not OpenAI: {}",
+                captured.head
+            );
+        }
+    }
+
+    /// The rule itself: the subscription's backend path and the public API,
+    /// nothing else.
+    #[test]
+    fn only_openai_endpoints_are_told_the_conversation() {
+        assert!(carries_codex_affinity(
+            "https://chatgpt.com/backend-api/codex/responses"
+        ));
+        assert!(carries_codex_affinity(
+            "https://api.openai.com/v1/responses"
+        ));
+        assert!(!carries_codex_affinity(
+            "https://api.mistral.ai/v1/responses"
+        ));
+        assert!(!carries_codex_affinity(
+            "http://127.0.0.1:8080/v1/responses"
+        ));
     }
 }
 
@@ -1884,6 +1936,82 @@ mod a_cut_answer {
     }
 }
 
+/// 03-12: ChatGPT fails inside a 200 with `response.failed`, and its `code` is
+/// the machine word that says whether asking again can work. The client handed
+/// the loop the prose alone (or the generic `type` riding beside the code), no
+/// classifier pattern matched, and the turn died on an overload that Codex
+/// retries (`codex-api/src/sse/responses_error.rs:55-93`).
+mod failed_response_retry {
+    use super::*;
+    use crate::provider_error::{classify, is_retryable, ProviderErrorKind};
+    use crate::stream_guard::test_server::{spawn, Step};
+    use std::time::Duration;
+
+    async fn error_of(frame: &'static str) -> String {
+        let url = spawn(vec![Step::Head, Step::Write(frame)]).await;
+        let mut rx = OpenAiResponsesClient::new(config(&url))
+            .stream_completion(chat_input(), CancellationToken::new());
+        loop {
+            let event = match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(event)) => event,
+                Ok(None) => panic!("the stream closed without saying why"),
+                Err(_) => panic!("the stream hung"),
+            };
+            if let StreamEvent::Error { message } = event {
+                return message;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_overloaded_response_failed_is_retryable() {
+        let message = error_of(concat!(
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",",
+            "\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",",
+            "\"message\":\"Our servers are currently overloaded. Please try again later.\"}}}\n\n",
+        ))
+        .await;
+        assert!(
+            message.contains("server_is_overloaded"),
+            "the code has to reach the loop: {message}"
+        );
+        assert_eq!(
+            classify(None, &message),
+            ProviderErrorKind::ServerError,
+            "{message}"
+        );
+        assert!(is_retryable(classify(None, &message)), "{message}");
+    }
+
+    /// The code wins over `type`: `type` is often only the category of the
+    /// object (`upstream_error`), while `code` is the machine word that says
+    /// whether this is worth another request.
+    #[tokio::test]
+    async fn the_code_decides_even_when_a_type_rides_beside_it() {
+        let message = error_of(concat!(
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+            "\"error\":{\"type\":\"upstream_error\",\"code\":\"server_error\",",
+            "\"message\":\"An error occurred while processing your request.\"}}}\n\n",
+        ))
+        .await;
+        assert!(message.contains("server_error"), "{message}");
+        assert!(is_retryable(classify(None, &message)), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_failure_naming_the_context_is_terminal() {
+        let message = error_of(concat!(
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",",
+            "\"error\":{\"code\":\"context_length_exceeded\",",
+            "\"message\":\"Your input exceeds the context window of this model.\"}}}\n\n",
+        ))
+        .await;
+        let kind = classify(None, &message);
+        assert_eq!(kind, ProviderErrorKind::ContextOverflow, "{message}");
+        assert!(!is_retryable(kind), "{message}");
+    }
+}
+
 /// 03-12: el 429 de la suscripción traía `usage_limit_reached` y el bucle lo
 /// leyó como un límite pasajero. Con el tipo en el texto, la clase ya es la
 /// suya; y cuando el cuerpo no dice cuándo vuelve, la hora va en el marco de
@@ -2117,4 +2245,146 @@ fn the_provider_account_of_the_cache_is_found_at_any_depth() {
         None,
         "a response that says nothing yields no line"
     );
+}
+
+const PLAIN_COMPLETION: &str =
+    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n";
+
+/// The body one ordinary turn sends for `model`, against a local stand-in for
+/// the endpoint.
+///
+/// `subscription` appends `chatgpt.com` to the path: the guard matches the host
+/// anywhere in the URL, so a local server takes the production branch without a
+/// real call — the same trick as
+/// `the_chatgpt_subscription_never_receives_a_max_output_tokens`.
+async fn body_for(model: &str, effort: Option<&str>, subscription: bool) -> Value {
+    let (base, server) = spawn_sse_server(PLAIN_COMPLETION).await;
+    let base = if subscription {
+        format!("{base}/chatgpt.com/responses")
+    } else {
+        base
+    };
+    let mut cfg = config(&base);
+    cfg.model_name = Some(model.to_string());
+    cfg.reasoning_effort = effort.map(str::to_string);
+    let client = OpenAiResponsesClient::new(cfg);
+
+    let mut rx = client.stream_completion(chat_input(), CancellationToken::new());
+    while rx.recv().await.is_some() {}
+
+    serde_json::from_str(&server.await.unwrap()).unwrap()
+}
+
+/// The subscription runs at the model's own default, not at whatever the
+/// connection's flat effort says.
+///
+/// Codex's `models-manager/models.json` carries a `default_reasoning_level` per
+/// model: `low` for the sol/terra/astra line and `medium` for the luna one.
+/// Blazer took the effort from `[connection].reasoning_effort`, which is one
+/// value per connection — so a level written next to `deepseek-v4.1-flash`
+/// (today `high`) ran every ChatGPT turn at `high` for work that comes out the
+/// same, draining the five-hour window several times faster (audit finding 5).
+#[tokio::test]
+async fn the_subscription_runs_at_each_models_own_default_effort() {
+    for (model, expected) in [
+        ("gpt-6.2-sol", "low"),
+        ("gpt-6.1-terra", "low"),
+        ("gpt-6-astra", "low"),
+        ("gpt-6-luna", "medium"),
+    ] {
+        let body = body_for(model, None, true).await;
+        assert_eq!(body["reasoning"]["effort"], expected, "{model}: {body}");
+        assert_eq!(body["reasoning"]["summary"], "auto", "{model}: {body}");
+        assert_eq!(
+            body["include"],
+            json!(["reasoning.encrypted_content"]),
+            "{model} must still hand its reasoning back: {body}"
+        );
+    }
+}
+
+/// An effort chosen for one model moves that model and no other.
+#[tokio::test]
+async fn a_chosen_effort_moves_one_model_and_no_other() {
+    let chosen = body_for("gpt-6.2-sol", Some("high"), true).await;
+    assert_eq!(chosen["reasoning"]["effort"], "high", "{chosen}");
+
+    // Same endpoint, nothing chosen: luna keeps its own level rather than
+    // inheriting the one just picked for sol.
+    let untouched = body_for("gpt-6-luna", None, true).await;
+    assert_eq!(
+        untouched["reasoning"]["effort"], "medium",
+        "luna keeps its own default: {untouched}"
+    );
+}
+
+/// A blank value is not a level: it must never reach the wire as `""`, and the
+/// subscription must still be asked for its reasoning.
+#[tokio::test]
+async fn a_blank_effort_is_not_sent_as_an_empty_level() {
+    for blank in ["", "   ", "\t"] {
+        let body = body_for("gpt-6.2-sol", Some(blank), true).await;
+        assert_ne!(body["reasoning"]["effort"], json!(""), "{blank:?}: {body}");
+        assert_eq!(
+            body["reasoning"]["effort"], "low",
+            "{blank:?} falls to the model's default: {body}"
+        );
+        assert_eq!(
+            body["include"],
+            json!(["reasoning.encrypted_content"]),
+            "{blank:?}: {body}"
+        );
+    }
+}
+
+/// A model nobody described gets no level — the subscription must not inherit
+/// another provider's effort — and the block still travels, because dropping it
+/// also drops the summary and the encrypted items.
+#[tokio::test]
+async fn a_model_the_table_does_not_know_gets_no_effort_but_keeps_the_block() {
+    let body = body_for("gpt-7-nobody-listed-me", None, true).await;
+    assert!(body["reasoning"].is_object(), "{body}");
+    assert!(
+        body["reasoning"].get("effort").is_none(),
+        "no invented level: {body}"
+    );
+    assert_eq!(body["reasoning"]["summary"], "auto", "{body}");
+    assert_eq!(
+        body["include"],
+        json!(["reasoning.encrypted_content"]),
+        "{body}"
+    );
+}
+
+/// `none` asks for no thinking, and the subscription has no rung for it — no
+/// `gpt-6*` can turn reasoning off. The honest translation is to leave the
+/// level out and let the model use its own, never to drop the block: that
+/// drops the summary and the items too.
+#[tokio::test]
+async fn none_on_the_subscription_leaves_the_level_out() {
+    let body = body_for("gpt-6.2-sol", Some("none"), true).await;
+    assert!(body["reasoning"].is_object(), "{body}");
+    assert!(
+        body["reasoning"].get("effort").is_none(),
+        "the model has no `none` rung: {body}"
+    );
+    assert_eq!(
+        body["include"],
+        json!(["reasoning.encrypted_content"]),
+        "{body}"
+    );
+    assert!(
+        body.get("temperature").is_none(),
+        "the subscription refuses temperature: {body}"
+    );
+}
+
+/// The model defaults belong to the subscription. Every other `/responses`
+/// endpoint keeps sending exactly what it sent before, so a `gpt-6*` model
+/// reached through one of them is not handed Codex's level.
+#[tokio::test]
+async fn the_model_defaults_are_the_subscriptions_only() {
+    let body = body_for("gpt-6.2-sol", None, false).await;
+    assert!(body.get("reasoning").is_none(), "{body}");
+    assert!(body.get("include").is_none(), "{body}");
 }

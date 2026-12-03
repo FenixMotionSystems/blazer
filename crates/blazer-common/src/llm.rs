@@ -3002,6 +3002,19 @@ fn native_tool_call_to_openai(call: &NativeToolCall) -> ChatCompletionMessageToo
 // Supports: LM Studio, Ollama, vLLM, SGLang, Lemonade, llama.cpp /v1, …
 // =============================================================================
 
+/// Whether a reasoning item carries the sealed blob its provider gave it.
+///
+/// The Responses API hands the same item twice — a shell with an id and an
+/// empty summary first, the sealed one later — and only the sealed one can be
+/// replayed: sending a shell back is a rejected request. It is also the only
+/// thing worth putting on a Blazer-only field, which is why the same question
+/// is asked when the frame is read and when the item is sent back.
+fn carries_encrypted_content(item: &serde_json::Value) -> bool {
+    item.get("encrypted_content")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|blob| !blob.is_empty())
+}
+
 /// One piece of an OpenAI-compatible `content` value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ContentPart {
@@ -4200,6 +4213,41 @@ impl LlmProvider for OpenAiCompatClient {
                         {
                             body["blazer_turn_state"] = serde_json::json!(token);
                         }
+                        // The provider's own reasoning items, back to the relay
+                        // that handed them over. Chat Completions has no field
+                        // for a sealed blob, and without them a server-mode turn
+                        // reasons from scratch on every tool round.
+                        //
+                        // Each group travels under the id of the first call of
+                        // the response that produced it: that is the only name
+                        // for a response that survives a compaction, and it is
+                        // what lets the relay put the items back ahead of that
+                        // call — the provider refuses reasoning out of place.
+                        if preserve_reasoning {
+                            let groups: serde_json::Map<String, serde_json::Value> = input
+                                .messages
+                                .iter()
+                                .filter(|message| message.role == "assistant")
+                                .filter_map(|message| {
+                                    let ReasoningTrace::Encrypted { items } =
+                                        message.reasoning_trace.as_ref()?
+                                    else {
+                                        return None;
+                                    };
+                                    let call = message.tool_calls.as_ref()?.first()?;
+                                    let sealed: Vec<&serde_json::Value> = items
+                                        .iter()
+                                        .filter(|item| carries_encrypted_content(item))
+                                        .collect();
+                                    (!sealed.is_empty())
+                                        .then(|| (call.id.clone(), serde_json::json!(sealed)))
+                                })
+                                .collect();
+                            if !groups.is_empty() {
+                                body["blazer_reasoning_items"] =
+                                    serde_json::Value::Object(groups);
+                            }
+                        }
                     }
                     Ok(body)
                 };
@@ -4375,6 +4423,11 @@ impl LlmProvider for OpenAiCompatClient {
                 // deltas rendered as `<think>` tokens above, stored whole for
                 // the next request to send back on this assistant message.
                 let mut plain_reasoning = String::new();
+                // The provider's own reasoning items, when a relay hands them
+                // back on its own frame: a sealed blob that must reach the next
+                // request untouched. Kept apart from the text above because it
+                // is not text — nothing here is painted.
+                let mut native_reasoning: Vec<serde_json::Value> = Vec::new();
                 let mut done = false;
                 let mut finish_reason: Option<String> = None;
                 // Whether any answer text has reached the token stream yet.
@@ -4438,6 +4491,33 @@ impl LlmProvider for OpenAiCompatClient {
                                                     .send(StreamEvent::Usage(windows))
                                                     .await;
                                             }
+                                        }
+                                        continue;
+                                    }
+                                    // The relay's frame for the reasoning it
+                                    // cannot write as Chat Completions text: the
+                                    // provider's own items, sealed. They reach
+                                    // the next request only if this turn keeps
+                                    // them, and keeping them is exactly what a
+                                    // server-mode tool loop was losing — the
+                                    // model reasoned again from nothing on every
+                                    // round.
+                                    //
+                                    // Nothing is rendered from here: the summary
+                                    // already arrived as `thinking` content, and
+                                    // the blob has no text form.
+                                    if event_name.as_deref() == Some("blazer-reasoning") {
+                                        if let Ok(items) = serde_json::from_str::<
+                                            Vec<serde_json::Value>,
+                                        >(data)
+                                        {
+                                            native_reasoning.extend(
+                                                items
+                                                    .into_iter()
+                                                    .filter(|item| {
+                                                        carries_encrypted_content(item)
+                                                    }),
+                                            );
                                         }
                                         continue;
                                     }
@@ -4676,7 +4756,17 @@ impl LlmProvider for OpenAiCompatClient {
                 // call produces, ready for the next request to send back.
                 let reasoning_chars = plain_reasoning.chars().count();
                 let had_tool_calls = !tool_calls_acc.is_empty();
-                if !plain_reasoning.is_empty() {
+                // A relayed item wins over the text: it is the shape the
+                // provider itself accepts back, and a trace can only be one of
+                // the two. The text that was asked for is still on screen — it
+                // came in as `thinking` content, not from here.
+                if !native_reasoning.is_empty() {
+                    let _ = tx
+                        .send(StreamEvent::Reasoning(ReasoningTrace::Encrypted {
+                            items: native_reasoning,
+                        }))
+                        .await;
+                } else if !plain_reasoning.is_empty() {
                     let _ = tx
                         .send(StreamEvent::Reasoning(ReasoningTrace::Plain {
                             text: plain_reasoning,
@@ -9542,6 +9632,198 @@ mod native_tool_tests {
                 "Blazer's own fields go to a relay and nowhere else ({key}): {body}"
             );
         }
+    }
+
+    // ── The encrypted reasoning a relayed turn has to hand back ─────────────
+
+    /// One reasoning item as the subscription emits it: the summary is what a
+    /// person reads, `encrypted_content` is what the model needs again.
+    fn encrypted_item() -> serde_json::Value {
+        serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "**Planning**"}],
+            "encrypted_content": "sealed-blob",
+        })
+    }
+
+    /// The relay's answer to a server-mode turn, in the shape it draws it: the
+    /// item on a frame of its own (`event: blazer-reasoning`, the same
+    /// instrument as `blazer-usage`), then the call.
+    ///
+    /// Chat Completions has no field for an opaque blob, and flattening it into
+    /// text is what invalidates it. The frame carries the item untouched, so it
+    /// can reach the next request as the provider emitted it.
+    fn relay_answer_with_an_encrypted_item() -> &'static str {
+        concat!(
+            "event: blazer-reasoning\ndata: [{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"**Planning**\"}],\"encrypted_content\":\"sealed-blob\"}]\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/a\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        )
+    }
+
+    /// The capture half: the item comes back on its own frame and becomes the
+    /// trace the run loop stores on the assistant message — the same
+    /// `Encrypted` variant direct mode produces.
+    ///
+    /// Nothing of it is painted: the summary is not rendered here, so the
+    /// thinking block the relay already sent inline keeps its single copy.
+    #[tokio::test]
+    async fn a_relay_reasoning_frame_becomes_the_replayable_trace() {
+        let (base_url, _server) = spawn_sse_server(relay_answer_with_an_encrypted_item()).await;
+        let mut config = test_config(base_url);
+        config.blazer_relay = true;
+        let client = OpenAiCompatClient::new(config);
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "mira /a")],
+            ..Default::default()
+        };
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let trace = events
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::Reasoning(trace) => Some(trace.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the frame must become a trace: {events:?}"));
+        assert_eq!(
+            trace,
+            ReasoningTrace::Encrypted {
+                items: vec![encrypted_item()]
+            },
+            "the item has to survive byte for byte"
+        );
+
+        // One route only: the frame is not a second copy of the summary.
+        let tokens: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Token { content } => Some(content.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            tokens.is_empty(),
+            "the item must not be painted as text: {tokens}"
+        );
+    }
+
+    /// An item with no blob is not replayable — the provider would reject it —
+    /// so it is kept out of the trace rather than sent back empty.
+    #[tokio::test]
+    async fn a_reasoning_item_without_its_blob_is_not_replayed() {
+        const SSE: &str = concat!(
+            "event: blazer-reasoning\ndata: [{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]},{\"type\":\"reasoning\",\"id\":\"rs_2\",\"encrypted_content\":\"sealed-blob\"}]\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base_url, _server) = spawn_sse_server(SSE).await;
+        let mut config = test_config(base_url);
+        config.blazer_relay = true;
+        let client = OpenAiCompatClient::new(config);
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hola")],
+            ..Default::default()
+        };
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let trace = events
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::Reasoning(trace) => Some(trace.clone()),
+                _ => None,
+            })
+            .expect("the blob that IS there must still come back");
+        let ReasoningTrace::Encrypted { items } = trace else {
+            panic!("an item with a blob is a native item, not text");
+        };
+        assert_eq!(
+            items,
+            vec![
+                serde_json::json!({"type": "reasoning", "id": "rs_2", "encrypted_content": "sealed-blob"})
+            ],
+            "an item the provider could not verify would be a rejected item"
+        );
+    }
+
+    fn call_to_read_a_file() -> NativeToolCall {
+        NativeToolCall {
+            id: "call_1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "/a"}),
+        }
+    }
+
+    /// The way back: the items stored on the assistant message travel to the
+    /// relay under the call they produced, in a key of Blazer's own.
+    ///
+    /// It is a body field and not `reasoning_content` for the same reason the
+    /// session id is: the box between the two machines is Blazer's, and the
+    /// call id is the only thing that says WHICH response these items belong
+    /// to, which is what lets the relay put them back in their place.
+    #[tokio::test]
+    async fn the_next_relay_call_hands_the_encrypted_items_back_under_their_call() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let mut config = test_config(base_url);
+        config.blazer_relay = true;
+        let client = OpenAiCompatClient::new(config);
+        let mut assistant = ChatMessage::assistant_tool_calls("", vec![call_to_read_a_file()]);
+        assistant.reasoning_trace = Some(ReasoningTrace::Encrypted {
+            items: vec![encrypted_item()],
+        });
+        let input = ChatInput {
+            messages: vec![
+                ChatMessage::text("user", "mira /a"),
+                assistant,
+                ChatMessage::tool_result("call_1", "AAA"),
+            ],
+            ..Default::default()
+        };
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(
+            body["blazer_reasoning_items"]["call_1"],
+            serde_json::json!([encrypted_item()]),
+            "the relay can only place an item it can tie to a call: {body}"
+        );
+        // The message keeps speaking Chat Completions: the blob is not a
+        // message field any provider would read.
+        assert!(
+            body["messages"][1].get("blazer_reasoning_items").is_none(),
+            "the blob rides the body, not the message: {body}"
+        );
+    }
+
+    /// A direct call must not grow a Blazer-only key: it goes to the provider.
+    #[tokio::test]
+    async fn a_direct_call_sends_no_encrypted_items_field() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let mut assistant = ChatMessage::assistant_tool_calls("", vec![call_to_read_a_file()]);
+        assistant.reasoning_trace = Some(ReasoningTrace::Encrypted {
+            items: vec![encrypted_item()],
+        });
+        let input = ChatInput {
+            messages: vec![
+                ChatMessage::text("user", "mira /a"),
+                assistant,
+                ChatMessage::tool_result("call_1", "AAA"),
+            ],
+            ..Default::default()
+        };
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert!(
+            body.get("blazer_reasoning_items").is_none(),
+            "a real provider would refuse an unknown key: {body}"
+        );
     }
 }
 

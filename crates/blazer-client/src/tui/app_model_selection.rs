@@ -118,11 +118,20 @@ impl App {
         match self.resolved_connection_mode_snapshot().as_str() {
             "server" => match self.refresh_server_backend_state() {
                 Ok(state) => {
-                    let current = state
-                        .providers
-                        .iter()
-                        .find(|provider| provider.id == state.active_provider_id)
-                        .and_then(|provider| provider.reasoning_effort_for_active_model())
+                    // What this TUI actually sends wins: the effort it chose for
+                    // this pair rides every request. Only when it has none does
+                    // the server's own per-model value answer — that is the level
+                    // the relay would apply. Reporting the server's value while
+                    // sending another was the shape of the old bug.
+                    let current = self
+                        .scoped_effort_for_active_pair()
+                        .or_else(|| {
+                            state
+                                .providers
+                                .iter()
+                                .find(|provider| provider.id == state.active_provider_id)
+                                .and_then(|provider| provider.reasoning_effort_for_active_model())
+                        })
                         .unwrap_or_else(|| "auto".into());
                     let model = state.active_model.clone().unwrap_or_default();
                     i18n::t(
@@ -141,9 +150,7 @@ impl App {
             },
             _ => {
                 let current = self
-                    .connection_snapshot
-                    .reasoning_effort
-                    .clone()
+                    .scoped_effort_for_active_pair()
                     .unwrap_or_else(|| "auto".into());
                 i18n::t(&self.lang, "effort-status-direct", &[("effort", &current)]).to_string()
             }
@@ -154,14 +161,23 @@ impl App {
     /// Read from the snapshot/state, not disk, so a mid-turn comparison is
     /// about this process's own settings.
     fn current_reasoning_effort_value(&self) -> String {
-        // The effort is this client's, in every mode: it rides each request
-        // from `connection_snapshot` (server mode included, through the relay
-        // body). The server's model-wide value belongs to the other surfaces,
-        // so reading it here would report a number this TUI is not sending.
-        self.connection_snapshot
-            .reasoning_effort
-            .clone()
+        self.scoped_effort_for_active_pair()
             .unwrap_or_else(|| "auto".into())
+    }
+
+    /// The effort this client sends for the pair in force, if it sends one.
+    ///
+    /// "This client's own" is the effort that speaks for that pair: a flat
+    /// value written next to another provider's model no longer rides the
+    /// request, so reporting it would name a level nothing sends.
+    fn scoped_effort_for_active_pair(&self) -> Option<String> {
+        let (provider, model) = self.active_provider_and_model();
+        let provider = provider.trim();
+        Self::connection_effort_for_pair(
+            &self.connection_snapshot,
+            (!provider.is_empty()).then_some(provider),
+            &model,
+        )
     }
 
     /// Resolves (provider_id, model) for reasoning-effort capability lookups
@@ -207,6 +223,10 @@ impl App {
             String::new()
         };
 
+        // The pair this level is being chosen for, read once: the ladder check
+        // and the record both need it, and both must be about the same model.
+        let (pair_provider, pair_model) = self.active_provider_and_model();
+
         // Warn if the chosen effort isn't valid for the current provider/model.
         //
         // The ladder is read the same way the picker reads it
@@ -220,12 +240,11 @@ impl App {
         // `/effort minimal` was answered with the table's
         // "low | medium | high | max".
         let provider_warning = if let Some(effort_str) = effort.as_deref() {
-            let (provider_id, model) = self.active_provider_and_model();
             let (valid, provider_name): (Vec<String>, String) =
-                match self.effort_values_for(&provider_id, &model) {
-                    Some(values) => (values, model.clone()),
+                match self.effort_values_for(&pair_provider, &pair_model) {
+                    Some(values) => (values, pair_model.clone()),
                     None => {
-                        let (valid, name) = valid_efforts_for_provider(&provider_id, &model);
+                        let (valid, name) = valid_efforts_for_provider(&pair_provider, &pair_model);
                         (
                             valid.iter().map(|value| value.to_string()).collect(),
                             name.to_string(),
@@ -253,11 +272,26 @@ impl App {
 
         match self.resolved_connection_mode_snapshot().as_str() {
             // Server mode: the effort is saved on THIS connection and sent
-            // with every request the relay forwards. It used to be pushed into
-            // the server's model config, which changed the web's and every
-            // sub-agent's effort because the model is shared there.
+            // with every request the relay forwards for that model. It used to
+            // be pushed into the server's model config, which changed the web's
+            // and every sub-agent's effort because the model is shared there.
+            //
+            // The pair is recorded with it. The flat value is one per
+            // connection, so without saying WHICH model it is for it would
+            // either follow every model (the old behaviour, and the bug: `high`
+            // chosen for deepseek also ran `gpt-6.2-sol`) or apply to none.
             "server" => match self.update_client_connection(|connection| {
                 connection.reasoning_effort = effort.clone();
+                connection.reasoning_effort_provider = Some(pair_provider.trim().to_string())
+                    .filter(|provider| !provider.is_empty());
+                connection.reasoning_effort_model = Some(pair_model.trim().to_string())
+                    .filter(|model| !model.is_empty());
+                if !pair_provider.trim().is_empty() {
+                    connection.server_provider = Some(pair_provider.trim().to_string());
+                }
+                if !pair_model.trim().is_empty() {
+                    connection.server_model = Some(pair_model.trim().to_string());
+                }
             }) {
                 Ok(path) => {
                     let base = i18n::t(
@@ -281,6 +315,16 @@ impl App {
             _ => match self.update_client_connection(|connection| {
                 connection.mode = Some("direct".into());
                 connection.reasoning_effort = effort.clone();
+                // Same rule as the server arm: the level belongs to this model.
+                // The session's pair, not the file's, because a session may be
+                // on another model and `/effort` answers about the one on
+                // screen — moving `provider`/`model` instead would move the
+                // process default with it, which `/model` deliberately does not
+                // do.
+                connection.reasoning_effort_provider = Some(pair_provider.trim().to_string())
+                    .filter(|provider| !provider.is_empty());
+                connection.reasoning_effort_model = Some(pair_model.trim().to_string())
+                    .filter(|model| !model.is_empty());
             }) {
                 Ok(path) => {
                     let base =
@@ -1460,13 +1504,117 @@ mod effort_rides_each_request_tests {
 
     /// El valor que la TUI dice tener es el suyo, no el del servidor: leer el
     /// del servidor enseñaba un número que esta TUI no estaba mandando.
+    ///
+    /// Y es el que ese modelo manda: un esfuerzo llano dice de QUÉ modelo es
+    /// (el del fichero, `server_model`, o el que grabó `/effort`). Para otro
+    /// modelo la respuesta es «auto», porque no se manda ninguno — antes la
+    /// pantalla nombraba un nivel que no viajaba.
     #[test]
     fn the_reported_effort_is_this_clients_own_in_server_mode() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut app = server_mode_app(dir.path());
         assert_eq!(app.current_reasoning_effort_value(), "auto");
+
+        app.set_focused_session_pair(None, Some("gpt-5".into()))
+            .unwrap();
         app.connection_snapshot.reasoning_effort = Some("max".into());
-        assert_eq!(app.current_reasoning_effort_value(), "max");
+        assert_eq!(
+            app.current_reasoning_effort_value(),
+            "max",
+            "el modelo que el fichero nombra manda este esfuerzo"
+        );
+
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
+            .unwrap();
+        assert_eq!(
+            app.current_reasoning_effort_value(),
+            "auto",
+            "y otro modelo no lo hereda: no se le manda"
+        );
+    }
+
+    /// El esfuerzo llano va con la pareja junto a la que se escribió, no con
+    /// cualquier turno.
+    ///
+    /// La conexión del 03-12 tenía `reasoning_effort = "high"` al lado de
+    /// `provider = "opencode-go"` / `model = "deepseek-v4.1-flash"`, y sus
+    /// sesiones corrían en `chatgpt` / `gpt-6.2-sol`: el turno de ChatGPT
+    /// heredaba el `high` de deepseek. Codex corre sol a `low`.
+    #[test]
+    fn the_effort_rides_the_pair_it_names_and_no_other() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = server_mode_app(dir.path());
+        app.connection_snapshot.provider = Some("opencode-go".into());
+        app.connection_snapshot.model = Some("deepseek-v4.1-flash".into());
+        app.connection_snapshot.server_provider = Some("local".into());
+        app.connection_snapshot.server_model = Some("inkling-2-mini".into());
+        app.connection_snapshot.reasoning_effort = Some("high".into());
+
+        // La pareja para la que se escribió lo conserva: deepseek sigue igual.
+        app.set_focused_session_pair(
+            Some("opencode-go".into()),
+            Some("deepseek-v4.1-flash".into()),
+        )
+        .unwrap();
+        let relay = app
+            .llm_for_server_relay()
+            .expect("the relay target resolves");
+        assert_eq!(
+            relay.reasoning_effort.as_deref(),
+            Some("high"),
+            "deepseek ya mandaba high con su esfuerzo puesto, y lo sigue mandando"
+        );
+
+        // Un turno de ChatGPT no lo hereda.
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
+            .unwrap();
+        let relay = app
+            .llm_for_server_relay()
+            .expect("the relay target resolves");
+        assert_eq!(
+            relay.reasoning_effort, None,
+            "un turno de ChatGPT no puede heredar el esfuerzo de otro proveedor"
+        );
+    }
+
+    /// `/effort` en modo servidor nombra el modelo para el que se elige: sin
+    /// eso, el valor no se podría atribuir y dejaría de aplicarse.
+    #[test]
+    fn setting_the_effort_in_server_mode_names_the_model_it_is_for() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _path = crate::tui::config_paths::test_override::override_client_config_path(
+            dir.path().join("blazer-client.toml"),
+        );
+        let mut app = server_mode_app(dir.path());
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
+            .unwrap();
+
+        app.set_reasoning_effort_for_current_connection(Some("high"));
+
+        assert_eq!(
+            app.connection_snapshot.server_model.as_deref(),
+            Some("gpt-6.2-sol"),
+            "the level is for this model, and the file has to say which one"
+        );
+        let relay = app
+            .llm_for_server_relay()
+            .expect("the relay target resolves");
+        assert_eq!(
+            relay.reasoning_effort.as_deref(),
+            Some("high"),
+            "the level just chosen still rides the request"
+        );
+
+        // Y al modelo siguiente no le toca.
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6-luna".into()))
+            .unwrap();
+        let relay = app
+            .llm_for_server_relay()
+            .expect("the relay target resolves");
+        assert_eq!(
+            relay.reasoning_effort, None,
+            "the next model keeps its own level"
+        );
     }
 
     /// `/effort` ya no reconfigura el modelo del servidor: esa llamada pisaba

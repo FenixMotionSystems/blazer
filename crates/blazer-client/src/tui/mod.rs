@@ -1902,6 +1902,21 @@ impl App {
         if starts_turn && !self.active_session_may_start_turn(internal_mailbox_turn) {
             return;
         }
+        // A model with no provider is not a pair, and the turn cannot name a
+        // provider it does not have: the relay refuses a pair-less request.
+        // Borrowing the active one here is what signed ChatGPT answers as
+        // `local`. Ask with the selector at the first send, and leave the text
+        // in the box.
+        let (half_model, half_provider) = self.session_model_pair();
+        if starts_turn
+            && !internal_mailbox_turn
+            && half_model.is_some()
+            && half_provider.is_none()
+        {
+            let message = self.open_provider_picker();
+            self.push_system_message(message);
+            return;
+        }
 
         if !raw.is_empty() {
             let lower = raw.to_lowercase();

@@ -927,18 +927,49 @@ impl AgentBuilder {
         // Where the turn being rebuilt began: its `WireTurn`, when there is
         // one, replaces everything rebuilt from here (see SessionEntry::WireTurn).
         let mut wire_turn_mark: Option<usize> = None;
+        // A turn in flight has its wire copy written step by step, so from the
+        // first of those on the entries behind it are the display form of what
+        // the wire already holds: replaying them duplicated every step. They stay
+        // out when the turn ended without its whole copy too (the process died):
+        // up to the last closed step is what the model was given, and the next
+        // `TurnStart` is what ends the turn here.
+        let mut wire_turn_started = false;
+        // Native turns travel as native pairs; a turn this build recorded, with
+        // no wire copy of its own, is put back together as one from its entries
+        // (see `push_native_tool_result`). The marker is what tells them apart:
+        // history written before turns were recorded has none, and it stays the
+        // text it was written in — it is the oldest, most cached part of a
+        // session, and a native provider accepts it as it is (encargo 37).
+        let rebuild_native = matches!(tool_mode, Some(blazer_common::llm::ToolMode::Native));
+        let mut rebuilt_calls: usize = 0;
         for entry in &entries[conversation_start..] {
             match entry {
                 SessionEntry::SkillLoaded { .. } | SessionEntry::SkillUnloaded { .. } => {}
                 SessionEntry::Coauthor { .. } => {}
                 SessionEntry::TurnStart { .. } => {
                     wire_turn_mark = Some(history.len());
+                    wire_turn_started = false;
                 }
-                SessionEntry::WireTurn { messages, .. } => {
-                    if let Some(mark) = wire_turn_mark.take().filter(|m| *m <= history.len()) {
+                SessionEntry::WireTurn {
+                    messages, appended, ..
+                } => {
+                    let Some(mark) = wire_turn_mark.filter(|m| *m <= history.len()) else {
+                        continue;
+                    };
+                    // The whole turn replaces whatever the display entries
+                    // rebuilt; a step of a turn in flight replaces the display
+                    // form of that step and then extends what is already there.
+                    if *appended {
+                        if !wire_turn_started {
+                            history.truncate(mark);
+                            wire_turn_started = true;
+                        }
+                    } else {
                         history.truncate(mark);
-                        history.extend(messages.iter().cloned());
+                        wire_turn_mark = None;
+                        wire_turn_started = false;
                     }
+                    history.extend(messages.iter().cloned());
                 }
                 SessionEntry::Attachment {
                     stored_path,
@@ -954,6 +985,12 @@ impl AgentBuilder {
                     }
                 }
                 SessionEntry::User { content, kind, .. } => {
+                    if wire_turn_started {
+                        // Written before the step's wire copy: that copy already
+                        // carries what the model was given.
+                        pending_images.clear();
+                        continue;
+                    }
                     if crate::session::is_hidden_injected_user_content(content) {
                         pending_images.clear();
                         continue;
@@ -977,6 +1014,9 @@ impl AgentBuilder {
                 SessionEntry::Assistant {
                     content, thinking, ..
                 } => {
+                    if wire_turn_started {
+                        continue;
+                    }
                     // The reasoning is persisted beside the answer, so a
                     // reloaded turn has to carry it too. Dropping it here made
                     // the same turn two different things depending on whether
@@ -991,9 +1031,27 @@ impl AgentBuilder {
                     history.push(message);
                 }
                 SessionEntry::AgentEvent { event, .. } => {
+                    if wire_turn_started {
+                        continue;
+                    }
                     history.push(ChatMessage::text("user", event.project_for_model()));
                 }
-                SessionEntry::ToolCall { name, result, .. } => {
+                SessionEntry::ToolCall {
+                    name, args, result, ..
+                } => {
+                    if wire_turn_started {
+                        continue;
+                    }
+                    if rebuild_native && wire_turn_mark.is_some() && !is_runtime_notice_tool(name) {
+                        push_native_tool_result(
+                            &mut history,
+                            name,
+                            args,
+                            result,
+                            &mut rebuilt_calls,
+                        );
+                        continue;
+                    }
                     history.push(ChatMessage::text(
                         "user",
                         format!("[Tool: {}]\n{}\n\n", name, result),
@@ -1011,6 +1069,7 @@ impl AgentBuilder {
                     // The history is replaced: a turn begun before this has no
                     // place left to put its wire copy.
                     wire_turn_mark = None;
+                    wire_turn_started = false;
                     // Micro/Emergency do not produce prose to replace history
                     // with — they mutated `self.history` directly when they
                     // ran, and `replay_history` is that exact post-rung
@@ -1589,6 +1648,7 @@ impl AgentBuilder {
             history_len_at_turn_start: 0,
             native_turn_tail: Vec::new(),
             wire_turn_anchor: None,
+            wire_turn_written: 0,
             generation,
             user_generation: user_generation.clone().unwrap_or_default(),
             provider_catalog,
@@ -1632,6 +1692,69 @@ impl Default for AgentBuilder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Tool names the runtime writes as notices of its own, never as a call the
+/// model made: a sub-agent's report and a refused call arrive as `ToolCall`
+/// entries, and in the turn in flight they travel as a plain message rather than
+/// as a native pair.
+fn is_runtime_notice_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "sub_agent_result" | "sub_agent_refusal" | "swarm_member_result" | "swarm_message"
+    )
+}
+
+/// Put a call and its result back together as the native pair a provider takes,
+/// for a turn that has no `WireTurn` of its own.
+///
+/// The entries hold everything the pair needs — the tool's name and arguments,
+/// and what it said — but their display forms are what a native model copies
+/// when it reads them: `<tool_call>{…}` written inside an answer, and a result
+/// signed by the person as `[Tool: x]`. It imitates that shape instead of
+/// calling (audit 2026-12-03, finding 4: 2 of 18 turns, 94 of 316 calls). The
+/// result keeps its `[Tool: x]` head because that is what the turn in flight
+/// sent; what disappears is the message written in the user's name.
+fn push_native_tool_result(
+    history: &mut Vec<ChatMessage>,
+    name: &str,
+    args: &serde_json::Value,
+    result: &str,
+    rebuilt_calls: &mut usize,
+) {
+    // Deterministic on purpose: a provider caches bytes, and two loads of the
+    // same file must build the same request.
+    let id = format!("rebuilt_{rebuilt_calls}");
+    *rebuilt_calls += 1;
+    let call = blazer_common::llm::NativeToolCall {
+        id: id.clone(),
+        name: name.to_string(),
+        arguments: args.clone(),
+    };
+    // The answer that asked for it is the last assistant message before this
+    // batch of results.
+    let mut at = history.len();
+    while at > 0 && history[at - 1].role == "tool" {
+        at -= 1;
+    }
+    if at > 0 && history[at - 1].role == "assistant" {
+        let answer = &mut history[at - 1];
+        if answer.tool_calls.is_none() {
+            // Its calls were rendered into its text for the text protocol; the
+            // prose is what is left once they are items again.
+            answer.content = super::visible_answer_text(&answer.content);
+        }
+        match answer.tool_calls {
+            Some(ref mut calls) => calls.push(call),
+            None => answer.tool_calls = Some(vec![call]),
+        }
+    } else {
+        history.push(ChatMessage::assistant_tool_calls("", vec![call]));
+    }
+    history.push(ChatMessage::tool_result(
+        id,
+        format!("[Tool: {name}]\n{result}\n\n"),
+    ));
 }
 
 /// The date a session's prompt states, and the note to give it when that is
