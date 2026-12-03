@@ -1395,10 +1395,21 @@ impl App {
     /// while another ran far past it) is misleading. Call this at every site
     /// that changes `active_session_id` directly (session picker, swarm
     /// panel cycling) — not just `switch_to_session`.
+    ///
+    /// What was on the screen for the panel we left goes with the counters, for
+    /// the same reason and in the same place: the toasts it raised, the
+    /// composer selection over its line and the two menus (`/` and `@`) its
+    /// line opened are about that conversation, and they used to arrive in the
+    /// next one («se vienen conmigo», 03-12). Two of them are indices into a
+    /// list the NEW line has not drawn, so carrying them is not only untidy.
     pub(crate) fn reset_global_token_counters_for_session_switch(&mut self) {
         self.last_input_tokens = 0;
         self.last_output_tokens = 0;
         self.last_response_tokens_used = 0;
+        self.toasts = Default::default();
+        self.input_selection_anchor = None;
+        self.command_menu_selected = None;
+        self.mention_popup_selected = None;
         self.reset_session_model_caches();
         self.update_context_caches();
     }
@@ -4644,3 +4655,51 @@ mod pending_turn_tests {
     }
 }
 
+
+#[cfg(test)]
+mod session_switch_leaves_nothing_behind_tests {
+    use crate::tui::session_state::TuiSessionState;
+    use crate::tui::toast::ToastKind;
+    use crate::tui::App;
+
+    /// Reported 03-12 as part of «se vienen conmigo»: the toasts, the composer's
+    /// selection and the two menus (`/` and `@`) were the app's, so a panel
+    /// change carried them into a conversation where nothing of the kind had
+    /// been typed. Each of them belongs to the panel it was raised in.
+    #[test]
+    fn switching_sessions_drops_the_toasts_and_the_menus_of_the_one_left() {
+        let mut app = App::default();
+        app.sessions
+            .insert("otra".into(), TuiSessionState::new("otra".into()));
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "/mod".into();
+            session.input_cursor = session.input.len();
+        }
+        app.command_menu_selected = Some(2);
+        app.mention_popup_selected = Some(1);
+        app.input_selection_anchor = Some(0);
+        app.toasts
+            .push(ToastKind::Info, "Copiado", "el portapapeles tiene el código");
+
+        app.switch_to_session_key("otra");
+
+        assert_eq!(app.active_session_id.as_deref(), Some("otra"));
+        assert!(
+            app.toasts.is_empty(),
+            "the toast was about the panel we left"
+        );
+        assert_eq!(
+            app.command_menu_selected, None,
+            "the `/` menu opened for the old line"
+        );
+        assert_eq!(
+            app.mention_popup_selected, None,
+            "the `@` menu opened for the old line"
+        );
+        assert_eq!(
+            app.input_selection_anchor, None,
+            "the selection was over the old composer's text"
+        );
+    }
+}
