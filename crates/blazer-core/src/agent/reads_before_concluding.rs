@@ -34,9 +34,10 @@ pub(super) const NOTE: &str = "[System note: you are finishing this task without
 /// Two kinds of child are not this, and both were found by the suite rather
 /// than by thinking: a **swarm member** is addressed again and again, so its
 /// next message can say what was missing, and nagging it would cost a call on
-/// every exchange (fourteen swarm tests); a **resumed** child is continuing a
-/// session, and what it read before this run is in the history it was rebuilt
-/// from (two resume tests).
+/// every exchange (fourteen swarm tests — and the same tool, `sub_agent`, is
+/// what gives birth to a member inside a swarm turn); a **resumed** child is
+/// continuing a session, and what it read before this run is in the history it
+/// was rebuilt from (two resume tests).
 pub(super) fn applies(concludes_once: bool, tool_calls_in_run: usize) -> bool {
     concludes_once && tool_calls_in_run == 0
 }
