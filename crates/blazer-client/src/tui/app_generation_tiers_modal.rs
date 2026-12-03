@@ -585,6 +585,26 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
         f.render_widget(Paragraph::new(text), chunks[2 + row]);
     }
 
+    // Geometry for the pointer: a tier is its two lines, drawn straight into
+    // its chunk (two cells, a marker and a detail line), so there is no `List`
+    // to ask. Recording what this layout already knows is what hover and a
+    // click need (lote 73).
+    if let Some(first) = chunks.get(2) {
+        let visible = chunks
+            .iter()
+            .skip(2)
+            .take(modal.rows())
+            .take_while(|chunk| chunk.height > 0)
+            .count();
+        app.modal_list = Some(crate::tui::list_view::ListGeometry {
+            top: first.y,
+            item_height: 2,
+            offset: 0,
+            len: modal.rows(),
+            visible,
+        });
+    }
+
     let foot = 2 + modal.rows();
     f.render_widget(
         Paragraph::new(i18n::t_simple(&app.lang, "generation-typing-hint").to_string())

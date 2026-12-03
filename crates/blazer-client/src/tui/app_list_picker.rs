@@ -66,6 +66,12 @@ impl App {
             Some(AppModal::ThemePicker(m)) => (&mut m.selected, m.filtered_indices.len()),
             Some(AppModal::McpActionPicker(m)) => (&mut m.selected, m.filtered_indices.len()),
             Some(AppModal::McpRegistryPicker(m)) => (&mut m.selected, m.filtered_indices.len()),
+            // The rest of the audit (lote 73).
+            Some(AppModal::RemotePrompt(m)) => (&mut m.selected, m.choices.len()),
+            Some(AppModal::GenerationTiers(m)) => {
+                let rows = m.rows();
+                (&mut m.selected, rows)
+            }
             _ => return false,
         };
         if index >= len || *selected == index {

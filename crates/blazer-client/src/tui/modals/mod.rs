@@ -5792,8 +5792,17 @@ pub fn render_remote_prompt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             })
         })
         .collect();
-    let mut state = ListState::default().with_selected(Some(modal.selected));
-    f.render_stateful_widget(List::new(items), chunks[1], &mut state);
+    // The shared list: the question is a list of orders, so the pointer marks
+    // one and a click runs it, as Enter does (lote 73).
+    app.modal_list = Some(crate::tui::list_view::draw(
+        f,
+        chunks[1],
+        items,
+        1,
+        modal.selected,
+        &mut app.modal_scroll,
+        &mut app.modal_list_seen,
+    ));
 
     f.render_widget(
         Paragraph::new(i18n::t_simple(&app.lang, "remote-prompt-keys").to_string())
