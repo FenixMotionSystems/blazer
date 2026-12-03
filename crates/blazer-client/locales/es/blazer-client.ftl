@@ -2268,3 +2268,10 @@ model-picker-direct-fetching = Consultando los modelos de { $url } en segundo pl
 provider-api-key-saving-server = Guardando la clave de { $provider } en el servidor…
 provider-adding-on-server = Añadiendo { $provider } al servidor…
 provider-removing-on-server = Quitando { $label } del servidor…
+
+# ==============================================================================
+# Fallos internos (panic_guard.rs): un panic va al registro, no a la pantalla.
+# Una línea en la conversación, con el sitio y dónde están los detalles.
+# ==============================================================================
+panic-notice = Fallo interno en { $location }: { $message }. Los detalles, con la traza, están en ~/.blazer/tui.log
+panic-notice-no-message = Fallo interno en { $location }. Los detalles, con la traza, están en ~/.blazer/tui.log

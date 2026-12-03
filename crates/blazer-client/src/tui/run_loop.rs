@@ -857,6 +857,12 @@ pub async fn run_app<B: Backend + std::io::Write>(
 where
     B::Error: Send + Sync + 'static,
 {
+    // Before anything can panic: the terminal is the one place a panic's
+    // message must never land. From here on a panic goes to `tui.log` and its
+    // one line in the conversation (2026-12-03: a panic's message and backtrace
+    // were printed over the TUI and left the screen shifted).
+    panic_guard::install();
+
     // One-time, idempotent: move legacy ~/.blazer/memory/skills → ~/.blazer/skills.
     migrate_legacy_global_skills();
 
@@ -1202,6 +1208,11 @@ where
             needs_redraw = true;
         }
         if app.poll_selector_inbox() {
+            needs_redraw = true;
+        }
+        // A panic anywhere in the process, said once and quietly: the details
+        // are in `tui.log`, not in the middle of the frame.
+        if app.surface_panics() {
             needs_redraw = true;
         }
         if app.tick_price_refresh() {

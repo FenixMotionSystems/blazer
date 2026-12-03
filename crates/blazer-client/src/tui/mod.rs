@@ -30,6 +30,7 @@ pub(crate) mod rehome;
 pub(crate) mod desktop_notice;
 mod input_trace;
 mod run_loop;
+mod panic_guard;
 mod session_handler;
 #[cfg(test)]
 mod command_modal_guards;
