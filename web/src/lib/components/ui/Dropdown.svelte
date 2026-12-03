@@ -1,23 +1,46 @@
 <script lang="ts">
-  interface DropdownOption {
-    value: string;
-    label: string;
-  }
+  /**
+   * A field that opens a list — `<-` / `->` cycling stops being usable the
+   * moment the list is a catalogue.
+   *
+   * `searchable` adds a box at the top of the list and narrows it with the same
+   * rules as the settings screen (`$lib/dropdownFilter`, which is
+   * `providerSearch`): every word has to match, accents are folded off a plain
+   * word, and a half-typed regex is reported instead of thrown. It is opt-in
+   * because a three-option choice (a switch, a permission mode) is faster
+   * without a box; a model field, with hundreds of entries and a provider label
+   * at the end of each, is not.
+   */
+  import { copyFor } from '$lib/i18n';
+  import { app } from '$lib/stores/app.svelte';
+  import { filterDropdownOptions, type DropdownFilterOption } from '$lib/dropdownFilter';
 
   let {
     options,
     value,
     onchange,
     placeholder = '',
+    searchable = false,
   }: {
-    options: DropdownOption[];
+    options: DropdownFilterOption[];
     value: string;
     onchange: (value: string) => void;
     placeholder?: string;
+    /** Long lists open with a text box that filters them. */
+    searchable?: boolean;
   } = $props();
+
+  const copy = $derived(copyFor(app.locale));
 
   let open = $state(false);
   let rootEl: HTMLDivElement | undefined = $state();
+  let popEl: HTMLDivElement | undefined = $state();
+  let filterEl: HTMLInputElement | undefined = $state();
+  let filter = $state('');
+
+  const visible = $derived(
+    searchable ? filterDropdownOptions(options, filter) : { matches: options, error: null },
+  );
 
   const selectedLabel = $derived(
     options.find((o) => o.value === value)?.label ?? placeholder
@@ -25,11 +48,13 @@
 
   function toggle() {
     open = !open;
+    filter = '';
   }
 
   function choose(optionValue: string) {
     onchange(optionValue);
     open = false;
+    filter = '';
   }
 
   function handleWindowClick(e: MouseEvent) {
@@ -43,6 +68,20 @@
       open = false;
     }
   }
+
+  // Typing is the point of opening a searchable list, so the caret is already
+  // there: no second click to start filtering.
+  $effect(() => {
+    if (open && searchable) filterEl?.focus();
+  });
+
+  // The list opens inside the form's own scroll box, and a field near the
+  // bottom of it used to leave the rows cut off by the edge — with a box on top
+  // there is even less room. `nearest` scrolls only when it has to, and only
+  // as far as the panel needs.
+  $effect(() => {
+    if (open) popEl?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
 </script>
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleKeydown} />
@@ -62,22 +101,42 @@
     </svg>
   </button>
   {#if open}
-    <ul class="dropdown-list" role="listbox">
-      {#each options as option (option.value)}
-        <li>
-          <button
-            type="button"
-            class="dropdown-option"
-            class:active={option.value === value}
-            role="option"
-            aria-selected={option.value === value}
-            onclick={() => choose(option.value)}
-          >
-            {option.label}
-          </button>
-        </li>
-      {/each}
-    </ul>
+    <div class="dropdown-pop" bind:this={popEl}>
+      {#if searchable}
+        <input
+          class="dropdown-filter"
+          type="text"
+          bind:this={filterEl}
+          bind:value={filter}
+          placeholder={copy.dropdownFilterPlaceholder}
+          aria-label={copy.dropdownFilterPlaceholder}
+          spellcheck="false"
+          autocomplete="off"
+        />
+      {/if}
+      {#if visible.error}
+        <div class="dropdown-note">{copy.dropdownBadFilter.replace('{error}', visible.error)}</div>
+      {:else if visible.matches.length === 0}
+        <div class="dropdown-note">{copy.dropdownNoMatches}</div>
+      {:else}
+        <ul class="dropdown-list" role="listbox">
+          {#each visible.matches as option (option.value)}
+            <li>
+              <button
+                type="button"
+                class="dropdown-option"
+                class:active={option.value === value}
+                role="option"
+                aria-selected={option.value === value}
+                onclick={() => choose(option.value)}
+              >
+                {option.label}
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
   {/if}
 </div>
 
@@ -136,21 +195,52 @@
     transform: rotate(180deg);
   }
 
-  .dropdown-list {
+  /* The box and the list travel together: one panel, so the filter cannot be
+     left behind while the rows scroll. */
+  .dropdown-pop {
     position: absolute;
     z-index: 20;
     top: calc(100% + 4px);
     left: 0;
     right: 0;
-    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
     padding: 4px;
-    list-style: none;
     background: var(--surface-2);
     border: 1px solid var(--border-2);
     border-radius: var(--r-sm);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+  }
+
+  .dropdown-filter {
+    min-height: var(--ctl-h);
+    padding: 0 10px;
+    background: var(--bg);
+    border: 1px solid var(--border-2);
+    border-radius: var(--r-xs);
+    color: var(--text);
+    font-size: 13px;
+    font-family: inherit;
+  }
+  .dropdown-filter:focus-visible {
+    outline: none;
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 6%, transparent);
+  }
+
+  .dropdown-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
     max-height: 220px;
     overflow-y: auto;
+  }
+
+  .dropdown-note {
+    padding: 8px 10px;
+    color: var(--text-2);
+    font-size: 12px;
   }
 
   .dropdown-option {
