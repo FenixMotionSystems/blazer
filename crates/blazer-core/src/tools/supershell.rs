@@ -108,6 +108,59 @@ impl SuperShellEvent {
             SuperShellEvent::Spawned { .. } | SuperShellEvent::Exited { .. } => None,
         }
     }
+
+    /// The id of the shell this event is about.
+    pub fn shell_id(&self) -> &str {
+        match self {
+            SuperShellEvent::Spawned { shell_id, .. }
+            | SuperShellEvent::StdinBlocking { shell_id, .. }
+            | SuperShellEvent::WatchPatternMatched { shell_id, .. }
+            | SuperShellEvent::Exited { shell_id, .. } => shell_id,
+        }
+    }
+
+    /// What the shell is doing, as far as a notice is concerned. `None` for the
+    /// one event that is not a state (`Spawned`).
+    ///
+    /// The blocker detector fires again for as long as the prompt does not
+    /// change — every few minutes, as many times as it takes — so a listener
+    /// that painted a notice per event told the person the same thing over and
+    /// over (reported 03-12). Comparing this state is what lets it say nothing
+    /// when nothing has changed.
+    pub fn state(&self) -> Option<SuperShellState> {
+        match self {
+            SuperShellEvent::Spawned { .. } => None,
+            SuperShellEvent::StdinBlocking { prompt_hint, .. } => {
+                Some(SuperShellState::WaitingForInput {
+                    prompt_hint: prompt_hint.clone(),
+                })
+            }
+            SuperShellEvent::WatchPatternMatched {
+                pattern,
+                matched_line,
+                ..
+            } => Some(SuperShellState::WatchMatched {
+                pattern: pattern.clone(),
+                line: matched_line.clone(),
+            }),
+            SuperShellEvent::Exited { exit_code, .. } => {
+                Some(SuperShellState::Exited { exit_code: *exit_code })
+            }
+        }
+    }
+}
+
+/// What one shell is doing, as last announced. Two events with the same state
+/// say the same thing: the prompt on screen is the same, the pattern matched
+/// the same line, the exit code did not move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SuperShellState {
+    /// The shell sits at a prompt, waiting for input.
+    WaitingForInput { prompt_hint: String },
+    /// A watch pattern matched this line.
+    WatchMatched { pattern: String, line: String },
+    /// The shell ended with this code.
+    Exited { exit_code: i32 },
 }
 
 // =============================================================================
@@ -1535,6 +1588,63 @@ mod tests {
             exit_owner,
             Some(Some("sub-a".to_string())),
             "the exit notice still has an owner to go to"
+        );
+    }
+
+    /// The prompt on screen does not move while nobody writes, and the blocker
+    /// detector keeps firing: same shell, same prompt, same state (03-12).
+    #[test]
+    fn the_same_prompt_is_the_same_state_and_another_is_not() {
+        let first = SuperShellEvent::StdinBlocking {
+            shell_id: "shell-1".into(),
+            prompt_hint: "bash-5.3$".into(),
+            owner: None,
+        };
+        let again = first.clone();
+        let next_prompt = SuperShellEvent::StdinBlocking {
+            shell_id: "shell-1".into(),
+            prompt_hint: "[sudo] password: ".into(),
+            owner: None,
+        };
+
+        assert_eq!(first.state(), again.state());
+        assert_ne!(first.state(), next_prompt.state());
+        assert_eq!(first.shell_id(), "shell-1");
+    }
+
+    /// A spawn is news once, not a state to compare; a watch match and an exit
+    /// are states of their own.
+    #[test]
+    fn spawned_has_no_state_and_the_rest_do() {
+        let spawned = SuperShellEvent::Spawned {
+            shell_id: "shell-1".into(),
+            name: None,
+            log_path: "/tmp/shell-1.log".into(),
+            owner: None,
+        };
+        let matched = SuperShellEvent::WatchPatternMatched {
+            shell_id: "shell-1".into(),
+            pattern: "ERROR".into(),
+            matched_line: "ERROR compile failed".into(),
+            owner: None,
+        };
+        let exited = SuperShellEvent::Exited {
+            shell_id: "shell-1".into(),
+            exit_code: 1,
+            owner: None,
+        };
+
+        assert_eq!(spawned.state(), None);
+        assert_eq!(
+            matched.state(),
+            Some(SuperShellState::WatchMatched {
+                pattern: "ERROR".into(),
+                line: "ERROR compile failed".into(),
+            })
+        );
+        assert_eq!(
+            exited.state(),
+            Some(SuperShellState::Exited { exit_code: 1 })
         );
     }
 }

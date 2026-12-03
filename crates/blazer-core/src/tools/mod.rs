@@ -153,7 +153,9 @@ pub mod ask_user;
 /// Tool implementations
 pub mod bash;
 pub mod supershell;
-pub use supershell::{clean_notice_line, global_shell_registry, SuperShellEvent};
+pub use supershell::{
+    clean_notice_line, global_shell_registry, SuperShellEvent, SuperShellState,
+};
 pub mod bash_classifier;
 pub mod browser;
 pub mod computer_use;
