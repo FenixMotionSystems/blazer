@@ -1552,6 +1552,20 @@ impl BackendManager {
         let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty()) else {
             return Ok(handle);
         };
+        // The pair has to be a real one: a model the provider does not serve is
+        // a mistake, not a hint. `local` + `gpt-6.2-sol` used to be accepted —
+        // llama-server takes any name — and the local model answered a ChatGPT
+        // turn as if it were sol (03-12). A provider that announces no models
+        // has said nothing to check against, so it is accepted.
+        let announced = &handle.config.models;
+        let serves_it = handle.config.model_name.as_deref() == Some(model)
+            || announced.iter().any(|m| m.trim() == model);
+        if !announced.is_empty() && !serves_it {
+            return Err(anyhow!(
+                "el proveedor '{provider_id}' no sirve el modelo '{model}': no lo anuncia. / \
+                 provider '{provider_id}' does not serve model '{model}': it does not announce it"
+            ));
+        }
         if handle.config.model_name.as_deref() == Some(model) {
             return Ok(handle);
         }
@@ -6344,6 +6358,64 @@ pub(crate) mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("gone"), "{error}");
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The pair has to be coherent: a provider that announces its models does
+    /// not serve one of someone else's.
+    ///
+    /// Live on 03-12: every answer of a ChatGPT session was stored as
+    /// `provider: local` with `model: gpt-6.2-sol`, and reopening it sent that
+    /// pair back. `local` announces a single model and llama-server accepts any
+    /// name, so Inkling answered 120k tokens of a ChatGPT conversation. Nothing
+    /// in the chain said no.
+    #[tokio::test]
+    async fn a_model_the_provider_does_not_announce_is_refused() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-incoherent-pair.json");
+        let auth_path = unique_temp_path("auth-incoherent-pair.json");
+        let routes_path = unique_temp_path("routes-incoherent-pair.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "inkling-2-mini"));
+        // A provider that announces nothing: some local endpoints take any
+        // model name, and nothing can be checked against silence.
+        let mut silent = local_provider("Silent", "whatever");
+        silent.models.clear();
+        silent.model_name = None;
+        config.providers.insert("silent".into(), silent);
+
+        let manager = BackendManager::new(&config).unwrap();
+        let error = manager
+            .provider_handle_for_request(Some("local"), Some("gpt-6.2-sol"))
+            .await
+            .expect_err("local does not announce gpt-6.2-sol");
+        let text = error.to_string();
+        assert!(text.contains("gpt-6.2-sol"), "{text}");
+        assert!(text.contains("local"), "{text}");
+        assert!(
+            text.contains("no lo anuncia") && text.contains("does not announce"),
+            "the refusal reaches a screen, in both languages: {text}"
+        );
+
+        // The provider's own models still resolve, and so does a silent one.
+        assert!(manager
+            .provider_handle_for_request(Some("local"), Some("inkling-2-mini"))
+            .await
+            .is_ok());
+        assert!(manager
+            .provider_handle_for_request(Some("silent"), Some("gpt-6.2-sol"))
+            .await
+            .is_ok());
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
