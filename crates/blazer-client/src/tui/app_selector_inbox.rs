@@ -35,6 +35,16 @@ pub(super) enum SelectorOutcome {
         state: ServerBackendStateView,
         provider_id: String,
     },
+    /// The list the picker was already showing, refreshed behind it: the state
+    /// is kept, and an open picker for that provider gets the new models
+    /// without losing the filter or the cursor. The picker was opened with what
+    /// was cached, so this is the second half of that answer (03-12).
+    ServerModelPickerRefreshed {
+        /// `None` when the refresh failed: the picker is open with the list it
+        /// already showed, so there is nothing to fix and nothing to say.
+        state: Option<ServerBackendStateView>,
+        provider_id: String,
+    },
     /// `/models` against a direct endpoint: open the picker with its models,
     /// and write down the context sizes the endpoint declared on the way.
     DirectModelPicker {
@@ -81,7 +91,7 @@ impl App {
         true
     }
 
-    fn settle_selector_outcome(&mut self, outcome: SelectorOutcome) {
+    pub(super) fn settle_selector_outcome(&mut self, outcome: SelectorOutcome) {
         match outcome {
             SelectorOutcome::Settled {
                 state,
@@ -169,6 +179,48 @@ impl App {
                     current,
                 );
                 self.push_system_message(message);
+            }
+            SelectorOutcome::ServerModelPickerRefreshed { state, provider_id } => {
+                let Some(state) = state else {
+                    return;
+                };
+                self.update_server_backend_cache(state.clone());
+                let models = state
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == provider_id)
+                    .map(|provider| provider.models.clone())
+                    .unwrap_or_default();
+                if models.is_empty() {
+                    return;
+                }
+                let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
+                    return;
+                };
+                if modal.all_models == models {
+                    return;
+                }
+                // What was under the cursor, by value: the list may have moved
+                // under it, and a filter that no longer matches anything must
+                // not leave the selection pointing at nothing.
+                let under_cursor = modal
+                    .filtered_indices
+                    .get(modal.selected)
+                    .and_then(|index| modal.all_models.get(*index))
+                    .cloned();
+                modal.all_models = models.clone();
+                modal.model_labels = Self::catalog_model_labels(&models);
+                Self::refilter_model_picker(modal);
+                if let Some(model) = under_cursor {
+                    if let Some(position) = modal
+                        .filtered_indices
+                        .iter()
+                        .position(|index| modal.all_models.get(*index) == Some(&model))
+                    {
+                        modal.selected = position;
+                    }
+                }
+                super::list_filter::show_first_match(&mut modal.selected, &mut modal.scroll);
             }
             SelectorOutcome::DirectModelPicker {
                 title,

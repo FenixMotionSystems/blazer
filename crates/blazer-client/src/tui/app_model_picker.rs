@@ -205,6 +205,57 @@ impl App {
                 let Some(provider_id) = provider_id else {
                     return i18n::t_simple(&self.lang, "model-picker-no-active-provider").to_string();
                 };
+                // What this process already knows about that provider's list.
+                // Opening the picker with it is instant, and the round trip
+                // that refreshes it runs behind: `/model` used to sit on
+                // «Consultando los modelos de chatgpt en el servidor…» while
+                // the server asked the provider, every single time (03-12).
+                if let Some(provider) = self
+                    .server_backend_state
+                    .as_ref()
+                    .and_then(|state| state.providers.iter().find(|p| p.id == provider_id))
+                    .filter(|provider| !provider.models.is_empty())
+                {
+                    let kind = provider_kind_label(&provider.provider).to_string();
+                    let models = provider.models.clone();
+                    let title = i18n::t(
+                        &self.lang,
+                        "model-picker-server-models-title",
+                        &[("provider", &kind)],
+                    )
+                    .to_string();
+                    let subtitle = i18n::t(
+                        &self.lang,
+                        "model-picker-server-subtitle-cached",
+                        &[
+                            ("url", &self.resolved_server_url_snapshot()),
+                            ("provider", &kind),
+                        ],
+                    )
+                    .to_string();
+                    let current = self.session_model_pair().0.or_else(|| {
+                        self.server_backend_state
+                            .as_ref()
+                            .and_then(|state| state.active_model.clone())
+                    });
+                    let message =
+                        self.open_model_picker_modal(title, subtitle, models, current);
+                    let refreshed_provider = provider_id.clone();
+                    let refresh_url = server_url.clone();
+                    self.spawn_selector(async move {
+                        let state = Self::refresh_server_backend_models(
+                            &refresh_url,
+                            &refreshed_provider,
+                        )
+                        .await
+                        .ok();
+                        SelectorOutcome::ServerModelPickerRefreshed {
+                            state,
+                            provider_id: refreshed_provider,
+                        }
+                    });
+                    return message;
+                }
                 let lang = self.lang.clone();
                 let announced = provider_id.clone();
                 self.spawn_selector(async move {
@@ -447,6 +498,124 @@ mod tests {
         let config = App::model_picker_provider_config_for(&named, None)
             .expect("the same endpoint, now with a model");
         assert_eq!(config.model_name.as_deref(), Some("qwen3.6-35b"));
+    }
+
+    fn chatgpt_server_state() -> ServerBackendStateView {
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local",
+            "activeModel": "inkling-2-mini",
+            "providers": [
+                {
+                    "id": "local",
+                    "label": "Local",
+                    "provider": "openai",
+                    "baseUrl": "http://local",
+                    "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini"]
+                },
+                {
+                    "id": "chatgpt",
+                    "label": "ChatGPT (suscripción)",
+                    "provider": "openai",
+                    "baseUrl": "https://chatgpt.com/backend-api/codex",
+                    "activeModel": "gpt-6.2-sol",
+                    "models": ["gpt-6.1-terra", "gpt-6.2-sol"]
+                }
+            ]
+        }))
+        .unwrap()
+    }
+
+    fn server_app_with_known_models() -> App {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:1".into());
+        app.server_backend_state = Some(chatgpt_server_state());
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
+            .expect("the session takes the pair");
+        app
+    }
+
+    /// 03-12: `/model` se quedaba en «Consultando los modelos de chatgpt en el
+    /// servidor…» y el selector no aparecía hasta que el servidor terminaba de
+    /// preguntarle al proveedor. Con la lista que ya se conoce, el selector se
+    /// abre al momento y el refresco va detrás.
+    #[tokio::test]
+    async fn the_model_picker_opens_at_once_with_the_list_it_already_has() {
+        let mut app = server_app_with_known_models();
+        let started = std::time::Instant::now();
+        let message = app.open_model_picker();
+        let opened_in = started.elapsed();
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker is open with what was cached: {message}");
+        };
+        // No round trip on the way: what is left is the local label lookup
+        // (the catalogue on disk) and building the modal.
+        assert!(
+            opened_in < std::time::Duration::from_millis(500),
+            "opening the picker must not wait for the network: {opened_in:?}"
+        );
+        assert_eq!(
+            modal.all_models,
+            vec!["gpt-6.1-terra".to_string(), "gpt-6.2-sol".to_string()]
+        );
+        assert!(
+            modal.subtitle.contains("lista cacheada"),
+            "and says the list is the one it had: {}",
+            modal.subtitle
+        );
+    }
+
+    /// El refresco que llega detrás no puede llevarse el selector: el filtro que
+    /// la persona está escribiendo y el modelo que tenía bajo el cursor siguen
+    /// donde estaban, y la lista nueva aparece.
+    #[tokio::test]
+    async fn a_refresh_that_lands_behind_keeps_the_open_picker_and_its_filter() {
+        let mut app = server_app_with_known_models();
+        app.open_model_picker();
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_mut() else {
+            panic!("the picker is open");
+        };
+        modal.filter = "terra".to_string();
+        App::refilter_model_picker(modal);
+
+        let mut refreshed = chatgpt_server_state();
+        if let Some(provider) = refreshed
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == "chatgpt")
+        {
+            provider.models = vec![
+                "gpt-6.1-terra".to_string(),
+                "gpt-6.2-sol".to_string(),
+                "gpt-6.3-luna".to_string(),
+            ];
+        }
+        app.settle_selector_outcome(SelectorOutcome::ServerModelPickerRefreshed {
+            state: Some(refreshed),
+            provider_id: "chatgpt".to_string(),
+        });
+
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("the refresh must not close the picker");
+        };
+        assert_eq!(modal.filter, "terra", "the filter survives the refresh");
+        assert!(
+            modal.all_models.contains(&"gpt-6.3-luna".to_string()),
+            "the new list lands: {:?}",
+            modal.all_models
+        );
+        assert_eq!(
+            modal
+                .filtered_indices
+                .get(modal.selected)
+                .and_then(|index| modal.all_models.get(*index))
+                .map(String::as_str),
+            Some("gpt-6.1-terra"),
+            "and the cursor stays on what was being looked at"
+        );
     }
 
     /// No endpoint anywhere is still the actionable answer, not a panic.
