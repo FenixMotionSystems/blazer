@@ -192,9 +192,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         handler: CommandHandler::Sync(SyncCommand::FamilyHelp),
     },
     CommandSpec {
+        // `/resume` is what Claude Code, Codex and Vibe call opening a saved
+        // conversation, and what Mistral Vibe lists next to `/sessions`; the
+        // picker here is the same order (03-12).
         name: "sessions",
         short: "ls",
-        aliases: &[],
+        aliases: &["resume"],
         desc: "cmddesc-sessions",
         when_busy: CommandWhenBusy::Immediate,
         needs_server: false,
@@ -1001,6 +1004,8 @@ pub fn commands_prompt_section_for(
     specs: &[CommandSpec],
     families: &[crate::tui::command_families::CommandFamily],
 ) -> String {
+    use crate::tui::command_families::{is_daily, DAILY_ORDERS};
+
     let mut out = String::from(crate::tui::i18n::t_simple(lang, "prompt-commands-intro"));
     out.push('\n');
     let desc_of = |name: &str| {
@@ -1010,27 +1015,30 @@ pub fn commands_prompt_section_for(
             .map(|spec| crate::tui::i18n::t_simple(lang, spec.desc).to_string())
             .unwrap_or_default()
     };
-    for family in families {
-        let subs = family
-            .subcommands
+    // What a family still groups once the daily orders are out: they are listed
+    // by their own name, and a family that repeated them would cost two lines
+    // and two places to keep in step.
+    let grouped_by = |name: &str| -> Vec<&'static str> {
+        families
             .iter()
-            .map(|sub| sub.sub)
-            .collect::<Vec<_>>()
-            .join(", ");
-        out.push_str(&format!(
-            "- /{} ({subs}) — {}\n",
-            family.name,
-            desc_of(family.name)
-        ));
-    }
-    let spoken = crate::tui::command_families::rows_spoken_for_by_a_family(families);
-    for spec in specs {
-        if spoken.iter().any(|name| *name == spec.name) {
-            continue;
-        }
+            .find(|family| family.name == name)
+            .map(|family| {
+                family
+                    .subcommands
+                    .iter()
+                    .filter(|sub| sub.row == family.name || !is_daily(sub.row))
+                    .map(|sub| sub.sub)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let write_row = |out: &mut String, spec: &CommandSpec, grouped: &[&str]| {
         let mut names = format!("/{}", spec.name);
         for alias in spec.tokens().skip(1) {
             names.push_str(&format!(", /{alias}"));
+        }
+        if !grouped.is_empty() {
+            names.push_str(&format!(" ({})", grouped.join(", ")));
         }
         let mut notes: Vec<String> = Vec::new();
         if spec.needs_server {
@@ -1048,6 +1056,56 @@ pub fn commands_prompt_section_for(
             "- {names} — {}{note}\n",
             crate::tui::i18n::t_simple(lang, spec.desc)
         ));
+    };
+
+    let mut listed: Vec<&'static str> = Vec::new();
+    // The rare spellings a family still groups are taught inside the family's
+    // line, so they never get a line of their own further down.
+    let mark_grouped = |listed: &mut Vec<&'static str>, name: &str| {
+        if let Some(family) = families.iter().find(|family| family.name == name) {
+            listed.extend(
+                family
+                    .subcommands
+                    .iter()
+                    .filter(|sub| sub.row == family.name || !is_daily(sub.row))
+                    .map(|sub| sub.row),
+            );
+        }
+    };
+    // First what a person types every day, under the name it has everywhere.
+    for name in DAILY_ORDERS {
+        let Some(spec) = specs.iter().find(|spec| spec.name == *name) else {
+            continue;
+        };
+        write_row(&mut out, spec, &grouped_by(name));
+        listed.push(spec.name);
+        mark_grouped(&mut listed, name);
+    }
+    // Then the families, with the rare spellings they still group.
+    for family in families {
+        if listed.contains(&family.name) {
+            continue;
+        }
+        let grouped = grouped_by(family.name);
+        let subs = if grouped.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", grouped.join(", "))
+        };
+        out.push_str(&format!(
+            "- /{}{subs} — {}\n",
+            family.name,
+            desc_of(family.name)
+        ));
+        listed.push(family.name);
+        mark_grouped(&mut listed, family.name);
+    }
+    // Then the loose orders, which overlap with nothing.
+    for spec in specs {
+        if listed.contains(&spec.name) {
+            continue;
+        }
+        write_row(&mut out, spec, &[]);
     }
     let modes = crate::tui::session_mode::PICKER_MODES.join(", ");
     out.push_str(
@@ -1892,6 +1950,84 @@ mod command_prompt_tests {
             .any(|separator| section.contains(&format!("- /{name}{separator}")))
     }
 
+    /// The orders typed every day, spelled the way Claude Code, Codex, opencode
+    /// and Vibe spell them. This is the spec, written out on purpose: the table
+    /// in `command_families` may only agree with it.
+    const DAILY: &[&str] = &[
+        "compact", "clear", "new", "sessions", "model", "status", "cost", "usage", "context",
+        "help", "agents", "mcp", "rewind",
+    ];
+
+    /// Grouping is for the rare ones. What the person types every day is listed
+    /// by its own name — the name the other harnesses use — and is not buried in
+    /// a family's parentheses (journal of 03-12: «una cosa es agrupar y otra
+    /// cosa es hacer lo que te da la gana con lo del slash de session»).
+    #[test]
+    fn the_daily_orders_are_listed_by_their_own_name() {
+        for lang in [lang_es(), lang_en()] {
+            let section = commands_prompt_section(&lang);
+            for name in DAILY {
+                assert!(
+                    has_own_line(&section, name),
+                    "/{name} is a daily order and must get its own line: {section}"
+                );
+            }
+            // And the family that used to hold them no longer repeats them.
+            let session = section
+                .lines()
+                .find(|line| line.starts_with("- /session ") || line.starts_with("- /session ("))
+                .expect("the session family keeps a line");
+            for name in ["new", "clear", "compact", "sessions"] {
+                assert!(
+                    !session.contains(name),
+                    "/session still carries the daily /{name}: {session}"
+                );
+            }
+        }
+    }
+
+    /// Two lists could drift: the one the other harnesses agree on, written out
+    /// here as the spec, and the one the code reads.
+    #[test]
+    fn the_daily_list_is_the_one_written_down_here() {
+        let mut from_code: Vec<&str> = crate::tui::command_families::DAILY_ORDERS.to_vec();
+        from_code.sort_unstable();
+        let mut spec: Vec<&str> = DAILY.to_vec();
+        spec.sort_unstable();
+        assert_eq!(from_code, spec);
+    }
+
+    /// Every row lands in the prompt once: an order with no line and no family
+    /// is unreachable from the prompt, and one listed twice costs a line on
+    /// every request.
+    #[test]
+    fn every_order_is_listed_once() {
+        for lang in [lang_es(), lang_en()] {
+            let section = commands_prompt_section(&lang);
+            for spec in COMMANDS {
+                let lines = section
+                    .lines()
+                    .filter(|line| {
+                        [" ", ",", " ("]
+                            .iter()
+                            .any(|sep| line.starts_with(&format!("- /{}{sep}", spec.name)))
+                    })
+                    .count();
+                let is_member = FAMILIES
+                    .iter()
+                    .any(|family| family.subcommands.iter().any(|sub| sub.row == spec.name));
+                let is_family = FAMILIES.iter().any(|family| family.name == spec.name);
+                let own_line = is_family || !is_member || DAILY.contains(&spec.name);
+                let expected = usize::from(own_line);
+                assert_eq!(
+                    lines, expected,
+                    "/{} is listed {lines} times: {section}",
+                    spec.name
+                );
+            }
+        }
+    }
+
     /// A family is one line with its subcommands, a loose order is one line,
     /// and a shortcut is no line at all — `/effort` is `/model effort`, and the
     /// family line already says so. This is where the old ~1 000 tokens went.
@@ -1922,7 +2058,9 @@ mod command_prompt_tests {
                         .iter()
                         .any(|candidate| candidate.row == spec.name)
                 });
-                if is_family || !is_member {
+                // A daily order gets its line even when a family also reaches
+                // it: that is the whole point of 03-12.
+                if is_family || !is_member || DAILY.contains(&spec.name) {
                     assert!(
                         has_own_line(&section, spec.name),
                         "/{} is missing from the prompt: {section}",
@@ -1977,14 +2115,17 @@ mod command_prompt_tests {
     }
 
     /// The section rides in every request, so it must stay a section and not a
-    /// second manual. Spanish is the longer of the two, and grouping the orders
-    /// cut it from 4 025 bytes to about a third: this pins the gain.
+    /// second manual. Spanish is the longer of the two: grouping the orders cut
+    /// it from 4 025 bytes to a third (2 400), and giving the daily orders their
+    /// own line on 03-12 (eight lines: `/compact`, `/clear`, `/new`, `/sessions`,
+    /// `/cost`, `/usage`, `/context`, `/rewind`) brought it to 2 760. This pins
+    /// that, so the next order has to pay for itself.
     #[test]
     fn the_section_stays_small() {
         let section = commands_prompt_section(&lang_es());
         eprintln!("command prompt section: {} bytes", section.len());
         assert!(
-            section.len() < 2_400,
+            section.len() < 2_850,
             "the command section grew to {} bytes",
             section.len()
         );

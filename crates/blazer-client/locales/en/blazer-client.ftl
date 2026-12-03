@@ -1190,7 +1190,7 @@ server-routes-unavailable = The server does not expose routes (old version) — 
 # ==============================================================================
 cmddesc-clear = Clear the chat
 cmddesc-new = Create a new session
-cmddesc-session = Session orders: new, saved, rename, compact, clear
+cmddesc-session = The rarer session orders: rename, fork and take over
 cmddesc-skills-family = Skills orders: the proposals and the switch
 cmddesc-sessions = Open the saved-sessions picker
 cmddesc-rename = Give this session a title that auto-titling won't overwrite
@@ -1329,7 +1329,7 @@ help-cmd-new-title = /new, /n
 help-cmd-new-summary = Create a new session (asks for confirmation if messages exist).
 help-cmd-new-detail = Starts a fresh session. If the current session has messages, you'll be asked to confirm before losing unsaved work.
 
-help-cmd-sessions-title = /sessions, /ls
+help-cmd-sessions-title = /sessions, /ls, /resume
 help-cmd-sessions-summary = Open the saved sessions picker.
 help-cmd-sessions-detail = Opens a filterable list of all saved sessions. Select one to resume that conversation.
 
@@ -1355,7 +1355,7 @@ help-cmd-session-detail =
 
 help-cmd-compact-title = /compact, /cmp
 help-cmd-compact-summary = Compact this session's history without leaving it.
-help-cmd-compact-detail = Summarizes older messages to free up context space and leaves the summary as a marker in this same session, which carries on from there. Automatic compaction does the same when the window fills; /compact forces it when you want.
+help-cmd-compact-detail = Summarizes older messages to free up context space and leaves the summary as a marker in this same session, which carries on from there. Automatic compaction does the same when the window fills; /compact forces it when you want.\n`/compact` is an order of its own, not a corner of `/session`, and its subcommands hang from it: `/compact undo` undoes the last emergency compaction without deleting anything from the file. `/session compact` keeps doing the same, with no notice.
 
 help-cmd-mcp-title = /mcp
 help-cmd-mcp-summary = MCP hub with picker, registry, and server actions.

@@ -83,35 +83,44 @@ and its sandboxed commands still run in `blazer-runner`.
 The TUI's orders live in one table, `COMMANDS` in
 `crates/blazer-client/src/tui/utils.rs`, and each row reaches a real handler.
 
-**One order per family.** Do not add a new order if it fits as a subcommand of
-one that already exists. Each new order costs a line in the coordinator's
-prompt on every request.
+**Group the rare ones, not the daily ones.** What a person types every day — and
+what Claude Code, Codex, opencode and Mistral Vibe already spell the same way —
+is an order of its own, with that name: `/compact`, `/clear`, `/new`, `/sessions`
+(`/resume`), `/model`, `/status`, `/cost`, `/usage`, `/context`, `/help`,
+`/agents`, `/mcp`, `/rewind` and the rest of `DAILY_ORDERS` in
+`crates/blazer-client/src/tui/command_families.rs`. It appears in the
+autocomplete and in `/help` with that name, and the coordinator's prompt lists it
+by that name. A family groups the rare spellings; it never hides a daily one,
+and a daily order keeps its family spelling as a synonym (`/session compact` is
+`/compact`).
 
-| Family | Holds |
+| Family | Groups |
 |---|---|
-| `/session` | `new`, `sessions`, `rename`, `compact`, `clear`, `rewind`, `fork`, `take` |
-| `/model` | `model`, `models`, `effort`, `context`, `maxoutput`, `toolmode`, `generation` |
+| `/compact` | `undo` |
+| `/session` | `rename`, `fork`, `take` |
+| `/model` | `models`, `effort`, `maxoutput`, `toolmode`, `generation` |
 | `/provider` | `provider`, `apiformat`, `key`, `search`, `exa`, `probe` |
 | `/server` | `server`, `login`, `link`, `sync`, `workspace` |
-| `/status` | `status`, `usage`, `cost`, `recap` |
+| `/status` | `recap` |
 | `/skills` | `pending` (the proposals), `on` / `off` (the switch, `/sk`) |
 | `/tools` | `computer-use`, `browser`, `extras`, `thinking`, `coauthor` |
 
 Loose orders, which overlap with nothing: `/mode`, `/attach`, `/ask`, `/goal`,
-`/agents`, `/permisos`, `/todo`, `/theme`, `/lang`, `/help`, `/matrix`, `/mcp`.
-`/rewind`, `/fork` and `/take` are shortcuts of `/session`.
+`/permisos`, `/todo`, `/theme`, `/lang`, `/matrix`. A new order that fits as a
+subcommand of an existing family goes there; only one used every day gets a name
+of its own, and it takes the name the other harnesses use when the order exists
+there too.
 
 What follows from the rule:
 
-- The daily spells keep working on their own (`/new`, `/model`, `/effort`,
-  `/thinking`…), so nobody loses what is already in their fingers. A family name
-  with a subcommand (`/model effort high`) resolves to the same row as the
-  shortcut (`/effort high`); the family table is `FAMILIES` in
+- A family name with a subcommand (`/model effort high`) resolves to the same
+  row as the order's own name (`/effort high`); the family table is `FAMILIES` in
   `crates/blazer-client/src/tui/command_families.rs`.
 - A family with no subcommand never reaches the model: it opens its selector or
   lists its subcommands.
-- The coordinator's prompt section lists the families and the loose orders, not
-  the shortcuts. `/help` and the slash autocomplete teach each family's
+- The coordinator's prompt section lists the daily orders by their own name,
+  then each family with the spellings it groups — not the daily ones again — and
+  then the loose orders. `/help` and the slash autocomplete teach each family's
   subcommands.
 
 ## Working rules

@@ -254,6 +254,23 @@ mod family_menu_tests {
         assert!(names.contains(&"new"), "{names:?}");
         assert_eq!(app.command_menu_spelling("new"), "/new");
     }
+
+    /// `/compact` is a row of its own, offered by the name the other harnesses
+    /// use, and its subcommands hang from it the same way `/session`'s do.
+    #[test]
+    fn compacting_is_offered_by_its_own_name_and_teaches_its_subcommands() {
+        let mut app = App::default();
+        app.active_session_mut().unwrap().input = "/co".to_string();
+        let rows = app.filtered_commands();
+        let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
+        assert!(names.contains(&"compact"), "{names:?}");
+
+        app.active_session_mut().unwrap().input = "/compact ".to_string();
+        let rows = app.filtered_commands();
+        let names: Vec<&str> = rows.iter().map(|index| COMMANDS[*index].name).collect();
+        assert_eq!(names, vec!["compact"], "the subcommands it holds");
+        assert_eq!(app.command_menu_spelling("compact"), "/compact undo");
+    }
 }
 
 #[cfg(test)]
