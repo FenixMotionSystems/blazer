@@ -417,6 +417,26 @@ fn affinity_session(session_id: Option<&str>, session_parent: Option<&str>) -> O
 /// The header that hands a turn its sticky routing token.
 const TURN_STATE_HEADER: &str = "x-codex-turn-state";
 
+/// Whether this endpoint is one of OpenAI's: the only place Codex sends its
+/// affinity headers, and the only place they mean anything.
+///
+/// `ProviderConfig` carries no provider id down here — the request knows the
+/// URL it is about to call. The subscription answers on the fixed
+/// `/backend-api/codex` path; the public API is `api.openai.com`. Anything
+/// else is somebody else's server: our conversation id buys no cache there and
+/// is not its business.
+fn carries_codex_affinity(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    host == "api.openai.com"
+        || host.ends_with(".api.openai.com")
+        || host == "chatgpt.com"
+        || host.ends_with(".chatgpt.com")
+        || url.path().contains("/backend-api/codex")
+}
+
 /// Attach what the subscription routes and caches by.
 ///
 /// `prompt_cache_key` alone did not make `gpt-6.2-sol` reuse anything
@@ -907,7 +927,13 @@ impl LlmProvider for OpenAiResponsesClient {
                 session_id.as_deref(),
                 &extra_headers,
             );
-            request = apply_affinity_headers(request, affinity_session.as_deref(), turn_state.as_deref());
+            if carries_codex_affinity(&url) {
+                request = apply_affinity_headers(
+                    request,
+                    affinity_session.as_deref(),
+                    turn_state.as_deref(),
+                );
+            }
 
             // The first-byte limit starts with the request and covers the wait
             // for the response head too. Cancellable, so a pause need not wait
