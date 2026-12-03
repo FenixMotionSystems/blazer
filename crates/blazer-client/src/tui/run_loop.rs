@@ -2007,14 +2007,24 @@ where
                                         // (reported live 2026-09-12: cancelled
                                         // 20:52, messages at 20:56 and 20:58,
                                         // still idle at 20:59).
-                                        app.abandon_active_turn();
-                                        // If «Otra respuesta» had borrowed the
-                                        // composer, the parked draft comes back
-                                        // with the cancelled turn.
-                                        app.cancel_pending_user_question();
-                                        app.deny_input = None;
-                                        app.active_goal_objective = None;
+                                        //
+                                        // And what the person had queued for
+                                        // after the turn comes back to the box
+                                        // with it, instead of leaving on its own
+                                        // the moment the turn dies (03-12): a
+                                        // follow-up written for later is not a
+                                        // message to send half a second after a
+                                        // stop.
+                                        let returned =
+                                            app.cancel_the_turn_and_take_the_queue_back();
                                         app.push_system_message(tr!(app, "generation-cancelled"));
+                                        if returned > 0 {
+                                            app.push_system_message(i18n::t(
+                                                &app.lang,
+                                                "queue-recovered-all",
+                                                &[("count", &returned.to_string())],
+                                            ));
+                                        }
                                     } else {
                                         // A toast on screen takes Esc before the
                                         // popups do, and only when no modal is
