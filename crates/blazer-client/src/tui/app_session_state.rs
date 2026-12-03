@@ -827,12 +827,20 @@ impl App {
     /// from a background session must not land in whichever session is
     /// focused; only a focused session follows the bottom.
     pub(super) fn push_system_message_to(&mut self, session_id: &str, content: impl Into<String>) {
+        let content = content.into();
+        // The same guard `push_system_message` carries, for the same reason: a
+        // blank notice is a «System» row with nothing in it (seen right after
+        // `/model`, 03-12). Callers build the text from a condition and push it
+        // unconditionally, so the guard lives on the way in, not in each one.
+        if content.trim().is_empty() {
+            return;
+        }
         let is_active = self.active_session_id.as_deref() == Some(session_id);
         if let Some(s) = self.sessions.get_mut(session_id) {
             s.messages.push(ChatMessage {
                 id: uuid::Uuid::new_v4().to_string(),
                 role: MessageRole::System,
-                content: content.into(),
+                content,
                 thinking: None,
                 tools: vec![],
                 attachments: vec![],
@@ -1662,6 +1670,55 @@ mod tool_rejection_queue_drain_tests {
         );
         assert_eq!(s.input, "estaba escribiendo esto", "the draft is back");
         assert_eq!(s.input_cursor, s.input.len());
+    }
+}
+
+#[cfg(test)]
+mod blank_notice_tests {
+    use super::*;
+
+    /// 03-12: justo después de `/model` apareció un aviso «System» vacío. Un
+    /// aviso en blanco no dice nada y ocupa un renglón con una etiqueta que
+    /// promete algo; la guarda vive en el camino que lo pinta, no en cada
+    /// llamante (que construye el texto desde una condición).
+    #[test]
+    fn a_blank_notice_is_not_a_system_row() {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        let Some(session_id) = app.active_session_id.clone() else {
+            panic!("the app starts with a session");
+        };
+
+        app.push_system_message_to(&session_id, "   ");
+        app.push_system_message_to(&session_id, "");
+        app.push_system_message_to(&session_id, "\n\t ");
+
+        let blank = app
+            .active_session()
+            .expect("the session is there")
+            .messages
+            .iter()
+            .filter(|message| matches!(message.role, MessageRole::System))
+            .filter(|message| message.content.trim().is_empty())
+            .count();
+        assert_eq!(blank, 0, "no blank System row");
+    }
+
+    /// Y el aviso bueno de al lado sigue saliendo: la guarda es del vacío, no
+    /// del camino.
+    #[test]
+    fn a_real_notice_still_lands() {
+        let mut app = App::default();
+        let Some(session_id) = app.active_session_id.clone() else {
+            panic!("the app starts with a session");
+        };
+        app.push_system_message_to(&session_id, "hola");
+        assert!(app
+            .active_session()
+            .expect("the session is there")
+            .messages
+            .iter()
+            .any(|message| matches!(message.role, MessageRole::System) && message.content == "hola"));
     }
 }
 
