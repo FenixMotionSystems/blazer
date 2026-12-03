@@ -572,13 +572,19 @@ pub struct ModelPriceView {
 /// network timeout. What is left does not move between two reads.
 fn effective_effort_ladders(provider_id: &str, config: &LlmConfig) -> BTreeMap<String, Vec<String>> {
     let caps = blazer_common::reasoning::ReasoningCaps::default();
+    // One catalogue read for the whole provider: the entry is cloned once and
+    // every model of it asks that entry. The version that asked the catalogue
+    // per model cloned the whole baked snapshot thousands of times, and the
+    // snapshot took minutes (the server suite never finished).
+    let entry = blazer_common::llm::catalog_entry_for(provider_id);
     let mut out = BTreeMap::new();
     for model in config.advertised_models() {
-        let (values, _name) = efforts_answer(
+        let (values, _name) = efforts_answer_with_entry(
             config.manual_effort_values_for(&model),
             provider_id,
             &model,
             &caps,
+            entry.as_ref(),
         );
         if !values.is_empty() {
             out.insert(model, values);
@@ -602,9 +608,21 @@ pub fn efforts_answer(
     model: &str,
     caps: &blazer_common::reasoning::ReasoningCaps,
 ) -> (Vec<String>, String) {
+    let entry = blazer_common::llm::catalog_entry_for(provider_id);
+    efforts_answer_with_entry(manual, provider_id, model, caps, entry.as_ref())
+}
+
+/// [`efforts_answer`] with the provider's catalogue entry already in hand.
+pub fn efforts_answer_with_entry(
+    manual: Option<Vec<String>>,
+    provider_id: &str,
+    model: &str,
+    caps: &blazer_common::reasoning::ReasoningCaps,
+    entry: Option<&blazer_common::llm::DirectProviderCatalogEntry>,
+) -> (Vec<String>, String) {
     match manual.filter(|values| !values.is_empty()) {
         Some(values) => (values, model.to_string()),
-        None => blazer_common::llm::valid_efforts_with_caps(provider_id, model, caps),
+        None => blazer_common::llm::valid_efforts_with_caps_and_entry(provider_id, model, caps, entry),
     }
 }
 

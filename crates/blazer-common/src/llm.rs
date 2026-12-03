@@ -4701,6 +4701,23 @@ pub fn valid_efforts_with_caps(
     model: &str,
     caps: &crate::reasoning::ReasoningCaps,
 ) -> (Vec<String>, String) {
+    let entry = catalog_entry_for(provider_id);
+    valid_efforts_with_caps_and_entry(provider_id, model, caps, entry.as_ref())
+}
+
+/// [`valid_efforts_with_caps`] for a caller that already holds the provider's
+/// catalogue entry.
+///
+/// The snapshot asks this once per model of every provider it knows — 300-odd
+/// providers, thousands of models — and each `catalog_effort_ladder` call used
+/// to clone the whole baked catalogue. One shared entry is the difference
+/// between a snapshot that answers and one that takes minutes.
+pub fn valid_efforts_with_caps_and_entry(
+    provider_id: &str,
+    model: &str,
+    caps: &crate::reasoning::ReasoningCaps,
+    entry: Option<&DirectProviderCatalogEntry>,
+) -> (Vec<String>, String) {
     if caps.is_llamacpp {
         // The model names its own tiers, so we offer those and not a table
         // written here — a level this template does not know is a template
@@ -4715,7 +4732,7 @@ pub fn valid_efforts_with_caps(
         // `on` is not one of its rungs, so offering it is offering a word the
         // model never uses (lote 66: Inkling answered none/on while the
         // catalogue lists none…max). Facts about this model first.
-        if let Some(ladder) = catalog_effort_ladder(provider_id, model) {
+        if let Some(ladder) = entry.and_then(|entry| effort_ladder_of(entry, model)) {
             return (ladder, model.to_string());
         }
         return if caps.supports_enable_thinking {
@@ -4732,7 +4749,7 @@ pub fn valid_efforts_with_caps(
             (Vec::new(), "Local (no reasoning control)".to_string())
         };
     }
-    if let Some(ladder) = catalog_effort_ladder(provider_id, model) {
+    if let Some(ladder) = entry.and_then(|entry| effort_ladder_of(entry, model)) {
         return (ladder, model.to_string());
     }
     let (efforts, name) = valid_efforts_for_provider(provider_id, model);
@@ -4745,15 +4762,22 @@ pub fn valid_efforts_with_caps(
 /// The levels models.dev lists for this exact model, if it lists any. "Off" is
 /// in it when the catalogue says so or we know this model's way of saying it.
 pub fn catalog_effort_ladder(provider_id: &str, model: &str) -> Option<Vec<String>> {
-    let model = model.trim();
-    if provider_id.is_empty() || model.is_empty() {
+    let entry = catalog_entry_for(provider_id)?;
+    effort_ladder_of(&entry, model)
+}
+
+/// The baked catalogue's entry for a provider id, from ONE shared read: the
+/// entry is cloned, not the whole catalogue. Every per-model question of one
+/// provider takes this entry, which is what keeps a snapshot of 300 providers
+/// from cloning 300 catalogues.
+pub fn catalog_entry_for(provider_id: &str) -> Option<DirectProviderCatalogEntry> {
+    if provider_id.is_empty() {
         return None;
     }
     let cwd = std::env::current_dir().ok();
-    let entry = load_direct_provider_catalog(cwd.as_deref())
-        .into_iter()
-        .find(|entry| entry.id == crate::models_dev::normalize_provider_id(provider_id))?;
-    effort_ladder_of(&entry, model)
+    let catalog = load_direct_provider_catalog_shared(cwd.as_deref());
+    let wanted = crate::models_dev::normalize_provider_id(provider_id);
+    catalog.iter().find(|entry| entry.id == wanted).cloned()
 }
 
 /// [`catalog_effort_ladder`] for a catalogue entry the caller already has, so
@@ -5032,6 +5056,36 @@ mod openai_compat_tests {
             efforts,
             ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             "the rungs the catalogue lists for this model, not on/off"
+        );
+    }
+
+    /// The snapshot holds one catalogue entry per provider and the endpoint
+    /// looks its own up; both have to answer the same, or the field a surface
+    /// reads and the endpoint it fell back to disagree again (lote 66).
+    #[test]
+    fn the_entry_the_snapshot_holds_answers_like_the_endpoint() {
+        use crate::reasoning::ReasoningCaps;
+
+        let caps = ReasoningCaps::default();
+        let entry = catalog_entry_for("abliteration-ai");
+        assert!(
+            entry.is_some(),
+            "the baked catalogue knows the provider this test leans on"
+        );
+
+        assert_eq!(
+            valid_efforts_with_caps_and_entry(
+                "abliteration-ai",
+                "abliterated-model",
+                &caps,
+                entry.as_ref(),
+            ),
+            valid_efforts_with_caps("abliteration-ai", "abliterated-model", &caps),
+        );
+        // And an entry that is not there answers like no catalogue at all.
+        assert_eq!(
+            valid_efforts_with_caps_and_entry("nadie", "nada", &caps, None),
+            valid_efforts_with_caps("nadie", "nada", &caps),
         );
     }
 
