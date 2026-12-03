@@ -57,6 +57,7 @@ fn help_with_an_entry_open() -> AppModal {
         selected: 0,
         scroll: 0,
         detail_open: true,
+        pending_run: None,
     })
 }
 

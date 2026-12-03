@@ -370,6 +370,7 @@ fn a_paste_with_help_open_narrows_its_filter() {
         selected: 0,
         scroll: 0,
         detail_open: false,
+        pending_run: None,
     }));
 
     app.paste_text("copiar");
