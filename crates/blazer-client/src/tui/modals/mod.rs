@@ -1724,6 +1724,10 @@ pub struct HelpEntry {
     pub title_key: &'static str,
     pub summary_key: &'static str,
     pub detail_key: &'static str,
+    /// The order this entry launches, written down here and never guessed from
+    /// a translated title. `/session take, /take` is two orders in one line and
+    /// the first token used to win, so the `/take` row ran `/session`.
+    pub command: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -1736,7 +1740,7 @@ pub struct HelpModal {
     pub scroll: usize,
     pub detail_open: bool,
     /// The order that asked before running, and is waiting for the second
-    /// Ctrl+R. `None` unless an order that throws something away is armed: the
+    /// Ctrl+E. `None` unless an order that throws something away is armed: the
     /// help of 03-12 runs only on request, and something irreversible asks
     /// twice.
     pub pending_run: Option<String>,
@@ -1750,324 +1754,378 @@ pub fn help_entries() -> Vec<HelpEntry> {
             title_key: "help-cmd-clear-title",
             summary_key: "help-cmd-clear-summary",
             detail_key: "help-cmd-clear-detail",
+            command: Some("/clear"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-session-title",
             summary_key: "help-cmd-session-summary",
             detail_key: "help-cmd-session-detail",
+            command: Some("/session"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-new-title",
             summary_key: "help-cmd-new-summary",
             detail_key: "help-cmd-new-detail",
+            command: Some("/new"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-sessions-title",
             summary_key: "help-cmd-sessions-summary",
             detail_key: "help-cmd-sessions-detail",
+            command: Some("/sessions"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-compact-title",
             summary_key: "help-cmd-compact-summary",
             detail_key: "help-cmd-compact-detail",
+            command: Some("/compact"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-mcp-title",
             summary_key: "help-cmd-mcp-summary",
             detail_key: "help-cmd-mcp-detail",
+            command: Some("/mcp"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-mode-title",
             summary_key: "help-cmd-mode-summary",
             detail_key: "help-cmd-mode-detail",
+            command: Some("/mode"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-model-title",
             summary_key: "help-cmd-model-summary",
             detail_key: "help-cmd-model-detail",
+            command: Some("/model"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-effort-title",
             summary_key: "help-cmd-effort-summary",
             detail_key: "help-cmd-effort-detail",
+            command: Some("/effort"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-generation-title",
             summary_key: "help-cmd-generation-summary",
             detail_key: "help-cmd-generation-detail",
+            command: Some("/generation"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-search-title",
             summary_key: "help-cmd-search-summary",
             detail_key: "help-cmd-search-detail",
+            command: Some("/search"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-provider-title",
             summary_key: "help-cmd-provider-summary",
             detail_key: "help-cmd-provider-detail",
+            command: Some("/provider"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-server-title",
             summary_key: "help-cmd-server-summary",
             detail_key: "help-cmd-server-detail",
+            command: Some("/server"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-login-title",
             summary_key: "help-cmd-login-summary",
             detail_key: "help-cmd-login-detail",
+            command: Some("/login"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-link-title",
             summary_key: "help-cmd-link-summary",
             detail_key: "help-cmd-link-detail",
+            command: Some("/link"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-sync-title",
             summary_key: "help-cmd-sync-summary",
             detail_key: "help-cmd-sync-detail",
+            command: Some("/sync"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-thinking-title",
             summary_key: "help-cmd-thinking-summary",
             detail_key: "help-cmd-thinking-detail",
+            command: Some("/thinking"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-attach-title",
             summary_key: "help-cmd-attach-summary",
             detail_key: "help-cmd-attach-detail",
+            command: Some("/attach"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-rewind-title",
             summary_key: "help-cmd-rewind-summary",
             detail_key: "help-cmd-rewind-detail",
+            command: Some("/rewind"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-fork-title",
             summary_key: "help-cmd-fork-summary",
             detail_key: "help-cmd-fork-detail",
+            command: Some("/fork"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-take-title",
             summary_key: "help-cmd-take-summary",
             detail_key: "help-cmd-take-detail",
+            command: Some("/take"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-tools-title",
             summary_key: "help-cmd-tools-summary",
             detail_key: "help-cmd-tools-detail",
+            command: Some("/tools"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-coauthor-title",
             summary_key: "help-cmd-coauthor-summary",
             detail_key: "help-cmd-coauthor-detail",
+            command: Some("/coauthor"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-ask-title",
             summary_key: "help-cmd-ask-summary",
             detail_key: "help-cmd-ask-detail",
+            command: Some("/ask"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-computer-use-title",
             summary_key: "help-cmd-computer-use-summary",
             detail_key: "help-cmd-computer-use-detail",
+            command: Some("/computer-use"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-goal-title",
             summary_key: "help-cmd-goal-summary",
             detail_key: "help-cmd-goal-detail",
+            command: Some("/goal"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-extras-title",
             summary_key: "help-cmd-extras-summary",
             detail_key: "help-cmd-extras-detail",
+            command: Some("/extras"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-permissions-title",
             summary_key: "help-cmd-permissions-summary",
             detail_key: "help-cmd-permissions-detail",
+            command: Some("/permisos"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-browser-title",
             summary_key: "help-cmd-browser-summary",
             detail_key: "help-cmd-browser-detail",
+            command: Some("/browser"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-lang-title",
             summary_key: "help-cmd-lang-summary",
             detail_key: "help-cmd-lang-detail",
+            command: Some("/lang"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-remote-title",
             summary_key: "help-cmd-remote-summary",
             detail_key: "help-cmd-remote-detail",
+            command: Some("/remote"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-deck-title",
             summary_key: "help-cmd-deck-summary",
             detail_key: "help-cmd-deck-detail",
+            command: Some("/deck"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-help-title",
             summary_key: "help-cmd-help-summary",
             detail_key: "help-cmd-help-detail",
+            command: Some("/help"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-rename-title",
             summary_key: "help-cmd-rename-summary",
             detail_key: "help-cmd-rename-detail",
+            command: Some("/rename"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-exa-title",
             summary_key: "help-cmd-exa-summary",
             detail_key: "help-cmd-exa-detail",
+            command: Some("/exa"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-sk-title",
             summary_key: "help-cmd-sk-summary",
             detail_key: "help-cmd-sk-detail",
+            command: Some("/sk"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-status-title",
             summary_key: "help-cmd-status-summary",
             detail_key: "help-cmd-status-detail",
+            command: Some("/status"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-recap-title",
             summary_key: "help-cmd-recap-summary",
             detail_key: "help-cmd-recap-detail",
+            command: Some("/recap"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-key-title",
             summary_key: "help-cmd-key-summary",
             detail_key: "help-cmd-key-detail",
+            command: Some("/key"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-cost-title",
             summary_key: "help-cmd-cost-summary",
             detail_key: "help-cmd-cost-detail",
+            command: Some("/cost"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-todo-title",
             summary_key: "help-cmd-todo-summary",
             detail_key: "help-cmd-todo-detail",
+            command: Some("/todo"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-skills-title",
             summary_key: "help-cmd-skills-summary",
             detail_key: "help-cmd-skills-detail",
+            command: Some("/skills"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-skill-title",
             summary_key: "help-cmd-skill-summary",
             detail_key: "help-cmd-skill-detail",
+            command: Some("/skill"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-probe-title",
             summary_key: "help-cmd-probe-summary",
             detail_key: "help-cmd-probe-detail",
+            command: Some("/probe"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-usage-title",
             summary_key: "help-cmd-usage-summary",
             detail_key: "help-cmd-usage-detail",
+            command: Some("/usage"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-context-title",
             summary_key: "help-cmd-context-summary",
             detail_key: "help-cmd-context-detail",
+            command: Some("/context"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-maxoutput-title",
             summary_key: "help-cmd-maxoutput-summary",
             detail_key: "help-cmd-maxoutput-detail",
+            command: Some("/maxoutput"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-toolmode-title",
             summary_key: "help-cmd-toolmode-summary",
             detail_key: "help-cmd-toolmode-detail",
+            command: Some("/toolmode"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-models-title",
             summary_key: "help-cmd-models-summary",
             detail_key: "help-cmd-models-detail",
+            command: Some("/models"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-agents-title",
             summary_key: "help-cmd-agents-summary",
             detail_key: "help-cmd-agents-detail",
+            command: Some("/agents"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-workspace-title",
             summary_key: "help-cmd-workspace-summary",
             detail_key: "help-cmd-workspace-detail",
+            command: Some("/workspace"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-theme-title",
             summary_key: "help-cmd-theme-summary",
             detail_key: "help-cmd-theme-detail",
+            command: Some("/theme"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-apiformat-title",
             summary_key: "help-cmd-apiformat-summary",
             detail_key: "help-cmd-apiformat-detail",
+            command: Some("/apiformat"),
         },
         HelpEntry {
             category: HelpCategory::Comando,
             title_key: "help-cmd-matrix-title",
             summary_key: "help-cmd-matrix-summary",
             detail_key: "help-cmd-matrix-detail",
+            command: Some("/matrix"),
         },
         // Modes
         HelpEntry {
@@ -2075,30 +2133,42 @@ pub fn help_entries() -> Vec<HelpEntry> {
             title_key: "help-mode-chat-title",
             summary_key: "help-mode-chat-summary",
             detail_key: "help-mode-chat-detail",
+            command: Some("/mode chat"),
         },
         HelpEntry {
             category: HelpCategory::Modo,
             title_key: "help-mode-ask-title",
             summary_key: "help-mode-ask-summary",
             detail_key: "help-mode-ask-detail",
+            command: Some("/mode ask"),
         },
         HelpEntry {
             category: HelpCategory::Modo,
             title_key: "help-mode-edit-title",
             summary_key: "help-mode-edit-summary",
             detail_key: "help-mode-edit-detail",
+            command: Some("/mode edit"),
         },
         HelpEntry {
             category: HelpCategory::Modo,
             title_key: "help-mode-auto-title",
             summary_key: "help-mode-auto-summary",
             detail_key: "help-mode-auto-detail",
+            command: Some("/mode auto"),
         },
         HelpEntry {
             category: HelpCategory::Modo,
             title_key: "help-mode-plan-title",
             summary_key: "help-mode-plan-summary",
             detail_key: "help-mode-plan-detail",
+            command: Some("/mode plan"),
+        },
+        HelpEntry {
+            category: HelpCategory::Modo,
+            title_key: "help-mode-yolo-title",
+            summary_key: "help-mode-yolo-summary",
+            detail_key: "help-mode-yolo-detail",
+            command: Some("/mode yolo"),
         },
         // Shortcuts
         HelpEntry {
@@ -2106,222 +2176,259 @@ pub fn help_entries() -> Vec<HelpEntry> {
             title_key: "help-key-enter-title",
             summary_key: "help-key-enter-summary",
             detail_key: "help-key-enter-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-d-title",
             summary_key: "help-key-ctrl-d-summary",
             detail_key: "help-key-ctrl-d-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-shift-enter-title",
             summary_key: "help-key-shift-enter-summary",
             detail_key: "help-key-shift-enter-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-enter-title",
             summary_key: "help-key-ctrl-enter-summary",
             detail_key: "help-key-ctrl-enter-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-shift-enter-title",
             summary_key: "help-key-ctrl-shift-enter-summary",
             detail_key: "help-key-ctrl-shift-enter-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-bang-steer-title",
             summary_key: "help-key-bang-steer-summary",
             detail_key: "help-key-bang-steer-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-bang-reminder-title",
             summary_key: "help-key-bang-reminder-summary",
             detail_key: "help-key-bang-reminder-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-esc-title",
             summary_key: "help-key-esc-summary",
             detail_key: "help-key-esc-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-c-title",
             summary_key: "help-key-ctrl-c-summary",
             detail_key: "help-key-ctrl-c-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-up-down-title",
             summary_key: "help-key-up-down-summary",
             detail_key: "help-key-up-down-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-up-down-title",
             summary_key: "help-key-ctrl-up-down-summary",
             detail_key: "help-key-ctrl-up-down-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-1-2-3-title",
             summary_key: "help-key-1-2-3-summary",
             detail_key: "help-key-1-2-3-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-alt-w-title",
             summary_key: "help-key-alt-w-summary",
             detail_key: "help-key-alt-w-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-tab-title",
             summary_key: "help-key-tab-summary",
             detail_key: "help-key-tab-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-shift-tab-title",
             summary_key: "help-key-shift-tab-summary",
             detail_key: "help-key-shift-tab-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-alt-digit-title",
             summary_key: "help-key-alt-digit-summary",
             detail_key: "help-key-alt-digit-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-t-title",
             summary_key: "help-key-ctrl-t-summary",
             detail_key: "help-key-ctrl-t-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-shift-t-title",
             summary_key: "help-key-ctrl-shift-t-summary",
             detail_key: "help-key-ctrl-shift-t-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-a-title",
             summary_key: "help-key-ctrl-a-summary",
             detail_key: "help-key-ctrl-a-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-x-title",
             summary_key: "help-key-ctrl-x-summary",
             detail_key: "help-key-ctrl-x-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-z-title",
             summary_key: "help-key-ctrl-z-summary",
             detail_key: "help-key-ctrl-z-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-y-title",
             summary_key: "help-key-ctrl-y-summary",
             detail_key: "help-key-ctrl-y-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-v-title",
             summary_key: "help-key-ctrl-v-summary",
             detail_key: "help-key-ctrl-v-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-alt-v-title",
             summary_key: "help-key-alt-v-summary",
             detail_key: "help-key-alt-v-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-w-title",
             summary_key: "help-key-ctrl-w-summary",
             detail_key: "help-key-ctrl-w-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-delete-title",
             summary_key: "help-key-ctrl-delete-summary",
             detail_key: "help-key-ctrl-delete-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-arrows-title",
             summary_key: "help-key-ctrl-arrows-summary",
             detail_key: "help-key-ctrl-arrows-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-shift-arrows-title",
             summary_key: "help-key-shift-arrows-summary",
             detail_key: "help-key-shift-arrows-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-m-title",
             summary_key: "help-key-ctrl-m-summary",
             detail_key: "help-key-ctrl-m-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-k-title",
             summary_key: "help-key-ctrl-k-summary",
             detail_key: "help-key-ctrl-k-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-l-title",
             summary_key: "help-key-ctrl-l-summary",
             detail_key: "help-key-ctrl-l-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-ctrl-shift-n-title",
             summary_key: "help-key-ctrl-shift-n-summary",
             detail_key: "help-key-ctrl-shift-n-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-backslash-enter-title",
             summary_key: "help-key-backslash-enter-summary",
             detail_key: "help-key-backslash-enter-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-mouse-wheel-title",
             summary_key: "help-key-mouse-wheel-summary",
             detail_key: "help-key-mouse-wheel-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-mouse-click-title",
             summary_key: "help-key-mouse-click-summary",
             detail_key: "help-key-mouse-click-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-mouse-drag-title",
             summary_key: "help-key-mouse-drag-summary",
             detail_key: "help-key-mouse-drag-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Atajo,
             title_key: "help-key-pageup-pagedown-title",
             summary_key: "help-key-pageup-pagedown-summary",
             detail_key: "help-key-pageup-pagedown-detail",
+            command: None,
         },
         // Tools
         HelpEntry {
@@ -2329,174 +2436,203 @@ pub fn help_entries() -> Vec<HelpEntry> {
             title_key: "help-tool-read-file-title",
             summary_key: "help-tool-read-file-summary",
             detail_key: "help-tool-read-file-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-write-file-title",
             summary_key: "help-tool-write-file-summary",
             detail_key: "help-tool-write-file-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-edit-file-title",
             summary_key: "help-tool-edit-file-summary",
             detail_key: "help-tool-edit-file-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-list-dir-title",
             summary_key: "help-tool-list-dir-summary",
             detail_key: "help-tool-list-dir-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-move-file-title",
             summary_key: "help-tool-move-file-summary",
             detail_key: "help-tool-move-file-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-copy-file-title",
             summary_key: "help-tool-copy-file-summary",
             detail_key: "help-tool-copy-file-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-grep-title",
             summary_key: "help-tool-grep-summary",
             detail_key: "help-tool-grep-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-glob-title",
             summary_key: "help-tool-glob-summary",
             detail_key: "help-tool-glob-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-bash-title",
             summary_key: "help-tool-bash-summary",
             detail_key: "help-tool-bash-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-git-title",
             summary_key: "help-tool-git-summary",
             detail_key: "help-tool-git-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-web-fetch-title",
             summary_key: "help-tool-web-fetch-summary",
             detail_key: "help-tool-web-fetch-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-web-search-title",
             summary_key: "help-tool-web-search-summary",
             detail_key: "help-tool-web-search-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-sub-agent-title",
             summary_key: "help-tool-sub-agent-summary",
             detail_key: "help-tool-sub-agent-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-swarm-spawn-title",
             summary_key: "help-tool-swarm-spawn-summary",
             detail_key: "help-tool-swarm-spawn-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-swarm-message-title",
             summary_key: "help-tool-swarm-message-summary",
             detail_key: "help-tool-swarm-message-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-lsp-title",
             summary_key: "help-tool-lsp-summary",
             detail_key: "help-tool-lsp-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-ask-user-title",
             summary_key: "help-tool-ask-user-summary",
             detail_key: "help-tool-ask-user-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-oracle-call-title",
             summary_key: "help-tool-oracle-call-summary",
             detail_key: "help-tool-oracle-call-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-todo-create-title",
             summary_key: "help-tool-todo-create-summary",
             detail_key: "help-tool-todo-create-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-todo-read-title",
             summary_key: "help-tool-todo-read-summary",
             detail_key: "help-tool-todo-read-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-memory-save-title",
             summary_key: "help-tool-memory-save-summary",
             detail_key: "help-tool-memory-save-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-memory-read-title",
             summary_key: "help-tool-memory-read-summary",
             detail_key: "help-tool-memory-read-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-skill-write-title",
             summary_key: "help-tool-skill-write-summary",
             detail_key: "help-tool-skill-write-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-mcp-call-title",
             summary_key: "help-tool-mcp-call-summary",
             detail_key: "help-tool-mcp-call-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-activate-goal-title",
             summary_key: "help-tool-activate-goal-summary",
             detail_key: "help-tool-activate-goal-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-ocr-title",
             summary_key: "help-tool-ocr-summary",
             detail_key: "help-tool-ocr-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-super-shell-spawn-title",
             summary_key: "help-tool-super-shell-spawn-summary",
             detail_key: "help-tool-super-shell-spawn-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-screenshot-title",
             summary_key: "help-tool-screenshot-summary",
             detail_key: "help-tool-screenshot-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Herramienta,
             title_key: "help-tool-browser-open-title",
             summary_key: "help-tool-browser-open-summary",
             detail_key: "help-tool-browser-open-detail",
+            command: None,
         },
         // Concepts
         HelpEntry {
@@ -2504,36 +2640,42 @@ pub fn help_entries() -> Vec<HelpEntry> {
             title_key: "help-concept-goal-mode-title",
             summary_key: "help-concept-goal-mode-summary",
             detail_key: "help-concept-goal-mode-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Concepto,
             title_key: "help-concept-mode-vs-goal-title",
             summary_key: "help-concept-mode-vs-goal-summary",
             detail_key: "help-concept-mode-vs-goal-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Concepto,
             title_key: "help-concept-swarm-title",
             summary_key: "help-concept-swarm-summary",
             detail_key: "help-concept-swarm-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Concepto,
             title_key: "help-concept-compaction-title",
             summary_key: "help-concept-compaction-summary",
             detail_key: "help-concept-compaction-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Concepto,
             title_key: "help-concept-providers-routing-title",
             summary_key: "help-concept-providers-routing-summary",
             detail_key: "help-concept-providers-routing-detail",
+            command: None,
         },
         HelpEntry {
             category: HelpCategory::Concepto,
             title_key: "help-concept-projects-memory-title",
             summary_key: "help-concept-projects-memory-summary",
             detail_key: "help-concept-projects-memory-detail",
+            command: None,
         },
     ]
 }
@@ -3151,17 +3293,17 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(
-        modal.title.clone(),
+    let type_word = hints::word(&lang, hints::label::TYPE);
+    let legend = hints::Legend::new(
+        &lang,
         &[
-            ("escribe", "filtrar"),
-            ("↑↓", "mover"),
-            ("Enter", "elegir"),
-            ("Esc", "cerrar"),
+            (type_word.as_str(), hints::label::FILTER),
+            ("↑↓", hints::label::MOVE),
+            ("Enter", hints::label::CHOOSE),
+            ("Esc", hints::label::CLOSE),
         ],
-        area.width,
-        theme,
     );
+    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
 
     f.render_widget(block, area);
 
@@ -3297,7 +3439,8 @@ pub fn render_theme_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(modal.title.clone(), &hints::LIST_HINTS, area.width, theme);
+    let legend = hints::list_hints(&lang);
+    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
     f.render_widget(block, area);
 
     let inner = area.inner(ratatui::layout::Margin {
@@ -3398,11 +3541,20 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         let entry = &modal.all[idx];
         let title = resolve(entry.title_key);
         let body = resolve(entry.detail_key);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(format!(" {} ", title))
-            .border_style(Style::default().fg(theme.primary));
+        // The sheet says what the order does; the legend says how to run it
+        // from here and how to get back to the list without running anything.
+        let legend = if crate::tui::app_help::help_entry_command(entry).is_some() {
+            hints::Legend::new(
+                &lang,
+                &[
+                    ("Ctrl+E", hints::label::HELP_RUN),
+                    ("Esc", hints::label::BACK),
+                ],
+            )
+        } else {
+            hints::Legend::new(&lang, &[("Esc", hints::label::BACK)])
+        };
+        let block = hints::picker_block(title, &legend.hints(), area.width, theme);
         let para = Paragraph::new(body)
             .block(block)
             .wrap(Wrap { trim: false })
@@ -3471,34 +3623,38 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     f.render_widget(Clear, area);
 
     // The same frame every other picker wears — and a legend that tells the
-    // truth about the row highlighted RIGHT NOW: Enter launches a command or
-    // mode, reads anything else; Tab always opens the detail.
+    // truth about the row highlighted RIGHT NOW: Enter reads the sheet of that
+    // order or of that explanation, and only a row that names an order offers
+    // to run it, with `Ctrl+E`.
     let launchable = modal
         .filtered_indices
         .get(modal.selected)
         .and_then(|&idx| modal.all.get(idx))
-        .map(|entry| crate::tui::app_help::help_entry_command(entry, &resolve).is_some())
+        .map(|entry| crate::tui::app_help::help_entry_command(entry).is_some())
         .unwrap_or(false);
     // The legend tells the truth about the row highlighted RIGHT NOW: Enter
-    // reads its ficha, Ctrl+R runs it, and only the rows that hold an order
-    // say so (Javiju, 03-12).
-    let move_label = resolve("help-hint-move");
-    let detail_label = resolve("help-hint-detail");
-    let run_label = resolve("help-hint-run");
-    let close_label = resolve("help-hint-close");
-    let legend: &[hints::Hint] = if launchable {
-        &[
-            ("↑↓", move_label.as_str()),
-            ("Enter", detail_label.as_str()),
-            ("Ctrl+R", run_label.as_str()),
-            ("Esc", close_label.as_str()),
-        ]
+    // reads its sheet, Ctrl+E runs the order it names, and only the rows that
+    // hold an order offer to run it (Javiju, 03-12). The words come from the
+    // catalogue, so both languages say the same thing.
+    let legend = if launchable {
+        hints::Legend::new(
+            &lang,
+            &[
+                ("↑↓", hints::label::HELP_MOVE),
+                ("Enter", hints::label::HELP_DETAIL),
+                ("Ctrl+E", hints::label::HELP_RUN),
+                ("Esc", hints::label::HELP_CLOSE),
+            ],
+        )
     } else {
-        &[
-            ("↑↓", move_label.as_str()),
-            ("Enter", detail_label.as_str()),
-            ("Esc", close_label.as_str()),
-        ]
+        hints::Legend::new(
+            &lang,
+            &[
+                ("↑↓", hints::label::HELP_MOVE),
+                ("Enter", hints::label::HELP_DETAIL),
+                ("Esc", hints::label::HELP_CLOSE),
+            ],
+        )
     };
     let list_height = area.height.saturating_sub(2) as usize;
     let len = rows.len();
@@ -3522,7 +3678,7 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         );
     }
     let list = List::new(shown)
-        .block(hints::picker_block(title, legend, area.width, theme))
+        .block(hints::picker_block(title, &legend.hints(), area.width, theme))
         .highlight_style(Style::default().bg(theme.primary).fg(theme.bg));
     f.render_stateful_widget(list, area, &mut state);
     // `m.scroll` is now the offset that was drawn: a click maps "screen row +
@@ -3667,32 +3823,46 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         .get(modal.selected)
         .and_then(|idx| modal.entries.get(*idx))
         .map(|entry| entry.source);
-    let picker_hints: Vec<hints::Hint> = match selected_source {
-        Some(ProviderPickerSource::Custom) => {
-            vec![("Enter", "configurar"), ("↑↓", "mover"), ("Esc", "cerrar")]
-        }
-        Some(ProviderPickerSource::ServerAddable) => vec![
-            ("Enter", "añadir"),
-            ("Ctrl+K", "clave"),
-            ("↑↓", "mover"),
-            ("Esc", "cerrar"),
-        ],
+    let legend = match selected_source {
+        Some(ProviderPickerSource::Custom) => hints::Legend::new(
+            &lang,
+            &[
+                ("Enter", hints::label::CONFIGURE),
+                ("↑↓", hints::label::MOVE),
+                ("Esc", hints::label::CLOSE),
+            ],
+        ),
+        Some(ProviderPickerSource::ServerAddable) => hints::Legend::new(
+            &lang,
+            &[
+                ("Enter", hints::label::ADD),
+                ("Ctrl+K", hints::label::KEY),
+                ("↑↓", hints::label::MOVE),
+                ("Esc", hints::label::CLOSE),
+            ],
+        ),
         // Borrowed by `/models` for one of its rows: there is nothing to add,
         // activate or connect here, only a name to take back.
-        Some(ProviderPickerSource::TaskRow) => vec![
-            ("Enter", "elegir"),
-            ("↑↓", "mover"),
-            ("Esc", "volver"),
-        ],
-        _ => vec![
-            ("Enter", "activar"),
-            ("Ctrl+K", "clave"),
-            ("Del", "desconectar"),
-            ("↑↓", "mover"),
-            ("Esc", "cerrar"),
-        ],
+        Some(ProviderPickerSource::TaskRow) => hints::Legend::new(
+            &lang,
+            &[
+                ("Enter", hints::label::CHOOSE),
+                ("↑↓", hints::label::MOVE),
+                ("Esc", hints::label::BACK),
+            ],
+        ),
+        _ => hints::Legend::new(
+            &lang,
+            &[
+                ("Enter", hints::label::ACTIVATE),
+                ("Ctrl+K", hints::label::KEY),
+                ("Del", hints::label::DISCONNECT),
+                ("↑↓", hints::label::MOVE),
+                ("Esc", hints::label::CLOSE),
+            ],
+        ),
     };
-    let block = hints::picker_block(modal.title.clone(), &picker_hints, area.width, theme);
+    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
 
     f.render_widget(block, area);
 
@@ -4165,30 +4335,35 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
 
     f.render_widget(Clear, area);
 
-    let renaming_hint = crate::tui::i18n::t_simple(&lang, "session-rename-hint");
-    let save_hint = crate::tui::i18n::t_simple(&lang, "session-rename-save-hint");
-    let cancel_hint = crate::tui::i18n::t_simple(&lang, "session-rename-cancel-hint");
-
     // The keys this modal answers to, most important first. Ctrl+D is the one
     // with consequences; while a title is being typed, the two keys that end
     // the edit take over.
-    let session_hints: Vec<Hint> = if modal.renaming.is_some() {
-        vec![("Enter", save_hint.as_ref()), ("Esc", cancel_hint.as_ref())]
+    let session_hints = if modal.renaming.is_some() {
+        hints::Legend::new(
+            &lang,
+            &[
+                ("Enter", "session-rename-save-hint"),
+                ("Esc", "session-rename-cancel-hint"),
+            ],
+        )
     } else {
-        vec![
-            ("Ctrl+R", renaming_hint.as_ref()),
-            ("Ctrl+D", "borrar ×2"),
-            ("↑↓", "mover"),
-            ("Enter", "abrir"),
-            ("Esc", "cerrar"),
-        ]
+        hints::Legend::new(
+            &lang,
+            &[
+                ("Ctrl+R", "session-rename-hint"),
+                ("Ctrl+D", hints::label::DELETE_TWICE),
+                ("↑↓", hints::label::MOVE),
+                ("Enter", hints::label::OPEN),
+                ("Esc", hints::label::CLOSE),
+            ],
+        )
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .title(format!(" {} ", modal.title))
         .title_bottom(hint_line(
-            &fit_hints(&session_hints, area.width.saturating_sub(2) as usize),
+            &fit_hints(&session_hints.hints(), area.width.saturating_sub(2) as usize),
             theme,
         ))
         .border_style(Style::default().fg(theme.primary));
@@ -4425,6 +4600,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
 pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(60, 50, f.area());
     app.modal_rendered_area = Some(area);
+    let lang = app.lang.clone();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::McpActionPicker(m)) => m,
@@ -4433,7 +4609,8 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(modal.title.clone(), &hints::LIST_HINTS, area.width, theme);
+    let legend = hints::list_hints(&lang);
+    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
 
     f.render_widget(block, area);
 
@@ -4506,17 +4683,17 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(
-        modal.title.clone(),
+    let type_word = hints::word(&lang, hints::label::TYPE);
+    let legend = hints::Legend::new(
+        &lang,
         &[
-            ("escribe", "filtrar"),
-            ("↑↓", "mover"),
-            ("Enter", "elegir"),
-            ("Esc", "cerrar"),
+            (type_word.as_str(), hints::label::FILTER),
+            ("↑↓", hints::label::MOVE),
+            ("Enter", hints::label::CHOOSE),
+            ("Esc", hints::label::CLOSE),
         ],
-        area.width,
-        theme,
     );
+    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
 
     f.render_widget(block, area);
 
@@ -5339,6 +5516,7 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let needed_height = 3 * rows_len as u16 + 8;
     let height_pct = ((needed_height as u32 * 100) / f.area().height.max(1) as u32)
         .clamp(40, 100) as u16;
+    let lang = app.lang.clone();
     let area = centered_rect(64, height_pct, f.area());
     app.modal_rendered_area = Some(area);
 
@@ -5349,15 +5527,19 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(
-        "Modelos por tarea",
+    let legend = hints::Legend::new(
+        &lang,
         &[
-            ("↑↓", "tarea"),
-            ("←→", "cambiar"),
-            ("Enter", "modelo"),
-            ("⌫", "limpiar"),
-            ("Esc", "salir"),
+            ("↑↓", hints::label::TASK),
+            ("←→", hints::label::CHANGE),
+            ("Enter", hints::label::MODEL),
+            ("⌫", hints::label::CLEAR),
+            ("Esc", hints::label::EXIT),
         ],
+    );
+    let block = hints::picker_block(
+        crate::tui::i18n::t_simple(&lang, "task-models-title").to_string(),
+        &legend.hints(),
         area.width,
         theme,
     );
@@ -6569,11 +6751,17 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         _ => return,
     };
 
+    // Every line here is catalogue text. The whole screen used to be Spanish
+    // literals, so an English session read «Vincular ChatGPT» and «Sin
+    // vincular.» in the middle of its own login.
+    let lang = app.lang.clone();
+    let t = |key: &str| i18n::t_simple(&lang, key).to_string();
+
     f.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" Vincular ChatGPT ")
+        .title(format!(" {} ", t("chatgpt-modal-title")))
         .border_style(Style::default().fg(theme.primary));
     f.render_widget(block, area);
 
@@ -6584,7 +6772,12 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(Span::styled(
-        format!("servidor · {}", App::resolved_server_url()),
+        i18n::t(
+            &lang,
+            "chatgpt-server-line",
+            &[("url", &App::resolved_server_url())],
+        )
+        .to_string(),
         Style::default().fg(theme.fg_dim),
     )));
     lines.push(Line::from(""));
@@ -6592,12 +6785,12 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     match &modal.link {
         ChatGptLink::Linked => {
             lines.push(Line::from(Span::styled(
-                "● Cuenta vinculada",
+                t("chatgpt-linked-badge"),
                 Style::default().fg(theme.success),
             )));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "La credencial vive en el servidor y sobrevive a los deploys.",
+                t("chatgpt-linked-detail"),
                 Style::default().fg(theme.fg_dim),
             )));
         }
@@ -6605,8 +6798,15 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             user_code,
             verification_uri,
         } => {
-            lines.push(Line::from(format!("Ve a  {verification_uri}")));
-            lines.push(Line::from("e introduce este código:"));
+            lines.push(Line::from(
+                i18n::t(
+                    &lang,
+                    "chatgpt-pending-go",
+                    &[("uri", verification_uri)],
+                )
+                .to_string(),
+            ));
+            lines.push(Line::from(t("chatgpt-pending-code-intro")));
             lines.push(Line::from(""));
             // The one thing the user actually has to read across the room.
             lines.push(Line::from(Span::styled(
@@ -6617,27 +6817,27 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             )));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Esperando a que lo apruebes… (r para refrescar)",
+                t("chatgpt-pending-waiting"),
                 Style::default().fg(theme.fg_dim),
             )));
             let assistance = match (modal.browser_opened, modal.code_copied) {
-                (true, true) => "Navegador abierto · código copiado al portapapeles.",
-                (true, false) => "Navegador abierto · pulsa c para copiar el código.",
-                (false, true) => "Código copiado · pulsa o para abrir el navegador.",
-                (false, false) => "Pulsa c para copiar y o para abrir el navegador.",
+                (true, true) => "chatgpt-assist-both",
+                (true, false) => "chatgpt-assist-browser",
+                (false, true) => "chatgpt-assist-code",
+                (false, false) => "chatgpt-assist-hint",
             };
             lines.push(Line::from(Span::styled(
-                assistance,
+                t(assistance),
                 Style::default().fg(theme.fg_dim),
             )));
             lines.push(Line::from(Span::styled(
-                "Puedes cerrar: el servidor sigue esperando.",
+                t("chatgpt-pending-can-close"),
                 Style::default().fg(theme.fg_dim),
             )));
         }
         ChatGptLink::Expired => {
             lines.push(Line::from(Span::styled(
-                "El código caducó sin aprobarse.",
+                t("chatgpt-expired"),
                 Style::default().fg(theme.warning),
             )));
         }
@@ -6648,25 +6848,23 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             )));
         }
         ChatGptLink::None => {
-            lines.push(Line::from("Sin vincular."));
+            lines.push(Line::from(t("chatgpt-unlinked")));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
-                "Es distinto de una clave de API: otro endpoint y otra factura.",
+                t("chatgpt-unlinked-detail"),
                 Style::default().fg(theme.fg_dim),
             )));
         }
     }
 
     lines.push(Line::from(""));
-    let hint = match modal.link {
-        ChatGptLink::Linked => "d desvincular · r refrescar · esc cerrar",
-        ChatGptLink::Pending { .. } => {
-            "c copiar código · o abrir navegador · r refrescar · esc cerrar"
-        }
-        _ => "⏎ vincular · r refrescar · esc cerrar",
+    let hint_key = match modal.link {
+        ChatGptLink::Linked => "chatgpt-keys-linked",
+        ChatGptLink::Pending { .. } => "chatgpt-keys-pending",
+        _ => "chatgpt-keys-unlinked",
     };
     lines.push(Line::from(Span::styled(
-        hint,
+        t(hint_key),
         Style::default().fg(theme.fg_dim),
     )));
 

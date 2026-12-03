@@ -1,5 +1,23 @@
 use super::*;
 use crate::tui::messages::line_for_cursor;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+/// Ctrl+R: an incremental search over what you have already written.
+///
+/// The composer keeps showing the match (so Enter accepts exactly what you can
+/// see) and this holds the question and the draft Ctrl+R borrowed it from. Esc
+/// puts the draft back; without it, opening the search would lose a half-written
+/// message, which is the bug Esc had.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistorySearch {
+    /// What has been typed since Ctrl+R opened it.
+    pub query: String,
+    /// Which match is on screen, counted from the newest (0 = the newest).
+    pub step: usize,
+    /// The composer as it was before the search borrowed it.
+    pub draft: String,
+    pub draft_cursor: usize,
+}
 
 /// How long two consecutive Escs still count as a double press.
 ///
@@ -170,6 +188,166 @@ impl App {
         true
     }
 
+    /// Ctrl+R: open the incremental search over this project's history.
+    ///
+    /// The newest line is on screen before a single letter is typed, like
+    /// readline does it: the point of the search is to show you what it found.
+    pub(super) fn history_search_open(&mut self) -> bool {
+        let Some(s) = self.active_session_mut() else {
+            return false;
+        };
+        if s.history_search.is_some() {
+            return false;
+        }
+        if s.input_history.is_empty() {
+            if let Some(project) = App::history_project(s) {
+                s.input_history = crate::tui::prompt_history::load(&project);
+            }
+        }
+        if s.input_history.is_empty() {
+            return false;
+        }
+        let draft = s.input.clone();
+        let cursor = s.input_cursor;
+        s.history_search = Some(HistorySearch {
+            query: String::new(),
+            step: 0,
+            draft,
+            draft_cursor: cursor,
+        });
+        self.history_search_show();
+        true
+    }
+
+    /// Put the match `step` positions back from the newest in the composer.
+    fn history_search_show(&mut self) -> bool {
+        let Some(s) = self.active_session_mut() else {
+            return false;
+        };
+        let Some(search) = s.history_search.clone() else {
+            return false;
+        };
+        let query = search.query.to_lowercase();
+        let mut seen = 0usize;
+        let mut found: Option<String> = None;
+        for line in s.input_history.iter().rev() {
+            if !query.is_empty() && !line.to_lowercase().contains(&query) {
+                continue;
+            }
+            if seen == search.step {
+                found = Some(line.clone());
+                break;
+            }
+            seen += 1;
+        }
+        let text = found.unwrap_or_default();
+        s.input = text;
+        s.input_cursor = s.input.len();
+        s.input_history_index = None;
+        self.clear_input_selection();
+        true
+    }
+
+    /// A letter typed into the search: narrow it, and show the nearest match.
+    pub(super) fn history_search_type(&mut self, ch: char) -> bool {
+        let Some(s) = self.active_session_mut() else {
+            return false;
+        };
+        let Some(search) = s.history_search.as_mut() else {
+            return false;
+        };
+        search.query.push(ch);
+        search.step = 0;
+        self.history_search_show();
+        true
+    }
+
+    /// Backspace in the search: widen it again.
+    pub(super) fn history_search_backspace(&mut self) -> bool {
+        let Some(s) = self.active_session_mut() else {
+            return false;
+        };
+        let Some(search) = s.history_search.as_mut() else {
+            return false;
+        };
+        if search.query.pop().is_none() {
+            return false;
+        }
+        search.step = 0;
+        self.history_search_show();
+        true
+    }
+
+    /// Ctrl+R again: the next older match.
+    pub(super) fn history_search_older(&mut self) -> bool {
+        let Some(s) = self.active_session_mut() else {
+            return false;
+        };
+        let Some(search) = s.history_search.as_mut() else {
+            return false;
+        };
+        search.step += 1;
+        self.history_search_show();
+        true
+    }
+
+    /// Enter: what is on screen is what the composer gets.
+    pub(super) fn history_search_accept(&mut self) -> bool {
+        let Some(s) = self.active_session_mut() else {
+            return false;
+        };
+        s.history_search.take().is_some()
+    }
+
+    /// Esc: the draft Ctrl+R borrowed comes back.
+    pub(super) fn history_search_cancel(&mut self) -> bool {
+        let Some(s) = self.active_session_mut() else {
+            return false;
+        };
+        let Some(search) = s.history_search.take() else {
+            return false;
+        };
+        s.input = search.draft;
+        s.input_cursor = search.draft_cursor.min(s.input.len());
+        true
+    }
+
+    /// The keys of the reverse search, answered before the composer sees them.
+    ///
+    /// Ctrl+R opens it; while it is open it owns the letters, Backspace, ↑
+    /// (older), Ctrl+R (older too, as in readline), Enter (accept) and Esc
+    /// (give the draft back). With a modal open it stays out of the way: in the
+    /// session picker Ctrl+R is still rename.
+    pub(super) fn handle_history_search_key(&mut self, key: KeyEvent) -> bool {
+        let open = self
+            .active_session()
+            .is_some_and(|s| s.history_search.is_some());
+        if !open {
+            if self.modal.is_some() {
+                return false;
+            }
+            if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return self.history_search_open();
+            }
+            return false;
+        }
+        match key.code {
+            KeyCode::Enter => self.history_search_accept(),
+            KeyCode::Esc => self.history_search_cancel(),
+            KeyCode::Backspace => self.history_search_backspace(),
+            KeyCode::Up => self.history_search_older(),
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.history_search_older()
+            }
+            KeyCode::Char(ch)
+                if key.modifiers == KeyModifiers::NONE || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                self.history_search_type(ch)
+            }
+            _ => false,
+        }
+    }
+
     /// Navigate to the previous sent message. Returns true if navigated.
     /// Only called when cursor is at byte 0 and move_input_cursor_vertical returned false.
     pub(super) fn history_prev(&mut self) -> bool {
@@ -177,6 +355,13 @@ impl App {
             Some(s) => s,
             None => return false,
         };
+        // First press of the run: the history on disk is this project's, and
+        // the arrows are the only thing that asks for it.
+        if s.input_history.is_empty() {
+            if let Some(project) = App::history_project(s) {
+                s.input_history = crate::tui::prompt_history::load(&project);
+            }
+        }
         if s.input_history.is_empty() {
             return false;
         }
@@ -484,6 +669,112 @@ fn history_hint_text(lang: &unic_langid::LanguageIdentifier, up: bool) -> (Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl_r() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)
+    }
+
+    fn with_history(lines: &[&str]) -> App {
+        let mut app = app_with_input("", 0, 80);
+        let session = app.active_session_mut().expect("default session");
+        session.input_history = lines.iter().map(|l| l.to_string()).collect();
+        session.input_history_index = None;
+        app
+    }
+
+    /// Ctrl+R searched nothing before: the key was taken by the session picker
+    /// (rename) and, in the composer, meant nothing at all.
+    #[test]
+    fn ctrl_r_searches_back_through_the_history() {
+        let mut app = with_history(&["arregla el lote 57", "mira el lote 60", "otra cosa"]);
+
+        assert!(app.handle_history_search_key(ctrl_r()));
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "otra cosa",
+            "the newest line is on screen before a letter is typed"
+        );
+
+        for ch in "lote 6".chars() {
+            assert!(app.handle_history_search_key(key(KeyCode::Char(ch))));
+        }
+        assert_eq!(app.active_session().unwrap().input, "mira el lote 60");
+
+        // Enter takes what is on screen and the composer is a composer again.
+        assert!(app.handle_history_search_key(key(KeyCode::Enter)));
+        assert!(app.active_session().unwrap().history_search.is_none());
+        assert_eq!(app.active_session().unwrap().input, "mira el lote 60");
+    }
+
+    #[test]
+    fn ctrl_r_again_walks_to_the_older_match() {
+        let mut app = with_history(&["primera del lote", "segunda del lote", "tercera"]);
+        assert!(app.handle_history_search_key(ctrl_r()));
+        assert!(app.handle_history_search_key(ctrl_r()));
+        assert_eq!(app.active_session().unwrap().input, "segunda del lote");
+        assert!(app.handle_history_search_key(ctrl_r()));
+        assert_eq!(app.active_session().unwrap().input, "primera del lote");
+    }
+
+    /// The search borrows the composer, so it has to give it back: Esc restores
+    /// the message that was being written, byte for byte and cursor included.
+    #[test]
+    fn escape_gives_the_half_written_message_back() {
+        let mut app = with_history(&["una vieja", "otra vieja"]);
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "a medio escribir".to_string();
+            session.input_cursor = 7;
+        }
+
+        assert!(app.handle_history_search_key(ctrl_r()));
+        assert_eq!(app.active_session().unwrap().input, "otra vieja");
+
+        assert!(app.handle_history_search_key(key(KeyCode::Esc)));
+        let session = app.active_session().unwrap();
+        assert!(session.history_search.is_none());
+        assert_eq!(session.input, "a medio escribir");
+        assert_eq!(session.input_cursor, 7);
+    }
+
+    /// In the session picker Ctrl+R still renames: the search waits for a
+    /// composer with no modal in front of it.
+    #[test]
+    fn in_the_session_picker_ctrl_r_is_not_the_search() {
+        let mut app = with_history(&["una línea"]);
+        app.modal = Some(AppModal::SessionPicker(
+            crate::tui::modals::SessionPickerModal {
+                title: String::new(),
+                subtitle: String::new(),
+                entries: Vec::new(),
+                filtered_indices: Vec::new(),
+                filter: String::new(),
+                regex_error: None,
+                selected: 0,
+                scroll: 0,
+                pending_delete: None,
+                held_elsewhere: Default::default(),
+                renaming: None,
+            },
+        ));
+
+        assert!(!app.handle_history_search_key(ctrl_r()));
+        assert!(app.active_session().unwrap().history_search.is_none());
+    }
+
+    #[test]
+    fn a_first_ctrl_r_with_nothing_to_search_takes_the_key_and_does_nothing() {
+        let mut app = with_history(&[]);
+        // A test build has no home to read from, so the history stays empty and
+        // the key is simply consumed.
+        assert!(!app.handle_history_search_key(ctrl_r()));
+        assert!(app.active_session().unwrap().history_search.is_none());
+        assert!(app.active_session().unwrap().input.is_empty());
+    }
 
     fn app_with_input(input: &str, cursor: usize, width: usize) -> App {
         let mut app = App::default();

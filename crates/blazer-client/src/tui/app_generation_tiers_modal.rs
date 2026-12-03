@@ -460,19 +460,24 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
         return;
     };
     f.render_widget(Clear, area);
-    let block = hints::picker_block(
-        i18n::t_simple(&app.lang, "generation-tiers-title").to_string(),
+    let type_word = hints::word(&app.lang, hints::label::TYPE);
+    let legend = hints::Legend::new(
+        &app.lang,
         &[
-            ("↑↓", "nivel"),
-            ("←→", "cambiar"),
+            ("↑↓", hints::label::LEVEL),
+            ("←→", hints::label::CHANGE),
             // Tab changes the column as well, and the box the «+» opens has
             // keys of its own — neither was written down (2026-12-03).
-            ("Enter/Tab", "modelo/esfuerzo"),
-            ("escribir", "otro modelo"),
-            ("+", "añadir de fal"),
-            ("⌫", "por defecto"),
-            ("Esc", "guardar"),
+            ("Enter/Tab", hints::label::MODEL_AND_EFFORT),
+            (type_word.as_str(), hints::label::ANOTHER_MODEL),
+            ("+", hints::label::ADD_FROM_FAL),
+            ("⌫", hints::label::AS_DEFAULT),
+            ("Esc", hints::label::SAVE),
         ],
+    );
+    let block = hints::picker_block(
+        i18n::t_simple(&app.lang, "generation-tiers-title").to_string(),
+        &legend.hints(),
         area.width,
         theme,
     );

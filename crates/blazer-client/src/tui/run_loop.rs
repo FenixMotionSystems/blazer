@@ -796,14 +796,6 @@ pub(super) async fn handle_modal_enter(&mut self, key: crossterm::event::KeyEven
         if self.confirm_model_picker().await {
             return true;
         }
-        if matches!(self.modal.as_ref(), Some(AppModal::Help(_))) {
-            // Enter reads the row: its ficha, every time. Running is Ctrl+R
-            // (`run_selected_help_entry`), so browsing the help cannot empty a
-            // conversation — `/clear` is the first entry of the list (Javiju,
-            // 03-12).
-            self.open_help_detail();
-            return true;
-        }
         if self.confirm_effort_picker() {
             return true;
         }
@@ -1770,10 +1762,22 @@ where
                             {
                                 continue;
                             }
+                            // The help answers Enter (read the sheet) and Ctrl+E
+                            // (run the order it describes) before the composer,
+                            // which would otherwise take Ctrl+E as its own.
+                            if app.handle_help_key(key) {
+                                continue;
+                            }
                             // The ChatGPT tab's four letters, routed here for the
                             // same reason: what the legend announces has to be
                             // answered before the composer takes the character.
                             if app.chatgpt_takes_the_key(key) {
+                                continue;
+                            }
+                            // Ctrl+R searches the project's history in the
+                            // composer, and while it is open the letters are its
+                            // query, not text for the chat behind it.
+                            if app.handle_history_search_key(key) {
                                 continue;
                             }
                             let is_copy_shortcut = is_ctrl_c_key(&key);

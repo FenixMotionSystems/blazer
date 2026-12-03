@@ -132,6 +132,24 @@ clipboard-copy-failed = Could not copy
 # ChatGPT link (app_chatgpt_modal.rs)
 # ==============================================================================
 chatgpt-title = ChatGPT
+chatgpt-modal-title = Link ChatGPT
+chatgpt-server-line = server · { $url }
+chatgpt-linked-badge = ● Account linked
+chatgpt-linked-detail = The credential lives on the server and survives deploys.
+chatgpt-pending-go = Go to  { $uri }
+chatgpt-pending-code-intro = and enter this code:
+chatgpt-pending-waiting = Waiting for you to approve it… (r to refresh)
+chatgpt-assist-both = Browser opened · code copied to the clipboard.
+chatgpt-assist-browser = Browser opened · press c to copy the code.
+chatgpt-assist-code = Code copied · press o to open the browser.
+chatgpt-assist-hint = Press c to copy and o to open the browser.
+chatgpt-pending-can-close = You can close this: the server keeps waiting.
+chatgpt-expired = The code expired without being approved.
+chatgpt-unlinked = Not linked.
+chatgpt-unlinked-detail = It is not an API key: another endpoint, another bill.
+chatgpt-keys-linked = d unlink · r refresh · esc close
+chatgpt-keys-pending = c copy code · o open browser · r refresh · esc close
+chatgpt-keys-unlinked = ⏎ link · r refresh · esc close
 chatgpt-assist-done = Browser opened and code copied.
 chatgpt-assist-no-code = Browser opened, but the code could not be copied. Press c to retry.
 chatgpt-assist-no-browser = Code copied, but the browser could not be opened. Press o to retry.
@@ -502,6 +520,7 @@ model-picker-no-matching-models = No models match the current filter.
 # Input area
 # ==============================================================================
 input-title = Message
+input-title-search = history: { $query }
 input-title-answer = Answer to the question
 input-title-reminder = Reminder
 reminder-label = Reminder
@@ -1397,7 +1416,7 @@ help-hint-detail = detail
 help-hint-run = run
 help-hint-close = close
 help-run-confirm-title = Run it?
-help-run-asks-again = { $command } cannot be undone. Ctrl+R again to run it.
+help-run-asks-again = { $command } cannot be undone. Ctrl+E again to run it.
 
 help-cmd-server-title = /server, /srv
 help-cmd-server-summary = Switch between server mode and direct mode.
@@ -1498,7 +1517,13 @@ help-cmd-deck-detail = /deck on announces this TUI's sessions to the agent host,
 
 help-cmd-help-title = /help, /h, /?
 help-cmd-help-summary = Show this help modal.
-help-cmd-help-detail = Opens the filterable help modal with all commands, modes, shortcuts, tools, and concepts.
+help-cmd-help-detail =
+    Opens the filterable help modal with every order, mode, shortcut, tool and
+    concept. Type to filter (each word is a regular expression and all of them
+    must match). Enter opens the sheet of the highlighted row: what the order
+    does, how it is written and what it touches. Enter runs nothing. To run the
+    order the sheet describes, Ctrl+E; Esc goes back to the list, and Esc again
+    closes the modal.
 
 help-cmd-rename-title = /rename, /rn
 help-cmd-rename-summary = Rename the current session (fixed, not overwritten).
@@ -1582,27 +1607,39 @@ help-cmd-matrix-summary = Replay the Matrix rain (2s).
 help-cmd-matrix-detail = Replays the startup screen's character rain for two seconds. Pure decoration: it touches neither the session nor the turn.
 
 # Modes
-help-mode-chat-title = chat
+help-mode-chat-title = /mode chat
 help-mode-chat-summary = Default mode: reads without asking, asks for the rest.
 help-mode-chat-detail = The standard mode. Reading never asks; the rest asks as the agent decides. In every mode, your /permissions rules can deny, ask for or allow specific tools and commands.
 
-help-mode-ask-title = ask
+help-mode-ask-title = /mode ask
 help-mode-ask-summary = Asks for UI confirmation on every tool use.
 help-mode-ask-detail = Every tool invocation requires explicit user approval through the UI. safest mode for exploration.
 
-help-mode-edit-title = edit
+help-mode-edit-title = /mode edit
 help-mode-edit-summary = Auto reads and edits; bash/git with UI review.
 help-mode-edit-detail = File reads and edits happen automatically. Bash and git commands still require UI review before execution.
 
-help-mode-auto-title = auto
+help-mode-auto-title = /mode auto
 help-mode-auto-summary = Bypass all permissions.
 help-mode-auto-detail = All tools execute without any approval. Use with caution — the agent can modify files and run commands freely.
 
-help-mode-plan-title = plan
+help-mode-plan-title = /mode plan
 help-mode-plan-summary = Read-only and planning mode.
 help-mode-plan-detail = The agent can only read files and plan. No modifications are allowed. Useful for analysis and architecture discussions.
 
+help-mode-yolo-title = /mode yolo
+help-mode-yolo-summary = Asks nothing: only the hard barriers and the always-ask tools still stop it.
+help-mode-yolo-detail =
+    Like /mode auto, and then some: the agent asks permission for no tool at
+    all. Only the hard barriers (what is refused outright) and the tools that
+    always ask — the ones that spend money or write skills — still stop a call.
+    Only you can put the session here: the agent cannot switch itself into this
+    mode. If in doubt, do not use it.
+
 # Shortcuts
+footer-keys-cancel = Esc cancel
+footer-keys-subagents = Shift+Tab sub-agents
+
 help-key-enter-title = Enter
 help-key-ctrl-d-title = Ctrl+D
 help-key-ctrl-d-summary = In the session picker: delete the highlighted session.
@@ -1635,8 +1672,15 @@ help-key-bang-reminder-summary = Prefix your message to send a non-interrupting 
 help-key-bang-reminder-detail = Sends the text and attached images as a visible, subdued reminder message. The agent reads it at the next safe step without interrupting its current work.
 
 help-key-esc-title = Esc
-help-key-esc-summary = Close modal/menu, cancel approval, or back out of detail.
-help-key-esc-detail = Context-dependent: closes open modals, cancels tool approvals, dismisses an open notice or menu, clears the input, or in the help modal backs out of detail view before closing. While the agent is working, cancels the current generation.
+help-key-esc-summary = Close modal/menu, cancel approval, or clean the message with two presses.
+help-key-esc-detail =
+    Context-dependent: closes open modals, cancels tool approvals, dismisses an
+    open notice or menu, cancels the Ctrl+C exit warning, or in the help modal
+    goes back from the sheet to the list before closing. While the agent is
+    working, cancels the current generation.
+    Esc never wipes what you have written. Two Escs in a row clean the message,
+    and Ctrl+Z brings it back: the clean goes on the undo stack like any other
+    delete.
 
 help-key-ctrl-c-title = Ctrl+C
 help-key-ctrl-c-summary = Quit the application (press twice).
@@ -1663,7 +1707,7 @@ help-key-tab-detail = With the command menu open, completes the highlighted comm
 
 help-key-shift-tab-title = Shift+Tab
 help-key-shift-tab-summary = Walk through the sub-agents full screen.
-help-key-shift-tab-detail = From the coordinator or the grid, opens the first sub-agent full screen. Full screen, it moves to the next one; after the last one it goes back to the grid. In pickers, it moves the selection up.
+help-key-shift-tab-detail = From the coordinator or the grid, opens the first sub-agent full screen. Full screen, it moves to the next one; after the last one it goes back to the grid. In pickers, it moves the selection up. It does not change the permission mode: that is /mode (/mode plan, /mode auto…).
 
 help-key-alt-digit-title = Alt+0 … Alt+9
 help-key-alt-digit-summary = Go to the coordinator (Alt+0) or to sub-agent number N (Alt+1 to Alt+9).
@@ -2058,6 +2102,7 @@ cmddesc-todo = The project's todo lists: see, release and delete them
 help-cmd-todo-title = /todo, /todos
 help-cmd-todo-summary = The project's todo lists.
 help-cmd-todo-detail = Each list has its id (L1, L2…) and is free or hooked to one session. `/todo` shows them and who holds each. `/todo release` lets go of this session's list and `/todo release L3` of any list, e.g. one a hung session still holds; the list stays, free for another session. `/todo delete L3` removes it for good. When Blazer starts every list is free, but each session gets its own back.
+todo-strip-title = " Todos { $done }/{ $total } "
 todo-cmd-none = This project has no todo lists.
 todo-cmd-holder-this = this session
 todo-cmd-holder-other = session { $session }
@@ -2233,6 +2278,33 @@ picker-hint-filter = to filter
 picker-hint-move = move
 picker-hint-choose = choose
 picker-hint-close = close
+picker-hint-open = open
+picker-hint-back = back
+picker-hint-launch = launch
+picker-hint-sheet = sheet
+picker-hint-save = save
+picker-hint-cancel = cancel
+picker-hint-configure = configure
+picker-hint-add = add
+picker-hint-key = key
+picker-hint-disconnect = disconnect
+picker-hint-activate = activate
+picker-hint-delete-twice = delete ×2
+picker-hint-mark = mark
+picker-hint-approve = approve
+picker-hint-reject = reject
+picker-hint-exit = exit
+picker-hint-clear = clear
+picker-hint-level = level
+picker-hint-change = change
+picker-hint-task = task
+picker-hint-model = model
+picker-hint-model-and-effort = model/effort
+picker-hint-another-model = another model
+picker-hint-add-from-fal = add from fal
+picker-hint-as-default = as default
+picker-hint-space = Space
+task-models-title = Models per task
 # The title of a picker's filter box.
 picker-filter = Filter
 picker-filter-regex = Filter (regex)
