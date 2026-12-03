@@ -189,6 +189,62 @@ impl App {
         true
     }
 
+    /// ↑ once every modal selector and every composer popup has declined the
+    /// key.
+    ///
+    /// A modal that answers no arrows of its own — the tool output, the status
+    /// screen, the ChatGPT tab, an image — still owns the keyboard while it is
+    /// open: the arrows scroll its body. They used to fall through to the
+    /// composer behind it, moving its cursor and walking its history while the
+    /// person was reading (03-12).
+    pub(super) fn arrow_up_fallback(&mut self, kind: crossterm::event::KeyEventKind) {
+        if self.modal.is_some() {
+            self.scroll_up_by(1);
+            return;
+        }
+        let held = self.arrow_up_is_held(kind);
+        if self.move_input_cursor_vertical(-1) {
+            return;
+        }
+        let at_start = self
+            .active_session()
+            .map_or(false, |s| s.input_cursor == 0);
+        let has_draft = self
+            .active_session()
+            .map_or(false, |s| !s.input.trim().is_empty());
+        if at_start && has_draft && held {
+            self.hint_history_is_held(true);
+        } else if at_start {
+            self.history_prev();
+        }
+    }
+
+    /// ↓ once every modal selector and every composer popup has declined the
+    /// key. Mirror of [`App::arrow_up_fallback`], modal rule included.
+    pub(super) fn arrow_down_fallback(&mut self, kind: crossterm::event::KeyEventKind) {
+        if self.modal.is_some() {
+            self.scroll_down_by(1);
+            return;
+        }
+        let held = self.arrow_down_is_held(kind);
+        if self.move_input_cursor_vertical(1) {
+            return;
+        }
+        let (at_end, can_advance) = self.active_session().map_or((false, false), |s| {
+            (
+                s.input_cursor == s.input.len(),
+                s.input_history_index.is_some(),
+            )
+        });
+        if at_end {
+            if held && can_advance {
+                self.hint_history_is_held(false);
+            } else {
+                self.history_next();
+            }
+        }
+    }
+
     /// Whether this Up came from holding the key rather than pressing it.
     ///
     /// Two signals, because neither is enough alone. Kitty's keyboard protocol
@@ -371,6 +427,41 @@ mod tests {
         session.input_cursor = cursor;
         session.input_available_width = width;
         app
+    }
+
+    /// 03-12: with the tool, status, ChatGPT or image modal open, ↑/↓ moved
+    /// the composer's cursor and walked its history behind the screen the
+    /// person was reading. A modal that takes no arrows still owns the
+    /// keyboard: the arrows scroll its body.
+    #[test]
+    fn arrows_with_a_modal_open_scroll_the_modal_and_leave_the_composer_alone() {
+        let mut app = app_with_input("mensaje", 7, 80);
+        {
+            let s = app.active_session_mut().unwrap();
+            s.input_history = vec!["anterior".to_string()];
+            s.input_history_index = None;
+        }
+        app.modal = Some(AppModal::ImagePreview("/tmp/x.png".to_string()));
+        app.modal_scroll = 10;
+
+        app.arrow_up_fallback(crossterm::event::KeyEventKind::Press);
+        assert_eq!(app.modal_scroll, 9, "↑ scrolls the modal body");
+        assert_eq!(app.active_session().unwrap().input, "mensaje");
+        assert_eq!(app.active_session().unwrap().input_cursor, 7);
+        assert_eq!(
+            app.active_session().unwrap().input_history_index,
+            None,
+            "↑ must not walk the composer history from behind a modal"
+        );
+
+        app.arrow_down_fallback(crossterm::event::KeyEventKind::Press);
+        assert_eq!(app.modal_scroll, 10, "↓ scrolls it back");
+        assert_eq!(app.active_session().unwrap().input, "mensaje");
+        assert_eq!(
+            app.active_session().unwrap().input_history_index,
+            None,
+            "and ↓ neither"
+        );
     }
 
     #[test]

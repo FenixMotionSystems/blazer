@@ -3169,21 +3169,7 @@ where
                                             };
                                         }
                                     } else {
-                                        let held = app.arrow_up_is_held(key.kind);
-                                        if app.move_input_cursor_vertical(-1) {
-                                            continue;
-                                        }
-                                        let at_start = app
-                                            .active_session()
-                                            .map_or(false, |s| s.input_cursor == 0);
-                                        let has_draft = app
-                                            .active_session()
-                                            .map_or(false, |s| !s.input.trim().is_empty());
-                                        if at_start && has_draft && held {
-                                            app.hint_history_is_held(true);
-                                        } else if at_start {
-                                            app.history_prev();
-                                        }
+                                        app.arrow_up_fallback(key.kind);
                                     }
                                 }
                                 (KeyCode::PageUp, _) => {
@@ -3261,26 +3247,7 @@ where
                                             app.approval_selected = (app.approval_selected + 1) % 3;
                                         }
                                     } else {
-                                        let held = app.arrow_down_is_held(key.kind);
-                                        if app.move_input_cursor_vertical(1) {
-                                            continue;
-                                        }
-                                        let (at_end, can_advance) = app.active_session().map_or(
-                                            (false, false),
-                                            |s| {
-                                                (
-                                                    s.input_cursor == s.input.len(),
-                                                    s.input_history_index.is_some(),
-                                                )
-                                            },
-                                        );
-                                        if at_end {
-                                            if held && can_advance {
-                                                app.hint_history_is_held(false);
-                                            } else {
-                                                app.history_next();
-                                            }
-                                        }
+                                        app.arrow_down_fallback(key.kind);
                                     }
                                 }
                                 (KeyCode::PageDown, _) => {
