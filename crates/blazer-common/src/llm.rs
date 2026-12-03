@@ -4094,7 +4094,26 @@ impl LlmProvider for OpenAiCompatClient {
                     // a real provider would see unknown keys, and a strict one
                     // refuses the whole turn. The relay books this call and is
                     // the only thing that needs the parent conversation.
+                    //
+                    // The conversation is the REQUEST's, not the client's, and
+                    // it is written here — after the raw layers — so it wins:
+                    // the client that carries one was built once for one
+                    // conversation and is then handed to a child running the
+                    // same provider and model (`provider_for_runtime`). A child
+                    // arriving as its parent displaces the parent's answer: the
+                    // relay keeps one live call per conversation and cancels the
+                    // one it replaces (P18, 2026-12-03: 43 of ~450 calls empty,
+                    // nearly all sub-agents). A caller that names no
+                    // conversation keeps the client's, which is how an
+                    // auxiliary call still says which conversation it serves.
                     if blazer_relay {
+                        if let Some(own) = session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                        {
+                            body["blazer_session_id"] = serde_json::json!(own);
+                        }
                         if let Some(parent) = input
                             .session_parent
                             .as_deref()
@@ -9153,6 +9172,114 @@ mod native_tool_tests {
             body.get("id_slot").is_none(),
             "no slot was asked for, so nothing may be pinned: {body}"
         );
+    }
+
+    // ── Whose conversation a relayed call is ─────────────────────────────────
+
+    /// The relay this config points at, exactly as `relay_client_for` builds it
+    /// for a parent conversation.
+    fn relay_config_naming_parent(base_url: String) -> ProviderConfig {
+        let mut config = test_config(base_url);
+        config.blazer_relay = true;
+        config.extra_body = Some(serde_json::json!({
+            "provider_id": "local",
+            "blazer_session_id": "parent-1",
+            "blazer_call_kind": "session",
+        }));
+        config
+    }
+
+    /// A sub-agent's call names the sub-agent's own conversation, not the one
+    /// baked into the client it borrowed.
+    ///
+    /// `provider_for_runtime` hands a child that runs the same provider and
+    /// model its parent's `Arc<dyn LlmProvider>` — the same client, the same
+    /// `extra_body`, the same `blazer_session_id`. The relay keeps ONE live call
+    /// per `blazer_session_id` and cancels the one it replaces (P18, lote 4), so
+    /// every child's call displaced its parent's answer or a sibling's: 43 of
+    /// ~450 calls came back empty on 2026-12-03, nearly all of them sub-agents,
+    /// and the parent's sentence was cut mid-word when a child reported back.
+    ///
+    /// A conversation is per request by nature (see `ChatInput::session_id`), so
+    /// the request's own id wins over the client's. The parent it was launched
+    /// from still travels, for the spending book.
+    #[tokio::test]
+    async fn a_subagents_call_names_its_own_conversation_to_the_relay() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let client = OpenAiCompatClient::new(relay_config_naming_parent(base_url));
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            session_id: Some("child-7".into()),
+            session_parent: Some("parent-1".into()),
+            ..Default::default()
+        };
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(
+            body["blazer_session_id"], "child-7",
+            "the child must arrive as its own conversation, or the relay cancels \
+             its parent's answer: {body}"
+        );
+        assert_eq!(
+            body["blazer_session_parent"], "parent-1",
+            "the child's spend is still booked under the conversation that \
+             launched it: {body}"
+        );
+        assert_eq!(
+            body["provider_id"], "local",
+            "the rest of the client's identity still travels: {body}"
+        );
+    }
+
+    /// The other half: a call that names no conversation of its own — a title,
+    /// a recap, anything one-shot — still says which conversation it serves,
+    /// because that is all the client has and the slot's cache is worth it.
+    #[tokio::test]
+    async fn a_relayed_call_that_names_no_conversation_keeps_the_clients() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let client = OpenAiCompatClient::new(relay_config_naming_parent(base_url));
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        assert_eq!(
+            body["blazer_session_id"], "parent-1",
+            "a request that names nothing keeps the client's conversation: {body}"
+        );
+        assert!(
+            body.get("blazer_session_parent").is_none(),
+            "a top-level call has no parent to name: {body}"
+        );
+    }
+
+    /// Nothing about Blazer's own fields reaches a real provider: they are the
+    /// relay's, and a strict endpoint refuses unknown keys.
+    #[tokio::test]
+    async fn a_direct_call_names_no_conversation_to_anyone() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            session_id: Some("child-7".into()),
+            session_parent: Some("parent-1".into()),
+            ..Default::default()
+        };
+        let _ = collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        let body = captured_body(server).await;
+        for key in ["blazer_session_id", "blazer_session_parent"] {
+            assert!(
+                body.get(key).is_none(),
+                "Blazer's own fields go to a relay and nowhere else ({key}): {body}"
+            );
+        }
     }
 }
 

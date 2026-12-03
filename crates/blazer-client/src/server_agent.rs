@@ -363,6 +363,12 @@ pub(crate) fn relay_client(
 ///
 /// The session id is Blazer's own field: the server reads it and never forwards
 /// it to the provider.
+///
+/// It is a fallback, not the last word: a request that names its own
+/// conversation (`ChatInput::session_id`, which every agent turn sets) wins over
+/// this one. That is what lets one client serve a parent and its sub-agents
+/// without the children arriving as the parent — see the body builder in
+/// `blazer_common::llm`.
 pub(crate) fn relay_client_for(
     server_url: &str,
     token: Option<&str>,

@@ -14343,3 +14343,266 @@ mod spawn_model_tests {
         assert!(answer.contains("máximo"), "{answer}");
     }
 }
+
+/// Whose conversation a sub-agent's call is, at the level where the child is
+/// built and run.
+///
+/// The byte-level contract of the body lives with the client
+/// (`llm::native_tool_tests::a_subagents_call_names_its_own_conversation_to_the_relay`);
+/// here the point is the shape the agent hands over: the child's own session
+/// id, and the conversation that launched it as the parent.
+#[cfg(test)]
+mod subagent_relay_identity_tests {
+    use super::*;
+    use blazer_common::llm::ProviderConfig;
+
+    const PARENT: &str = "tui-parent";
+    const MODEL: &str = "inkling";
+
+    /// What `relay_client_for` builds for the TUI's conversation: the relay,
+    /// the provider it routes to, and the conversation it names.
+    fn relay_config(base_url: String, extra: serde_json::Value) -> ProviderConfig {
+        ProviderConfig {
+            base_url,
+            model_name: Some(MODEL.into()),
+            blazer_relay: true,
+            extra_body: Some(extra),
+            ..ProviderConfig::default()
+        }
+    }
+
+    /// A stand-in for the relay: it keeps the body of every POST and answers
+    /// one plain answer, which is all a turn needs to finish.
+    async fn relay_socket() -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        let read = socket.read(&mut chunk).await.unwrap_or(0);
+                        if read == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                        let Some(head_end) =
+                            buffer.windows(4).position(|window| window == b"\r\n\r\n")
+                        else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if buffer.len() < head_end + 4 + length {
+                            continue;
+                        }
+                        let body = String::from_utf8_lossy(
+                            &buffer[head_end + 4..head_end + 4 + length],
+                        )
+                        .to_string();
+                        let reply = if head.starts_with("POST") {
+                            seen.lock()
+                                .unwrap()
+                                .push(serde_json::from_str(&body).unwrap_or_default());
+                            let answer = concat!(
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hecho\"}}]}\n\n",
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                                "data: [DONE]\n\n"
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                                answer.len()
+                            )
+                        } else {
+                            // The provider probes `/props` for llama.cpp's
+                            // reasoning caps; a 404 ends that question.
+                            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                                .to_string()
+                        };
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        let _ = socket.flush().await;
+                        let _ = socket.shutdown().await;
+                        return;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), bodies)
+    }
+
+    fn runtime(provider_id: &str, model: &str) -> crate::ResolvedAgentRuntime {
+        crate::ResolvedAgentRuntime {
+            provider_id: provider_id.into(),
+            model: model.into(),
+            generation: GenerationConfig::default(),
+            system_prompt: String::new(),
+            max_iterations: 10,
+            permission_mode: PermissionMode::BypassPermissions,
+            tools_blocked: Vec::new(),
+            tool_mode: blazer_common::llm::ToolMode::Text,
+            context_window_tokens: 200_000,
+            output_reserve_tokens: 8_192,
+            provenance: Default::default(),
+        }
+    }
+
+    /// A parent agent as the TUI's turn builds it: its own conversation named
+    /// in the client's body.
+    fn parent_agent(
+        provider: Arc<dyn LlmProvider>,
+        store: &std::path::Path,
+    ) -> (Agent, tokio::task::JoinHandle<()>) {
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(store.to_path_buf())
+            .session_id(PARENT.into())
+            .provider_id("local".into())
+            .model_name(MODEL.into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("the parent agent builds");
+        let events = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        (agent, events)
+    }
+
+    /// The child `handle_subagent_call` builds: its own session id, the
+    /// conversation that launched it, and the provider it was handed.
+    fn child_agent(
+        provider: Arc<dyn LlmProvider>,
+        store: &std::path::Path,
+        session: &str,
+    ) -> (Agent, tokio::task::JoinHandle<()>) {
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(store.to_path_buf())
+            .session_id(session.into())
+            .provider_id("local".into())
+            .model_name(MODEL.into())
+            .is_subagent(true)
+            .coordinator_session_id(PARENT.into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("the child agent builds");
+        let events = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        (agent, events)
+    }
+
+    /// The child that runs the parent's own provider and model gets the
+    /// parent's client — the very `Arc` — and still arrives at the relay as its
+    /// own conversation.
+    ///
+    /// Both halves matter. The shared client is why the bug existed: the
+    /// conversation id was baked into it. If a future change stopped sharing
+    /// the client, the body assertion below would still hold, but this one
+    /// would say the sharing went away.
+    #[tokio::test]
+    async fn a_child_with_the_parents_provider_and_model_is_its_own_conversation() {
+        let (base_url, bodies) = relay_socket().await;
+        let store = tempfile::TempDir::new().unwrap();
+        let parent_provider: Arc<dyn LlmProvider> = Arc::new(
+            blazer_common::llm::OpenAiCompatClient::new(relay_config(
+                base_url,
+                serde_json::json!({
+                    "provider_id": "local",
+                    "blazer_session_id": PARENT,
+                    "blazer_call_kind": "session",
+                }),
+            )),
+        );
+        let (parent, _parent_events) = parent_agent(Arc::clone(&parent_provider), store.path());
+
+        let (child_provider, child_config) = parent
+            .provider_for_runtime(&runtime("local", MODEL))
+            .expect("the child resolves");
+        assert!(
+            Arc::ptr_eq(&child_provider, &parent_provider),
+            "same provider and model means the same client, shared"
+        );
+        assert!(child_config.is_none(), "and no config of its own");
+
+        let (mut child, _child_events) =
+            child_agent(child_provider, store.path(), "child-1");
+        child
+            .run_with_images("hola".into(), vec![])
+            .await
+            .expect("the child's turn completes");
+
+        let seen = bodies.lock().unwrap();
+        let body = seen.last().expect("the child called the relay");
+        // Only the two Blazer fields: the body carries the whole system prompt.
+        assert_eq!(
+            body.get("blazer_session_id").and_then(|id| id.as_str()),
+            Some("child-1"),
+            "the child must not arrive as its parent: the relay cancels the \
+             conversation it replaces, so the parent's answer would be the one \
+             cut"
+        );
+        assert_eq!(
+            body.get("blazer_session_parent").and_then(|id| id.as_str()),
+            Some(PARENT),
+            "the child's spend still belongs to the conversation that launched it"
+        );
+    }
+
+    /// The other branch of `provider_for_runtime`: a child pinned to another
+    /// provider gets a client of its own out of the catalog, and that client
+    /// names no conversation at all (`server_agent::child_catalog` builds it
+    /// with `relay_client`). Before the identity travelled with the request,
+    /// such a child reached the relay anonymous: no slot affinity, and no line
+    /// in the spending book.
+    #[tokio::test]
+    async fn a_child_with_another_provider_still_names_its_own_conversation() {
+        let (base_url, bodies) = relay_socket().await;
+        let store = tempfile::TempDir::new().unwrap();
+        let catalog_provider: Arc<dyn LlmProvider> = Arc::new(
+            blazer_common::llm::OpenAiCompatClient::new(relay_config(
+                base_url,
+                serde_json::json!({ "provider_id": "deepseek" }),
+            )),
+        );
+        let (mut child, _child_events) =
+            child_agent(catalog_provider, store.path(), "child-2");
+        child
+            .run_with_images("hola".into(), vec![])
+            .await
+            .expect("the child's turn completes");
+
+        let seen = bodies.lock().unwrap();
+        let body = seen.last().expect("the child called the relay");
+        assert_eq!(
+            body.get("blazer_session_id").and_then(|id| id.as_str()),
+            Some("child-2"),
+            "a catalog client names no conversation, so the request has to"
+        );
+        assert_eq!(
+            body.get("blazer_session_parent").and_then(|id| id.as_str()),
+            Some(PARENT),
+            "and it still says which conversation launched it"
+        );
+        assert_eq!(
+            body.get("provider_id").and_then(|id| id.as_str()),
+            Some("deepseek"),
+            "the client still routes to its own provider"
+        );
+    }
+}

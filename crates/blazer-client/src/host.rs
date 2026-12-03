@@ -8915,6 +8915,50 @@ mod tests {
         );
     }
 
+    /// The headless host's calls name their conversation too, even though its
+    /// relay client is built without one (`relay_client`, not
+    /// `relay_client_for`).
+    ///
+    /// It matters twice: without an id the relay cannot keep the run in the
+    /// llama-server slot that holds its cache, and it cannot book the call at
+    /// all (`booked_stream` writes a line only when a conversation is named) —
+    /// while the agent itself does not book it either, because in server mode it
+    /// is `billed_by_relay`. A top-level agent has no parent to name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_agent_names_its_own_conversation_to_the_relay() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let relay = FakeRelay::start("token-de-la-tui", SERVER_STATE_TEXT, |_| "hecho".into());
+        write_server_connection(dir.path(), &relay);
+        store_server_token("token-de-la-tui");
+
+        let host = host_with(dir.path());
+        let (name, _, _) = host
+            .start(server_spec(dir.path(), "di algo"))
+            .expect("the server-mode agent starts");
+        host.wait_stop(&[name], Some(Duration::from_secs(20)))
+            .await
+            .expect("the agent must stop");
+
+        let calls = relay.chat_calls();
+        let first = calls.first().expect("the agent called the relay");
+        let session = first
+            .body
+            .get("blazer_session_id")
+            .and_then(|id| id.as_str())
+            .unwrap_or_default();
+        assert!(
+            !session.trim().is_empty(),
+            "a relayed call with no conversation is a call nobody books: {}",
+            first.body
+        );
+        assert!(
+            first.body.get("blazer_session_parent").is_none(),
+            "a top-level agent has no parent to name: {}",
+            first.body
+        );
+    }
+
     /// Decided on 30-11: «Agentes del MCP: no en la web. Locales, efímeros, con el
     /// control remoto apagado». The remote control is a TUI channel — one
     /// owner socket that announces a session to the server, which then lists
