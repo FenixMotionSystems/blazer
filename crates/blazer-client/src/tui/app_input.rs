@@ -1,5 +1,4 @@
 use super::*;
-use crate::tr;
 use crate::tui::messages::line_for_cursor;
 
 impl App {
@@ -255,28 +254,20 @@ impl App {
         true
     }
 
-    /// The next `limit` queued commands, already shortened for the queue rows.
+    /// The next `limit` queued commands of the session in front, already
+    /// shortened for the queue rows. Nothing of another session's can be here:
+    /// its queue is its own.
     pub(super) fn queued_command_previews(&self, limit: usize) -> Vec<String> {
-        let mut previews: Vec<String> = self
-            .command_queue
+        self.command_queue()
             .peek_up_to(limit)
             .iter()
             .map(queued_command_summary)
-            .collect();
-        // Saying why the next one has not gone yet, rather than looking stuck:
-        // the queue is shared by the app and this entry belongs to another panel.
-        if let (Some(first), Some(origin)) = (previews.first_mut(), self.command_queue.peek_origin())
-        {
-            if Some(&origin) != self.active_session_id.as_ref() {
-                *first = format!("{first} · {}", tr!(self, "queue-waiting-elsewhere"));
-            }
-        }
-        previews
+            .collect()
     }
 
     pub(super) fn queue_next_command_into_input(&mut self) -> bool {
         // Nothing to rotate in: leave the box exactly as the person left it.
-        let Some(next) = self.command_queue.pop() else {
+        let Some(next) = self.command_queue().pop() else {
             return false;
         };
 
@@ -291,14 +282,14 @@ impl App {
             None => (String::new(), Vec::new()),
         };
         if !draft_text.is_empty() || !draft_images.is_empty() {
-            // The draft was being written in this panel, so it belongs to it.
-            self.command_queue.push_from(
+            // The draft was being written in this panel, so it belongs to it —
+            // and the queue being rotated is this panel's own.
+            self.command_queue().push(
                 QueuedCommand::UserTurn {
                     text: draft_text,
                     images: draft_images,
                 },
                 CommandPriority::Normal,
-                self.active_session_id.as_deref(),
             );
         }
 

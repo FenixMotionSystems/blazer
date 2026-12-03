@@ -132,7 +132,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
         }
     }
 
-    let has_queue = !app.command_queue.is_empty();
+    let has_queue = !app.command_queue().is_empty();
 
     // Up to three messages, one per row, as long as the box keeps a row for
     // the input itself. With no room, the first message alone is shown.
@@ -718,11 +718,11 @@ mod input_render_tests {
         use blazer_core::command_queue::{CommandPriority, QueuedCommand};
 
         let mut app = App::default();
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("primera".into()),
             CommandPriority::Normal,
         );
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserTurn {
                 text: "segunda".into(),
                 images: vec![
@@ -732,7 +732,7 @@ mod input_render_tests {
             },
             CommandPriority::Normal,
         );
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("tercera".into()),
             CommandPriority::Normal,
         );
@@ -763,7 +763,7 @@ mod input_render_tests {
 
         let mut app = App::default();
         for message in ["primera", "segunda", "tercera"] {
-            app.command_queue.push(
+            app.command_queue().push(
                 QueuedCommand::UserMessage(message.into()),
                 CommandPriority::Normal,
             );

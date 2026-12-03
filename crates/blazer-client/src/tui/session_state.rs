@@ -7,6 +7,8 @@ use blazer_common::ChatMessage;
 use blazer_core::protocol::HostMessage;
 
 use super::models::{PendingApproval, PendingUserQuestion, StreamingResponse, ToolStub};
+use blazer_core::command_queue::CommandQueue;
+use blazer_core::tools::SuperShellState;
 
 /// All state that belongs to one running (or paused) agent session in the TUI.
 pub struct TuiSessionState {
@@ -104,6 +106,12 @@ pub struct TuiSessionState {
     /// the agent takes it at the next pause between calls and reports each
     /// delivery by id, which is when the TUI paints it in the chat.
     pub injection_box: std::sync::Arc<blazer_core::injection_box::InjectionBox>,
+    /// The orders and messages waiting for THIS session's agent, in delivery
+    /// order. The queue is the session's, not the app's: a message left while
+    /// one agent works is that agent's, and it must not show up in another
+    /// panel's composer nor be handed to another agent ("si dejo encolado algo,
+    /// se viene conmigo", 03-12).
+    pub command_queue: CommandQueue,
     pub is_agent_running: bool,
     pub suppress_next_empty_stream_warning: bool,
 
@@ -149,6 +157,18 @@ pub struct TuiSessionState {
     /// one: the words travel here instead, and go in on the runtime channel
     /// before that turn's first call.
     pub pending_runtime_notes: Vec<String>,
+    /// The last SuperShell state each shell was TOLD to this session's agent,
+    /// per shell id: down its live channel while it ran, or in
+    /// `pending_runtime_notes` for its next turn. The blocker detector fires
+    /// again for as long as a prompt does not change, so the state is what says
+    /// whether there is anything new to say (03-12).
+    pub shell_states_told: HashMap<String, SuperShellState>,
+    /// The last SuperShell state each shell was SHOWN to the person in this
+    /// session's transcript, per shell id. Kept apart from `shell_states_told`:
+    /// a notice the running agent already got on its channel is not painted in
+    /// the conversation, and the person still has to see it once when the turn
+    /// ends with the shell waiting.
+    pub shell_states_shown: HashMap<String, SuperShellState>,
     /// Authoritative lifecycle projection for swarm UI labels.
     pub swarm_lifecycle: Option<blazer_core::AgentLifecycleStatus>,
     pub swarm_lifecycle_reason: Option<String>,
@@ -206,6 +226,7 @@ impl TuiSessionState {
             session_approved: HashSet::new(),
             pending_images: vec![],
             injection_box: std::sync::Arc::new(blazer_core::injection_box::InjectionBox::default()),
+            command_queue: CommandQueue::new(),
             is_agent_running: false,
             suppress_next_empty_stream_warning: false,
             is_subagent: false,
@@ -222,6 +243,8 @@ impl TuiSessionState {
             sub_agent_turn_active: false,
             mailbox_wake_pending: false,
             pending_runtime_notes: Vec::new(),
+            shell_states_told: HashMap::new(),
+            shell_states_shown: HashMap::new(),
             swarm_lifecycle: None,
             swarm_lifecycle_reason: None,
         }

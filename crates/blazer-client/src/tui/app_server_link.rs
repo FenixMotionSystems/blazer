@@ -121,10 +121,9 @@ impl App {
         images: Vec<blazer_common::llm::ImageAttachment>,
         retry_in: std::time::Duration,
     ) {
-        self.command_queue.push_from(
+        self.command_queue().push(
             QueuedCommand::UserTurn { text, images },
             CommandPriority::Normal,
-            self.active_session_id.as_deref(),
         );
         if self.server_hold_announced {
             return;
@@ -203,8 +202,8 @@ mod tests {
 
         app.hold_turn_for_server_restart("hola".into(), Vec::new(), Duration::from_secs(2));
 
-        assert_eq!(app.command_queue.len(), 1, "the message is not lost");
-        match app.command_queue.peek() {
+        assert_eq!(app.command_queue().len(), 1, "the message is not lost");
+        match app.command_queue().peek() {
             Some(QueuedCommand::UserTurn { text, .. }) => assert_eq!(text, "hola"),
             other => panic!("a typed message waits as a turn: {other:?}"),
         }
@@ -228,7 +227,7 @@ mod tests {
         for text in ["uno", "dos", "tres"] {
             app.hold_turn_for_server_restart(text.into(), Vec::new(), Duration::from_secs(2));
         }
-        assert_eq!(app.command_queue.len(), 3);
+        assert_eq!(app.command_queue().len(), 3);
         let notices = transcript(&app).matches("próximo intento").count();
         assert_eq!(notices, 1, "{}", transcript(&app));
     }
@@ -247,8 +246,8 @@ mod tests {
 
         app.process_next_queued_command().await;
 
-        assert_eq!(app.command_queue.len(), 2, "nothing was popped");
-        match app.command_queue.peek() {
+        assert_eq!(app.command_queue().len(), 2, "nothing was popped");
+        match app.command_queue().peek() {
             Some(QueuedCommand::UserTurn { text, .. }) => {
                 assert_eq!(text, "uno", "the first one is still first")
             }

@@ -188,7 +188,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     let text_lines = input_visual_lines(&session_input, session_cursor, available_input_width)
         .min(4)
         .max(1) as u16;
-    let queue_extra: u16 = if app.command_queue.is_empty() { 0 } else { 1 };
+    let queue_extra: u16 = if app.command_queue().is_empty() { 0 } else { 1 };
     let input_height = text_lines + 2 + queue_extra; // +2 for top/bottom border; images shown as floating modal
 
     // Session tabs strip removed (cluttered the header). Switch sessions via the

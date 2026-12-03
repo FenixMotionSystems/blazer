@@ -320,7 +320,7 @@ impl App {
                 // Queueing `/compact` from here is the safety net for callers
                 // that bypass `execute_or_queue_command`; its real handler is
                 // the async one.
-                self.command_queue.push(
+                self.command_queue().push(
                     QueuedCommand::SlashCommand(cmd.to_string()),
                     CommandPriority::High,
                 );
@@ -328,7 +328,7 @@ impl App {
             CommandHandler::Async(_) => {
                 // Reached only when something calls the sync dispatcher
                 // directly. Queue it so the async dispatcher runs it.
-                self.command_queue.push(
+                self.command_queue().push(
                     QueuedCommand::SlashCommand(cmd.to_string()),
                     CommandPriority::Normal,
                 );
@@ -1566,7 +1566,7 @@ impl App {
                     } else {
                         CommandPriority::High
                     };
-                    self.command_queue
+                    self.command_queue()
                         .push(QueuedCommand::UserMessage(message), priority);
                 }
                 // The parser's own hint is not shown: like `/goal`, the
@@ -1598,7 +1598,7 @@ impl App {
                     } else {
                         CommandPriority::High
                     };
-                    self.command_queue
+                    self.command_queue()
                         .push(QueuedCommand::UserMessage(message), priority);
                 }
                 Err(_) => {
@@ -2330,7 +2330,7 @@ mod family_dispatch_tests {
         app.execute_or_queue_command("/session compact".to_string());
         assert!(
             matches!(
-                app.command_queue.peek(),
+                app.command_queue().peek(),
                 Some(QueuedCommand::SlashCommand(cmd)) if cmd == "/compact"
             ),
             "the queue holds the row spelling"

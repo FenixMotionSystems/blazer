@@ -35,7 +35,10 @@ impl App {
             session.input_history.push(text.clone());
         }
         session.input_history_index = None;
-        self.command_queue.push(
+        // The session's own queue: the reminder is the one that was just put in
+        // this session's box, so it waits — and is shown, recalled or withdrawn
+        // — in this session and nowhere else (03-12).
+        self.command_queue().push(
             QueuedCommand::Reminder { id, text, images },
             CommandPriority::Normal,
         );
@@ -46,10 +49,10 @@ impl App {
     /// Test-only: nothing empties the queue wholesale in the product.
     #[cfg(test)]
     pub(super) fn clear_command_queue(&mut self) {
-        for id in self.command_queue.reminder_ids() {
+        for id in self.command_queue().reminder_ids() {
             self.withdraw_reminder(&id);
         }
-        self.command_queue.clear();
+        self.command_queue().clear();
     }
 
     /// Bring every message the person queued back to the composer, in the
@@ -65,7 +68,7 @@ impl App {
         let mut texts = Vec::new();
         let mut images = Vec::new();
         let mut recovered = 0;
-        for command in self.command_queue.take_user_messages() {
+        for command in self.command_queue().take_user_messages() {
             match command {
                 QueuedCommand::UserTurn { text, images: pasted } => {
                     texts.push(text);
@@ -119,20 +122,12 @@ impl App {
     }
 
     /// Take a reminder out of the box it waits in, so the agent cannot read it.
-    /// The box is the panel's and the queue the app's: it may not be the panel
-    /// in focus.
+    /// The queue and the box are the session's own, so the box is the one in
+    /// front: a reminder recalled here is never left behind in another panel.
     pub(super) fn withdraw_reminder(&self, id: &str) {
-        for session in self.sessions.values() {
+        if let Some(session) = self.active_session() {
             session.injection_box.remove(id);
         }
-    }
-
-    /// The panel whose box holds this reminder, when it is not the one in
-    /// focus.
-    pub(super) fn reminder_waits_in_another_panel(&self, id: &str) -> bool {
-        self.sessions.iter().any(|(key, session)| {
-            Some(key) != self.active_session_id.as_ref() && session.injection_box.contains(id)
-        })
     }
 
     /// The chips a message's pictures travel with, the same shape a turn's
@@ -436,7 +431,7 @@ mod reminder_dispatch_tests {
         });
         assert!(app.send_active_reminder("Mira esta captura".into()));
 
-        let id = match app.command_queue.peek() {
+        let id = match app.command_queue().peek() {
             Some(blazer_core::command_queue::QueuedCommand::Reminder { id, .. }) => id,
             other => panic!("expected a queued reminder: {other:?}"),
         };
@@ -446,7 +441,7 @@ mod reminder_dispatch_tests {
             AgentMessage::UserMessageDelivered { id: Some(id) },
         );
 
-        assert!(app.command_queue.is_empty(), "it left the queue");
+        assert!(app.command_queue().is_empty(), "it left the queue");
         let message = app
             .active_session()
             .unwrap()
@@ -474,13 +469,13 @@ mod reminder_dispatch_tests {
             session.injection_box.is_empty(),
             "recalled is not delivered"
         );
-        assert!(app.command_queue.is_empty());
+        assert!(app.command_queue().is_empty());
     }
 
     /// Queue labels in delivery order. Draining and pushing back in that order
     /// keeps the queue as it was (same priorities, same FIFO order).
     fn queue_texts(app: &mut App) -> Vec<String> {
-        let drained = app.command_queue.drain();
+        let drained = app.command_queue().drain();
         let labels = drained
             .iter()
             .map(|command| match command {
@@ -491,7 +486,7 @@ mod reminder_dispatch_tests {
             })
             .collect();
         for command in drained {
-            app.command_queue.push(command, CommandPriority::Normal);
+            app.command_queue().push(command, CommandPriority::Normal);
         }
         labels
     }
@@ -502,11 +497,11 @@ mod reminder_dispatch_tests {
     #[test]
     fn rotating_the_queue_walks_every_message_and_keeps_the_draft() {
         let mut app = App::default();
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("A".into()),
             CommandPriority::Normal,
         );
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("B".into()),
             CommandPriority::Normal,
         );
@@ -537,7 +532,7 @@ mod reminder_dispatch_tests {
     #[test]
     fn rotating_keeps_the_drafts_pending_image_with_it() {
         let mut app = App::default();
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("A".into()),
             CommandPriority::Normal,
         );
@@ -568,14 +563,14 @@ mod reminder_dispatch_tests {
     #[test]
     fn with_an_empty_box_ctrl_t_still_just_takes_the_first() {
         let mut app = App::default();
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("A".into()),
             CommandPriority::Normal,
         );
 
         assert!(app.queue_next_command_into_input());
         assert_eq!(app.active_session().unwrap().input, "A");
-        assert!(app.command_queue.is_empty());
+        assert!(app.command_queue().is_empty());
         assert!(app.active_session().unwrap().pending_images.is_empty());
     }
 
@@ -585,14 +580,14 @@ mod reminder_dispatch_tests {
     #[test]
     fn recovering_the_queue_returns_every_user_message_before_the_draft() {
         let mut app = App::default();
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserTurn {
                 text: "A".into(),
                 images: Vec::new(),
             },
             CommandPriority::Normal,
         );
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserTurn {
                 text: "B".into(),
                 images: vec![ImageAttachment {
@@ -602,11 +597,11 @@ mod reminder_dispatch_tests {
             },
             CommandPriority::Normal,
         );
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::SlashCommand("/compact".into()),
             CommandPriority::High,
         );
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("[wake] el miembro ha terminado".into()),
             CommandPriority::Normal,
         );
@@ -645,17 +640,17 @@ mod reminder_dispatch_tests {
             app.active_session().unwrap().injection_box.is_empty(),
             "recalled is not delivered"
         );
-        assert!(app.command_queue.is_empty());
+        assert!(app.command_queue().is_empty());
     }
 
     #[test]
     fn recovering_a_queue_of_only_commands_leaves_the_draft_alone() {
         let mut app = App::default();
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::SlashCommand("/compact".into()),
             CommandPriority::High,
         );
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("[wake] el miembro ha terminado".into()),
             CommandPriority::Normal,
         );
@@ -670,20 +665,23 @@ mod reminder_dispatch_tests {
         );
     }
 
-    // A typed message (not one the app composed for /ask or /goal) is the
-    // person's own text even when the queue entry carries no origin yet.
+    // What the person typed is a `UserTurn`, even with no picture: that is
+    // what tells their words from the text the app composes for /ask or /goal,
+    // so recovering the queue brings theirs back and leaves the app's waiting.
     #[test]
-    fn recovering_the_queue_takes_a_user_message_that_has_an_origin() {
+    fn recovering_the_queue_takes_the_words_the_person_typed() {
         let mut app = App::default();
-        app.command_queue.push_from(
-            QueuedCommand::UserMessage("mío".into()),
+        app.command_queue().push(
+            QueuedCommand::UserTurn {
+                text: "mío".into(),
+                images: Vec::new(),
+            },
             CommandPriority::Normal,
-            Some("panel"),
         );
 
         assert_eq!(app.recover_queued_user_messages(), 1);
         assert_eq!(app.active_session().unwrap().input, "mío");
-        assert!(app.command_queue.is_empty());
+        assert!(app.command_queue().is_empty());
     }
 
     // Reported 2026-09-23: reminders never entered the arrow-key history, so
@@ -715,7 +713,7 @@ mod reminder_dispatch_tests {
 
         app.clear_command_queue();
 
-        assert!(app.command_queue.is_empty());
+        assert!(app.command_queue().is_empty());
         assert!(app.active_session().unwrap().injection_box.is_empty());
     }
 
@@ -736,16 +734,23 @@ mod reminder_dispatch_tests {
         (app, owner)
     }
 
-    // The queue is one for the whole app and the box is the panel's. Looking at
-    // an idle panel while the coordinator works must not hand that panel the
-    // coordinator's reminder (review, 04-11).
+    // The queue is the session's and so is the box. Looking at an idle panel
+    // while the coordinator works must not hand that panel the coordinator's
+    // reminder — it is not in that panel's queue to begin with (03-12).
     #[tokio::test]
     async fn a_reminder_is_not_handed_to_the_panel_being_looked_at() {
         let (mut app, owner) = reminder_for_a_panel_then_look_at_another();
 
+        assert!(
+            app.sessions["otro"].command_queue.is_empty(),
+            "the reminder never left the panel it was sent in"
+        );
         app.process_next_queued_command().await;
 
-        assert!(!app.command_queue.is_empty(), "it waits for its own panel");
+        assert!(
+            !app.sessions[&owner].command_queue.is_empty(),
+            "it waits in its own panel"
+        );
         assert!(!app.sessions[&owner].injection_box.is_empty());
         assert!(app.sessions["otro"]
             .messages
@@ -753,13 +758,20 @@ mod reminder_dispatch_tests {
             .all(|m| m.content != "para el coordinador"));
     }
 
+    // Recalling is per panel: this one has nothing of its own to recall, and
+    // Ctrl+T leaves both the box being looked at and the other panel's reminder
+    // exactly as they were.
     #[test]
-    fn a_reminder_recalled_from_another_panel_leaves_its_own_box() {
+    fn a_reminder_is_not_recalled_from_another_panel() {
         let (mut app, owner) = reminder_for_a_panel_then_look_at_another();
 
-        assert!(app.queue_next_command_into_input());
+        assert!(
+            !app.queue_next_command_into_input(),
+            "another panel's queue is not this composer's to rotate"
+        );
 
-        assert!(app.sessions[&owner].injection_box.is_empty());
+        assert!(!app.sessions[&owner].injection_box.is_empty(), "untouched");
+        assert!(app.sessions["otro"].input.is_empty());
     }
 
     // Reported 2026-09-23: "No se pudo enviar el recordatorio (el agente no
@@ -790,7 +802,7 @@ mod reminder_dispatch_tests {
             .messages
             .iter()
             .any(|m| m.content.contains("revisa el log"))
-            || app.command_queue.drain().iter().any(|queued| match queued {
+            || app.command_queue().drain().iter().any(|queued| match queued {
                 blazer_core::command_queue::QueuedCommand::UserMessage(text)
                 | blazer_core::command_queue::QueuedCommand::UserTurn { text, .. } => {
                     text.contains("revisa el log")

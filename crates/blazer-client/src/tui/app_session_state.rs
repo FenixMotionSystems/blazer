@@ -930,21 +930,55 @@ impl App {
             SuperShellEvent::Spawned { .. } => return false,
         };
 
-        self.push_system_message_to(&owner, notice);
+        // The blocker detector fires again every few minutes while the prompt
+        // on screen does not move, so what was already said about this shell is
+        // remembered per session and compared: same state, nothing new to say
+        // (reported 03-12, the same notice arriving over and over).
+        let state = event.state();
+        let shell_id = event.shell_id().to_string();
+        let owner_running = self
+            .sessions
+            .get(&owner)
+            .is_some_and(|session| session.is_agent_running);
 
         // The note the agent needs travels on the session, not on the shell's
         // channel: the TUI builds a fresh agent per turn, so a shell started
         // during an earlier turn holds a sender whose receiver died with that
         // agent. Only queued when that agent is not running — a running one
-        // gets the note down its live channel, and both would be a duplicate.
-        let owner_running = self
-            .sessions
-            .get(&owner)
-            .is_some_and(|session| session.is_agent_running);
-        if wakes && !owner_running {
-            if let (Some(note), Some(session)) = (event.agent_note(), self.sessions.get_mut(&owner))
-            {
+        // gets the note down its live channel, and both would be a duplicate —
+        // and only recorded as told once it has really been left somewhere,
+        // because a repeat of the same state has nothing new in it for anybody.
+        let mut note_left_for_the_turn = false;
+        let already_told = state.as_ref().is_some_and(|state| {
+            self.sessions
+                .get(&owner)
+                .is_some_and(|session| session.shell_states_told.get(&shell_id) == Some(state))
+        });
+        if wakes && !already_told && !owner_running {
+            if let (Some(note), Some(session)) = (event.agent_note(), self.sessions.get_mut(&owner)) {
                 session.pending_runtime_notes.push(note);
+            }
+            if let (Some(state), Some(session)) = (state.clone(), self.sessions.get_mut(&owner)) {
+                session.shell_states_told.insert(shell_id.clone(), state);
+            }
+            note_left_for_the_turn = true;
+        }
+
+        // A notice the running agent already got on its channel is the model's:
+        // painting it as «System» in the person's conversation only repeats what
+        // their agent is about to answer (03-12). It is still owed to the person
+        // once, so it is shown — and only then recorded as shown — as soon as
+        // the same state is announced with the agent idle.
+        let only_for_the_model = wakes && owner_running;
+        let already_shown = state.as_ref().is_some_and(|state| {
+            self.sessions
+                .get(&owner)
+                .is_some_and(|session| session.shell_states_shown.get(&shell_id) == Some(state))
+        });
+        if !only_for_the_model && !already_shown {
+            self.push_system_message_to(&owner, notice);
+            if let (Some(state), Some(session)) = (state, self.sessions.get_mut(&owner)) {
+                session.shell_states_shown.insert(shell_id, state);
             }
         }
 
@@ -952,8 +986,9 @@ impl App {
         // working agent gets the note on its runtime channel anyway, and
         // `active_input_should_wait` is the per-session gate for that (a
         // background swarm keeps the global status busy while this coordinator
-        // is idle).
-        wakes
+        // is idle). A repeat of a state already given to that agent wakes
+        // nobody.
+        note_left_for_the_turn
             && self.active_session_id.as_deref() == Some(owner.as_str())
             && !self.active_input_should_wait()
     }
@@ -1384,6 +1419,32 @@ impl App {
     }
 
     pub(super) fn execute_or_queue_command(&mut self, cmd: String) {
+        // The composer is for what is being written, never for what has already
+        // been asked: running (or queueing) an order empties it here, at the one
+        // door every order from the box comes through, instead of leaving it to
+        // each caller — `/new` and friends stayed written in the box when one of
+        // them forgot (reported 03-12). Pictures pasted beside the line go with
+        // it: an order never sends them.
+        //
+        // What the box holds is only taken when it was showing THIS order — the
+        // line itself, or the beginning of it that the menu completed. An order
+        // launched from `/help`, or from any other door that spells a command the
+        // person did not type, never came from the box and does not eat the draft
+        // being written in it.
+        let shown = self
+            .active_session()
+            .map(|session| session.input.trim().to_string())
+            .unwrap_or_default();
+        let from_the_box =
+            shown.is_empty() || cmd.starts_with(&shown) || shown.starts_with(cmd.trim());
+        if from_the_box {
+            if let Some(session) = self.active_session_mut() {
+                session.input.clear();
+                session.input_cursor = 0;
+                session.pending_images.clear();
+                session.input_draft.clear();
+            }
+        }
         // The family spelling is normalised BEFORE routing: `/session compact`
         // has to wait for the turn like `/compact`, and the queue must hold
         // the row's spelling.
@@ -1400,7 +1461,7 @@ impl App {
             } else {
                 CommandPriority::Normal
             };
-            self.command_queue
+            self.command_queue()
                 .push(QueuedCommand::SlashCommand(cmd), priority);
         } else {
             self.handle_command(&cmd);
@@ -1418,7 +1479,7 @@ impl App {
         // progress: an unbreakable loop for anything driving the TUI without
         // manually waiting for Ready.
         let next_bypasses_gate = matches!(
-            self.command_queue.peek(),
+            self.command_queue().peek(),
             Some(QueuedCommand::SlashCommand(cmd))
                 if command_bypasses_ready_gate(cmd.split_whitespace().next().unwrap_or_default())
         );
@@ -1429,7 +1490,7 @@ impl App {
         // back. Orders still drain — `/server off` is how someone in this state
         // gets out of it.
         let head_is_a_message = matches!(
-            self.command_queue.peek(),
+            self.command_queue().peek(),
             Some(QueuedCommand::UserTurn { .. } | QueuedCommand::UserMessage(_))
         );
         if head_is_a_message && self.server_restart_wait().is_some() {
@@ -1451,9 +1512,9 @@ impl App {
         // TRACE(swarm-wake): a wake (or any command) sat in the queue and was
         // NOT drained because the status gate is closed.
         if blocked_by_status && !next_bypasses_gate {
-            if self.command_queue.peek().is_some() {
+            if self.command_queue().peek().is_some() {
                 let is_user_msg = matches!(
-                    self.command_queue.peek(),
+                    self.command_queue().peek(),
                     Some(QueuedCommand::UserMessage(_) | QueuedCommand::UserTurn { .. })
                 );
                 tracing::info!(
@@ -1461,43 +1522,18 @@ impl App {
                     app_status = ?self.status,
                     head_is_user_message = is_user_msg,
                     "queue drain BLOCKED by status gate ({} item(s) waiting)",
-                    self.command_queue.len()
+                    self.command_queue().len()
                 );
             }
             return;
         }
 
-        // A reminder belongs to the panel it was sent in. The agent there reads
-        // it at its next pause; if it ended first, it goes out as a message
-        // once the person is back in that panel, never into the one they happen
-        // to be looking at (`handle_submit` only knows the focused one).
-        if let Some(QueuedCommand::Reminder { id, .. }) = self.command_queue.peek() {
-            if self.reminder_waits_in_another_panel(&id) {
-                return;
-            }
-        }
-
-        // Same for a message the person typed: it belongs to the panel they
-        // typed it in. Alt+W moves the focus to an idle swarm member, the queue
-        // drains there and the member gets the coordinator's note (2026-11-11).
-        // It waits for its own panel instead. The wait is checked against the
-        // panel the message came from, not the one being looked at; the status
-        // gate above is per focused session and re-checks itself once they are
-        // the same panel again.
-        if let Some(origin) = self.command_queue.peek_origin() {
-            if Some(&origin) != self.active_session_id.as_ref() {
-                if !self.sessions.contains_key(&origin) {
-                    // The panel it was typed in is gone. The words go back to
-                    // the composer being looked at, never to another agent.
-                    if let Some((command, _)) = self.command_queue.pop_with_origin() {
-                        self.return_command_to_input(command);
-                    }
-                }
-                return;
-            }
-        }
-
-        let Some(next) = self.command_queue.pop() else {
+        // What is at the head of this queue is this session's: an order typed
+        // here, a message left here while the agent worked, a reminder, a note
+        // the app composed for this agent. Nothing of another session's can be
+        // in it — that was the cross-panel bookkeeping this queue replaced
+        // (03-12) — so the drain goes straight to it.
+        let Some(next) = self.command_queue().pop() else {
             return;
         };
 
@@ -1557,27 +1593,6 @@ impl App {
         }
     }
 
-    /// Put queued words back in the composer, ahead of whatever is half-written
-    /// there. Used when the panel they were typed for no longer exists: losing
-    /// them or sending them to another agent are both worse than a full box.
-    fn return_command_to_input(&mut self, command: QueuedCommand) {
-        let (text, images) = match command {
-            QueuedCommand::UserTurn { text, images }
-            | QueuedCommand::Reminder { text, images, .. } => (text, images),
-            QueuedCommand::UserMessage(text) | QueuedCommand::SlashCommand(text) => {
-                (text, Vec::new())
-            }
-        };
-        if let Some(s) = self.active_session_mut() {
-            s.input = if s.input.trim().is_empty() {
-                text
-            } else {
-                format!("{text}\n{}", s.input)
-            };
-            s.input_cursor = s.input.len();
-            s.pending_images.extend(images);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1599,7 +1614,7 @@ mod tool_rejection_queue_drain_tests {
     async fn queued_user_message_drains_and_reaches_handle_submit() {
         let mut app = App::default();
         app.status = crate::tui::AppStatus::Ready;
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("No uses esa herramienta. test reason".into()),
             CommandPriority::High,
         );
@@ -1607,7 +1622,7 @@ mod tool_rejection_queue_drain_tests {
         app.process_next_queued_command().await;
 
         assert!(
-            app.command_queue.is_empty(),
+            app.command_queue().is_empty(),
             "the queued rejection-redirect message was never drained"
         );
         let reached_handle_submit = app
@@ -1635,7 +1650,7 @@ mod tool_rejection_queue_drain_tests {
             s.input = "estaba escribiendo esto".into();
             s.input_cursor = s.input.len();
         }
-        app.command_queue.push(
+        app.command_queue().push(
             QueuedCommand::UserMessage("No uses esa herramienta. motivo".into()),
             CommandPriority::High,
         );
@@ -2138,7 +2153,7 @@ mod new_session_reset_tests {
 }
 
 #[cfg(test)]
-mod queued_message_origin_tests {
+mod queued_message_per_session_tests {
     use crate::tui::session_state::TuiSessionState;
     use crate::tui::{App, AppStatus};
     use blazer_core::command_queue::{CommandPriority, QueuedCommand};
@@ -2196,14 +2211,15 @@ mod queued_message_origin_tests {
         (app, root, hub, coordinator_id, member_id)
     }
 
-    /// The reported path: the coordinator is busy, the person leaves a message
-    /// for it, presses Alt+W to look at an idle member, and the queue drains —
-    /// into the member, as a direct user message, with only an audit copy left
-    /// for the coordinator, so nothing was painted in the coordinator's chat
-    /// (2026-11-11).
+    /// Reported 03-12 with screenshots: a message left waiting while the
+    /// coordinator works came along to whichever session the person looked at
+    /// next — it showed in that composer's queue rows as «esperando al chat
+    /// principal» («si dejo encolado algo, se viene conmigo»). The queue is the
+    /// session's: what is waiting for one agent is invisible everywhere else,
+    /// and each message goes out in the chat it was typed in.
     #[tokio::test]
-    async fn a_queued_message_waits_for_the_panel_it_was_typed_in() {
-        let (mut app, _root, hub, _coordinator_id, member_id) = coordinator_and_member();
+    async fn a_message_left_in_one_session_never_shows_up_in_another() {
+        let (mut app, _root, _hub, _coordinator_id, _member_id) = coordinator_and_member();
         app.status = AppStatus::Generating;
         {
             let coordinator = app.active_session_mut().unwrap();
@@ -2212,30 +2228,71 @@ mod queued_message_origin_tests {
             coordinator.input_cursor = coordinator.input.len();
         }
         app.handle_submit().await;
-        assert_eq!(app.command_queue.len(), 1, "busy: it waits in the queue");
         assert_eq!(
-            app.command_queue.peek_origin().as_deref(),
-            Some("coord"),
-            "the entry remembers the panel it was typed in"
+            app.sessions["coord"].command_queue.len(),
+            1,
+            "busy: it waits in the coordinator's queue"
         );
 
-        // Alt+W: the first member takes the focus, and it is idle.
+        // Alt+W: the person looks at the idle member while the coordinator
+        // keeps working.
         app.active_session_id = Some("member".into());
-        app.process_next_queued_command().await;
 
-        assert_eq!(
-            app.command_queue.len(),
-            1,
-            "it waits for its own panel instead of going to the member"
+        assert!(
+            app.sessions["member"].command_queue.is_empty(),
+            "the member has nothing waiting: the queue is the session's"
         );
         assert!(
-            hub.claim_next(&member_id).unwrap().is_none(),
-            "the member must not receive the coordinator's note"
+            app.queued_command_previews(3).is_empty(),
+            "nothing of the coordinator's queue is visible here: {:?}",
+            app.queued_command_previews(3)
         );
+        assert!(
+            !app.queue_next_command_into_input(),
+            "Ctrl+T must not pull another session's message into this composer"
+        );
+        assert!(
+            app.sessions["member"].input.is_empty(),
+            "this composer is the member's: {:?}",
+            app.sessions["member"].input
+        );
+        app.process_next_queued_command().await;
         assert!(
             app.sessions["member"].messages.is_empty(),
-            "nothing is painted in the member's chat either"
+            "the member must not be handed the coordinator's note"
         );
+
+        // Back in the coordinator it is still waiting, ready to go out there.
+        assert_eq!(
+            app.sessions["coord"].command_queue.len(),
+            1,
+            "and the message waited in its own chat"
+        );
+        app.active_session_id = Some("coord".into());
+        assert_eq!(
+            app.queued_command_previews(3),
+            ["revisa el informe"],
+            "shown where it was typed"
+        );
+    }
+
+    /// The queue rows of one session never show another's.
+    #[test]
+    fn the_queue_rows_show_only_the_session_in_front() {
+        let (mut app, _root, _hub, _coordinator_id, _member_id) = coordinator_and_member();
+        app.sessions["coord"].command_queue.push(
+            QueuedCommand::UserTurn {
+                text: "revisa el informe".into(),
+                images: Vec::new(),
+            },
+            CommandPriority::Normal,
+        );
+
+        app.active_session_id = Some("member".into());
+        assert!(app.queued_command_previews(3).is_empty());
+
+        app.active_session_id = Some("coord".into());
+        assert_eq!(app.queued_command_previews(3), ["revisa el informe"]);
     }
 
     /// …and when the person is back in the coordinator and it is free, the
@@ -2243,24 +2300,30 @@ mod queued_message_origin_tests {
     #[tokio::test]
     async fn it_goes_out_in_its_own_chat_when_it_is_free_again() {
         let (mut app, _root, hub, _coordinator_id, member_id) = coordinator_and_member();
-        app.command_queue.push_from(
+        app.sessions["coord"].command_queue.push(
             QueuedCommand::UserTurn {
                 text: "revisa el informe".into(),
                 images: Vec::new(),
             },
             CommandPriority::Normal,
-            Some("coord"),
         );
 
         app.active_session_id = Some("member".into());
         app.process_next_queued_command().await;
-        assert_eq!(app.command_queue.len(), 1);
+        assert_eq!(
+            app.sessions["coord"].command_queue.len(),
+            1,
+            "looking elsewhere drains nothing of the coordinator's"
+        );
 
         app.active_session_id = Some("coord".into());
         app.status = AppStatus::Ready;
         app.process_next_queued_command().await;
 
-        assert!(app.command_queue.is_empty(), "it left the queue");
+        assert!(
+            app.sessions["coord"].command_queue.is_empty(),
+            "it left the queue"
+        );
         let delivered = app.sessions["coord"]
             .messages
             .iter()
@@ -2279,13 +2342,12 @@ mod queued_message_origin_tests {
         let (mut app, _root, hub, _coordinator_id, member_id) = coordinator_and_member();
         app.active_session_id = Some("member".into());
         app.status = AppStatus::Ready;
-        app.command_queue.push_from(
+        app.sessions["member"].command_queue.push(
             QueuedCommand::UserTurn {
                 text: "hazlo así".into(),
                 images: Vec::new(),
             },
             CommandPriority::Normal,
-            Some("member"),
         );
 
         app.process_next_queued_command().await;
@@ -2295,7 +2357,7 @@ mod queued_message_origin_tests {
             .unwrap()
             .expect("the member's mailbox");
         assert_eq!(direct.event().body, "hazlo así");
-        assert!(app.command_queue.is_empty());
+        assert!(app.sessions["member"].command_queue.is_empty());
         // Painted the moment it is sent: it is the person's message in the
         // panel it was typed in, even though the member starts it later.
         let painted = app.sessions["member"]
@@ -2306,76 +2368,54 @@ mod queued_message_origin_tests {
         assert!(matches!(painted.role, blazer_common::MessageRole::User));
     }
 
-    /// The panel it was typed in is gone: the words go back to the composer
-    /// being looked at, and are not sent anywhere.
+    /// A panel's queue is its own and dies with it: there is no cross-panel
+    /// waiting room any more, so nothing of a closed session is handed to the
+    /// one in front — the words are not dropped into another composer either.
     #[tokio::test]
-    async fn a_message_whose_panel_is_gone_returns_to_the_box() {
-        let (mut app, _root, _hub, _coordinator_id, _member_id) = coordinator_and_member();
-        app.active_session_id = Some("member".into());
-        app.status = AppStatus::Ready;
-        app.sessions.get_mut("member").unwrap().input = "borrador a medias".into();
-        app.command_queue.push_from(
+    async fn a_panel_that_closed_takes_its_queue_with_it() {
+        let (mut app, _root, hub, _coordinator_id, member_id) = coordinator_and_member();
+        app.sessions["member"].command_queue.push(
             QueuedCommand::UserTurn {
                 text: "no lo pierdas".into(),
                 images: Vec::new(),
             },
             CommandPriority::Normal,
-            Some("panel-que-ya-no-existe"),
         );
+        app.sessions.remove("member");
+        app.active_session_id = Some("coord".into());
+        app.status = AppStatus::Ready;
 
         app.process_next_queued_command().await;
 
-        assert!(app.command_queue.is_empty(), "it did not wait forever");
-        let member = &app.sessions["member"];
+        let coord = &app.sessions["coord"];
+        assert!(coord.command_queue.is_empty(), "nothing was handed over");
         assert!(
-            member.input.contains("no lo pierdas") && member.input.contains("borrador a medias"),
-            "the words are back in the box: {:?}",
-            member.input
+            coord.messages.is_empty(),
+            "the closed panel's words are not sent by another: {:?}",
+            coord.messages.iter().map(|m| &m.content).collect::<Vec<_>>()
         );
-        assert!(
-            member.messages.is_empty(),
-            "handed back, never sent on its own"
-        );
+        assert!(coord.input.is_empty(), "nor dropped in its composer");
+        assert!(hub.claim_next(&member_id).unwrap().is_none());
     }
 
-    /// The queue line says why it has not gone yet.
-    #[test]
-    fn the_queue_line_says_it_is_waiting_for_its_own_chat() {
-        let (mut app, _root, _hub, _coordinator_id, _member_id) = coordinator_and_member();
-        app.lang = crate::tui::i18n::lang_es();
-        app.active_session_id = Some("member".into());
-        app.command_queue.push_from(
-            QueuedCommand::UserTurn {
-                text: "revisa el informe".into(),
-                images: Vec::new(),
-            },
-            CommandPriority::Normal,
-            Some("coord"),
-        );
-
-        let preview = app
-            .queued_command_previews(3)
-            .into_iter()
-            .next()
-            .expect("something is queued");
-        assert!(preview.contains("esperando al chat principal"), "{preview}");
-    }
-
-    /// The mailbox wake the app composes itself has no origin, so it drains the
-    /// panel it is aimed at exactly as before.
+    /// A wake the app composes itself is queued in the session it is aimed at
+    /// and drains there, like any order.
     #[tokio::test]
-    async fn an_internal_message_without_origin_drains_as_before() {
+    async fn a_wake_the_app_composed_drains_like_any_order() {
         let (mut app, _root, _hub, _coordinator_id, _member_id) = coordinator_and_member();
         app.active_session_id = Some("member".into());
         app.status = AppStatus::Ready;
-        app.command_queue.push(
+        app.sessions["member"].command_queue.push(
             QueuedCommand::UserMessage("[wake] el miembro ha terminado".into()),
             CommandPriority::High,
         );
 
         app.process_next_queued_command().await;
 
-        assert!(app.command_queue.is_empty(), "no origin, no wait");
+        assert!(
+            app.sessions["member"].command_queue.is_empty(),
+            "the wake left its own queue"
+        );
     }
 }
 
@@ -2639,6 +2679,112 @@ mod supershell_notice_tests {
             messages[0].content
         );
         assert!(messages[0].content.contains("compile failed"));
+    }
+
+    /// Reported 03-12: the same shell's notice («[SuperShell '…' is waiting for
+    /// input. Prompt: 'bash-5.3$'…]») arrived as a System message every few
+    /// minutes while the agent was busy with something else. The blocker
+    /// detector fires again for as long as the prompt does not change, so the
+    /// listener remembers what it already said: nothing changed, nothing new to
+    /// say — no second notice, no second wake, no second note for the model.
+    #[test]
+    fn the_same_waiting_shell_is_announced_once() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+
+        assert!(app.note_supershell_event(&blocking("shell-1", "bash-5.3$"), Some(&coordinator)));
+        for _ in 0..3 {
+            assert!(
+                !app.note_supershell_event(&blocking("shell-1", "bash-5.3$"), Some(&coordinator)),
+                "its state did not change: nothing to announce and nobody to wake"
+            );
+        }
+
+        assert_eq!(
+            app.sessions[&coordinator].messages.len(),
+            1,
+            "one notice, not four: {:?}",
+            app.sessions[&coordinator]
+                .messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            app.sessions[&coordinator].pending_runtime_notes.len(),
+            1,
+            "and one note for the model"
+        );
+    }
+
+    /// A different prompt is a different state: that it is said.
+    #[test]
+    fn a_new_prompt_from_the_same_shell_is_announced() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+
+        assert!(app.note_supershell_event(&blocking("shell-1", "bash-5.3$"), Some(&coordinator)));
+        assert!(
+            app.note_supershell_event(&blocking("shell-1", "[sudo] password: "), Some(&coordinator)),
+            "the shell moved on to another prompt"
+        );
+
+        assert_eq!(app.sessions[&coordinator].messages.len(), 2);
+        assert_eq!(app.sessions[&coordinator].pending_runtime_notes.len(), 2);
+    }
+
+    /// While the owner's agent is running, the note reaches it on its live
+    /// channel — the notice is the model's, so it is not painted as «System» in
+    /// the person's conversation (03-12). When the turn ends with the shell
+    /// still waiting, that same state is shown to the person, once.
+    #[test]
+    fn a_notice_the_model_gets_on_its_channel_is_not_painted() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        app.sessions.get_mut(&coordinator).unwrap().is_agent_running = true;
+
+        let wake = app.note_supershell_event(&blocking("shell-1", "bash-5.3$"), Some(&coordinator));
+
+        assert!(!wake, "a running agent needs no separate wake-up");
+        assert!(
+            app.sessions[&coordinator].messages.is_empty(),
+            "the model was told on its channel: {:?}",
+            app.sessions[&coordinator]
+                .messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            app.sessions[&coordinator].pending_runtime_notes.is_empty(),
+            "the live channel carried it, not the next turn's notes"
+        );
+
+        // The turn ends. The shell is still waiting, and now nobody else can
+        // tell the person.
+        app.sessions.get_mut(&coordinator).unwrap().is_agent_running = false;
+        let wake = app.note_supershell_event(&blocking("shell-1", "bash-5.3$"), Some(&coordinator));
+
+        assert!(wake, "an idle agent is woken for the shell it owns");
+        assert_eq!(
+            app.sessions[&coordinator].messages.len(),
+            1,
+            "shown to the person exactly once"
+        );
+        assert_eq!(
+            app.sessions[&coordinator].pending_runtime_notes.len(),
+            1,
+            "and its note left for the turn"
+        );
     }
 }
 

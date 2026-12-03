@@ -375,13 +375,13 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
     }
 
     let (icon, text, color) = status_summary(app, theme);
-    let queue_hint = if !app.command_queue.is_empty() {
+    let queue_hint = if !app.command_queue().is_empty() {
         format!(
             " · {}",
             i18n::t(
                 &app.lang,
                 "queue-count",
-                &[("count", &app.command_queue.len())]
+                &[("count", &app.command_queue().len())]
             )
         )
     } else {
@@ -776,13 +776,13 @@ fn shortcut_text(app: &App, _width: u16) -> String {
         tr!(app, "approval-hint").to_string()
     } else if matches!(app.status, AppStatus::WaitingUserInput) {
         tr!(app, "user-input-hint").to_string()
-    } else if !app.command_queue.is_empty() {
+    } else if !app.command_queue().is_empty() {
         format!(
             "{} {}",
             i18n::t(
                 &app.lang,
                 "queue-count",
-                &[("count", &app.command_queue.len())]
+                &[("count", &app.command_queue().len())]
             ),
             tr!(app, "queue-edit-hint")
         )
