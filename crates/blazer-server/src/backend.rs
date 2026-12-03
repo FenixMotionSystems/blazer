@@ -6395,10 +6395,13 @@ pub(crate) mod tests {
         config.providers.insert("silent".into(), silent);
 
         let manager = BackendManager::new(&config).unwrap();
-        let error = manager
+        let error = match manager
             .provider_handle_for_request(Some("local"), Some("gpt-6.2-sol"))
             .await
-            .expect_err("local does not announce gpt-6.2-sol");
+        {
+            Ok(_) => panic!("local does not announce gpt-6.2-sol"),
+            Err(error) => error,
+        };
         let text = error.to_string();
         assert!(text.contains("gpt-6.2-sol"), "{text}");
         assert!(text.contains("local"), "{text}");
