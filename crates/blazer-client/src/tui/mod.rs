@@ -30,6 +30,7 @@ pub(crate) mod rehome;
 pub(crate) mod desktop_notice;
 mod input_trace;
 mod run_loop;
+mod panic_guard;
 mod session_handler;
 #[cfg(test)]
 mod command_modal_guards;
@@ -343,6 +344,11 @@ struct PendingBuild {
     setup_ms: u128,
     /// When the submit staged this turn: `total_ms` counts from here.
     turn_started: Instant,
+    /// How many TLS clients this process had built when the turn started. The
+    /// log line reports the delta, which is what says whether arming a turn is
+    /// reusing one client or minting one per provider (333 of them on
+    /// 2026-12-02, 4 s of frozen screen).
+    http_clients_before: usize,
 }
 
 /// Application state
@@ -622,6 +628,24 @@ pub struct App {
     /// server's active model cannot use `activeToolMode`.
     server_model_tool_modes:
         std::cell::RefCell<std::collections::HashMap<(String, String), (Instant, blazer_common::llm::ToolMode)>>,
+    /// The `(provider, model)` pairs a background task is asking the server
+    /// about right now, so a second turn does not ask for the same ones again.
+    server_tool_mode_inflight: std::collections::HashSet<(String, String)>,
+    /// What that task answered. Drained by `poll_server_tool_modes` on the UI
+    /// thread, because the cache it feeds is not shared with the runtime.
+    server_tool_mode_inbox:
+        std::sync::Arc<std::sync::Mutex<Vec<((String, String), Option<blazer_common::llm::ToolMode>)>>>,
+    /// The last `/api/backend` a turn's slot-queue poll asked for, waiting to
+    /// be applied by `poll_server_slot_queue`. `Some(None)` is a read that
+    /// failed — the answer still clears the in-flight mark.
+    server_slot_queue_inbox:
+        std::sync::Arc<std::sync::Mutex<Option<Option<ServerBackendStateView>>>>,
+    /// Whether a slot-queue read is already on the wire.
+    server_slot_queue_inflight: bool,
+    /// When the background asked the server about the tool mode of the
+    /// providers it had no answer for. One round of questions per window, not
+    /// per turn.
+    server_tool_modes_warmed_at: Option<Instant>,
 
     // Shared command queue for deferred user messages and slash commands.
     command_queue: CommandQueue,
@@ -984,6 +1008,11 @@ impl Default for App {
             prompt_guard: Default::default(),
             cached_model_label: std::cell::RefCell::new(None),
             server_model_tool_modes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            server_tool_mode_inflight: std::collections::HashSet::new(),
+            server_tool_mode_inbox: Default::default(),
+            server_slot_queue_inbox: Default::default(),
+            server_slot_queue_inflight: false,
+            server_tool_modes_warmed_at: None,
             command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,
             last_input_tokens: 0,
@@ -1992,6 +2021,7 @@ impl App {
             session_id,
         } = self.pending_turns.remove(0);
         let mut step = Instant::now();
+        let http_clients_before = blazer_common::llm::http_clients_built();
         // Written once each, before the `PendingBuild` below reads them; the
         // first assignment is the only one.
         let memory_ms: u128;
@@ -2448,6 +2478,7 @@ impl App {
             mcp_ms,
             setup_ms,
             turn_started,
+            http_clients_before,
         });
     }
 
@@ -2479,6 +2510,7 @@ impl App {
             mcp_ms,
             setup_ms,
             turn_started,
+            http_clients_before,
         } = self.pending_build.take().expect("just checked");
         let (built, build_ms) = match handle.await {
             Ok(result) => result,
@@ -2496,6 +2528,8 @@ impl App {
             build_ms,
             total_ms = turn_started.elapsed().as_millis(),
             messages = self.active_session().map_or(0, |s| s.messages.len()),
+            http_clients =
+                blazer_common::llm::http_clients_built().saturating_sub(http_clients_before),
             "turn build timings"
         );
         match built {
@@ -3139,6 +3173,9 @@ fn open_image_externally(path: &str) {
 }
 
 #[cfg(test)]
+mod turn_setup_tests;
+
+#[cfg(test)]
 mod pending_build_tests {
     use super::{App, AppStatus, PendingBuild, SubmitKind};
     use std::time::Instant;
@@ -3166,6 +3203,7 @@ mod pending_build_tests {
             mcp_ms: 3,
             setup_ms: 4,
             turn_started: Instant::now(),
+            http_clients_before: blazer_common::llm::http_clients_built(),
         }
     }
 

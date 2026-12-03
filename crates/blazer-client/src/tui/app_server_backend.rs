@@ -550,6 +550,15 @@ impl App {
     ///
     /// The recipe itself is `server_agent::child_catalog`, shared with the
     /// headless host so the two cannot disagree about what a child gets.
+    ///
+    /// **No round trips on this thread.** Asking the server for the tool mode
+    /// of every provider here is what turned one Enter into a frozen screen:
+    /// 333 providers meant 333 blocking requests (each one building its own
+    /// HTTP client, so 333 reloads of the system CA store) before a single
+    /// token had been generated — 4 s on 2026-12-02. The pairs the cache does
+    /// not know are asked for once, in the background, and a child that needs
+    /// one before it lands falls back to the text protocol, exactly as a server
+    /// that does not answer leaves it today.
     pub(super) fn server_provider_catalog_snapshot(
         &mut self,
     ) -> std::collections::HashMap<String, ProviderConfig> {
@@ -558,13 +567,92 @@ impl App {
         };
         let server_url = self.resolved_server_url_snapshot();
         let token = self.server_api_token_snapshot();
-        let mut lookup = |provider_id: &str, model: &str| {
-            self.cached_server_tool_mode(Some(provider_id), model)
-                .or_else(|| {
-                    Self::fetch_server_model_tool_mode(&server_url, provider_id, model).ok()
-                })
+        let mut missing: Vec<(String, String)> = Vec::new();
+        let catalog = {
+            let mut lookup = |provider_id: &str, model: &str| {
+                match self.cached_server_tool_mode(Some(provider_id), model) {
+                    Some(mode) => Some(mode),
+                    None => {
+                        missing.push((provider_id.to_string(), model.to_string()));
+                        None
+                    }
+                }
+            };
+            crate::server_agent::child_catalog(&state, &server_url, token.as_deref(), &mut lookup)
         };
-        crate::server_agent::child_catalog(&state, &server_url, token.as_deref(), &mut lookup)
+        self.warm_server_tool_modes(&server_url, missing);
+        catalog
+    }
+
+    /// Ask for the tool modes a turn could not resolve from the cache, once,
+    /// on the runtime. One task for all of them, and nothing about the answer
+    /// touches the screen until `poll_server_tool_modes` drains it.
+    pub(super) fn warm_server_tool_modes(
+        &mut self,
+        server_url: &str,
+        pairs: Vec<(String, String)>,
+    ) {
+        // Once per window, not once per turn: a turn every minute does not mean
+        // a question per provider per minute.
+        if self
+            .server_tool_modes_warmed_at
+            .is_some_and(|at| at.elapsed() < Self::SERVER_TOOL_MODE_MAX_AGE)
+        {
+            return;
+        }
+        let pairs: Vec<(String, String)> = pairs
+            .into_iter()
+            .filter(|pair| self.server_tool_mode_inflight.insert(pair.clone()))
+            .collect();
+        if pairs.is_empty() {
+            return;
+        }
+        self.server_tool_modes_warmed_at = Some(std::time::Instant::now());
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // No runtime (a unit test drives the catalogue directly): there is
+            // nothing to ask on, and leaving the pairs marked in flight would
+            // keep them from ever being asked again.
+            for pair in pairs {
+                self.server_tool_mode_inflight.remove(&pair);
+            }
+            return;
+        };
+        let client = Self::server_http_client();
+        let base = server_url.to_string();
+        let inbox = std::sync::Arc::clone(&self.server_tool_mode_inbox);
+        handle.spawn(async move {
+            for (provider_id, model) in pairs {
+                let answer = crate::server_agent::fetch_model_tool_mode_async(
+                    &client,
+                    &base,
+                    &provider_id,
+                    &model,
+                )
+                .await
+                .ok();
+                if let Ok(mut queue) = inbox.lock() {
+                    queue.push(((provider_id, model), answer));
+                }
+            }
+        });
+    }
+
+    /// Take whatever the background warm-up answered since the last frame.
+    /// Returns whether anything landed, so the caller redraws only then.
+    pub(super) fn poll_server_tool_modes(&mut self) -> bool {
+        let landed = match self.server_tool_mode_inbox.lock() {
+            Ok(mut queue) if !queue.is_empty() => std::mem::take(&mut *queue),
+            _ => return false,
+        };
+        for (pair, answer) in landed {
+            self.server_tool_mode_inflight.remove(&pair);
+            if let Some(mode) = answer {
+                self.server_model_tool_modes
+                    .borrow_mut()
+                    .insert(pair, (std::time::Instant::now(), mode));
+            }
+        }
+        true
     }
 
     pub(super) fn server_http_base_url(server_url: &str) -> String {
@@ -815,29 +903,39 @@ impl App {
     /// that changes at most a few times a day.
     pub(super) const SERVER_STATE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
 
+    /// How long an answer about a `(provider, model)`'s tool protocol is kept.
+    ///
+    /// Longer than the backend state on purpose. The state changes when somebody
+    /// edits the server's providers; a model's tool protocol changes when
+    /// somebody runs `set-model-tool-mode`, which is rare. Keeping these for
+    /// five seconds meant asking the server about every provider the catalogue
+    /// carries — hundreds of questions — over and over, which is a load the
+    /// server pays for nothing. The session's own pair still wins from the
+    /// published `activeToolMode`, refreshed on the shorter clock.
+    pub(super) const SERVER_TOOL_MODE_MAX_AGE: std::time::Duration =
+        std::time::Duration::from_secs(600);
+
     /// Refresh the cached server state if it is older than
     /// [`SERVER_STATE_MAX_AGE`], so a tool-mode change reaches the agent this
     /// turn instead of the next session.
     ///
+    /// The read itself is not done here: `/api/backend` builds the server's
+    /// whole provider view (hundreds of models' worth of metadata) and this
+    /// runs on the thread that draws the screen, while the person waits for
+    /// their message to go out. The request goes to the runtime and the loop
+    /// takes the answer when it lands; this turn uses the state already
+    /// cached, which is what the previous one used too.
+    ///
     /// A failed read keeps the cache it already has and says nothing: the turn
     /// is about to fail on its own if the server is unreachable, and a stale
-    /// tool mode is never worse than refusing to send. It does mark the cache
-    /// as just checked, so a dead server does not cost two timeouts per turn.
+    /// tool mode is never worse than refusing to send. The timestamp is marked
+    /// now so a dead server does not cost one attempt per turn.
     pub(super) fn refresh_server_backend_for_turn(&mut self) {
         if self.server_state_is_fresh() {
             return;
         }
-        let server_url = self.resolved_server_url_snapshot();
-        // With a deadline: this runs with the keyboard blocked, and the plain
-        // fetch has none — a server that accepts and never answers froze the
-        // TUI on Enter (review 14-11).
-        match Self::fetch_server_backend_state_within(&server_url, Some(Self::SERVER_PROBE_TIMEOUT))
-        {
-            Ok(state) => self.update_server_backend_cache(state),
-            Err(_) => {
-                self.server_backend_fetched_at = Some(std::time::Instant::now());
-            }
-        }
+        self.server_backend_fetched_at = Some(std::time::Instant::now());
+        let _ = self.refresh_server_backend_state();
     }
 
     fn server_state_is_fresh(&self) -> bool {
@@ -940,7 +1038,7 @@ impl App {
         self.server_model_tool_modes
             .borrow()
             .get(&(provider_id.to_string(), model.trim().to_string()))
-            .filter(|(at, _)| at.elapsed() < Self::SERVER_STATE_MAX_AGE)
+            .filter(|(at, _)| at.elapsed() < Self::SERVER_TOOL_MODE_MAX_AGE)
             .map(|(_, mode)| *mode)
     }
 
@@ -949,16 +1047,26 @@ impl App {
     ///
     /// Only the queue is refreshed here, not the whole provider view: this runs
     /// while a turn is in flight, and rebuilding everything every three seconds
-    /// would be a lot of work to learn one list. Returns whether anything
-    /// changed, so the caller redraws only then.
-    pub(super) fn refresh_server_slot_queue(&mut self) -> bool {
-        if Self::resolved_connection_mode() != "server" {
-            return false;
+    /// would be a lot of work to learn one list.
+    ///
+    /// The question goes to the runtime. It used to run inside `block_in_place`
+    /// with a ten-second deadline, on the thread that draws the screen, once
+    /// every three seconds for the length of every turn — with a fresh HTTP
+    /// client every time, so the system CA store was read again every three
+    /// seconds. `poll_server_slot_queue` applies whatever came back.
+    pub(super) fn refresh_server_slot_queue(&mut self) {
+        if self.resolved_connection_mode_snapshot() != "server" || self.server_slot_queue_inflight {
+            return;
         }
-        let base = Self::server_http_base_url(&Self::resolved_server_url());
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let base = Self::server_http_base_url(&self.resolved_server_url_snapshot());
         let client = Self::server_http_client();
-        let fetched = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async move {
+        let inbox = std::sync::Arc::clone(&self.server_slot_queue_inbox);
+        self.server_slot_queue_inflight = true;
+        handle.spawn(async move {
+            let fetched = async move {
                 let res = client
                     .get(format!("{}/api/backend", base))
                     .timeout(std::time::Duration::from_secs(10))
@@ -969,8 +1077,25 @@ impl App {
                     return None;
                 }
                 res.json::<ServerBackendStateView>().await.ok()
-            })
+            }
+            .await;
+            if let Ok(mut slot) = inbox.lock() {
+                *slot = Some(fetched);
+            }
         });
+    }
+
+    /// Take the queue the background read left, if it left one. Returns whether
+    /// the waiting conversations changed, so the caller redraws only then.
+    pub(super) fn poll_server_slot_queue(&mut self) -> bool {
+        let fetched = match self.server_slot_queue_inbox.lock() {
+            Ok(mut slot) => match slot.take() {
+                Some(fetched) => fetched,
+                None => return false,
+            },
+            Err(_) => return false,
+        };
+        self.server_slot_queue_inflight = false;
         let Some(fetched) = fetched else {
             return false;
         };
@@ -1473,16 +1598,32 @@ mod server_tool_mode_tests {
     // 2026-11-13 (encargo 37): a server-mode session never learned that the
     // server's tool mode had changed — the cache was read once and reused for
     // the life of the process. Building the agent asks again.
+    //
+    // Since 2026-12-03 it asks without waiting: a stale cache used to mean a
+    // blocking `/api/backend` on the thread the person is typing on, and one
+    // Enter in the log of that day spent 333 blocking reads on it. The read
+    // goes to the runtime, the loop takes the answer, and the next turn runs
+    // with it — which is what this test now walks.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_server_mode_agent_picks_up_a_tool_mode_change_on_the_next_turn() {
         let url = pretend_server(vec![TEXT_STATE, NATIVE_STATE]);
         let mut app = server_mode_app(&url);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.backend_refresh_tx = Some(tx);
 
-        // Turn 1: the cache is empty, so this reads the server.
+        // Turn 1: the cache is empty, so this asks the server and goes on with
+        // the text protocol it already assumed.
         assert_eq!(
             app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
             ToolMode::Text
         );
+        let first = rx
+            .recv()
+            .await
+            .expect("the first read answers")
+            .expect("a state");
+        app.refreshing_backend = false;
+        app.update_server_backend_cache(first);
 
         // Between turns the person switched the model to native tools on the
         // server. Age the cache past its window, as a real pause would.
@@ -1492,11 +1633,31 @@ mod server_tool_mode_tests {
                 - std::time::Duration::from_secs(1),
         );
 
-        // Turn 2 — what `handle_submit` hands the `AgentBuilder`.
+        // Turn 2 — what `handle_submit` hands the `AgentBuilder` — uses what it
+        // already has and leaves the read on its way. It does not wait.
+        assert_eq!(
+            app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
+            ToolMode::Text
+        );
+        assert!(
+            app.refreshing_backend,
+            "the read must be on the runtime, not on the drawing thread"
+        );
+
+        // The loop takes the answer, exactly as `run_loop` does.
+        let state = rx
+            .recv()
+            .await
+            .expect("the refresh answers")
+            .expect("a state");
+        app.refreshing_backend = false;
+        app.update_server_backend_cache(state);
+
+        // Turn 3 runs with the mode the server reports now.
         assert_eq!(
             app.tool_mode_for_turn("server", "mimo-v2.6-pro"),
             ToolMode::Native,
-            "the next turn must run with the mode the server reports now"
+            "the next turn after the answer must run with the mode the server reports"
         );
     }
 

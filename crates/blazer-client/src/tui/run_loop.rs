@@ -857,6 +857,12 @@ pub async fn run_app<B: Backend + std::io::Write>(
 where
     B::Error: Send + Sync + 'static,
 {
+    // Before anything can panic: the terminal is the one place a panic's
+    // message must never land. From here on a panic goes to `tui.log` and its
+    // one line in the conversation (2026-12-03: a panic's message and backtrace
+    // were printed over the TUI and left the screen shifted).
+    panic_guard::install();
+
     // One-time, idempotent: move legacy ~/.blazer/memory/skills → ~/.blazer/skills.
     migrate_legacy_global_skills();
 
@@ -1204,6 +1210,20 @@ where
         if app.poll_selector_inbox() {
             needs_redraw = true;
         }
+        // Answers to questions a turn asked the server off the drawing thread:
+        // the tool mode of a provider a child agent may be pinned to, and who
+        // is queued for a llama-server slot.
+        if app.poll_server_tool_modes() {
+            needs_redraw = true;
+        }
+        if app.poll_server_slot_queue() {
+            needs_redraw = true;
+        }
+        // A panic anywhere in the process, said once and quietly: the details
+        // are in `tui.log`, not in the middle of the frame.
+        if app.surface_panics() {
+            needs_redraw = true;
+        }
         if app.tick_price_refresh() {
             needs_redraw = true;
         }
@@ -1229,9 +1249,7 @@ where
             && last_slot_queue_refresh.elapsed() >= Duration::from_secs(3)
         {
             last_slot_queue_refresh = Instant::now();
-            if app.refresh_server_slot_queue() {
-                needs_redraw = true;
-            }
+            app.refresh_server_slot_queue();
         }
 
         // Periodically retry backend state when disconnected (fixes 16k default context).
@@ -2674,6 +2692,15 @@ where
                                     app.push_undo();
                                     app.refresh_command_menu();
                                 }
+                                // The cursor keys belong to the field being
+                                // typed in. The prompt has had them forever;
+                                // the forms in front of it had none, so a typo
+                                // in the middle of a description could only be
+                                // fixed by retyping everything after it
+                                // (2026-12-03). Answered before any picker
+                                // move below, and only for a field that takes
+                                // text, so a selector keeps its arrows.
+                                _ if app.agent_new_cursor_key(key.code, key.modifiers) => {}
                                 (KeyCode::Left, modifiers)
                                     if app.modal.is_none()
                                         && app.deny_input.is_some()

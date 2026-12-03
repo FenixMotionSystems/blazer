@@ -1312,3 +1312,78 @@ mod stream_limits {
         assert!(message.contains("closed with nothing"), "{message}");
     }
 }
+
+mod prompt_cache {
+    use super::*;
+
+    const ONE_COMPLETED: &str =
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n";
+
+    /// Drain a stream to its end; the body is what the fake server kept.
+    async fn body_of(input: ChatInput) -> serde_json::Value {
+        let (base, server) = spawn_sse_server(ONE_COMPLETED).await;
+        let client = OpenAiResponsesClient::new(config(&base));
+        let mut rx = client.stream_completion(input, CancellationToken::new());
+        while rx.recv().await.is_some() {}
+        serde_json::from_str(&server.await.unwrap()).unwrap()
+    }
+
+    /// The ChatGPT subscription answers with `store: false` and, without a
+    /// `prompt_cache_key`, cannot tell two turns of one conversation apart:
+    /// `prefix intact; 11/13 messages shared with the previous call
+    /// input=13126 cached=Some(0) hit=0%` on every call of 2026-12-02, and
+    /// «caché 3 %» across 11 calls. Codex sends the session id there
+    /// (`codex-rs/core/src/client.rs`, `session_derived_cache_key`), and a
+    /// field the endpoint does not want is the one thing this endpoint is
+    /// known to refuse outright — so the id goes in, exactly as Codex sends it.
+    #[tokio::test]
+    async fn the_conversation_id_travels_as_the_prompt_cache_key() {
+        let mut input = chat_input();
+        input.session_id = Some("conv-7c19ddf3".into());
+        let body = body_of(input).await;
+        assert_eq!(
+            body["prompt_cache_key"], "conv-7c19ddf3",
+            "the conversation's own id, or the endpoint has no way to find the \
+             prefix it cached a moment ago: {body}"
+        );
+        // The conversation id is Blazer's, not the provider's: it must not
+        // travel as anything else.
+        assert!(body.get("session_id").is_none(), "{body}");
+    }
+
+    /// A sub-agent starts with its parent's system prompt and the head of its
+    /// conversation, so its parent's cached prefix is the one worth reusing —
+    /// Codex keys it as `<origin>:<parent thread>`, and Blazer's origin for a
+    /// child is `subagent`.
+    #[tokio::test]
+    async fn a_subagent_names_its_parent_in_the_cache_key() {
+        let mut input = chat_input();
+        input.session_id = Some("child-1".into());
+        input.session_parent = Some("parent-9".into());
+        let body = body_of(input).await;
+        assert_eq!(body["prompt_cache_key"], "subagent:parent-9", "{body}");
+    }
+
+    /// A caller that does not know its conversation sends no key at all rather
+    /// than an empty one: a blank `prompt_cache_key` would put every such
+    /// request in the same bucket.
+    #[tokio::test]
+    async fn no_conversation_means_no_cache_key() {
+        let body = body_of(chat_input()).await;
+        assert!(body.get("prompt_cache_key").is_none(), "{body}");
+    }
+
+    /// The key derivation itself, without a server: the two shapes Codex has,
+    /// and the blanks that must degrade to nothing.
+    #[test]
+    fn the_key_is_the_session_or_the_subagents_parent() {
+        assert_eq!(prompt_cache_key(Some("s1"), None).as_deref(), Some("s1"));
+        assert_eq!(
+            prompt_cache_key(Some("s1"), Some("p1")).as_deref(),
+            Some("subagent:p1")
+        );
+        assert_eq!(prompt_cache_key(Some("  "), None), None);
+        assert_eq!(prompt_cache_key(None, Some(" ")), None);
+        assert_eq!(prompt_cache_key(None, None), None);
+    }
+}

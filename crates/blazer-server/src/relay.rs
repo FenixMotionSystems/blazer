@@ -465,6 +465,10 @@ pub async fn relay_chat_completions(
     // Read before anything moves out of the request: the slot fields are the
     // reason a llama-server conversation comes back to its own cache.
     let (slot_session, slot_kind) = blazer_slot_fields(&request);
+    // Lifted here, with the other Blazer fields, and before the literal below
+    // takes `request` apart: `messages`, `chat_template_kwargs` and `extra` are
+    // moved out of it, so borrowing the whole struct later does not compile.
+    let session_parent = parent_session(&request);
     let tool_choice = request.tool_choice;
     let (system, messages) = split_messages(request.messages);
     if system.trim().is_empty() && messages.is_empty() {
@@ -509,6 +513,12 @@ pub async fn relay_chat_completions(
         // The conversation and its kind travel to whatever pins llama-server
         // slots, and nowhere else: they are Blazer's, not the provider's.
         session_id: slot_session,
+        // The conversation a sub-agent was launched from. It is Blazer's field
+        // too — the provider never sees it — but the provider DOES see the
+        // cache key derived from it (see `responses::prompt_cache_key`), and
+        // without it here a relayed sub-agent looked like a brand-new
+        // conversation to the endpoint and re-read the whole prefix.
+        session_parent,
         slot_call_kind: slot_kind,
         ..Default::default()
     };
@@ -732,6 +742,20 @@ fn lowered_request_options(
 /// name lands in `extra`, and `extra` is superimposed on the provider's body —
 /// so an untyped `blazer_session_id` would be sent upstream as an unknown
 /// parameter, and a strict provider would refuse the whole turn.
+/// The conversation a sub-agent was launched from, as the caller sent it.
+///
+/// Typed on `OpenAiChatRequest` for the same reason as `blazer_session_id`:
+/// an untyped key would land in `extra` and be sent upstream as an unknown
+/// parameter. Blank reads as absent.
+fn parent_session(request: &OpenAiChatRequest) -> Option<String> {
+    request
+        .blazer_session_parent
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 fn blazer_slot_fields(request: &OpenAiChatRequest) -> (Option<String>, CallKind) {
     let session = request
         .blazer_session_id
@@ -2619,6 +2643,9 @@ mod tests {
             "the parent must not travel upstream: {:?}",
             request.extra
         );
+        // ...but it must reach the provider's cache key, or a relayed child
+        // looks like a brand-new conversation and re-reads the whole prefix.
+        assert_eq!(parent_session(&request).as_deref(), Some("parent-1"));
     }
 
     /// A request from anything that is not Blazer's own client carries no

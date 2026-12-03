@@ -52,9 +52,30 @@ pub(crate) fn http_base(server_url: &str) -> String {
 /// A client that carries `token` on every request. The relay and the rest of
 /// the API are behind `api_auth::require_token`, which reads the bearer
 /// header.
+///
+/// One client per credential, kept for the life of the process. It used to be
+/// one client per CALL — and a call is made per provider in the catalogue at
+/// turn start, every three seconds while a turn runs, once a minute by the
+/// watchdogs — so a single Enter rebuilt the system CA store hundreds of times
+/// (333 `rustls_platform_verifier` lines, 4 s of frozen screen, 2026-12-02).
+/// The pool is shared too, which is where the round trips speed up.
 pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
+    use std::sync::Mutex;
+    static CACHE: std::sync::OnceLock<Mutex<Vec<(Option<String>, reqwest::Client)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let key = token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string);
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, client)) = cached.iter().find(|(held, _)| *held == key) {
+        return client.clone();
+    }
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(token) = token {
+    if let Some(token) = key.as_deref() {
         if let Ok(value) = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token)) {
             headers.insert(reqwest::header::AUTHORIZATION, value);
         }
@@ -62,10 +83,16 @@ pub(crate) fn http_client(token: Option<&str>) -> reqwest::Client {
     // The Cloudflare Access service token, when this installation has one: the
     // public hostname refuses a request that cannot identify itself.
     headers.extend(blazer_common::access::header_map());
-    reqwest::Client::builder()
+    blazer_common::llm::note_http_client_built();
+    let client = reqwest::Client::builder()
         .default_headers(headers)
         .build()
-        .expect("valid blazer-server HTTP client configuration")
+        .expect("valid blazer-server HTTP client configuration");
+    // A login mints a new token; the old one is dead weight, and keeping every
+    // credential ever used alive is not this cache's job.
+    cached.clear();
+    cached.push((key, client.clone()));
+    client
 }
 
 /// Run `future` to completion from code that is not async. Server-mode
@@ -147,34 +174,49 @@ pub(crate) fn fetch_model_tool_mode(
     provider_id: &str,
     model: &str,
 ) -> Result<ToolMode, String> {
+    block_on(fetch_model_tool_mode_async(
+        client,
+        server_url,
+        provider_id,
+        model,
+    ))
+}
+
+/// The same read, for callers that are already on the runtime — the background
+/// warm-up of the tool modes a turn's child agents may need, which must never
+/// run on the thread that draws the screen.
+pub(crate) async fn fetch_model_tool_mode_async(
+    client: &reqwest::Client,
+    server_url: &str,
+    provider_id: &str,
+    model: &str,
+) -> Result<ToolMode, String> {
     let base = http_base(server_url);
     let provider_id = provider_id.trim();
     let model = model.trim();
     if provider_id.is_empty() || model.is_empty() {
         return Err("providerId and model are required".to_string());
     }
-    block_on(async move {
-        let url = format!(
-            "{}/api/backend/model-metadata?providerId={}&model={}",
-            base,
-            urlencoding::encode(provider_id),
-            urlencoding::encode(model)
-        );
-        let res = client.get(url).send().await.map_err(|e| e.to_string())?;
-        if !res.status().is_success() {
-            return Err(format!("model-metadata failed with {}", res.status()));
-        }
-        let value = res
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
-            return Err(error.to_string());
-        }
-        Ok(match value.get("toolMode").and_then(|v| v.as_str()) {
-            Some("native") => ToolMode::Native,
-            _ => ToolMode::Text,
-        })
+    let url = format!(
+        "{}/api/backend/model-metadata?providerId={}&model={}",
+        base,
+        urlencoding::encode(provider_id),
+        urlencoding::encode(model)
+    );
+    let res = client.get(url).send().await.map_err(|e| e.to_string())?;
+    if !res.status().is_success() {
+        return Err(format!("model-metadata failed with {}", res.status()));
+    }
+    let value = res
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(error) = value.get("error").and_then(|v| v.as_str()) {
+        return Err(error.to_string());
+    }
+    Ok(match value.get("toolMode").and_then(|v| v.as_str()) {
+        Some("native") => ToolMode::Native,
+        _ => ToolMode::Text,
     })
 }
 

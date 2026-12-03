@@ -360,6 +360,10 @@ pub struct AgentNewModal {
     /// without loading the catalogue per keystroke.
     pub efforts_by_provider: Vec<(String, Vec<(String, Vec<String>)>)>,
     pub max_iterations: String,
+    /// Where the next character goes in the focused field. The form used to
+    /// only append and pop, so there was no cursor to see and no way to edit
+    /// the middle of a description (2026-12-03). See `FieldCursor`.
+    pub cursor: crate::tui::text_utils::FieldCursor,
     pub error: Option<String>,
     /// `Some(original_name)` when this modal is editing an existing profile
     /// (opened via `[e]` in the list) rather than creating a new one. The
@@ -398,9 +402,82 @@ impl AgentNewModal {
             effort_extra: None,
             efforts_by_provider: Vec::new(),
             max_iterations: String::new(),
+            cursor: crate::tui::text_utils::FieldCursor::default(),
             error: None,
             editing: None,
         }
+    }
+
+    /// The text of the focused field, when the focus is on one that takes
+    /// typed text. A selector, or the read-only name of an existing profile,
+    /// has none — and then the cursor keys are not the field's to take.
+    fn focused_text_mut(&mut self) -> Option<&mut String> {
+        match self.focused_field {
+            AgentFormField::Name if self.editing.is_none() => Some(&mut self.name),
+            AgentFormField::Model if !self.model_is_dropdown_mode() => Some(&mut self.model_text),
+            AgentFormField::Description => Some(&mut self.description),
+            AgentFormField::SystemPrompt => Some(&mut self.system_prompt),
+            AgentFormField::MaxIterations => Some(&mut self.max_iterations),
+            _ => None,
+        }
+    }
+
+    /// Run one cursor operation on the focused field, if it takes text.
+    /// Returns whether the key belonged to a field.
+    fn with_cursor(
+        &mut self,
+        op: impl FnOnce(&mut crate::tui::text_utils::FieldCursor, &mut String),
+    ) -> bool {
+        let mut cursor = self.cursor.clone();
+        let Some(text) = self.focused_text_mut() else {
+            return false;
+        };
+        op(&mut cursor, text);
+        self.cursor = cursor;
+        true
+    }
+
+    /// Put the cursor at the end of the field that now has the focus: entering
+    /// a field with the cursor at its start made the first character typed land
+    /// in front of what was already there.
+    pub fn park_cursor(&mut self) {
+        let mut cursor = self.cursor.clone();
+        match self.focused_text_mut() {
+            Some(text) => cursor.to_end(text),
+            None => cursor.to_start(),
+        }
+        self.cursor = cursor;
+    }
+
+    pub fn cursor_left(&mut self) -> bool {
+        self.with_cursor(|cursor, text| cursor.left(text))
+    }
+
+    pub fn cursor_right(&mut self) -> bool {
+        self.with_cursor(|cursor, text| cursor.right(text))
+    }
+
+    pub fn cursor_word_left(&mut self) -> bool {
+        self.with_cursor(|cursor, text| cursor.word_left(text))
+    }
+
+    pub fn cursor_word_right(&mut self) -> bool {
+        self.with_cursor(|cursor, text| cursor.word_right(text))
+    }
+
+    pub fn cursor_home(&mut self) -> bool {
+        self.with_cursor(|cursor, _| cursor.to_start())
+    }
+
+    pub fn cursor_end(&mut self) -> bool {
+        self.with_cursor(|cursor, text| cursor.to_end(text))
+    }
+
+    /// The Delete key: the character after the cursor.
+    pub fn delete_forward(&mut self) -> bool {
+        self.with_cursor(|cursor, text| {
+            cursor.delete(text);
+        })
     }
 
     /// Give the form the effort ladders of the providers it offers, so the
@@ -534,6 +611,7 @@ impl AgentNewModal {
         if self.editing.is_some() && self.focused_field == AgentFormField::Name {
             self.focused_field = self.focused_field.next();
         }
+        self.park_cursor();
     }
 
     pub fn focus_prev(&mut self) {
@@ -541,6 +619,7 @@ impl AgentNewModal {
         if self.editing.is_some() && self.focused_field == AgentFormField::Name {
             self.focused_field = self.focused_field.prev();
         }
+        self.park_cursor();
     }
 
     pub fn cycle_dropdown(&mut self, delta: isize) -> bool {
@@ -596,66 +675,27 @@ impl AgentNewModal {
     }
 
     pub fn type_char(&mut self, c: char) {
-        match self.focused_field {
-            AgentFormField::Name => {
-                if self.editing.is_none() {
-                    self.name.push(c);
-                }
-            }
-            AgentFormField::Model => {
-                if !self.model_is_dropdown_mode() {
-                    self.model_text.push(c);
-                }
-            }
-            AgentFormField::Description => self.description.push(c),
-            AgentFormField::SystemPrompt => self.system_prompt.push(c),
-            AgentFormField::MaxIterations => {
-                if c.is_ascii_digit() {
-                    self.max_iterations.push(c);
-                }
-            }
-            _ => {}
+        if self.focused_field == AgentFormField::MaxIterations && !c.is_ascii_digit() {
+            return;
         }
+        if self.focused_field == AgentFormField::Model && self.model_is_dropdown_mode() {
+            return;
+        }
+        // Where the cursor is, not at the end: the field is a text field.
+        let _ = self.with_cursor(move |cursor, text| cursor.insert(text, c));
     }
 
-    /// Ctrl+Backspace: the last word of the focused text field.
+    /// Ctrl+Backspace: the word before the cursor in the focused text field.
     pub fn delete_word(&mut self) {
-        let text = match self.focused_field {
-            AgentFormField::Name if self.editing.is_none() => self.name.as_str(),
-            AgentFormField::Model if !self.model_is_dropdown_mode() => self.model_text.as_str(),
-            AgentFormField::Description => self.description.as_str(),
-            AgentFormField::SystemPrompt => self.system_prompt.as_str(),
-            AgentFormField::MaxIterations => self.max_iterations.as_str(),
-            _ => return,
-        };
-        for _ in 0..crate::tui::text_utils::last_word_char_count(text) {
-            self.backspace();
-        }
+        let _ = self.with_cursor(|cursor, text| {
+            cursor.delete_word(text);
+        });
     }
 
     pub fn backspace(&mut self) {
-        match self.focused_field {
-            AgentFormField::Name => {
-                if self.editing.is_none() {
-                    self.name.pop();
-                }
-            }
-            AgentFormField::Model => {
-                if !self.model_is_dropdown_mode() {
-                    self.model_text.pop();
-                }
-            }
-            AgentFormField::Description => {
-                self.description.pop();
-            }
-            AgentFormField::SystemPrompt => {
-                self.system_prompt.pop();
-            }
-            AgentFormField::MaxIterations => {
-                self.max_iterations.pop();
-            }
-            _ => {}
-        }
+        let _ = self.with_cursor(|cursor, text| {
+            cursor.backspace(text);
+        });
     }
 
     pub fn selected_base(&self) -> Option<String> {
@@ -4617,6 +4657,39 @@ pub fn render_agents_list_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 }
 
 /// How tall a field's box is. Only the system prompt gets room to breathe.
+/// `text` with a visible cursor at `at`: the character the cursor sits on is
+/// drawn reversed, and at the end of the text a reversed blank stands in for
+/// it, so a field that has the focus always shows where the next character
+/// goes — the same block the prompt draws, in one line.
+fn with_cursor_line<'a>(text: &'a str, at: usize, focused: bool, theme: &Theme) -> Line<'a> {
+    if !focused {
+        return Line::from(text);
+    }
+    let mut at = at.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let before = &text[..at];
+    let under = text[at..].chars().next();
+    let after = under.map(|c| &text[at + c.len_utf8()..]).unwrap_or("");
+    let cursor_style = Style::default()
+        .fg(theme.bg)
+        .bg(theme.primary)
+        .add_modifier(Modifier::REVERSED);
+    let mut spans: Vec<Span<'a>> = Vec::new();
+    if !before.is_empty() {
+        spans.push(Span::raw(before));
+    }
+    match under {
+        Some(c) => spans.push(Span::styled(c.to_string(), cursor_style)),
+        None => spans.push(Span::styled(" ", cursor_style)),
+    }
+    if !after.is_empty() {
+        spans.push(Span::raw(after));
+    }
+    Line::from(spans)
+}
+
 fn agent_field_rows(field: AgentFormField) -> u16 {
     match field {
         AgentFormField::SystemPrompt => 5,
@@ -4756,8 +4829,14 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                     t("agent-form-name")
                 };
                 let color = if is_editing { theme.fg_dim } else { theme.fg };
+                let name = with_cursor_line(
+                    modal.name.as_str(),
+                    modal.cursor.at(),
+                    focused && !is_editing,
+                    theme,
+                );
                 f.render_widget(
-                    Paragraph::new(modal.name.as_str())
+                    Paragraph::new(name)
                         .block(field_block(&title, focused, theme))
                         .style(Style::default().fg(color)),
                     *rect,
@@ -4816,8 +4895,16 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 } else {
                     (t("agent-form-model-free"), modal.model_text.clone())
                 };
+                // Only the free-text model field has a cursor: the dropdown is
+                // a selector, not something to type into.
+                let line = with_cursor_line(
+                    text.as_str(),
+                    modal.cursor.at(),
+                    focused && !modal.model_is_dropdown_mode(),
+                    theme,
+                );
                 f.render_widget(
-                    Paragraph::new(text)
+                    Paragraph::new(line)
                         .block(field_block(&title, focused, theme))
                         .style(Style::default().fg(theme.fg)),
                     *rect,
@@ -4825,8 +4912,14 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             }
             AgentFormField::Description => {
                 let title = t("agent-form-description");
+                let description = with_cursor_line(
+                    modal.description.as_str(),
+                    modal.cursor.at(),
+                    focused,
+                    theme,
+                );
                 f.render_widget(
-                    Paragraph::new(modal.description.as_str())
+                    Paragraph::new(description)
                         .block(field_block(&title, focused, theme))
                         .style(Style::default().fg(theme.fg)),
                     *rect,
@@ -4834,8 +4927,14 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             }
             AgentFormField::SystemPrompt => {
                 let title = t("agent-form-system-prompt");
+                let system_prompt = with_cursor_line(
+                    modal.system_prompt.as_str(),
+                    modal.cursor.at(),
+                    focused,
+                    theme,
+                );
                 f.render_widget(
-                    Paragraph::new(modal.system_prompt.as_str())
+                    Paragraph::new(system_prompt)
                         .wrap(Wrap { trim: false })
                         .block(field_block(&title, focused, theme))
                         .style(Style::default().fg(theme.fg)),
@@ -4866,8 +4965,14 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             }
             AgentFormField::MaxIterations => {
                 let title = t("agent-form-max-iterations");
+                let max_iterations = with_cursor_line(
+                    modal.max_iterations.as_str(),
+                    modal.cursor.at(),
+                    focused,
+                    theme,
+                );
                 f.render_widget(
-                    Paragraph::new(modal.max_iterations.as_str())
+                    Paragraph::new(max_iterations)
                         .block(field_block(&title, focused, theme))
                         .style(Style::default().fg(theme.fg)),
                     *rect,
