@@ -491,7 +491,7 @@ impl DesktopNotifier for WindowsNotifier {
              [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]>$null;\
              [Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom,ContentType=WindowsRuntime]>$null;\
              $x=New-Object Windows.Data.Xml.Dom.XmlDocument;\
-             $x.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$($env:BLAZER_TOAST_TITLE)</text><text>$($env:BLAZER_TOAST_BODY)</text></binding></visual></toast>\");\
+             $x.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$([System.Security.SecurityElement]::Escape($env:BLAZER_TOAST_TITLE))</text><text>$([System.Security.SecurityElement]::Escape($env:BLAZER_TOAST_BODY))</text></binding></visual></toast>\");\
              $t=[Windows.UI.Notifications.ToastNotification]::new($x);\
              $t.Tag=$env:BLAZER_TOAST_TAG;$t.Group='{TOAST_GROUP}';\
              [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{TOAST_APP_ID}').Show($t)"
