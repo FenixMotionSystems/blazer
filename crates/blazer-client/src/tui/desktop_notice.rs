@@ -12,11 +12,11 @@
 //! And a notice already out there is taken back the moment it stops being
 //! true (03-12). «Blazer · Espera tu permiso para bash» sat in the
 //! notification centre the whole afternoon of a permission answered in the
-//! first minute. Now a permission or a question that was answered — from the
-//! TUI, from the web or from the remote control —, a turn that went on, and
-//! the window coming back to the session the notice was about, all take it
-//! back; and a notice that went stale while it waited for its frame is never
-//! shown at all.
+//! first minute. Now a permission or a question that was answered (from the
+//! TUI, from the web or from the remote control), a turn that went on, and the
+//! window coming back to the session the notice was about, all take it back;
+//! and a notice that went stale while it waited for its frame is never shown
+//! at all.
 //!
 //! Taking one back needs the desktop's receipt, a [`NoticeHandle`]. Linux has
 //! `org.freedesktop.Notifications` (`Notify` answers with an id,
