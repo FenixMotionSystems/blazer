@@ -130,6 +130,23 @@ impl App {
         }
     }
 
+    /// Esc while the agent works: the turn stops and what the person had
+    /// queued for after it comes back to the composer, instead of leaving on
+    /// its own as a new turn. Codex gives it back with Shift+←; here the same
+    /// key that says «stop» also says «you keep what you wrote».
+    ///
+    /// Only their own messages come back: orders and the app's own wakes keep
+    /// waiting, as Ctrl+Shift+T already decides. Returns how many did.
+    pub(super) fn cancel_the_turn_and_take_the_queue_back(&mut self) -> usize {
+        self.abandon_active_turn();
+        // If «Otra respuesta» had borrowed the composer, the parked draft comes
+        // back with the cancelled turn.
+        self.cancel_pending_user_question();
+        self.deny_input = None;
+        self.active_goal_objective = None;
+        self.recover_queued_user_messages()
+    }
+
     /// The chips a message's pictures travel with, the same shape a turn's
     /// message carries.
     pub(super) fn chat_image_attachments(
@@ -879,5 +896,81 @@ mod tool_activity_summary_tests {
             5,
             "four tools plus the surplus line: {summary:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod cancelled_turn_gives_the_queue_back_tests {
+    use super::*;
+
+    /// Design of 2026-12-03: Esc cancels the turn and what was waiting in the
+    /// queue comes back to the composer, so a follow-up written for later does
+    /// not leave on its own the moment the turn dies.
+    #[test]
+    fn esc_puts_the_queue_back_in_the_box() {
+        let mut app = App::default();
+        app.status = AppStatus::Generating;
+        app.active_session_mut().unwrap().is_agent_running = true;
+        app.command_queue().push(
+            QueuedCommand::UserTurn {
+                text: "y sube la versión".into(),
+                images: vec![],
+            },
+            CommandPriority::Normal,
+        );
+        app.command_queue().push(
+            QueuedCommand::SlashCommand("/cost".into()),
+            CommandPriority::Normal,
+        );
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "borrador".into();
+            session.input_cursor = session.input.len();
+        }
+
+        assert_eq!(app.cancel_the_turn_and_take_the_queue_back(), 1);
+
+        let session = app.active_session().unwrap();
+        assert_eq!(
+            session.input, "y sube la versión\n\nborrador",
+            "the queued message comes first, the draft after it"
+        );
+        assert_eq!(session.input_cursor, session.input.len());
+        assert_eq!(
+            app.command_queue().len(),
+            1,
+            "an order is not the person's text: it keeps waiting"
+        );
+        assert!(
+            matches!(app.status, AppStatus::Ready),
+            "the turn is cancelled: {:?}",
+            app.status
+        );
+        assert!(!session.is_agent_running);
+    }
+
+    /// A queued «ya» the model had not read either: it comes back too, and
+    /// leaves the box it was waiting in so the next turn cannot deliver it a
+    /// second time.
+    #[test]
+    fn a_queued_now_comes_back_too_and_leaves_the_box() {
+        let mut app = App::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let session = app.active_session_mut().unwrap();
+            session.agent_host_tx = Some(tx);
+            session.is_agent_running = true;
+        }
+        app.status = AppStatus::Generating;
+        assert!(app.send_active_reminder("mira el log".into()));
+
+        assert_eq!(app.cancel_the_turn_and_take_the_queue_back(), 1);
+
+        assert_eq!(app.active_session().unwrap().input, "mira el log");
+        assert!(
+            app.active_session().unwrap().injection_box.is_empty(),
+            "recalled is not delivered"
+        );
+        assert!(app.command_queue().is_empty());
     }
 }
