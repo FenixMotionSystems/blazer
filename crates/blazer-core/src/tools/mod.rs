@@ -671,6 +671,48 @@ fn args_as_object(args: &serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// The arguments a native tool call carries, or the reason they cannot be used.
+///
+/// Providers stream tool arguments as a JSON *string*, and a stream cut in the
+/// middle hands back the first half — `{"path": "/home/user/proy` — which is
+/// what the live capture shows: `arguments are not valid JSON (EOF while
+/// parsing a string at line 1 column 45)`. Turned into an empty object, the
+/// tool ran anyway and answered "Missing 'path' argument", which reads like the
+/// model forgot its own call instead of like the answer was cut.
+///
+/// Refused here, the reason travels back as the tool's result and the model can
+/// call it again with the whole object — the same place a failed tool speaks.
+fn usable_arguments(args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    match &args {
+        serde_json::Value::Object(_) => Ok(args),
+        // A tool that takes nothing is called with nothing.
+        serde_json::Value::Null => Ok(serde_json::Value::Object(Default::default())),
+        serde_json::Value::String(text) if text.trim().is_empty() => {
+            Ok(serde_json::Value::Object(Default::default()))
+        }
+        // Some providers hand the object over as the JSON text of one.
+        serde_json::Value::String(text) => match serde_json::from_str(text) {
+            Ok(value @ serde_json::Value::Object(_)) => Ok(value),
+            _ => Err(cut_arguments(&args)),
+        },
+        _ => Err(cut_arguments(&args)),
+    }
+}
+
+/// The error that goes back to the model when the call's arguments are not an
+/// object: it has to see where it stopped, or it repeats the same call.
+fn cut_arguments(args: &serde_json::Value) -> anyhow::Error {
+    let arrived = match args {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    anyhow::anyhow!(
+        "the tool arguments arrived cut, so nothing was run: they are not a JSON object. \
+         What arrived: {} — call the tool again with the whole object",
+        arrived.chars().take(200).collect::<String>()
+    )
+}
+
 /// Resolve the relative paths in a local runtime's arguments against `root`,
 /// the agent's folder. Absolute paths are left alone; so is every argument
 /// when the runtime knows no folder at all.
@@ -1582,6 +1624,7 @@ impl ToolExecutor {
                 ));
             }
         }
+        let args = usable_arguments(args)?;
         let args = sanitize_args_for_host_policy(
             &tool,
             &args,
@@ -4231,6 +4274,30 @@ mod args_not_an_object_tests {
         let resolved = resolve_local_args(&ToolType::Glob, &args, Some(&root));
         assert_eq!(resolved["pattern"], "*.rs");
         assert_eq!(resolved["path"], root.display().to_string());
+    }
+
+    // 03-12, the other half of the same report: the arguments of a native
+    // tool call cut mid-string (`EOF while parsing a string at line 1 column
+    // 45`). They used to be turned into `{}` and the tool ran anyway, answering
+    // "Missing 'path' argument" — which reads like the model forgot instead of
+    // like the answer was cut, and the model goes on with a wrong idea.
+    //
+    // Refused here, the reason travels back as the tool's own result and the
+    // model can call it again with the whole object.
+    #[tokio::test]
+    async fn arguments_that_arrived_cut_go_back_to_the_model_as_a_tool_error() {
+        let exec = ToolExecutor::new();
+        let cut = serde_json::Value::String(r#"{"path":"/home/user/proy"#.to_string());
+        let error = exec
+            .execute(ToolType::ListDir, cut)
+            .await
+            .expect_err("cut arguments must not run anything")
+            .to_string();
+        assert!(error.contains("arrived cut"), "{error}");
+        assert!(
+            error.contains("/home/user/proy"),
+            "the model has to see where it stopped: {error}"
+        );
     }
 
     #[test]
