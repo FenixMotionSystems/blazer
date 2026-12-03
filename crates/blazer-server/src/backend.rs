@@ -985,6 +985,23 @@ pub struct BackendManager {
     reload_gate: tokio::sync::Mutex<()>,
 }
 
+/// What the subscription's bearer is worth after a look at the store.
+///
+/// Three answers and not a `Result`: two of them are ordinary states of a
+/// server that never linked an account, and the third is the one a person can
+/// act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubscriptionCredential {
+    /// No `chatgpt` provider registered: nothing to renew, nothing to say.
+    NotSubscribed,
+    /// The bearer is good — renewed just now, or never needed renewing.
+    Usable,
+    /// The provider is registered and there is no bearer to send: expired with
+    /// nothing to renew from, or no account linked at all. The person has to
+    /// link it again, and only a message that says so gets them there.
+    Expired,
+}
+
 impl BackendManager {
     pub fn new(config: &Config) -> Result<Self> {
         Self::new_with_routes_path(config, blazer_common::llm::writable_routes_path())
@@ -1407,9 +1424,13 @@ impl BackendManager {
     ///
     /// A no-op unless a `chatgpt` provider is registered, so servers that never
     /// linked an account pay one map lookup.
-    async fn ensure_chatgpt_credential_fresh(&self) {
+    ///
+    /// The caller is told how it went, because "the token is dead and cannot be
+    /// renewed" is a thing a person can fix (link the account again) and a 401
+    /// in a log is not. The request paths do not care and ignore it.
+    async fn ensure_chatgpt_credential_fresh(&self) -> SubscriptionCredential {
         if !self.providers.read().await.contains_key("chatgpt") {
-            return;
+            return SubscriptionCredential::NotSubscribed;
         }
 
         let now = chrono::Utc::now().timestamp();
@@ -1418,14 +1439,12 @@ impl BackendManager {
             match blazer_common::chatgpt_oauth::subscription_credential(&http, "server", now).await
             {
                 Ok(Some(credential)) => credential,
-                // No account linked, or the refresh failed. Either way the
-                // existing config is what we have; the request goes out on it
-                // and the provider's own error is more informative than
-                // anything invented here.
-                Ok(None) => return,
+                // No account linked, or the refresh failed. Either way there is
+                // no bearer to send, and the existing config is only a guess.
+                Ok(None) => return SubscriptionCredential::Expired,
                 Err(error) => {
                     tracing::warn!("chatgpt: could not refresh the subscription token: {error}");
-                    return;
+                    return SubscriptionCredential::Expired;
                 }
             };
 
@@ -1439,16 +1458,17 @@ impl BackendManager {
                 .and_then(|runtime| runtime.config.api_key.as_deref())
                 == Some(credential.access_token.as_str());
             if unchanged {
-                return;
+                return SubscriptionCredential::Usable;
             }
         }
 
         let mut providers = self.providers.write().await;
         let Some(runtime) = providers.get_mut("chatgpt") else {
-            return;
+            return SubscriptionCredential::NotSubscribed;
         };
         runtime.config.api_key = Some(credential.access_token);
         runtime.forget_client();
+        SubscriptionCredential::Usable
     }
 
     pub async fn route_handles(&self) -> Result<BackendRouteHandles> {
@@ -2375,6 +2395,21 @@ impl BackendManager {
         let provider_id = request.provider_id.trim().to_string();
         if provider_id.is_empty() {
             return Err(anyhow!("provider_id cannot be empty"));
+        }
+
+        // The subscription's bearer lives about an hour, and the manager bakes
+        // it into the client it caches: renew it BEFORE the fetch, or the fetch
+        // goes out with a dead token and comes back 401 — which the caller reads
+        // as "no news" and the selector shows a stale list (03-12). Other
+        // providers pay one map lookup for this.
+        if provider_id == "chatgpt"
+            && self.ensure_chatgpt_credential_fresh().await == SubscriptionCredential::Expired
+        {
+            // Asking with a bearer we already know is dead earns a raw refusal
+            // nobody can act on. This one says what to do about it.
+            return Err(anyhow!(
+                blazer_common::chatgpt_oauth::SESSION_EXPIRED_NOTICE
+            ));
         }
 
         let provider_config = {
@@ -8193,6 +8228,187 @@ pub(crate) mod tests {
             .set_model_tool_mode("ghost", "qwen4-max-preview", Some("native".into()))
             .await
             .is_err());
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    // ── The subscription's token expires in about an hour ────────────────────
+    //
+    // 03-12: `refresh_models` asked the provider for its list without renewing
+    // the ChatGPT credential first. The bearer was an hour old, the provider
+    // answered 401, and the caller fell back to the list it already had without
+    // a word — the selector opened with models that no longer existed.
+
+    /// A fake OpenAI-compatible endpoint for `/v1/models` that records every
+    /// `authorization` header it was asked with.
+    async fn spawn_models_upstream(
+        status: &'static str,
+        body: &'static str,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = sock.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                    if String::from_utf8_lossy(&raw).contains("\r\n\r\n") {
+                        break;
+                    }
+                }
+                let asked = String::from_utf8_lossy(&raw).to_string();
+                let authorization = asked
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .starts_with("authorization:")
+                            .then(|| line["authorization:".len()..].trim().to_string())
+                    })
+                    .unwrap_or_default();
+                recorded.lock().unwrap().push(authorization);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen, handle)
+    }
+
+    /// Put one ChatGPT account in the auth store `BLAZER_AUTH_FILE` points at.
+    fn chatgpt_store(expires_at: i64, refresh_token: Option<&str>) {
+        let mut store = blazer_common::auth::AuthStore::default();
+        store.set_oauth_token(
+            "server",
+            "chatgpt",
+            blazer_common::chatgpt_oauth::StoredTokens {
+                access_token: "at-stale".into(),
+                refresh_token: refresh_token.map(str::to_string),
+                expires_at: Some(expires_at),
+                account_id: None,
+            }
+            .to_credential(),
+        );
+        store.save().unwrap();
+    }
+
+    /// The hour is gone and there is nothing to renew with: asking the provider
+    /// with a dead bearer only earns the 401 the caller reads as "no news" —
+    /// and, on the subscription, a 403 from the account endpoint that says
+    /// nothing a person can act on. `refresh_models` says what to do instead,
+    /// and says it without asking.
+    #[tokio::test]
+    async fn a_subscription_refresh_that_cannot_renew_says_the_session_expired() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-chatgpt-expired.json");
+        let auth_path = unique_temp_path("auth-chatgpt-expired.json");
+        let routes_path = unique_temp_path("routes-chatgpt-expired.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        // Expired an hour ago, and no refresh token: `refreshed_if_needed` says
+        // "sign in again" instead of sending it. Nothing here reaches the
+        // network, which is the point.
+        chatgpt_store(1_000, None);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("chatgpt".into());
+        let chatgpt = local_provider("ChatGPT (suscripción)", "gpt-6.2-sol");
+        config.providers.insert("chatgpt".into(), chatgpt);
+
+        let manager = BackendManager::new(&config).unwrap();
+        let error = manager
+            .refresh_models(RefreshModelsRequest {
+                provider_id: "chatgpt".into(),
+            })
+            .await
+            .expect_err("an expired session is not a model list");
+
+        let text = error.to_string();
+        assert!(
+            text.contains("ha caducado") && text.contains("vuelve a vincularla"),
+            "it says what happened, in Spanish: {text}"
+        );
+        assert!(
+            text.contains("has expired") && text.contains("link it again"),
+            "and in English: {text}"
+        );
+        assert!(
+            !text.contains("HTTP 4"),
+            "not the provider's raw refusal: {text}"
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// The other half of the guard: a provider that is not the subscription is
+    /// refreshed as always, even with a stale ChatGPT account in the store.
+    #[tokio::test]
+    async fn another_provider_refreshes_without_a_subscription_token() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-chatgpt-other.json");
+        let auth_path = unique_temp_path("auth-chatgpt-other.json");
+        let routes_path = unique_temp_path("routes-chatgpt-other.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        chatgpt_store(1_000, None);
+
+        let body = r#"{"data":[{"id":"mimo-v2"}]}"#;
+        let (base, seen, upstream) = spawn_models_upstream("200 OK", body).await;
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut local = local_provider("Local", "mimo-v2");
+        local.base_url = base;
+        local.api_key = Some("sk-local".into());
+        config.providers.insert("local".into(), local);
+        // The subscription is configured too: it just is not the one asked.
+        let mut chatgpt = local_provider("ChatGPT (suscripción)", "gpt-6.2-sol");
+        chatgpt.base_url = "http://127.0.0.1:9/v1".into();
+        config.providers.insert("chatgpt".into(), chatgpt);
+
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .refresh_models(RefreshModelsRequest {
+                provider_id: "local".into(),
+            })
+            .await
+            .expect("a provider that is not the subscription is untouched");
+        upstream.abort();
+
+        // The list, and the price book that rides along with it: two requests,
+        // both on this provider's key.
+        let headers = seen.lock().unwrap().clone();
+        assert!(!headers.is_empty(), "the provider was asked: {headers:?}");
+        assert!(
+            headers.iter().all(|header| header == "Bearer sk-local"),
+            "the subscription's dead token is not this provider's business: {headers:?}"
+        );
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);

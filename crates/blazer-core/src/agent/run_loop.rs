@@ -7365,6 +7365,134 @@ pub(crate) mod native_loop_tests {
         assert_eq!(inputs.len(), 1, "nothing ran, the turn ended on the reply");
     }
 
+    /// Una herramienta que hace panic deja de colgar la sesión (03-12).
+    ///
+    /// El pánico desenrollaba la tarea del bucle: no salía ningún
+    /// `ToolCompleted`, la tarjeta se quedaba en «glob (running)» y el turno en
+    /// «Generando…» para siempre. Ahora el pánico se recoge donde se ejecuta la
+    /// herramienta y vuelve al modelo como un error normal: el modelo lo lee y
+    /// el turno termina.
+    ///
+    /// La herramienta falsa es el gancho de las pruebas del ejecutor
+    /// (`tools::panic_on_the_next_call_to`): el match de `ToolType` es
+    /// exhaustivo y no hay forma de meter una de verdad.
+    #[tokio::test]
+    async fn a_tool_that_panics_is_a_tool_error_and_the_turn_goes_on() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "Miro los ficheros.".into(),
+                },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_boom".into(),
+                    name: "glob".into(),
+                    arguments: serde_json::json!({"pattern": "*", "path": "."}),
+                }]),
+                done(),
+            ],
+            // The model was asked again, which is the whole point: the turn did
+            // not die with the tool.
+            vec![
+                StreamEvent::Token {
+                    content: "The tool broke; I will use grep instead.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("tool-panic-turn".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        crate::tools::panic_on_the_next_call_to("glob");
+        agent
+            .run_with_images("lista los ficheros".to_string(), vec![])
+            .await
+            .expect("the turn survives a tool's panic");
+
+        // What the model was told, on the wire it reads.
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(
+            inputs.len(),
+            2,
+            "the model had to be asked again after the failed tool"
+        );
+        let result = inputs[1]
+            .messages
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("the tool answered");
+        assert!(
+            result.content.contains("falló internamente"),
+            "the panic is a tool error, in the transcript: {}",
+            result.content
+        );
+        assert!(
+            result.content.contains("blew up on purpose"),
+            "and it carries the detail: {}",
+            result.content
+        );
+        assert!(
+            !result.content.contains("panicked at"),
+            "no unwinding noise reached the model: {}",
+            result.content
+        );
+        drop(inputs);
+
+        // And the surface was told too: a failed ToolCompleted, not a call that
+        // is running for ever.
+        let mut events = Vec::new();
+        while let Ok(message) = event_rx.try_recv() {
+            events.push(message);
+        }
+        // The id is the turn's own, not the provider's `call_boom`: what names
+        // the call is the failure it carries.
+        let completed = events
+            .iter()
+            .find_map(|message| match message {
+                AgentMessage::ToolCompleted { result, .. }
+                    if result.output.contains("falló internamente") =>
+                {
+                    Some(result)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the tool completed: {events:?}"));
+        assert!(!completed.success, "a failed tool, not a running one");
+        assert!(
+            completed
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("falló internamente")),
+            "{completed:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|message| matches!(message, AgentMessage::ResponseComplete { .. })),
+            "the turn ended: {events:?}"
+        );
+
+        // The session is still usable: the next turn answers normally.
+        provider.push_script(vec![
+            StreamEvent::Token {
+                content: "Sigo aquí.".into(),
+            },
+            done(),
+        ]);
+        agent
+            .run_with_images("¿sigues?".to_string(), vec![])
+            .await
+            .expect("the session is alive after the panic");
+    }
+
     #[tokio::test]
     async fn native_mode_runs_native_calls_through_the_same_pipeline() {
         let dir = tempfile::TempDir::new().unwrap();

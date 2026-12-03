@@ -288,20 +288,37 @@ impl App {
                             .as_ref()
                             .and_then(|state| state.active_model.clone())
                     });
+                    // Read before the modal takes it: the notice of a failed
+                    // refresh names the list it is about.
+                    let refresh_title = title.clone();
                     let message =
                         self.open_model_picker_modal(title, subtitle, models, current);
                     let refreshed_provider = provider_id.clone();
                     let refresh_url = server_url.clone();
+                    let lang = self.lang.clone();
                     self.spawn_selector(async move {
-                        let state = Self::refresh_server_backend_models(
-                            &refresh_url,
-                            &refreshed_provider,
-                        )
-                        .await
-                        .ok();
-                        SelectorOutcome::ServerModelPickerRefreshed {
-                            state,
-                            provider_id: refreshed_provider,
+                        match Self::refresh_server_backend_models(&refresh_url, &refreshed_provider)
+                            .await
+                        {
+                            Ok(state) => SelectorOutcome::ServerModelPickerRefreshed {
+                                state,
+                                provider_id: refreshed_provider,
+                            },
+                            // The picker keeps the list it opened with, and the
+                            // person is told that is what it is: a cached list
+                            // that could not be renewed is not a list that is
+                            // right (03-12).
+                            Err(error) => SelectorOutcome::Settled {
+                                state: None,
+                                remember_selection: false,
+                                close_modal: false,
+                                message: i18n::t(
+                                    &lang,
+                                    "model-picker-refresh-error",
+                                    &[("msg", &refresh_title), ("error", &error)],
+                                )
+                                .to_string(),
+                            },
                         }
                     });
                     return message;
@@ -309,22 +326,31 @@ impl App {
                 let lang = self.lang.clone();
                 let announced = provider_id.clone();
                 self.spawn_selector(async move {
-                    let result = match Self::refresh_server_backend_models(&server_url, &provider_id)
-                        .await
-                    {
-                        Ok(state) => Ok(state),
-                        Err(_) => Self::fetch_server_backend_state_async(&server_url).await,
-                    };
+                    // Two round trips, and the second one only when the first
+                    // failed: refreshing the provider's list is the direct
+                    // question, reading the cached state is the fallback. Both
+                    // refusals are worth naming — the second alone reads as
+                    // "the server is gone" when what happened is "the provider
+                    // refused and then the state did too".
+                    let result =
+                        match Self::refresh_server_backend_models(&server_url, &provider_id).await {
+                            Ok(state) => Ok(state),
+                            Err(refused) => {
+                                Self::fetch_server_backend_state_async(&server_url)
+                                    .await
+                                    .map_err(|read| (refused, read))
+                            }
+                        };
                     match result {
                         Ok(state) => SelectorOutcome::ServerModelPicker { state, provider_id },
-                        Err(error) => SelectorOutcome::Settled {
+                        Err((refused, read)) => SelectorOutcome::Settled {
                             state: None,
                             remember_selection: false,
                             close_modal: false,
                             message: i18n::t(
                                 &lang,
-                                "model-picker-fetch-models-error",
-                                &[("error", &error)],
+                                "model-picker-server-read-error",
+                                &[("error", &read), ("error2", &refused)],
                             )
                             .to_string(),
                         },
@@ -588,6 +614,105 @@ mod tests {
         app
     }
 
+    /// An app in server mode that knows nothing yet: the cold branch, where the
+    /// picker has to ask before it can open.
+    fn server_app_without_known_models() -> App {
+        let mut app = App::default();
+        app.lang = i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        // Refuses the connection at once: both round trips fail without a
+        // network, which is what this test is about.
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:1".into());
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
+            .expect("the session takes the pair");
+        app
+    }
+
+    fn system_notices(app: &App) -> String {
+        app.active_session()
+            .map(|session| {
+                session
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(message.role, MessageRole::System))
+                    .map(|message| message.content.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+
+    /// Drain what the selector asked until it has answered (or time is up).
+    async fn settle_selectors(app: &mut App) {
+        for _ in 0..300 {
+            if app.poll_selector_inbox() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The list opens at once with what was cached, and the refresh behind it
+    /// can fail — until now that was swallowed: the picker said "lista
+    /// cacheada" and nothing said the refresh had not happened (03-12). The
+    /// claves `model-picker-refresh-error` and `model-picker-server-read-error`
+    /// had been in the `.ftl` without a single use since `ba0aef61`.
+    #[tokio::test]
+    async fn a_refresh_that_fails_says_the_list_is_the_one_it_had() {
+        let mut app = server_app_with_known_models();
+        app.open_model_picker();
+        settle_selectors(&mut app).await;
+
+        // The picker stays open with the list it opened with, and the filter
+        // (none yet) is still its own business.
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("the picker must not close because a refresh failed");
+        };
+        assert!(
+            modal.subtitle.contains("lista cacheada"),
+            "the subtitle still says what the list is: {}",
+            modal.subtitle
+        );
+        let title = modal.title.clone();
+        let notices = system_notices(&app);
+        assert!(
+            notices.contains("No se pudieron refrescar modelos ahora mismo"),
+            "the failed refresh is said out loud: {notices}"
+        );
+        assert!(
+            notices.contains(&title),
+            "and it names the same list the picker shows ({title}): {notices}"
+        );
+    }
+
+    /// The cold branch: no cached list, so the picker asks — and when both the
+    /// refresh and the fallback read fail, the sentence names both. Only the
+    /// second one used to be shown, which read as "the server is gone".
+    #[tokio::test]
+    async fn a_server_that_cannot_be_read_names_both_refusals() {
+        let mut app = server_app_without_known_models();
+        let announced = app.open_model_picker();
+        assert!(
+            announced.contains("Consultando los modelos"),
+            "the cold branch says it is asking: {announced}"
+        );
+        settle_selectors(&mut app).await;
+
+        assert!(
+            app.modal.is_none(),
+            "there is no list to open, so no picker"
+        );
+        let notices = system_notices(&app);
+        assert!(
+            notices.contains("No se pudieron leer los modelos del server"),
+            "the read that failed is named: {notices}"
+        );
+        assert!(
+            notices.contains("refresh también falló"),
+            "and so is the refresh before it: {notices}"
+        );
+    }
+
     /// 03-12: `/model` se quedaba en «Consultando los modelos de chatgpt en el
     /// servidor…» y el selector no aparecía hasta que el servidor terminaba de
     /// preguntarle al proveedor. Con la lista que ya se conoce, el selector se
@@ -644,7 +769,7 @@ mod tests {
             ];
         }
         app.settle_selector_outcome(SelectorOutcome::ServerModelPickerRefreshed {
-            state: Some(refreshed),
+            state: refreshed,
             provider_id: "chatgpt".to_string(),
         });
 

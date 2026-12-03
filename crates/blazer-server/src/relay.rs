@@ -11,7 +11,7 @@ use axum::{
     Json,
 };
 use blazer_common::llm::{CallKind, ChatInput, ChatMessage, ImageAttachment, StreamEvent};
-use blazer_common::provider_error::{classify, is_retryable};
+use blazer_common::provider_error::{classify, is_retryable, ProviderErrorKind};
 use blazer_common::retry::{backoff_delay, RetryConfig};
 use blazer_common::stream_guard::{guard_events, StreamLimits};
 use futures::{stream, Stream};
@@ -345,11 +345,23 @@ impl RelayTurns {
     /// A new answer in the same conversation means the previous one is stale:
     /// nobody wants the two of them writing to one session, and on a local
     /// model the second waits for the first to free the slot.
-    pub fn begin(self: &Arc<Self>, session_id: Option<&str>) -> RelayTurn {
+    ///
+    /// That is true of a conversation's turns and of nothing else. A one-shot
+    /// that merely NAMES the conversation it belongs to — a title, a recap, the
+    /// web filter — is not a second answer: it leaves the turn alone and is
+    /// left alone, so the two run to their own ends (03-12: a title arriving
+    /// while the person waited cut the turn, and a turn cut the title). It
+    /// therefore takes no place in the map, and the only thing that ends it is
+    /// its own surface leaving.
+    pub fn begin(self: &Arc<Self>, session_id: Option<&str>, kind: CallKind) -> RelayTurn {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let cancel = CancellationToken::new();
         // A request that names no conversation is nobody's second answer: it
         // cancels nothing and is only cancelled by its own surface leaving.
+        let session_id = match kind {
+            CallKind::Aux => None,
+            CallKind::Session => session_id,
+        };
         let displaced = session_id.and_then(|session_id| {
             let mut live = self.live.lock().unwrap_or_else(|poison| poison.into_inner());
             live.insert(
@@ -545,9 +557,16 @@ pub async fn relay_chat_completions(
     // One call per conversation, and the previous one is cancelled when this
     // one starts: a stop or a second answer has to reach the provider, or a
     // local model keeps the slot busy writing into a stream nobody reads.
-    let turn = state
-        .relay_turns
-        .begin(request.blazer_session_id.as_deref().map(str::trim).filter(|id| !id.is_empty()));
+    let turn = state.relay_turns.begin(
+        request
+            .blazer_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty()),
+        // And what it is for: a one-shot that names this conversation must not
+        // displace its turn, nor the turn it.
+        slot_kind,
+    );
     let rx = stream_with_retry(
         provider,
         input,
@@ -965,9 +984,52 @@ fn relay_finish_reason(provider: Option<String>, had_tool_calls: bool) -> String
     }
 }
 
+/// The error object the relay hands back when the provider refused.
+///
+/// Until now it was `{"error": {"message": "<prose>"}}` and nothing else, so a
+/// client had to recognise the class from the text, and the hour a spent
+/// subscription comes back only survived because `responses.rs` had written it
+/// into that text (`lote 64` read it back out of the prose). Both facts travel
+/// as fields now: `type: "usage_limit_reached"`, then `resets_at`,
+/// `resets_in_seconds` and `window_minutes`, read from the message the provider
+/// client built — its own JSON body plus Blazer's `[reset_at=… window=…]`
+/// marker.
+///
+/// Nothing is invented. A field the refusal did not name is absent here, and
+/// every other class keeps the plain `message` it always had: a
+/// `rate_limit_exceeded` is a wait, not a window, and marking it as one would
+/// stop the retry that fixes it.
+fn relay_error_object(message: &str) -> serde_json::Value {
+    let mut error = serde_json::Map::new();
+    error.insert("message".into(), serde_json::json!(message));
+    if classify(None, message) != ProviderErrorKind::SubscriptionLimit {
+        return serde_json::Value::Object(error);
+    }
+    let window = blazer_common::provider_error::subscription_window(message);
+    error.insert("type".into(), serde_json::json!("usage_limit_reached"));
+    // The absolute instant, from either wording: the provider's own epoch, else
+    // "in N seconds" against this call's clock. The relative figure travels
+    // too, because that is the one a clock cannot get wrong between two hosts.
+    let resets_at = window.resets_at.or_else(|| {
+        window
+            .resets_in_seconds
+            .map(|seconds| chrono::Utc::now().timestamp() + seconds as i64)
+    });
+    if let Some(at) = resets_at {
+        error.insert("resets_at".into(), serde_json::json!(at));
+    }
+    if let Some(seconds) = window.resets_in_seconds {
+        error.insert("resets_in_seconds".into(), serde_json::json!(seconds));
+    }
+    if let Some(minutes) = window.minutes {
+        error.insert("window_minutes".into(), serde_json::json!(minutes));
+    }
+    serde_json::Value::Object(error)
+}
+
 /// The terminal frame for a stream that ends without an answer to hand over.
 fn error_terminal(message: &str) -> String {
-    let chunk = serde_json::json!({ "error": { "message": message } });
+    let chunk = serde_json::json!({ "error": relay_error_object(message) });
     format!("data: {chunk}\n\ndata: [DONE]\n\n")
 }
 
@@ -1226,7 +1288,7 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
             StreamEvent::Error { message } => {
                 return (
                     StatusCode::BAD_GATEWAY,
-                    Json(serde_json::json!({ "error": { "message": message } })),
+                    Json(serde_json::json!({ "error": relay_error_object(&message) })),
                 )
                     .into_response();
             }
@@ -1686,11 +1748,11 @@ mod tests {
 
         let (tx, rx) = mpsc::channel(4);
         let turns = Arc::new(RelayTurns::new());
-        let turn = turns.begin(Some("conv-1"));
+        let turn = turns.begin(Some("conv-1"), CallKind::Session);
         let mut sse = Box::pin(sse_stream(rx, turn));
 
         // The next answer for the same conversation takes its place.
-        let replacement = turns.begin(Some("conv-1"));
+        let replacement = turns.begin(Some("conv-1"), CallKind::Session);
         // What a cancelled provider answers with: a `Done` and nothing else.
         tx.send(done_with(None)).await.unwrap();
 
@@ -1708,7 +1770,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel(4);
         let turns = Arc::new(RelayTurns::new());
-        let turn = turns.begin(Some("conv-1"));
+        let turn = turns.begin(Some("conv-1"), CallKind::Session);
         let mut sse = Box::pin(sse_stream(rx, turn));
         tx.send(StreamEvent::Token { content: "Blur Cam y".into() })
             .await
@@ -1804,7 +1866,7 @@ mod tests {
 
         let provider = Arc::new(EndlessProvider::default());
         let turns = Arc::new(RelayTurns::new());
-        let turn = turns.begin(Some("conv-1"));
+        let turn = turns.begin(Some("conv-1"), CallKind::Session);
         let rx = stream_with_retry(
             provider.clone(),
             endless_input(),
@@ -1836,17 +1898,123 @@ mod tests {
         );
     }
 
+    /// A one-shot that names the conversation is not a second answer to it.
+    ///
+    /// 03-12: the title and the recap travel to the relay with the
+    /// conversation's own `blazer_session_id`, and `RelayTurns` cancelled the
+    /// live call of that conversation — so the title cut the turn the person
+    /// was waiting for, or the turn cut the title, and one of the two ended
+    /// with nothing at all.
+    #[tokio::test]
+    async fn an_auxiliary_call_and_a_turn_share_a_conversation_and_both_finish() {
+        use futures::StreamExt;
+
+        let turns = Arc::new(RelayTurns::new());
+
+        let (turn_tx, turn_rx) = mpsc::channel(4);
+        let session = turns.begin(Some("conv-1"), CallKind::Session);
+        let session_token = session.cancel_token();
+        let mut turn_frames = Box::pin(sse_stream(turn_rx, session));
+
+        let (aux_tx, aux_rx) = mpsc::channel(4);
+        let aux = turns.begin(Some("conv-1"), CallKind::Aux);
+        let aux_token = aux.cancel_token();
+        let mut aux_frames = Box::pin(sse_stream(aux_rx, aux));
+
+        assert!(
+            !session_token.is_cancelled(),
+            "a title does not displace the turn it belongs to"
+        );
+        assert!(!aux_token.is_cancelled(), "and is not displaced either");
+        assert_eq!(turns.live(), 1, "a one-shot takes no place in the map");
+
+        // Both answer: the turn with fewer words, the title its own.
+        turn_tx
+            .send(StreamEvent::Token {
+                content: "sigo".into(),
+            })
+            .await
+            .unwrap();
+        turn_tx.send(done_with(Some("stop"))).await.unwrap();
+        aux_tx
+            .send(StreamEvent::Token {
+                content: "un título".into(),
+            })
+            .await
+            .unwrap();
+        aux_tx.send(done_with(Some("stop"))).await.unwrap();
+
+        let mut collected = String::new();
+        while let Some(Ok(bytes)) = turn_frames.next().await {
+            collected.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        let mut collected_aux = String::new();
+        while let Some(Ok(bytes)) = aux_frames.next().await {
+            collected_aux.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        assert!(collected.contains("sigo"), "the turn answered: {collected}");
+        assert!(
+            collected.contains("\"finish_reason\":\"stop\""),
+            "the turn finished on its own ending: {collected}"
+        );
+        assert!(
+            collected_aux.contains("un título"),
+            "the title answered: {collected_aux}"
+        );
+        assert!(
+            collected_aux.contains("\"finish_reason\":\"stop\""),
+            "and finished too: {collected_aux}"
+        );
+        // Neither ended because the other took its place: a displaced call says
+        // so in its own terminal frame, and neither of these does. (Both turns
+        // are dropped now, which cancels what is left of them by design.)
+        for frames in [&collected, &collected_aux] {
+            assert!(
+                !frames.contains("cancelled"),
+                "nobody was displaced: {frames}"
+            );
+        }
+    }
+
+    /// And the other direction: a new turn still ends the previous answer of
+    /// its conversation, and the aux call running beside it survives.
+    #[tokio::test]
+    async fn a_new_turn_displaces_the_previous_one_and_leaves_the_aux_call_alone() {
+        let turns = Arc::new(RelayTurns::new());
+        let first = turns.begin(Some("conv-1"), CallKind::Session);
+        let first_token = first.cancel_token();
+        let aux = turns.begin(Some("conv-1"), CallKind::Aux);
+        let aux_token = aux.cancel_token();
+
+        let second = turns.begin(Some("conv-1"), CallKind::Session);
+        assert!(
+            first_token.is_cancelled(),
+            "the answer it replaces is cancelled"
+        );
+        assert!(
+            !aux_token.is_cancelled(),
+            "the one-shot that named the same conversation is untouched"
+        );
+        assert!(!second.cancel_token().is_cancelled(), "the new one runs");
+        assert_eq!(turns.live(), 1, "one turn per conversation");
+
+        drop(first);
+        drop(second);
+        drop(aux);
+        assert_eq!(turns.live(), 0);
+    }
+
     /// A second answer in the same conversation means the first one is stale:
     /// it is cancelled as the new one starts, so two generations never write to
     /// one session and the slot is free for the next.
     #[tokio::test]
     async fn a_second_answer_in_the_same_conversation_cancels_the_first() {
         let turns = Arc::new(RelayTurns::new());
-        let first = turns.begin(Some("conv-1"));
+        let first = turns.begin(Some("conv-1"), CallKind::Session);
         let first_token = first.cancel_token();
         assert!(!first_token.is_cancelled());
 
-        let second = turns.begin(Some("conv-1"));
+        let second = turns.begin(Some("conv-1"), CallKind::Session);
         assert!(
             first_token.is_cancelled(),
             "the answer it replaces is cancelled"
@@ -1855,7 +2023,7 @@ mod tests {
         assert_eq!(turns.live(), 1, "one call per conversation");
 
         // Another conversation is nobody's business.
-        let other = turns.begin(Some("conv-2"));
+        let other = turns.begin(Some("conv-2"), CallKind::Session);
         assert!(!second.cancel_token().is_cancelled());
         assert_eq!(turns.live(), 2);
 
@@ -3423,4 +3591,246 @@ mod tests {
         assert_eq!(request.provider_id.as_deref(), Some("p"));
         assert!(!request.extra.contains_key("provider_id"));
     }
+
+    // ── A spent subscription, as a class and an hour ─────────────────────────
+    //
+    // 03-12: relay.rs forwarded the provider's 429 as `{"error":{"message":…}}`
+    // and nothing else. The TUI had to recognise the class from the prose, and
+    // the hour only survived because `responses.rs` wrote it into the text as
+    // `[reset_at=… window=…]` for it to read back (lote 64). Both facts now
+    // travel as fields: `type: "usage_limit_reached"`, `resets_at` /
+    // `resets_in_seconds`, and the window.
+
+    /// A one-shot upstream that answers a POST with `status` and `body`, and
+    /// counts the POSTs it received: a retried call is a second one.
+    async fn spawn_refusing_upstream(
+        status: &'static str,
+        headers: String,
+        body: &'static str,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let counted = posts.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let read = socket.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let length: usize = text
+                            .lines()
+                            .find_map(|line| {
+                                let line = line.to_ascii_lowercase();
+                                line.strip_prefix("content-length:")
+                                    .and_then(|value| value.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= head_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                if String::from_utf8_lossy(&raw).starts_with("POST") {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), posts, handle)
+    }
+
+    fn subscription_provider(base_url: String) -> Arc<dyn blazer_common::llm::LlmProvider> {
+        blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+            provider: blazer_common::llm::ProviderKind::OpenAiResponses,
+            base_url,
+            model_name: Some("gpt-6.2-sol".into()),
+            ..Default::default()
+        })
+    }
+
+    /// The hour, as the person reads it: the local `HH:MM` of an epoch.
+    fn hour_of(at: i64) -> String {
+        use chrono::TimeZone as _;
+        chrono::Local
+            .timestamp_opt(at, 0)
+            .single()
+            .expect("a real instant")
+            .format("%H:%M")
+            .to_string()
+    }
+
+    /// A 429 `usage_limit_reached` from a fake ChatGPT upstream, through the
+    /// relay's own retry loop and its SSE writer, read back the way the TUI
+    /// reads a frame (`stream_guard::stream_error_in_frame`). The class and the
+    /// hour have to arrive as fields, the call must not be retried, and the
+    /// notice the person sees must name the hour and the window.
+    #[tokio::test]
+    async fn a_spent_subscription_reaches_the_client_with_its_class_and_its_hour() {
+        use futures::StreamExt;
+
+        // The body without `resets_in_seconds`: what the Responses client can
+        // only say from the response's own window headers, which it appends to
+        // the refusal as Blazer's `[reset_at=… window=…]` marker.
+        const BODY: &str = r#"{"error":{"type":"usage_limit_reached","message":"You have hit your ChatGPT usage limit","plan_type":"plus"}}"#;
+        const RESET_AT: i64 = 1_764_000_000;
+        let (base, posts, upstream) = spawn_refusing_upstream(
+            "429 Too Many Requests",
+            format!(concat!(
+                "x-codex-primary-used-percent: 100\r\n",
+                "x-codex-primary-window-minutes: 300\r\n",
+                "x-codex-primary-reset-at: {}\r\n",
+            ), RESET_AT),
+            BODY,
+        )
+        .await;
+
+        let turns = Arc::new(RelayTurns::new());
+        let turn = turns.begin(Some("conv-1"), CallKind::Session);
+        let rx = stream_with_retry(
+            subscription_provider(base),
+            ChatInput {
+                messages: vec![ChatMessage::text("user", "hola")],
+                ..Default::default()
+            },
+            relay_limits(),
+            turn.cancel_token(),
+        )
+        .await;
+        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut frames = String::new();
+        while let Some(Ok(bytes)) = sse.next().await {
+            frames.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        upstream.abort();
+
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            1,
+            "a spent window is not a passing rate limit: no second POST\n{frames}"
+        );
+
+        // What the TUI reads: the error frame, with the class and the hour on
+        // the object rather than guessed from the prose.
+        let data = frames
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .find(|payload| payload.contains("\"error\""))
+            .unwrap_or_else(|| panic!("no error frame: {frames}"));
+        let frame: serde_json::Value = serde_json::from_str(data).expect("the frame is JSON");
+        let error = &frame["error"];
+        assert_eq!(error["type"], "usage_limit_reached", "{frame}");
+        assert_eq!(error["resets_at"], RESET_AT, "{frame}");
+        assert_eq!(error["window_minutes"], 300, "{frame}");
+
+        let detail = blazer_common::stream_guard::stream_error_in_frame(None, &frame)
+            .expect("the frame is an error");
+        let kind = blazer_common::provider_error::classify(None, &detail);
+        assert_eq!(
+            kind,
+            blazer_common::provider_error::ProviderErrorKind::SubscriptionLimit,
+            "the wire said which class it is: {detail}"
+        );
+        assert!(
+            !blazer_common::provider_error::is_retryable(kind),
+            "waiting does not refill a window: {detail}"
+        );
+        let notice = blazer_common::provider_error::subscription_limit_notice(kind, &detail)
+            .unwrap_or_else(|| panic!("a spent subscription has a notice: {detail}"));
+        assert!(
+            notice.contains(&hour_of(RESET_AT)),
+            "the notice names the hour it comes back: {notice}"
+        );
+        assert!(
+            notice.contains("5 h") && notice.contains("5-hour"),
+            "and the window it belongs to: {notice}"
+        );
+    }
+
+    /// Every other class keeps the shapeless error it always had. A rate limit
+    /// is a wait, and dressing it as a spent window would stop the retry that
+    /// fixes it.
+    #[test]
+    fn an_ordinary_rate_limit_is_not_dressed_as_a_spent_window() {
+        let message = "HTTP 429 (rate limit / quota): slow down";
+        let object = relay_error_object(message);
+        assert_eq!(object["message"], message);
+        assert!(
+            object.get("type").is_none(),
+            "no class is invented for a plain 429: {object}"
+        );
+        assert!(object.get("resets_at").is_none(), "{object}");
+        assert_eq!(
+            object.as_object().map(|map| map.len()),
+            Some(1),
+            "only the message travels: {object}"
+        );
+    }
+
+    /// The other wording: the body says `resets_in_seconds`, which is what the
+    /// notice reads first. Same shape on the wire, no window headers needed.
+    #[tokio::test]
+    async fn a_spent_subscription_that_says_its_seconds_still_carries_the_hour() {
+        use futures::StreamExt;
+
+        const BODY: &str = r#"{"error":{"type":"usage_limit_reached","message":"You have hit your ChatGPT usage limit","resets_in_seconds":1800}}"#;
+        let (base, posts, upstream) =
+            spawn_refusing_upstream("429 Too Many Requests", String::new(), BODY).await;
+
+        let turns = Arc::new(RelayTurns::new());
+        let turn = turns.begin(Some("conv-2"), CallKind::Session);
+        let rx = stream_with_retry(
+            subscription_provider(base),
+            ChatInput {
+                messages: vec![ChatMessage::text("user", "hola")],
+                ..Default::default()
+            },
+            relay_limits(),
+            turn.cancel_token(),
+        )
+        .await;
+        let mut sse = Box::pin(sse_stream(rx, turn));
+        let mut frames = String::new();
+        while let Some(Ok(bytes)) = sse.next().await {
+            frames.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        upstream.abort();
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "{frames}");
+
+        let data = frames
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .find(|payload| payload.contains("\"error\""))
+            .unwrap_or_else(|| panic!("no error frame: {frames}"));
+        let frame: serde_json::Value = serde_json::from_str(data).expect("the frame is JSON");
+        assert_eq!(frame["error"]["type"], "usage_limit_reached", "{frame}");
+        assert_eq!(frame["error"]["resets_in_seconds"], 1800, "{frame}");
+
+        let detail = blazer_common::stream_guard::stream_error_in_frame(None, &frame)
+            .expect("the frame is an error");
+        let kind = blazer_common::provider_error::classify(None, &detail);
+        // The clock is the test's, so the hour is checkable.
+        let now = chrono::Local::now();
+        let notice = blazer_common::provider_error::subscription_limit_notice_at(kind, &detail, now)
+            .unwrap_or_else(|| panic!("a spent subscription has a notice: {detail}"));
+        let at = hour_of(now.timestamp() + 1800);
+        assert!(notice.contains(&at), "the hour the body gave: {notice}");
+    }
+
 }

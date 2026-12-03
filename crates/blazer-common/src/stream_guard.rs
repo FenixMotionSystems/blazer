@@ -279,7 +279,20 @@ pub fn stream_error_in_frame(event_name: Option<&str>, data: &Value) -> Option<S
         }
         other => other.to_string(),
     };
-    Some(text.chars().take(500).collect())
+    // What a spent subscription's window is, when the wire says it as fields.
+    //
+    // The relay forwards the provider's 429 as an error object carrying
+    // `type: "usage_limit_reached"` and the hour (`resets_at`,
+    // `resets_in_seconds`, `window_minutes`), because the prose beside them is
+    // a provider's JSON body with no shape of its own. Read those first: the
+    // text markers below are only what a provider that says it in words — or a
+    // client with no relay in front of it — leaves behind. Appended after the
+    // truncation so a long body cannot cut the hour off.
+    let mut text: String = text.chars().take(500).collect();
+    if let Some(window) = crate::provider_error::subscription_window_from_object(body) {
+        text.push_str(&crate::provider_error::subscription_marker(&window));
+    }
+    Some(text)
 }
 
 /// The message for an error frame found inside the stream.
@@ -512,6 +525,43 @@ pub(crate) mod test_server {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The relay names the class and the hour as fields, because the prose
+    /// beside them is a provider's JSON body with no shape of its own. This is
+    /// the client's half: what the frame says has to reach the classifier and
+    /// the notice without any of it being read out of the text.
+    #[test]
+    fn a_relay_that_names_the_window_is_read_before_its_prose() {
+        use crate::provider_error::{classify, subscription_limit_notice, ProviderErrorKind};
+
+        // No hour anywhere in the prose — the marker can only come from the
+        // fields. `resets_at` is an epoch in 2026.
+        let frame = json!({
+            "error": {
+                "message": "HTTP 429 (rate limit / quota): slow down",
+                "type": "usage_limit_reached",
+                "resets_at": 1_764_000_000i64,
+                "window_minutes": 300,
+            }
+        });
+        let detail = stream_error_in_frame(None, &frame).expect("an error frame");
+        let kind = classify(None, &detail);
+        assert_eq!(
+            kind,
+            ProviderErrorKind::SubscriptionLimit,
+            "the wire named the class: {detail}"
+        );
+        assert!(!crate::provider_error::is_retryable(kind), "{detail}");
+        let notice = subscription_limit_notice(kind, &detail).expect("a notice");
+        assert!(
+            notice.contains("5 h") && notice.contains("5-hour"),
+            "the window travels too: {notice}"
+        );
+        assert!(
+            !notice.contains("cuando se renueve la ventana"),
+            "the hour cannot be missing when the frame gave it: {notice}"
+        );
+    }
 
     #[test]
     fn defaults_are_generous_and_cloud_is_the_tighter_one() {

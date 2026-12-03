@@ -133,10 +133,11 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
     // left shrink. A fixed 55/45 split used to drop the spend on a narrow
     // terminal while the title kept its fifty characters.
     let right_needed = {
-        let spend = app
-            .session_spend()
-            .header_text()
-            .map_or(0, |text| display_width(&text) + 3);
+        // Measured with what the bar PAINTS, not with what the ledger says: on
+        // a plan the price is not painted at all, so reserving room for it took
+        // those columns from the title and the folder and cut them for a figure
+        // nobody was going to see (03-12).
+        let spend = spend_text_for_the_bar(app).map_or(0, |text| display_width(&text) + 3);
         let windows: usize = blazer_common::usage::windows_for_status_bar(&app.usage_windows)
             .iter()
             .map(|w| display_width(&format!("{} {:.0}%", w.label, w.remaining_percent())) + 3)
@@ -1200,6 +1201,49 @@ mod narrow_header_tests {
             .collect();
         assert!(!screen.contains("$0.00"), "{screen}");
         assert!(screen.contains("5h 0%"), "a hundred spent, nothing left: {screen}");
+    }
+
+    /// A subscription paints no price, so it may not reserve one either.
+    ///
+    /// The bar measured its right-hand side with `session_spend().header_text()`
+    /// — `$9999.99` for a plan whose turns are all unpriced — and handed those
+    /// columns to a figure that is never drawn, which cut the title and the
+    /// folder (03-12). What it reserves now is what it paints, so the number in
+    /// the ledger cannot change a screen that does not show it.
+    #[test]
+    fn a_subscription_reserves_the_room_it_paints_and_no_more() {
+        let header_with_price = |usd: f64| {
+            let mut app = App::default();
+            app.lang = crate::tui::i18n::lang_es();
+            app.connection_snapshot.provider = Some("chatgpt".to_string());
+            app.set_session_spend_for_tests(SessionSpend {
+                usd,
+                calls: 3,
+                unpriced: 0,
+                ..Default::default()
+            });
+            app.project_label =
+                "~/proyectos/a-rather-long-folder-name/with/more/levels/blazer".to_string();
+            let mut terminal = Terminal::new(TestBackend::new(96, 2)).unwrap();
+            terminal
+                .draw(|f| render_top_bar(f, f.area(), &mut app, &Theme::default()))
+                .unwrap();
+            let screen: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(!screen.contains("$"), "no price on a plan: {screen}");
+            screen
+        };
+
+        assert_eq!(
+            header_with_price(0.0),
+            header_with_price(9_999.99),
+            "a price the bar does not paint cannot take room from the title"
+        );
     }
 
     /// A metered provider keeps its price: two instruments, two currencies.
