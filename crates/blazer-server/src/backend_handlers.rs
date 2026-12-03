@@ -999,40 +999,15 @@ pub(crate) async fn set_model_tool_mode_handler(
 /// given provider/model combination actually supports, instead of showing a
 /// fixed list for every provider regardless of what the upstream API accepts
 /// (mirrors the TUI's `filter_effort_options_for_provider`).
-/// Ask the endpoint what reasoning control it actually has, so the effort list
-/// isn't limited to models someone wrote into the static table. Any failure —
-/// unknown provider, not a llama.cpp server, unreachable — falls back to empty
-/// caps, which leaves the table in charge exactly as before.
-async fn probe_reasoning_caps(
-    state: &AppState,
-    provider_id: &str,
-) -> blazer_common::reasoning::ReasoningCaps {
-    use blazer_common::reasoning::ReasoningCaps;
-    let Ok(handle) = state.backend.provider_handle_for(provider_id, None).await else {
-        return ReasoningCaps::default();
-    };
-    let url = blazer_common::reasoning::props_url_for_base(&handle.config.base_url);
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return ReasoningCaps::default(),
-    };
-    match client.get(&url).send().await {
-        Ok(response) => match response.text().await {
-            Ok(body) => blazer_common::reasoning::parse_props_caps(&body),
-            Err(_) => ReasoningCaps::default(),
-        },
-        Err(_) => ReasoningCaps::default(),
-    }
-}
-
+///
+/// The caps come from the same cached `/props` probe the snapshot reads
+/// (`BackendManager::probed_effort_caps`), so the two surfaces cannot answer
+/// with different ladders (review of lot 66, B2).
 pub(crate) async fn valid_efforts_handler(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ValidEffortsQuery>,
 ) -> impl IntoResponse {
-    let caps = probe_reasoning_caps(&state, &query.provider_id).await;
+    let caps = state.backend.probed_effort_caps(&query.provider_id).await;
     // A hand-written ladder (`modelOverrides.<model>.effortValues`) is the
     // person's own statement about this model, so it needs no probe and no
     // catalogue: it is read from the provider's config and wins.
