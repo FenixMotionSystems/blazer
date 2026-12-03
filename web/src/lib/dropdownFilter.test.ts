@@ -76,10 +76,27 @@ const DROPDOWN_SOURCE = readFileSync(
   'utf8',
 );
 
+const PANEL_SOURCE = readFileSync(
+  new URL('./components/agentes/AgentProjectPanel.svelte', import.meta.url),
+  'utf8',
+);
+
 describe('the dropdown that holds a long list', () => {
   test('draws its filter with the shared rules', () => {
     expect(DROPDOWN_SOURCE).toContain("from '$lib/dropdownFilter'");
     expect(DROPDOWN_SOURCE).toContain('filterDropdownOptions');
     expect(DROPDOWN_SOURCE).toContain('searchable');
+  });
+});
+
+describe('the agent editor', () => {
+  test('turns the filter on for its model field', () => {
+    // The field the defect was reported on: «Modelo recomendado». A box on the
+    // permission or the thinking picker would be noise, so it stays opt-in.
+    const field = PANEL_SOURCE.slice(
+      PANEL_SOURCE.indexOf('{copy.recommendedModel}'),
+      PANEL_SOURCE.indexOf('{copy.agentModelHint}'),
+    );
+    expect(field).toContain('searchable');
   });
 });
