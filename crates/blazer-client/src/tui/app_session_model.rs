@@ -904,6 +904,63 @@ mod tests {
         );
     }
 
+    /// Reopening a ChatGPT session in server mode: the pair in the transcript
+    /// is the one that answers, so it is the one the bar names. Not the
+    /// server's active route and not `client.toml` (03-12: the bar said
+    /// `gpt-6.2-sol` while the session was saved on `gpt-6-astra`).
+    #[tokio::test]
+    async fn a_session_reopened_in_server_mode_keeps_the_pair_it_was_saved_with() {
+        let _home = crate::tui::test_env::HomeGuard::new();
+        let sessions_dir = tempfile::tempdir().unwrap();
+        let id = "chatgpt-astra";
+        let mut store = SessionStore::new_in_dir(sessions_dir.path(), id).unwrap();
+        store.ensure_open().unwrap();
+        store
+            .append_metadata(Some("Sesión de ChatGPT"), None, Some("chat"))
+            .unwrap();
+        store.append_model_pair("chatgpt", "gpt-6-astra").unwrap();
+        drop(store);
+
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        // What `client.toml` says in this process: another model entirely.
+        app.connection_snapshot.model = Some("modelo-de-client-toml".into());
+        app.connection_snapshot.provider = Some("local".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [{
+                    "id": "local", "label": "Local", "provider": "openai",
+                    "baseUrl": "http://server:8181", "activeModel": "inkling-2-mini",
+                    "models": ["inkling-2-mini"]
+                }]
+            }))
+            .unwrap(),
+        );
+        app.sessions.clear();
+        app.active_session_id = None;
+        app.load_session_from_picker_entry_in_dir(&picker_entry(id), sessions_dir.path())
+            .unwrap();
+
+        assert_eq!(
+            app.active_turn_model_pair(),
+            (
+                Some("gpt-6-astra".to_string()),
+                Some("chatgpt".to_string())
+            ),
+            "the pair the session was saved with is the one that answers"
+        );
+        assert_eq!(
+            app.active_provider_and_model(),
+            ("chatgpt".to_string(), "gpt-6-astra".to_string()),
+            "and the one the bar names: one source, not two"
+        );
+    }
+
     #[test]
     fn the_tui_does_not_call_select_on_model_or_provider() {
         let mut app = App::default();

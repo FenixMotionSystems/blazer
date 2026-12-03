@@ -156,7 +156,7 @@ impl App {
 
         let now = chrono::Utc::now().timestamp();
         let mut window_refs: Vec<&blazer_common::usage::UsageWindow> =
-            self.usage_windows.iter().collect();
+            self.usage_windows_of_this_pair().iter().collect();
         window_refs.sort_by_key(|window| window.window_minutes);
         let windows = window_refs
             .into_iter()

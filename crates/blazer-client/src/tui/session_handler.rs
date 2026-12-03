@@ -48,6 +48,14 @@ impl App {
             // sessions on the same subscription report the same figure and the
             // newest answer is the true one.
             AgentMessage::UsageWindows(windows) => {
+                // Whose windows these are: the provider the session that spent
+                // them is on. Kept beside them, because the bar is describing
+                // whatever session is on screen by then.
+                self.usage_windows_provider = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|session| session.provider_id.clone())
+                    .or_else(|| self.active_turn_model_pair().1);
                 self.usage_windows = windows;
             }
             AgentMessage::LlmCallUsage {

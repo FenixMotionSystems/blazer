@@ -448,6 +448,11 @@ pub struct App {
     /// so every session on it reports the same figure and the newest answer is
     /// the true one. Empty for the providers that say nothing, which is most.
     pub(crate) usage_windows: Vec<blazer_common::usage::UsageWindow>,
+    /// The provider that announced those windows. A window is a share of an
+    /// account, and an account belongs to one provider: painted beside another
+    /// provider's price it reads as that provider's allowance (03-12, `5h 100%`
+    /// left over from a ChatGPT session next to a metered one).
+    pub(crate) usage_windows_provider: Option<String>,
     /// The system prompt figure the provider's own tokenizer counted, filled
     /// in by `spawn_prompt_measure` and read by `/status`; see
     /// `app_context_measure`.
@@ -975,6 +980,7 @@ impl Default for App {
             last_arrow_up: None,
             last_arrow_down: None,
             usage_windows: Vec::new(),
+            usage_windows_provider: None,
             prompt_measure: Default::default(),
             pending_turns: Vec::new(),
             pending_build: None,
