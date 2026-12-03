@@ -3097,6 +3097,28 @@ where
                                 // a match takes the first arm that fits, and
                                 // that one fits every modifier including this
                                 // one. Same shape as the Delete bug.
+                                // Alt+↑, the key of the queue: the topmost
+                                // message the person wrote jumps from «at the
+                                // end» to «now», and the same key brings it
+                                // back. It must sit above `(KeyCode::Up, _)`,
+                                // which fits every modifier.
+                                (KeyCode::Up, modifiers)
+                                    if modifiers == KeyModifiers::ALT
+                                        && app.modal.is_none()
+                                        && app.startup_complete =>
+                                {
+                                    match app.flip_queued_message_kind() {
+                                        QueuedKindFlip::Promoted => {
+                                            app.push_system_message(tr!(app, "queue-promoted"))
+                                        }
+                                        QueuedKindFlip::Demoted => {
+                                            app.push_system_message(tr!(app, "queue-demoted"))
+                                        }
+                                        QueuedKindFlip::NobodyListening => app
+                                            .push_system_message(tr!(app, "queue-cannot-promote")),
+                                        QueuedKindFlip::Nothing => {}
+                                    }
+                                }
                                 (KeyCode::Up, KeyModifiers::CONTROL) => {
                                     app.scroll_up_by(1);
                                 }

@@ -378,6 +378,20 @@ struct PendingBuild {
 }
 
 /// Application state
+/// What Alt+↑ did to the queue, so the key and the person are told the same
+/// thing (design of 2026-12-03, B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueuedKindFlip {
+    /// A message left «at the end» now waits for the next safe step.
+    Promoted,
+    /// A «now» the model had not read yet went back to the end of the turn.
+    Demoted,
+    /// Nothing changed: no message of theirs to move.
+    Nothing,
+    /// The turn is closing, so there is no next safe step to promise.
+    NobodyListening,
+}
+
 /// What started an agent run from the TUI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubmitKind {

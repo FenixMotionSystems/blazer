@@ -247,6 +247,9 @@ generation-cancelled = Generation cancelled by user.
 queue-recovered-all = Queued messages returned to the input box: { $count }.
 queue-nothing-recoverable = Nothing of yours to recover: only commands are queued.
 queue-recovered = First queue item recovered to input for editing.
+queue-promoted = ⚡ Moved up: it will read it at the next step.
+queue-demoted = ⏳ Back at the end: it will be delivered when the agent finishes its turn.
+queue-cannot-promote = Cannot move it up: the turn is ending; it goes out right away.
 reminder-failed = Could not send reminder (agent not active).
 tool-rejected = Do not use that tool. { $reason }
 tool-rejected-stop = Generation stopped by tool rejection. Redirecting order…
@@ -581,7 +584,7 @@ probe-note-openai-only = measured call: OpenAI-compatible providers only for now
 input-title-steer = Steer
 queue-empty = queue empty
 in-queue = In queue:
-queue-edit-hint = · Ctrl+T edit · Ctrl+Shift+T recover
+queue-edit-hint = · Alt+↑ now / at the end · Ctrl+T edit · Ctrl+Shift+T recover
 queue-modal-hint = · waits for the modal to close
 images-title = Attachments
 esc-remove-last = Esc removes last
@@ -1682,6 +1685,11 @@ help-key-ctrl-enter-detail = Sends the text and attached images as a visible rem
 help-key-ctrl-shift-enter-title = Ctrl+Shift+Enter
 help-key-ctrl-shift-enter-summary = Steer: cancel and reorient the current task.
 help-key-ctrl-shift-enter-detail = Cancels the current generation and injects your new text as an explicit direction change. If the agent is not working, it is sent as a message still marked as a direction change. Requires a terminal that supports the Kitty keyboard protocol; in VSCode's integrated terminal it may not register — use "!steer <text>" as normal text instead, which always works.
+
+help-key-alt-up-title = Alt+↑
+help-key-alt-up-summary = Switch a queued message between «at the end» and «now».
+help-key-alt-up-detail =
+    Acts on the first message of yours waiting in the queue. If it was going «at the end», it becomes «now» and the agent reads it at the next opening (when the running tool or answer finishes), without cutting anything. If it has not read it yet, the same key puts it back «at the end», so it goes out when the agent finishes its turn. Orders and the app's own notices do not change kind.
 
 help-key-bang-steer-title = !steer <text>
 help-key-bang-steer-summary = Prefix your message to steer the agent's current task.
