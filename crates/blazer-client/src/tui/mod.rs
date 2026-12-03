@@ -184,6 +184,7 @@ mod app_undo_redo;
 mod app_usage;
 mod paste;
 mod prompt_guard;
+mod prompt_history;
 pub mod chrome;
 mod clipboard;
 mod command_families;
@@ -1712,14 +1713,37 @@ impl App {
         self.handle_submit_kind(SubmitKind::Typed).await;
     }
 
-    /// Record a composer line for the up-arrow history. A command with a
-    /// credential as an argument is executed but never remembered.
+    /// Record a composer line for the up-arrow history, and file it under the
+    /// project so the next run of the TUI still has it. A command with a
+    /// credential as an argument is executed but never remembered, anywhere.
     fn remember_input(session: &mut session_state::TuiSessionState, input: &str) {
         if input.is_empty() || command_carries_secret(input) {
             return;
         }
         session.input_history.push(input.to_string());
         session.input_history_index = None;
+        if let Some(project) = Self::history_project(session) {
+            prompt_history::remember(&project, input);
+        }
+    }
+
+    /// The folder a session's history is filed under: the project it was opened
+    /// in, and the folder the TUI was launched in when the session has none yet
+    /// (a brand-new conversation is exactly that case).
+    pub(super) fn history_project(session: &session_state::TuiSessionState) -> Option<String> {
+        let dir = session
+            .workspace_dir
+            .clone()
+            .or_else(|| {
+                session
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.project_dir.clone())
+                    .map(std::path::PathBuf::from)
+            })
+            .unwrap_or_else(Self::current_workspace_dir);
+        let dir = dir.to_string_lossy().trim().to_string();
+        (!dir.is_empty()).then_some(dir)
     }
 
     async fn handle_submit_kind(&mut self, kind: SubmitKind) {
