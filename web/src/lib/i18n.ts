@@ -502,6 +502,11 @@ export const I18N = {
     memory: 'Memoria',
     configure: 'Configurar',
     cancel: 'Cancelar',
+    // The box a long dropdown (`Dropdown.svelte`) opens with. Same rules as the
+    // provider search: words, accents folded, and a broken regex told, not thrown.
+    dropdownFilterPlaceholder: 'Escribe para filtrar…',
+    dropdownNoMatches: 'Nada coincide con lo que escribiste',
+    dropdownBadFilter: 'Esa búsqueda no es válida: {error}',
     loading: 'Cargando…',
     own: 'Propia',
     accept: 'Aceptar',
@@ -1463,6 +1468,9 @@ export const I18N = {
     memory: 'Memory',
     configure: 'Configure',
     cancel: 'Cancel',
+    dropdownFilterPlaceholder: 'Type to filter…',
+    dropdownNoMatches: 'Nothing matches what you typed',
+    dropdownBadFilter: 'That search is not valid: {error}',
     loading: 'Loading…',
     own: 'Own',
     accept: 'Accept',
