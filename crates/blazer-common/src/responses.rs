@@ -118,6 +118,32 @@ fn accepts_max_output_tokens(url: &str) -> bool {
     !url.contains("chatgpt.com")
 }
 
+/// What goes in `prompt_cache_key`: the key the provider uses to find the
+/// prefix it cached for the previous call of this same conversation.
+///
+/// Without it the ChatGPT subscription (endpoint Responses, `store: false`)
+/// never hits its own cache: the log of 2026-12-02 shows
+/// `prefix intact; 11/13 messages shared with the previous call input=13126
+/// cached=Some(0) hit=0%` on every turn, and «caché 3 %» across 11 calls to
+/// `gpt-6.2-sol`. The provider cannot know two requests are the same
+/// conversation when the only thing that says so is a field Blazer never sent.
+///
+/// The rule is Codex's (`codex-rs/core/src/client.rs`,
+/// `prompt_cache_key_policy` / `session_derived_cache_key`): the session id by
+/// default; for a sub-agent, `<origin>:<parent thread>` — a child is launched
+/// with the parent's system prompt, so the parent's cached prefix is the one
+/// worth reusing. Blazer's origin for a child is `subagent`.
+fn prompt_cache_key(session_id: Option<&str>, session_parent: Option<&str>) -> Option<String> {
+    let parent = session_parent.map(str::trim).filter(|id| !id.is_empty());
+    if let Some(parent) = parent {
+        return Some(format!("subagent:{parent}"));
+    }
+    session_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 /// The summary lines inside a reasoning item, in order.
 ///
 /// Empty for an item that carries none — which is the normal state on
@@ -452,6 +478,14 @@ impl LlmProvider for OpenAiResponsesClient {
         // See llm::opencode_session_header — per-request, because the provider
         // config (and the client built from it) is shared across sessions.
         let session_id = input.session_id.clone();
+        // Codex sends this on every Responses request, and the ChatGPT
+        // subscription is exactly the endpoint that needs it: `store: false`
+        // means the provider keeps no conversation, so the cache key is the
+        // only thing that says which prefix to reuse. See `prompt_cache_key`.
+        let cache_key = prompt_cache_key(
+            input.session_id.as_deref(),
+            input.session_parent.as_deref(),
+        );
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let temperature = input.temperature.or(self.config.temperature);
         // Per-turn wins over the model-wide setting (see ChatInput).
@@ -472,6 +506,9 @@ impl LlmProvider for OpenAiResponsesClient {
                 // on someone else's account.
                 "store": false,
             });
+            if let Some(key) = cache_key {
+                body["prompt_cache_key"] = json!(key);
+            }
             if !input.system.trim().is_empty() {
                 body["instructions"] = json!(input.system);
             }
