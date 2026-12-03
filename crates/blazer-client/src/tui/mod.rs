@@ -695,6 +695,11 @@ pub struct App {
     server_link: Option<crate::server_link::ServerLink>,
     /// One notice per outage, however many messages are typed into it.
     server_hold_announced: bool,
+    /// Whether this outage took something with it: a turn cut mid-answer, or a
+    /// message parked in the queue. Only then is «the server is back» news —
+    /// a blip that lost nobody anything is not (03-12: three notices in three
+    /// minutes while aura was compiling).
+    server_outage_cost_something: bool,
 
     // Shared-memory index entries fetched from the server's /api/memory
 
@@ -1041,6 +1046,7 @@ impl Default for App {
             sync_folders: Vec::new(),
             server_link: None,
             server_hold_announced: false,
+            server_outage_cost_something: false,
             shared_memory_entries: Vec::new(),
             approval_selected: 0,
             deny_input: None,
@@ -2325,17 +2331,7 @@ impl App {
             // provider "unknown" (9 rows 2026-10-21, unpriced and ungroupable)
             // — while the server-side state it already holds names the active
             // provider exactly.
-            .provider_id_opt(if connection_mode == "server" {
-                self.server_backend_state
-                    .as_ref()
-                    .map(|state| state.active_provider_id.clone())
-                    .filter(|id| !id.trim().is_empty())
-            } else {
-                self.connection_snapshot
-                    .provider
-                    .clone()
-                    .filter(|id| !id.trim().is_empty())
-            })
+            .provider_id_opt(self.turn_provider_id())
             .provider_catalog(if connection_mode == "server" {
                 // The server's providers, each as a relay client that names
                 // its own provider_id. A child pinned to another provider can

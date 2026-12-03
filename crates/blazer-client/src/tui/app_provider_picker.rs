@@ -313,6 +313,7 @@ impl App {
             }
             self.close_modal();
             self.handle_command("/provider chatgpt");
+            self.open_model_picker_after_provider("chatgpt");
             return true;
         }
 
@@ -322,7 +323,27 @@ impl App {
 
         self.close_modal();
         self.handle_command(&format!("/provider {}", entry.provider_id));
+        self.open_model_picker_after_provider(&entry.provider_id);
         true
+    }
+
+    /// After a provider is chosen, its model: the flow is provider → model →
+    /// effort, and this used to stop at the provider. The list only opened
+    /// with a second `/model`, so the effort question — asked once a model is
+    /// picked — never came at all.
+    fn open_model_picker_after_provider(&mut self, provider_id: &str) {
+        if self.session_model_pair().1.as_deref() != Some(provider_id) {
+            // The switch was refused: a list of another provider's models
+            // would be a lie about what the next turn will send.
+            return;
+        }
+        let message = match self.server_backend_state.clone() {
+            Some(state) => self
+                .open_server_model_picker_from_state(&state, provider_id)
+                .unwrap_or_else(|| self.open_model_picker()),
+            None => self.open_model_picker(),
+        };
+        self.push_system_message(message);
     }
 
     pub(super) fn begin_provider_picker_api_key_edit(&mut self) -> bool {
@@ -2065,5 +2086,83 @@ mod models_inbox_tests {
             Some("lista lista")
         );
         assert!(!app.poll_models_inbox(), "an empty inbox changes nothing");
+    }
+
+    /// Choosing a provider is half the job: the flow the task asked for is
+    /// provider → its models → that model's effort. It used to stop at the
+    /// provider — the list only opened with a second `/model` — so the effort
+    /// question never came.
+    #[tokio::test]
+    async fn choosing_a_provider_asks_for_its_model_next() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:9".into());
+        app.server_backend_state = Some(
+            serde_json::from_value(serde_json::json!({
+                "activeProviderId": "local",
+                "activeProviderLabel": "Local",
+                "activeModel": "inkling-2-mini",
+                "providers": [
+                    {
+                        "id": "local",
+                        "label": "Local",
+                        "provider": "openai",
+                        "baseUrl": "http://local",
+                        "activeModel": "inkling-2-mini",
+                        "models": ["inkling-2-mini"]
+                    },
+                    {
+                        "id": "opencode-go",
+                        "label": "OpenCode Go",
+                        "provider": "opencode",
+                        "baseUrl": "http://opencode",
+                        "activeModel": "deepseek-v4-flash",
+                        "models": ["deepseek-v4-flash", "kimi-k3"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        );
+        app.set_focused_session_pair(Some("local".into()), Some("inkling-2-mini".into()))
+            .unwrap();
+        let entry = |id: &str, label: &str, current: bool| ProviderPickerEntry {
+            label: label.into(),
+            detail: id.into(),
+            provider_id: id.into(),
+            current,
+            source: ProviderPickerSource::Server,
+            api_key_configured: true,
+            api_key_env: None,
+            provider_kind: None,
+            base_url: Some(format!("http://{id}")),
+            model_name: None,
+            configured: true,
+        };
+        app.open_provider_picker_modal(
+            "Proveedores",
+            "server",
+            vec![
+                entry("local", "Local", true),
+                entry("opencode-go", "OpenCode Go", false),
+            ],
+        );
+        assert!(app.move_provider_picker_selection(1));
+
+        assert!(app.confirm_provider_picker().await);
+
+        assert_eq!(
+            app.session_model_pair().1.as_deref(),
+            Some("opencode-go"),
+            "the session moved to the chosen provider"
+        );
+        let Some(AppModal::ModelPicker(modal)) = app.modal.as_ref() else {
+            panic!("choosing a provider must ask for its model next");
+        };
+        assert_eq!(
+            modal.all_models,
+            vec!["deepseek-v4-flash".to_string(), "kimi-k3".to_string()],
+            "the list of the provider that was chosen"
+        );
     }
 }

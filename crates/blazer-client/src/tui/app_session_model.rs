@@ -34,6 +34,27 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// The provider the turn's agent is told it is on: the ledger line it
+    /// would write and the `provider` of every assistant row in the transcript.
+    ///
+    /// In server mode it is the session's own, because that is the pair the
+    /// turn actually sends. Reading the server's active provider here is how
+    /// every answer of a ChatGPT session ended up saved as
+    /// `"provider":"local"` (03-12), which then told the next resume that the
+    /// session belonged to a model that does not serve it.
+    pub(super) fn turn_provider_id(&self) -> Option<String> {
+        if self.resolved_connection_mode_snapshot() == "server" {
+            // The session's own provider, completed with the server's only when
+            // the session has none: the same rule the turn's request follows.
+            Some(self.session_server_provider_id()).filter(|id| !id.trim().is_empty())
+        } else {
+            self.connection_snapshot
+                .provider
+                .clone()
+                .filter(|id| !id.trim().is_empty())
+        }
+    }
+
     /// The pair a session born without one inherits: this installation's
     /// default. `client.toml` in direct mode, the server's current state in
     /// server mode.
@@ -324,7 +345,29 @@ pub(super) fn complete_session_pair(
     let (model, provider) = (non_empty(model), non_empty(provider));
     let (default_model, default_provider) = default;
     match (model, provider) {
-        (Some(model), Some(provider)) => (Some(model), Some(provider)),
+        (Some(model), Some(provider)) => {
+            // The stored half can be wrong: the pair used to be written with
+            // the server's active provider instead of the session's, so a
+            // ChatGPT session said `local` (03-12). When the named provider
+            // does not advertise the model and exactly ONE other does, that is
+            // the provider the model belongs to. Anything less certain (two
+            // candidates, a provider with no list) keeps what was recorded.
+            let serving = state.and_then(|state| {
+                let by_id = |id: &str| state.providers.iter().find(|p| p.id == id);
+                let stored = by_id(&provider)?;
+                if stored.models.iter().any(|m| m.trim() == model) {
+                    return None;
+                }
+                let mut candidates = state
+                    .providers
+                    .iter()
+                    .filter(|p| p.models.iter().any(|m| m.trim() == model));
+                let only = candidates.next()?;
+                candidates.next().is_none().then(|| only.id.clone())
+            });
+            let provider = serving.unwrap_or(provider);
+            (Some(model), Some(provider))
+        }
         (None, None) => (default_model, default_provider),
         (Some(model), None) => {
             let serving = state.and_then(|state| {
@@ -378,6 +421,99 @@ mod pair_tests {
             ]
         }))
         .unwrap()
+    }
+
+    /// 03-12: cada respuesta de la sesión de ChatGPT se guardó con
+    /// `"provider":"local"` — el proveedor activo del servidor — porque el
+    /// agente se construía con él. La sesión iba por `chatgpt`, y es eso lo que
+    /// el turno manda y lo que la respuesta tiene que dejar escrito.
+    #[test]
+    fn a_server_session_tells_the_agent_its_own_provider() {
+        use crate::tui::App;
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:1".into());
+        app.server_backend_state = Some(aura("local", "inkling-2-mini"));
+        app.set_focused_session_pair(Some("chatgpt".into()), Some("gpt-6.2-sol".into()))
+            .expect("the session takes the pair");
+
+        assert_eq!(
+            app.turn_provider_id().as_deref(),
+            Some("chatgpt"),
+            "the session's provider, not the server's"
+        );
+    }
+
+    /// Una sesión sin pareja sí hereda lo que el servidor tenga activo: es el
+    /// único dato que hay.
+    #[test]
+    fn a_session_with_no_pair_inherits_the_servers_provider() {
+        use crate::tui::App;
+        let mut app = App::default();
+        app.connection_snapshot.mode = Some("server".into());
+        app.connection_snapshot.server_url = Some("http://127.0.0.1:1".into());
+        app.server_backend_state = Some(aura("local", "inkling-2-mini"));
+        app.set_focused_session_pair(None, None)
+            .expect("the session takes the empty pair");
+
+        assert_eq!(app.turn_provider_id().as_deref(), Some("local"));
+    }
+
+    /// El servidor de la 03-12: local con inkling, ChatGPT con gpt-6.2-sol.
+    fn with_chatgpt() -> ServerBackendStateView {
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": "local",
+            "activeProviderLabel": "Local",
+            "activeModel": "inkling-2-mini",
+            "providers": [
+                {"id": "local", "label": "Local", "provider": "openai", "baseUrl": "u",
+                 "activeModel": "inkling-2-mini", "models": ["inkling-2-mini"]},
+                {"id": "chatgpt", "label": "ChatGPT (suscripción)", "provider": "openai",
+                 "baseUrl": "https://chatgpt.com/backend-api/codex",
+                 "activeModel": "gpt-6.2-sol", "models": ["gpt-6.2-sol", "gpt-6.1-terra"]}
+            ]
+        }))
+        .unwrap()
+    }
+
+    /// 03-12: las dos sesiones de ChatGPT guardaron «local» como proveedor de
+    /// gpt-6.2-sol — el del servidor, no el suyo. `local` no sirve ese modelo y
+    /// `chatgpt` sí: al reabrir, la pareja se repara en vez de mandar el modelo
+    /// al endpoint equivocado.
+    #[test]
+    fn a_stored_pair_whose_provider_does_not_serve_the_model_is_repaired() {
+        let state = with_chatgpt();
+        let default = pair("inkling-2-mini", "local");
+        assert_eq!(
+            complete_session_pair(
+                Some("gpt-6.2-sol"),
+                Some("local"),
+                Some(&state),
+                default.clone()
+            ),
+            pair("gpt-6.2-sol", "chatgpt")
+        );
+        // Lo que el proveedor sí sirve no se toca.
+        assert_eq!(
+            complete_session_pair(
+                Some("inkling-2-mini"),
+                Some("local"),
+                Some(&state),
+                default.clone()
+            ),
+            pair("inkling-2-mini", "local")
+        );
+        // Y un modelo que nadie anuncia se queda como está: el proveedor puede
+        // tener una lista vieja, y adivinar sería peor que no saber.
+        assert_eq!(
+            complete_session_pair(
+                Some("modelo-nuevo"),
+                Some("local"),
+                Some(&state),
+                default.clone()
+            ),
+            pair("modelo-nuevo", "local")
+        );
     }
 
     fn pair(model: &str, provider: &str) -> (Option<String>, Option<String>) {
