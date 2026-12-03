@@ -1450,7 +1450,8 @@ mod cache_affinity {
     async fn capture_with(input: ChatInput, response_headers: &str) -> Captured {
         let sse: &'static str = ONE_COMPLETED;
         let (base, server) = spawn_sse_server_capturing(sse, response_headers).await;
-        let client = OpenAiResponsesClient::new(config(&base));
+        // The subscription's own shape: the headers only exist for it.
+        let client = OpenAiResponsesClient::new(config(&format!("{base}/backend-api/codex")));
         let mut rx = client.stream_completion(input, CancellationToken::new());
         while rx.recv().await.is_some() {}
         server.await.unwrap()
@@ -1565,6 +1566,57 @@ mod cache_affinity {
             "a token from a finished turn must not leak into the next: {}",
             captured.head
         );
+    }
+
+    /// Codex sends these four only to OpenAI. A third-party `/responses` — a
+    /// local runtime, a gateway, another vendor — has no use for our
+    /// conversation id, and it is not its business. Lote 71 sent them to every
+    /// endpoint; this test pins them to the subscription and the OpenAI API.
+    #[tokio::test]
+    async fn another_provider_gets_none_of_the_affinity_headers() {
+        let sse: &'static str = ONE_COMPLETED;
+        let (base, server) = spawn_sse_server_capturing(sse, "").await;
+        let mut input = chat_input();
+        input.session_id = Some("conv-7c19ddf3".into());
+        let turn = TurnState::new();
+        turn.remember("route-77");
+        input.turn_state = Some(turn);
+        // The plain endpoint the helper builds: no Codex backend path, no
+        // OpenAI host.
+        let client = OpenAiResponsesClient::new(config(&base));
+        let mut rx = client.stream_completion(input, CancellationToken::new());
+        while rx.recv().await.is_some() {}
+        let captured = server.await.unwrap();
+        for header in [
+            "session-id",
+            "thread-id",
+            "x-client-request-id",
+            "x-codex-turn-state",
+        ] {
+            assert!(
+                captured.header(header).is_none(),
+                "{header} went to a provider that is not OpenAI: {}",
+                captured.head
+            );
+        }
+    }
+
+    /// The rule itself: the subscription's backend path and the public API,
+    /// nothing else.
+    #[test]
+    fn only_openai_endpoints_are_told_the_conversation() {
+        assert!(carries_codex_affinity(
+            "https://chatgpt.com/backend-api/codex/responses"
+        ));
+        assert!(carries_codex_affinity(
+            "https://api.openai.com/v1/responses"
+        ));
+        assert!(!carries_codex_affinity(
+            "https://api.mistral.ai/v1/responses"
+        ));
+        assert!(!carries_codex_affinity(
+            "http://127.0.0.1:8080/v1/responses"
+        ));
     }
 }
 
