@@ -32,6 +32,18 @@ pub const CALLBACK_PATH: &str = "/auth/callback";
 /// mid-stream holding a token that expired while it ran.
 pub const REFRESH_SKEW_SECS: i64 = 300;
 
+/// What a person reads when the subscription's token is gone and cannot be
+/// renewed: the account has to be linked again.
+///
+/// Two languages in one string, like the rest of what the core and the server
+/// write: neither the TUI nor the web translates, they show it. Written here
+/// because the sentence belongs to whoever owns the credential, and because
+/// both surfaces have to say the same thing — the TUI's model selector shows it
+/// as the refresh error and the web shows it in the providers panel.
+pub const SESSION_EXPIRED_NOTICE: &str = "La sesión de ChatGPT ha caducado: vuelve a \
+     vincularla desde Ajustes → Proveedores. / Your ChatGPT session has expired: link it \
+     again from Settings → Providers.";
+
 #[derive(Debug, Clone)]
 pub struct PkceCodes {
     pub code_verifier: String,
