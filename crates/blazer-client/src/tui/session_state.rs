@@ -51,6 +51,11 @@ pub struct TuiSessionState {
     /// Last rendered width available to this session's input text, excluding the prompt prefix.
     pub input_available_width: usize,
     pub input_history: Vec<String>,
+    /// Whether this session has already merged `history.jsonl` into
+    /// `input_history`. Read once per session: the file holds what this
+    /// project asked on earlier runs, and re-reading it on every ↑ would throw
+    /// away where the arrows are.
+    pub disk_history_loaded: bool,
     pub input_history_index: Option<usize>,
     pub input_draft: String,
     /// Ctrl+R: the incremental search over `input_history`, while it is open.
@@ -215,6 +220,7 @@ impl TuiSessionState {
             input_cursor: 0,
             input_available_width: 0,
             input_history: vec![],
+            disk_history_loaded: false,
             input_history_index: None,
             input_draft: String::new(),
             history_search: None,

@@ -188,22 +188,55 @@ impl App {
         true
     }
 
+    /// Put this project's `history.jsonl` in front of what this run already has,
+    /// once per session.
+    ///
+    /// It used to be read only when the in-memory list was empty, which is true
+    /// exactly once: before the first message of the session. After that ↑ and
+    /// Ctrl+R answered from what this run had written, and the two hundred
+    /// lines of yesterday were unreachable until the TUI was restarted (03-12).
+    fn load_disk_history_once(&mut self) {
+        let Some(s) = self.active_session_mut() else {
+            return;
+        };
+        if s.disk_history_loaded {
+            return;
+        }
+        s.disk_history_loaded = true;
+        let Some(project) = App::history_project(s) else {
+            return;
+        };
+        let from_disk = crate::tui::prompt_history::load(&project);
+        if from_disk.is_empty() {
+            return;
+        }
+        // Oldest first, and this run's lines stay behind: the newest line is
+        // still the last one, which is where ↑ starts.
+        let mut merged: Vec<String> = from_disk
+            .into_iter()
+            .filter(|line| !s.input_history.contains(line))
+            .collect();
+        merged.append(&mut s.input_history);
+        s.input_history = merged;
+        // The list grew in front: an index into it would point at another line.
+        s.input_history_index = None;
+    }
+
     /// Ctrl+R: open the incremental search over this project's history.
     ///
     /// The newest line is on screen before a single letter is typed, like
     /// readline does it: the point of the search is to show you what it found.
     pub(super) fn history_search_open(&mut self) -> bool {
+        let Some(open) = self.active_session().map(|s| s.history_search.is_some()) else {
+            return false;
+        };
+        if open {
+            return false;
+        }
+        self.load_disk_history_once();
         let Some(s) = self.active_session_mut() else {
             return false;
         };
-        if s.history_search.is_some() {
-            return false;
-        }
-        if s.input_history.is_empty() {
-            if let Some(project) = App::history_project(s) {
-                s.input_history = crate::tui::prompt_history::load(&project);
-            }
-        }
         if s.input_history.is_empty() {
             return false;
         }
@@ -351,17 +384,13 @@ impl App {
     /// Navigate to the previous sent message. Returns true if navigated.
     /// Only called when cursor is at byte 0 and move_input_cursor_vertical returned false.
     pub(super) fn history_prev(&mut self) -> bool {
+        // The file holds what was asked on earlier runs, and the arrows are the
+        // only thing that asks for it.
+        self.load_disk_history_once();
         let s = match self.active_session_mut() {
             Some(s) => s,
             None => return false,
         };
-        // First press of the run: the history on disk is this project's, and
-        // the arrows are the only thing that asks for it.
-        if s.input_history.is_empty() {
-            if let Some(project) = App::history_project(s) {
-                s.input_history = crate::tui::prompt_history::load(&project);
-            }
-        }
         if s.input_history.is_empty() {
             return false;
         }

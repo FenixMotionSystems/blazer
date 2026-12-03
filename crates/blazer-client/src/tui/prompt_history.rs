@@ -59,7 +59,30 @@ fn looks_like_a_credential(text: &str) -> bool {
             && word
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !is_a_name_or_a_hash(word)
     })
+}
+
+/// Whether a long key-ish run is one of the two shapes a line here is made of
+/// rather than a key: a hash (a UUID, a commit sha — hex and dashes) or a name
+/// (lowercase words joined by `-`/`_`, like
+/// `informe-vibe-lote-62-relay-chatgpt-respuestas-cortadas.md`).
+///
+/// A key is ONE run of mixed case and digits; a name is words. Treating every
+/// 32-character word as a secret meant the lines this project writes most were
+/// never filed (03-12), so the shapes are named instead of guessed.
+fn is_a_name_or_a_hash(word: &str) -> bool {
+    if word.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return true;
+    }
+    let pieces: Vec<&str> = word.split(['-', '_']).collect();
+    pieces.len() > 1
+        && pieces.iter().all(|piece| {
+            !piece.is_empty()
+                && piece
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.')
+        })
 }
 
 /// The text worth remembering, or `None` when the line must not be written.
@@ -299,6 +322,84 @@ mod tests {
 
         assert_eq!(app.active_session().unwrap().input, "lo que pregunté ayer");
         drop(home);
+    }
+
+    /// 03-12: the file was read only when the in-memory list was empty, which
+    /// is true exactly once — before the first message of the session. From
+    /// then on the arrows answered from what this run had written, and the two
+    /// hundred lines of yesterday were invisible.
+    #[test]
+    fn the_up_arrow_still_reaches_yesterday_after_a_message_was_sent_today() {
+        use crate::tui::App;
+
+        let home = crate::tui::test_env::HomeGuard::new();
+        super::remember("/repos/blazer", "lo que pregunté ayer");
+
+        let mut app = App::default();
+        {
+            let session = app.active_session_mut().expect("default session");
+            session.workspace_dir = Some(std::path::PathBuf::from("/repos/blazer"));
+            // What sending a message leaves behind, without the disk.
+            session.input_history.push("lo de hoy".to_string());
+        }
+
+        assert!(app.history_prev());
+        assert_eq!(app.active_session().unwrap().input, "lo de hoy");
+        assert!(
+            app.history_prev(),
+            "the line from yesterday has to be behind today's"
+        );
+        assert_eq!(app.active_session().unwrap().input, "lo que pregunté ayer");
+        drop(home);
+    }
+
+    /// The same, through Ctrl+R: the search has to see the file too, not only
+    /// the lines of this run.
+    #[test]
+    fn ctrl_r_finds_yesterday_after_a_message_was_sent_today() {
+        use crate::tui::App;
+
+        let home = crate::tui::test_env::HomeGuard::new();
+        super::remember("/repos/blazer", "arregla el lote 62");
+
+        let mut app = App::default();
+        {
+            let session = app.active_session_mut().expect("default session");
+            session.workspace_dir = Some(std::path::PathBuf::from("/repos/blazer"));
+            session.input_history.push("hola".to_string());
+        }
+
+        assert!(app.history_search_open(), "the search opens");
+        for ch in "lote".chars() {
+            assert!(app.history_search_type(ch));
+        }
+        assert_eq!(app.active_session().unwrap().input, "arregla el lote 62");
+        drop(home);
+    }
+
+    /// 03-12: any line with a 32-character «word» was treated as a credential,
+    /// which here is the name of a report or a session id — the lines that are
+    /// written most. What looks like a key still stays out.
+    #[test]
+    fn the_names_and_ids_this_project_writes_are_not_credentials() {
+        for line in [
+            "mira el informe-vibe-lote-62-relay-chatgpt-respuestas-cortadas.md",
+            "/repos/blazer/intern/relevos/informe-vibe-lote-62-relay-respuestas-cortadas.md",
+            "la sesión 8f14e45f-ceea-467a-9f47-3f0a2b1c9d11 no abre",
+            "commit 9a2f1c4be7d3f5a6b8c9d0e1f2a3b4c5d6e7f809",
+            "revisa prompt-history-and-the-up-arrow.md",
+            "el archivo compilado es libblazer_common-9f14e45fceea467a.rlib",
+        ] {
+            assert_eq!(sanitise(line), Some(line), "«{line}» must be stored");
+        }
+        for secret in [
+            "usa sk-proj-abcdefghijklmnopqrstuvwxyz0123456789 para esto",
+            "el token es eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            "la clave es AKIAIOSFODNN7EXAMPLEQ1W2E3R4T5Y6",
+            "Bearer QmFzZTY0LXNlY3JldC1rZXktZm9yLXRlc3RzLTEyMzQ1Ng",
+        ] {
+            assert_eq!(sanitise(secret), None, "«{secret}» must not be stored");
+        }
     }
 
     #[test]
