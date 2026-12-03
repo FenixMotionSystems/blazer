@@ -28,9 +28,15 @@ pub(super) const NOTE: &str = "[System note: you are finishing this task without
     answer from what is really there. If the task needs no file at all (an opinion, a plan, a \
     design), say in one line that you read nothing and answer from what you were given.]";
 
-/// Whether the note applies: a child, and a run that made no tool call at all.
-pub(super) fn applies(is_subagent: bool, tool_calls_in_run: usize) -> bool {
-    is_subagent && tool_calls_in_run == 0
+/// Whether the note applies: a child whose one answer is the deliverable, and a
+/// run that made no tool call at all.
+///
+/// A swarm member is not this: it is addressed again and again, so its next
+/// message can say what was missing, and nagging it would cost a call on every
+/// exchange (which is what 14 of the swarm tests saw when the rule was "any
+/// child").
+pub(super) fn applies(concludes_once: bool, tool_calls_in_run: usize) -> bool {
+    concludes_once && tool_calls_in_run == 0
 }
 
 #[cfg(test)]
@@ -38,14 +44,15 @@ mod tests {
     use super::*;
 
     /// The rule is the count and who is running, never the task's words: a
-    /// child that read something is left alone, and so is the agent the person
-    /// is talking to (it can be told, and an answer from what the model knows
-    /// is a real answer).
+    /// child that read something is left alone, a swarm member is left alone
+    /// (its next message is the nudge), and so is the agent the person is
+    /// talking to (it can be told, and an answer from what the model knows is
+    /// a real answer).
     #[test]
     fn a_child_that_used_no_tool_is_the_case_and_nothing_else_is() {
         assert!(applies(true, 0));
         assert!(!applies(true, 1), "one read is having looked");
-        assert!(!applies(false, 0), "the agent talking to the person is not a child");
+        assert!(!applies(false, 0), "a member, or the agent talking to the person");
         assert!(!applies(false, 3));
     }
 

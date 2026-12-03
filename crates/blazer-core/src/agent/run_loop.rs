@@ -2410,18 +2410,21 @@ impl Agent {
                             continue;
                         }
                     }
-                    // A child is concluding without a single tool call: nothing
-                    // was read, searched or run, so whatever it is about to
-                    // answer about has not been looked at. Nobody watches a
-                    // child work — the coordinator only sees the draft — so the
-                    // harness says it once and gives it one call to look
+                    // A one-shot child is concluding without a single tool
+                    // call: nothing was read, searched or run, so whatever it
+                    // is about to answer about has not been looked at. Nobody
+                    // watches it work — the coordinator only sees the result —
+                    // so the harness says it once and gives it one call to look
                     // (03-12, a design sub-agent's draft with no file read).
                     // The evidence is the count of batches, never the prose or
                     // the words of the task; the note itself tells the child to
                     // say so plainly when the task needs no file at all.
+                    //
+                    // Not for a swarm member: it is addressed again and again,
+                    // so its next message is the nudge.
                     if !read_first_note_sent
                         && reads_before_concluding::applies(
-                            self.is_subagent,
+                            self.concludes_once,
                             self.turn_toolcall_batches.len(),
                         )
                     {
@@ -5770,6 +5773,7 @@ pub(crate) mod native_loop_tests {
             .permission_mode(PermissionMode::BypassPermissions)
             .tool_mode(blazer_common::llm::ToolMode::Native)
             .is_subagent(true)
+            .concludes_once(true)
             .build(event_tx)
             .expect("agent builds");
 
@@ -5826,9 +5830,47 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// A swarm member is a child too, but it is addressed again and again: the
+    /// next message is the nudge, so its own turn must not buy an extra call
+    /// (which is what the fourteen swarm tests said when the rule was "any
+    /// child").
+    #[tokio::test]
+    async fn a_swarm_member_is_not_nagged_between_messages() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "recibido".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("member-no-tools".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .is_subagent(true)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("hola".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "a member answers in one call and waits for the next message"
+        );
+    }
+
     /// The list was created at the start and then left behind: the harness
     /// puts the note in a tool result after N calls with items open, and stops
     /// as soon as the list moves.
+
     #[tokio::test]
     async fn a_stale_todo_list_earns_a_note_after_the_configured_calls() {
         let dir = tempfile::TempDir::new().unwrap();

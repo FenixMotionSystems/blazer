@@ -70,6 +70,10 @@ pub struct AgentBuilder {
     mcp_tools: Vec<McpToolEntry>,
     mcp_summary_hint: Option<String>,
     is_subagent: bool,
+    /// Whether this child's one answer is the whole deliverable: a `sub_agent`
+    /// hands one result back and ends, where a swarm member is addressed again
+    /// and again. Only the first kind gets the reads-before-concluding note.
+    concludes_once: bool,
     /// The mode the parent runs in, when this build is a child. A `plan`
     /// parent hands its children `plan` (lote 24).
     parent_permission_mode: Option<PermissionMode>,
@@ -157,6 +161,7 @@ impl AgentBuilder {
             mcp_tools: Vec::new(),
             mcp_summary_hint: None,
             is_subagent: false,
+            concludes_once: false,
             parent_permission_mode: None,
             inherited_plans_dir: None,
             action_reviewer: None,
@@ -580,6 +585,14 @@ impl AgentBuilder {
         self
     }
 
+    /// A child whose single answer IS the deliverable (`sub_agent`, and a
+    /// resumed one). A swarm member is addressed again and again, and the next
+    /// message can say what was missing, so it is not this.
+    pub fn concludes_once(mut self, val: bool) -> Self {
+        self.concludes_once = val;
+        self
+    }
+
     /// The mode the parent is running in. A child never runs looser than a
     /// `plan` parent: that turn looks around through its children, so they run
     /// `plan` too and keep reading as their way of working (lote 24). Unset —
@@ -733,6 +746,7 @@ impl AgentBuilder {
             mcp_tools,
             mcp_summary_hint,
             is_subagent,
+            concludes_once,
             parent_permission_mode,
             inherited_plans_dir,
             action_reviewer,
@@ -1507,6 +1521,7 @@ impl AgentBuilder {
             permission_mode,
             agent_definition,
             is_subagent,
+            concludes_once,
             action_reviewer,
             reviewer_state: crate::reviewer::ReviewerStore::in_state_dir(
                 &crate::session::session_state_dir(&base_dir, &sid),
