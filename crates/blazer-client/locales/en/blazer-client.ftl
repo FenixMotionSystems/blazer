@@ -3,6 +3,7 @@
 # Nav / Header
 # ==============================================================================
 app-title = BLAZER
+bar-subscription = subscription
 no-session = No session
 mode-chat = 💬 chat
 mode-ask = ✋ ask

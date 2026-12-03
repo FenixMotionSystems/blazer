@@ -980,7 +980,17 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
         // a signature is what invalidates it.
         // Same for the windows: no field for them in this shape, and the
         // server's own allowance is not the caller's business.
-        Some(StreamEvent::Reasoning(_)) | Some(StreamEvent::Usage(_)) => SsePayload::Skip,
+        Some(StreamEvent::Reasoning(_)) => SsePayload::Skip,
+        // The subscription's own windows, for a client that wants them. They
+        // cannot ride headers: the response started when the first token did,
+        // and the provider says how much is left when its turn ends. A frame
+        // of its own (`event: blazer-usage`) is what the TUI reads in server
+        // mode; every other client ignores an event it does not know
+        // (decided 03-12).
+        Some(StreamEvent::Usage(windows)) => match serde_json::to_string(&windows) {
+            Ok(body) => SsePayload::Chunk(format!("event: blazer-usage\ndata: {body}\n\n")),
+            Err(_) => SsePayload::Skip,
+        },
         // The finished calls go out whole in `ToolCalls`; relaying the
         // fragments too would make the client concatenate the arguments twice.
         Some(StreamEvent::ToolCallDelta { .. }) => SsePayload::Skip,
@@ -1611,6 +1621,45 @@ mod tests {
             name: name.into(),
             arguments,
         }
+    }
+
+    // Decision of 03-12: with the ChatGPT subscription the bar shows the
+    // plan's use. In server mode the windows the provider sends reach the TUI
+    // through the relay, on a frame of its own.
+    #[test]
+    fn the_subscription_windows_travel_as_their_own_frame() {
+        let mut state = SseState::default();
+        let windows = vec![
+            blazer_common::usage::UsageWindow {
+                label: "5h".to_string(),
+                used_percent: 12.0,
+                window_minutes: 300,
+                resets_at_unix: Some(1_764_000_000),
+            },
+            blazer_common::usage::UsageWindow {
+                label: "sem".to_string(),
+                used_percent: 40.0,
+                window_minutes: 10080,
+                resets_at_unix: None,
+            },
+        ];
+        let frame = match sse_payload_for_event(
+            Some(StreamEvent::Usage(windows.clone())),
+            &mut state,
+        ) {
+            SsePayload::Chunk(frame) => frame,
+            SsePayload::Terminal(_) => panic!("the windows do not end the answer"),
+            SsePayload::Skip => panic!("the windows must reach the client"),
+        };
+        assert!(frame.starts_with("event: blazer-usage\n"), "{frame}");
+        assert!(frame.ends_with("\n\n"), "an SSE frame ends with a blank line: {frame}");
+        let data = frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("the frame carries its data");
+        let read: Vec<blazer_common::usage::UsageWindow> =
+            serde_json::from_str(data).expect("the client reads the same shape it writes");
+        assert_eq!(read, windows);
     }
 
     #[test]

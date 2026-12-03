@@ -4285,6 +4285,24 @@ impl LlmProvider for OpenAiCompatClient {
                                         done = true;
                                         break;
                                     }
+                                    // The subscription's windows, when this is
+                                    // a relay that has them: same instrument as
+                                    // the ChatGPT client reads from headers in
+                                    // direct mode, one frame here because the
+                                    // answer already started (decided 03-12).
+                                    if event_name.as_deref() == Some("blazer-usage") {
+                                        if let Ok(windows) = serde_json::from_str::<
+                                            Vec<crate::usage::UsageWindow>,
+                                        >(data)
+                                        {
+                                            if !windows.is_empty() {
+                                                let _ = tx
+                                                    .send(StreamEvent::Usage(windows))
+                                                    .await;
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     let value: serde_json::Value = match serde_json::from_str(data) {
                                         Ok(value) => {
                                             // An error can arrive inside a 200:
