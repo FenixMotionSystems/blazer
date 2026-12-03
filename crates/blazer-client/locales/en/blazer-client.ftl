@@ -1576,6 +1576,17 @@ task-models-header-direct = local configuration of this TUI
 task-models-picker-provider = Provider · { $row }
 task-models-picker-model = Model · { $row }
 task-models-saved = Per-task models saved to { $path }
+# The row that inherits, and the note on the «Default» row in server mode: the
+# stored value stays «(heredado)» in the file, this is what is shown.
+task-models-inherited = (inherited)
+task-models-prepared-not-written = prepared, not written to the server yet
+task-models-footnote-server = { $inherit } = whatever Aura decides
+task-models-footnote-direct = { $inherit } = the main model
+# The columns of a row in the agent profile list.
+agent-form-list-provider = provider={ $provider }
+agent-form-list-provider-inherited = provider=(inherit)
+agent-form-list-base = base={ $base }
+agent-form-list-model = model={ $model }
 # The compaction slot exists only if it can carry the conversation: a narrower
 # window is ignored and this is said, once, where the turn starts.
 compact-slot-ignored = Compaction slot ignored: { $model } has { $window } tokens of window and this session's model has { $session }. The session's model compacts.
