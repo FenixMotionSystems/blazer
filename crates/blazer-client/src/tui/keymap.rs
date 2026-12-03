@@ -607,3 +607,304 @@ mod apply_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod terminal_sequences_tests {
+    use super::*;
+    use crate::tui::terminal::{Delivery, HostOs, TerminalFamily};
+
+    /// The bytes in each test's comment are what that terminal sends, taken
+    /// from its own documentation (see `docs/terminal-keyboard-support.md`).
+    /// crossterm turns them into the `KeyEvent` the test builds; what this
+    /// module pins is the meaning the layer gives that event.
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> InputAction {
+        translate_key(KeyEvent::new(code, modifiers))
+    }
+
+    fn caps(family: TerminalFamily, os: HostOs) -> crate::tui::terminal::TerminalKeys {
+        family.keys(os)
+    }
+
+    /// ESC is 0x1b everywhere, Enter is 0x0d everywhere: send and cancel are
+    /// the same two actions in every terminal, and that is why the layer can
+    /// promise it.
+    #[test]
+    fn enter_sends_and_escape_cancels_in_every_terminal() {
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::NONE), InputAction::Submit);
+        assert_eq!(key(KeyCode::Esc, KeyModifiers::NONE), InputAction::Cancel);
+    }
+
+    /// 0x0a, which raw mode keeps for the application and crossterm reports
+    /// as Ctrl+J. No protocol negotiates it, so GNOME Terminal and conhost
+    /// have a line break even when they cannot tell Shift+Enter apart.
+    #[test]
+    fn ctrl_j_is_the_line_break_that_needs_no_protocol() {
+        assert_eq!(
+            key(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            InputAction::Newline
+        );
+    }
+
+    #[test]
+    fn kitty_sends_csi_u_for_shift_enter_ctrl_v_and_alt_v() {
+        // Shift+Enter: ESC [ 13 ; 2 u
+        assert_eq!(
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            InputAction::Newline
+        );
+        // Ctrl+V: ESC [ 118 ; 5 u (or 0x16 with REPORT_ALL_KEYS off)
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            InputAction::PasteClipboard
+        );
+        // Ctrl+Shift+V belongs to kitty: it pastes and sends ESC[200~ ... ESC[201~
+        assert_eq!(caps(TerminalFamily::Kitty, HostOs::Linux).ctrl_shift_v, Delivery::Paste);
+        // Alt+V: ESC [ 118 ; 3 u, or ESC v when the protocol is off
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::ALT),
+            InputAction::PasteImage
+        );
+    }
+
+    #[test]
+    fn wezterm_uses_the_same_csi_u_shapes_once_enable_kitty_keyboard_is_on() {
+        // Shift+Enter: ESC [ 13 ; 2 u (0x0d while the option is off)
+        assert_eq!(
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            InputAction::Newline
+        );
+        // Ctrl+V: ESC [ 118 ; 5 u (0x16 while the option is off)
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            InputAction::PasteClipboard
+        );
+        // Ctrl+Shift+V: the default Paste key binding, ESC[200~ ... ESC[201~
+        assert_eq!(
+            caps(TerminalFamily::WezTerm, HostOs::Linux).ctrl_shift_v,
+            Delivery::Paste
+        );
+        // Alt+V: ESC v
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::ALT),
+            InputAction::PasteImage
+        );
+    }
+
+    #[test]
+    fn windows_terminal_keeps_ctrl_v_for_paste_and_alt_v_reaches_the_app() {
+        let keys = caps(TerminalFamily::WindowsTerminal, HostOs::Windows);
+        // Shift+Enter: a console KEY_EVENT_RECORD with SHIFT_PRESSED (ESC [ 13 ; 2 u from 1.25)
+        assert_eq!(keys.shift_enter, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            InputAction::Newline
+        );
+        // Ctrl+V and Ctrl+Shift+V: Windows Terminal's paste, never a key
+        assert_eq!(keys.ctrl_v, Delivery::Paste);
+        assert_eq!(keys.ctrl_shift_v, Delivery::Paste);
+        // Alt+V: ESC v, or CSI 86;47;118;1;2;1_ under win32 input mode
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::ALT),
+            InputAction::PasteImage
+        );
+    }
+
+    #[test]
+    fn conhost_pastes_ctrl_v_and_reports_shift_enter_as_a_console_record() {
+        let keys = caps(TerminalFamily::ConHost, HostOs::Windows);
+        // Shift+Enter: Shift_PRESSED in the key record, so 0x0d keeps its SHIFT
+        assert_eq!(keys.shift_enter, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            InputAction::Newline
+        );
+        // Ctrl+V: the console's own paste
+        assert_eq!(keys.ctrl_v, Delivery::Paste);
+        // Alt+V: ESC v
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::ALT),
+            InputAction::PasteImage
+        );
+    }
+
+    #[test]
+    fn vs_code_keeps_the_paste_chords_and_needs_ctrl_j_for_a_newline() {
+        let keys = caps(TerminalFamily::VsCode, HostOs::Linux);
+        // Shift+Enter: 0x0d, indistinguishable from a plain send unless the
+        // kitty setting is on; the layer still understands the CSI-u shape.
+        assert_eq!(keys.shift_enter, Delivery::SameAsEnter);
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::NONE), InputAction::Submit);
+        assert_eq!(
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            InputAction::Newline
+        );
+        // Ctrl+V and Ctrl+Shift+V: the workbench pastes, ESC[200~ ... ESC[201~
+        assert_eq!(keys.ctrl_v, Delivery::Paste);
+        assert_eq!(keys.ctrl_shift_v, Delivery::Paste);
+        // Alt+V: ESC v (macOS needs Option as Meta)
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::ALT),
+            InputAction::PasteImage
+        );
+    }
+
+    #[test]
+    fn warp_sends_csi_u_since_early_2026_and_pastes_on_ctrl_shift_v() {
+        let keys = caps(TerminalFamily::Warp, HostOs::Linux);
+        // Shift+Enter: ESC [ 13 ; 2 u
+        assert_eq!(keys.shift_enter, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            InputAction::Newline
+        );
+        // Ctrl+V: 0x16, Warp does not bind it
+        assert_eq!(keys.ctrl_v, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            InputAction::PasteClipboard
+        );
+        // Ctrl+Shift+V: Warp's paste on Linux and Windows, not on macOS
+        assert_eq!(keys.ctrl_shift_v, Delivery::Paste);
+        // Alt+V: ESC v
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::ALT),
+            InputAction::PasteImage
+        );
+    }
+
+    #[test]
+    fn gnome_terminal_vte_has_no_protocol_so_shift_enter_is_a_plain_send() {
+        let keys = caps(TerminalFamily::Vte, HostOs::Linux);
+        // Shift+Enter: 0x0d, VTE ignores SHIFT on Return
+        assert_eq!(keys.shift_enter, Delivery::SameAsEnter);
+        assert_eq!(key(KeyCode::Enter, KeyModifiers::NONE), InputAction::Submit);
+        // Ctrl+V: 0x16, the application gets it
+        assert_eq!(keys.ctrl_v, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            InputAction::PasteClipboard
+        );
+        // Ctrl+Shift+V: the documented paste shortcut
+        assert_eq!(keys.ctrl_shift_v, Delivery::Paste);
+        // Alt+V: ESC v
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::ALT),
+            InputAction::PasteImage
+        );
+    }
+
+    #[test]
+    fn alacritty_speaks_csi_u_since_0_13_and_keeps_ctrl_v_for_the_app() {
+        let keys = caps(TerminalFamily::Alacritty, HostOs::Linux);
+        // Shift+Enter: ESC [ 13 ; 2 u (0x0d before 0.13)
+        assert_eq!(keys.shift_enter, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            InputAction::Newline
+        );
+        // Ctrl+V: 0x16, or ESC [ 118 ; 5 u with the protocol
+        assert_eq!(keys.ctrl_v, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            InputAction::PasteClipboard
+        );
+        // Ctrl+Shift+V: the default paste binding
+        assert_eq!(keys.ctrl_shift_v, Delivery::Paste);
+        // Alt+V: ESC v
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::ALT),
+            InputAction::PasteImage
+        );
+    }
+
+    #[test]
+    fn iterm2_reports_shift_enter_and_leaves_ctrl_v_to_the_application() {
+        let keys = caps(TerminalFamily::Iterm2, HostOs::MacOs);
+        // Shift+Enter: ESC [ 13 ; 2 u
+        assert_eq!(keys.shift_enter, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            InputAction::Newline
+        );
+        // Ctrl+V: 0x16 (paste is Cmd+V)
+        assert_eq!(keys.ctrl_v, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            InputAction::PasteClipboard
+        );
+        // Ctrl+Shift+V: ESC [ 118 ; 6 u with the protocol, else 0x16
+        assert_eq!(keys.ctrl_shift_v, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            InputAction::PasteClipboard
+        );
+        // Option+V composes a character on macOS unless Option is Meta; the
+        // ESC v shape is what the layer understands when it arrives.
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::ALT),
+            InputAction::PasteImage
+        );
+    }
+
+    #[test]
+    fn ghostty_sends_csi_u_and_pastes_on_ctrl_shift_v() {
+        let keys = caps(TerminalFamily::Ghostty, HostOs::Linux);
+        // Shift+Enter: ESC [ 13 ; 2 u
+        assert_eq!(keys.shift_enter, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Enter, KeyModifiers::SHIFT),
+            InputAction::Newline
+        );
+        // Ctrl+V: 0x16 or ESC [ 118 ; 5 u
+        assert_eq!(keys.ctrl_v, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            InputAction::PasteClipboard
+        );
+        // Ctrl+Shift+V: Ghostty's paste
+        assert_eq!(keys.ctrl_shift_v, Delivery::Paste);
+    }
+
+    #[test]
+    fn an_unknown_terminal_gets_the_classic_shapes() {
+        let keys = caps(TerminalFamily::Unknown, HostOs::Linux);
+        // No protocol: Shift+Enter is 0x0d, Ctrl+V is 0x16, Alt+V is ESC v.
+        assert_eq!(keys.shift_enter, Delivery::SameAsEnter);
+        assert_eq!(keys.ctrl_v, Delivery::Key);
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            InputAction::PasteClipboard
+        );
+        assert_eq!(
+            key(KeyCode::Char('v'), KeyModifiers::ALT),
+            InputAction::PasteImage
+        );
+    }
+
+    /// The prose table and the typed one are the same table: a family that
+    /// gains a row here without a row in the document fails the suite.
+    #[test]
+    fn the_documentation_has_a_row_and_a_heading_per_input() {
+        const DOC: &str = include_str!("../../../../docs/terminal-keyboard-support.md");
+        for family in TerminalFamily::ALL {
+            assert!(
+                DOC.contains(family.label()),
+                "{} is missing from docs/terminal-keyboard-support.md",
+                family.label()
+            );
+        }
+        for heading in [
+            "Shift+Enter",
+            "Ctrl+V",
+            "Ctrl+Shift+V",
+            "Alt+V",
+            "Text paste",
+            "Image paste",
+        ] {
+            assert!(
+                DOC.contains(heading),
+                "the table must say what {heading} does"
+            );
+        }
+    }
+}
