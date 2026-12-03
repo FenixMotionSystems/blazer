@@ -107,25 +107,23 @@ impl super::App {
                 {
                     return true;
                 }
+                // A terminal that keeps Ctrl+V sends an empty paste when the
+                // clipboard holds only a picture: try the image before
+                // telling anybody the paste failed.
+                if text.is_empty() && self.modal.is_none() {
+                    return self.paste_what_the_clipboard_has(clipboard);
+                }
                 self.paste_text_key(&text);
                 true
             }
             InputAction::PasteClipboard => {
                 let text = clipboard.text().unwrap_or_default();
                 // A modal with a field takes the text and never an image.
-                // With no modal, no text means the clipboard may still hold
-                // a picture: the same path a terminal's empty paste takes.
                 if !text.is_empty() || self.modal.is_some() {
                     self.paste_text_key(&text);
                     return true;
                 }
-                match self.paste_clipboard_image(clipboard) {
-                    Ok(_) => true,
-                    Err(_) => {
-                        self.raise_paste_hint();
-                        true
-                    }
-                }
+                self.paste_what_the_clipboard_has(clipboard)
             }
             InputAction::PasteImage => {
                 // An image belongs to the composer: a modal is not a place
@@ -136,11 +134,16 @@ impl super::App {
                 match self.paste_clipboard_image(clipboard) {
                     Ok(_) => true,
                     Err(error) => {
-                        self.toasts.push(
-                            crate::tui::toast::ToastKind::Warning,
-                            "Blazer",
-                            error,
-                        );
+                        // Once per run: a terminal that keeps Ctrl+V gets
+                        // the way out named; anywhere else the error is the
+                        // whole story.
+                        if !self.note_image_paste_unavailable() {
+                            self.toasts.push(
+                                crate::tui::toast::ToastKind::Warning,
+                                "Blazer",
+                                error,
+                            );
+                        }
                         true
                     }
                 }
@@ -160,6 +163,53 @@ impl super::App {
             // handed to the dispatcher by `as_key`.
             InputAction::Key(_) | InputAction::Submit | InputAction::Cancel => false,
         }
+    }
+
+    /// The clipboard brought no text: it may still hold an image, and the
+    /// terminal may be the reason no paste event ever arrived.
+    fn paste_what_the_clipboard_has(&mut self, clipboard: &mut dyn Clipboard) -> bool {
+        match self.paste_clipboard_image(clipboard) {
+            Ok(_) => true,
+            Err(_) => {
+                if !self.note_image_paste_unavailable() {
+                    self.raise_paste_hint();
+                }
+                true
+            }
+        }
+    }
+
+    /// Say once that this terminal keeps Ctrl+V for itself, and name what
+    /// still works. Returns whether a notice was raised.
+    fn note_image_paste_unavailable(&mut self) -> bool {
+        if self.image_paste_hint_shown {
+            return false;
+        }
+        let keys = self.terminal_profile.keys();
+        let key = if keys.image_paste == crate::tui::terminal::ImagePaste::RemoteClipboard {
+            // Over SSH Alt+V reads the remote machine's clipboard, which is
+            // the one that has no picture; only a file can cross.
+            "image-paste-ssh-hint"
+        } else if keys.ctrl_v == crate::tui::terminal::Delivery::Paste {
+            "image-paste-terminal-hint"
+        } else {
+            // Ctrl+V reaches the app: an empty clipboard is just empty, and
+            // the generic hint already says so.
+            return false;
+        };
+        let body = crate::tui::i18n::t(
+            &self.lang,
+            key,
+            &[("terminal", &self.terminal_profile.family.display_name())],
+        )
+        .to_string();
+        self.toasts.push(
+            crate::tui::toast::ToastKind::Warning,
+            "Blazer",
+            body,
+        );
+        self.image_paste_hint_shown = true;
+        true
     }
 }
 
@@ -437,4 +487,123 @@ mod apply_tests {
         );
     }
 
+    fn app_in(family: crate::tui::terminal::TerminalFamily) -> super::super::App {
+        let mut app = app_ready();
+        app.lang = crate::tui::i18n::lang_en();
+        app.terminal_profile = crate::tui::terminal::TerminalProfile {
+            family,
+            ..Default::default()
+        };
+        app
+    }
+
+    fn hint_bodies(app: &super::super::App) -> Vec<String> {
+        app.toasts
+            .iter()
+            .filter(|toast| toast.body.contains("/attach"))
+            .map(|toast| toast.body.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_terminal_that_keeps_ctrl_v_names_the_way_out_once() {
+        let mut app = app_in(crate::tui::terminal::TerminalFamily::VsCode);
+        let mut clipboard = FakeClipboard::empty();
+
+        app.apply_input_action(InputAction::PasteImage, &mut clipboard);
+        app.apply_input_action(InputAction::PasteImage, &mut clipboard);
+
+        let hints = hint_bodies(&app);
+        assert_eq!(hints.len(), 1, "the notice is said once, not on every try");
+        assert!(
+            hints[0].contains("Alt+V"),
+            "the shortcut that always arrives must be named: {}",
+            hints[0]
+        );
+        assert!(
+            hints[0].contains("VS Code"),
+            "the notice names the terminal that keeps the chord: {}",
+            hints[0]
+        );
+        assert!(
+            hints[0].contains("drag"),
+            "dragging the file is the other way in: {}",
+            hints[0]
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_sends_ctrl_v_keeps_the_plain_empty_paste_hint() {
+        let mut app = app_in(crate::tui::terminal::TerminalFamily::Kitty);
+        let mut clipboard = FakeClipboard::empty();
+
+        app.apply_input_action(InputAction::PasteClipboard, &mut clipboard);
+
+        assert!(
+            hint_bodies(&app).is_empty(),
+            "Ctrl+V reaches the app here: the clipboard is just empty, the terminal is not in the way"
+        );
+        assert_eq!(app.toasts.iter().count(), 1, "the generic hint is enough");
+    }
+
+    #[test]
+    fn an_empty_paste_in_a_terminal_that_keeps_ctrl_v_names_alt_v_and_attach() {
+        let mut app = app_in(crate::tui::terminal::TerminalFamily::WindowsTerminal);
+        let mut clipboard = FakeClipboard::empty();
+
+        app.apply_input_action(InputAction::PasteText(String::new()), &mut clipboard);
+
+        let hints = hint_bodies(&app);
+        assert_eq!(hints.len(), 1);
+        assert!(hints[0].contains("Windows Terminal"));
+        assert!(hints[0].contains("Alt+V"));
+    }
+
+    #[test]
+    fn over_ssh_the_hint_names_the_remote_clipboard_and_does_not_promise_alt_v() {
+        let mut app = app_in(crate::tui::terminal::TerminalFamily::Vte);
+        app.terminal_profile.ssh = true;
+        let mut clipboard = FakeClipboard::empty();
+
+        app.apply_input_action(InputAction::PasteImage, &mut clipboard);
+
+        let hints = hint_bodies(&app);
+        assert_eq!(hints.len(), 1);
+        assert!(
+            hints[0].to_lowercase().contains("ssh"),
+            "the notice says why the clipboard has nothing: {}",
+            hints[0]
+        );
+        assert!(
+            !hints[0].contains("Alt+V"),
+            "Alt+V reads the remote clipboard too; promising it would be a lie: {}",
+            hints[0]
+        );
+    }
+
+    #[test]
+    fn the_two_paste_hints_are_written_in_both_languages() {
+        use crate::tui::i18n::{lang_en, lang_es, t};
+
+        for lang in [lang_es(), lang_en()] {
+            let terminal = t(
+                &lang,
+                "image-paste-terminal-hint",
+                &[("terminal", &"VS Code")],
+            );
+            assert!(
+                !terminal.contains("{missing"),
+                "the terminal hint exists in {lang}: {terminal}"
+            );
+            assert!(terminal.contains("VS Code"));
+            assert!(terminal.contains("/attach"));
+
+            let ssh = t(&lang, "image-paste-ssh-hint", &[]);
+            assert!(
+                !ssh.contains("{missing"),
+                "the SSH hint exists in {lang}: {ssh}"
+            );
+            assert!(ssh.contains("/attach"));
+        }
+    }
 }

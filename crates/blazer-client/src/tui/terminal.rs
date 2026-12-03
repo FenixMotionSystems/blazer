@@ -119,6 +119,23 @@ impl TerminalFamily {
         }
     }
 
+    /// The name a notice gives the person, not the one the log uses.
+    pub(super) fn display_name(self) -> &'static str {
+        match self {
+            Self::Kitty => "kitty",
+            Self::WezTerm => "WezTerm",
+            Self::WindowsTerminal => "Windows Terminal",
+            Self::ConHost => "the Windows console",
+            Self::VsCode => "VS Code",
+            Self::Warp => "Warp",
+            Self::Vte => "GNOME Terminal",
+            Self::Alacritty => "Alacritty",
+            Self::Iterm2 => "iTerm2",
+            Self::Ghostty => "Ghostty",
+            Self::Unknown => "this terminal",
+        }
+    }
+
     /// How the terminal reports a key when it is asked for the enhanced
     /// protocol. `Legacy` is not a failure: the TUI sends the classic
     /// sequences and the `keymap` layer still understands them.
@@ -295,7 +312,7 @@ pub(super) struct TerminalProfile {
     pub ssh: bool,
     /// `BLAZER_KEYBOARD_PROTOCOL=off` (or `on`) for the day a terminal's
     /// protocol is the thing that is broken.
-    keyboard_override: Option<bool>,
+    pub(super) keyboard_override: Option<bool>,
 }
 
 impl Default for HostOs {

@@ -917,6 +917,7 @@ where
     );
 
     let mut app = App::new();
+    app.terminal_profile = terminal_profile;
     let mut paste_burst = PasteBurst::default();
 
     // Resume a previous session if requested via --resume <id>
