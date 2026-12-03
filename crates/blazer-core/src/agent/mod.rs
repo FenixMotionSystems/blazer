@@ -6294,8 +6294,6 @@ impl Agent {
             .account(self.tool_executor.ledger_user())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(&agent_type)
-            // A resumed child is rebuilt to report once, like the first run.
-            .concludes_once(true)
             .resolved_runtime(&runtime)
             // A resumed member is REBUILT, so it needs the durable runtime
             // handed to it again — the mailbox its predecessor had does not
