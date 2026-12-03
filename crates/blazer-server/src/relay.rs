@@ -3702,7 +3702,7 @@ mod tests {
         .await;
 
         let turns = Arc::new(RelayTurns::new());
-        let turn = turns.begin(Some("conv-1"));
+        let turn = turns.begin(Some("conv-1"), CallKind::Session);
         let rx = stream_with_retry(
             subscription_provider(base),
             ChatInput {
@@ -3794,7 +3794,7 @@ mod tests {
             spawn_refusing_upstream("429 Too Many Requests", String::new(), BODY).await;
 
         let turns = Arc::new(RelayTurns::new());
-        let turn = turns.begin(Some("conv-2"));
+        let turn = turns.begin(Some("conv-2"), CallKind::Session);
         let rx = stream_with_retry(
             subscription_provider(base),
             ChatInput {
