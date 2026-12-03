@@ -564,6 +564,7 @@ input-title-steer = Steer
 queue-empty = cola vacía
 in-queue = En cola:
 queue-edit-hint = · Ctrl+T editar · Ctrl+Shift+T recuperar
+queue-modal-hint = · espera a que cierres el modal
 images-title = Adjuntos
 esc-remove-last = Esc quita último
 commands-title = Comandos
