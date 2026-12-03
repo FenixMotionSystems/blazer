@@ -596,14 +596,35 @@ impl App {
         true
     }
 
-    /// The next `limit` queued commands of the session in front, already
-    /// shortened for the queue rows. Nothing of another session's can be here:
-    /// its queue is its own.
-    pub(super) fn queued_command_previews(&self, limit: usize) -> Vec<String> {
+    /// The next `limit` queued commands of the session in front, each with the
+    /// label that says when it will leave and the shortened text. Nothing of
+    /// another session's can be here: its queue is its own.
+    pub(super) fn queued_command_rows(&self, limit: usize) -> Vec<QueuedRow> {
+        let waiting_for_the_person = self.agent_waits_for_the_person();
+        let server_restarting = self.server_restart_wait().is_some();
         self.command_queue()
             .peek_up_to(limit)
             .iter()
-            .map(queued_command_summary)
+            .map(|queued| QueuedRow {
+                label: queued_kind_label(
+                    &self.lang,
+                    queued,
+                    waiting_for_the_person,
+                    server_restarting,
+                ),
+                opens_now: matches!(queued, QueuedCommand::Reminder { .. }),
+                text: queued_command_summary(queued),
+            })
+            .collect()
+    }
+
+    /// The texts alone, in delivery order: what the tests that only ask «what
+    /// is waiting» read.
+    #[cfg(test)]
+    pub(super) fn queued_command_previews(&self, limit: usize) -> Vec<String> {
+        self.queued_command_rows(limit)
+            .into_iter()
+            .map(|row| row.text)
             .collect()
     }
 
@@ -680,6 +701,40 @@ impl App {
         }
         true
     }
+}
+
+/// One row of the queue, ready to paint.
+pub(super) struct QueuedRow {
+    /// `⏳ Al final` or `⚡ Ya` — with the note the moment needs when it is not
+    /// here yet. `None` for an order or one of the app's own wakes: they are
+    /// not the person's messages and have no kind.
+    pub(super) label: Option<String>,
+    /// The row is for «ya»: the label wears the accent instead of the amber.
+    pub(super) opens_now: bool,
+    /// The message, shortened for the row.
+    pub(super) text: String,
+}
+
+/// Which of the two moments a queued row waits for, in the session's language.
+/// A message left with Enter waits for the end of the turn; a reminder (Ctrl+
+/// Enter, or promoted with Alt+↑) is read at the next safe step. Orders and the
+/// app's own wakes have no label (2026-12-03).
+fn queued_kind_label(
+    lang: &unic_langid::LanguageIdentifier,
+    queued: &QueuedCommand,
+    waiting_for_the_person: bool,
+    server_restarting: bool,
+) -> Option<String> {
+    let key = match queued {
+        QueuedCommand::UserTurn { .. } if server_restarting => "queue-label-at-the-end-server",
+        QueuedCommand::UserTurn { .. } => "queue-label-at-the-end",
+        QueuedCommand::Reminder { .. } if waiting_for_the_person => {
+            "queue-label-now-when-answered"
+        }
+        QueuedCommand::Reminder { .. } => "queue-label-now",
+        QueuedCommand::SlashCommand(_) | QueuedCommand::UserMessage(_) => return None,
+    };
+    Some(crate::tui::i18n::t_simple(lang, key).into_owned())
 }
 
 fn queued_command_summary(queued: &QueuedCommand) -> String {

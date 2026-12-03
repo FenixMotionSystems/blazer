@@ -561,6 +561,10 @@ pub struct App {
     /// nothing: a terminal that keeps Ctrl+V needs a different way out than
     /// an empty clipboard.
     terminal_profile: terminal::TerminalProfile,
+    /// Whether the kitty keyboard protocol was actually pushed at startup, so
+    /// a chord the person cannot type (Ctrl+Enter without it) is explained
+    /// with the prefix that does arrive instead (2026-12-03).
+    keyboard_enhanced: bool,
     /// The "this terminal keeps Ctrl+V" notice is worth saying once, not on
     /// every paste that arrives empty.
     image_paste_hint_shown: bool,
@@ -1034,6 +1038,7 @@ impl Default for App {
             brand_badge_rect: None,
             terminal_focused: true,
             terminal_profile: terminal::TerminalProfile::default(),
+            keyboard_enhanced: false,
             image_paste_hint_shown: false,
             pending_desktop_notices: Vec::new(),
             published_desktop_notices: Vec::new(),
