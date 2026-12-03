@@ -430,6 +430,9 @@ fn sse_stream(
             }
 
             let payload = loop {
+                // Read before the event is drawn: a turn that was cancelled
+                // while it streamed still has to say so in its terminal frame.
+                state.cancelled = turn.cancel_token().is_cancelled();
                 // `Skip` means "this event puts nothing on the wire": draw the
                 // next one rather than emitting an empty frame or ending the
                 // stream, either of which the client would notice.
@@ -917,6 +920,13 @@ enum SsePayload {
 #[derive(Debug, Default, Clone, Copy)]
 struct SseState {
     had_tool_calls: bool,
+    /// Whether any text reached the client. An answer that never started is
+    /// not a `stop` — see `terminal_without_an_answer`.
+    answer_emitted: bool,
+    /// The turn was cancelled while it streamed: the person stopped it, or a
+    /// newer answer took its place in the same conversation. Either way the
+    /// client is told so, instead of being handed a finished-looking `stop`.
+    cancelled: bool,
     cached_tokens: Option<u64>,
     cache_written_tokens: Option<u64>,
 }
@@ -940,10 +950,86 @@ fn relay_finish_reason(provider: Option<String>, had_tool_calls: bool) -> String
         .map(|reason| reason.trim().to_string())
         .filter(|reason| !reason.is_empty());
     match provider {
+        // The Responses API's word for "cut by the output limit". `length` is
+        // the one every Chat Completions client reads as a truncation, and the
+        // one this relay's own client acts on (it marks the cut and continues
+        // the answer); passing `max_output_tokens` through meant the cut was
+        // invisible.
+        Some(reason) if matches!(reason.as_str(), "max_output_tokens" | "max_tokens") => {
+            "length".to_string()
+        }
         Some(reason) if had_tool_calls && reason == "stop" => "tool_calls".to_string(),
         Some(reason) => reason,
         None if had_tool_calls => "tool_calls".to_string(),
         None => "stop".to_string(),
+    }
+}
+
+/// The terminal frame for a stream that ends without an answer to hand over.
+fn error_terminal(message: &str) -> String {
+    let chunk = serde_json::json!({ "error": { "message": message } });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+/// The sentence the terminal frame carries INSTEAD of `finish_reason: "stop"`
+/// when the provider gave no answer, or `None` when its ending can be passed on
+/// as it is.
+///
+/// `stop` on an empty answer says the model chose to be silent, and that is
+/// never what happened. The three things that do happen here:
+///
+/// - **the call was cancelled** — the person stopped it, or (2026-12-03, the
+///   subagents) a newer answer took the conversation's place in `RelayTurns`.
+///   The older stream was still connected, so it answered its own cancellation
+///   as a finished `stop`;
+/// - **the provider's ending is not one a Chat Completions client can read** —
+///   the subscription says `interrupted` and `content_filter`, and neither word
+///   means anything to a client that only knows `stop`/`length`/`tool_calls`;
+/// - **the provider ended with nothing at all** — one of the 43 empty calls in
+///   `~/.blazer/tui.log`, whose own usage read `0/0/0`.
+///
+/// `answer_emitted` and `had_tool_calls` say whether something did reach the
+/// client: text already delivered is kept and only the ending is qualified.
+fn terminal_without_an_answer(
+    answer_emitted: bool,
+    had_tool_calls: bool,
+    cancelled: bool,
+    provider_finish_reason: Option<&str>,
+) -> Option<String> {
+    let reason = provider_finish_reason
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+    if cancelled {
+        return Some(
+            "the call was cancelled before the provider answered: another answer for this \
+             conversation started, or the surface stopped it"
+                .to_string(),
+        );
+    }
+    if had_tool_calls {
+        return None;
+    }
+    match reason {
+        Some("interrupted") => Some(
+            "the provider interrupted the answer (response.incomplete: interrupted): what is \
+             above is cut, not finished"
+                .to_string(),
+        ),
+        Some("content_filter") => Some(
+            "the provider filtered the answer (response.incomplete: content_filter)".to_string(),
+        ),
+        // A reason the client does understand (`length`), or none at all, with
+        // text behind it: pass the ending on.
+        _ if answer_emitted => None,
+        Some(other) => Some(format!(
+            "the provider ended the answer with nothing: no text, no reasoning and no tool call \
+             (finish reason: {other})"
+        )),
+        None => Some(
+            "the provider ended the answer with nothing: no text, no reasoning and no tool call \
+             (finish reason not given)"
+                .to_string(),
+        ),
     }
 }
 
@@ -979,6 +1065,9 @@ fn build_prompt_tokens_details(
 fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> SsePayload {
     match event {
         Some(StreamEvent::Token { content }) => {
+            if !content.is_empty() {
+                state.answer_emitted = true;
+            }
             let chunk = serde_json::json!({
                 "object": "chat.completion.chunk",
                 "choices": [{
@@ -1053,6 +1142,17 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
             finish_reason: provider_finish_reason,
             ..
         }) => {
+            // Never a bare `stop` over nothing: the client reads that as the
+            // model having answered and chosen to say nothing, and turns a cut
+            // or cancelled call into "el modelo no devolvió texto".
+            if let Some(message) = terminal_without_an_answer(
+                state.answer_emitted,
+                state.had_tool_calls,
+                state.cancelled,
+                provider_finish_reason.as_deref(),
+            ) {
+                return SsePayload::Terminal(error_terminal(&message));
+            }
             let finish_reason = relay_finish_reason(provider_finish_reason, state.had_tool_calls);
             let mut usage = serde_json::json!({
                 "prompt_tokens": tokens_evaluated,
@@ -1073,13 +1173,14 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
             });
             SsePayload::Terminal(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
         }
-        Some(StreamEvent::Error { message }) => {
-            let chunk = serde_json::json!({
-                "error": { "message": message }
-            });
-            SsePayload::Terminal(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
-        }
-        None => SsePayload::Terminal("data: [DONE]\n\n".to_string()),
+        Some(StreamEvent::Error { message }) => SsePayload::Terminal(error_terminal(&message)),
+        // The provider's channel closed without a `Done`: the stream never said
+        // how it ended, so it did not end. Answering with `[DONE]` alone left
+        // the client to diagnose "nothing" on its own.
+        None => SsePayload::Terminal(error_terminal(
+            "the provider's stream ended without an ending (no response.completed): the answer \
+             is cut, not finished",
+        )),
     }
 }
 
@@ -1130,6 +1231,20 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
                     .into_response();
             }
         }
+    }
+
+    // Same rule as the streaming drain: an empty answer is not a `stop`.
+    if let Some(message) = terminal_without_an_answer(
+        !content.is_empty(),
+        !tool_calls.is_empty(),
+        false,
+        provider_finish_reason.as_deref(),
+    ) {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": { "message": message } })),
+        )
+            .into_response();
     }
 
     let finish_reason = relay_finish_reason(provider_finish_reason, !tool_calls.is_empty());
@@ -1455,6 +1570,160 @@ mod tests {
         assert_eq!(effort_from_request_extra(&empty), None);
     }
 
+    // ── The terminal frame when there is no answer behind it ────────────────
+    //
+    // 03-12, measured over one session: 43 of ~450 calls reached the TUI as
+    // `{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{0,0,0}}` with
+    // nothing before it, and the client answered "the model did not return
+    // text". A `stop` with no answer says the model chose to be silent, which
+    // is never what happened: the provider was cut, the call was replaced, or
+    // the answer was filtered. These pin the replacement wording.
+
+    fn done_with(reason: Option<&str>) -> StreamEvent {
+        StreamEvent::Done {
+            tokens_predicted: 0,
+            tokens_evaluated: 0,
+            duration_ms: 0,
+            finish_reason: reason.map(str::to_string),
+        }
+    }
+
+    fn terminal_of(event: Option<StreamEvent>, state: &mut SseState) -> String {
+        match sse_payload_for_event(event, state) {
+            SsePayload::Terminal(frame) => frame,
+            SsePayload::Chunk(_) => panic!("this event must end the stream"),
+            SsePayload::Skip => panic!("this event must put something on the wire"),
+        }
+    }
+
+    fn text_chunk(state: &mut SseState, text: &str) {
+        let SsePayload::Chunk(_) = sse_payload_for_event(
+            Some(StreamEvent::Token {
+                content: text.into(),
+            }),
+            state,
+        ) else {
+            panic!("a token goes out");
+        };
+    }
+
+    #[test]
+    fn an_answer_that_never_started_is_not_a_stop() {
+        let mut state = SseState::default();
+        let frame = terminal_of(Some(done_with(None)), &mut state);
+
+        assert!(frame.contains("\"error\""), "{frame}");
+        assert!(
+            !frame.contains("\"finish_reason\":\"stop\""),
+            "a silent stop is the bug: {frame}"
+        );
+        assert!(frame.contains("nothing"), "{frame}");
+        assert!(frame.ends_with("data: [DONE]\n\n"), "{frame}");
+    }
+
+    #[test]
+    fn a_channel_that_closes_without_an_ending_says_so() {
+        let mut state = SseState::default();
+        let frame = terminal_of(None, &mut state);
+
+        assert!(frame.contains("\"error\""), "a bare [DONE] says nothing: {frame}");
+        assert!(frame.contains("without an ending"), "{frame}");
+    }
+
+    #[test]
+    fn a_cancelled_call_says_it_was_cancelled() {
+        let mut state = SseState {
+            cancelled: true,
+            ..Default::default()
+        };
+        let frame = terminal_of(Some(done_with(None)), &mut state);
+
+        assert!(frame.contains("cancelled"), "{frame}");
+    }
+
+    #[test]
+    fn an_answer_that_started_still_ends_on_stop() {
+        let mut state = SseState::default();
+        text_chunk(&mut state, "hola");
+        let frame = terminal_of(Some(done_with(None)), &mut state);
+
+        assert!(frame.contains("\"finish_reason\":\"stop\""), "{frame}");
+        assert!(!frame.contains("\"error\""), "{frame}");
+    }
+
+    #[test]
+    fn a_cut_answer_keeps_the_length_reason() {
+        let mut state = SseState::default();
+        text_chunk(&mut state, "hola");
+        // The Responses API's word for the output limit; `length` is the one a
+        // Chat Completions client reads as truncation.
+        let frame = terminal_of(Some(done_with(Some("max_output_tokens"))), &mut state);
+
+        assert!(frame.contains("\"finish_reason\":\"length\""), "{frame}");
+        assert!(!frame.contains("\"error\""), "{frame}");
+    }
+
+    #[test]
+    fn an_ending_the_client_cannot_read_is_an_error() {
+        let mut state = SseState::default();
+        text_chunk(&mut state, "hola");
+        // `interrupted` is how the subscription says the answer was cut short;
+        // passed through, a Chat Completions client treats it as a plain stop.
+        let frame = terminal_of(Some(done_with(Some("interrupted"))), &mut state);
+
+        assert!(frame.contains("\"error\""), "{frame}");
+        assert!(frame.contains("interrupted"), "{frame}");
+        assert!(!frame.contains("\"finish_reason\":\"stop\""), "{frame}");
+    }
+
+    /// The concurrency half: two answers for one conversation share the entry
+    /// in `RelayTurns`, and the older one is cancelled. Until now it ended as a
+    /// finished `stop` — the exact frame the TUI read as "the model said
+    /// nothing", from a call that had been cut by its own sibling.
+    #[tokio::test]
+    async fn a_displaced_answer_says_it_was_cancelled() {
+        use futures::StreamExt;
+
+        let (tx, rx) = mpsc::channel(4);
+        let turns = Arc::new(RelayTurns::new());
+        let turn = turns.begin(Some("conv-1"));
+        let mut sse = Box::pin(sse_stream(rx, turn));
+
+        // The next answer for the same conversation takes its place.
+        let replacement = turns.begin(Some("conv-1"));
+        // What a cancelled provider answers with: a `Done` and nothing else.
+        tx.send(done_with(None)).await.unwrap();
+
+        let payload = match sse.next().await {
+            Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).to_string(),
+            other => panic!("expected one terminal frame, got {other:?}"),
+        };
+        assert!(payload.contains("cancelled"), "{payload}");
+        drop(replacement);
+    }
+
+    #[tokio::test]
+    async fn a_provider_stream_that_ends_without_an_ending_says_so() {
+        use futures::StreamExt;
+
+        let (tx, rx) = mpsc::channel(4);
+        let turns = Arc::new(RelayTurns::new());
+        let turn = turns.begin(Some("conv-1"));
+        let mut sse = Box::pin(sse_stream(rx, turn));
+        tx.send(StreamEvent::Token { content: "Blur Cam y".into() })
+            .await
+            .unwrap();
+        drop(tx);
+
+        let mut frames = Vec::new();
+        while let Some(Ok(bytes)) = sse.next().await {
+            frames.push(String::from_utf8_lossy(&bytes).to_string());
+        }
+        let last = frames.last().unwrap_or_else(|| panic!("no frames: {frames:?}"));
+        assert!(last.contains("\"error\""), "{frames:?}");
+        assert!(last.contains("without an ending"), "{frames:?}");
+    }
+
     /// A provider that never stops talking: it keeps emitting tokens until its
     /// cancel token fires. The shape of a local model filling its slot.
     #[derive(Default)]
@@ -1754,8 +2023,9 @@ mod tests {
     }
 
     #[test]
-    fn sse_stream_without_tool_calls_keeps_legacy_stop_reason() {
+    fn sse_stream_without_tool_calls_ends_on_stop() {
         let mut state = SseState::default();
+        text_chunk(&mut state, "hola");
         let terminal = match sse_payload_for_event(
             Some(StreamEvent::Done {
                 tokens_predicted: 1,
@@ -1770,9 +2040,10 @@ mod tests {
             SsePayload::Skip => panic!("this event must put something on the wire"),
         };
         assert!(terminal.contains("\"finish_reason\":\"stop\""));
-        // And a closed channel maps to a bare [DONE] marker.
+        // A channel that closes without a `Done` never said how it ended, so
+        // the frame says that instead of a bare [DONE].
         match sse_payload_for_event(None, &mut state) {
-            SsePayload::Terminal(c) => assert_eq!(c, "data: [DONE]\n\n"),
+            SsePayload::Terminal(c) => assert!(c.contains("\"error\""), "{c}"),
             SsePayload::Chunk(_) => panic!("closed stream must be terminal"),
             SsePayload::Skip => panic!("this event must put something on the wire"),
         }
@@ -2067,6 +2338,9 @@ mod tests {
         let terminal_for = |provider: Option<String>, calls: bool| {
             let mut state = SseState::default();
             state.had_tool_calls = calls;
+            // Something was answered: this test is about the ending, not about
+            // an empty call (which now says so instead of a `stop`).
+            state.answer_emitted = true;
             let SsePayload::Terminal(frame) = sse_payload_for_event(
                 Some(StreamEvent::Done {
                     tokens_predicted: 1,
@@ -2105,6 +2379,13 @@ mod tests {
                     "read_file",
                     serde_json::json!({"path": "/a"}),
                 )]))
+                .await
+                .unwrap();
+            } else {
+                // Something was answered; an empty body says so on its own.
+                tx.send(StreamEvent::Token {
+                    content: "hola".into(),
+                })
                 .await
                 .unwrap();
             }
@@ -2162,6 +2443,7 @@ mod tests {
         ) else {
             panic!("the split must not invent a frame of its own");
         };
+        text_chunk(&mut state, "hola");
         let SsePayload::Terminal(terminal) = sse_payload_for_event(
             Some(StreamEvent::Done {
                 tokens_predicted: 200,
