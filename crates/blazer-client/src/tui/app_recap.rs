@@ -487,6 +487,11 @@ impl App {
     /// the user may have switched while the call was in flight). Transient on
     /// purpose — no `save_history`.
     fn push_card(&mut self, session_id: &str, kind: Option<&str>, content: String) {
+        // A blank card is a «System» row with nothing in it. A model that
+        // answers nothing, or a fallback with no text, must not leave one.
+        if content.trim().is_empty() {
+            return;
+        }
         let follow =
             self.active_session_id.as_deref() == Some(session_id) && self.is_scrolled_to_bottom();
         if let Some(session) = self.sessions.get_mut(session_id) {
@@ -504,6 +509,35 @@ impl App {
         if follow {
             self.scroll_to_bottom();
         }
+    }
+}
+
+#[cfg(test)]
+mod blank_card_tests {
+    use super::*;
+
+    /// La tarjeta de recap es otro `System`: un recap vacío (un modelo que
+    /// contesta nada, un fallo que no dice nada) no puede dejar el renglón en
+    /// blanco en el transcript.
+    #[test]
+    fn a_blank_recap_card_is_not_painted() {
+        let mut app = App::default();
+        let Some(session_id) = app.active_session_id.clone() else {
+            panic!("the app starts with a session");
+        };
+
+        app.push_card(&session_id, Some(RECAP_KIND), "  ".to_string());
+        app.push_card(&session_id, Some(RECAP_KIND), String::new());
+
+        let blank = app
+            .active_session()
+            .expect("the session is there")
+            .messages
+            .iter()
+            .filter(|message| matches!(message.role, MessageRole::System))
+            .filter(|message| message.content.trim().is_empty())
+            .count();
+        assert_eq!(blank, 0, "no blank System card");
     }
 }
 
