@@ -8,6 +8,7 @@ use blazer_core::protocol::HostMessage;
 
 use super::models::{PendingApproval, PendingUserQuestion, StreamingResponse, ToolStub};
 use blazer_core::command_queue::CommandQueue;
+use blazer_core::tools::SuperShellState;
 
 /// All state that belongs to one running (or paused) agent session in the TUI.
 pub struct TuiSessionState {
@@ -156,6 +157,18 @@ pub struct TuiSessionState {
     /// one: the words travel here instead, and go in on the runtime channel
     /// before that turn's first call.
     pub pending_runtime_notes: Vec<String>,
+    /// The last SuperShell state each shell was TOLD to this session's agent,
+    /// per shell id: down its live channel while it ran, or in
+    /// `pending_runtime_notes` for its next turn. The blocker detector fires
+    /// again for as long as a prompt does not change, so the state is what says
+    /// whether there is anything new to say (03-12).
+    pub shell_states_told: HashMap<String, SuperShellState>,
+    /// The last SuperShell state each shell was SHOWN to the person in this
+    /// session's transcript, per shell id. Kept apart from `shell_states_told`:
+    /// a notice the running agent already got on its channel is not painted in
+    /// the conversation, and the person still has to see it once when the turn
+    /// ends with the shell waiting.
+    pub shell_states_shown: HashMap<String, SuperShellState>,
     /// Authoritative lifecycle projection for swarm UI labels.
     pub swarm_lifecycle: Option<blazer_core::AgentLifecycleStatus>,
     pub swarm_lifecycle_reason: Option<String>,
@@ -230,6 +243,8 @@ impl TuiSessionState {
             sub_agent_turn_active: false,
             mailbox_wake_pending: false,
             pending_runtime_notes: Vec::new(),
+            shell_states_told: HashMap::new(),
+            shell_states_shown: HashMap::new(),
             swarm_lifecycle: None,
             swarm_lifecycle_reason: None,
         }

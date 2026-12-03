@@ -930,21 +930,55 @@ impl App {
             SuperShellEvent::Spawned { .. } => return false,
         };
 
-        self.push_system_message_to(&owner, notice);
+        // The blocker detector fires again every few minutes while the prompt
+        // on screen does not move, so what was already said about this shell is
+        // remembered per session and compared: same state, nothing new to say
+        // (reported 03-12, the same notice arriving over and over).
+        let state = event.state();
+        let shell_id = event.shell_id().to_string();
+        let owner_running = self
+            .sessions
+            .get(&owner)
+            .is_some_and(|session| session.is_agent_running);
 
         // The note the agent needs travels on the session, not on the shell's
         // channel: the TUI builds a fresh agent per turn, so a shell started
         // during an earlier turn holds a sender whose receiver died with that
         // agent. Only queued when that agent is not running — a running one
-        // gets the note down its live channel, and both would be a duplicate.
-        let owner_running = self
-            .sessions
-            .get(&owner)
-            .is_some_and(|session| session.is_agent_running);
-        if wakes && !owner_running {
-            if let (Some(note), Some(session)) = (event.agent_note(), self.sessions.get_mut(&owner))
-            {
+        // gets the note down its live channel, and both would be a duplicate —
+        // and only recorded as told once it has really been left somewhere,
+        // because a repeat of the same state has nothing new in it for anybody.
+        let mut note_left_for_the_turn = false;
+        let already_told = state.as_ref().is_some_and(|state| {
+            self.sessions
+                .get(&owner)
+                .is_some_and(|session| session.shell_states_told.get(&shell_id) == Some(state))
+        });
+        if wakes && !already_told && !owner_running {
+            if let (Some(note), Some(session)) = (event.agent_note(), self.sessions.get_mut(&owner)) {
                 session.pending_runtime_notes.push(note);
+            }
+            if let (Some(state), Some(session)) = (state.clone(), self.sessions.get_mut(&owner)) {
+                session.shell_states_told.insert(shell_id.clone(), state);
+            }
+            note_left_for_the_turn = true;
+        }
+
+        // A notice the running agent already got on its channel is the model's:
+        // painting it as «System» in the person's conversation only repeats what
+        // their agent is about to answer (03-12). It is still owed to the person
+        // once, so it is shown — and only then recorded as shown — as soon as
+        // the same state is announced with the agent idle.
+        let only_for_the_model = wakes && owner_running;
+        let already_shown = state.as_ref().is_some_and(|state| {
+            self.sessions
+                .get(&owner)
+                .is_some_and(|session| session.shell_states_shown.get(&shell_id) == Some(state))
+        });
+        if !only_for_the_model && !already_shown {
+            self.push_system_message_to(&owner, notice);
+            if let (Some(state), Some(session)) = (state, self.sessions.get_mut(&owner)) {
+                session.shell_states_shown.insert(shell_id, state);
             }
         }
 
@@ -952,8 +986,9 @@ impl App {
         // working agent gets the note on its runtime channel anyway, and
         // `active_input_should_wait` is the per-session gate for that (a
         // background swarm keeps the global status busy while this coordinator
-        // is idle).
-        wakes
+        // is idle). A repeat of a state already given to that agent wakes
+        // nobody.
+        note_left_for_the_turn
             && self.active_session_id.as_deref() == Some(owner.as_str())
             && !self.active_input_should_wait()
     }
@@ -2618,6 +2653,112 @@ mod supershell_notice_tests {
             messages[0].content
         );
         assert!(messages[0].content.contains("compile failed"));
+    }
+
+    /// Reported 03-12: the same shell's notice («[SuperShell '…' is waiting for
+    /// input. Prompt: 'bash-5.3$'…]») arrived as a System message every few
+    /// minutes while the agent was busy with something else. The blocker
+    /// detector fires again for as long as the prompt does not change, so the
+    /// listener remembers what it already said: nothing changed, nothing new to
+    /// say — no second notice, no second wake, no second note for the model.
+    #[test]
+    fn the_same_waiting_shell_is_announced_once() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+
+        assert!(app.note_supershell_event(&blocking("shell-1", "bash-5.3$"), Some(&coordinator)));
+        for _ in 0..3 {
+            assert!(
+                !app.note_supershell_event(&blocking("shell-1", "bash-5.3$"), Some(&coordinator)),
+                "its state did not change: nothing to announce and nobody to wake"
+            );
+        }
+
+        assert_eq!(
+            app.sessions[&coordinator].messages.len(),
+            1,
+            "one notice, not four: {:?}",
+            app.sessions[&coordinator]
+                .messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            app.sessions[&coordinator].pending_runtime_notes.len(),
+            1,
+            "and one note for the model"
+        );
+    }
+
+    /// A different prompt is a different state: that it is said.
+    #[test]
+    fn a_new_prompt_from_the_same_shell_is_announced() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+
+        assert!(app.note_supershell_event(&blocking("shell-1", "bash-5.3$"), Some(&coordinator)));
+        assert!(
+            app.note_supershell_event(&blocking("shell-1", "[sudo] password: "), Some(&coordinator)),
+            "the shell moved on to another prompt"
+        );
+
+        assert_eq!(app.sessions[&coordinator].messages.len(), 2);
+        assert_eq!(app.sessions[&coordinator].pending_runtime_notes.len(), 2);
+    }
+
+    /// While the owner's agent is running, the note reaches it on its live
+    /// channel — the notice is the model's, so it is not painted as «System» in
+    /// the person's conversation (03-12). When the turn ends with the shell
+    /// still waiting, that same state is shown to the person, once.
+    #[test]
+    fn a_notice_the_model_gets_on_its_channel_is_not_painted() {
+        let mut app = App::default();
+        let coordinator = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        app.sessions.get_mut(&coordinator).unwrap().is_agent_running = true;
+
+        let wake = app.note_supershell_event(&blocking("shell-1", "bash-5.3$"), Some(&coordinator));
+
+        assert!(!wake, "a running agent needs no separate wake-up");
+        assert!(
+            app.sessions[&coordinator].messages.is_empty(),
+            "the model was told on its channel: {:?}",
+            app.sessions[&coordinator]
+                .messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            app.sessions[&coordinator].pending_runtime_notes.is_empty(),
+            "the live channel carried it, not the next turn's notes"
+        );
+
+        // The turn ends. The shell is still waiting, and now nobody else can
+        // tell the person.
+        app.sessions.get_mut(&coordinator).unwrap().is_agent_running = false;
+        let wake = app.note_supershell_event(&blocking("shell-1", "bash-5.3$"), Some(&coordinator));
+
+        assert!(wake, "an idle agent is woken for the shell it owns");
+        assert_eq!(
+            app.sessions[&coordinator].messages.len(),
+            1,
+            "shown to the person exactly once"
+        );
+        assert_eq!(
+            app.sessions[&coordinator].pending_runtime_notes.len(),
+            1,
+            "and its note left for the turn"
+        );
     }
 }
 
