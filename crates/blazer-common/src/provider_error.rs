@@ -26,6 +26,14 @@ pub enum ProviderErrorKind {
     /// key (the credential is fine): what the person has to do is top up or
     /// change provider, and the message has to say so.
     InsufficientBalance,
+    /// The subscription's window is spent (`usage_limit_reached`, or
+    /// `usage_not_included` for an account the plan does not cover). A 429
+    /// like any other on the wire, and the opposite of one in what it means:
+    /// waiting does not refill it, and no amount of retrying will. Its own
+    /// case because the person needs the hour it comes back — which the
+    /// provider sends with the refusal — instead of five backoffs and a JSON
+    /// body (03-12, ChatGPT).
+    SubscriptionLimit,
     Other,
 }
 
@@ -111,6 +119,12 @@ const CONNECTION_DROP_PATTERNS: &[&str] = &[
     "finish reason: error",
     "finish_reason: error",
 ];
+
+/// The two codes Codex treats as terminal for a subscription (`codex-api`'s
+/// `parse_terminal_provider_error` → `ApiError::UsageNotIncluded` /
+/// `usage_limit_reached`). Both mean "this account may not spend more of this
+/// window right now", which retrying cannot change.
+const SUBSCRIPTION_LIMIT_PATTERNS: &[&str] = &["usage_limit_reached", "usage_not_included"];
 
 const AUTH_PATTERNS: &[&str] = &[
     "invalid api key",
@@ -207,6 +221,12 @@ pub fn classify_with_attachments(
     if matches_any(&lower, CONTEXT_OVERFLOW_PATTERNS) {
         return ProviderErrorKind::ContextOverflow;
     }
+    // Before the rate-limit patterns and before the status: a spent
+    // subscription arrives as a 429 and must not be read as one. `quota
+    // exceeded` and `insufficient_quota` stay rate limits — those are meters.
+    if matches_any(&lower, SUBSCRIPTION_LIMIT_PATTERNS) {
+        return ProviderErrorKind::SubscriptionLimit;
+    }
     if matches_any(&lower, RATE_LIMIT_PATTERNS) {
         return ProviderErrorKind::RateLimit;
     }
@@ -292,6 +312,7 @@ pub fn describe(kind: ProviderErrorKind) -> &'static str {
         ProviderErrorKind::RequestTooLarge => "request body too large",
         ProviderErrorKind::FirstByteStall => "no first byte from the provider",
         ProviderErrorKind::RateLimit => "rate limit / quota",
+        ProviderErrorKind::SubscriptionLimit => "subscription window spent",
         ProviderErrorKind::InsufficientBalance => "provider balance exhausted",
         ProviderErrorKind::Auth => "authentication failed",
         ProviderErrorKind::ServerError => "provider server error",
@@ -352,10 +373,110 @@ pub fn advice(kind: ProviderErrorKind, message: &str) -> Option<String> {
     }
 }
 
+/// The whole message a spent subscription deserves, in place of the provider's
+/// JSON: what happened and the hour it comes back.
+///
+/// Called with the kind so the caller does not have to know the shape of the
+/// text; `None` for every other class, which keeps the provider's own words.
+pub fn subscription_limit_notice(kind: ProviderErrorKind, message: &str) -> Option<String> {
+    subscription_limit_notice_at(kind, message, chrono::Local::now())
+}
+
+/// [`subscription_limit_notice`] against a clock the caller owns. The hour is
+/// local on purpose: the person reads it on their own watch, and the provider
+/// only ever says "in N seconds" (or an epoch).
+pub fn subscription_limit_notice_at(
+    kind: ProviderErrorKind,
+    message: &str,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<String> {
+    use chrono::TimeZone as _;
+    if kind != ProviderErrorKind::SubscriptionLimit {
+        return None;
+    }
+    let lower = message.to_ascii_lowercase();
+    let window_minutes = number_after(&lower, "window=").map(|value| value as u32);
+    let resets_at = match number_after(&lower, "resets_in_seconds") {
+        Some(secs) => now.timestamp().checked_add(secs),
+        // The frame the provider sends on the same response
+        // (`x-codex-primary-reset-at`), left in the text by the client.
+        None => number_after(&lower, "reset_at="),
+    };
+    let (es_window, en_window) = window_words(window_minutes);
+    let es = match resets_at.and_then(|at| chrono::Local.timestamp_opt(at, 0).single()) {
+        Some(at) => format!(
+            "Has llegado al límite de tu suscripción de ChatGPT; vuelve a estar \
+             disponible a las {}{}.",
+            at.format("%H:%M"),
+            es_window
+        ),
+        None => "Has llegado al límite de tu suscripción de ChatGPT; vuelve a estar \
+                 disponible cuando se renueve la ventana."
+            .to_string(),
+    };
+    let en = match resets_at.and_then(|at| chrono::Local.timestamp_opt(at, 0).single()) {
+        Some(at) => format!(
+            "You have reached your ChatGPT subscription limit; it is available again \
+             at {}{}.",
+            at.format("%H:%M"),
+            en_window
+        ),
+        None => "You have reached your ChatGPT subscription limit; it is available again \
+                 when the window resets."
+            .to_string(),
+    };
+    Some(format!("{es} / {en}"))
+}
+
+/// `( , window)` in each language, from the length the provider declared.
+fn window_words(minutes: Option<u32>) -> (String, String) {
+    match minutes {
+        Some(10_080) => (" (ventana semanal)".to_string(), " (weekly window)".to_string()),
+        Some(m) if m > 0 && m % 60 == 0 => (
+            format!(" (ventana de {} h)", m / 60),
+            format!(" ({}-hour window)", m / 60),
+        ),
+        Some(m) if m > 0 => (
+            format!(" (ventana de {m} min)"),
+            format!(" ({m}-minute window)"),
+        ),
+        _ => (String::new(), String::new()),
+    }
+}
+
+/// The first integer after `needle` (lowercase), skipping the separators a JSON
+/// field or a `key=` marker puts in between.
+fn number_after(haystack: &str, needle: &str) -> Option<i64> {
+    let rest = haystack.split_once(needle)?.1;
+    let digits: String = rest
+        .trim_start_matches(|c: char| c == '"' || c == ':' || c == '=' || c.is_whitespace())
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// What the person reads for this class of failure.
+///
+/// The provider's own words stay in front, except where they are a JSON body
+/// that says nothing a person can act on: a spent subscription is replaced
+/// whole, in both languages, with the hour it comes back.
+pub fn message_for_the_person(kind: ProviderErrorKind, message: &str) -> String {
+    if let Some(notice) = subscription_limit_notice(kind, message) {
+        return notice;
+    }
+    match advice(kind, message) {
+        Some(advice) => format!("{message}\n\n{advice}"),
+        None => message.to_string(),
+    }
+}
+
 /// Whether this error class is worth retrying with the same payload, on the
 /// generic backoff the agent loop and the relay share.
 ///
-/// Context overflow and auth are NEVER retryable (will just fail again).
+/// Context overflow and auth are NEVER retryable (will just fail again). Neither
+/// is a spent subscription window: the retries of a rate limit would spend
+/// five backoffs to end in the same place, minutes later.
 /// Rate limit and server errors ARE retryable with backoff. A body that is
 /// too large is retryable only after the request is lightened, which the agent
 /// loop does explicitly — so the generic same-payload retry must not take it.
@@ -372,6 +493,7 @@ pub fn is_retryable(kind: ProviderErrorKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone as _;
 
     /// Un 402 es saldo agotado, no un límite de ritmo ni una clave mala: esperar
     /// no lo arregla, y el mensaje que llega a la persona tiene que decir qué
@@ -793,5 +915,93 @@ mod tests {
     fn rate_limit_is_retryable() {
         assert!(is_retryable(ProviderErrorKind::RateLimit));
         assert!(is_retryable(ProviderErrorKind::ServerError));
+    }
+
+    /// 03-12, madrugada: la suscripción de ChatGPT se quedó sin ventana a mitad
+    /// de turno. El 429 traía `usage_limit_reached`, y el bucle lo leyó como un
+    /// límite pasajero: «El proveedor pidió esperar 2 s; reintento 1 de 5…»
+    /// cinco veces, y después el JSON crudo, en inglés, también en la
+    /// notificación del escritorio. Esperar no rellena una ventana: lo que hay
+    /// que decir es cuándo vuelve.
+    #[test]
+    fn a_subscription_limit_is_not_retried_and_says_when_it_returns() {
+        let body = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":3600}}"#;
+        let text = format!("responses HTTP 429 (rate limit / quota): {body}");
+
+        let kind = classify(Some(429), &text);
+        assert!(
+            !is_retryable(kind),
+            "waiting does not refill a window: {kind:?}"
+        );
+
+        // A fixed clock, so the hour is the test's and not the machine's.
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 3, 0, 7, 0)
+            .single()
+            .expect("a real local time");
+        let notice = subscription_limit_notice_at(kind, &text, now).expect("a subscription limit");
+        assert!(notice.contains("límite de tu suscripción"), "{notice}");
+        assert!(notice.contains("ChatGPT"), "{notice}");
+        assert!(notice.contains("subscription limit"), "{notice}");
+        assert!(
+            !notice.contains("usage_limit_reached") && !notice.contains("\"error\""),
+            "the JSON does not reach the person: {notice}"
+        );
+        let expected = (now + chrono::Duration::seconds(3600))
+            .format("%H:%M")
+            .to_string();
+        assert!(notice.contains(&expected), "the hour it returns: {notice}");
+
+        // `usage_not_included` is Codex's other terminal answer for an account
+        // that may not use this at all: same dead end, same treatment.
+        let excluded = r#"responses HTTP 429: {"error":{"type":"usage_not_included","message":"not included in your plan"}}"#;
+        assert!(
+            !is_retryable(classify(Some(429), excluded)),
+            "a plan that excludes it will not include it after five retries"
+        );
+    }
+
+    /// La hora también puede venir del marco de ventanas que el proveedor manda
+    /// en las cabeceras de la misma respuesta (`x-codex-primary-reset-at`). El
+    /// cliente de Responses la deja en el texto como `[reset_at=… window=…]`
+    /// cuando el cuerpo no la trae.
+    #[test]
+    fn a_subscription_limit_reads_the_hour_from_the_window_frame() {
+        let text = r#"responses HTTP 429 (rate limit / quota): {"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}} [reset_at=1796378400 window=300]"#;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 3, 0, 7, 0)
+            .single()
+            .expect("a real local time");
+        let notice = subscription_limit_notice_at(
+            classify(Some(429), text),
+            text,
+            now,
+        )
+        .expect("a subscription limit");
+        let expected = chrono::Local
+            .timestamp_opt(1_796_378_400, 0)
+            .single()
+            .expect("the reset instant")
+            .format("%H:%M")
+            .to_string();
+        assert!(notice.contains(&expected), "{notice}");
+        assert!(notice.contains("5 h"), "the window it was: {notice}");
+        assert!(notice.contains("5-hour"), "{notice}");
+    }
+
+    /// Un 429 corriente sigue siendo un límite pasajero y conserva el consejo
+    /// de siempre: esta tarea no toca lo que ya funcionaba.
+    #[test]
+    fn an_ordinary_rate_limit_keeps_its_advice() {
+        let text = "Retry in 12s. HTTP 429 (rate limit / quota): slow down";
+        let kind = classify(Some(429), text);
+        let message = message_for_the_person(kind, &text);
+        assert!(message.starts_with(text), "the provider's words stay: {message}");
+        assert!(message.contains("espera 12 s"), "{message}");
+        assert_eq!(
+            subscription_limit_notice_at(kind, text, chrono::Local::now()),
+            None,
+            "a rate limit is not a spent subscription"
+        );
     }
 }

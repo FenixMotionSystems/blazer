@@ -1621,3 +1621,39 @@ mod real_frames {
         );
     }
 }
+
+/// 03-12: el 429 de la suscripción traía `usage_limit_reached` y el bucle lo
+/// leyó como un límite pasajero. Con el tipo en el texto, la clase ya es la
+/// suya; y cuando el cuerpo no dice cuándo vuelve, la hora va en el marco de
+/// ventanas de la misma respuesta, así que el texto la lleva.
+#[test]
+fn a_spent_subscription_carries_the_hour_of_its_window() {
+    use crate::provider_error::{classify, is_retryable, ProviderErrorKind};
+    use crate::usage::UsageWindow;
+
+    let body = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}"#;
+    let windows = vec![UsageWindow {
+        label: "5h".into(),
+        used_percent: 100.0,
+        window_minutes: 300,
+        resets_at_unix: Some(1_796_378_400),
+    }];
+    let marker = subscription_reset_marker(429, body, &windows);
+    assert_eq!(marker, " [reset_at=1796378400 window=300]");
+
+    let text = responses_http_error("", 429, &format!("{body}{marker}"));
+    assert_eq!(
+        classify(None, &text),
+        ProviderErrorKind::SubscriptionLimit,
+        "{text}"
+    );
+    assert!(!is_retryable(ProviderErrorKind::SubscriptionLimit));
+
+    // El cuerpo puede traerlo ya: entonces no se inventa otro.
+    let with_seconds = r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#;
+    assert!(subscription_reset_marker(429, with_seconds, &windows).is_empty());
+
+    // Y ningún otro 429 se toca: un límite de ritmo conserva sus palabras.
+    assert!(subscription_reset_marker(429, "slow down", &windows).is_empty());
+    assert!(subscription_reset_marker(503, body, &windows).is_empty());
+}

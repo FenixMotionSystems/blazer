@@ -45,6 +45,36 @@ fn responses_http_error(hint: &str, status: u16, detail: &str) -> String {
     )
 }
 
+/// The hour a spent subscription comes back, appended to its refusal.
+///
+/// The body usually says it — `resets_in_seconds` on the `usage_limit_reached`
+/// error — but not always, and the same answer travels in the response's own
+/// window headers (`x-codex-primary-reset-at`, the fullest window's being the
+/// binding one). The marker is Blazer's: nobody reads it, because the whole
+/// message of a subscription limit is replaced with a sentence and an hour
+/// (`provider_error::subscription_limit_notice`).
+fn subscription_reset_marker(
+    status: u16,
+    detail: &str,
+    windows: &[crate::usage::UsageWindow],
+) -> String {
+    if status != 429 {
+        return String::new();
+    }
+    let lower = detail.to_ascii_lowercase();
+    let spent = lower.contains("usage_limit_reached") || lower.contains("usage_not_included");
+    if !spent || lower.contains("resets_in_seconds") {
+        return String::new();
+    }
+    let Some(window) = crate::usage::most_pressured(windows) else {
+        return String::new();
+    };
+    let Some(at) = window.resets_at_unix else {
+        return String::new();
+    };
+    format!(" [reset_at={at} window={}]", window.window_minutes)
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -743,7 +773,7 @@ impl LlmProvider for OpenAiResponsesClient {
             // the user most needs to see what is left and when it comes back.
             let windows = crate::usage::windows_from_codex_headers(response.headers());
             if !windows.is_empty() {
-                let _ = tx.send(StreamEvent::Usage(windows)).await;
+                let _ = tx.send(StreamEvent::Usage(windows.clone())).await;
             }
             if !response.status().is_success() {
                 let status = response.status().as_u16();
@@ -761,9 +791,10 @@ impl LlmProvider for OpenAiResponsesClient {
                         &format!("{status} {detail}"),
                     );
                 }
+                let reset = subscription_reset_marker(status, &detail, &windows);
                 let _ = tx
                     .send(StreamEvent::Error {
-                        message: responses_http_error(&hint, status, &detail),
+                        message: responses_http_error(&hint, status, &format!("{detail}{reset}")),
                     })
                     .await;
                 return;
