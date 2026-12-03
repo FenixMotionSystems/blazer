@@ -35,6 +35,8 @@ mod session_handler;
 #[cfg(test)]
 mod command_modal_guards;
 #[cfg(test)]
+mod paste_hint_tests;
+#[cfg(test)]
 mod paste_per_modal_tests;
 #[cfg(test)]
 mod composer_clearing_tests;

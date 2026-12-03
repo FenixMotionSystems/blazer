@@ -157,10 +157,18 @@ impl App {
     /// took is not a paste that failed, and one a modal with no field swallowed
     /// has nowhere else to go.
     pub(super) fn paste_text(&mut self, text: &str) {
+        let mut clipboard = SystemClipboard;
+        self.paste_text_with(text, &mut clipboard);
+    }
+
+    /// [`App::paste_text`] with the clipboard handed in, so a test can deliver
+    /// an empty paste without reading — or attaching — what the machine has
+    /// copied.
+    pub(super) fn paste_text_with(&mut self, text: &str, clipboard: &mut dyn ClipboardImage) {
         if self.modal_paste_text(text) || self.modal.is_some() {
             return;
         }
-        if self.paste_into_input_box(text) == PasteOutcome::Empty {
+        if self.paste_with(text, clipboard) == PasteOutcome::Empty {
             self.raise_paste_hint();
         }
     }
