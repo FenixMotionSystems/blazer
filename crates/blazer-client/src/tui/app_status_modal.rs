@@ -506,9 +506,10 @@ pub fn render_status_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = shrink_to_content(outer, u16::try_from(rows).unwrap_or(u16::MAX));
     app.modal_rendered_area = Some(area);
     f.render_widget(Clear, area);
+    let legend = hints::Legend::new(&app.lang, &[("Esc", hints::label::CLOSE)]);
     let block = hints::picker_block(
         i18n::t_simple(&app.lang, "status-modal-title").to_string(),
-        &[("Esc", "cerrar")],
+        &legend.hints(),
         area.width,
         theme,
     );

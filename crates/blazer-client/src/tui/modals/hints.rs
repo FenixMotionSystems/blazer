@@ -104,13 +104,146 @@ pub fn picker_block<'a>(
         .border_style(Style::default().fg(theme.primary))
 }
 
+/// Every label a legend may say, named by its catalogue key.
+///
+/// A legend is chrome: written once, read in the language of the TUI. Naming
+/// the label by its key is what makes that possible — a literal is a label in
+/// one language with nothing to fall back on, which is how the footers of these
+/// modals stayed in Spanish while the interface was English.
+pub mod label {
+    pub const MOVE: &str = "picker-hint-move";
+    pub const CHOOSE: &str = "picker-hint-choose";
+    pub const CLOSE: &str = "picker-hint-close";
+    pub const TYPE: &str = "picker-hint-type";
+    pub const FILTER: &str = "picker-hint-filter";
+    pub const OPEN: &str = "picker-hint-open";
+    pub const BACK: &str = "picker-hint-back";
+    pub const LAUNCH: &str = "picker-hint-launch";
+    pub const SHEET: &str = "picker-hint-sheet";
+    pub const SAVE: &str = "picker-hint-save";
+    pub const CANCEL: &str = "picker-hint-cancel";
+    pub const CONFIGURE: &str = "picker-hint-configure";
+    pub const ADD: &str = "picker-hint-add";
+    pub const KEY: &str = "picker-hint-key";
+    pub const DISCONNECT: &str = "picker-hint-disconnect";
+    pub const ACTIVATE: &str = "picker-hint-activate";
+    pub const DELETE_TWICE: &str = "picker-hint-delete-twice";
+    pub const MARK: &str = "picker-hint-mark";
+    pub const APPROVE: &str = "picker-hint-approve";
+    pub const REJECT: &str = "picker-hint-reject";
+    pub const EXIT: &str = "picker-hint-exit";
+    pub const CLEAR: &str = "picker-hint-clear";
+    pub const LEVEL: &str = "picker-hint-level";
+    pub const CHANGE: &str = "picker-hint-change";
+    pub const TASK: &str = "picker-hint-task";
+    pub const MODEL: &str = "picker-hint-model";
+    pub const MODEL_AND_EFFORT: &str = "picker-hint-model-and-effort";
+    pub const ANOTHER_MODEL: &str = "picker-hint-another-model";
+    pub const ADD_FROM_FAL: &str = "picker-hint-add-from-fal";
+    pub const AS_DEFAULT: &str = "picker-hint-as-default";
+    pub const SPACE: &str = "picker-hint-space";
+    /// `/help`'s own four: they were already in the catalogue (lote 59) and
+    /// they say what the help answers, which is not quite what a picker does.
+    pub const HELP_MOVE: &str = "help-hint-move";
+    pub const HELP_DETAIL: &str = "help-hint-detail";
+    pub const HELP_RUN: &str = "help-hint-run";
+    pub const HELP_CLOSE: &str = "help-hint-close";
+
+    /// Every label, for the test that walks both catalogues.
+    pub const ALL: &[&str] = &[
+        MOVE,
+        CHOOSE,
+        CLOSE,
+        TYPE,
+        FILTER,
+        OPEN,
+        BACK,
+        LAUNCH,
+        SHEET,
+        SAVE,
+        CANCEL,
+        CONFIGURE,
+        ADD,
+        KEY,
+        DISCONNECT,
+        ACTIVATE,
+        DELETE_TWICE,
+        MARK,
+        APPROVE,
+        REJECT,
+        EXIT,
+        CLEAR,
+        LEVEL,
+        CHANGE,
+        TASK,
+        MODEL,
+        MODEL_AND_EFFORT,
+        ANOTHER_MODEL,
+        ADD_FROM_FAL,
+        AS_DEFAULT,
+        SPACE,
+        HELP_MOVE,
+        HELP_DETAIL,
+        HELP_RUN,
+        HELP_CLOSE,
+    ];
+}
+
+/// A legend resolved in the language of the TUI, owning its labels.
+///
+/// The `(key, label)` shape the renderer wants borrows its strings; this keeps
+/// the resolved labels alive long enough to draw with and hands out that view.
+pub struct Legend {
+    hints: Vec<(String, String)>,
+}
+
+impl Legend {
+    /// `pairs` are `(key as it is written, label as a catalogue key)`. A key
+    /// that is a word rather than a glyph is translated by the caller with
+    /// [`word`], so the whole legend speaks one language.
+    pub fn new(lang: &unic_langid::LanguageIdentifier, pairs: &[(&str, &str)]) -> Self {
+        let hints = pairs
+            .iter()
+            .map(|(key, text)| {
+                (
+                    key.to_string(),
+                    crate::tui::i18n::t_simple(lang, text).to_string(),
+                )
+            })
+            .collect();
+        Self { hints }
+    }
+
+    /// The borrowed view `picker_block` and `hint_line` take.
+    pub fn hints(&self) -> Vec<Hint<'_>> {
+        self.hints
+            .iter()
+            .map(|(key, text)| (key.as_str(), text.as_str()))
+            .collect()
+    }
+}
+
+/// A key whose name is a word, in the language of the TUI: `escribe` / `type`,
+/// `Espacio` / `Space`. A glyph (`↑↓`, `Esc`, `Ctrl+R`) needs no translating.
+pub fn word(lang: &unic_langid::LanguageIdentifier, key: &str) -> String {
+    crate::tui::i18n::t_simple(lang, key).to_string()
+}
+
 /// What almost every list picker answers to.
 ///
 /// Shared so the common three are worded identically everywhere: a legend that
 /// says "mover" in one modal and "navegar" in the next teaches the reader that
 /// the difference means something, when it does not.
-pub const LIST_HINTS: [Hint<'static>; 3] =
-    [("↑↓", "mover"), ("Enter", "elegir"), ("Esc", "cerrar")];
+pub const LIST_HINTS: [(&str, &str); 3] = [
+    ("↑↓", label::MOVE),
+    ("Enter", label::CHOOSE),
+    ("Esc", label::CLOSE),
+];
+
+/// The shared three, in the language of the TUI.
+pub fn list_hints(lang: &unic_langid::LanguageIdentifier) -> Legend {
+    Legend::new(lang, &LIST_HINTS)
+}
 
 #[cfg(test)]
 mod tests {
@@ -172,6 +305,62 @@ mod tests {
             .collect();
 
         assert_eq!(rendered, " Esc cerrar ");
+    }
+
+    fn es() -> unic_langid::LanguageIdentifier {
+        "es".parse().expect("es is a valid language tag")
+    }
+
+    fn en() -> unic_langid::LanguageIdentifier {
+        "en".parse().expect("en is a valid language tag")
+    }
+
+    fn rendered(legend: &Legend) -> String {
+        legend
+            .hints()
+            .iter()
+            .map(|(key, text)| format!("{key} {text}"))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    /// The footer of a modal is read by the same person as its title, in the
+    /// same language. This one used to say "mover · elegir · cerrar" with the
+    /// interface in English.
+    #[test]
+    fn the_shared_list_legend_speaks_the_language_of_the_tui() {
+        let spanish = rendered(&list_hints(&es()));
+        let english = rendered(&list_hints(&en()));
+
+        assert_eq!(spanish, "↑↓ mover · Enter elegir · Esc cerrar");
+        assert_eq!(english, "↑↓ move · Enter choose · Esc close");
+    }
+
+    /// A label with no entry in a catalogue is a legend that reads
+    /// `{missing: picker-hint-…}` — the failure mode this whole module exists
+    /// to prevent. Walking every label a legend can say keeps a new one from
+    /// shipping half-translated.
+    #[test]
+    fn every_label_a_legend_can_say_is_in_both_catalogues() {
+        for lang in [es(), en()] {
+            for key in label::ALL {
+                let text = crate::tui::i18n::t_simple(&lang, key).to_string();
+                assert!(
+                    !text.contains("{missing"),
+                    "{key} has no entry in the {lang} catalogue"
+                );
+                assert!(!text.trim().is_empty(), "{key} is empty in {lang}");
+            }
+        }
+        // …and the two catalogues really are two: a label identical in both is
+        // a label somebody forgot to translate.
+        let same: Vec<&&str> = label::ALL
+            .iter()
+            .filter(|key| {
+                crate::tui::i18n::t_simple(&es(), key) == crate::tui::i18n::t_simple(&en(), key)
+            })
+            .collect();
+        assert!(same.is_empty(), "these labels say the same in es and en: {same:?}");
     }
 
     #[test]

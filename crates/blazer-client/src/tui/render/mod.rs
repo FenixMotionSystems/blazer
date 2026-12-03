@@ -465,17 +465,17 @@ fn render_swarm_spawn_approval_modal(
     // the terminal's own. Setting `theme.bg` on this block is what made the
     // panel a lighter card floating over a darker transcript — that comment
     // claimed to be fixing the mismatch and was causing it.
-    let block = hints::picker_block(
-        title.trim(),
+    let space_word = hints::word(&app.lang, hints::label::SPACE);
+    let legend = hints::Legend::new(
+        &app.lang,
         &[
-            ("↑↓", "mover"),
-            ("Espacio", "marcar"),
-            ("Enter", "aprobar"),
-            ("Esc", "rechazar"),
+            ("↑↓", hints::label::MOVE),
+            (space_word.as_str(), hints::label::MARK),
+            ("Enter", hints::label::APPROVE),
+            ("Esc", hints::label::REJECT),
         ],
-        area.width,
-        theme,
     );
+    let block = hints::picker_block(title.trim(), &legend.hints(), area.width, theme);
     f.render_widget(Clear, area);
     f.render_widget(block.clone(), area);
 

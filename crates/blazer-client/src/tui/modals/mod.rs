@@ -3151,17 +3151,17 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(
-        modal.title.clone(),
+    let type_word = hints::word(&lang, hints::label::TYPE);
+    let legend = hints::Legend::new(
+        &lang,
         &[
-            ("escribe", "filtrar"),
-            ("↑↓", "mover"),
-            ("Enter", "elegir"),
-            ("Esc", "cerrar"),
+            (type_word.as_str(), hints::label::FILTER),
+            ("↑↓", hints::label::MOVE),
+            ("Enter", hints::label::CHOOSE),
+            ("Esc", hints::label::CLOSE),
         ],
-        area.width,
-        theme,
     );
+    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
 
     f.render_widget(block, area);
 
@@ -3297,7 +3297,8 @@ pub fn render_theme_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(modal.title.clone(), &hints::LIST_HINTS, area.width, theme);
+    let legend = hints::list_hints(&lang);
+    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
     f.render_widget(block, area);
 
     let inner = area.inner(ratatui::layout::Margin {
@@ -3480,25 +3481,28 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         .map(|entry| crate::tui::app_help::help_entry_command(entry, &resolve).is_some())
         .unwrap_or(false);
     // The legend tells the truth about the row highlighted RIGHT NOW: Enter
-    // reads its ficha, Ctrl+R runs it, and only the rows that hold an order
-    // say so (Javiju, 03-12).
-    let move_label = resolve("help-hint-move");
-    let detail_label = resolve("help-hint-detail");
-    let run_label = resolve("help-hint-run");
-    let close_label = resolve("help-hint-close");
-    let legend: &[hints::Hint] = if launchable {
-        &[
-            ("↑↓", move_label.as_str()),
-            ("Enter", detail_label.as_str()),
-            ("Ctrl+R", run_label.as_str()),
-            ("Esc", close_label.as_str()),
-        ]
+    // reads its sheet, Ctrl+E runs the order it names, and only the rows that
+    // hold an order offer to run it (Javiju, 03-12). The words come from the
+    // catalogue, so both languages say the same thing.
+    let legend = if launchable {
+        hints::Legend::new(
+            &lang,
+            &[
+                ("↑↓", hints::label::HELP_MOVE),
+                ("Enter", hints::label::HELP_DETAIL),
+                ("Ctrl+E", hints::label::HELP_RUN),
+                ("Esc", hints::label::HELP_CLOSE),
+            ],
+        )
     } else {
-        &[
-            ("↑↓", move_label.as_str()),
-            ("Enter", detail_label.as_str()),
-            ("Esc", close_label.as_str()),
-        ]
+        hints::Legend::new(
+            &lang,
+            &[
+                ("↑↓", hints::label::HELP_MOVE),
+                ("Enter", hints::label::HELP_DETAIL),
+                ("Esc", hints::label::HELP_CLOSE),
+            ],
+        )
     };
     let list_height = area.height.saturating_sub(2) as usize;
     let len = rows.len();
@@ -3522,7 +3526,7 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         );
     }
     let list = List::new(shown)
-        .block(hints::picker_block(title, legend, area.width, theme))
+        .block(hints::picker_block(title, &legend.hints(), area.width, theme))
         .highlight_style(Style::default().bg(theme.primary).fg(theme.bg));
     f.render_stateful_widget(list, area, &mut state);
     // `m.scroll` is now the offset that was drawn: a click maps "screen row +
@@ -3667,32 +3671,46 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
         .get(modal.selected)
         .and_then(|idx| modal.entries.get(*idx))
         .map(|entry| entry.source);
-    let picker_hints: Vec<hints::Hint> = match selected_source {
-        Some(ProviderPickerSource::Custom) => {
-            vec![("Enter", "configurar"), ("↑↓", "mover"), ("Esc", "cerrar")]
-        }
-        Some(ProviderPickerSource::ServerAddable) => vec![
-            ("Enter", "añadir"),
-            ("Ctrl+K", "clave"),
-            ("↑↓", "mover"),
-            ("Esc", "cerrar"),
-        ],
+    let legend = match selected_source {
+        Some(ProviderPickerSource::Custom) => hints::Legend::new(
+            &lang,
+            &[
+                ("Enter", hints::label::CONFIGURE),
+                ("↑↓", hints::label::MOVE),
+                ("Esc", hints::label::CLOSE),
+            ],
+        ),
+        Some(ProviderPickerSource::ServerAddable) => hints::Legend::new(
+            &lang,
+            &[
+                ("Enter", hints::label::ADD),
+                ("Ctrl+K", hints::label::KEY),
+                ("↑↓", hints::label::MOVE),
+                ("Esc", hints::label::CLOSE),
+            ],
+        ),
         // Borrowed by `/models` for one of its rows: there is nothing to add,
         // activate or connect here, only a name to take back.
-        Some(ProviderPickerSource::TaskRow) => vec![
-            ("Enter", "elegir"),
-            ("↑↓", "mover"),
-            ("Esc", "volver"),
-        ],
-        _ => vec![
-            ("Enter", "activar"),
-            ("Ctrl+K", "clave"),
-            ("Del", "desconectar"),
-            ("↑↓", "mover"),
-            ("Esc", "cerrar"),
-        ],
+        Some(ProviderPickerSource::TaskRow) => hints::Legend::new(
+            &lang,
+            &[
+                ("Enter", hints::label::CHOOSE),
+                ("↑↓", hints::label::MOVE),
+                ("Esc", hints::label::BACK),
+            ],
+        ),
+        _ => hints::Legend::new(
+            &lang,
+            &[
+                ("Enter", hints::label::ACTIVATE),
+                ("Ctrl+K", hints::label::KEY),
+                ("Del", hints::label::DISCONNECT),
+                ("↑↓", hints::label::MOVE),
+                ("Esc", hints::label::CLOSE),
+            ],
+        ),
     };
-    let block = hints::picker_block(modal.title.clone(), &picker_hints, area.width, theme);
+    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
 
     f.render_widget(block, area);
 
@@ -4165,30 +4183,35 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
 
     f.render_widget(Clear, area);
 
-    let renaming_hint = crate::tui::i18n::t_simple(&lang, "session-rename-hint");
-    let save_hint = crate::tui::i18n::t_simple(&lang, "session-rename-save-hint");
-    let cancel_hint = crate::tui::i18n::t_simple(&lang, "session-rename-cancel-hint");
-
     // The keys this modal answers to, most important first. Ctrl+D is the one
     // with consequences; while a title is being typed, the two keys that end
     // the edit take over.
-    let session_hints: Vec<Hint> = if modal.renaming.is_some() {
-        vec![("Enter", save_hint.as_ref()), ("Esc", cancel_hint.as_ref())]
+    let session_hints = if modal.renaming.is_some() {
+        hints::Legend::new(
+            &lang,
+            &[
+                ("Enter", "session-rename-save-hint"),
+                ("Esc", "session-rename-cancel-hint"),
+            ],
+        )
     } else {
-        vec![
-            ("Ctrl+R", renaming_hint.as_ref()),
-            ("Ctrl+D", "borrar ×2"),
-            ("↑↓", "mover"),
-            ("Enter", "abrir"),
-            ("Esc", "cerrar"),
-        ]
+        hints::Legend::new(
+            &lang,
+            &[
+                ("Ctrl+R", "session-rename-hint"),
+                ("Ctrl+D", hints::label::DELETE_TWICE),
+                ("↑↓", hints::label::MOVE),
+                ("Enter", hints::label::OPEN),
+                ("Esc", hints::label::CLOSE),
+            ],
+        )
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .title(format!(" {} ", modal.title))
         .title_bottom(hint_line(
-            &fit_hints(&session_hints, area.width.saturating_sub(2) as usize),
+            &fit_hints(&session_hints.hints(), area.width.saturating_sub(2) as usize),
             theme,
         ))
         .border_style(Style::default().fg(theme.primary));
@@ -4425,6 +4448,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
 pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let area = centered_rect(60, 50, f.area());
     app.modal_rendered_area = Some(area);
+    let lang = app.lang.clone();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::McpActionPicker(m)) => m,
@@ -4433,7 +4457,8 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(modal.title.clone(), &hints::LIST_HINTS, area.width, theme);
+    let legend = hints::list_hints(&lang);
+    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
 
     f.render_widget(block, area);
 
@@ -4506,17 +4531,17 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(
-        modal.title.clone(),
+    let type_word = hints::word(&lang, hints::label::TYPE);
+    let legend = hints::Legend::new(
+        &lang,
         &[
-            ("escribe", "filtrar"),
-            ("↑↓", "mover"),
-            ("Enter", "elegir"),
-            ("Esc", "cerrar"),
+            (type_word.as_str(), hints::label::FILTER),
+            ("↑↓", hints::label::MOVE),
+            ("Enter", hints::label::CHOOSE),
+            ("Esc", hints::label::CLOSE),
         ],
-        area.width,
-        theme,
     );
+    let block = hints::picker_block(modal.title.clone(), &legend.hints(), area.width, theme);
 
     f.render_widget(block, area);
 
@@ -5339,6 +5364,7 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let needed_height = 3 * rows_len as u16 + 8;
     let height_pct = ((needed_height as u32 * 100) / f.area().height.max(1) as u32)
         .clamp(40, 100) as u16;
+    let lang = app.lang.clone();
     let area = centered_rect(64, height_pct, f.area());
     app.modal_rendered_area = Some(area);
 
@@ -5349,15 +5375,19 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = hints::picker_block(
-        "Modelos por tarea",
+    let legend = hints::Legend::new(
+        &lang,
         &[
-            ("↑↓", "tarea"),
-            ("←→", "cambiar"),
-            ("Enter", "modelo"),
-            ("⌫", "limpiar"),
-            ("Esc", "salir"),
+            ("↑↓", hints::label::TASK),
+            ("←→", hints::label::CHANGE),
+            ("Enter", hints::label::MODEL),
+            ("⌫", hints::label::CLEAR),
+            ("Esc", hints::label::EXIT),
         ],
+    );
+    let block = hints::picker_block(
+        crate::tui::i18n::t_simple(&lang, "task-models-title").to_string(),
+        &legend.hints(),
         area.width,
         theme,
     );
