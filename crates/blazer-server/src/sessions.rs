@@ -842,8 +842,9 @@ pub async fn session_status_handler(
             .into_response();
     }
     // The window belongs to the model the next turn goes with. A pair that does
-    // not resolve is measured against the active route: a card with the wrong
-    // window is worse than no card, and a card with none is worse than both.
+    // not resolve gets the DEFAULT window, never the active route's: the card
+    // measures one model and a card measured against whatever provider some
+    // other session used last is a wrong number wearing a right one's clothes.
     let max_context_tokens = match state
         .backend
         .provider_handle_for_request(query.provider_id.as_deref(), query.model.as_deref())
@@ -854,12 +855,9 @@ pub async fn session_status_handler(
             warn!(
                 session = %id,
                 %error,
-                "status asked for a pair that did not resolve; measuring against the active route"
+                "status asked for a pair that did not resolve; the card shows the default window"
             );
-            match state.backend.active_provider_handle().await {
-                Ok(handle) => handle.config.context_size_for_active_model() as usize,
-                Err(_) => blazer_core::compaction::CompactionConfig::default().max_context_tokens,
-            }
+            blazer_core::compaction::CompactionConfig::default().max_context_tokens
         }
     };
     let path = blazer_core::session::session_file_path(&sessions_dir(&state.config), &id);

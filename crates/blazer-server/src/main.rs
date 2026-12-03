@@ -4219,7 +4219,32 @@ async fn handle_client_message(
                     backend_routes.agent.clone()
                 }
             } else {
-                backend_routes.agent.clone()
+                // No pair from the client, and no server-side route that owns
+                // one (a designer, a project agent). The SESSION's own record
+                // is the only honest source: the server's active provider is
+                // whatever another session touched last, and choosing it is how
+                // a turn was answered by the local model while the caller's bar
+                // said `gpt-6.2-sol`. A session with no pair is an error that
+                // says so, not a silent choice.
+                let pair = session_id
+                    .as_deref()
+                    .map(|id| {
+                        blazer_core::load_session_model_pair_in_dir(
+                            &sessions_dir_for_surface(&state.config, Some(resolved_surface)),
+                            id,
+                        )
+                    })
+                    .unwrap_or_default();
+                if pair.is_empty() {
+                    anyhow::bail!(crate::relay::NO_PAIR_NOTICE);
+                }
+                state
+                    .backend
+                    .provider_handle_for_request(
+                        pair.provider_id.as_deref(),
+                        pair.model.as_deref(),
+                    )
+                    .await?
             };
             // A provider that reserved llama-server slots pins each request to
             // one, through the manager's scheduler: a conversation comes back
