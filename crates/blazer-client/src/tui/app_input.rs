@@ -374,6 +374,26 @@ impl App {
             .collect()
     }
 
+    /// Whether what waits at the head of the queue has to wait for the modal
+    /// in front to close.
+    ///
+    /// An order does: most of them open a modal of their own (`/model`,
+    /// `/effort`, `/agents`, `/help`), and one landing on top of the one being
+    /// read would eat it. A message does not — it goes to the conversation
+    /// behind the modal and leaves the modal alone — so it is not held.
+    ///
+    /// The drain and the bar read this same predicate, so what the screen says
+    /// and what the queue does cannot disagree. Nothing is reordered to honour
+    /// it: the queue is one heap in the person's order, and a message behind an
+    /// order waits its turn like anything else.
+    pub(super) fn queue_waits_for_the_modal(&self) -> bool {
+        self.modal.is_some()
+            && matches!(
+                self.command_queue().peek(),
+                Some(QueuedCommand::SlashCommand(_))
+            )
+    }
+
     pub(super) fn queue_next_command_into_input(&mut self) -> bool {
         // Nothing to rotate in: leave the box exactly as the person left it.
         let Some(next) = self.command_queue().pop() else {

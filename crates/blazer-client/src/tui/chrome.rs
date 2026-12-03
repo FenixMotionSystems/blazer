@@ -775,6 +775,13 @@ fn tool_status_label(tool_name: &str, app: &App) -> String {
     i18n::t_simple(&app.lang, key).to_string()
 }
 
+/// The right-hand hint as the bar would paint it, for the tests that ask what
+/// the person is being told.
+#[cfg(test)]
+pub(super) fn shortcut_text_for_tests(app: &App) -> String {
+    shortcut_text(app, 80)
+}
+
 fn shortcut_text(app: &App, _width: u16) -> String {
     if matches!(app.status, AppStatus::WaitingApproval)
         || app
@@ -785,6 +792,13 @@ fn shortcut_text(app: &App, _width: u16) -> String {
     } else if matches!(app.status, AppStatus::WaitingUserInput) {
         tr!(app, "user-input-hint").to_string()
     } else if !app.command_queue().is_empty() {
+        // A held order is not a broken queue: the bar says what it is waiting
+        // for, or «N en cola» over a modal reads as if nothing would ever leave.
+        let hint = if app.queue_waits_for_the_modal() {
+            tr!(app, "queue-modal-hint")
+        } else {
+            tr!(app, "queue-edit-hint")
+        };
         format!(
             "{} {}",
             i18n::t(
@@ -792,7 +806,7 @@ fn shortcut_text(app: &App, _width: u16) -> String {
                 "queue-count",
                 &[("count", &app.command_queue().len())]
             ),
-            tr!(app, "queue-edit-hint")
+            hint
         )
     } else {
         "/help".to_string()
